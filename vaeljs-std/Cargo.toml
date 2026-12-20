@@ -309,6 +309,10 @@ name = "keepass"
 required-features = ["keepass"]
 
 [[test]]
+name = "tls_roots_lazy"
+required-features = ["tls-roots"]
+
+[[test]]
 name = "s3"
 required-features = ["s3"]
 

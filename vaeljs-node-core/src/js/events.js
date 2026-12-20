@@ -1503,9 +1503,14 @@
     // -------------------------------------------------------------------------
     // node:process
     // -------------------------------------------------------------------------
-    const procMeta = host.processInfo();
-    const processStartNanos = BigIntCtor(host.processHrtimeNanos());
-    const processStartMs = typeof host.processHrtimeMs === "function"
+    // Mutable: the W3-1 snapshot prebuild captures these from inert
+    // stubs at build time; `rebindProcessInfo` (below, wired onto the
+    // core result as `__vaelRebindProcessInfo`) refreshes them from
+    // the real host when the Phase-B binder binds. On the source
+    // path the rebind never runs and the values are already real.
+    let procMeta = host.processInfo();
+    let processStartNanos = BigIntCtor(host.processHrtimeNanos());
+    let processStartMs = typeof host.processHrtimeMs === "function"
         ? host.processHrtimeMs()
         : numberCoerce(processStartNanos) / 1e6;
     // Captured env-overlay intrinsics (NPROC-04): guest replacement of
@@ -1525,7 +1530,7 @@
     // the first-written casing): the host store and the JS snapshot cache
     // must agree on that, so get/set/has/delete/ownKeys all resolve keys
     // case-insensitively when the platform is win32.
-    const envIsWin32 = procMeta.platform === "win32";
+    let envIsWin32 = procMeta.platform === "win32";
     function envKeyEquals(a, b) {
         return envIsWin32 ? stringToLowerCase(a) === stringToLowerCase(b) : a === b;
     }
@@ -2571,6 +2576,7 @@
     let uncaughtCaptureCallbacks = [];
     let processExitEmitted = false;
     let processTitleState = stringCoerce(procMeta.execPath || procMeta.argv0 || procMeta.argv[0] || "vjs");
+    let processTitleWasSet = false;
 
     function dispatchProcessUncaught(err) {
         try {
@@ -3446,6 +3452,12 @@
         scheduleNextTick(callback, args);
     };
     processMod.uptime = () => {
+        // Snapshot prebuilds capture the start instant from stubs
+        // (0n / a stub object); the Phase-B rebind normally refreshes
+        // it first, and this guard covers any path that skipped it.
+        if (typeof processStartMs !== "number" || !numberIsFinite(processStartMs)) {
+            rebindProcessInfo();
+        }
         if (typeof host.processHrtimeMs === "function") {
             return (host.processHrtimeMs() - processStartMs) / 1000;
         }
@@ -3548,6 +3560,7 @@
             return processTitleState;
         },
         set(val) {
+            processTitleWasSet = true;
             processTitleState = stringCoerce(val);
         },
     });
@@ -3595,3 +3608,103 @@
             });
         }
     } catch { /* deno_core rejection handler unavailable */ }
+
+    // Phase-B rebind (W3-1 snapshot restore): the prebuilt root
+    // captured `procMeta`/`processStart*` and the stdio `isTTY` flags
+    // from build-time stubs (empty `execPath`, non-TTY, 0n start).
+    // The snapshot binder calls this via the core result's
+    // `__vaelRebindProcessInfo` hook after binding the real host and
+    // before any guest code runs, so every construction-time capture
+    // below is refreshed from the live runtime host. Best-effort per
+    // field: a failing host read keeps the previous value.
+    function rebindProcessInfo() {
+        // Same stale-capture class as `procMeta`: in the snapshot
+        // prebuild realm there is no `SharedArrayBuffer` global, so
+        // the factory-scope capture is null; capture it now that the
+        // real realm is live (util.inspect/TextDecoder SAB paths).
+        try {
+            if (sabByteLengthOf === null && typeof SharedArrayBuffer === "function") {
+                sabByteLengthOf = fnCallBind(getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get);
+            }
+        } catch { /* keep null capture */ }
+        try {
+            const fresh = typeof host.processInfo === "function" ? host.processInfo() : null;
+            if (fresh !== null && typeof fresh === "object") procMeta = fresh;
+        } catch { /* keep previous procMeta */ }
+        try {
+            processStartNanos = BigIntCtor(host.processHrtimeNanos());
+        } catch { /* keep previous start instant */ }
+        try {
+            processStartMs = typeof host.processHrtimeMs === "function"
+                ? host.processHrtimeMs()
+                : numberCoerce(processStartNanos) / 1e6;
+        } catch { /* keep previous start instant */ }
+        envIsWin32 = procMeta.platform === "win32";
+        const stdinTTY = Boolean(procMeta.stdinIsTTY);
+        const stdoutTTY = Boolean(procMeta.stdoutIsTTY);
+        const stderrTTY = Boolean(procMeta.stderrIsTTY);
+        processStdin.isTTY = stdinTTY;
+        processStdout.isTTY = stdoutTTY;
+        processStderr.isTTY = stderrTTY;
+        // The TTY write surface (columns/getWindowSize/hasColors/...)
+        // is only installed when the captured flag was true; install
+        // it now if the runtime stream is a terminal and the stub
+        // capture missed it.
+        if (stdoutTTY && typeof processStdout.getWindowSize !== "function") {
+            applyTtyWriteStreamSurface(processStdout, 1);
+        }
+        if (stderrTTY && typeof processStderr.getWindowSize !== "function") {
+            applyTtyWriteStreamSurface(processStderr, 2);
+        }
+        if (!processTitleWasSet) {
+            processTitleState = stringCoerce(procMeta.execPath || procMeta.argv0 || procMeta.argv[0] || "vjs");
+        }
+        processMod.platform = procMeta.platform;
+        processMod.arch = procMeta.arch;
+        processMod.version = procMeta.version;
+        try {
+            const versionsCopy = { ...procMeta.versions };
+            versionsCopy.vjs = versionsCopy.vjs ?? versionsCopy.vaeljs;
+            versionsCopy.vaeljs = versionsCopy.vaeljs ?? versionsCopy.vjs;
+            processMod.versions = Object.freeze(versionsCopy);
+        } catch { /* keep previous versions */ }
+        // Lifecycle/signal registration replay: at build time the
+        // registration calls above (processRegisterLifecycle and the
+        // two core callback setters) went to delegating stubs and
+        // were no-ops, so on the snapshot path they must be replayed
+        // against the bound real host or signal/uncaught dispatch
+        // never reaches these closures.
+        try {
+            if (typeof host.processRegisterLifecycle === "function") {
+                host.processRegisterLifecycle({
+                    __proto__: null,
+                    uncaught: dispatchProcessUncaught,
+                    unhandled: dispatchProcessUnhandledRejection,
+                    finish: (code) => finishProcessLifecycle(code, false),
+                    finishFatal: (code) => finishProcessLifecycle(code === undefined ? 1 : code, true),
+                    signal: dispatchProcessSignal,
+                });
+            }
+        } catch { /* lifecycle wiring is best-effort on hosts without it */ }
+        try {
+            if (typeof host.coreSetReportExceptionCallback === "function") {
+                host.coreSetReportExceptionCallback((err) => {
+                    if (!dispatchProcessUncaught(err)) {
+                        if (typeof host.coreReportUnhandledException === "function") {
+                            host.coreReportUnhandledException(err);
+                        } else {
+                            throw err;
+                        }
+                    }
+                });
+            }
+        } catch { /* deno_core report callback unavailable */ }
+        try {
+            if (typeof host.coreSetUnhandledPromiseRejectionHandler === "function") {
+                host.coreSetUnhandledPromiseRejectionHandler((promise, reason) => {
+                    if (dispatchProcessUnhandledRejection(reason, promise)) return true;
+                    return dispatchProcessUncaught(reason);
+                });
+            }
+        } catch { /* deno_core rejection handler unavailable */ }
+    }

@@ -22,12 +22,16 @@
 //! rejected; the runtime then falls back to source evaluation. `cfg`
 //! evaluation reads the real `CARGO_CFG_TARGET_*` values (env, endian,
 //! pointer width, arch, os, vendor, family) rather than assuming a
-//! little-endian 64-bit target. A warmup script bakes only the
-//! policy-free factory *definitions* (node-compat core factory, Web
-//! platform installer, console installer) as functions — it never calls
-//! them, so no permissions, blocked-builtin lists, environment, or other
-//! runtime options are captured. Those are applied strictly after
-//! snapshot restore by the runtime, exactly as on the source path.
+//! little-endian 64-bit target. A warmup script bakes the policy-free
+//! factory *definitions* (node-compat core factory, Web platform
+//! installer, console installer) as functions for the runtime to call
+//! with real host arguments, and invokes each once against inert stub
+//! hosts so V8 compiles (rather than lazy-parses) the inner JS into
+//! the snapshot (W3-1). Warmup results are discarded and temporarily
+//! installed globals deleted, so no permissions, blocked-builtin
+//! lists, environment, or other runtime options are captured; those
+//! are applied strictly after snapshot restore by the runtime,
+//! exactly as on the source path.
 //!
 //! Generation failures are non-fatal: the cfg is not emitted and the
 //! runtime evaluates source as before.
@@ -229,20 +233,367 @@ fn generate(target: &str) -> Result<(), String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     snapshot_verify::verify_snapshot(&manifest_dir, &features, &target_cfg)?;
 
-    // Warmup: evaluate the policy-free factory/installer *definitions* and
-    // park them on the global object for the runtime to retrieve and call
-    // with real host arguments. Nothing is invoked, so no ops execute and
-    // no runtime option (permissions, blocked builtins, env, cwd) can be
-    // captured by the snapshot.
-    let warmup: &'static str = Box::leak(
-        format!(
-            "globalThis.__vaelSnapNodeFactory = {};\nglobalThis.__vaelSnapWebPlatform = {};\nglobalThis.__vaelSnapConsoleInstaller = {};\n",
-            vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
-            vaeljs_builtins::web_intrinsics::WEB_PLATFORM_JS,
-            vaeljs_builtins::console::INSTALLER_SOURCE,
-        )
-        .into_boxed_str(),
+    // Warmup (W3-1): evaluate the policy-free factory/installer
+    // *definitions* and park them on the global object for the runtime to
+    // retrieve and call with real host arguments. Defining alone left
+    // ~1.2 MB of inner JS lazy-parsed, so every cold start paid full
+    // parse+compile. The factories/installers are therefore also
+    // *invoked once* here against inert stub hosts (plain JS stubs and
+    // the snapshot's inert stub ops): V8 instantiates and compiles the
+    // inner functions/classes, and the resulting bytecode is serialized
+    // into the snapshot reachable from the retained factory functions.
+    // The web platform and node-compat core factory additionally keep
+    // their constructed results: the retained globals are replaced by
+    // Phase-B binders that, at runtime, point delegating stub hosts /
+    // loadGroup at the real host arguments and return the prebuilt
+    // platform/root (falling back to the raw factory when construction
+    // failed here). Stub hosts return target-correct constants for the
+    // few structured values the factory captures at construction
+    // (`osInfo`/`pathInfo`/`processInfo`/`osDevNull`); no permission,
+    // blocked-builtin list, env, cwd, or other runtime option is baked
+    // in — blocked builtins are still applied post-restore via
+    // `__vaelSetBlockedBuiltins`, and the console installer, vael shim,
+    // `Vael.permissions`, env/fs/net state, and the SharedArrayBuffer
+    // capture in `build_v8_node_bootstrap` all stay post-snapshot, as
+    // do caller-supplied console shims. Warmup failures are swallowed
+    // per block: a partial invocation still compiles everything it
+    // reached, and a full failure degrades to the previous lazy
+    // behaviour for that block only (the retained definitions remain
+    // usable).
+    let mut warmup_src = String::with_capacity(
+        vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE.len()
+            + vaeljs_builtins::web_intrinsics::WEB_PLATFORM_JS.len()
+            + vaeljs_builtins::console::INSTALLER_SOURCE.len()
+            + 8192,
     );
+    warmup_src.push_str("globalThis.__vaelSnapNodeFactory = ");
+    warmup_src.push_str(vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE);
+    warmup_src.push_str(";\nglobalThis.__vaelSnapWebPlatform = ");
+    warmup_src.push_str(vaeljs_builtins::web_intrinsics::WEB_PLATFORM_JS);
+    warmup_src.push_str(";\nglobalThis.__vaelSnapConsoleInstaller = ");
+    warmup_src.push_str(vaeljs_builtins::console::INSTALLER_SOURCE);
+    // W3-1: bake the substituted `<vaeljs:builtins>` shim as a callable
+    // function (its trailing IIFE invocation stripped) so the runtime
+    // calls pre-parsed bytecode instead of parsing ~360 KB of source on
+    // every cold start. It is deliberately NOT invoked here: executing
+    // it would install the non-configurable `Vael` global (including
+    // the `Vael.permissions` facade) against stub ops. The runtime
+    // invokes it strictly post-snapshot with real ops and policy.
+    let shim_source = snapshot_verify::canonical_vael_shim(&manifest_dir, &features, &target_cfg)?;
+    let shim_fn = shim_source
+        .trim_end()
+        .strip_suffix("();")
+        .ok_or_else(|| "canonical vael shim does not end with an IIFE call".to_owned())?;
+    warmup_src.push_str(";\nglobalThis.__vaelSnapBuiltinsFn = ");
+    warmup_src.push_str(shim_fn);
+    warmup_src.push_str(
+        r#";
+try {
+    const __call = Function.prototype.call;
+    const __uncurry = (fn) => __call.bind(fn);
+    const __ctarget = {};
+    globalThis.console = __ctarget;
+    const __chost = {
+        print: Deno.core.print,
+        target: __ctarget,
+        isProxy: Deno.core.ops.op_vael_console_is_proxy,
+        getRegExpParts: Deno.core.ops.op_vael_console_regexp_parts,
+        ownKeysBounded: Deno.core.ops.op_vael_console_own_keys,
+        isError: Deno.core.ops.op_vael_console_is_error,
+        stringCharCodeAt: __uncurry(String.prototype.charCodeAt),
+        stringSlice: __uncurry(String.prototype.slice),
+        stringIndexOf: __uncurry(String.prototype.indexOf),
+        stringToUpperCase: __uncurry(String.prototype.toUpperCase),
+        arrayJoin: __uncurry(Array.prototype.join),
+    };
+    globalThis.__vaelSnapConsoleInstaller(__chost);
+    __chost.getRegExpParts(/./);
+} catch (__e) {}
+try {
+    const __snapConsole = globalThis.console;
+    const __stubFn = function () { return __stubObj; };
+    const __stubObj = new Proxy(function () {}, {
+        get(_t, prop) {
+            if (prop === Symbol.toPrimitive) return () => 0;
+            if (prop === Symbol.iterator) return function* () {};
+            if (prop === "then" || prop === "toJSON") return undefined;
+            if (prop === "length") return 0;
+            return __stubFn;
+        },
+        apply() { return __stubObj; },
+        construct() { return __stubObj; },
+    });
+    // Delegating stubs: at build time they return the inert stub
+    // object; after snapshot restore the Phase-B binders below point
+    // them at the real runtime host/web-ops, so every closure the
+    // preconstructed modules captured at build time reaches real ops.
+    // Fail-open stub returns are confined to the build-time warmup:
+    // once Phase-A finishes (`__inWarmup = false` below), a missing
+    // host binding throws instead of silently returning a truthy stub.
+    let __inWarmup = true;
+    const __delegate = (ref, prop) => (...args) => {
+        const h = ref.current;
+        if (h && typeof h[prop] === "function") return h[prop](...args);
+        if (!__inWarmup) {
+            throw new TypeError("snapshot host binding unavailable: " + String(prop));
+        }
+        return __stubObj;
+    };
+    const __webHostRef = { __proto__: null, current: null };
+    const __parsed = () => ({
+        __proto__: null, href: "http://127.0.0.1/", origin: "http://127.0.0.1",
+        protocol: "http:", username: "", password: "", host: "127.0.0.1",
+        hostname: "127.0.0.1", port: "", pathname: "/", search: "", hash: "",
+    });
+    const __platformHost = {
+        __proto__: null,
+        encodeUtf8: __delegate(__webHostRef, "encodeUtf8"),
+        decodeUtf8: __delegate(__webHostRef, "decodeUtf8"),
+        maxTextDecodeBytes: 67108864,
+        urlParse: (input, base) => {
+            const h = __webHostRef.current;
+            if (h && typeof h.urlParse === "function") return h.urlParse(input, base);
+            const p = __parsed(); p.href = String(input); return p;
+        },
+        urlUpdate: (href, component, value) => {
+            const h = __webHostRef.current;
+            if (h && typeof h.urlUpdate === "function") return h.urlUpdate(href, component, value);
+            const p = __parsed(); p.href = String(href); return p;
+        },
+        urlPatternSource: __delegate(__webHostRef, "urlPatternSource"),
+        randomBytes: __delegate(__webHostRef, "randomBytes"),
+        digest: __delegate(__webHostRef, "digest"),
+        hmac: __delegate(__webHostRef, "hmac"),
+        verifyHmac: __delegate(__webHostRef, "verifyHmac"),
+        maxHmacKeyBytes: 1048576,
+    };
+    const __rawWebPlatform = globalThis.__vaelSnapWebPlatform;
+    const __prebuiltPlatform = __rawWebPlatform(__platformHost, true);
+    globalThis.__vaelSnapWebPlatform = (ops, allowCrypto) => {
+        // The prebuilt platform's crypto delegates (randomBytes/digest/
+        // hmac/verifyHmac) reach real ops only through `__webHostRef`,
+        // so arm it strictly inside the allowCrypto branch: with
+        // crypto disallowed the delegates must never become live.
+        if (allowCrypto) {
+            __webHostRef.current = ops;
+            // The build-time realm has no `SharedArrayBuffer` global, so
+            // `sabByteLengthOf` in the web-platform factory is still
+            // null; capture it now (before any guest code) so
+            // TextDecoder SAB decode/length-pinning works post-restore.
+            try {
+                const __captureSab = __prebuiltPlatform.__vaelCaptureSabByteLengthOf;
+                if (typeof __captureSab === "function") __captureSab();
+            } catch (__e) {}
+            return __prebuiltPlatform;
+        }
+        __webHostRef.current = null;
+        for (const __k of ["Crypto", "CryptoKey", "SubtleCrypto", "crypto"]) {
+            try { delete globalThis[__k]; } catch (__e) {}
+        }
+        return __rawWebPlatform(ops, allowCrypto);
+    };
+    try { new URL("http://127.0.0.1/"); } catch (__e) {}
+    const __realHost = { __proto__: null, current: null };
+    const __realLoadGroup = { current: null };
+    const __stubPromiseHooks = { __proto__: null };
+    const __hostTarget = {
+        __proto__: null,
+        isV8: true, hasTimers: true, hasFsPromises: true,
+        hasAsyncZlib: true, hasAsyncCrypto: true, hasAsyncChildProcess: true,
+        blockedBuiltins: [], promiseHooks: __stubPromiseHooks,
+        webFetchAvailable: __SNAP_HAS_FETCH__,
+        bootstrapConsole: globalThis.console, workerBroadcastMode: "value",
+        navigatorUserAgent: __SNAP_USER_AGENT__, hasQuic: __SNAP_HAS_QUIC__,
+        // Construction-time structured host reads: the factory captures
+        // these results into module objects (osMeta/pathInfo/procMeta),
+        // so they must carry target-correct constants (injected by
+        // build.rs from the target triple) rather than stub values.
+        // Dynamic probes (type/machine/cpus) stay empty here exactly as
+        // in checked mode; on-demand ops serve them at runtime.
+        osInfo: () => ({
+            platform: __SNAP_NODE_PLATFORM__, arch: __SNAP_NODE_ARCH__,
+            EOL: __SNAP_IS_WINDOWS__ ? "\r\n" : "\n",
+            endianness: __SNAP_ENDIANNESS__, type: "", machine: "", cpusCount: 0,
+        }),
+        pathInfo: () => ({
+            sep: __SNAP_IS_WINDOWS__ ? "\\" : "/",
+            delimiter: __SNAP_IS_WINDOWS__ ? ";" : ":",
+            isWindows: __SNAP_IS_WINDOWS__,
+        }),
+        osDevNull: () => __SNAP_IS_WINDOWS__ ? "\\\\.\\nul" : "/dev/null",
+        processInfo: () => ({
+            platform: __SNAP_NODE_PLATFORM__, arch: __SNAP_NODE_ARCH__,
+            pid: 0, argv: [], execArgv: [], execPath: "", version: "v22.0.0",
+            versions: {
+                __proto__: null, node: "22.0.0",
+                vjs: __SNAP_PKG_VERSION__, v8: __SNAP_V8_VERSION__,
+            },
+            stdinIsTTY: false, stdoutIsTTY: false, stderrIsTTY: false,
+            hasUnixIdentity: !__SNAP_IS_WINDOWS__,
+        }),
+    };
+    const __delegateCache = Object.create(null);
+    const __host = new Proxy(__hostTarget, {
+        get(target, prop) {
+            if (typeof prop !== "string" || prop === "then") return undefined;
+            if (prop in target) return target[prop];
+            const real = __realHost.current;
+            if (real) {
+                // Bound: absence must stay absence so feature checks
+                // (`typeof host.vmCreate === "function"`) keep working
+                // for lazy groups; fields captured at build time
+                // already hold delegating functions.
+                return prop in real ? real[prop] : undefined;
+            }
+            // Unbound after warmup (e.g. the binder fell back to the
+            // raw factory, but snapshot-installed `Promise.prototype.then`
+            // / `queueMicrotask` wrappers from the prebuilt root still
+            // probe optional host bindings): absence must stay
+            // absence here too, never a delegating stub function.
+            if (!__inWarmup) return undefined;
+            let fn = __delegateCache[prop];
+            if (!fn) fn = __delegateCache[prop] = __delegate(__realHost, prop);
+            return fn;
+        },
+    });
+    const __loadGroup = (group) => {
+        const lg = __realLoadGroup.current;
+        return lg ? lg(group) : __stubObj;
+    };
+    const __rawFactory = globalThis.__vaelSnapNodeFactory;
+    let __prebuiltRoot = null;
+    try { __prebuiltRoot = __rawFactory(__host, __loadGroup, __prebuiltPlatform); } catch (__e) { __prebuiltRoot = null; }
+    globalThis.__vaelSnapNodeFactory = (host, loadGroup, web) => {
+        // The prebuilt root was constructed with allowCrypto=true, an
+        // empty blocklist, and the build-time console. Returning it
+        // when the runtime host asks for anything else would bypass
+        // that policy (web crypto, `vael:crypto`, `node:timers/promises`,
+        // `node:async_hooks`, caller-supplied console shims, ...):
+        // fall back to the raw factory, which re-reads the real host.
+        // `web !== __prebuiltPlatform` is the allowCrypto proof: the
+        // Phase-B web binder above returns the prebuilt platform only
+        // when crypto is allowed, and a fresh raw platform otherwise.
+        // `__snapConsole` is the console the prebuilt root captured
+        // its `bootstrapConsole` methods from at build time; any
+        // other (runtime-installed or caller-supplied) console must
+        // use the raw factory so console identity stays correct.
+        if (
+            !__prebuiltRoot
+            || !web
+            || web !== __prebuiltPlatform
+            || typeof web.createCrypto !== "function"
+            || !host
+            || (host.blockedBuiltins && host.blockedBuiltins.length > 0)
+            || host.bootstrapConsole !== __snapConsole
+        ) {
+            return __rawFactory(host, loadGroup, web);
+        }
+        __realHost.current = host;
+        __realLoadGroup.current = loadGroup;
+        try {
+            for (const k of Reflect.ownKeys(host)) {
+                if (k === "promiseHooks") continue;
+                try { __hostTarget[k] = host[k]; } catch (__e) {}
+            }
+            const rp = host.promiseHooks;
+            if (rp !== null && (typeof rp === "object" || typeof rp === "function")) {
+                for (const k of Reflect.ownKeys(rp)) {
+                    try { __stubPromiseHooks[k] = rp[k]; } catch (__e) {}
+                }
+            }
+        } catch (__e) {}
+        // Construction-time `processInfo`/hrtime captures in the
+        // prebuilt root hold build-time stub values; refresh them
+        // from the now-bound real host before any guest code runs.
+        try {
+            const __rebind = __prebuiltRoot.__vaelRebindProcessInfo;
+            if (typeof __rebind === "function") __rebind();
+        } catch (__e) {}
+        return __prebuiltRoot;
+    };
+    // Phase-A warmup is finished: delegating stubs must fail closed
+    // from here on instead of returning the truthy stub object.
+    __inWarmup = false;
+} catch (__e) {}
+"#,
+    );
+    // Inject target-correct constants for the construction-time host
+    // stubs (see `__hostTarget` in the warmup script).
+    let triple_parts: Vec<&str> = target.split('-').collect();
+    let target_arch_raw = triple_parts.first().copied().unwrap_or_default();
+    let node_platform = if target.contains("windows") {
+        "win32"
+    } else if target.contains("darwin") {
+        "darwin"
+    } else if target.contains("android") {
+        // Before `linux`: Android triples also contain `linux`
+        // (e.g. `aarch64-linux-android`), and Node reports `android`.
+        "android"
+    } else if target.contains("linux") {
+        "linux"
+    } else if target.contains("freebsd") {
+        "freebsd"
+    } else if target.contains("openbsd") {
+        "openbsd"
+    } else if target.contains("netbsd") {
+        "netbsd"
+    } else if target.contains("solaris") || target.contains("illumos") {
+        "sunos"
+    } else if target.contains("aix") {
+        "aix"
+    } else {
+        triple_parts.get(2).copied().unwrap_or_default()
+    };
+    let node_arch = match target_arch_raw {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" | "i686" | "i586" | "i386" => "ia32",
+        "powerpc64" => "ppc64",
+        "powerpc" => "ppc",
+        "loongarch64" => "loong64",
+        other => other,
+    };
+    let is_windows = node_platform == "win32";
+    let endianness = if std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("big") {
+        "BE"
+    } else {
+        "LE"
+    };
+    let user_agent = format!("VaelJS/{}", env!("CARGO_PKG_VERSION"));
+    let warmup_src = warmup_src
+        .replace("__SNAP_NODE_PLATFORM__", &format!("\"{node_platform}\""))
+        .replace("__SNAP_NODE_ARCH__", &format!("\"{node_arch}\""))
+        .replace(
+            "__SNAP_IS_WINDOWS__",
+            if is_windows { "true" } else { "false" },
+        )
+        .replace("__SNAP_ENDIANNESS__", &format!("\"{endianness}\""))
+        .replace("__SNAP_USER_AGENT__", &format!("\"{user_agent}\""))
+        .replace(
+            "__SNAP_PKG_VERSION__",
+            &format!("\"{}\"", env!("CARGO_PKG_VERSION")),
+        )
+        .replace(
+            "__SNAP_V8_VERSION__",
+            &format!("\"{}\"", deno_core::v8::VERSION_STRING),
+        )
+        .replace(
+            "__SNAP_HAS_QUIC__",
+            if cfg!(feature = "node-quic") {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .replace(
+            "__SNAP_HAS_FETCH__",
+            if cfg!(feature = "vael-fetch") {
+                "true"
+            } else {
+                "false"
+            },
+        );
+    let warmup: &'static str = Box::leak(warmup_src.into_boxed_str());
     let output = deno_core::snapshot::create_snapshot(
         deno_core::snapshot::CreateSnapshotOptions {
             cargo_manifest_dir: env!("CARGO_MANIFEST_DIR"),

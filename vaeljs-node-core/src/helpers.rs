@@ -745,7 +745,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, osSignals, ownOpt, inheritedOpt, pathMod,
-        processMod, nativeDlopen, promiseThen: bootPromiseThen, bootPromiseThen, bootArraySort, bootArraySlice, numberToString, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, nativeDlopen, promiseThen: bootPromiseThen, bootPromiseThen, bootArraySort, bootArraySlice, numberToString, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice,
+        // Getter: a snapshot-prebuilt factory captures null here at
+        // build time; lazy groups destructure deps at load time, after
+        // the Phase-B rebind has refreshed the live capture.
+        get sabByteLengthOf() { return sabByteLengthOf; },
         scheduleMicrotask, scheduleNextTick, applyTtyWriteStreamSurface, ttyWriteCursorTo, ttyWriteMoveCursor,
         ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
         setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -972,6 +976,16 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     });
     objectDefineProperty(result, "__vaelSetBlockedBuiltins", {
         value: setBlockedBuiltins,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    // W3-1 snapshot Phase-B hook: refreshes construction-time
+    // `processInfo`/hrtime/isTTY captures from the real runtime host.
+    // The eager factory (above) has no snapshot prebuild, so it does
+    // not expose this hook.
+    objectDefineProperty(result, "__vaelRebindProcessInfo", {
+        value: typeof rebindProcessInfo === "function" ? rebindProcessInfo : undefined,
         enumerable: false,
         configurable: true,
         writable: false,

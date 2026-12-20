@@ -1558,10 +1558,14 @@ fn apply_startup_env_and_ca(
     // must be visible before CA environment resolution below. Callers
     // re-apply their parsed assignments afterwards (idempotent).
     apply_inline_env(inline)?;
-    let resolved = vaeljs_std::tls_roots::init_global(vaeljs_std::tls_roots::CaConfig {
+    // W3-1: defer the Mozilla root copy in the default bundled mode
+    // when no extra-CA variables are set; `init_global_lazy` still
+    // resolves eagerly (startup errors/warnings preserved) for
+    // non-bundled `--use-*-ca` modes or any extra-CA variable.
+    let resolved = vaeljs_std::tls_roots::init_global_lazy(vaeljs_std::tls_roots::CaConfig {
         mode: flags.ca_mode.unwrap_or_default(),
     })?;
-    for warning in resolved.warnings() {
+    for warning in resolved.as_ref().map_or(&[][..], |roots| roots.warnings()) {
         eprintln!(
             "{prog_name}: warning: {}",
             vaeljs_std::repl::sanitize_terminal_text(warning)

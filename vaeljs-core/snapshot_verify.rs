@@ -1031,6 +1031,615 @@ pub(super) fn verify_snapshot(
     ordered_self_check(&stub_ordered)?;
     Ok(())
 }
+
+/// ECMAScript string-literal encoding (mirrors `builtins::js_string` for
+/// the plain-ASCII OS constants substituted into the vael shim).
+fn shim_js_string(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => literal.push_str("\\\""),
+            '\\' => literal.push_str("\\\\"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            character if character.is_control() => {
+                literal.push_str(&format!("\\u{{{:x}}}", character as u32));
+            }
+            character => literal.push(character),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+/// Extracts the `HOST_JS` raw-string body from `src/fs_intrinsics.rs`.
+fn extract_fs_host_js(manifest_dir: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(manifest_dir.join("src/fs_intrinsics.rs"))
+        .map_err(|err| format!("read src/fs_intrinsics.rs: {err}"))?;
+    let start = text
+        .find("const HOST_JS")
+        .ok_or_else(|| "HOST_JS not found in src/fs_intrinsics.rs".to_owned())?;
+    let body_start = text[start..]
+        .find("r#\"")
+        .map(|rel| start + rel + 3)
+        .ok_or_else(|| "HOST_JS raw string open not found".to_owned())?;
+    let body_end = text[body_start..]
+        .find("\"#;")
+        .map(|rel| body_start + rel)
+        .ok_or_else(|| "HOST_JS raw string close not found".to_owned())?;
+    Ok(text[body_start..body_end].to_owned())
+}
+
+/// Rebuilds the canonical `registerEnabledLazyGroups` init script from
+/// the feature set (mirrors `builtins::build_lazy_factories_init`).
+fn canonical_lazy_factories(features: &HashSet<String>, target: &TargetCfg) -> String {
+    let has = |name: &str| features.contains(name);
+    let wasm = target.is_wasm();
+    let mut out = String::from("function registerEnabledLazyGroups(registerLazy) {\n");
+    let reg = |out: &mut String, group: &str, specs: &str| {
+        out.push_str(&format!("        registerLazy({group:?}, {specs});\n"));
+    };
+    if has("vael-archive") {
+        reg(&mut out, "archive", "[\"vael:archive\"]");
+    }
+    if has("vael-keepass") {
+        reg(&mut out, "keepass", "[\"vael:keepass\"]");
+    }
+    if has("vael-ansi") {
+        reg(&mut out, "ansi", "[\"vael:ansi\"]");
+    }
+    if has("vael-fmt") {
+        reg(
+            &mut out,
+            "fmt",
+            "[\"vael:fmt\", \"vael:fmt/bytes\", \"vael:fmt/duration\", \"vael:fmt/inspect\", \"vael:fmt/printf\", \"vael:fmt/strip-ansi-code\"]",
+        );
+    }
+    if has("vael-slices") {
+        reg(&mut out, "slices", "[\"vael:slices\"]");
+    }
+    if has("vael-db") {
+        reg(&mut out, "db", "[\"vael:db\", \"vael:db/migrate\"]");
+    }
+    if has("vael-env") {
+        reg(&mut out, "env", "[\"vael:os/env\"]");
+    }
+    if has("vael-dotenv") {
+        reg(&mut out, "dotenv", "[\"vael:dotenv\"]");
+    }
+    if has("vael-config") {
+        reg(
+            &mut out,
+            "config",
+            "[\"vael:config\", \"vael:config/dotenv\", \"vael:config/env\", \"vael:config/json\", \"vael:config/jsonc\", \"vael:config/keepass\", \"vael:config/map\", \"vael:config/toml\", \"vael:config/yaml\"]",
+        );
+    }
+    if has("vael-exec") {
+        if !wasm {
+            reg(
+                &mut out,
+                "exec",
+                "[\"vael:exec\", \"vael:exec/script\", \"vael:exec/sh\", \"vael:exec/bash\", \"vael:exec/pwsh\", \"vael:exec/powershell\", \"vael:exec/cmd\", \"vael:exec/python\", \"vael:exec/uv\", \"vael:exec/node\", \"vael:exec/deno\", \"vael:exec/bun\", \"vael:exec/go\", \"vael:exec/dotnet\", \"vael:exec/ruby\"]",
+            );
+        } else {
+            reg(&mut out, "exec", "[\"vael:exec\"]");
+        }
+    }
+    if has("vael-fetch") {
+        reg(&mut out, "fetch", "[\"vael:fetch\"]");
+    }
+    if has("vael-s3") {
+        reg(&mut out, "s3", "[\"vael:s3\"]");
+    }
+    if has("vael-html") {
+        reg(&mut out, "html", "[\"vael:html\"]");
+    }
+    if has("vael-http") {
+        reg(&mut out, "http", "[\"vael:http\"]");
+    }
+    if has("vael-template") {
+        reg(&mut out, "template", "[\"vael:template\"]");
+    }
+    if has("vael-unix") {
+        reg(
+            &mut out,
+            "unix",
+            "[\"vael:unix/rlimit\", \"vael:unix/signals\", \"vael:unix/user\"]",
+        );
+    }
+    if has("vael-linux") {
+        reg(
+            &mut out,
+            "linux",
+            "[\"vael:linux/keyring\", \"vael:linux/libsecret\", \"vael:linux/mounts\", \"vael:linux/systemd\"]",
+        );
+    }
+    if has("vael-darwin") {
+        reg(
+            &mut out,
+            "darwin",
+            "[\"vael:darwin/keychain\", \"vael:darwin/launchd\", \"vael:darwin/plist\"]",
+        );
+    } else if has("vael-darwin-plist") {
+        reg(&mut out, "darwin-plist", "[\"vael:darwin/plist\"]");
+    }
+    if has("vael-freebsd") {
+        reg(
+            &mut out,
+            "freebsd",
+            "[\"vael:freebsd/jails\", \"vael:freebsd/rc\"]",
+        );
+    }
+    if has("vael-os-facades") {
+        reg(
+            &mut out,
+            "os_facades",
+            "[\"vael:os/keyring\", \"vael:os/service\"]",
+        );
+    }
+    if has("vael-win32") {
+        reg(
+            &mut out,
+            "win32",
+            "[\"vael:win32/accounts\", \"vael:win32/cred\", \"vael:win32/env\", \"vael:win32/pe\", \"vael:win32/registry\", \"vael:win32/scheduler\", \"vael:win32/service\", \"vael:win32/shortcut\"]",
+        );
+    } else if has("vael-win32-pe") {
+        reg(&mut out, "win32-pe", "[\"vael:win32/pe\"]");
+    }
+    if has("vael-redis") {
+        reg(&mut out, "redis", "[\"vael:redis\"]");
+    }
+    if has("vael-nats") {
+        reg(&mut out, "nats", "[\"vael:nats\"]");
+    }
+    if has("vael-amqp") {
+        reg(&mut out, "amqp", "[\"vael:amqp\"]");
+    }
+    if has("vael-error") {
+        reg(&mut out, "error", "[\"vael:error\"]");
+    }
+    if has("vael-results") {
+        reg(&mut out, "results", "[\"vael:results\"]");
+    }
+    if has("vael-concurrency") {
+        reg(&mut out, "concurrency", "[\"vael:concurrency\"]");
+    }
+    if has("vael-log") || has("vael-trace") || has("vael-metrics") {
+        let mut specs = String::from("[");
+        if has("vael-log") {
+            specs.push_str("\"vael:log\",");
+            if !wasm {
+                specs.push_str("\"vael:log/file\",");
+            }
+            specs.push_str("\"vael:log/json\",");
+        }
+        if has("vael-trace") {
+            specs.push_str("\"vael:trace\",");
+        }
+        if has("vael-metrics") {
+            specs.push_str("\"vael:metrics\",");
+        }
+        if has("vael-otel") && !wasm {
+            specs.push_str("\"vael:otel\",");
+        }
+        specs.push(']');
+        out.push_str(&format!("        registerLazy(\"telemetry\", {specs});\n"));
+    }
+    if has("vael-resilience") {
+        reg(
+            &mut out,
+            "resilience",
+            "[\"vael:resilience\", \"vael:resilience/http\"]",
+        );
+    }
+    out.push_str("    }");
+    out
+}
+
+/// Builds the exact substituted `<vaeljs:builtins>` shim source for the
+/// given canonical feature set and target (W3-1), mirroring
+/// `builtins::build_vael_shim` + `substitute_vael_token` from the source
+/// files on disk. Used by `build.rs` to bake the shim into the startup
+/// snapshot as a callable function; a lib test below asserts byte
+/// equality with `crate::builtins::vael_shim()` for the test build's
+/// feature set so drift between the two builders fails loudly instead
+/// of silently baking a stale shim.
+pub(super) fn canonical_vael_shim(
+    manifest_dir: &Path,
+    features: &HashSet<String>,
+    target: &TargetCfg,
+) -> Result<String, String> {
+    let has = |name: &str| features.contains(name);
+    let wasm = target.is_wasm();
+    let windows = target.os == "windows";
+    let platform = if target.os == "macos" {
+        "darwin".to_owned()
+    } else {
+        target.os.clone()
+    };
+    let arch = match target.arch.as_str() {
+        "x86_64" => "amd64".to_owned(),
+        "aarch64" => "arm64".to_owned(),
+        "x86" => "386".to_owned(),
+        "arm" => "arm".to_owned(),
+        "riscv64" => "riscv64".to_owned(),
+        "powerpc64" => {
+            if target.endian == "little" {
+                "ppc64le".to_owned()
+            } else {
+                "ppc64".to_owned()
+            }
+        }
+        "powerpc" => {
+            if target.endian == "little" {
+                "ppc64le".to_owned()
+            } else {
+                "ppc64".to_owned()
+            }
+        }
+        "s390x" => "s390x".to_owned(),
+        "loongarch64" => "loong64".to_owned(),
+        other => other.to_owned(),
+    };
+    let bool_str = |value: bool| if value { "true" } else { "false" };
+    // Registry-entry helper: `["spec", null],` entries joined as in
+    // `builtins.rs` (entries after the first carry the alignment
+    // newline of the source token site).
+    let registry = |specs: &[&str], indent: &str| -> String {
+        let mut out = String::new();
+        for (index, spec) in specs.iter().enumerate() {
+            if index > 0 {
+                out.push_str(indent);
+            }
+            out.push_str(&format!("[\"{spec}\", null],"));
+        }
+        out
+    };
+    let token_value = |token: &str| -> Result<Option<String>, String> {
+        let value: Option<String> = match token {
+            "__VAEL_FS_FACADE__" => {
+                let base = manifest_dir.join("../vaeljs-builtins/src");
+                let glob = std::fs::read_to_string(base.join("fs_glob.js"))
+                    .map_err(|err| format!("read fs_glob.js: {err}"))?;
+                let fs = std::fs::read_to_string(base.join("fs.js"))
+                    .map_err(|err| format!("read fs.js: {err}"))?;
+                Some(format!(
+                    "(function () {{\n{glob}\n{fs}\nreturn installFs;\n}})()"
+                ))
+            }
+            "__VAEL_FS_HOST__" => Some(extract_fs_host_js(manifest_dir)?),
+            "__VAEL_OS_PLATFORM__" => Some(shim_js_string(&platform)),
+            "__VAEL_OS_ARCH__" => Some(shim_js_string(&arch)),
+            "__VAEL_OS_WINDOWS__" => Some(bool_str(windows).to_owned()),
+            "__VAEL_OS_LINUX__" => Some(bool_str(target.os == "linux").to_owned()),
+            "__VAEL_OS_DARWIN__" => Some(bool_str(target.os == "macos").to_owned()),
+            "__VAEL_OS_FREEBSD__" => Some(bool_str(target.os == "freebsd").to_owned()),
+            "__VAEL_OS_UNIX__" => Some(bool_str(target.family == "unix").to_owned()),
+            "__VAEL_OS_EOL__" => Some(shim_js_string(if windows { "\r\n" } else { "\n" })),
+            "__VAEL_OS_PATH_SEP__" => Some(shim_js_string(if windows { ";" } else { ":" })),
+            "__VAEL_OS_DIR_SEP__" => Some(shim_js_string(if windows { "\\" } else { "/" })),
+            "__VAEL_OS_DEV_NULL__" => Some(shim_js_string(if windows {
+                "\\\\.\\nul"
+            } else {
+                "/dev/null"
+            })),
+            "__VAEL_OS_EXE_EXT__" => Some(shim_js_string(if windows { ".exe" } else { "" })),
+            "// __VAEL_LAZY_FACTORIES__" => Some(canonical_lazy_factories(features, target)),
+            "// __VAEL_ARCHIVE_REGISTRY_ENTRY__" => Some(if has("vael-archive") {
+                registry(&["vael:archive"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_KEEPASS_REGISTRY_ENTRY__" => Some(if has("vael-keepass") {
+                registry(&["vael:keepass"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_ANSI_REGISTRY_ENTRY__" => Some(if has("vael-ansi") {
+                registry(&["vael:ansi"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_FMT_REGISTRY_ENTRIES__" => Some(if has("vael-fmt") {
+                registry(
+                    &[
+                        "vael:fmt",
+                        "vael:fmt/bytes",
+                        "vael:fmt/duration",
+                        "vael:fmt/inspect",
+                        "vael:fmt/printf",
+                        "vael:fmt/strip-ansi-code",
+                    ],
+                    "\n        ",
+                )
+            } else {
+                String::new()
+            }),
+            "// __VAEL_NATIVE_ENTRIES__" => Some(if has("vael-chars") {
+                "...globalThis.__vaelNativeBuiltins,".to_owned()
+            } else {
+                String::new()
+            }),
+            "// __VAEL_NATIVE_STRINGS_ENTRY__" => Some(if has("vael-strings") {
+                "...globalThis.__vaelNativeStrings,".to_owned()
+            } else {
+                String::new()
+            }),
+            "// __VAEL_SLICES_REGISTRY_ENTRY__" => Some(if has("vael-slices") {
+                registry(&["vael:slices"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_DB_REGISTRY_ENTRY__" => Some(if has("vael-db") {
+                registry(&["vael:db", "vael:db/migrate"], "\n        ")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_ENV_REGISTRY_ENTRY__" => Some(if has("vael-env") {
+                registry(&["vael:os/env"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_CONFIG_REGISTRY_ENTRIES__" => Some(if has("vael-config") {
+                registry(
+                    &[
+                        "vael:config",
+                        "vael:config/dotenv",
+                        "vael:config/env",
+                        "vael:config/json",
+                        "vael:config/jsonc",
+                        "vael:config/keepass",
+                        "vael:config/map",
+                        "vael:config/toml",
+                        "vael:config/yaml",
+                    ],
+                    "\n        ",
+                )
+            } else {
+                String::new()
+            }),
+            "// __VAEL_DOTENV_REGISTRY_ENTRY__" => Some(if has("vael-dotenv") {
+                registry(&["vael:dotenv"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_EXEC_REGISTRY_ENTRY__" => Some(if has("vael-exec") {
+                if !wasm {
+                    registry(
+                        &[
+                            "vael:exec",
+                            "vael:exec/script",
+                            "vael:exec/sh",
+                            "vael:exec/bash",
+                            "vael:exec/pwsh",
+                            "vael:exec/powershell",
+                            "vael:exec/cmd",
+                            "vael:exec/python",
+                            "vael:exec/uv",
+                            "vael:exec/node",
+                            "vael:exec/deno",
+                            "vael:exec/bun",
+                            "vael:exec/go",
+                            "vael:exec/dotnet",
+                            "vael:exec/ruby",
+                        ],
+                        "\n        ",
+                    )
+                } else {
+                    registry(&["vael:exec"], "")
+                }
+            } else {
+                String::new()
+            }),
+            "// __VAEL_FETCH_REGISTRY_ENTRY__" => Some(if has("vael-fetch") {
+                registry(&["vael:fetch"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_S3_REGISTRY_ENTRY__" => Some(if has("vael-s3") {
+                registry(&["vael:s3"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_HTML_REGISTRY_ENTRY__" => Some(if has("vael-html") {
+                registry(&["vael:html"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_HTTP_REGISTRY_ENTRY__" => Some(if has("vael-http") {
+                registry(&["vael:http"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_TEMPLATE_REGISTRY_ENTRY__" => Some(if has("vael-template") {
+                registry(&["vael:template"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_UNIX_REGISTRY_ENTRIES__" => Some(if has("vael-unix") {
+                registry(
+                    &["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"],
+                    "\n             ",
+                )
+            } else {
+                String::new()
+            }),
+            "// __VAEL_LINUX_REGISTRY_ENTRIES__" => Some(if has("vael-linux") {
+                registry(
+                    &[
+                        "vael:linux/keyring",
+                        "vael:linux/libsecret",
+                        "vael:linux/mounts",
+                        "vael:linux/systemd",
+                    ],
+                    "\n             ",
+                )
+            } else {
+                String::new()
+            }),
+            "// __VAEL_DARWIN_REGISTRY_ENTRIES__" => Some(if has("vael-darwin") {
+                registry(
+                    &[
+                        "vael:darwin/keychain",
+                        "vael:darwin/launchd",
+                        "vael:darwin/plist",
+                    ],
+                    "\n             ",
+                )
+            } else if has("vael-darwin-plist") {
+                registry(&["vael:darwin/plist"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_FREEBSD_REGISTRY_ENTRIES__" => Some(if has("vael-freebsd") {
+                registry(
+                    &["vael:freebsd/jails", "vael:freebsd/rc"],
+                    "\n             ",
+                )
+            } else {
+                String::new()
+            }),
+            "// __VAEL_OS_FACADES_KEYRING_REGISTRY_ENTRY__" => Some(if has("vael-os-facades") {
+                registry(&["vael:os/keyring"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_OS_FACADES_SERVICE_REGISTRY_ENTRY__" => Some(if has("vael-os-facades") {
+                registry(&["vael:os/service"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_WIN32_REGISTRY_ENTRIES__" => Some(if has("vael-win32") {
+                registry(
+                    &[
+                        "vael:win32/accounts",
+                        "vael:win32/cred",
+                        "vael:win32/env",
+                        "vael:win32/pe",
+                        "vael:win32/registry",
+                        "vael:win32/scheduler",
+                        "vael:win32/service",
+                        "vael:win32/shortcut",
+                    ],
+                    "\n             ",
+                )
+            } else if has("vael-win32-pe") {
+                registry(&["vael:win32/pe"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_REDIS_REGISTRY_ENTRY__" => Some(if has("vael-redis") {
+                registry(&["vael:redis"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_NATS_REGISTRY_ENTRY__" => Some(if has("vael-nats") {
+                registry(&["vael:nats"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_AMQP_REGISTRY_ENTRY__" => Some(if has("vael-amqp") {
+                registry(&["vael:amqp"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_ERROR_REGISTRY_ENTRY__" => Some(if has("vael-error") {
+                registry(&["vael:error"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_RESULTS_REGISTRY_ENTRY__" => Some(if has("vael-results") {
+                registry(&["vael:results"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_CONCURRENCY_REGISTRY_ENTRY__" => Some(if has("vael-concurrency") {
+                registry(&["vael:concurrency"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_LOG_REGISTRY_ENTRY__" => Some(if has("vael-log") {
+                if !wasm {
+                    registry(
+                        &["vael:log", "vael:log/file", "vael:log/json"],
+                        "\n        ",
+                    )
+                } else {
+                    registry(&["vael:log", "vael:log/json"], "\n        ")
+                }
+            } else {
+                String::new()
+            }),
+            "// __VAEL_TRACE_REGISTRY_ENTRY__" => Some(if has("vael-trace") {
+                registry(&["vael:trace"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_METRICS_REGISTRY_ENTRY__" => Some(if has("vael-metrics") {
+                registry(&["vael:metrics"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_OTEL_REGISTRY_ENTRY__" => Some(if has("vael-otel") && !wasm {
+                registry(&["vael:otel"], "")
+            } else {
+                String::new()
+            }),
+            "// __VAEL_RESILIENCE_REGISTRY_ENTRIES__" => Some(if has("vael-resilience") {
+                registry(&["vael:resilience", "vael:resilience/http"], "\n        ")
+            } else {
+                String::new()
+            }),
+            _ => None,
+        };
+        Ok(value)
+    };
+    let src = std::fs::read_to_string(manifest_dir.join("src/builtins/vael.js"))
+        .map_err(|err| format!("read src/builtins/vael.js: {err}"))?;
+    let stdio_factory = {
+        let base = manifest_dir.join("../vaeljs-builtins/src");
+        let stdio = std::fs::read_to_string(base.join("stdio.js"))
+            .map_err(|err| format!("read stdio.js: {err}"))?;
+        format!("(\n{stdio}\n)")
+    };
+    // Identical single-pass substitution to `builtins::build_vael_shim`.
+    let mut shim = String::with_capacity(src.len() + 4096);
+    let mut cursor = 0;
+    let mut search_from = 0;
+    let bytes = src.as_bytes();
+    while let Some(rel) = src[search_from..].find("__VAEL_") {
+        let marker_pos = search_from + rel;
+        let Some(end_rel) = src[marker_pos + 7..].find("__") else {
+            break;
+        };
+        let token_end = marker_pos + 7 + end_rel + 2;
+        let token_start = if marker_pos >= 3 && &bytes[marker_pos - 3..marker_pos] == b"// " {
+            marker_pos - 3
+        } else {
+            marker_pos
+        };
+        let token = &src[token_start..token_end];
+        let replacement = match token {
+            "__VAEL_STDIO_FACTORY__" => Some(stdio_factory.clone()),
+            "__VAEL_STDIO_MAX_BYTES__" => Some("8388608".to_owned()),
+            _ => token_value(token)?,
+        };
+        if let Some(replacement) = replacement {
+            shim.push_str(&src[cursor..token_start]);
+            shim.push_str(&replacement);
+            cursor = token_end;
+            search_from = token_end;
+        } else {
+            return Err(format!(
+                "canonical vael shim: unhandled token `{token}` (snapshot generation skipped)"
+            ));
+        }
+    }
+    shim.push_str(&src[cursor..]);
+    Ok(shim)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,6 +1667,123 @@ mod tests {
         let mut mutated = sample();
         mutated.swap(0, 1);
         assert!(verify_ordered(&sample(), &mutated).is_err());
+    }
+
+    #[test]
+    fn canonical_vael_shim_matches_runtime_shim() {
+        // The snapshot bakes the shim built by `canonical_vael_shim`
+        // (W3-1); it must stay byte-identical to the runtime
+        // `builtins::vael_shim()` for this build's feature set/target,
+        // or the runtime would execute a stale registry.
+        let feature_names = [
+            "vael-archive",
+            "vael-keepass",
+            "vael-ansi",
+            "vael-fmt",
+            "vael-slices",
+            "vael-db",
+            "vael-env",
+            "vael-dotenv",
+            "vael-config",
+            "vael-exec",
+            "vael-fetch",
+            "vael-s3",
+            "vael-html",
+            "vael-http",
+            "vael-template",
+            "vael-unix",
+            "vael-linux",
+            "vael-darwin",
+            "vael-darwin-plist",
+            "vael-freebsd",
+            "vael-os-facades",
+            "vael-win32",
+            "vael-win32-pe",
+            "vael-redis",
+            "vael-nats",
+            "vael-amqp",
+            "vael-error",
+            "vael-results",
+            "vael-concurrency",
+            "vael-log",
+            "vael-trace",
+            "vael-metrics",
+            "vael-otel",
+            "vael-resilience",
+            "vael-chars",
+            "vael-strings",
+        ];
+        let mut features = HashSet::new();
+        for name in feature_names {
+            let enabled = match name {
+                "vael-archive" => cfg!(feature = "vael-archive"),
+                "vael-keepass" => cfg!(feature = "vael-keepass"),
+                "vael-ansi" => cfg!(feature = "vael-ansi"),
+                "vael-fmt" => cfg!(feature = "vael-fmt"),
+                "vael-slices" => cfg!(feature = "vael-slices"),
+                "vael-db" => cfg!(feature = "vael-db"),
+                "vael-env" => cfg!(feature = "vael-env"),
+                "vael-dotenv" => cfg!(feature = "vael-dotenv"),
+                "vael-config" => cfg!(feature = "vael-config"),
+                "vael-exec" => cfg!(feature = "vael-exec"),
+                "vael-fetch" => cfg!(feature = "vael-fetch"),
+                "vael-s3" => cfg!(feature = "vael-s3"),
+                "vael-html" => cfg!(feature = "vael-html"),
+                "vael-http" => cfg!(feature = "vael-http"),
+                "vael-template" => cfg!(feature = "vael-template"),
+                "vael-unix" => cfg!(feature = "vael-unix"),
+                "vael-linux" => cfg!(feature = "vael-linux"),
+                "vael-darwin" => cfg!(feature = "vael-darwin"),
+                "vael-darwin-plist" => cfg!(feature = "vael-darwin-plist"),
+                "vael-freebsd" => cfg!(feature = "vael-freebsd"),
+                "vael-os-facades" => cfg!(feature = "vael-os-facades"),
+                "vael-win32" => cfg!(feature = "vael-win32"),
+                "vael-win32-pe" => cfg!(feature = "vael-win32-pe"),
+                "vael-redis" => cfg!(feature = "vael-redis"),
+                "vael-nats" => cfg!(feature = "vael-nats"),
+                "vael-amqp" => cfg!(feature = "vael-amqp"),
+                "vael-error" => cfg!(feature = "vael-error"),
+                "vael-results" => cfg!(feature = "vael-results"),
+                "vael-concurrency" => cfg!(feature = "vael-concurrency"),
+                "vael-log" => cfg!(feature = "vael-log"),
+                "vael-trace" => cfg!(feature = "vael-trace"),
+                "vael-metrics" => cfg!(feature = "vael-metrics"),
+                "vael-otel" => cfg!(feature = "vael-otel"),
+                "vael-resilience" => cfg!(feature = "vael-resilience"),
+                "vael-chars" => cfg!(feature = "vael-chars"),
+                "vael-strings" => cfg!(feature = "vael-strings"),
+                _ => false,
+            };
+            if enabled {
+                features.insert(name.to_owned());
+            }
+        }
+        let target = TargetCfg {
+            arch: std::env::consts::ARCH.to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            vendor: String::new(),
+            env: String::new(),
+            endian: if cfg!(target_endian = "little") {
+                "little".to_owned()
+            } else {
+                "big".to_owned()
+            },
+            pointer_width: String::new(),
+            abi: String::new(),
+            family: if cfg!(windows) {
+                "windows".to_owned()
+            } else {
+                "unix".to_owned()
+            },
+        };
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let canonical =
+            canonical_vael_shim(&manifest_dir, &features, &target).expect("canonical shim");
+        assert_eq!(
+            canonical,
+            crate::builtins::vael_shim(),
+            "canonical_vael_shim drifted from builtins::vael_shim(); update snapshot_verify.rs"
+        );
     }
 
     fn test_target() -> TargetCfg {

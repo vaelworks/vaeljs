@@ -54,6 +54,7 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rustls_pki_types::CertificateDer;
@@ -153,6 +154,63 @@ impl ResolvedRoots {
 
 static GLOBAL: RwLock<Option<Arc<ResolvedRoots>>> = RwLock::new(None);
 
+/// Deferred startup resolution recorded by [`init_global_lazy`] for the
+/// default bundled store with no extra-CA environment variables: the
+/// Mozilla DER copy is materialized by [`global_roots`] on first TLS
+/// use instead of at process startup (W3-1 cold-start). Any non-bundled
+/// mode or any set extra-CA variable resolves eagerly, so invalid CA
+/// configuration still fails startup exactly as before.
+static PENDING_MODE: RwLock<Option<CaStoreMode>> = RwLock::new(None);
+
+/// Latched by [`init_global_lazy`] together with [`PENDING_MODE`] when
+/// the default bundled mode was selected with no extra-CA environment
+/// variables present: [`global_roots`] then builds bundled-only roots
+/// directly instead of re-reading the live environment, so a later
+/// `VAEL_EXTRA_CA_CERTS`/`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` mutation
+/// cannot change (or warn about) the already-decided startup intent.
+static PENDING_BUNDLED_ONLY: AtomicBool = AtomicBool::new(false);
+
+fn pending_mode() -> Option<CaStoreMode> {
+    *PENDING_MODE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Startup entry point that avoids copying the bundled Mozilla roots
+/// when nothing needs eager validation: in the default [`CaStoreMode::Bundled`]
+/// mode with none of `VAEL_EXTRA_CA_CERTS`, `NODE_EXTRA_CA_CERTS`, or
+/// `SSL_CERT_FILE` set (non-empty), this only records the mode and
+/// returns `Ok(None)`; [`global_roots`] resolves lazily on first use.
+/// In every other case (non-bundled `--use-*-ca` modes, or any extra-CA
+/// variable present) it resolves eagerly via [`init_global`] and
+/// returns the installed store, preserving fail-fast startup errors
+/// and startup warnings for invalid CA configuration.
+pub fn init_global_lazy(config: CaConfig) -> Result<Option<Arc<ResolvedRoots>>, String> {
+    if let Some(existing) = installed() {
+        return Ok(Some(existing));
+    }
+    let lookup = |name: &str| std::env::var_os(name);
+    let needs_eager_validation = config.mode != CaStoreMode::Bundled
+        || [
+            "VAEL_EXTRA_CA_CERTS",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+        ]
+        .iter()
+        .any(|name| env_path(&lookup, name).is_some());
+    if needs_eager_validation {
+        return init_global(config).map(Some);
+    }
+    *PENDING_MODE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config.mode);
+    // `needs_eager_validation` is false here, so this is exactly the
+    // default bundled mode with no extra-CA variables set: latch the
+    // bundled-only intent for `global_roots`.
+    PENDING_BUNDLED_ONLY.store(true, Ordering::Release);
+    Ok(None)
+}
+
 /// Resolves the store for `config` from the live process environment and
 /// installs it process-wide. Returns the installed store. Calling again
 /// returns the already-installed store unchanged (first resolution wins),
@@ -166,33 +224,58 @@ pub fn init_global(config: CaConfig) -> Result<Arc<ResolvedRoots>, String> {
     let mut guard = GLOBAL
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(guard.get_or_insert_with(|| Arc::clone(&arc)).clone())
+    let installed = guard.get_or_insert_with(|| Arc::clone(&arc)).clone();
+    drop(guard);
+    *PENDING_MODE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    PENDING_BUNDLED_ONLY.store(false, Ordering::Release);
+    Ok(installed)
 }
 
 /// Returns the process-wide store, lazily resolving the Bundled default
 /// (plus extra-CA environment variables) on first use. A lazy resolution
 /// failure (an invalid explicit extra-CA file in a library embedder that
 /// never called [`init_global`]) falls back to the plain bundled store
-/// with the reason recorded as a warning; CLI processes always go through
-/// [`init_global`] and fail startup instead.
+/// with the reason recorded as a warning; CLI processes go through
+/// [`init_global_lazy`], which resolves eagerly (and fails startup)
+/// whenever extra-CA configuration is present.
 #[must_use]
 pub fn global_roots() -> Arc<ResolvedRoots> {
     if let Some(existing) = installed() {
         return existing;
     }
-    let resolved = resolve_from_env(CaStoreMode::Bundled).unwrap_or_else(|error| ResolvedRoots {
-        mode: CaStoreMode::Bundled,
-        certs: bundled_certs(),
-        warnings: vec![format!(
-            "extra CA configuration ignored: {error}; using bundled roots only"
-        )],
-        bundled_only: true,
-    });
+    // Latched bundled-only intent (see `PENDING_BUNDLED_ONLY`): build
+    // the bundled store directly without consulting the live
+    // environment, so later env mutations cannot fail or warn here.
+    let resolved = if PENDING_BUNDLED_ONLY.load(Ordering::Acquire) {
+        ResolvedRoots {
+            mode: CaStoreMode::Bundled,
+            certs: bundled_certs(),
+            warnings: Vec::new(),
+            bundled_only: true,
+        }
+    } else {
+        resolve_from_env(pending_mode().unwrap_or_default()).unwrap_or_else(|error| ResolvedRoots {
+            mode: CaStoreMode::Bundled,
+            certs: bundled_certs(),
+            warnings: vec![format!(
+                "extra CA configuration ignored: {error}; using bundled roots only"
+            )],
+            bundled_only: true,
+        })
+    };
     let arc = Arc::new(resolved);
     let mut guard = GLOBAL
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.get_or_insert_with(|| Arc::clone(&arc)).clone()
+    let installed = guard.get_or_insert_with(|| Arc::clone(&arc)).clone();
+    drop(guard);
+    *PENDING_MODE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    PENDING_BUNDLED_ONLY.store(false, Ordering::Release);
+    installed
 }
 
 fn installed() -> Option<Arc<ResolvedRoots>> {

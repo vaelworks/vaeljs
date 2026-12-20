@@ -1,14 +1,15 @@
 //! The embeddable runtime.
 //!
 //! Each [`Runtime`] owns one V8 isolate and runs at most one entry module. It
-//! owns two Tokio runtimes. A multi-thread `driver` with one worker thread is
-//! entered while the isolate is created, because deno_core records the Tokio
-//! handle present at that point and uses it to schedule V8's delayed foreground
-//! tasks; it also supplies the bounded blocking pool for `crypto`'s
-//! asynchronous hashing. A current-thread `ops` runtime drives the isolate in
-//! [`Runtime::run_file`], because deno_core spawns its async-op driver with
-//! `deno_unsync::spawn`, which requires a current-thread runtime on the isolate
-//! thread. The runtimes stay alive until the isolate is gone.
+//! owns one current-thread Tokio runtime (`ops`), entered while the isolate
+//! is created because deno_core records the Tokio handle present at that
+//! point and uses it to schedule V8's delayed foreground tasks; its bounded
+//! blocking pool also backs `crypto`'s asynchronous hashing. The same
+//! runtime drives the isolate in [`Runtime::run_file`], because deno_core
+//! spawns its async-op driver with `deno_unsync::spawn`, which requires a
+//! current-thread runtime on the isolate thread. (W3-1: this replaced a
+//! separate multi-thread driver runtime, avoiding a second OS thread on
+//! every cold start.) It stays alive until the isolate is gone.
 //!
 //! [`Runtime::run_file_async`] does not drive `ops`; an asynchronous `crypto`
 //! call made there needs an ambient Tokio current-thread runtime and fails with
@@ -198,9 +199,19 @@ static STARTUP_SNAPSHOT_CREATION_LOCK: Mutex<()> = Mutex::new(());
 /// Console-shim variant for snapshot runtimes: identical host construction
 /// to [`console_shim`], but the installer function comes from the startup
 /// snapshot instead of embedded source. The baked global is deleted by
-/// the script itself before any guest code can observe it.
+/// the script itself before any guest code can observe it. The baked
+/// console object itself is reused as the target (its methods are
+/// reinstalled below against the real host ops): the prebuilt
+/// node-compat root captured that exact object as its
+/// `bootstrapConsole`, so reusing it keeps `node:console`'s default
+/// export identical to `globalThis.console` and lets the Phase-B
+/// binder's console-identity gate pass on the genuine snapshot path
+/// (a caller-supplied console still mismatches and falls back).
 const SNAPSHOT_CONSOLE_SCRIPT: &str = r#"(() => {
-    const target = {};
+    const existingConsole = globalThis.console;
+    const target = (existingConsole !== null && (typeof existingConsole === "object" || typeof existingConsole === "function"))
+        ? existingConsole
+        : {};
     globalThis.console = target;
     const call = Function.prototype.call;
     const uncurry = (fn) => call.bind(fn);
@@ -221,6 +232,21 @@ const SNAPSHOT_CONSOLE_SCRIPT: &str = r#"(() => {
     delete globalThis.__vaelSnapConsoleInstaller;
     installer(host);
     host.getRegExpParts(/./);
+})();"#;
+
+/// Builtins-shim variant for snapshot runtimes (W3-1): invokes the
+/// `<vaeljs:builtins>` shim pre-parsed into the startup snapshot
+/// instead of parsing its ~360 KB source on every cold start. The
+/// function is still *executed* here, strictly post-snapshot (after
+/// the promise-hooks carrier is published and with real ops), so
+/// `Vael.permissions` and every other policy capture happens at
+/// runtime exactly as on the source path. The baked global is deleted
+/// by the script itself before any guest code can observe it.
+const SNAPSHOT_BUILTINS_SCRIPT: &str = r#"(() => {
+    const fn = globalThis.__vaelSnapBuiltinsFn;
+    delete globalThis.__vaelSnapBuiltinsFn;
+    if (typeof fn !== "function") throw new TypeError("snapshot builtins function missing");
+    fn();
 })();"#;
 
 /// Tracks built-in ESM facade specifiers already evaluated in a [`JsRuntime`]
@@ -1771,13 +1797,12 @@ pub struct Runtime {
     /// before loading starts. It is `None` for the crate's test-only JSR
     /// runtime, which installs a different loader.
     loader: Option<Rc<FileModuleLoader>>,
-    /// Services V8's delayed foreground tasks (GC memory-reducer work and other
-    /// timer tasks) and supplies the bounded blocking pool for asynchronous
-    /// hashing. deno_core records the Tokio handle that is current when the
-    /// isolate is created and aborts the process when a delayed task is posted
-    /// without one, so `new` enters this runtime while creating the isolate and
-    /// keeps it alive. It has one worker thread, which is enough to honor delays
-    /// while the isolate itself is advanced on the owning thread.
+    /// Separate multi-thread driver slot, retained for shutdown
+    /// compatibility. Since W3-1 the isolate is created entered on the
+    /// `ops` handle and `ops` services V8's delayed foreground tasks
+    /// (GC memory-reducer work and other timer tasks) whenever it is
+    /// driven, so `assemble` leaves this `None`; `Drop` falls back to
+    /// entering the ops handle.
     ///
     /// It is an `Option` so `Drop` can shut it down without blocking; see the
     /// `Drop` implementation.
@@ -2664,12 +2689,13 @@ impl Runtime {
     /// identity and stream behaviour at that point, and does not follow a
     /// replacement of the whole global property.
     ///
-    /// This creates the V8 isolate inside a Tokio driver runtime with one worker
-    /// thread, which stays alive for the life of the `Runtime` and services V8's
-    /// delayed foreground tasks. That is required: without a Tokio handle, V8's
-    /// delayed GC tasks abort the process. It also creates a current-thread
-    /// runtime for [`Runtime::run_file`] and deno_core's async-op driver. Neither
-    /// runtime depends on whether the caller is inside Tokio.
+    /// This creates the V8 isolate entered on the runtime's current-thread
+    /// Tokio runtime, which stays alive for the life of the `Runtime` and
+    /// services V8's delayed foreground tasks whenever it is driven. That
+    /// is required: without a Tokio handle, V8's delayed GC tasks abort the
+    /// process. The same runtime drives [`Runtime::run_file`] and
+    /// deno_core's async-op driver, and neither depends on whether the
+    /// caller is inside Tokio.
     ///
     /// Fails if a runtime cannot be started, or if a shim cannot be installed,
     /// which indicates a broken embedded script. V8 creates its isolate on a
@@ -3367,28 +3393,21 @@ impl Runtime {
                 false
             }
         };
-        let mut driver_builder = tokio::runtime::Builder::new_multi_thread();
-        driver_builder
-            .worker_threads(1)
-            // Bounded pool for `vael:crypto` asynchronous hashing and password
-            // work. Four threads
-            // is a deliberate cap: queued work waits instead of spawning
-            // unbounded blocking threads.
-            .max_blocking_threads(4)
-            .enable_time()
-            .thread_name("vaeljs-v8");
-        #[cfg(any(
-            feature = "vael-http",
-            feature = "vael-redis",
-            feature = "vael-nats",
-            feature = "vael-amqp",
-            feature = "node-compat"
-        ))]
-        driver_builder.enable_io();
-        let driver = driver_builder.build().map_err(Error::Executor)?;
-
+        // W3-1: a single current-thread runtime serves both roles. The
+        // isolate is created entered on the ops handle — or, when an
+        // ambient Tokio handle is already current (`run_file_async`),
+        // on that handle instead (see the `js_result` block below) —
+        // and deno_core records it for V8 delayed foreground tasks,
+        // which then run whenever that runtime is driven. The bounded
+        // blocking pool (four threads, as the former multi-thread
+        // driver had) backs `vael:crypto` asynchronous hashing. This
+        // avoids spawning and joining a second OS thread on every
+        // cold start.
         let mut ops_builder = tokio::runtime::Builder::new_current_thread();
-        ops_builder.enable_time().thread_name("vaeljs-ops");
+        ops_builder
+            .enable_time()
+            .thread_name("vaeljs-ops")
+            .max_blocking_threads(4);
         #[cfg(any(
             feature = "vael-http",
             feature = "vael-redis",
@@ -3402,16 +3421,7 @@ impl Runtime {
             feature = "node-compat"
         ))]
         ops_builder.enable_io();
-        let ops = match ops_builder.build() {
-            Ok(ops) => ops,
-            Err(error) => {
-                // The driver is already built. Shut it down without blocking so
-                // an error during `Runtime::new` inside a Tokio context does not
-                // drop a runtime from an async context.
-                driver.shutdown_background();
-                return Err(Error::Executor(error));
-            }
-        };
+        let ops = ops_builder.build().map_err(Error::Executor)?;
         #[allow(unused_mut)]
         let mut extensions = vec![
             crate::builtins::vaeljs_builtins_lazy::init(),
@@ -3598,7 +3608,21 @@ impl Runtime {
         let create_params = effective_memory_limit
             .map(|effective_limit| v8::Isolate::create_params().heap_limits(0, effective_limit));
         let js_result = {
-            let _guard = driver.enter();
+            // Record the handle V8's delayed foreground tasks will
+            // run on. Inside an async embedder (`run_file_async`) an
+            // ambient Tokio handle is already current: let `try_new`
+            // record that live handle so delayed tasks progress on
+            // the caller's executor (entering `ops` here would orphan
+            // them on a runtime nobody drives). With no ambient
+            // handle (sync `run_file` / CLI), enter `ops` as before —
+            // still a single Tokio runtime, no extra OS thread. `ops`
+            // stays alive on `Runtime` either way.
+            let ambient_handle = tokio::runtime::Handle::try_current().is_ok();
+            let _guard = if ambient_handle {
+                None
+            } else {
+                Some(ops.handle().enter())
+            };
             if effective_memory_limit.is_some() {
                 // Deno compiles its own sources inside try_new, before Vael
                 // can install the usual terminating callback. V8 only gives
@@ -3644,7 +3668,6 @@ impl Runtime {
                 // Match Runtime::drop: construction may be called from within
                 // another Tokio runtime, where blocking on shutdown can panic.
                 ops.shutdown_background();
-                driver.shutdown_background();
                 return Err(error);
             }
         };
@@ -3669,7 +3692,7 @@ impl Runtime {
             remote,
             redactions,
             loader,
-            driver: Some(driver),
+            driver: None,
             ops: Some(ops),
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination: host_config.worker_termination.clone(),
@@ -3869,10 +3892,32 @@ impl Runtime {
                     )
                     .map_err(|error| Error::Core(error.into()))?;
                 }
+                // Snapshot builtins are equivalent only to the genuine
+                // production shim (same rule as the console installer
+                // above): a caller-supplied builtins script must run
+                // verbatim, with the baked function deleted explicitly.
+                let use_snapshot_builtins =
+                    use_startup_snapshot && AsRef::<str>::as_ref(&builtins) == vael_shim();
+                if use_startup_snapshot && !use_snapshot_builtins {
+                    js.execute_script(
+                        "<vaeljs:builtins-snapshot-cleanup>",
+                        deno_core::ModuleCodeString::from_static(
+                            "delete globalThis.__vaelSnapBuiltinsFn;",
+                        ),
+                    )
+                    .map_err(|error| Error::Core(error.into()))?;
+                }
                 js.execute_script("<vaeljs:console>", console_code)
                     .map_err(|error| Error::Core(error.into()))?;
                 publish_promise_hooks_carrier(js, &promise_hooks_carrier)?;
-                let builtins_result = js.execute_script("<vaeljs:builtins>", builtins);
+                let builtins_result = if use_snapshot_builtins {
+                    js.execute_script(
+                        "<vaeljs:builtins>",
+                        deno_core::ModuleCodeString::from_static(SNAPSHOT_BUILTINS_SCRIPT),
+                    )
+                } else {
+                    js.execute_script("<vaeljs:builtins>", builtins)
+                };
                 clear_promise_hooks_carrier(js);
                 builtins_result.map_err(|error| Error::Core(error.into()))?;
                 Ok(())
@@ -4873,7 +4918,13 @@ impl Drop for Runtime {
     /// connections) that spawn cleanup work on drop see a live Tokio context.
     fn drop(&mut self) {
         {
-            let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
+            // W3-1: runtimes share the ops runtime as their driver; when
+            // no separate driver exists, enter the ops handle so drop
+            // cleanup still sees a live Tokio context.
+            let _guard = match self.driver.as_ref() {
+                Some(driver) => Some(driver.handle().enter()),
+                None => self.ops.as_ref().map(|ops| ops.handle().enter()),
+            };
             self.callbacks.callbacks.borrow_mut().clear();
             if let Some(js) = self.js.as_mut() {
                 #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]

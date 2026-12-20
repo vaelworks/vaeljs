@@ -226,7 +226,10 @@
     const dateGetUTCFullYear = fnCallBind(Date.prototype.getUTCFullYear);
 
     const abByteLengthOf = fnCallBind(getOwnPropertyDescriptor(arrayBufferProto, "byteLength").get);
-    const sabByteLengthOf = typeof SharedArrayBuffer === "function"
+    // `let`: the W3-1 snapshot prebuild runs in a realm without a
+    // `SharedArrayBuffer` global, so this stays null until
+    // `rebindProcessInfo` (events.js) captures it at Phase-B bind.
+    let sabByteLengthOf = typeof SharedArrayBuffer === "function"
         ? fnCallBind(getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get)
         : null;
     const stringIndexOf = fnCallBind(String.prototype.indexOf);

@@ -228,7 +228,7 @@
             }
         }
 
-        return {
+        const __platformResult = {
             encoding,
             url,
             getSearchParamsEntries,
@@ -247,4 +247,12 @@
                 return web;
             },
         };
+        // Snapshot restore hook: the build-time realm has no
+        // `SharedArrayBuffer` global, so `sabByteLengthOf` may still
+        // be null for a prebuilt platform; the Phase-B binder calls
+        // this (non-enumerable) to capture it in the real realm.
+        objectDefineProperty(__platformResult, "__vaelCaptureSabByteLengthOf", {
+            __proto__: null, value: captureSabByteLengthOf, writable: false, enumerable: false, configurable: true,
+        });
+        return __platformResult;
     }
