@@ -633,7 +633,7 @@ test("NCP-19 unref()ed child survives parent exit", async () => {
     const { file: parent2 } = tempScript("parent2.mjs", `
         import { spawn } from "node:child_process";
         import process from "node:process";
-        const child = spawn(process.execPath, [${JSON.stringify(sleeper)}], {
+        const child = spawn(process.execPath, ["--allow-all", ${JSON.stringify(sleeper)}], {
             stdio: "ignore",
             env: { ...process.env, VAEL_5B2_MARKER: ${JSON.stringify(marker)} },
         });
@@ -648,7 +648,7 @@ test("NCP-19 unref()ed child survives parent exit", async () => {
     // bound, while <1200ms stays strictly below 1600ms so a parent that
     // waited for the child still fails.
     const parentStarted = Date.now();
-    const res = spawnSync(process.execPath, [parent2], { encoding: "utf8", timeout: 15000 });
+    const res = spawnSync(process.execPath, ["--allow-all", parent2], { encoding: "utf8", timeout: 15000 });
     const parentElapsed = Date.now() - parentStarted;
     assert.strictEqual(res.status, 0, `parent failed: ${res.error || res.stderr}`);
     assert.ok(parentElapsed < 1200, `parent waited ${parentElapsed}ms for the unref()ed child (sleeps 1600ms)`);
@@ -920,14 +920,14 @@ test("R3-H1 unref()+kill() at parent exit kills the child (marker never written)
     const { file: parent3 } = tempScript("parent3.mjs", `
         import { spawn } from "node:child_process";
         import process from "node:process";
-        const child = spawn(process.execPath, [${JSON.stringify(sleeper)}], {
+        const child = spawn(process.execPath, ["--allow-all", ${JSON.stringify(sleeper)}], {
             stdio: "ignore",
             env: { ...process.env, VAEL_5B2_MARKER: ${JSON.stringify(marker)} },
         });
         child.unref();
         child.kill();
     `);
-    const res = spawnSync(process.execPath, [parent3], { encoding: "utf8", timeout: 15000 });
+    const res = spawnSync(process.execPath, ["--allow-all", parent3], { encoding: "utf8", timeout: 15000 });
     assert.strictEqual(res.status, 0, `parent failed: ${res.error || res.stderr}`);
     // The unref'd+kill()ed child must NOT survive to write the marker
     // at 800ms — teardown kills it (`unref && !killed` is the only
@@ -1105,7 +1105,7 @@ test("R6 poisoned Array.prototype[Symbol.iterator] cannot wedge post-exit child 
     let child;
     const originalIterator = Array.prototype[Symbol.iterator];
     try {
-        child = spawn(process.execPath, [file, releaseFile], { stdio: ["pipe", "pipe", "pipe"] });
+        child = spawn(process.execPath, ["--allow-all", file, releaseFile], { stdio: ["pipe", "pipe", "pipe"] });
         // Restore on a microtask queued from the 'exit' listener:
         // microtasks run only after the synchronous exit stack
         // unwinds, so the poison is STILL installed when the

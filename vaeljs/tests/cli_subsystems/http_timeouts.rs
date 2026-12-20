@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn read_response_allowing_peer_reset(stream: &mut TcpStream) -> String {
     let mut buf = Vec::new();
@@ -57,7 +57,7 @@ fn spawn_test_server(
     fs::write(&entry, js).expect("write test server script");
 
     let handle = std::thread::spawn(move || {
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file(&entry).expect("test server run_file");
     });
 

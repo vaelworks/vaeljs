@@ -32,10 +32,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "remote")]
+use vaeljs_lite_core::RemoteOptions;
 use vaeljs_lite_core::permissions::{
     PermissionEngine, PermissionPolicy, parse_cli_permission_flag,
 };
-use vaeljs_lite_core::{RemoteOptions, Runtime, RuntimeOptions};
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn scoped_engine(flags: &[String]) -> PermissionEngine {
     let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -67,6 +69,7 @@ fn flags(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
+#[allow(dead_code)]
 fn wait_until(timeout: Duration, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -139,6 +142,7 @@ impl CountingEcho {
         self.hits.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     fn port(&self) -> u16 {
         self.addr.port()
     }

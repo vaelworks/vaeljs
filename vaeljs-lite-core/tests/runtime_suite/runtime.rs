@@ -2,6 +2,7 @@
 
 use std::fs;
 
+#[allow(unused_imports)]
 use vaeljs_lite_core::{Error, Runtime, RuntimeOptions};
 
 fn write(dir: &tempfile::TempDir, name: &str, source: &str) -> std::path::PathBuf {

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 function startMockS3() {
     const script = fileURLToPath(new URL("./fixtures/s3-mock-server.mjs", import.meta.url));
-    const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, ["--allow-all", script], { stdio: ["ignore", "pipe", "pipe"] });
     return new Promise((resolve, reject) => {
         let buffer = "";
         child.stdout.on("data", (chunk) => {

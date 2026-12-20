@@ -1049,7 +1049,7 @@ test("poisoned prototypes before first vael:exec import do not break the facade"
                 'console.log("PY_OK:" + execMod.cmd("echo py-ok").outputSync().text().trim());',
             ].join("\n") + "\n",
         );
-        const res = spawnSync(process.execPath, [file], { encoding: "utf8", timeout: 60000 });
+        const res = spawnSync(process.execPath, ["--allow-all", file], { encoding: "utf8", timeout: 60000 });
         const stdout = String(res.stdout ?? "");
         assert.ok(
             stdout.includes("POISON_OK:poison-ok"),

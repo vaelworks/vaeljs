@@ -97,7 +97,7 @@ function tempRoot(label) {
 }
 
 function runChild(args, label) {
-    const result = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 120000 });
+    const result = spawnSync(process.execPath, ["--allow-all", ...args], { encoding: "utf8", timeout: 120000 });
     nodeAssertStrict.equal(
         result.status,
         0,
@@ -1240,7 +1240,7 @@ console.log("hello:" + req("./addon.node").hello());
         );
         const result = spawnSync(
             process.execPath,
-            ["--allow-native", "--local-cjs-root", ".", pathSync.join(root, "entry.mjs")],
+            ["--allow-all", "--allow-native", "--local-cjs-root", ".", pathSync.join(root, "entry.mjs")],
             { encoding: "utf8", timeout: 120000, cwd: root },
         );
         nodeAssertStrict.equal(

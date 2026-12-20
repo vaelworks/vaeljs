@@ -3199,7 +3199,7 @@ console.log("agent unsupported");
     .replace("__HOST_KEY__", &ssh_bytes(&fixture.host_key));
     let file = project.write("ssh-agent-unsupported.js", &script);
 
-    let output = run_file_with_timeout(&file, Duration::from_secs(30));
+    let output = run_file_with_timeout_allow_all(&file, Duration::from_secs(30));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "agent unsupported\n");
     let finished = fixture.finish();

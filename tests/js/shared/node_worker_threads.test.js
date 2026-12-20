@@ -227,7 +227,7 @@ function eventOnce(emitter, event) {
 // timeout turns a stuck child into a test failure instead of a hang.
 function runChildScript(source) {
     return new Promise((resolve, reject) => {
-        execFile(process.execPath, ["-e", source], { timeout: 15000 }, (error, stdout, stderr) => {
+        execFile(process.execPath, ["--allow-all", "-e", source], { timeout: 15000 }, (error, stdout, stderr) => {
             if (error) {
                 reject(new Error(`child script failed: ${error.message} ${String(stderr)}`));
                 return;
@@ -239,7 +239,7 @@ function runChildScript(source) {
 
 function runChildOutcome(source) {
     return new Promise((resolve) => {
-        execFile(process.execPath, ["-e", source], { timeout: 15000 }, (error, stdout, stderr) => {
+        execFile(process.execPath, ["--allow-all", "-e", source], { timeout: 15000 }, (error, stdout, stderr) => {
             const status = error
                 ? (typeof error.code === "number" ? error.code : 1)
                 : 0;
@@ -628,7 +628,7 @@ process.stdout.write(JSON.stringify({
     const workerSource = `import process from "node:process";
 import { spawnSync } from "node:child_process";
 import { parentPort } from "node:worker_threads";
-const implicit = spawnSync(process.execPath, ["-e", ${JSON.stringify(childSource)}], { encoding: "utf8" });
+const implicit = spawnSync(process.execPath, ["--allow-all", "-e", ${JSON.stringify(childSource)}], { encoding: "utf8" });
 let explicitRejected = false;
 let explicitMessage = "";
 try {
@@ -713,7 +713,7 @@ function runImplicit() {
             settled = true;
             resolve(result);
         };
-        const child = spawn(process.execPath, ["-e", childSource], { stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn(process.execPath, ["--allow-all", "-e", childSource], { stdio: ["ignore", "pipe", "pipe"] });
         let stdout = "";
         let stderr = "";
         child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
@@ -815,7 +815,7 @@ workerTest("worker vael:os/env is isolated from the subprocess OS environment", 
     const result = await new Promise((resolve, reject) => {
         execFile(
             process.execPath,
-            ["-e", childSource],
+            ["--allow-all", "-e", childSource],
             {
                 timeout: 20000,
                 env: { ...process.env, VAEL_OS_HOST_SENTINEL: "host-secret-99" },

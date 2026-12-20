@@ -2439,7 +2439,7 @@ test("R4-02: util.setTraceSigInt(true) fails cleanly inside a Worker without ins
         "console.log('RESULT:' + JSON.stringify(message));",
         "await worker.terminate();",
     ].join("\n");
-    const result = spawnSync(processModule.execPath, ["-e", childScript], { encoding: "utf8", timeout: 15000 });
+    const result = spawnSync(processModule.execPath, ["--allow-all", "-e", childScript], { encoding: "utf8", timeout: 15000 });
     assert.strictEqual(result.status, 0, String(result.stderr || "") + String(result.stdout || ""));
     const line = String(result.stdout).split("\n").find((entry) => entry.startsWith("RESULT:"));
     assert.ok(line, String(result.stdout));

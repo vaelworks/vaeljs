@@ -66,7 +66,7 @@ exit(0);
     delete process.env[bar];
     try {
         const code = await new Promise((resolve, reject) => {
-            const child = spawn(process.execPath, [file], { stdio: "ignore" });
+            const child = spawn(process.execPath, ["--allow-all", file], { stdio: "ignore" });
             child.on("error", reject);
             child.on("exit", resolve);
         });
@@ -114,7 +114,7 @@ exit(0);
     );
     try {
         const code = await new Promise((resolve, reject) => {
-            const child = spawn(process.execPath, [file], {
+            const child = spawn(process.execPath, ["--allow-all", file], {
                 stdio: "ignore",
                 env,
             });

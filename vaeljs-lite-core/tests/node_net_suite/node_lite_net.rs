@@ -328,6 +328,7 @@ let peer;
 const server = tls.createServer({cert, key}, socket => {
     strictEqual(socket.authorized, false);
     peer = socket;
+    socket.on("error", () => {});
     socket.end("upgraded");
 });
 await once(server.listen(0, "127.0.0.1"), "listening");
@@ -336,7 +337,9 @@ let accepts = 0;
 const forwarded = new Set();
 const proxy = net.createServer(inbound => {
     accepts++;
+    inbound.on("error", () => {});
     const outbound = net.connect(port, "127.0.0.1");
+    outbound.on("error", () => {});
     forwarded.add(inbound);
     forwarded.add(outbound);
     inbound.pipe(outbound).pipe(inbound);
@@ -344,9 +347,11 @@ const proxy = net.createServer(inbound => {
 await once(proxy.listen(0, "127.0.0.1"), "listening");
 const proxyPort = proxy.address().port;
 const base = net.connect(proxyPort, "127.0.0.1").unref();
+base.on("error", () => {});
 strictEqual(base.connecting, true);
 let identity;
 const socket = tls.connect({socket: base, port: proxyPort, ca: cert, checkServerIdentity(name) { identity = name; }});
+socket.on("error", () => {});
 socket.unref().ref();
 const body = once(socket, "data");
 await once(socket, "secureConnect");
@@ -363,11 +368,13 @@ await new Promise(resolve => server.close(resolve));
 // when the base read loop is already parked — must succeed by transferring
 // ownership of the socket halves, not fail with EBUSY.
 let busyPeer;
-const tlsServer2 = tls.createServer({cert, key}, s => { busyPeer = s; s.end("upgraded2"); });
+const tlsServer2 = tls.createServer({cert, key}, s => { busyPeer = s; s.on("error", () => {}); s.end("upgraded2"); });
 await once(tlsServer2.listen(0, "127.0.0.1"), "listening");
 const busy = net.connect(tlsServer2.address().port, "127.0.0.1");
+busy.on("error", () => {});
 await once(busy, "connect"); // the base read was started after emitting connect
 const upgraded = tls.connect({socket: busy, ca: cert});
+upgraded.on("error", () => {});
 const upgradedBody = once(upgraded, "data");
 await once(upgraded, "secureConnect");
 strictEqual((await upgradedBody)[0].toString(), "upgraded2");

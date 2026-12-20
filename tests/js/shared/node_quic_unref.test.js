@@ -19,7 +19,7 @@ const ca = [readTextFileSync(fixtureRoot + "ca.pem")];
 
 test("node:quic unref fixture exits on its own under the test glob", async () => {
     const exited = new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [fixturePath], {
+        const child = spawn(process.execPath, ["--allow-all", fixturePath], {
             stdio: ["ignore", "pipe", "pipe"],
         });
         let stdout = "";

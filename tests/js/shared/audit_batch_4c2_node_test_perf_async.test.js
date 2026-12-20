@@ -50,7 +50,7 @@ function runScript(source, options = {}) {
     try {
         const file = join(dir, "case.mjs");
         writeFileSync(file, source, "utf8");
-        const result = spawnSync(processModule.execPath, [file], {
+        const result = spawnSync(processModule.execPath, ["--allow-all", file], {
             encoding: "utf8",
             timeout: 30000,
             cwd: options.cwd ?? dir,
@@ -467,15 +467,15 @@ test("NTEST-14: snapshot update, match, and mismatch", async () => {
         `;
         writeFileSync(file, make("{ a: 1 }"), "utf8");
         const updateEnv = { ...processModule.env, VAEL_TEST_UPDATE_SNAPSHOTS: "1" };
-        let r = spawnSync(processModule.execPath, [file], { encoding: "utf8", timeout: 30000, env: updateEnv, cwd: dir });
+        let r = spawnSync(processModule.execPath, ["--allow-all", file], { encoding: "utf8", timeout: 30000, env: updateEnv, cwd: dir });
         assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
         assert.ok(existsSync(file + ".snapshot"), "snapshot file written");
 
-        r = spawnSync(processModule.execPath, [file], { encoding: "utf8", timeout: 30000, cwd: dir });
+        r = spawnSync(processModule.execPath, ["--allow-all", file], { encoding: "utf8", timeout: 30000, cwd: dir });
         assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
 
         writeFileSync(file, make("{ a: 2 }"), "utf8");
-        r = spawnSync(processModule.execPath, [file], { encoding: "utf8", timeout: 30000, cwd: dir });
+        r = spawnSync(processModule.execPath, ["--allow-all", file], { encoding: "utf8", timeout: 30000, cwd: dir });
         assert.equal(r.status, 1, (r.stdout ?? "") + (r.stderr ?? ""));
         assert.match((r.stdout ?? "") + (r.stderr ?? ""), /[Ss]napshot mismatch/);
 
@@ -486,7 +486,7 @@ test("NTEST-14: snapshot update, match, and mismatch", async () => {
         // leading-slash stripping beyond the file:// scheme).
         const spacedFile = join(dir, "snap case.mjs");
         writeFileSync(spacedFile, make("{ a: 1 }"), "utf8");
-        r = spawnSync(processModule.execPath, [spacedFile], { encoding: "utf8", timeout: 30000, env: updateEnv, cwd: dir });
+        r = spawnSync(processModule.execPath, ["--allow-all", spacedFile], { encoding: "utf8", timeout: 30000, env: updateEnv, cwd: dir });
         assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
         assert.ok(existsSync(spacedFile + ".snapshot"), "spaced snapshot file written next to the spaced source");
 
@@ -499,7 +499,7 @@ test("NTEST-14: snapshot update, match, and mismatch", async () => {
             }
             console.log("RUN_FILES_OK:" + summary.success + ":" + summary.counts.passed + ":" + summary.counts.failed);
         `, "utf8");
-        r = spawnSync(processModule.execPath, [runnerFile], { encoding: "utf8", timeout: 30000, cwd: dir });
+        r = spawnSync(processModule.execPath, ["--allow-all", runnerFile], { encoding: "utf8", timeout: 30000, cwd: dir });
         assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
         assert.match((r.stdout ?? "") + (r.stderr ?? ""), /RUN_FILES_OK:true:1:0/);
     } finally {

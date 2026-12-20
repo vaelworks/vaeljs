@@ -12,7 +12,7 @@ import path from "node:path";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function runChild(code) {
-    return spawnSync(process.execPath, ["-e", code], { encoding: "utf8", timeout: 8000 });
+    return spawnSync(process.execPath, ["--allow-all", "-e", code], { encoding: "utf8", timeout: 8000 });
 }
 
 // ---------------------------------------------------------------------------
@@ -348,10 +348,10 @@ test("NPROC-01/NPROC-02: process.env and vael:os/env share one store", async () 
         assert.equal(process.env.VAEL_5A2_MARKER, undefined);
         // child_process sees the same scrubbed view.
         process.env.VAEL_5A2_MARKER = "child-marker";
-        const child = spawnSync(process.execPath, ["-e", "import process from \"node:process\"; process.stdout.write(process.env.VAEL_5A2_MARKER ?? 'missing')"], { encoding: "utf8", timeout: 8000 });
+        const child = spawnSync(process.execPath, ["--allow-all", "-e", "import process from \"node:process\"; process.stdout.write(process.env.VAEL_5A2_MARKER ?? 'missing')"], { encoding: "utf8", timeout: 8000 });
         assert.equal(child.stdout, "child-marker");
         delete process.env.VAEL_5A2_MARKER;
-        const child2 = spawnSync(process.execPath, ["-e", "import process from \"node:process\"; process.stdout.write(process.env.VAEL_5A2_MARKER ?? 'missing')"], { encoding: "utf8", timeout: 8000 });
+        const child2 = spawnSync(process.execPath, ["--allow-all", "-e", "import process from \"node:process\"; process.stdout.write(process.env.VAEL_5A2_MARKER ?? 'missing')"], { encoding: "utf8", timeout: 8000 });
         assert.equal(child2.stdout, "missing");
     } finally {
         if (saved === undefined) delete process.env.VAEL_5A2_MARKER;
@@ -381,7 +381,7 @@ test("NPROC-15/NPROC-10: invalid env writes are ignored/truncated and never pois
     process.env.VAEL_5A2_NUL = "a\0b";
     assert.equal(process.env.VAEL_5A2_NUL, "a");
     delete process.env.VAEL_5A2_NUL;
-    const child = spawnSync(process.execPath, ["-e", "import process from \"node:process\"; process.stdout.write('spawned')"], { encoding: "utf8", timeout: 8000 });
+    const child = spawnSync(process.execPath, ["--allow-all", "-e", "import process from \"node:process\"; process.stdout.write('spawned')"], { encoding: "utf8", timeout: 8000 });
     assert.equal(child.status, 0, child.stderr);
     assert.equal(child.stdout, "spawned");
 });
@@ -563,7 +563,7 @@ test("NPROC-18: signal listeners fire and suppress default termination (child)",
             console.log("ready");
             setInterval(() => {}, 1000);
         `);
-        const child = spawn(process.execPath, [file], { stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn(process.execPath, ["--allow-all", file], { stdio: ["ignore", "pipe", "pipe"] });
         let output = "";
         child.stdout.on("data", (chunk) => { output += chunk.toString(); });
         const waitFor = async (needle) => {
@@ -714,7 +714,7 @@ test("NPROC-12: worker exit with a live interval terminates the worker (child)",
             worker.on("exit", (code) => { console.log("worker-exit " + code); process.exit(code === 7 ? 0 : 1); });
             worker.on("error", (e) => { console.log("worker-error " + e.message); process.exit(2); });
         `);
-        const result = spawnSync(process.execPath, [mainFile], { encoding: "utf8", timeout: 8000 });
+        const result = spawnSync(process.execPath, ["--allow-all", mainFile], { encoding: "utf8", timeout: 8000 });
         assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
         assert.ok(result.stdout.includes("worker-exit 7"), result.stdout);
     } finally {
@@ -822,7 +822,7 @@ test("R2-SEC-H2: worker threads reject abort/umask-write/credential changes", ()
             worker.on("message", (m) => console.log(JSON.stringify(m)));
             worker.on("error", (e) => { console.log("worker-error " + e.message); process.exit(2); });
         `);
-        const result = spawnSync(process.execPath, [mainFile], { encoding: "utf8", timeout: 8000 });
+        const result = spawnSync(process.execPath, ["--allow-all", mainFile], { encoding: "utf8", timeout: 8000 });
         assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
         const line = result.stdout.trim().split("\n").find((l) => l.startsWith("{"));
         assert.ok(line, result.stdout);

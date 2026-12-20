@@ -16,9 +16,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::HashMap;
-#[cfg(any(feature = "vael-s3", feature = "vael-otel"))]
+#[cfg(any(feature = "vael-s3", feature = "vael-otel", feature = "vael-redis"))]
 use std::io::BufRead;
-#[cfg(any(feature = "vael-s3", feature = "vael-otel"))]
+#[cfg(any(feature = "vael-s3", feature = "vael-otel", feature = "vael-redis"))]
 use std::io::BufReader;
 use std::io::Read;
 #[cfg(any(feature = "vael-s3", feature = "vael-otel", feature = "vael-redis"))]

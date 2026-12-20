@@ -7236,7 +7236,7 @@ Promise.reject(reason);
 
         let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
         let mut runtime =
-            Runtime::with_options(RuntimeOptions::new().with_stdout(Arc::clone(&stdout)))
+            Runtime::with_options(RuntimeOptions::allow_all().with_stdout(Arc::clone(&stdout)))
                 .expect("runtime");
         runtime
             .run_source(

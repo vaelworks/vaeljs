@@ -97,7 +97,7 @@ test("CJS module.exports is a standard Object.prototype object and resists expor
         fs.writeFileSync(path.join(dir, "entry.mjs"), entry);
         const result = spawnSync(
             process.execPath,
-            ["--local-cjs-root", dir, path.join(dir, "entry.mjs")],
+            ["--allow-all", "--local-cjs-root", dir, path.join(dir, "entry.mjs")],
             { encoding: "utf8", timeout: 60000 },
         );
         assert.equal(result.status, 0, `CJS child failed (${result.status}):\n${result.stdout}\n${result.stderr}`);

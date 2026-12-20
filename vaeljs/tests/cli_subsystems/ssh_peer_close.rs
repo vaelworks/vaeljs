@@ -22,7 +22,7 @@ use neotales_ssh::hostkey::Ed25519Signer;
 use neotales_ssh::session::SessionDecision;
 use neotales_ssh::session::SessionEvent;
 use neotales_ssh::session::SessionRequest;
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 const PASSWORD: &str = "peer-close-password";
 
@@ -176,7 +176,7 @@ console.log("peer-close injected regression ok");
     .replace("__HOST_KEY__", &js_bytes(&fixture.host_key));
     fs::write(&file, source).expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 
     let (attempts, commands) = fixture.finish();
@@ -234,7 +234,7 @@ if (second.name !== "SshError" || second.code !== "VAEL_SSH_CLOSED") {
     .replace("__HOST_KEY__", &js_bytes(&fixture.host_key));
     fs::write(&file, source).expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 
     let (attempts, commands) = fixture.finish();

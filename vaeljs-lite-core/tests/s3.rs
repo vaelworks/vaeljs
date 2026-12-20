@@ -353,6 +353,7 @@ explicit.close();
         ));
     }
 
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
     fn from_env_populated_worker_store() {
         let endpoint = start_mock();

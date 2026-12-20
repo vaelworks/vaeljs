@@ -319,6 +319,7 @@ impl CancellableSocketConnector {
     }
 
     /// Installs the peer-IP slot filled on every successful connect.
+    #[allow(dead_code)]
     pub(crate) fn with_peer_ip_slot(mut self, peer_ip: Option<Arc<Mutex<Option<IpAddr>>>>) -> Self {
         self.peer_ip = peer_ip;
         self

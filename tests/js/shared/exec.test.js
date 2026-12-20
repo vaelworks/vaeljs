@@ -230,7 +230,7 @@ test("execSync and runSync execute binaries, decode Output, and resist shell inj
         const dangerousScript = join(dir, "safe; echo INJECTED.js");
         writeTextFileSync(dangerousScript, 'console.log("SAFE_ARGV_ONLY");\n');
 
-        const safeOut = execSync([VJS_BIN, dangerousScript]).validate();
+        const safeOut = execSync([VJS_BIN, "--allow-all", dangerousScript]).validate();
         assert.strictEquals(safeOut.text().trim(), "SAFE_ARGV_ONLY");
         assert.ok(!safeOut.text().includes("INJECTED"));
 
@@ -248,7 +248,7 @@ test("Output.validate throws CommandError and missing binaries throw NotFoundOnP
             'import process from "node:process";\nconsole.error("stderr-line");\nprocess.exit(7);\n',
         );
 
-        const out = execSync([VJS_BIN, failScript]);
+        const out = execSync([VJS_BIN, "--allow-all", failScript]);
         assert.strictEquals(out.success, false);
         assert.strictEquals(out.code, 7);
         assert.strictEquals(out.errorText().trim(), "stderr-line");
@@ -309,6 +309,7 @@ test("envClear, env, cwd, stdin piping, and timeout work deterministically", () 
             const absBin = realpathSync(whichSync(VJS_BIN));
             assert.ok(typeof absBin === "string" && absBin.length > 0);
             const out = cmd(absBin)
+                .arg("--allow-all")
                 .arg(envScript)
                 .cwd(workDir)
                 .envClear()
@@ -339,7 +340,7 @@ test("envClear, env, cwd, stdin piping, and timeout work deterministically", () 
         const slowScript = join(dir, "slow.js");
         writeTextFileSync(slowScript, "const end = Date.now() + 5000;\nwhile (Date.now() < end) {}\n");
 
-        const timedOut = execSync([VJS_BIN, slowScript], { timeout: 100, killGrace: 50 });
+        const timedOut = execSync([VJS_BIN, "--allow-all", slowScript], { timeout: 100, killGrace: 50 });
         assert.strictEquals(timedOut.timedOut, true);
         assert.strictEquals(timedOut.success, false);
         assert.throws(() => timedOut.validate(), CommandError);

@@ -776,7 +776,7 @@ test("NREPL-21 breakEvalOnSigint interrupts a looping line (subprocess)", async 
             "process.exit(0);",
             "",
         ].join("\n"));
-        const child = spawn(process.execPath, [childPath], {
+        const child = spawn(process.execPath, ["--allow-all", childPath], {
             stdio: ["ignore", "pipe", "pipe"],
         });
         let out = "";
