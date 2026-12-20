@@ -250,8 +250,15 @@
         function httpCopyOwnIntoNull(target, source) {
             if (source && typeof source === "object") {
                 const keys = objectKeys(source);
+                // Every caller passes an `Object.create(null)` target: plain
+                // assignment cannot reach a setter/`__proto__` on any
+                // prototype chain (there is none), so it is pollution-safe
+                // and far cheaper than fresh-descriptor defineProperty.
+                // Fall back to defineDataProp for any other target shape.
+                const plain = getPrototypeOf(target) === null;
                 for (let i = 0; i < keys.length; i++) {
-                    defineDataProp(target, keys[i], source[keys[i]]);
+                    if (plain) target[keys[i]] = source[keys[i]];
+                    else defineDataProp(target, keys[i], source[keys[i]]);
                 }
             }
             return target;
@@ -259,7 +266,13 @@
 
         function httpConnectionHasToken(value, token) {
             if (value === undefined || value === null) return false;
-            const parts = httpSplit(stringCoerce(value), ",");
+            const text = stringCoerce(value);
+            // Fast path: the overwhelmingly common Connection value is a
+            // single token ("close" / "keep-alive"); avoid splitting.
+            if (stringIndexOf(text, ",") === -1) {
+                return stringToLowerCase(httpTrimOws(text)) === token;
+            }
+            const parts = httpSplit(text, ",");
             for (let i = 0; i < parts.length; i++) {
                 if (stringToLowerCase(httpTrimOws(parts[i])) === token) return true;
             }
@@ -351,17 +364,190 @@
             // HTTP heads are virtually always pure ASCII: encode those
             // directly in JS (byte == char code) and skip the Rust
             // `bufferDecode` crossing + its intermediate allocation on
-            // every request/response. Non-ASCII falls back unchanged.
-            let ascii = true;
-            for (let i = 0; i < text.length; i++) {
-                if (bootStringCharCodeAt(text, i) >= 128) { ascii = false; break; }
-            }
-            if (!ascii) return host.bufferDecode(text, "latin1");
+            // every request/response. Single pass: fill while scanning,
+            // falling back to the exact latin1 encode on any byte >= 0x80.
             const out = new makeUint8Array(text.length);
             for (let i = 0; i < text.length; i++) {
-                out[i] = bootStringCharCodeAt(text, i);
+                const code = bootStringCharCodeAt(text, i);
+                if (code >= 128) return host.bufferDecode(text, "latin1");
+                out[i] = code;
             }
             return out;
+        }
+
+        // Fast latin1 decode of `bytes[start..end)` in pure JS (byte ==
+        // code point U+00xx for every byte, so this is exact latin1
+        // semantics, not ASCII masking). Bounded to short heads; larger
+        // inputs fall back to the host `bufferEncode` crossing unchanged.
+        const HTTP_DECODE_FAST_MAX = 2048;
+        function latin1DecodeFast(bytes, start, end) {
+            const len = end - start;
+            if (len <= 0) return "";
+            if (len > HTTP_DECODE_FAST_MAX) {
+                return host.bufferEncode(uint8ViewSlice(bytes, start, end), "latin1");
+            }
+            // Direct 16-argument `String.fromCharCode` calls joined at the
+            // end: fastest on both engines (single `apply` over the whole
+            // head is markedly slower under QuickJS; per-char concat is
+            // quadratic there).
+            const parts = [];
+            let i = 0;
+            for (; i + 16 <= len; i += 16) {
+                const o = start + i;
+                parts.push(stringFromCharCode(
+                    bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3],
+                    bytes[o + 4], bytes[o + 5], bytes[o + 6], bytes[o + 7],
+                    bytes[o + 8], bytes[o + 9], bytes[o + 10], bytes[o + 11],
+                    bytes[o + 12], bytes[o + 13], bytes[o + 14], bytes[o + 15],
+                ));
+            }
+            if (i < len) {
+                const codes = new Array(len - i);
+                for (let j = 0; j < codes.length; j++) codes[j] = bytes[start + i + j];
+                parts.push(reflectApplyIntrinsic(stringFromCharCode, null, codes));
+            }
+            return httpJoin(parts, "");
+        }
+
+        // Fast string->bytes for short bodies on the response/request hot
+        // path. Exactness: for "utf8" a string whose code units are all
+        // < 0x80 encodes byte-identically in pure JS; for "latin1" code
+        // units <= 0xFF encode identity (`& 0xFF`). Anything else (other
+        // encodings, longer strings, non-ASCII/non-latin1) delegates to
+        // the shared `toBytes` unchanged.
+        function httpBodyBytesFast(text, encoding) {
+            if (typeof text !== "string" || text.length > HTTP_DECODE_FAST_MAX) return null;
+            if (encoding === "utf8" || encoding === "utf-8") {
+                const out = new makeUint8Array(text.length);
+                for (let i = 0; i < text.length; i++) {
+                    const code = bootStringCharCodeAt(text, i);
+                    if (code >= 128) return null;
+                    out[i] = code;
+                }
+                return out;
+            }
+            if (encoding === "latin1" || encoding === "latin-1" || encoding === "binary") {
+                const out = new makeUint8Array(text.length);
+                for (let i = 0; i < text.length; i++) {
+                    const code = bootStringCharCodeAt(text, i);
+                    if (code > 255) return null;
+                    out[i] = code;
+                }
+                return out;
+            }
+            return null;
+        }
+
+        // Allocation-free length probe backing `httpBodyBytesFast`: the
+        // exact byte length, or -1 when the fast path does not apply.
+        function httpBodyFastLength(text, encoding) {
+            if (typeof text !== "string" || text.length > HTTP_DECODE_FAST_MAX) return -1;
+            if (encoding === "utf8" || encoding === "utf-8") {
+                for (let i = 0; i < text.length; i++) {
+                    if (bootStringCharCodeAt(text, i) >= 128) return -1;
+                }
+                return text.length;
+            }
+            if (encoding === "latin1" || encoding === "latin-1" || encoding === "binary") {
+                for (let i = 0; i < text.length; i++) {
+                    if (bootStringCharCodeAt(text, i) > 255) return -1;
+                }
+                return text.length;
+            }
+            return -1;
+        }
+
+        function httpToBytes(chunk, encoding) {
+            if (typeof chunk === "string") {
+                const fast = httpBodyBytesFast(chunk, encoding || "utf8");
+                if (fast !== null) return fast;
+            }
+            return toBytes(chunk, encoding || "utf8");
+        }
+
+        // Coarse sweep timers (W2-3): one unref'd interval per server/agent
+        // replaces per-request/per-socket setTimeout+unref+clearTimeout
+        // churn for timeouts >= 1000 ms. Entries carry a plain numeric
+        // deadline and a `check(now)` that fires once the deadline passes.
+        // Shorter timeouts and one-off timers keep exact setTimeout arming,
+        // preserving sub-second timing precision (and existing tests).
+        // Deadlines use the host monotonic clock (`processHrtimeMs`, falling
+        // back to `processHrtimeNanos`), never wall-clock `Date.now()`:
+        // a system-clock step must not fire every deadline early or stall
+        // them indefinitely. Both host functions are registered by the
+        // core and lite hosts alongside the net transport gated above.
+        // Captured once at init: httpMonotonicNowMs() must never re-read
+        // host properties on every call.
+        const httpHrtimeMsFn = typeof host.processHrtimeMs === "function"
+            ? host.processHrtimeMs
+            : null;
+        const httpHrtimeNanosFn = typeof host.processHrtimeNanos === "function"
+            ? host.processHrtimeNanos
+            : null;
+        const httpReflectApply = typeof reflectApplyIntrinsic === "function"
+            ? reflectApplyIntrinsic
+            : Reflect.apply;
+        function httpMonotonicNowMs() {
+            if (httpHrtimeMsFn !== null) return httpReflectApply(httpHrtimeMsFn, host, []);
+            return httpNumberCoerce(httpReflectApply(httpHrtimeNanosFn, host, [])) / 1e6;
+        }
+        const httpSweepStates = new makeWeakMap();
+        function httpSweepIntervalFor(ms) {
+            return ms >= 2000 ? 500 : 250;
+        }
+        function httpSweepEnsureTimer(state, intervalMs) {
+            if (timersMod === null || typeof timersMod.setInterval !== "function") return false;
+            if (state.timer !== null && intervalMs >= state.intervalMs) return true;
+            if (state.timer !== null) timersMod.clearInterval(state.timer);
+            state.intervalMs = intervalMs;
+            state.timer = timersMod.setInterval(() => {
+                const now = httpMonotonicNowMs();
+                const snapshot = httpArraySliceIntrinsic(state.entries);
+                for (let i = 0; i < snapshot.length; i++) snapshot[i].check(now);
+                if (state.entries.length === 0 && state.timer !== null) {
+                    timersMod.clearInterval(state.timer);
+                    state.timer = null;
+                    state.intervalMs = 0;
+                }
+            }, intervalMs);
+            if (state.timer && typeof state.timer.unref === "function") state.timer.unref();
+            return true;
+        }
+        function httpSweepRegister(owner, entry, intervalMs) {
+            let state = weakMapGet(httpSweepStates, owner);
+            if (state === undefined || state === null) {
+                state = { timer: null, intervalMs: 0, entries: [] };
+                weakMapSet(httpSweepStates, owner, state);
+            }
+            let present = false;
+            for (let i = 0; i < state.entries.length; i++) {
+                if (state.entries[i] === entry) { present = true; break; }
+            }
+            if (!present) state.entries.push(entry);
+            return httpSweepEnsureTimer(state, intervalMs);
+        }
+        function httpSweepUnregister(owner, entry) {
+            const state = weakMapGet(httpSweepStates, owner);
+            if (state === undefined || state === null) return;
+            for (let i = 0; i < state.entries.length; i++) {
+                if (state.entries[i] === entry) {
+                    state.entries.splice(i, 1);
+                    break;
+                }
+            }
+            if (state.entries.length === 0 && state.timer !== null) {
+                timersMod.clearInterval(state.timer);
+                state.timer = null;
+                state.intervalMs = 0;
+            }
+        }
+        function httpSweepStop(owner) {
+            const state = weakMapGet(httpSweepStates, owner);
+            if (state === undefined || state === null) return;
+            if (state.timer !== null && timersMod !== null) timersMod.clearInterval(state.timer);
+            state.timer = null;
+            state.intervalMs = 0;
+            state.entries.length = 0;
         }
 
         // Strict RFC 9112 chunk-size line parser over raw bytes (the
@@ -873,33 +1059,34 @@
             // texts are pure ASCII, encode them straight into the single
             // output buffer — no `bufferDecode` Rust crossings and no
             // intermediate head/tail Uint8Array copies.
-            let ascii = true;
-            for (let i = 0; i < headText.length && ascii; i++) {
-                if (bootStringCharCodeAt(headText, i) >= 128) ascii = false;
-            }
-            if (ascii && tailText) {
-                for (let i = 0; i < tailText.length && ascii; i++) {
-                    if (bootStringCharCodeAt(tailText, i) >= 128) ascii = false;
-                }
-            }
-            if (ascii) {
+            // Single encoding pass: copy head/body/tail straight into the
+            // output while scanning for non-ASCII; only a non-ASCII head
+            // or tail discards the buffer and takes the exact fallback.
+            {
                 const out = new makeUint8Array(total);
                 let off = 0;
+                let ascii = true;
                 for (let i = 0; i < headText.length; i++) {
-                    out[off] = bootStringCharCodeAt(headText, i);
+                    const code = bootStringCharCodeAt(headText, i);
+                    if (code >= 128) { ascii = false; break; }
+                    out[off] = code;
                     off++;
                 }
-                if (bodyLen > 0) {
-                    typedArraySet(out, bodyBytes, off);
-                    off += bodyLen;
-                }
-                if (tailText) {
-                    for (let i = 0; i < tailText.length; i++) {
-                        out[off] = bootStringCharCodeAt(tailText, i);
-                        off++;
+                if (ascii) {
+                    if (bodyLen > 0) {
+                        typedArraySet(out, bodyBytes, off);
+                        off += bodyLen;
+                    }
+                    if (tailText) {
+                        for (let i = 0; i < tailText.length; i++) {
+                            const code = bootStringCharCodeAt(tailText, i);
+                            if (code >= 128) { ascii = false; break; }
+                            out[off] = code;
+                            off++;
+                        }
                     }
                 }
-                return out;
+                if (ascii) return out;
             }
             const headBytes = host.bufferDecode(headText, "latin1");
             const tailBytes = tailText ? host.bufferDecode(tailText, "latin1") : null;
@@ -943,8 +1130,12 @@
 
                 rawHeaders.push(rawName, rawVal);
                 const lower = stringToLowerCase(rawName);
+                // `headers`/`headersDistinct` are `Object.create(null)`:
+                // plain assignment has no prototype setter chain to reach
+                // (including for a literal "__proto__" header name), so it
+                // is pollution-safe without fresh-descriptor defineProperty.
                 if (!hasOwn(headersDistinct, lower)) {
-                    defineDataProp(headersDistinct, lower, [rawVal]);
+                    headersDistinct[lower] = [rawVal];
                 } else {
                     headersDistinct[lower].push(rawVal);
                 }
@@ -952,12 +1143,12 @@
                     duplicateContentLength = true;
                 }
                 if (lower === "set-cookie") {
-                    if (!hasOwn(headers, lower)) defineDataProp(headers, lower, [rawVal]);
+                    if (!hasOwn(headers, lower)) headers[lower] = [rawVal];
                     else headers[lower].push(rawVal);
                 } else if (hasOwn(headers, lower)) {
-                    defineDataProp(headers, lower, `${headers[lower]}, ${rawVal}`);
+                    headers[lower] = `${headers[lower]}, ${rawVal}`;
                 } else {
-                    defineDataProp(headers, lower, rawVal);
+                    headers[lower] = rawVal;
                 }
             }
             return { headers, rawHeaders, headersDistinct, duplicateContentLength };
@@ -1169,7 +1360,7 @@
                             if (trailerLineBytes.length > 2) {
                                 const trailerBuf = new makeUint8Array(trailerLineBytes.length);
                                 for (let ti = 0; ti < trailerLineBytes.length; ti++) trailerBuf[ti] = trailerLineBytes[ti];
-                                const trailerText = host.bufferEncode(trailerBuf, "latin1");
+                                const trailerText = latin1DecodeFast(trailerBuf, 0, trailerBuf.length);
                                 const splitLines = httpSplit(trailerText, "\r\n");
                                 for (let ti = 0; ti < splitLines.length; ti++) {
                                     if (splitLines[ti].length > 0) trailerLines.push(splitLines[ti]);
@@ -1428,7 +1619,8 @@
                 for (let i = 0; i < entries.length; i++) {
                     const k = entries[i][0];
                     const v = entries[i][1];
-                    defineDataProp(out, k, arrayIsArray(v) ? httpArraySliceIntrinsic(v) : v);
+                    // Null-prototype target: plain assignment is safe.
+                    out[k] = arrayIsArray(v) ? httpArraySliceIntrinsic(v) : v;
                 }
                 return out;
             }
@@ -1455,10 +1647,12 @@
 
             _formatHeadersLines() {
                 const lines = [];
-                const headerEntries = httpMapEntryList(this._headers);
-                for (let hi = 0; hi < headerEntries.length; hi++) {
-                    const lower = headerEntries[hi][0];
-                    const val = headerEntries[hi][1];
+                const iter = httpMapEntries(this._headers);
+                for (;;) {
+                    const step = httpMapIterNext !== null ? httpMapIterNext(iter) : iter.next();
+                    if (step.done) break;
+                    const lower = step.value[0];
+                    const val = step.value[1];
                     const name = httpMapGet(this._headerNames, lower) || lower;
                     validateHeaderNameFn(name);
                     // Revalidate on serialization so mutable header state can
@@ -1473,6 +1667,31 @@
                     }
                 }
                 return lines;
+            }
+
+            // Single-pass head serialization: iterate the header map once,
+            // validating each name/value exactly as `_formatHeadersLines`
+            // does, appending directly into the head string — no entry-list
+            // or lines-array allocation. `head` must end with CRLF; each
+            // header line is appended with its own trailing CRLF.
+            _appendHeadersToHead(head) {
+                const iter = httpMapEntries(this._headers);
+                for (;;) {
+                    const step = httpMapIterNext !== null ? httpMapIterNext(iter) : iter.next();
+                    if (step.done) break;
+                    const lower = step.value[0];
+                    const val = step.value[1];
+                    const name = httpMapGet(this._headerNames, lower) || lower;
+                    validateHeaderNameFn(name);
+                    if (arrayIsArray(val)) {
+                        for (let i = 0; i < val.length; i++) {
+                            head += `${name}: ${stringifyHeaderScalarFn(name, val[i])}\r\n`;
+                        }
+                    } else {
+                        head += `${name}: ${stringifyHeaderScalarFn(name, val)}\r\n`;
+                    }
+                }
+                return head;
             }
 
             flushHeaders() {
@@ -1496,6 +1715,22 @@
                 this._continueSent = false;
                 this.strictContentLength = false;
                 this._strictSent = 0;
+                this._strictPendingLen = -1;
+                this._strictPendingChunk = null;
+                this._strictPendingEnc = null;
+                this._swdCallback = null;
+                this._swdHandler = (err) => {
+                    const cb = this._swdCallback;
+                    this._swdCallback = null;
+                    if (typeof cb !== "function") return;
+                    if (err && this.socket && (this.socket.destroyed
+                        || err.code === "EPIPE" || err.code === "ECONNRESET"
+                        || err.code === "ECONNABORTED" || err.code === "ERR_STREAM_DESTROYED")) {
+                        cb();
+                    } else {
+                        cb(err);
+                    }
+                };
                 this.useChunkedEncodingByDefault = true;
                 this._hasBody = req.method !== "HEAD";
                 // RFC 9112 Connection is a comma-separated token list:
@@ -1613,10 +1848,20 @@
                 if (!numberIsInteger(expected) || expected < 0) return;
                 let length;
                 try {
-                    length = toBytes(chunk, typeof encoding === "string" ? encoding : "utf8").length;
+                    const encKey = typeof encoding === "string" ? encoding : "utf8";
+                    // Type-checked byte length without re-encoding in
+                    // _write (see _strictPendingLen consumption there).
+                    // String chunks on the fast path use the exact ASCII/
+                    // latin1 length; everything else goes through toBytes.
+                    const fastLen = typeof chunk === "string" ? httpBodyFastLength(chunk, encKey) : -1;
+                    if (fastLen >= 0) length = fastLen;
+                    else length = toBytes(chunk, encKey).length;
                 } catch {
                     return;
                 }
+                this._strictPendingLen = length;
+                this._strictPendingChunk = chunk;
+                this._strictPendingEnc = typeof encoding === "string" ? encoding : "utf8";
                 const sent = this._strictSent + length;
                 if (sent > expected) {
                     throw makeNodeError(
@@ -1688,13 +1933,9 @@
                     this.chunkedEncoding = true;
                 }
                 {
-                    const lines = this._formatHeadersLines();
                     let head = `HTTP/1.1 ${statusNum} ${reason}\r\n`;
-                    for (let i = 0; i < lines.length; i++) {
-                        if (i > 0) head += "\r\n";
-                        head += lines[i];
-                    }
-                    return head + "\r\n\r\n";
+                    head = this._appendHeadersToHead(head);
+                    return head + "\r\n";
                 }
             }
 
@@ -1728,6 +1969,14 @@
                 // an unhandled 'error' on the ServerResponse: the socket
                 // layer has already torn the connection down (and the HTTP
                 // parser aborted the request), so drop the failed write.
+                // Reuse the per-instance bound handler when the slot is
+                // free (Writable serializes _write calls, so it normally
+                // is); fall back to a fresh closure if a prior write is
+                // somehow still in flight.
+                if (this._swdCallback === null) {
+                    this._swdCallback = callback;
+                    return this._swdHandler;
+                }
                 return (err) => {
                     if (err && this.socket && (this.socket.destroyed
                         || err.code === "EPIPE" || err.code === "ECONNRESET"
@@ -1739,11 +1988,34 @@
                 };
             }
 
+            _releaseSwd(socketCallback) {
+                if (socketCallback === this._swdHandler) this._swdCallback = null;
+            }
+
             _write(chunk, encoding, callback) {
-                const bytes = toBytes(chunk, encoding || "utf8");
+                const bytes = httpToBytes(chunk, encoding || "utf8");
                 const endChunk = this._endChunkPending;
                 this._endChunkPending = false;
-                if (this._hasBody && bytes.length > 0) this._checkStrictLength(bytes.length);
+                if (this._hasBody && bytes.length > 0) {
+                    // Consume the strict-length preflight computed by
+                    // write()/end() for this exact chunk instead of
+                    // re-deriving it (equal primitive strings have equal
+                    // byte lengths, so the identity check is sound).
+                    if (this._strictPendingLen >= 0
+                        && this._strictPendingChunk === chunk
+                        && this._strictPendingEnc === (encoding || "utf8")
+                        && this._strictPendingLen === bytes.length) {
+                        this._strictSent += bytes.length;
+                        this._strictPendingLen = -1;
+                        this._strictPendingChunk = null;
+                        this._strictPendingEnc = null;
+                    } else {
+                        this._strictPendingLen = -1;
+                        this._strictPendingChunk = null;
+                        this._strictPendingEnc = null;
+                        this._checkStrictLength(bytes.length);
+                    }
+                }
                 const socketCallback = this._onSocketWriteDone(callback);
                 if (!this.headersSent) {
                     const head = this._computeHead(endChunk ? bytes.length : undefined);
@@ -1762,10 +2034,12 @@
                             }
                             return;
                         }
+                        this._releaseSwd(socketCallback);
                         callback();
                         return;
                     }
                     if (!this.socket || this.socket.destroyed || !this.socket.writable) {
+                        this._releaseSwd(socketCallback);
                         if (this.socket && this.socket.destroyed) callback();
                         else callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket is destroyed"));
                         return;
@@ -1793,10 +2067,12 @@
                     return;
                 }
                 if (!this._hasBody || bytes.length === 0) {
+                    this._releaseSwd(socketCallback);
                     callback();
                     return;
                 }
                 if (!this.socket || this.socket.destroyed) {
+                    this._releaseSwd(socketCallback);
                     if (this.socket && this.socket.destroyed) callback();
                     else callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket is destroyed"));
                     return;
@@ -2139,6 +2415,7 @@
                     if (this.freeSockets[name].length < this.maxFreeSockets) {
                         const list = this.freeSockets[name];
                         let idleTimer = null;
+                        let idleEntry = null;
                         const evict = () => {
                             this._detachIdleListeners(socket);
                             const idx = list.indexOf(socket);
@@ -2160,11 +2437,38 @@
                                 timersMod.clearTimeout(idleTimer);
                                 idleTimer = null;
                             }
+                            if (idleEntry !== null) {
+                                const entry = idleEntry;
+                                idleEntry = null;
+                                entry.deadline = 0;
+                                httpSweepUnregister(this, entry);
+                            }
                         });
                         list.push(socket);
                         if (this.timeout !== undefined && this.timeout > 0 && timersMod !== null) {
-                            idleTimer = timersMod.setTimeout(evict, this.timeout);
-                            if (idleTimer && typeof idleTimer.unref === "function") idleTimer.unref();
+                            const timeoutMs = httpNumberCoerce(this.timeout);
+                            if (timeoutMs >= 1000) {
+                                // Coarse per-agent sweep instead of a
+                                // per-socket timer (see httpSweepRegister).
+                                const entry = {
+                                    deadline: httpMonotonicNowMs() + timeoutMs,
+                                    check(now) {
+                                        if (entry.deadline !== 0 && now >= entry.deadline) {
+                                            entry.deadline = 0;
+                                            evict();
+                                        }
+                                    },
+                                };
+                                idleEntry = entry;
+                                if (!httpSweepRegister(this, entry, httpSweepIntervalFor(timeoutMs))) {
+                                    idleEntry = null;
+                                    idleTimer = timersMod.setTimeout(evict, this.timeout);
+                                    if (idleTimer && typeof idleTimer.unref === "function") idleTimer.unref();
+                                }
+                            } else {
+                                idleTimer = timersMod.setTimeout(evict, this.timeout);
+                                if (idleTimer && typeof idleTimer.unref === "function") idleTimer.unref();
+                            }
                         }
                         this._enforceMaxFreeTotal();
                         this._processQueues();
@@ -2179,6 +2483,7 @@
             }
 
             destroy() {
+                httpSweepStop(this);
                 const queues = this._queues;
                 this._queues = objectCreate(null);
                 this.requests = objectCreate(null);
@@ -2680,7 +2985,7 @@
                             const joined = header.join();
                             const termEnd = header.end;
                             header.reset();
-                            const headText = host.bufferEncode(uint8ViewSlice(joined, 0, termEnd - 3), "latin1");
+                            const headText = latin1DecodeFast(joined, 0, termEnd - 3);
                             const lines = httpSplit(headText, "\r\n");
                             const statusLine = lines.length > 0 ? lines[0] : "";
                             const headerLines = httpArraySliceIntrinsic(lines, 1);
@@ -2908,14 +3213,8 @@
                     this.chunkedEncoding = true;
                 }
                 let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
-                {
-                    const lines = this._formatHeadersLines();
-                    for (let i = 0; i < lines.length; i++) {
-                        if (i > 0) head += "\r\n";
-                        head += lines[i];
-                    }
-                }
-                head += "\r\n\r\n";
+                head = this._appendHeadersToHead(head);
+                head += "\r\n";
                 this.headersSent = true;
                 return head;
             }
@@ -2943,7 +3242,7 @@
             }
 
             _writeNow(chunk, encoding, callback) {
-                const bytes = toBytes(chunk, encoding || "utf8");
+                const bytes = httpToBytes(chunk, encoding || "utf8");
                 const endChunk = this._endChunkPending;
                 this._endChunkPending = false;
                 if (!this.headersSent) {
@@ -3158,28 +3457,110 @@
             let parserStopped = false;
             let sawRequest = false;
             let requestBodyComplete = false;
-            let headerTimer = null;
-            let requestTimer = null;
-            let keepAliveTimer = null;
+            // Per-connection timer slots (W2-3): exact setTimeout handles
+            // for timeouts < 1000 ms, plain numeric sweep deadlines for
+            // timeouts >= 1000 ms (checked by the one per-server interval
+            // from httpSweepRegister instead of per-request timer churn).
+            const headerSlot = { exact: null, deadline: 0, fire: null };
+            const requestSlot = { exact: null, deadline: 0, fire: null };
+            const keepAliveSlot = { exact: null, deadline: 0, fire: null };
             let requestsServed = 0;
             let clientErrorEmitted = false;
-
-            function clearHttpTimer(timer) {
-                if (timer !== null && timersMod !== null) timersMod.clearTimeout(timer);
-                return null;
-            }
-
-            function clearConnTimers() {
-                headerTimer = clearHttpTimer(headerTimer);
-                requestTimer = clearHttpTimer(requestTimer);
-                keepAliveTimer = clearHttpTimer(keepAliveTimer);
-            }
 
             function armHttpTimer(callback, ms) {
                 if (timersMod === null || !(ms > 0)) return null;
                 const timer = timersMod.setTimeout(callback, ms);
                 if (timer && typeof timer.unref === "function") timer.unref();
                 return timer;
+            }
+
+            const sweepEntry = {
+                registered: false,
+                check(now) {
+                    if (headerSlot.deadline !== 0 && now >= headerSlot.deadline) {
+                        const fire = headerSlot.fire;
+                        slotClear(headerSlot);
+                        if (fire !== null) fire();
+                    }
+                    if (requestSlot.deadline !== 0 && now >= requestSlot.deadline
+                        && !parserStopped && !socket.destroyed) {
+                        const fire = requestSlot.fire;
+                        slotClear(requestSlot);
+                        if (fire !== null) fire();
+                    }
+                    if (keepAliveSlot.deadline !== 0 && now >= keepAliveSlot.deadline
+                        && !parserStopped && !socket.destroyed) {
+                        const fire = keepAliveSlot.fire;
+                        slotClear(keepAliveSlot);
+                        if (fire !== null) fire();
+                    }
+                    maybeUnregisterSweep();
+                },
+            };
+
+            function maybeUnregisterSweep() {
+                if (sweepEntry.registered
+                    && headerSlot.deadline === 0
+                    && requestSlot.deadline === 0
+                    && keepAliveSlot.deadline === 0) {
+                    sweepEntry.registered = false;
+                    httpSweepUnregister(server, sweepEntry);
+                }
+            }
+
+            function slotClear(slot) {
+                if (slot.exact !== null && timersMod !== null) timersMod.clearTimeout(slot.exact);
+                slot.exact = null;
+                slot.deadline = 0;
+                slot.fire = null;
+            }
+
+            function slotArmed(slot) {
+                return slot.exact !== null || slot.deadline !== 0;
+            }
+
+            function slotArm(slot, ms, fire) {
+                // Coerce first: timeouts arrive as `this.timeout` /
+                // server option values that callers may set as strings
+                // ('1000'); `deadline + ms` on a string would concatenate
+                // instead of adding.
+                const timeoutMs = httpNumberCoerce(ms);
+                if (timersMod === null || !(timeoutMs > 0)) return;
+                slotClear(slot);
+                if (timeoutMs >= 1000) {
+                    slot.deadline = httpMonotonicNowMs() + timeoutMs;
+                    slot.fire = fire;
+                    if (!sweepEntry.registered) {
+                        sweepEntry.registered = true;
+                        if (!httpSweepRegister(server, sweepEntry, httpSweepIntervalFor(timeoutMs))) {
+                            slot.deadline = 0;
+                            slot.fire = null;
+                            slot.exact = armHttpTimer(() => {
+                                slot.exact = null;
+                                fire();
+                            }, timeoutMs);
+                        }
+                    } else if (!httpSweepRegister(server, sweepEntry, httpSweepIntervalFor(timeoutMs))) {
+                        slot.deadline = 0;
+                        slot.fire = null;
+                        slot.exact = armHttpTimer(() => {
+                            slot.exact = null;
+                            fire();
+                        }, timeoutMs);
+                    }
+                    return;
+                }
+                slot.exact = armHttpTimer(() => {
+                    slot.exact = null;
+                    fire();
+                }, timeoutMs);
+            }
+
+            function clearConnTimers() {
+                slotClear(headerSlot);
+                slotClear(requestSlot);
+                slotClear(keepAliveSlot);
+                maybeUnregisterSweep();
             }
 
             function refreshConnectionTimers() {
@@ -3202,15 +3583,15 @@
                     // including when the handler already sent response
                     // headers (e.g. writeHead + streaming upload) — never
                     // response generation after the body has arrived.
-                    headerTimer = clearHttpTimer(headerTimer);
-                    keepAliveTimer = clearHttpTimer(keepAliveTimer);
+                    slotClear(headerSlot);
+                    slotClear(keepAliveSlot);
                     socket._httpIdle = false;
-                    if (requestTimer === null) {
-                        requestTimer = armHttpTimer(() => {
-                            requestTimer = null;
+                    if (!slotArmed(requestSlot)) {
+                        slotArm(requestSlot, server.requestTimeout, () => {
                             sendBadRequest(408, "Request Timeout");
-                        }, server.requestTimeout);
+                        });
                     }
+                    maybeUnregisterSweep();
                     return;
                 }
                 if (activeReq !== null || activeRes !== null) {
@@ -3224,36 +3605,34 @@
                 socket._httpIdle = awaitingHeaders && header.length === 0;
                 if (awaitingHeaders) {
                     if (sawRequest && header.length === 0) {
-                        requestTimer = clearHttpTimer(requestTimer);
-                        headerTimer = clearHttpTimer(headerTimer);
-                        if (keepAliveTimer === null) {
-                            keepAliveTimer = armHttpTimer(() => {
-                                keepAliveTimer = null;
+                        slotClear(requestSlot);
+                        slotClear(headerSlot);
+                        if (!slotArmed(keepAliveSlot)) {
+                            slotArm(keepAliveSlot, server.keepAliveTimeout, () => {
                                 if (!socket.destroyed) socket.destroy();
-                            }, server.keepAliveTimeout);
+                            });
                         }
                     } else {
-                        keepAliveTimer = clearHttpTimer(keepAliveTimer);
-                        if (headerTimer === null) {
-                            headerTimer = armHttpTimer(() => {
-                                headerTimer = null;
+                        slotClear(keepAliveSlot);
+                        if (!slotArmed(headerSlot)) {
+                            slotArm(headerSlot, server.headersTimeout, () => {
                                 sendBadRequest(408, "Request Timeout");
-                            }, server.headersTimeout);
+                            });
                         }
-                        if (header.length > 0 && requestTimer === null) {
-                            requestTimer = armHttpTimer(() => {
-                                requestTimer = null;
+                        if (header.length > 0 && !slotArmed(requestSlot)) {
+                            slotArm(requestSlot, server.requestTimeout, () => {
                                 sendBadRequest(408, "Request Timeout");
-                            }, server.requestTimeout);
+                            });
                         } else if (header.length === 0) {
-                            requestTimer = clearHttpTimer(requestTimer);
+                            slotClear(requestSlot);
                         }
                     }
                 } else {
-                    headerTimer = clearHttpTimer(headerTimer);
-                    keepAliveTimer = clearHttpTimer(keepAliveTimer);
-                    requestTimer = clearHttpTimer(requestTimer);
+                    slotClear(headerSlot);
+                    slotClear(keepAliveSlot);
+                    slotClear(requestSlot);
                 }
+                maybeUnregisterSweep();
             }
 
             function onServerSocketTimeout() {
@@ -3495,7 +3874,7 @@
                     const joined = header.join();
                     const termEnd = header.end;
                     header.reset();
-                    const headText = host.bufferEncode(uint8ViewSlice(joined, 0, termEnd - 3), "latin1");
+                    const headText = latin1DecodeFast(joined, 0, termEnd - 3);
                     const lines = httpSplit(headText, "\r\n");
                     const reqLine = lines.length > 0 ? lines[0] : "";
                     const headerLines = httpArraySliceIntrinsic(lines, 1);
@@ -3822,6 +4201,15 @@
                 this.on("connection", (socket) => {
                     attachHttpConnection(this, socket);
                 });
+                // Stop the coarse sweep only once the server is fully
+                // closed: net emits "close" when the connection set is
+                // empty, so active connections keep their header/request
+                // deadlines firing while close() drains them. (The sweep
+                // also stops itself when its entry set drains.) A plain
+                // `on` (not `once`) covers listen-after-close cycles.
+                this.on("close", () => {
+                    httpSweepStop(this);
+                });
             }
 
             setTimeout(msecs = 120000, callback) {
@@ -3858,6 +4246,10 @@
             }
 
             close(cb) {
+                // Do not stop the sweep here: connections still draining
+                // need their header/request timeouts to keep firing until
+                // they finish or close. The constructor's "close" listener
+                // stops the sweep once connections are gone.
                 httpSetForEach(this._connections, (socket) => {
                     if (socket._httpIdle) socket.destroy();
                 });
