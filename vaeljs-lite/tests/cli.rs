@@ -2626,7 +2626,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run(&[std::ffi::OsStr::new("--help")]);
     assert!(help.status.success());
     let text = stdout(&help);
-    assert!(text.lines().count() < 55, "{}", text.lines().count());
+    assert!(text.lines().count() < 57, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",
@@ -5553,4 +5553,174 @@ fn non_utf8_permission_env_fails_closed() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn link_and_unlink_local_package_end_to_end() {
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let home_dir = tempfile::tempdir().expect("temp home dir");
+    let pkg_dir = tempfile::tempdir().expect("temp pkg dir");
+    let app_dir = tempfile::tempdir().expect("temp app dir");
+    let pkg = pkg_dir.path();
+    let app = app_dir.path();
+    write(
+        &pkg_dir,
+        "package.json",
+        r#"{"name":"my-local-pkg","version":"1.0.0","type":"module","exports":"./index.js"}"#,
+    );
+    write(&pkg_dir, "index.js", "export const value = 41;\n");
+    write(
+        &app_dir,
+        "vael.jsonc",
+        "{\n  // keep this comment\n  \"name\": \"@app/demo\",\n  \"imports\": {}\n}\n",
+    );
+    write(
+        &app_dir,
+        "main.js",
+        "import { value } from \"my-local-pkg\";\nconsole.log(value);\n",
+    );
+
+    let link_cmd = |dir: &std::path::Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
+        command.env_remove("VAELJS_ALLOW_REMOTE");
+        command.env_remove("VAELJS_NODE_GLOBALS");
+        for name in [
+            "VAELJS_ALLOW_ALL",
+            "VAELJS_DENY_ALL",
+            "VAELJS_ALLOW_FS",
+            "VAELJS_ALLOW_ENV",
+            "VAELJS_ALLOW_NET",
+            "VAELJS_ALLOW_RUN",
+            "VAELJS_ALLOW_FFI",
+            "VAELJS_ALLOW_NATIVE",
+            "VAELJS_ALLOW_SYS",
+            "VAELJS_DENY_FS",
+            "VAELJS_DENY_ENV",
+            "VAELJS_DENY_NET",
+            "VAELJS_DENY_RUN",
+            "VAELJS_DENY_FFI",
+            "VAELJS_DENY_NATIVE",
+            "VAELJS_DENY_SYS",
+            "VAELJS_PERMISSIONS",
+            "VAELJS_POLICY",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .current_dir(dir)
+            .env("XDG_DATA_HOME", data_dir.path())
+            .env("HOME", home_dir.path());
+        command
+    };
+
+    // Register globally from the package directory.
+    let registered = link_cmd(pkg).arg("link").output().expect("spawn link");
+    assert!(registered.status.success(), "{}", stderr(&registered));
+    assert!(stdout(&registered).contains("linked my-local-pkg"));
+    let registry = fs::read_to_string(data_dir.path().join("vaeljs/links.json")).unwrap();
+    assert!(registry.contains("\"my-local-pkg\""), "{registry}");
+
+    // Link into the consumer project and run against the live files.
+    let linked = link_cmd(app)
+        .args(["link", "my-local-pkg"])
+        .output()
+        .expect("spawn link pkg");
+    assert!(linked.status.success(), "{}", stderr(&linked));
+    let manifest = fs::read_to_string(app.join("vael.jsonc")).unwrap();
+    assert!(manifest.contains("// keep this comment"), "{manifest}");
+    assert!(
+        manifest.contains("\"my-local-pkg\": \"file://"),
+        "{manifest}"
+    );
+
+    let first = link_cmd(app)
+        .args(["--allow-all", "main.js"])
+        .output()
+        .expect("spawn main");
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(stdout(&first), "41\n");
+
+    // Live edits are seen immediately, with no reinstall.
+    fs::write(pkg.join("index.js"), "export const value = 99;\n").unwrap();
+    let second = link_cmd(app)
+        .args(["--allow-all", "main.js"])
+        .output()
+        .expect("spawn main again");
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert_eq!(stdout(&second), "99\n");
+
+    // Unlink from the project, then unregister globally.
+    let unlinked = link_cmd(app)
+        .args(["unlink", "my-local-pkg"])
+        .output()
+        .expect("spawn unlink pkg");
+    assert!(unlinked.status.success(), "{}", stderr(&unlinked));
+    let manifest = fs::read_to_string(app.join("vael.jsonc")).unwrap();
+    assert!(!manifest.contains("my-local-pkg"), "{manifest}");
+    assert!(manifest.contains("// keep this comment"), "{manifest}");
+    let rerun = link_cmd(app)
+        .args(["--allow-all", "main.js"])
+        .output()
+        .expect("spawn main unlinked");
+    assert!(!rerun.status.success());
+
+    let unregistered = link_cmd(pkg).arg("unlink").output().expect("spawn unlink");
+    assert!(unregistered.status.success(), "{}", stderr(&unregistered));
+    assert!(stdout(&unregistered).contains("unlinked my-local-pkg"));
+    let again = link_cmd(pkg)
+        .arg("unlink")
+        .output()
+        .expect("spawn unlink again");
+    assert_eq!(again.status.code(), Some(2), "{}", stderr(&again));
+
+    let ghost = link_cmd(app)
+        .args(["link", "my-local-pkg"])
+        .output()
+        .expect("spawn link unregistered");
+    assert_eq!(ghost.status.code(), Some(2), "{}", stderr(&ghost));
+    assert!(
+        stderr(&ghost).contains("not registered"),
+        "{}",
+        stderr(&ghost)
+    );
+
+    // Errors: missing package.json on register.
+    let empty_dir = tempfile::tempdir().expect("temp empty dir");
+    let missing = link_cmd(empty_dir.path())
+        .arg("link")
+        .output()
+        .expect("spawn link empty");
+    assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("package.json"),
+        "{}",
+        stderr(&missing)
+    );
+
+    // Flag rejection parity with the maintenance commands.
+    for args in [
+        vec!["link", "--no-config"],
+        vec!["unlink", "--no-npm"],
+        vec!["link", "--allow-native"],
+        vec!["unlink", "--node-globals"],
+        vec!["link", "--frozen-lockfile"],
+        vec!["unlink", "--deny-net"],
+        vec!["--allow-all", "unlink"],
+        vec!["--no-npm", "link"],
+    ] {
+        let out = link_cmd(app)
+            .args(&args)
+            .output()
+            .expect("spawn rejected link");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+    }
+
+    for help_cmd in ["link", "unlink"] {
+        let help = link_cmd(app)
+            .args([help_cmd, "--help"])
+            .output()
+            .expect("spawn link help");
+        assert!(help.status.success(), "{help_cmd}: {}", stderr(&help));
+        assert!(stdout(&help).contains(help_cmd), "{}", stdout(&help));
+    }
 }

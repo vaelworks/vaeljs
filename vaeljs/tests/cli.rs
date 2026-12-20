@@ -1858,7 +1858,7 @@ fn help_describes_the_exit_codes_the_cli_uses() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
     assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
-    assert!(text.lines().count() < 55, "{}", text.lines().count());
+    assert!(text.lines().count() < 57, "{}", text.lines().count());
 }
 
 #[test]
@@ -1965,6 +1965,8 @@ fn expected_help() -> String {
         "  audit — check locked packages for vulnerabilities\n",
         "  dedupe — collapse duplicate locked versions into a fresh vael.lock\n",
         "  prune — remove orphaned entries from vael.lock\n",
+        "  link [package]... — register a local package or link it into this project\n",
+        "  unlink [package]... — unregister a local package or unlink it from this project\n",
     );
     #[cfg(not(feature = "npm"))]
     let add_install_lines = "";
@@ -6115,6 +6117,217 @@ test("ancestor vael.jsonc all four external schemes", () => {
         lock
     }
 
+    #[test]
+    fn link_and_unlink_local_package_end_to_end() {
+        let xdg_data = TempDir::new().unwrap();
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let data_str = xdg_data.path().to_str().unwrap().to_owned();
+        let cache_str = xdg_cache.path().to_str().unwrap().to_owned();
+        let home_str = home.path().to_str().unwrap().to_owned();
+        let cmd = |dir: &Path| {
+            let mut command = npm_cmd(dir, &cache_str, &home_str);
+            command.env("XDG_DATA_HOME", &data_str);
+            command
+        };
+
+        let project = Project::new();
+        let pkg = project.path("my-local-pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"my-local-pkg","version":"1.0.0","type":"module","exports":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join("index.js"), "export const value = 41;\n").unwrap();
+        let app = project.path("app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("vael.jsonc"),
+            "{\n  // keep this comment\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"kept\": \"npm:kept@1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("main.js"),
+            "import { value } from \"my-local-pkg\";\nconsole.log(value);\n",
+        )
+        .unwrap();
+
+        // Register globally from the package directory.
+        let registered = cmd(&pkg).arg("link").output().expect("spawn link");
+        assert_eq!(registered.status.code(), Some(0), "{}", stderr(&registered));
+        assert!(
+            stdout(&registered).contains("linked my-local-pkg"),
+            "{}",
+            stdout(&registered)
+        );
+        let registry = fs::read_to_string(xdg_data.path().join("vaeljs/links.json")).unwrap();
+        assert!(registry.contains("\"my-local-pkg\""), "{registry}");
+
+        // Link into the consumer project; the comment and existing mapping
+        // survive and the new mapping points at the live entry file.
+        let linked = cmd(&app)
+            .args(["link", "my-local-pkg"])
+            .output()
+            .expect("spawn link pkg");
+        assert_eq!(linked.status.code(), Some(0), "{}", stderr(&linked));
+        let manifest = fs::read_to_string(app.join("vael.jsonc")).unwrap();
+        assert!(manifest.contains("// keep this comment"), "{manifest}");
+        assert!(manifest.contains("\"kept\""), "{manifest}");
+        assert!(
+            manifest.contains("\"my-local-pkg\": \"file://"),
+            "{manifest}"
+        );
+        assert!(manifest.contains("/index.js\""), "{manifest}");
+
+        let run_main = |dir: &Path| {
+            let mut command = cmd(dir);
+            command.args(["--allow-all", "main.js"]);
+            command.output().expect("spawn main")
+        };
+        let first = run_main(&app);
+        assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+        assert_eq!(stdout(&first), "41\n");
+
+        // Live edits are seen immediately, with no reinstall.
+        fs::write(pkg.join("index.js"), "export const value = 99;\n").unwrap();
+        let second = run_main(&app);
+        assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+        assert_eq!(stdout(&second), "99\n");
+
+        // Unlink from the project (the registration survives), then the
+        // import no longer resolves.
+        let unlinked = cmd(&app)
+            .args(["unlink", "my-local-pkg"])
+            .output()
+            .expect("spawn unlink pkg");
+        assert_eq!(unlinked.status.code(), Some(0), "{}", stderr(&unlinked));
+        let manifest = fs::read_to_string(app.join("vael.jsonc")).unwrap();
+        assert!(!manifest.contains("my-local-pkg"), "{manifest}");
+        assert!(manifest.contains("// keep this comment"), "{manifest}");
+        assert_ne!(run_main(&app).status.code(), Some(0));
+
+        // Re-link through an explicit --config, then unlink again.
+        let config = app.join("vael.jsonc");
+        let relinked = cmd(&app)
+            .args(["link", "--config", config.to_str().unwrap(), "my-local-pkg"])
+            .output()
+            .expect("spawn link --config");
+        assert_eq!(relinked.status.code(), Some(0), "{}", stderr(&relinked));
+        let unlinked = cmd(&app)
+            .args(["unlink", "my-local-pkg"])
+            .output()
+            .expect("spawn unlink pkg again");
+        assert_eq!(unlinked.status.code(), Some(0), "{}", stderr(&unlinked));
+
+        // Errors: unlinked package, unregistered package, missing
+        // package.json, and an entry escaping the package root.
+        let ghost = cmd(&app)
+            .args(["unlink", "my-local-pkg"])
+            .output()
+            .expect("spawn unlink twice");
+        assert_eq!(ghost.status.code(), Some(2), "{}", stderr(&ghost));
+        assert!(
+            stderr(&ghost).contains("my-local-pkg"),
+            "{}",
+            stderr(&ghost)
+        );
+
+        let empty = project.path("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let missing = cmd(&empty).arg("link").output().expect("spawn link empty");
+        assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+        assert!(
+            stderr(&missing).contains("package.json"),
+            "{}",
+            stderr(&missing)
+        );
+
+        let evil = project.path("evil-pkg");
+        fs::create_dir_all(&evil).unwrap();
+        fs::write(
+            evil.join("package.json"),
+            r#"{"name":"evil-pkg","type":"module","exports":"./../outside.js","main":"./index.js"}"#,
+        )
+        .unwrap();
+        fs::write(evil.join("index.js"), "export const value = 1;\n").unwrap();
+        let evil_registered = cmd(&evil).arg("link").output().expect("spawn link evil");
+        assert_eq!(
+            evil_registered.status.code(),
+            Some(0),
+            "{}",
+            stderr(&evil_registered)
+        );
+        let manifests_before = fs::read_to_string(app.join("vael.jsonc")).unwrap();
+        let escaped = cmd(&app)
+            .args(["link", "evil-pkg"])
+            .output()
+            .expect("spawn link evil-pkg");
+        assert_ne!(escaped.status.code(), Some(0), "{}", stdout(&escaped));
+        assert!(stderr(&escaped).contains("escapes"), "{}", stderr(&escaped));
+        assert_eq!(
+            fs::read_to_string(app.join("vael.jsonc")).unwrap(),
+            manifests_before
+        );
+
+        // Unregister globally from the package directory.
+        let unregistered = cmd(&pkg).arg("unlink").output().expect("spawn unlink");
+        assert_eq!(
+            unregistered.status.code(),
+            Some(0),
+            "{}",
+            stderr(&unregistered)
+        );
+        assert!(
+            stdout(&unregistered).contains("unlinked my-local-pkg"),
+            "{}",
+            stdout(&unregistered)
+        );
+        let again = cmd(&pkg)
+            .arg("unlink")
+            .output()
+            .expect("spawn unlink again");
+        assert_eq!(again.status.code(), Some(2), "{}", stderr(&again));
+        let ghost_link = cmd(&app)
+            .args(["link", "my-local-pkg"])
+            .output()
+            .expect("spawn link unregistered");
+        assert_eq!(ghost_link.status.code(), Some(2), "{}", stderr(&ghost_link));
+        assert!(
+            stderr(&ghost_link).contains("not registered"),
+            "{}",
+            stderr(&ghost_link)
+        );
+
+        // Flag rejection parity with the maintenance commands.
+        for args in [
+            vec!["link", "--no-config"],
+            vec!["unlink", "--no-config"],
+            vec!["link", "--no-npm"],
+            vec!["unlink", "--allow-native"],
+            vec!["link", "--node-globals"],
+            vec!["unlink", "--frozen-lockfile"],
+            vec!["link", "--deny-net"],
+            vec!["--allow-all", "link"],
+            vec!["--no-npm", "unlink"],
+            vec!["--node-globals", "unlink"],
+        ] {
+            let out = cmd(&app).args(&args).output().expect("spawn rejected link");
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        }
+
+        for help_cmd in ["link", "unlink"] {
+            let help = run_args(&[help_cmd, "--help"]);
+            assert_eq!(help.status.code(), Some(0), "{help_cmd}: {}", stderr(&help));
+            assert!(stdout(&help).contains(help_cmd), "{}", stdout(&help));
+        }
+        let top_help = run_args(&["--help"]);
+        assert_eq!(top_help.status.code(), Some(0));
+        for needle in ["link [package]...", "unlink [package]..."] {
+            assert!(stdout(&top_help).contains(needle), "{needle}");
+        }
+    }
+
     fn npm_cmd(dir: &Path, cache: &str, home: &str) -> Command {
         let mut command = vaeljs_command();
         command
@@ -8464,7 +8677,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run_args(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(text.lines().count() < 55, "{}", text.lines().count());
+    assert!(text.lines().count() < 57, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",

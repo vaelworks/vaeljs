@@ -51,6 +51,7 @@ pub mod install;
 pub mod jsr_install;
 pub mod jsr_lock;
 mod lifecycle;
+pub mod link;
 pub mod lockfile;
 pub mod maintain;
 pub mod npmrc;
@@ -100,6 +101,11 @@ pub use jsr_lock::{
     load_locked_url, read_lockfile_near, resolve_locked_import, resolve_locked_specifier,
 };
 pub use lifecycle::{LifecycleArgs, LifecyclePolicy};
+pub use link::{
+    LINKS_FILE_NAME, LinkOptions, LinkReport, MAX_LINKS_BYTES, default_links_file_path,
+    link_packages, links_file_path_from_env, load_links, register_local_package,
+    resolve_linked_entry, store_links, unlink_packages, unregister_local_package,
+};
 pub use lockfile::{
     LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2,
     LockedEcosystemDependencies, LockedFile, LockedGithubPackage, LockedGithubSection,

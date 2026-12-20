@@ -279,6 +279,14 @@ fn main() -> ExitCode {
             print!("{}", add_install_cli::prune_help(&prog_name));
             ExitCode::SUCCESS
         }
+        Command::LinkHelp => {
+            print!("{}", add_install_cli::link_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        Command::UnlinkHelp => {
+            print!("{}", add_install_cli::unlink_help(&prog_name));
+            ExitCode::SUCCESS
+        }
         #[cfg(feature = "npm")]
         Command::Add(args) => add_install_cli::run_add(&prog_name, &args),
         #[cfg(feature = "npm")]
@@ -293,6 +301,10 @@ fn main() -> ExitCode {
         Command::Dedupe(args) => add_install_cli::run_dedupe(&prog_name, &args),
         #[cfg(feature = "npm")]
         Command::Prune(args) => add_install_cli::run_prune(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Link(args) => add_install_cli::run_link(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Unlink(args) => add_install_cli::run_unlink(&prog_name, &args),
         #[cfg(feature = "vael-db")]
         Command::Db { command, env } => {
             // Help pages are not executing commands and must not mutate the environment.
@@ -521,6 +533,10 @@ enum Command {
     DedupeHelp,
     /// `prune -h` / `prune --help`.
     PruneHelp,
+    /// `link -h` / `link --help`.
+    LinkHelp,
+    /// `unlink -h` / `unlink --help`.
+    UnlinkHelp,
     /// Add packages and update `vael.lock`.
     #[cfg(feature = "npm")]
     Add(add_install_cli::AddArgs),
@@ -542,6 +558,12 @@ enum Command {
     /// prune maintenance command.
     #[cfg(feature = "npm")]
     Prune(add_install_cli::PruneArgs),
+    /// link command.
+    #[cfg(feature = "npm")]
+    Link(add_install_cli::LinkArgs),
+    /// unlink command.
+    #[cfg(feature = "npm")]
+    Unlink(add_install_cli::UnlinkArgs),
     Repl {
         allow_remote: AllowRemote,
         config: ConfigChoice,
@@ -1969,6 +1991,48 @@ fn parse_args_with_local_root(
                         .map(Command::Prune);
                 }
             }
+            "link" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::LinkHelp);
+                }
+                permissions.reject_on("link")?;
+                reject_node_globals_flag("link", node_globals)?;
+                if npm.allow_native {
+                    return Err("`link` does not accept `--allow-native`".to_string());
+                }
+                #[cfg(not(feature = "npm"))]
+                {
+                    let _ = (config, npm);
+                    return Err("`link` requires `vaeljs` built with the `npm` feature".to_string());
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_link_args(&rest[1..], config, npm)
+                        .map(Command::Link);
+                }
+            }
+            "unlink" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::UnlinkHelp);
+                }
+                permissions.reject_on("unlink")?;
+                reject_node_globals_flag("unlink", node_globals)?;
+                if npm.allow_native {
+                    return Err("`unlink` does not accept `--allow-native`".to_string());
+                }
+                #[cfg(not(feature = "npm"))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`unlink` requires `vaeljs` built with the `npm` feature".to_string()
+                    );
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_unlink_args(&rest[1..], config, npm)
+                        .map(Command::Unlink);
+                }
+            }
             "lsp" => {
                 permissions.reject_on("lsp")?;
                 reject_node_globals_flag("lsp", node_globals)?;
@@ -3321,6 +3385,8 @@ fn help(prog_name: &str) -> String {
         "  audit — check locked packages for vulnerabilities\n",
         "  dedupe — collapse duplicate locked versions into a fresh vael.lock\n",
         "  prune — remove orphaned entries from vael.lock\n",
+        "  link [package]... — register a local package or link it into this project\n",
+        "  unlink [package]... — unregister a local package or unlink it from this project\n",
     );
     #[cfg(not(feature = "npm"))]
     let add_install_lines = "";

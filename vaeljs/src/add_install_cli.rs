@@ -135,6 +135,28 @@ pub(crate) struct PruneArgs {
     pub dry_run: bool,
 }
 
+/// Parsed `link` arguments.
+#[cfg(feature = "npm")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LinkArgs {
+    /// Manifest selection. `--no-config` is rejected.
+    pub config: ConfigChoice,
+    /// Package names to link into the project, in order. Empty registers
+    /// the package in the working directory globally.
+    pub packages: Vec<String>,
+}
+
+/// Parsed `unlink` arguments.
+#[cfg(feature = "npm")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnlinkArgs {
+    /// Manifest selection. `--no-config` is rejected.
+    pub config: ConfigChoice,
+    /// Package names to unlink from the project, in order. Empty
+    /// unregisters the package in the working directory globally.
+    pub packages: Vec<String>,
+}
+
 /// Returns the rejection message for a flag shared-rejected on the
 /// package-maintenance subcommands, or `None` when `value` is not one.
 #[cfg(feature = "npm")]
@@ -400,6 +422,55 @@ network or cache access is needed.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
+"
+    )
+}
+
+/// Help text for `link -h` / `link --help`.
+pub(crate) fn link_help(prog_name: &str) -> String {
+    format!(
+        "\
+{prog_name} link
+Register a local package globally, or link it into this project.
+
+Usage:
+  {prog_name} link [options]                register this directory's package
+  {prog_name} link [options] <package>...    link registered packages
+
+Options:
+  --config <path>      edit vael.jsonc or vael.json in the consumer project
+  -h, --help           show this help
+
+With no package arguments, reads `package.json` in the working directory,
+validates its `name`, and registers `name -> this directory` in the global
+link registry. With package names, looks each up in the registry, resolves
+its entry point (`exports`, else `module`, else `main`, else `index.js`),
+and writes a `file:` mapping for the bare name into the project's
+`vael.jsonc` `imports`, so imports execute the live local files. Nothing
+creates node_modules.
+"
+    )
+}
+
+/// Help text for `unlink -h` / `unlink --help`.
+pub(crate) fn unlink_help(prog_name: &str) -> String {
+    format!(
+        "\
+{prog_name} unlink
+Unregister a local package globally, or unlink it from this project.
+
+Usage:
+  {prog_name} unlink [options]              unregister this directory's package
+  {prog_name} unlink [options] <package>...  unlink packages from this project
+
+Options:
+  --config <path>      edit vael.jsonc or vael.json in the consumer project
+  -h, --help           show this help
+
+With no package arguments, reads `package.json` in the working directory,
+validates its `name`, and removes it from the global link registry. With
+package names, removes each mapping from the project's `vael.jsonc`
+`imports` (the global registration is kept). Nothing creates node_modules.
 "
     )
 }
@@ -983,6 +1054,76 @@ pub(crate) fn parse_prune_args(
     Ok(PruneArgs { config, dry_run })
 }
 
+/// Parses arguments after `link` or `unlink` (shared shape).
+#[cfg(feature = "npm")]
+fn parse_link_like_args(
+    cmd: &str,
+    args: &[OsString],
+    mut config: ConfigChoice,
+    npm: NpmFlags,
+) -> Result<(ConfigChoice, Vec<String>), String> {
+    maintain_prefix_reject(cmd, &config, npm)?;
+    let mut packages = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let Some(value) = arg.to_str() else {
+            return Err(format!("{cmd} arguments must be valid UTF-8"));
+        };
+        if let Some(reason) = maintain_rejected_flag(value, cmd) {
+            return Err(reason);
+        }
+        match value {
+            "--allow-remote" | "--no-allow-remote" => index += 1,
+            "--config" => {
+                let path = args
+                    .get(index + 1)
+                    .ok_or_else(|| "`--config` requires a path".to_owned())?;
+                config.set_explicit(PathBuf::from(path))?;
+                index += 2;
+            }
+            _ if value.starts_with("--config=") => {
+                let path = &value["--config=".len()..];
+                if path.is_empty() {
+                    return Err("`--config` requires a non-empty path".to_owned());
+                }
+                config.set_explicit(PathBuf::from(path))?;
+                index += 1;
+            }
+            _ if value.starts_with('-') => return Err(format!("unknown option `{value}`")),
+            _ => {
+                vaeljs_npm::PackageName::parse(value).map_err(|_| {
+                    format!("`{cmd}` requires bare package names (`name` or `@scope/name`)")
+                })?;
+                packages.push(value.to_owned());
+                index += 1;
+            }
+        }
+    }
+    Ok((config, packages))
+}
+
+/// Parses arguments after the `link` subcommand.
+#[cfg(feature = "npm")]
+pub(crate) fn parse_link_args(
+    args: &[OsString],
+    config: ConfigChoice,
+    npm: NpmFlags,
+) -> Result<LinkArgs, String> {
+    let (config, packages) = parse_link_like_args("link", args, config, npm)?;
+    Ok(LinkArgs { config, packages })
+}
+
+/// Parses arguments after the `unlink` subcommand.
+#[cfg(feature = "npm")]
+pub(crate) fn parse_unlink_args(
+    args: &[OsString],
+    config: ConfigChoice,
+    npm: NpmFlags,
+) -> Result<UnlinkArgs, String> {
+    let (config, packages) = parse_link_like_args("unlink", args, config, npm)?;
+    Ok(UnlinkArgs { config, packages })
+}
+
 /// Validates one `remove` argument without rewriting it: bare import keys and
 /// package names pass through to the manifest lookup unchanged, while an
 /// explicit scheme must be one `add` accepts. The argument is not echoed.
@@ -1512,4 +1653,59 @@ fn execute_prune(args: &PruneArgs) -> Result<vaeljs_npm::PruneReport, vaeljs_npm
         dry_run: args.dry_run,
         cache_root,
     })
+}
+
+/// Runs `link` and prints the report.
+#[cfg(feature = "npm")]
+pub(crate) fn run_link(prog_name: &str, args: &LinkArgs) -> ExitCode {
+    match execute_link(args) {
+        Ok(report) => {
+            print!("{}", report.stdout);
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail(prog_name, err),
+    }
+}
+
+/// Runs `unlink` and prints the report.
+#[cfg(feature = "npm")]
+pub(crate) fn run_unlink(prog_name: &str, args: &UnlinkArgs) -> ExitCode {
+    match execute_unlink(args) {
+        Ok(report) => {
+            print!("{}", report.stdout);
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail(prog_name, err),
+    }
+}
+
+#[cfg(feature = "npm")]
+fn link_options(
+    config: &ConfigChoice,
+    packages: &[String],
+) -> Result<vaeljs_npm::LinkOptions, vaeljs_npm::InstallFailure> {
+    let cwd = std::env::current_dir().map_err(|_| {
+        vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
+    })?;
+    Ok(vaeljs_npm::LinkOptions {
+        cwd,
+        config: match config {
+            ConfigChoice::Explicit(path) => Some(path.clone()),
+            ConfigChoice::Auto | ConfigChoice::Disabled => None,
+        },
+        packages: packages.to_vec(),
+        links_path: vaeljs_npm::default_links_file_path()?,
+    })
+}
+
+#[cfg(feature = "npm")]
+fn execute_link(args: &LinkArgs) -> Result<vaeljs_npm::LinkReport, vaeljs_npm::InstallFailure> {
+    let options = link_options(&args.config, &args.packages)?;
+    vaeljs_npm::link_packages(&options)
+}
+
+#[cfg(feature = "npm")]
+fn execute_unlink(args: &UnlinkArgs) -> Result<vaeljs_npm::LinkReport, vaeljs_npm::InstallFailure> {
+    let options = link_options(&args.config, &args.packages)?;
+    vaeljs_npm::unlink_packages(&options)
 }
