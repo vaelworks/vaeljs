@@ -8754,6 +8754,7 @@ fn permission_flags_scope_env_and_fs_from_cwd() {
             "--deny-env=read@key:APP_PRIVATE",
             "--allow-fs=read,list@tree:./in",
             "--allow-fs=write@tree:./out",
+            "--allow-sys=stdout,stderr",
             "main.js",
         ],
         &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
@@ -8961,7 +8962,11 @@ fn explicit_allow_intersects_manifest_and_never_widens_it() {
     // grant: the intersection grants neither fs nor env here.
     let output = run_in_project(
         &project,
-        &["--allow-env=read@glob:APP_*", "main.js"],
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--allow-sys=stdout,stderr",
+            "main.js",
+        ],
         &[("APP_X", "xval")],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -9027,31 +9032,106 @@ fn only_explicit_ignores_malformed_manifest_permissions() {
 }
 
 #[test]
-fn policy_scripts_fail_closed_at_startup() {
+fn policy_missing_and_invalid_paths_fail_closed_at_startup() {
     // Zero-import script: startup rejection happens before execution, so
     // this case must run even under `--no-default-features`, where the
     // probe script's `vael:os/env`/`node:fs` imports are unavailable.
     let project = permission_project();
     project.write("main.js", "console.log(\"ok\");\n");
     for args in [
-        &["--policy=policy.js", "main.js"][..],
         &["--policy", "main.js"][..],
+        &["--policy=", "main.js"][..],
+        &["--policy=missing-policy.js", "main.js"][..],
+        &["--policy=in", "main.js"][..],
     ] {
         let output = run_in_project(&project, args, &[]);
         assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-        assert!(
-            stderr(&output).contains("not yet supported"),
-            "{}",
-            stderr(&output)
-        );
     }
-    let output = run_in_project(&project, &["main.js"], &[("VAELJS_POLICY", "policy.js")]);
+    // Missing env policy file also fails closed at startup.
+    let output = run_in_project(
+        &project,
+        &["main.js"],
+        &[("VAELJS_POLICY", "missing-policy.js")],
+    );
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("not yet supported"),
+        stderr(&output).contains("cannot read policy file"),
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn policy_flag_and_env_enforce_in_guest() {
+    let project = permission_project();
+    project.write(
+        "policy.js",
+        "Vael.permissions.on(\"env:read\", (info) => info.key !== \"APP_X\");\n",
+    );
+    // CLI --policy: APP_X is granted by flag but vetoed by the policy VM;
+    // APP_PRIVATE passes both the flag layer and the policy.
+    let output = run_in_project(
+        &project,
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--allow-sys=stdout,stderr",
+            "--policy=policy.js",
+            "main.js",
+        ],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(contains_line(&out, "private:secretval"), "{out}");
+
+    // VAELJS_POLICY loads the same script when no CLI policy is given.
+    let output = run_in_project(
+        &project,
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--allow-sys=stdout,stderr",
+            "main.js",
+        ],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            ("VAELJS_POLICY", "policy.js"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+
+    // CLI --policy overrides VAELJS_POLICY.
+    project.write(
+        "policy-allow.js",
+        "Vael.permissions.on(\"env:read\", () => true);\n",
+    );
+    let output = run_in_project(
+        &project,
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--allow-sys=stdout,stderr",
+            "--policy=policy-allow.js",
+            "main.js",
+        ],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            ("VAELJS_POLICY", "policy.js"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "appx:xval"), "{out}");
 }
 
 #[test]
@@ -9061,7 +9141,12 @@ fn policy_only_explicit_ignores_policy_env() {
     // `--only-explicit` ignores `VAELJS_POLICY` entirely.
     let output = run_in_project(
         &project,
-        &["--only-explicit", "--allow-env=read@glob:APP_*", "main.js"],
+        &[
+            "--only-explicit",
+            "--allow-env=read@glob:APP_*",
+            "--allow-sys=stdout,stderr",
+            "main.js",
+        ],
         &[("VAELJS_POLICY", "policy.js"), ("APP_X", "xval")],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -9073,6 +9158,77 @@ fn policy_only_explicit_ignores_policy_env() {
 }
 
 #[cfg(unix)]
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn policy_cli_overrides_malformed_policy_env() {
+    let project = permission_project();
+    project.write(
+        "policy.js",
+        "Vael.permissions.on(\"env:read\", (info) => info.key !== \"APP_X\");\n",
+    );
+    // A whitespace-only (malformed) VAELJS_POLICY is overridden by the
+    // explicit CLI --policy and must not fail startup; the CLI policy
+    // still enforces (APP_X vetoed, APP_PRIVATE allowed).
+    let output = run_in_project(
+        &project,
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--allow-sys=stdout,stderr",
+            "--policy=policy.js",
+            "main.js",
+        ],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            ("VAELJS_POLICY", "   "),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(contains_line(&out, "private:secretval"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn policy_cli_overrides_non_utf8_policy_env() {
+    use std::os::unix::ffi::OsStringExt;
+    let project = permission_project();
+    project.write(
+        "policy.js",
+        "Vael.permissions.on(\"env:read\", (info) => info.key !== \"APP_X\");\n",
+    );
+    // A non-UTF-8 VAELJS_POLICY is overridden by the explicit CLI
+    // --policy: it is skipped before UTF-8 validation, so startup
+    // succeeds (exit 0) and the CLI policy still enforces.
+    let mut command = vaeljs_command();
+    command.current_dir(project.dir.path());
+    command.args([
+        "--allow-env=read@glob:APP_*",
+        "--allow-sys=stdout,stderr",
+        "--policy=policy.js",
+        "main.js",
+    ]);
+    command.env("APP_X", "xval");
+    command.env("APP_PRIVATE", "secretval");
+    command.env(
+        std::ffi::OsString::from_vec(b"VAELJS_POLICY".to_vec()),
+        std::ffi::OsString::from_vec(vec![0xff]),
+    );
+    let output = command.output().expect("spawn vaeljs");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(contains_line(&out, "private:secretval"), "{out}");
+}
+
 #[test]
 fn non_utf8_permission_env_fails_closed() {
     use std::os::unix::ffi::OsStringExt;

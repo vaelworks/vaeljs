@@ -514,6 +514,8 @@ mod plain_object;
     feature = "vael-win32-pe"
 ))]
 mod platform_os;
+#[cfg(not(target_arch = "wasm32"))]
+mod policy_vm;
 mod remote_redact;
 #[cfg(feature = "vael-resilience")]
 mod resilience_clock;
@@ -560,6 +562,7 @@ pub use vaeljs_module_policy::host::{
 pub use vaeljs_module_policy::permissions;
 pub use vaeljs_module_policy::permissions::{
     PermissionEngine, PermissionEngineBuilder, PermissionPolicy, PermissionRule,
+    PolicyVmActivationGuard,
 };
 #[cfg(feature = "node-compat")]
 pub use vaeljs_node_core::sea::{SeaAssetError, SeaAssets};

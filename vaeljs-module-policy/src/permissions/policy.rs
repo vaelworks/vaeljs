@@ -26,6 +26,32 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Guard holding the policy-VM activation lock for one engine (see
+/// [`PermissionEngine::lock_policy_vm_activation`]).
+///
+/// Bound to its owning engine via `engine_id`
+/// (`Arc::as_ptr(&engine.inner) as usize` at acquisition): the
+/// `*_with_guard` entry points reject a guard whose `engine_id` does not
+/// match the target engine, so a guard minted by one engine can never
+/// authorize attachment to another.
+pub struct PolicyVmActivationGuard<'a> {
+    engine_id: usize,
+    _guard: MutexGuard<'a, ()>,
+}
+
+/// Expands revocation verbs the way [`PermissionEngine::revoke`] does:
+/// `env:read` revocation also revokes `env:list`.
+#[must_use]
+pub fn expand_revocation_verbs(domain: PermissionDomain, mut verbs: Vec<Verb>) -> Vec<Verb> {
+    if domain == PermissionDomain::Env
+        && verbs.contains(&Verb::Env(EnvVerb::Read))
+        && !verbs.contains(&Verb::Env(EnvVerb::List))
+    {
+        verbs.push(Verb::Env(EnvVerb::List));
+    }
+    verbs
+}
+
 /// An immutable set of expanded rules for one layer.
 ///
 /// A closed set (the default) has no grants and therefore allows nothing.
@@ -1269,11 +1295,28 @@ struct EngineState {
     hooks: Vec<Arc<dyn PermissionHook>>,
     observers: Vec<Arc<dyn PermissionObserver>>,
     revision: u64,
+    /// Whether the isolated JS policy VM service has already been attached
+    /// to this engine. Guards against duplicate policy-VM threads/hooks
+    /// when a shared engine is reused (cloned `RuntimeOptions`, REPL realm
+    /// resets).
+    policy_vm_attached: bool,
+    /// Source identity of the attached policy VM, recorded at attach time
+    /// so a second activation with the same source is an idempotent no-op
+    /// while a conflicting (different) source is rejected instead of being
+    /// silently ignored. `None` until a source-bearing attach succeeds (the
+    /// source-less `append_trusted_hook_and_observer` path leaves it unset).
+    policy_vm_source: Option<Arc<str>>,
 }
 
 struct EngineInner {
     policy: PermissionPolicy,
     state: Mutex<EngineState>,
+    /// Serializes policy-VM activation against this engine. Held across
+    /// the whole spawn-execute-attach sequence (see
+    /// [`PermissionEngine::lock_policy_vm_activation`]) so a concurrent
+    /// conflicting activation cannot spawn/execute its source — and thus
+    /// cannot reach `revokeSync` — before the winner has attached.
+    policy_vm_activation: Mutex<()>,
     /// Parent engine for worker-child narrowing overlays created by
     /// [`PermissionEngine::child_overlay`]. `None` for root engines.
     parent: Option<Arc<PermissionEngine>>,
@@ -1367,6 +1410,20 @@ impl PermissionEngineBuilder {
         self
     }
 
+    /// Appends an already-shared trusted synchronous Rust authorizer hook.
+    #[must_use]
+    pub fn with_hook_arc(mut self, hook: Arc<dyn PermissionHook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    /// Appends an already-shared best-effort audit observer.
+    #[must_use]
+    pub fn with_observer_arc(mut self, observer: Arc<dyn PermissionObserver>) -> Self {
+        self.observers.push(observer);
+        self
+    }
+
     /// Validates platform selector consistency and builds an irreversibly
     /// locked engine.
     ///
@@ -1422,7 +1479,10 @@ impl PermissionEngineBuilder {
                     hooks,
                     observers,
                     revision: 0,
+                    policy_vm_attached: false,
+                    policy_vm_source: None,
                 }),
+                policy_vm_activation: Mutex::new(()),
                 parent: None,
             }),
         }
@@ -1545,7 +1605,10 @@ impl PermissionEngine {
                     hooks: Vec::new(),
                     observers: Vec::new(),
                     revision: 0,
+                    policy_vm_attached: false,
+                    policy_vm_source: None,
                 }),
+                policy_vm_activation: Mutex::new(()),
                 parent: Some(Arc::clone(self)),
             }),
         })
@@ -1622,6 +1685,255 @@ impl PermissionEngine {
         Ok(self)
     }
 
+    /// Appends a trusted hook and observer during runtime construction,
+    /// before any guest code can run. This is the registration seam for the
+    /// isolated JavaScript policy-VM service: the engine stays locked for
+    /// guests, but checked dispatch (revocation enabled, not sealed) is
+    /// forced so the unrestricted fast path can never bypass the service.
+    /// Static rules and earlier hook vetoes still win because hooks run in
+    /// registration order after rule evaluation.
+    ///
+    /// # One-time activation and seal preservation
+    ///
+    /// An already-sealed engine is never unsealed: sealing is irreversible,
+    /// so this returns [`PermissionError::Sealed`] instead of flipping
+    /// `sealed` back to `false`. Callers that need a policy VM on an
+    /// otherwise-unrestricted composition must construct the engine with
+    /// revocation enabled (unsealed) up front (for example via
+    /// [`PermissionEngineBuilder::with_revocation`], as the CLI does when
+    /// `--policy` is present) rather than sealing first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::Sealed`] when the engine is already
+    /// sealed, or [`PermissionError::Locked`] when a policy VM has already
+    /// been attached to this engine (use
+    /// [`Self::try_attach_trusted_hook_and_observer_once`] for the
+    /// idempotent variant).
+    pub fn append_trusted_hook_and_observer(
+        &self,
+        hook: Arc<dyn PermissionHook>,
+        observer: Arc<dyn PermissionObserver>,
+    ) -> Result<(), PermissionError> {
+        let guard = self.lock_policy_vm_activation();
+        self.append_trusted_hook_and_observer_with_guard(&guard, hook, observer)
+    }
+
+    /// Guard-held variant of
+    /// [`Self::append_trusted_hook_and_observer`]: the caller must already
+    /// hold the guard returned by [`Self::lock_policy_vm_activation`]
+    /// across the whole activation sequence. Direct callers should use
+    /// [`Self::append_trusted_hook_and_observer`], which acquires the
+    /// activation lock itself so attachment can never race an in-flight
+    /// policy activation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::Sealed`] when the engine is already
+    /// sealed, or [`PermissionError::Locked`] when a policy VM has already
+    /// been attached to this engine.
+    pub fn append_trusted_hook_and_observer_with_guard(
+        &self,
+        guard: &PolicyVmActivationGuard<'_>,
+        hook: Arc<dyn PermissionHook>,
+        observer: Arc<dyn PermissionObserver>,
+    ) -> Result<(), PermissionError> {
+        if guard.engine_id != Arc::as_ptr(&self.inner) as usize {
+            return Err(PermissionError::locked());
+        }
+        let mut state = lock_unpoisoned(&self.inner.state);
+        if state.sealed {
+            return Err(PermissionError::Sealed);
+        }
+        if state.policy_vm_attached {
+            return Err(PermissionError::locked());
+        }
+        state.hooks.push(hook);
+        state.observers.push(observer);
+        state.revocation_enabled = true;
+        state.policy_vm_attached = true;
+        Ok(())
+    }
+
+    /// Idempotent variant of [`Self::append_trusted_hook_and_observer`] for
+    /// runtime-construction paths that may run more than once against a
+    /// shared engine (cloned `RuntimeOptions`, REPL `.clear` resets): the
+    /// first call attaches, records `source` as the attached policy source,
+    /// and returns `Ok(true)`; a later call with the **same** source is a
+    /// no-op returning `Ok(false)` and drops the passed hook/observer
+    /// without stacking duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::Sealed`] when the engine is already
+    /// sealed (sealing is never reversed here), and
+    /// [`PermissionError::Locked`] when a policy VM with a **different**
+    /// source is already attached: conflicting policy sources are rejected
+    /// rather than silently ignored.
+    pub fn try_attach_trusted_hook_and_observer_once(
+        &self,
+        hook: Arc<dyn PermissionHook>,
+        observer: Arc<dyn PermissionObserver>,
+        source: Arc<str>,
+    ) -> Result<bool, PermissionError> {
+        let guard = self.lock_policy_vm_activation();
+        self.try_attach_trusted_hook_and_observer_once_with_guard(
+            &guard,
+            hook,
+            observer,
+            source,
+            Vec::new(),
+        )
+    }
+
+    /// Guard-held variant of
+    /// [`Self::try_attach_trusted_hook_and_observer_once`]: the caller must
+    /// already hold the guard returned by
+    /// [`Self::lock_policy_vm_activation`] across the whole activation
+    /// sequence (as `activate_policy_source` does). Direct callers should
+    /// use [`Self::try_attach_trusted_hook_and_observer_once`], which
+    /// acquires the activation lock itself so attachment can never race an
+    /// in-flight policy activation.
+    ///
+    /// Attachment and applying `staged_revocations` (deny rules staged by
+    /// `revokeSync` during policy-VM initialization) commit atomically
+    /// under the single state lock: every failure below is validated
+    /// before any mutation, so on error nothing is attached and no staged
+    /// revocation is applied. On an idempotent same-source no-op
+    /// (`Ok(false)`) the staged rules are dropped unapplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::Locked`] for a guard minted by a
+    /// different engine or when a policy VM with a **different** source is
+    /// already attached, [`PermissionError::Sealed`] when the engine is
+    /// already sealed or staged revocations are supplied while revocation
+    /// is disabled, [`PermissionError::InvalidCombination`] for a
+    /// non-deny or universal (`--deny-all`) staged rule, or
+    /// [`PermissionError::LimitExceeded`] when the revocation cap would
+    /// be exceeded.
+    pub fn try_attach_trusted_hook_and_observer_once_with_guard(
+        &self,
+        guard: &PolicyVmActivationGuard<'_>,
+        hook: Arc<dyn PermissionHook>,
+        observer: Arc<dyn PermissionObserver>,
+        source: Arc<str>,
+        staged_revocations: Vec<PermissionRule>,
+    ) -> Result<bool, PermissionError> {
+        if guard.engine_id != Arc::as_ptr(&self.inner) as usize {
+            return Err(PermissionError::locked());
+        }
+        let mut state = lock_unpoisoned(&self.inner.state);
+        if state.sealed {
+            return Err(PermissionError::Sealed);
+        }
+        if state.policy_vm_attached {
+            let same_source = state
+                .policy_vm_source
+                .as_ref()
+                .is_some_and(|attached| attached.as_ref() == source.as_ref());
+            if same_source {
+                return Ok(false);
+            }
+            return Err(PermissionError::Locked);
+        }
+        if !staged_revocations.is_empty() && !state.revocation_enabled {
+            return Err(PermissionError::Sealed);
+        }
+        // Validate (and dedupe/bound-check) every staged rule BEFORE
+        // mutating anything, so a failure leaves the engine untouched.
+        let additions = Self::revocation_additions(&state, &staged_revocations)?;
+        state.hooks.push(hook);
+        state.observers.push(observer);
+        state.revocation_enabled = true;
+        state.policy_vm_attached = true;
+        state.policy_vm_source = Some(source);
+        if !additions.is_empty() {
+            state.revocations.extend(additions);
+            state.revision = state.revision.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    /// Computes the new atomic deny rules from `rules` that are not
+    /// already present in `state`, validating deny-only shape and the
+    /// revocation cap without mutating anything.
+    ///
+    /// A universal deny rule (`--deny-all`) expands to no atomic rules, so
+    /// it is rejected here instead of silently committing as a no-op (or,
+    /// worse, attaching while carrying no revocation at all).
+    fn revocation_additions(
+        state: &EngineState,
+        rules: &[PermissionRule],
+    ) -> Result<Vec<AtomicRule>, PermissionError> {
+        let mut additions: Vec<AtomicRule> = Vec::new();
+        for rule in rules {
+            if rule.effect() != Effect::Deny {
+                return Err(PermissionError::InvalidCombination);
+            }
+            let expanded = rule.expanded_atomic_rules();
+            if expanded.is_empty() {
+                return Err(PermissionError::InvalidCombination);
+            }
+            for atomic in expanded {
+                if !state.revocations.contains(&atomic) && !additions.contains(&atomic) {
+                    additions.push(atomic);
+                }
+            }
+        }
+        if state.revocations.len().saturating_add(additions.len()) > MAX_REVOCATIONS {
+            return Err(PermissionError::LimitExceeded);
+        }
+        Ok(additions)
+    }
+
+    /// Locks policy-VM activation for this engine until the returned guard
+    /// is dropped.
+    ///
+    /// Policy-VM activators must hold this guard across the entire
+    /// check-spawn-execute-attach sequence: once the guard is acquired, a
+    /// concurrent activator blocks here — before it can spawn or execute
+    /// any policy source — and only proceeds after the holder has either
+    /// attached its source (which the waiter then observes via
+    /// [`Self::attached_policy_vm_source`] / [`Self::policy_vm_attached`],
+    /// rejecting a conflicting source without ever running it) or released
+    /// the guard without attaching (initialization failed, sealed, or the
+    /// holder panicked/dropped the guard early), in which case no
+    /// reservation remains and the waiter may make its own attempt. A
+    /// conflicting source therefore can never execute its top-level
+    /// `revokeSync` against a shared engine another activator has already
+    /// claimed. The direct attachment entry points
+    /// ([`Self::try_attach_trusted_hook_and_observer_once`] and
+    /// [`Self::append_trusted_hook_and_observer`]) acquire this same lock
+    /// themselves, so a direct call also blocks until any in-flight
+    /// activation releases the guard; guard holders must use the
+    /// `*_with_guard` variants instead of re-acquiring it.
+    ///
+    /// The guard is poison-tolerant like the rest of the engine state:
+    /// a panic while held does not wedge later activations.
+    #[must_use = "the policy-VM activation guard must be held across activation"]
+    pub fn lock_policy_vm_activation(&self) -> PolicyVmActivationGuard<'_> {
+        PolicyVmActivationGuard {
+            engine_id: Arc::as_ptr(&self.inner) as usize,
+            _guard: lock_unpoisoned(&self.inner.policy_vm_activation),
+        }
+    }
+
+    /// Returns whether the isolated JS policy VM service has already been
+    /// attached to this engine.
+    #[must_use]
+    pub fn policy_vm_attached(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).policy_vm_attached
+    }
+
+    /// Returns the source recorded for the attached policy VM, when one
+    /// was attached through
+    /// [`Self::try_attach_trusted_hook_and_observer_once`].
+    #[must_use]
+    pub fn attached_policy_vm_source(&self) -> Option<Arc<str>> {
+        lock_unpoisoned(&self.inner.state).policy_vm_source.clone()
+    }
+
     /// Returns the immutable root policy.
     #[must_use]
     pub fn policy(&self) -> &PermissionPolicy {
@@ -1674,6 +1986,35 @@ impl PermissionEngine {
         self.revision().to_string()
     }
 
+    /// Returns the revision that committing `staged` deny revocations
+    /// would produce, using the exact same
+    /// [`Self::revocation_additions`] logic as the atomic commit in
+    /// [`Self::try_attach_trusted_hook_and_observer_once_with_guard`]:
+    /// rules already present in `state.revocations` (or repeated within
+    /// `staged`) contribute no additions, so an all-already-revoked batch
+    /// projects the current revision unchanged instead of a spurious
+    /// bump, while any effective addition projects
+    /// `state.revision.saturating_add(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::InvalidCombination`] for a non-deny or
+    /// universal (`--deny-all`) staged rule, or
+    /// [`PermissionError::LimitExceeded`] when the revocation cap would
+    /// be exceeded -- the same validation the commit performs.
+    pub fn projected_revision_for_staged(
+        &self,
+        staged: &[PermissionRule],
+    ) -> Result<u64, PermissionError> {
+        let state = lock_unpoisoned(&self.inner.state);
+        let additions = Self::revocation_additions(&state, staged)?;
+        Ok(if additions.is_empty() {
+            state.revision
+        } else {
+            state.revision.saturating_add(1)
+        })
+    }
+
     /// Returns whether this engine qualifies for the sealed zero-overhead
     /// unrestricted fast path.
     #[must_use]
@@ -1713,17 +2054,14 @@ impl PermissionEngine {
         {
             return Err(PermissionError::InvalidVerb);
         }
-        let mut verbs: Vec<Verb> = match descriptor.verb {
-            Some(verb) => vec![verb],
-            None => domain.verbs().to_vec(),
-        };
         // `env:read` revocation also removes listing.
-        if domain == PermissionDomain::Env
-            && verbs.contains(&Verb::Env(EnvVerb::Read))
-            && !verbs.contains(&Verb::Env(EnvVerb::List))
-        {
-            verbs.push(Verb::Env(EnvVerb::List));
-        }
+        let verbs = expand_revocation_verbs(
+            domain,
+            match descriptor.verb {
+                Some(verb) => vec![verb],
+                None => domain.verbs().to_vec(),
+            },
+        );
         let target_platform = self.inner.policy.platform();
         let selector = match descriptor.target.as_deref() {
             Some(spec) => {
@@ -1776,6 +2114,39 @@ impl PermissionEngine {
             target: target.map(str::to_owned),
         };
         self.revoke(&descriptor, base)
+    }
+
+    /// Atomically applies a batch of already-validated deny revocation
+    /// rules (the staged `revokeSync` rules collected during policy-VM
+    /// initialization) to this engine.
+    ///
+    /// All additions land under one state lock and advance the revision by
+    /// at most one; if any rule is not a deny rule, the engine is sealed,
+    /// revocation is disabled, or the revocation cap would be exceeded, no
+    /// rule is applied at all. Repeated rules already present (or repeated
+    /// within the batch) are deduplicated like [`Self::revoke`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::Sealed`],
+    /// [`PermissionError::InvalidCombination`] for a non-deny or universal
+    /// (`--deny-all`) rule, or [`PermissionError::LimitExceeded`] when the
+    /// revocation cap would be exceeded.
+    pub fn apply_revocation_rules(
+        &self,
+        rules: &[PermissionRule],
+    ) -> Result<PermissionState, PermissionError> {
+        let mut state = lock_unpoisoned(&self.inner.state);
+        if state.sealed || !state.revocation_enabled {
+            return Err(PermissionError::Sealed);
+        }
+        let additions = Self::revocation_additions(&state, rules)?;
+        if additions.is_empty() {
+            return Ok(PermissionState::Denied);
+        }
+        state.revocations.extend(additions);
+        state.revision = state.revision.saturating_add(1);
+        Ok(PermissionState::Denied)
     }
 
     /// Evaluates one concrete event against policy, revocations, and hooks.
@@ -1981,6 +2352,44 @@ impl PermissionEngine {
         selector: Option<&str>,
         base: &Path,
     ) -> Result<PermissionState, PermissionError> {
+        self.query_with_extra_revocations(domain, verb, selector, base, &[])
+    }
+
+    /// Side-effect-free query that additionally accounts for `staged`
+    /// deny revocation rules as if they were already applied (used for
+    /// init-time `querySync` against revocations staged during policy-VM
+    /// initialization, before they commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError`] for invalid queries, or
+    /// [`PermissionError::InvalidCombination`] for a non-deny staged rule.
+    pub fn query_with_staged_revocations(
+        &self,
+        domain: PermissionDomain,
+        verb: Option<Verb>,
+        selector: Option<&str>,
+        base: &Path,
+        staged: &[PermissionRule],
+    ) -> Result<PermissionState, PermissionError> {
+        let mut extra: Vec<AtomicRule> = Vec::new();
+        for rule in staged {
+            if rule.effect() != Effect::Deny {
+                return Err(PermissionError::InvalidCombination);
+            }
+            extra.extend(rule.expanded_atomic_rules());
+        }
+        self.query_with_extra_revocations(domain, verb, selector, base, &extra)
+    }
+
+    fn query_with_extra_revocations(
+        &self,
+        domain: PermissionDomain,
+        verb: Option<Verb>,
+        selector: Option<&str>,
+        base: &Path,
+        extra_revocations: &[AtomicRule],
+    ) -> Result<PermissionState, PermissionError> {
         let (verbs, parsed_selector) = parse_query_target(domain, verb, selector, base)?;
         let mut state = self.inner.policy.query(domain, verb, selector, base)?;
         if state == PermissionState::Denied {
@@ -1989,19 +2398,23 @@ impl PermissionEngine {
 
         let platform = self.inner.policy.platform();
         let engine_state = lock_unpoisoned(&self.inner.state);
-        if !engine_state.revocations.is_empty() {
+        if !engine_state.revocations.is_empty() || !extra_revocations.is_empty() {
             for check_verb in &verbs {
                 if parsed_selector.as_ref().is_some_and(selector_is_exact)
                     && let Some(candidate) = candidate_from_selector(
                         *check_verb,
                         parsed_selector.as_ref().expect("checked"),
                     )
-                    && engine_state.revocations.iter().any(|rule| {
-                        rule.verb == *check_verb
-                            && rule.selector.as_ref().is_none_or(|selector| {
-                                selector.matches_candidate(&candidate, platform)
-                            })
-                    })
+                    && engine_state
+                        .revocations
+                        .iter()
+                        .chain(extra_revocations.iter())
+                        .any(|rule| {
+                            rule.verb == *check_verb
+                                && rule.selector.as_ref().is_none_or(|selector| {
+                                    selector.matches_candidate(&candidate, platform)
+                                })
+                        })
                 {
                     state = PermissionState::Denied;
                     break;
@@ -2013,16 +2426,24 @@ impl PermissionEngine {
                         parsed_selector.as_ref().expect("checked"),
                     )
                     && candidate_is_unresolved_hostname(&candidate)
-                    && engine_state.revocations.iter().any(|rule| {
-                        rule.verb == *check_verb
-                            && selector_targets_unresolved_ip(rule.selector.as_ref())
-                    })
+                    && engine_state
+                        .revocations
+                        .iter()
+                        .chain(extra_revocations.iter())
+                        .any(|rule| {
+                            rule.verb == *check_verb
+                                && selector_targets_unresolved_ip(rule.selector.as_ref())
+                        })
                 {
                     state = PermissionState::Conditional;
                 }
                 let mut scope_denied = false;
                 let mut scope_conditional = false;
-                for rule in &engine_state.revocations {
+                for rule in engine_state
+                    .revocations
+                    .iter()
+                    .chain(extra_revocations.iter())
+                {
                     if rule.verb != *check_verb {
                         continue;
                     }
@@ -2105,4 +2526,210 @@ fn _path_flavor_anchor(
     _: &CanonicalVfsPath,
     _: &CanonicalNpmPath,
 ) {
+}
+
+#[cfg(test)]
+mod activation_lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn activation_lock_serializes_and_rolls_back_without_attach() {
+        let engine = PermissionEngine::builder(PermissionPolicy::allow_all())
+            .with_revocation(true)
+            .build();
+        // First activator in flight.
+        let first_guard = engine.lock_policy_vm_activation();
+
+        let (acquired_tx, acquired_rx) = mpsc::channel::<()>();
+        let waiter_engine = engine.clone();
+        let waiter = std::thread::spawn(move || {
+            let guard = waiter_engine.lock_policy_vm_activation();
+            let _ = acquired_tx.send(());
+            // Simulate the waiter attaching its own source once the first
+            // activator has released the guard without attaching (failed
+            // init rollback).
+            let hook: Arc<dyn PermissionHook> =
+                Arc::new(|_: &PermissionEvent| PermissionDecision::Allow);
+            let observer: Arc<dyn PermissionObserver> =
+                Arc::new(|_: &super::super::PermissionAudit| {});
+            let attached = waiter_engine
+                .try_attach_trusted_hook_and_observer_once_with_guard(
+                    &guard,
+                    hook,
+                    observer,
+                    Arc::from("waiter-source"),
+                    Vec::new(),
+                )
+                .expect("waiter attaches after rollback");
+            assert!(attached);
+            drop(guard);
+        });
+
+        // While the first activator holds the guard, the waiter must not
+        // acquire it (and thus cannot spawn/execute any policy source).
+        assert!(
+            matches!(
+                acquired_rx.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "concurrent activation acquired the activation lock while held"
+        );
+        assert!(!engine.policy_vm_attached());
+
+        // First activator fails/releases without attaching: the reservation
+        // rolls back cleanly, leaving nothing attached.
+        drop(first_guard);
+        assert!(
+            !engine.policy_vm_attached(),
+            "failed activation must not leave an attachment behind"
+        );
+
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter must acquire the activation lock after rollback");
+        waiter.join().expect("waiter thread panicked");
+        assert_eq!(
+            engine.attached_policy_vm_source().as_deref(),
+            Some("waiter-source"),
+            "waiter attaches its source after the first activator rolled back"
+        );
+    }
+
+    #[test]
+    fn direct_attach_blocks_until_activation_guard_released() {
+        let engine = PermissionEngine::builder(PermissionPolicy::allow_all())
+            .with_revocation(true)
+            .build();
+        // An in-flight activation holds the guard.
+        let guard = engine.lock_policy_vm_activation();
+
+        let (done_tx, done_rx) = mpsc::channel::<bool>();
+        let direct_engine = engine.clone();
+        let direct = std::thread::spawn(move || {
+            let hook: Arc<dyn PermissionHook> =
+                Arc::new(|_: &PermissionEvent| PermissionDecision::Allow);
+            let observer: Arc<dyn PermissionObserver> =
+                Arc::new(|_: &super::super::PermissionAudit| {});
+            // Direct callers do not hold the guard: the call itself must
+            // acquire the activation lock and block until it is released.
+            let attached = direct_engine
+                .try_attach_trusted_hook_and_observer_once(
+                    hook,
+                    observer,
+                    Arc::from("direct-source"),
+                )
+                .expect("direct attach succeeds after guard release");
+            let _ = done_tx.send(attached);
+        });
+
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "direct attach completed while the activation guard was held"
+        );
+        assert!(!engine.policy_vm_attached());
+
+        drop(guard);
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("direct attach must complete after guard release"),
+            "direct attach must report the first attachment"
+        );
+        direct.join().expect("direct attach thread panicked");
+        assert_eq!(
+            engine.attached_policy_vm_source().as_deref(),
+            Some("direct-source")
+        );
+    }
+
+    #[test]
+    fn foreign_activation_guard_is_rejected() {
+        let build = || {
+            PermissionEngine::builder(PermissionPolicy::allow_all())
+                .with_revocation(true)
+                .build()
+        };
+        let engine_a = build();
+        let engine_b = build();
+        let make_hook = || -> Arc<dyn PermissionHook> {
+            Arc::new(|_: &PermissionEvent| PermissionDecision::Allow)
+        };
+        let make_observer =
+            || -> Arc<dyn PermissionObserver> { Arc::new(|_: &super::super::PermissionAudit| {}) };
+        // A guard minted by engine A must not authorize attachment to
+        // engine B through either `*_with_guard` entry point.
+        let guard_a = engine_a.lock_policy_vm_activation();
+        assert_eq!(guard_a.engine_id, Arc::as_ptr(&engine_a.inner) as usize);
+        assert!(
+            matches!(
+                engine_b.try_attach_trusted_hook_and_observer_once_with_guard(
+                    &guard_a,
+                    make_hook(),
+                    make_observer(),
+                    Arc::from("foreign-source"),
+                    Vec::new(),
+                ),
+                Err(PermissionError::Locked)
+            ),
+            "foreign guard must be rejected by try_attach..._with_guard"
+        );
+        assert!(!engine_b.policy_vm_attached());
+        assert!(
+            matches!(
+                engine_b.append_trusted_hook_and_observer_with_guard(
+                    &guard_a,
+                    make_hook(),
+                    make_observer(),
+                ),
+                Err(PermissionError::Locked)
+            ),
+            "foreign guard must be rejected by append..._with_guard"
+        );
+        assert!(!engine_b.policy_vm_attached());
+        // The owning engine still attaches with its own guard.
+        let attached = engine_a
+            .try_attach_trusted_hook_and_observer_once_with_guard(
+                &guard_a,
+                make_hook(),
+                make_observer(),
+                Arc::from("own-source"),
+                Vec::new(),
+            )
+            .expect("own guard attaches");
+        assert!(attached);
+        assert!(engine_a.policy_vm_attached());
+    }
+
+    #[test]
+    fn staged_deny_all_rejected_without_mutating_or_attaching() {
+        let engine = PermissionEngine::builder(PermissionPolicy::allow_all())
+            .with_revocation(true)
+            .build();
+        let guard = engine.lock_policy_vm_activation();
+        let hook: Arc<dyn PermissionHook> =
+            Arc::new(|_: &PermissionEvent| PermissionDecision::Allow);
+        let observer: Arc<dyn PermissionObserver> =
+            Arc::new(|_: &super::super::PermissionAudit| {});
+        let deny_all = PermissionRule::parse_flag("--deny-all", std::path::Path::new("/"))
+            .expect("deny-all parses");
+        assert!(deny_all.is_deny_all());
+        assert_eq!(
+            engine.try_attach_trusted_hook_and_observer_once_with_guard(
+                &guard,
+                hook,
+                observer,
+                Arc::from("deny-all-source"),
+                vec![deny_all],
+            ),
+            Err(PermissionError::InvalidCombination)
+        );
+        assert!(!engine.policy_vm_attached());
+        assert_eq!(engine.attached_policy_vm_source(), None);
+        assert_eq!(engine.revision(), 0);
+    }
 }

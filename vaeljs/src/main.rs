@@ -571,17 +571,18 @@ impl AllowRemote {
 pub(crate) struct CliPermissions {
     pub(crate) only_explicit: bool,
     pub(crate) flags: Vec<String>,
+    pub(crate) policy: Option<String>,
 }
 
 impl CliPermissions {
     fn present(&self) -> bool {
-        self.only_explicit || !self.flags.is_empty()
+        self.only_explicit || !self.flags.is_empty() || self.policy.is_some()
     }
 
     fn reject_on(&self, command: &str) -> Result<(), String> {
         if self.present() {
             Err(format!(
-                "`{command}` does not accept runtime permission flags (`--only-explicit`, `--allow-*`, `--deny-*`)"
+                "`{command}` does not accept runtime permission flags (`--only-explicit`, `--allow-*`, `--deny-*`, `--policy`)"
             ))
         } else {
             Ok(())
@@ -620,12 +621,18 @@ pub(crate) fn record_permission_flag(text: &str, cli: &mut CliPermissions) -> Re
         cli.only_explicit = true;
         return Ok(());
     }
-    if text == "--policy" || text.starts_with("--policy=") {
-        return Err(
-            "`--policy` policy scripts are not yet supported: refusing to start with an \
-             explicit policy script"
-                .to_string(),
-        );
+    if text == "--policy" {
+        return Err("`--policy` requires a value: use `--policy=<file>`".to_string());
+    }
+    if let Some(path) = text.strip_prefix("--policy=") {
+        if path.trim().is_empty() || path.chars().any(char::is_control) {
+            return Err(format!("`--policy` has an invalid file path: `{text}`"));
+        }
+        if cli.policy.is_some() {
+            return Err("`--policy` may be given only once".to_string());
+        }
+        cli.policy = Some(path.to_owned());
+        return Ok(());
     }
     vaeljs_module_policy::permissions::parse_cli_permission_flag(text, &startup_cwd_path()?)
         .map_err(|error| format!("invalid permission flag `{text}`: {}", error.message()))?;
@@ -719,12 +726,20 @@ fn is_recognized_permission_env_key(key: &str) -> bool {
 /// once from the process OS environment. A non-UTF-8 value for any
 /// recognized permission key is a startup error (fail closed) rather
 /// than being silently dropped.
-fn permission_env_entries() -> Result<Vec<(String, String)>, String> {
+///
+/// When `skip_policy_env` is set (an explicit CLI `--policy` overrides
+/// `VAELJS_POLICY`), the `VAELJS_POLICY` entry is skipped **before** its
+/// value is validated, so a non-UTF-8 overridden value cannot fail
+/// startup.
+fn permission_env_entries(skip_policy_env: bool) -> Result<Vec<(String, String)>, String> {
     let mut entries = Vec::new();
     for (key, value) in std::env::vars_os() {
         let Some(key) = key.to_str() else {
             continue;
         };
+        if skip_policy_env && key.eq_ignore_ascii_case("VAELJS_POLICY") {
+            continue;
+        }
         if !key.to_ascii_uppercase().starts_with("VAELJS_") {
             continue;
         }
@@ -749,11 +764,148 @@ fn permission_env_entries() -> Result<Vec<(String, String)>, String> {
 /// revocation enabled (a purely unconditional `--allow-all` composition
 /// keeps the sealed fast path instead). `--only-explicit` discards the
 /// environment and manifest layers entirely.
+/// Maximum accepted `--policy` / `VAELJS_POLICY` script size (256 KiB).
+pub(crate) const MAX_POLICY_SCRIPT_BYTES: u64 = 256 * 1024;
+
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` values for `load_policy_source`,
+/// spelled numerically per platform (mirrors `vaeljs-manifest`'s
+/// `o_nofollow_flag`; these crates do not depend on `libc` at runtime).
+#[cfg(unix)]
+const fn policy_open_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004 | 0x0100_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000 | 0x0800 | 0x80000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0x20000 | 0x0800 | 0x80000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv64",
+                target_arch = "s390x"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+/// Validates and reads one trusted policy script at launcher startup.
+/// Relative paths resolve against the startup working directory;
+/// missing, non-file, oversized, or unreadable paths are startup errors.
+///
+/// The file is opened exactly once (`O_NOFOLLOW | O_NONBLOCK` on Unix, so
+/// symlinks are rejected and FIFOs cannot hang startup) and the opened
+/// handle is validated (`is_file`, not world-writable on Unix) before a
+/// byte-capped read enforces the size limit while reading.
+pub(crate) fn load_policy_source(path_text: &str) -> Result<std::sync::Arc<str>, String> {
+    use std::io::Read as _;
+
+    if path_text.trim().is_empty() {
+        return Err("policy path is empty".to_owned());
+    }
+    let path = PathBuf::from(path_text);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        startup_cwd_path()?.join(path)
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = policy_open_flags();
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    let file = options
+        .open(&resolved)
+        .map_err(|error| format!("cannot read policy file `{path_text}`: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read policy file `{path_text}`: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("policy path `{path_text}` is not a file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.mode() & 0o002 != 0 {
+            return Err(format!("policy file `{path_text}` is world-writable"));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY_SCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read policy file `{path_text}`: {error}"))?;
+    if bytes.len() as u64 > MAX_POLICY_SCRIPT_BYTES {
+        return Err(format!(
+            "policy file `{path_text}` exceeds the {MAX_POLICY_SCRIPT_BYTES}-byte limit"
+        ));
+    }
+    let source = String::from_utf8(bytes)
+        .map_err(|_| format!("policy file `{path_text}` is not valid UTF-8"))?;
+    Ok(std::sync::Arc::from(source.as_str()))
+}
+
 pub(crate) fn resolve_cli_permissions(
     cli: &CliPermissions,
     manifest_layers: Vec<vaeljs_module_policy::permissions::ManifestPermissionLayer>,
     remote_run: bool,
-) -> Result<std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>, String> {
+) -> Result<
+    (
+        std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+        Option<std::sync::Arc<str>>,
+    ),
+    String,
+> {
     use vaeljs_module_policy::permissions::{
         EnvPermissionConfig, LauncherPermissionInputs, ManifestPermissionMode, PermissionEngine,
         PermissionLayer, compose_cli_permissions, parse_env_permissions,
@@ -762,7 +914,11 @@ pub(crate) fn resolve_cli_permissions(
     let env_config = if cli.only_explicit {
         EnvPermissionConfig::default()
     } else {
-        let entries = permission_env_entries()?;
+        // An explicit CLI `--policy` overrides `VAELJS_POLICY` entirely:
+        // `skip_policy_env` drops the env entry before UTF-8 validation so
+        // even a non-UTF-8 overridden value cannot fail startup (all other
+        // env rules still validate).
+        let entries = permission_env_entries(cli.policy.is_some())?;
         parse_env_permissions(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())), &cwd)
             .map_err(|error| format!("invalid permission environment: {}", error.message()))?
     };
@@ -776,7 +932,7 @@ pub(crate) fn resolve_cli_permissions(
         || env_config.policy_path.is_some()
         || !manifest_layers.is_empty();
     if !any_present {
-        return Ok(std::sync::Arc::new(PermissionEngine::allow_all()));
+        return Ok((std::sync::Arc::new(PermissionEngine::allow_all()), None));
     }
     let mut cli_layer = PermissionLayer::closed();
     for flag in &cli.flags {
@@ -792,17 +948,17 @@ pub(crate) fn resolve_cli_permissions(
         manifest_mode: ManifestPermissionMode::ActiveLocal,
         manifest_layers,
         cli_layer,
-        cli_policy: None,
+        cli_policy: cli.policy.clone(),
     })
     .map_err(|error| format!("invalid permissions: {}", error.message()))?;
-    if composed.policy_path.is_some() {
-        return Err(
-            "`--policy`/`VAELJS_POLICY` policy scripts are not yet supported: refusing to \
-             start with an explicit policy script"
-                .to_string(),
-        );
-    }
-    let engine = if composed.policy.is_unrestricted_fast_path() {
+    let policy_source = match &composed.policy_path {
+        Some(path) => Some(load_policy_source(path)?),
+        None => None,
+    };
+    // With a policy script, even an unrestricted composition is built
+    // unsealed with revocation enabled so the one-time trusted policy-VM
+    // attach can register its hook without unsealing a sealed engine.
+    let engine = if composed.policy.is_unrestricted_fast_path() && policy_source.is_none() {
         PermissionEngine::allow_all()
     } else {
         PermissionEngine::builder(composed.policy)
@@ -811,7 +967,7 @@ pub(crate) fn resolve_cli_permissions(
             .map_err(|error| format!("invalid permissions: {}", error.message()))?
     };
     engine.lock();
-    Ok(std::sync::Arc::new(engine))
+    Ok((std::sync::Arc::new(engine), policy_source))
 }
 
 /// The Node.js global-installer choice made on the command line.
@@ -2361,17 +2517,20 @@ fn run(
         Err(message) => return startup_failure(prog_name, &message),
     };
 
-    let permissions_engine = match resolve_cli_permissions(
+    let (permissions_engine, policy_source) = match resolve_cli_permissions(
         &permissions,
         manifest_permissions,
         matches!(input, Input::Url(_)),
     ) {
-        Ok(engine) => engine,
+        Ok(resolved) => resolved,
         Err(message) => return startup_failure(prog_name, &message),
     };
     let mut options = RuntimeOptions::new()
         .with_script_argv(script_argv(&input, script_args))
         .with_permissions_arc(permissions_engine);
+    if let Some(source) = policy_source {
+        options = options.with_permission_policy_source(source);
+    }
     if let Some(root) = local_cjs_root {
         if !effective.node_compat
             || !cfg!(all(feature = "node-compat", not(target_arch = "wasm32")))
@@ -2627,17 +2786,20 @@ fn run_tests(
     let mut failed_files = 0usize;
     for (file, (resolver, effective, manifest_permissions)) in files.iter().zip(settings) {
         println!("test {}:", file.display());
-        let permissions_engine =
+        let (permissions_engine, policy_source) =
             match resolve_cli_permissions(&permissions, manifest_permissions, false) {
-                Ok(engine) => engine,
+                Ok(resolved) => resolved,
                 Err(message) => return startup_failure(prog_name, &message),
             };
-        let runtime_options = match filter {
+        let mut runtime_options = match filter {
             Some(selected) => RuntimeOptions::new()
                 .with_test_filter(selected.to_owned())
                 .with_permissions_arc(permissions_engine),
             None => RuntimeOptions::new().with_permissions_arc(permissions_engine),
         };
+        if let Some(source) = policy_source {
+            runtime_options = runtime_options.with_permission_policy_source(source);
+        }
         let mut runtime = match create_runtime(
             allow_remote,
             resolver,

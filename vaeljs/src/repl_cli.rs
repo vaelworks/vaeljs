@@ -174,9 +174,9 @@ pub(crate) fn run(
         Ok(settings) => settings,
         Err(message) => return super::startup_failure(prog_name, &message),
     };
-    let permissions_engine =
+    let (permissions_engine, policy_source) =
         match super::resolve_cli_permissions(&permissions, manifest_permissions, false) {
-            Ok(engine) => engine,
+            Ok(resolved) => resolved,
             Err(message) => return super::startup_failure(prog_name, &message),
         };
     let discover_project_config = !matches!(config, ConfigChoice::Disabled);
@@ -193,6 +193,12 @@ pub(crate) fn run(
         options = options.with_history_file(path);
     }
     let startup_cwd = cwd.clone();
+    // Attach the policy VM once per shared PermissionEngine: only the
+    // first session factory call passes the source; `.clear`/hard-
+    // interrupt resets reuse the already-attached service instead of
+    // spawning duplicate policy VM threads/hooks (which also could
+    // unseal a sealed engine).
+    let mut pending_policy_source = policy_source;
     let make_session = move || -> Result<ReplSession, String> {
         let current = std::env::current_dir()
             .map_err(|error| format!("cannot determine working directory: {error}"))?;
@@ -204,6 +210,9 @@ pub(crate) fn run(
         let mut runtime_options = RuntimeOptions::new()
             .with_script_argv(argv.clone())
             .with_permissions_arc(std::sync::Arc::clone(&permissions_engine));
+        if let Some(source) = pending_policy_source.take() {
+            runtime_options = runtime_options.with_permission_policy_source(source);
+        }
         if npm.allow_native {
             runtime_options = runtime_options.with_local_cjs_root(startup_cwd.clone());
         }

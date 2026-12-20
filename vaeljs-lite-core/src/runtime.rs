@@ -1196,6 +1196,14 @@ pub struct RuntimeOptions {
     tokio_handle: Option<tokio::runtime::Handle>,
     test_filter: Option<String>,
     permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    /// Whether the caller explicitly supplied the engine via
+    /// `with_permissions`/`with_permissions_arc`. Distinguishes the sealed
+    /// default `allow_all` engine (which
+    /// `with_permission_policy_source` replaces with an unsealed default)
+    /// from a caller-supplied sealed engine (which is kept and then
+    /// rejected at activation).
+    permissions_explicit: bool,
+    permission_policy_source: Option<std::sync::Arc<str>>,
 }
 
 impl Default for RuntimeOptions {
@@ -1286,6 +1294,8 @@ impl RuntimeOptions {
             permissions: std::sync::Arc::new(
                 vaeljs_module_policy::permissions::PermissionEngine::allow_all(),
             ),
+            permissions_explicit: false,
+            permission_policy_source: None,
         }
     }
 
@@ -1304,6 +1314,7 @@ impl RuntimeOptions {
         engine: vaeljs_module_policy::permissions::PermissionEngine,
     ) -> Self {
         self.permissions = std::sync::Arc::new(engine);
+        self.permissions_explicit = true;
         self
     }
 
@@ -1315,6 +1326,7 @@ impl RuntimeOptions {
         engine: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
     ) -> Self {
         self.permissions = engine;
+        self.permissions_explicit = true;
         self
     }
 
@@ -1324,6 +1336,92 @@ impl RuntimeOptions {
         &self,
     ) -> std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine> {
         std::sync::Arc::clone(&self.permissions)
+    }
+
+    /// Supplies trusted JavaScript policy source run in an isolated
+    /// same-engine (QuickJS) policy VM — never in the guest realm —
+    /// before guest code evaluates. The script registers authorizers
+    /// with `Vael.permissions.on(...)` / `once(...)` (including
+    /// `{ mode: "audit" }` observers); it is auto-locked afterwards.
+    ///
+    /// When unset (the default) no policy thread is spawned and the
+    /// sealed `allow_all` fast path is untouched. Static `--deny-*` rules
+    /// and Rust hook vetoes always win over JS authorizers. On
+    /// `wasm32-unknown-unknown`, [`Runtime::with_options`] rejects a
+    /// configured source with a typed error instead of ignoring it.
+    ///
+    /// # Engine sealing
+    ///
+    /// `RuntimeOptions::new().with_permission_policy_source(source)` works
+    /// out of the box: when no engine was explicitly supplied via
+    /// [`Self::with_permissions`] or [`Self::with_permissions_arc`], this
+    /// replaces the sealed default `allow_all` engine with an unsealed
+    /// (revocation-enabled) `allow_all` engine so the policy VM can attach.
+    /// If you explicitly pass a sealed `PermissionEngine` (for example
+    /// `PermissionEngine::allow_all()`) together with a policy source,
+    /// [`Runtime::with_options`] returns a sealed-permission error and no
+    /// policy thread is started; supply a revocation-enabled engine built
+    /// with `PermissionEngine::builder(...).with_revocation(true)` instead.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use vaeljs_lite_core::{Runtime, RuntimeOptions};
+    ///
+    /// # fn main() -> Result<(), vaeljs_lite_core::Error> {
+    /// let policy = r#"
+    ///   Vael.permissions.on("env:read", (info) => {
+    ///     if (info.key === "PUBLIC_NAME") return true;
+    ///     if (info.key === "SECRET_KEY") return false;
+    ///     return { allow: false, reason: "environment key not allowed by policy" };
+    ///   });
+    /// "#;
+    /// let mut runtime = Runtime::with_options(
+    ///     RuntimeOptions::new().with_permission_policy_source(policy),
+    /// )?;
+    /// runtime.run_source("main.js", "1;")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_permission_policy_source(mut self, source: impl Into<std::sync::Arc<str>>) -> Self {
+        if !self.permissions_explicit {
+            self.permissions = std::sync::Arc::new(
+                vaeljs_module_policy::permissions::PermissionEngine::builder(
+                    vaeljs_module_policy::permissions::PermissionPolicy::allow_all(),
+                )
+                .with_revocation(true)
+                .build(),
+            );
+        }
+        self.permission_policy_source = Some(source.into());
+        self
+    }
+
+    /// Starts the isolated JS policy VM configured via
+    /// [`Self::with_permission_policy_source`] and registers it on the
+    /// shared permission engine. No-op when no source is configured.
+    fn activate_permission_policy(&self) -> Result<(), Error> {
+        let Some(source) = &self.permission_policy_source else {
+            return Ok(());
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = source;
+            Err(Error::Init {
+                message: "ERR_PERMISSION_POLICY_UNSUPPORTED: JavaScript permission policy \
+                          sources are not supported on wasm32-unknown-unknown"
+                    .to_owned(),
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::policy_vm::activate_policy_source(&self.permissions, source).map_err(|message| {
+                Error::Init {
+                    message: format!("permission policy: {message}"),
+                }
+            })
+        }
     }
 
     /// Restricts `run_tests` to tests whose name contains `filter`.
@@ -2158,6 +2256,7 @@ impl Runtime {
 
     /// Creates a QuickJS runtime configured with explicit [`RuntimeOptions`].
     pub fn with_options(options: RuntimeOptions) -> Result<Self, Error> {
+        options.activate_permission_policy()?;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_termination =
             Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
@@ -2343,6 +2442,7 @@ impl Runtime {
         options: RuntimeOptions,
         transport: std::sync::Arc<dyn vaeljs_remote::RemoteTransport>,
     ) -> Result<Self, Error> {
+        options.activate_permission_policy()?;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_termination =
             Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));

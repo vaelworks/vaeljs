@@ -210,6 +210,8 @@ mod permissions_api;
     )
 ))]
 mod platform_os;
+#[cfg(not(target_arch = "wasm32"))]
+mod policy_vm;
 #[cfg(any(
     feature = "vael-assert",
     feature = "vael-test",
@@ -274,6 +276,7 @@ pub mod host {
 pub use vaeljs_module_policy::permissions;
 pub use vaeljs_module_policy::permissions::{
     PermissionEngine, PermissionEngineBuilder, PermissionPolicy, PermissionRule,
+    PolicyVmActivationGuard,
 };
 
 #[cfg(feature = "npm")]

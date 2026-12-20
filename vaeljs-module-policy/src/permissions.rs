@@ -26,6 +26,7 @@ pub use matcher::{
 };
 pub use policy::{
     PermissionEngine, PermissionEngineBuilder, PermissionLayer, PermissionPolicy, PermissionSet,
+    PolicyVmActivationGuard, expand_revocation_verbs,
 };
 pub use rule::{PermissionRule, parse_cli_permission_flag, parse_cli_permission_flags};
 pub use types::{
