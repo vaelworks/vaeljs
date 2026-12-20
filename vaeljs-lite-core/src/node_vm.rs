@@ -437,6 +437,14 @@ fn coded(ctx: &Ctx<'_>, code: &'static str, message: &str) -> Error {
     throw_with_code(ctx, None, Some(code), message)
 }
 
+/// Permission gate for every VM effect (`sys:vm`): fast path passes,
+/// otherwise the snapshot engine decides on `context`/`eval`.
+fn vm_gate(ctx: &Ctx<'_>, resource: &str, operation: &str) -> Result<()> {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::check_sys_vm_snapshot(&snap, resource, "node:vm", operation)
+        .map_err(|_| coded(ctx, "ERR_ACCESS_DENIED", "Permission denied: sys:vm"))
+}
+
 fn new_realm(parent: &Ctx<'_>, runtime: &rquickjs::Runtime) -> Result<Context> {
     // SAFETY: the caller holds the parent's runtime lock through the active
     // Ctx. JS_NewContext takes no Rust lock and transfers one owned reference.
@@ -1055,6 +1063,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, vm: &Rc<VmState>)
                   sandbox: Value<'js>,
                   name: JsString<'js>,
                   origin: JsString<'js>| {
+                vm_gate(&ctx, "context", "vmCreate")?;
                 let name_c = bounded(&ctx, name, MAX_METADATA_BYTES)?;
                 let origin_c = bounded(&ctx, origin, MAX_METADATA_BYTES)?;
                 let name = String::from_utf8_lossy(name_c.as_bytes()).into_owned();
@@ -1072,6 +1081,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, vm: &Rc<VmState>)
                   source: JsString<'js>,
                   display: JsString<'js>,
                   options: Array<'js>| {
+                vm_gate(&ctx, "eval", "vmCheck")?;
                 let vm = state(&ctx, &handle)?;
                 let _frame = vm.enter(&ctx, 0)?;
                 let display = DisplayOptions::read(&ctx, display, options)?;
@@ -1096,6 +1106,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, vm: &Rc<VmState>)
                   target: Value<'js>,
                   timeout: u32,
                   sigint: bool| {
+                vm_gate(&ctx, "eval", "vmRun")?;
                 let vm = state(&ctx, &handle)?;
                 let display = DisplayOptions::read(&ctx, display, options)?;
                 let code = bounded(&ctx, source, MAX_SCRIPT_BYTES)?;
@@ -1180,6 +1191,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, vm: &Rc<VmState>)
                   target: Value<'js>,
                   params: Array<'js>,
                   extensions: Array<'js>| {
+                vm_gate(&ctx, "eval", "vmCompileFunction")?;
                 let vm = state(&ctx, &handle)?;
                 let _frame = vm.enter(&ctx, 0)?;
                 let display = DisplayOptions::read(&ctx, display, options)?;

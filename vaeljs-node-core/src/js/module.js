@@ -872,8 +872,12 @@
         } catch {
             // Homedir unavailable: omit global roots.
         }
-        if (typeof processMod.execPath === "string" && processMod.execPath !== "") {
-            pushPath(pathMod.join(pathMod.dirname(pathMod.dirname(processMod.execPath)), "lib", "node"));
+        try {
+            if (typeof processMod.execPath === "string" && processMod.execPath !== "") {
+                pushPath(pathMod.join(pathMod.dirname(pathMod.dirname(processMod.execPath)), "lib", "node"));
+            }
+        } catch {
+            // execPath unavailable (permission denied): omit prefix root.
         }
         return paths;
     }

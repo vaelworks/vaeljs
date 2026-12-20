@@ -246,37 +246,80 @@ async fn acquire_nss_permit() -> Result<tokio::sync::OwnedSemaphorePermit, Bindi
 // ---------- vael:unix/user ----------
 
 #[op2(fast)]
-fn op_vael_unix_user_is_available() -> bool {
+fn op_vael_unix_user_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:unix/user", "isAvailable").is_err() {
+        return false;
+    }
     user::is_available()
 }
 
 #[op2]
-fn op_vael_unix_user_uid() -> JsOutcome<u32> {
+fn op_vael_unix_user_uid(state: &mut OpState) -> JsOutcome<u32> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/user", "uid") {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(user::uid())
 }
 
 #[op2]
-fn op_vael_unix_user_euid() -> JsOutcome<u32> {
+fn op_vael_unix_user_euid(state: &mut OpState) -> JsOutcome<u32> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/user", "euid") {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(user::euid())
 }
 
 #[op2]
-fn op_vael_unix_user_gid() -> JsOutcome<u32> {
+fn op_vael_unix_user_gid(state: &mut OpState) -> JsOutcome<u32> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/user", "gid") {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(user::gid())
 }
 
 #[op2]
-fn op_vael_unix_user_egid() -> JsOutcome<u32> {
+fn op_vael_unix_user_egid(state: &mut OpState) -> JsOutcome<u32> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/user", "egid") {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(user::egid())
 }
 
 #[op2]
-fn op_vael_unix_user_groups_sync() -> JsOutcome<Vec<u32>> {
+fn op_vael_unix_user_groups_sync(state: &mut OpState) -> JsOutcome<Vec<u32>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:unix/user", "groupsSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(user::groups())
 }
 
 #[op2]
 async fn op_vael_unix_user_groups(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<u32>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:unix/user", "groups")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let permit = match acquire_nss_permit().await {
         Ok(permit) => permit,
         Err(err) => return JsOutcome(Err(err)),
@@ -290,8 +333,17 @@ async fn op_vael_unix_user_groups(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<
 
 #[op2]
 fn op_vael_unix_user_get_passwd_sync(
+    state: &mut OpState,
     #[scoped] key: JsInput<OwnedLookupKey>,
 ) -> JsOutcome<Option<PasswdEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:unix/user", "getPasswdSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(k) => JsOutcome::from_res(user::get_passwd(k.as_ref())),
@@ -303,6 +355,14 @@ async fn op_vael_unix_user_get_passwd(
     state: Rc<RefCell<OpState>>,
     #[scoped] key: JsInput<OwnedLookupKey>,
 ) -> JsOutcome<Option<PasswdEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:unix/user", "getPasswd")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(k) => {
@@ -321,8 +381,17 @@ async fn op_vael_unix_user_get_passwd(
 
 #[op2]
 fn op_vael_unix_user_get_group_sync(
+    state: &mut OpState,
     #[scoped] key: JsInput<OwnedLookupKey>,
 ) -> JsOutcome<Option<GroupEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:unix/user", "getGroupSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(k) => JsOutcome::from_res(user::get_group(k.as_ref())),
@@ -334,6 +403,14 @@ async fn op_vael_unix_user_get_group(
     state: Rc<RefCell<OpState>>,
     #[scoped] key: JsInput<OwnedLookupKey>,
 ) -> JsOutcome<Option<GroupEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:unix/user", "getGroup")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(k) => {
@@ -351,10 +428,40 @@ async fn op_vael_unix_user_get_group(
 }
 
 #[op2]
-fn op_vael_unix_user_umask(#[scoped] mask: JsInput<OptU32Arg>) -> JsOutcome<u32> {
+fn op_vael_unix_user_umask(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] mask: JsInput<OptU32Arg>,
+) -> JsOutcome<u32> {
     match mask.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(OptU32Arg(m)) => {
+            // Mutation (an argument was supplied) requires
+            // `sys:control@resource:umask` at the Rust boundary; the
+            // 0-argument query stays gated as `sys:read` by the JS
+            // wrapper (`vael:unix/user`).
+            if m.is_some() {
+                let denied = {
+                    let st = state.borrow();
+                    crate::perm_state::check_sys_for_state(
+                        &st,
+                        vaeljs_module_policy::permissions::SysVerb::Control,
+                        "umask",
+                        "umask",
+                        "vael:unix/user",
+                        "umask",
+                    )
+                    .map_err(|d| {
+                        BindingError::coded(
+                            "VAEL_PERMISSION_DENIED",
+                            format!("Permission denied: {}", d.verb.name()),
+                        )
+                    })
+                    .err()
+                };
+                if let Some(e) = denied {
+                    return JsOutcome(Err(e));
+                }
+            }
             JsOutcome::from_res(user::umask_for_role(crate::runtime::is_worker(), m))
         }
     }
@@ -363,7 +470,10 @@ fn op_vael_unix_user_umask(#[scoped] mask: JsInput<OptU32Arg>) -> JsOutcome<u32>
 // ---------- vael:unix/signals ----------
 
 #[op2(fast)]
-fn op_vael_unix_signals_is_available() -> bool {
+fn op_vael_unix_signals_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:unix/signals", "isAvailable").is_err() {
+        return false;
+    }
     signals::is_available()
 }
 
@@ -378,15 +488,32 @@ fn cached_signal_names() -> &'static [String] {
 }
 
 #[op2]
-fn op_vael_unix_signals_list() -> JsOutcome<Vec<String>> {
+fn op_vael_unix_signals_list(state: &mut OpState) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:unix/signals", "listSignals")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome(Ok(cached_signal_names().to_vec()))
 }
 
 #[op2]
 fn op_vael_unix_signals_number(
+    state: &mut OpState,
     scope: &mut v8::PinScope<'_, '_>,
     signal: v8::Local<'_, v8::Value>,
 ) -> JsOutcome<i32> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:unix/signals", "signalNumber")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let name = match read_str_with_code(
         scope,
         signal,
@@ -435,9 +562,18 @@ fn parse_signal_value(
 
 #[op2]
 fn op_vael_unix_signals_name(
+    state: &mut OpState,
     scope: &mut v8::PinScope<'_, '_>,
     signal: v8::Local<'_, v8::Value>,
 ) -> JsOutcome<Option<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:unix/signals", "signalName")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     if !signal.is_number() {
         return JsOutcome(Err(BindingError::Type("signal must be a number")));
     }
@@ -453,11 +589,19 @@ fn op_vael_unix_signals_name(
 
 #[op2]
 fn op_vael_unix_signals_kill(
+    state: &mut OpState,
     scope: &mut v8::PinScope<'_, '_>,
     #[scoped] pid_or_pgid: JsInput<I32Arg>,
     signal: v8::Local<'_, v8::Value>,
     #[scoped] options: JsInput<KillOptionsArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/signals", "kill")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     if crate::runtime::is_worker() {
         return JsOutcome(Err(BindingError::coded(
             "VAEL_UNIX_PERMISSION_DENIED",
@@ -485,9 +629,17 @@ fn op_vael_unix_signals_kill(
 
 #[op2]
 fn op_vael_unix_signals_raise(
+    state: &mut OpState,
     scope: &mut v8::PinScope<'_, '_>,
     signal: v8::Local<'_, v8::Value>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/signals", "raise")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     if crate::runtime::is_worker() {
         return JsOutcome(Err(BindingError::coded(
             "VAEL_UNIX_PERMISSION_DENIED",
@@ -508,12 +660,24 @@ fn op_vael_unix_signals_raise(
 // ---------- vael:unix/rlimit ----------
 
 #[op2(fast)]
-fn op_vael_unix_rlimit_is_available() -> bool {
+fn op_vael_unix_rlimit_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:unix/rlimit", "isAvailable").is_err() {
+        return false;
+    }
     rlimit::is_available()
 }
 
 #[op2]
-fn op_vael_unix_rlimit_get(#[scoped] resource: JsInput<ResourceArg>) -> JsOutcome<RLimit> {
+fn op_vael_unix_rlimit_get(
+    state: &mut OpState,
+    #[scoped] resource: JsInput<ResourceArg>,
+) -> JsOutcome<RLimit> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/rlimit", "get") {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match resource.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(ResourceArg(res)) => JsOutcome::from_res(res.and_then(rlimit::get)),
@@ -522,10 +686,17 @@ fn op_vael_unix_rlimit_get(#[scoped] resource: JsInput<ResourceArg>) -> JsOutcom
 
 #[op2]
 fn op_vael_unix_rlimit_set(
+    state: &mut OpState,
     #[scoped] resource: JsInput<ResourceArg>,
     #[scoped] soft: JsInput<OptLimitArg>,
     #[scoped] hard: JsInput<OptLimitArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:unix/rlimit", "set") {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let res = match resource.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(ResourceArg(r)) => r,

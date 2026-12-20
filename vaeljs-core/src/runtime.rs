@@ -514,10 +514,13 @@ fn process_env_key_valid(key: &str) -> bool {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
+    feature = "vael-config",
     feature = "vael-fmt",
     feature = "vael-log",
     feature = "vael-metrics",
-    feature = "vael-trace"
+    feature = "vael-s3",
+    feature = "vael-trace",
+    feature = "vael-otel"
 ))]
 fn process_env_snapshot_key_valid(key: &str) -> bool {
     !key.is_empty() && !key.contains('\0')
@@ -771,10 +774,13 @@ pub(crate) fn validate_process_env_snapshot(
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
+    feature = "vael-config",
     feature = "vael-fmt",
     feature = "vael-log",
     feature = "vael-metrics",
-    feature = "vael-trace"
+    feature = "vael-s3",
+    feature = "vael-trace",
+    feature = "vael-otel"
 ))]
 fn process_env_key_alias(key: &str) -> String {
     key.to_uppercase()
@@ -784,10 +790,13 @@ fn process_env_key_alias(key: &str) -> String {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
+    feature = "vael-config",
     feature = "vael-fmt",
     feature = "vael-log",
     feature = "vael-metrics",
-    feature = "vael-trace"
+    feature = "vael-s3",
+    feature = "vael-trace",
+    feature = "vael-otel"
 ))]
 fn process_env_keys_equal(candidate: &str, key: &str) -> bool {
     #[cfg(windows)]
@@ -804,10 +813,13 @@ fn process_env_keys_equal(candidate: &str, key: &str) -> bool {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
+    feature = "vael-config",
     feature = "vael-fmt",
     feature = "vael-log",
     feature = "vael-metrics",
-    feature = "vael-trace"
+    feature = "vael-s3",
+    feature = "vael-trace",
+    feature = "vael-otel"
 ))]
 fn process_env_map_get(map: &HashMap<String, String>, key: &str) -> Option<String> {
     if !process_env_snapshot_key_valid(key) {
@@ -1189,7 +1201,18 @@ impl WorkerEnvStore {
             .collect()
     }
 
-    #[cfg(feature = "node-compat")]
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-config",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-s3",
+        feature = "vael-trace",
+        feature = "vael-otel"
+    ))]
     pub(crate) fn process_get(&self, key: &str) -> Option<String> {
         if !process_env_snapshot_key_valid(key) {
             return None;
@@ -3020,6 +3043,10 @@ impl Runtime {
             .with_node_compat(node_compat)
             .with_host_modules(host_table)
             .with_blocked_builtins(inherited_blocked_builtins.clone())
+            .with_permissions(
+                std::sync::Arc::clone(&host_config.permissions),
+                crate::perm_state::startup_cwd_fallback(),
+            )
             .with_bare_node_specifiers(bare_node_specifiers && node_compat);
             loader.set_npm_cjs(npm_cjs && node_compat);
             Rc::new(loader)
@@ -3031,6 +3058,10 @@ impl Runtime {
                 FileModuleLoader::new(remote.clone(), import_resolver)
                     .with_node_compat(node_compat)
                     .with_host_modules(host_table)
+                    .with_permissions(
+                        std::sync::Arc::clone(&host_config.permissions),
+                        crate::perm_state::startup_cwd_fallback(),
+                    )
                     .with_blocked_builtins(inherited_blocked_builtins.clone())
                     .with_bare_node_specifiers(bare_node_specifiers && node_compat),
             )
@@ -3291,6 +3322,17 @@ impl Runtime {
         extensions.push(crate::platform_os::freebsd::vaeljs_freebsd::init());
         #[cfg(feature = "vael-os-facades")]
         extensions.push(crate::platform_os::os_facades::vaeljs_os_facades::init());
+        #[cfg(any(
+            feature = "vael-unix",
+            feature = "vael-linux",
+            feature = "vael-darwin",
+            feature = "vael-darwin-plist",
+            feature = "vael-freebsd",
+            feature = "vael-os-facades",
+            feature = "vael-win32",
+            feature = "vael-win32-pe"
+        ))]
+        extensions.push(crate::platform_os::vaeljs_platform_gate::init());
         #[cfg(feature = "vael-win32")]
         extensions.push(crate::win32::vaeljs_win32::init());
         #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
@@ -4716,6 +4758,43 @@ fn install_vael_host_modules(js: &mut JsRuntime, modules: &[HostModule]) -> Resu
                 module.specifier()
             ))
         })?;
+        // Fail closed without aborting assembly: a custom wrapper
+        // that cannot be stripped safely in checked mode is not
+        // preloaded into the snapshot; the loader throws
+        // VAEL_PERMISSION_DENIED when guest code imports it.
+        if module.esm_wrapper().is_some() {
+            let op_state = js.op_state();
+            let strip_ok = {
+                let state = op_state.borrow();
+                match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+                    Some(perm) if !perm.is_unrestricted_fast_path() => {
+                        let engine = std::sync::Arc::clone(&perm.engine);
+                        let callable: Vec<String> = module
+                            .sync_fns()
+                            .keys()
+                            .chain(module.async_fns().keys())
+                            .cloned()
+                            .collect();
+                        let specifier = module.specifier().to_owned();
+                        vaeljs_module_policy::host::try_strip_denied_esm_exports(
+                            module.esm_wrapper().expect("custom wrapper checked above"),
+                            |name| {
+                                callable.iter().any(|c| c == name)
+                                    || crate::perm_state::check_sys_host(
+                                        &engine, &specifier, name, &specifier, name,
+                                    )
+                                    .is_ok()
+                            },
+                        )
+                        .is_ok()
+                    }
+                    _ => true,
+                }
+            };
+            if !strip_ok {
+                continue;
+            }
+        }
         let mod_id = poll_sync_module_future(Box::pin(js.load_side_es_module(&spec_url)))?;
         let eval_fut = js.mod_evaluate(mod_id);
         poll_sync_module_future(Box::pin(

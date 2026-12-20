@@ -857,27 +857,62 @@ impl ToV8Payload for Vec<RcVarEntry> {
 // ---------- vael:freebsd/jails ----------
 
 #[op2(fast)]
-fn op_vael_freebsd_jails_is_available() -> bool {
+fn op_vael_freebsd_jails_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:freebsd/jails", "isAvailable").is_err() {
+        return false;
+    }
     jails::is_available()
 }
 
 #[op2]
-fn op_vael_freebsd_jails_is_jailed() -> JsOutcome<bool> {
+fn op_vael_freebsd_jails_is_jailed(state: &mut OpState) -> JsOutcome<bool> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/jails", "isJailed")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(jails::is_jailed())
 }
 
 #[op2]
-fn op_vael_freebsd_jails_current_jid() -> JsOutcome<i32> {
+fn op_vael_freebsd_jails_current_jid(state: &mut OpState) -> JsOutcome<i32> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/jails", "currentJid")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(jails::current_jid())
 }
 
 #[op2]
-fn op_vael_freebsd_jails_list_sync() -> JsOutcome<Vec<JailInfo>> {
+fn op_vael_freebsd_jails_list_sync(state: &mut OpState) -> JsOutcome<Vec<JailInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/jails", "listSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(jails::list())
 }
 
 #[op2]
 async fn op_vael_freebsd_jails_list(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<JailInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/jails", "list")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     run_freebsd_blocking(state, default_command_deadline(), None, |deadline| {
         jails::list_with_deadline(deadline)
     })
@@ -885,7 +920,18 @@ async fn op_vael_freebsd_jails_list(state: Rc<RefCell<OpState>>) -> JsOutcome<Ve
 }
 
 #[op2]
-fn op_vael_freebsd_jails_get_sync(#[scoped] id: JsInput<JailIdArg>) -> JsOutcome<Option<JailInfo>> {
+fn op_vael_freebsd_jails_get_sync(
+    state: &mut OpState,
+    #[scoped] id: JsInput<JailIdArg>,
+) -> JsOutcome<Option<JailInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/jails", "getSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match id.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(JailIdArg(s)) => JsOutcome::from_res(jails::get(&s)),
@@ -897,6 +943,14 @@ async fn op_vael_freebsd_jails_get(
     state: Rc<RefCell<OpState>>,
     #[scoped] id: JsInput<JailIdArg>,
 ) -> JsOutcome<Option<JailInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/jails", "get")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match id.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(JailIdArg(s)) => {
@@ -909,7 +963,18 @@ async fn op_vael_freebsd_jails_get(
 }
 
 #[op2]
-fn op_vael_freebsd_jails_parse(#[scoped] text: JsInput<FbsdStrArg>) -> JsOutcome<Vec<JailInfo>> {
+fn op_vael_freebsd_jails_parse(
+    state: &mut OpState,
+    #[scoped] text: JsInput<FbsdStrArg>,
+) -> JsOutcome<Vec<JailInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/jails", "parseJlsJson")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match text.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(t)) => JsOutcome::from_res(jails::parse_jls_json(&t)),
@@ -919,17 +984,36 @@ fn op_vael_freebsd_jails_parse(#[scoped] text: JsInput<FbsdStrArg>) -> JsOutcome
 // ---------- vael:freebsd/rc ----------
 
 #[op2(fast)]
-fn op_vael_freebsd_rc_is_available() -> bool {
+fn op_vael_freebsd_rc_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "isAvailable").is_err() {
+        return false;
+    }
     rc::is_available()
 }
 
 #[op2]
-fn op_vael_freebsd_rc_list_sync() -> JsOutcome<Vec<String>> {
+fn op_vael_freebsd_rc_list_sync(state: &mut OpState) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "listSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     JsOutcome::from_res(rc::list())
 }
 
 #[op2]
 async fn op_vael_freebsd_rc_list(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/rc", "list")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     run_freebsd_blocking(state, default_command_deadline(), None, |deadline| {
         rc::list_with_deadline(deadline)
     })
@@ -938,8 +1022,17 @@ async fn op_vael_freebsd_rc_list(state: Rc<RefCell<OpState>>) -> JsOutcome<Vec<S
 
 #[op2]
 fn op_vael_freebsd_rc_status_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<FbsdStrArg>,
 ) -> JsOutcome<RcServiceStatus> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "statusSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => JsOutcome::from_res(rc::status(&s)),
@@ -951,6 +1044,14 @@ async fn op_vael_freebsd_rc_status(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<FbsdStrArg>,
 ) -> JsOutcome<RcServiceStatus> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/rc", "status")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => {
@@ -1113,7 +1214,18 @@ rc_void_op!(
 );
 
 #[op2]
-fn op_vael_freebsd_rc_is_active_sync(#[scoped] service: JsInput<FbsdStrArg>) -> JsOutcome<bool> {
+fn op_vael_freebsd_rc_is_active_sync(
+    state: &mut OpState,
+    #[scoped] service: JsInput<FbsdStrArg>,
+) -> JsOutcome<bool> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "isActiveSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => JsOutcome::from_res(rc::is_active(&s)),
@@ -1125,6 +1237,14 @@ async fn op_vael_freebsd_rc_is_active(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<FbsdStrArg>,
 ) -> JsOutcome<bool> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/rc", "isActive")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => {
@@ -1137,7 +1257,18 @@ async fn op_vael_freebsd_rc_is_active(
 }
 
 #[op2]
-fn op_vael_freebsd_rc_is_enabled_sync(#[scoped] service: JsInput<FbsdStrArg>) -> JsOutcome<bool> {
+fn op_vael_freebsd_rc_is_enabled_sync(
+    state: &mut OpState,
+    #[scoped] service: JsInput<FbsdStrArg>,
+) -> JsOutcome<bool> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "isEnabledSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => JsOutcome::from_res(rc::is_enabled(&s)),
@@ -1149,6 +1280,16 @@ async fn op_vael_freebsd_rc_is_enabled(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<FbsdStrArg>,
 ) -> JsOutcome<bool> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:freebsd/rc",
+        "isEnabled",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => {
@@ -1162,8 +1303,17 @@ async fn op_vael_freebsd_rc_is_enabled(
 
 #[op2]
 fn op_vael_freebsd_rc_rcvar_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<FbsdStrArg>,
 ) -> JsOutcome<Vec<RcVarEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "rcvarSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => JsOutcome::from_res(rc::rcvar(&s)),
@@ -1175,6 +1325,14 @@ async fn op_vael_freebsd_rc_rcvar(
     state: Rc<RefCell<OpState>>,
     #[scoped] service: JsInput<FbsdStrArg>,
 ) -> JsOutcome<Vec<RcVarEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/rc", "rcvar")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match service.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => {
@@ -1188,8 +1346,17 @@ async fn op_vael_freebsd_rc_rcvar(
 
 #[op2]
 fn op_vael_freebsd_rc_get_sysrc_sync(
+    state: &mut OpState,
     #[scoped] key: JsInput<FbsdStrArg>,
 ) -> JsOutcome<Option<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "getSysrcSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(k)) => JsOutcome::from_res(rc::get_sysrc(&k)),
@@ -1201,6 +1368,14 @@ async fn op_vael_freebsd_rc_get_sysrc(
     state: Rc<RefCell<OpState>>,
     #[scoped] key: JsInput<FbsdStrArg>,
 ) -> JsOutcome<Option<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/rc", "getSysrc")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match key.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(k)) => {
@@ -1214,9 +1389,18 @@ async fn op_vael_freebsd_rc_get_sysrc(
 
 #[op2]
 fn op_vael_freebsd_rc_set_sysrc_sync(
+    state: &mut OpState,
     #[scoped] key: JsInput<FbsdStrArg>,
     #[scoped] value: JsInput<FbsdStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "setSysrcSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let k = match key.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => s,
@@ -1234,6 +1418,14 @@ async fn op_vael_freebsd_rc_set_sysrc(
     #[scoped] key: JsInput<FbsdStrArg>,
     #[scoped] value: JsInput<FbsdStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:freebsd/rc", "setSysrc")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let k = match key.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(FbsdStrArg(s)) => s,
@@ -1249,7 +1441,18 @@ async fn op_vael_freebsd_rc_set_sysrc(
 }
 
 #[op2]
-fn op_vael_freebsd_rc_parse_list(#[scoped] text: JsInput<FbsdStrArg>) -> JsOutcome<Vec<String>> {
+fn op_vael_freebsd_rc_parse_list(
+    state: &mut OpState,
+    #[scoped] text: JsInput<FbsdStrArg>,
+) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "parseServiceList")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match text.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(t)) => JsOutcome(Ok(rc::parse_service_list(&t))),
@@ -1258,11 +1461,20 @@ fn op_vael_freebsd_rc_parse_list(#[scoped] text: JsInput<FbsdStrArg>) -> JsOutco
 
 #[op2]
 fn op_vael_freebsd_rc_parse_status(
+    state: &mut OpState,
     #[scoped] service: JsInput<FbsdStrArg>,
     #[scoped] exit_code: JsInput<I32Arg>,
     #[scoped] stdout: JsInput<FbsdStrArg>,
     #[scoped] stderr: JsInput<FbsdStrArg>,
 ) -> JsOutcome<RcServiceStatus> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "parseServiceStatus")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let s = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(FbsdStrArg(v)) => v,
@@ -1284,8 +1496,17 @@ fn op_vael_freebsd_rc_parse_status(
 
 #[op2]
 fn op_vael_freebsd_rc_parse_rcvar(
+    state: &mut OpState,
     #[scoped] text: JsInput<FbsdStrArg>,
 ) -> JsOutcome<Vec<RcVarEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:freebsd/rc", "parseRcvar")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match text.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(FbsdStrArg(t)) => JsOutcome::from_res(rc::parse_rcvar(&t)),

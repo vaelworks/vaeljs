@@ -2385,15 +2385,41 @@ fn host_path_to_namespaced_path<'js>(
 }
 
 fn host_os_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    let checked =
+        crate::perm_state::snapshot_from_node_state(&ctx).is_none_or(|snap| !snap.fast_path);
     let obj = Object::new(ctx)?;
     obj.set("platform", os_platform())?;
     obj.set("arch", os_arch())?;
     obj.set("EOL", eol())?;
     obj.set("endianness", endianness())?;
-    obj.set("type", os_type())?;
-    obj.set("machine", machine())?;
-    obj.set("cpusCount", cpus_count() as f64)?;
+    obj.set("type", if checked { "" } else { os_type() })?;
+    obj.set("machine", if checked { "" } else { machine() })?;
+    obj.set("cpusCount", if checked { 0.0 } else { cpus_count() as f64 })?;
     Ok(obj)
+}
+
+fn host_os_type(ctx: Ctx<'_>) -> Result<&'static str> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "release",
+        "type",
+        "node:os",
+        "os.type",
+    )?;
+    Ok(os_type())
+}
+
+fn host_os_machine(ctx: Ctx<'_>) -> Result<&'static str> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "release",
+        "machine",
+        "node:os",
+        "os.machine",
+    )?;
+    Ok(machine())
 }
 
 /// Reads `key` from this isolate's env store (VaelState store, worker
@@ -2420,14 +2446,56 @@ fn lite_has_env_store(ctx: &Ctx<'_>) -> bool {
             .is_some_and(|state| state.worker_env.is_some() || state.process_env.borrow().is_some())
 }
 
+/// Pure (non-throwing) `env:read` check for one fallback lookup key,
+/// used inside `homedir_with_lookup`/`tmpdir_with_lookup` closures
+/// where a thrown exception must never be left pending.
+fn lite_env_key_allowed(ctx: &Ctx<'_>, key: &str, operation: &str) -> bool {
+    let snap = crate::perm_state::snapshot_from_node_state(ctx)
+        .unwrap_or_else(|| crate::perm_state::snapshot(ctx));
+    if snap.fast_path {
+        return true;
+    }
+    crate::perm_state::check_env_snapshot(
+        &snap,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        key,
+        "node:os",
+        operation,
+    )
+    .is_ok()
+}
+
 fn host_os_homedir(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "homedir",
+        "node:os",
+        "os.homedir",
+    )?;
+    check_node_env(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        "HOME",
+    )?;
+    #[cfg(windows)]
+    check_node_env(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        "USERPROFILE",
+    )?;
     // Lossy decoding (NOS-16): Node returns U+FFFD replacements for
     // non-UTF-8 environment bytes instead of throwing. When an env store
     // is installed, HOME resolution follows it (scrubbed/worker envs are
     // respected) instead of the host process environment.
     if lite_has_env_store(&ctx) {
-        let path =
-            homedir_with_lookup(|key| lite_store_env_get(&ctx, key).map(std::path::PathBuf::from));
+        let path = homedir_with_lookup(|key| {
+            if !lite_env_key_allowed(&ctx, key, "os.homedir") {
+                return None;
+            }
+            lite_store_env_get(&ctx, key).map(std::path::PathBuf::from)
+        });
         return Ok(path.to_string_lossy().into_owned());
     }
     homedir()
@@ -2435,25 +2503,66 @@ fn host_os_homedir(ctx: Ctx<'_>) -> Result<String> {
         .map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_os_tmpdir(ctx: Ctx<'_>) -> String {
+fn host_os_tmpdir(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "tmpdir",
+        "node:os",
+        "os.tmpdir",
+    )?;
+    check_node_env(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        "TMPDIR",
+    )?;
     if lite_has_env_store(&ctx) {
-        let path =
-            tmpdir_with_lookup(|key| lite_store_env_get(&ctx, key).map(std::path::PathBuf::from));
-        return path.to_string_lossy().into_owned();
+        let path = tmpdir_with_lookup(|key| {
+            if !lite_env_key_allowed(&ctx, key, "os.tmpdir") {
+                return None;
+            }
+            lite_store_env_get(&ctx, key).map(std::path::PathBuf::from)
+        });
+        return Ok(path.to_string_lossy().into_owned());
     }
-    tmpdir().to_string_lossy().into_owned()
+    Ok(tmpdir().to_string_lossy().into_owned())
 }
 
 fn host_os_hostname(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "hostname",
+        "hostname",
+        "node:os",
+        "os.hostname",
+    )?;
     hostname().map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_os_available_parallelism() -> usize {
-    available_parallelism()
+fn host_os_available_parallelism(ctx: Ctx<'_>) -> Result<usize> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "availableParallelism",
+        "node:os",
+        "os.availableParallelism",
+    )?;
+    Ok(available_parallelism())
 }
 
-fn host_os_release() -> String {
-    os_release()
+fn host_os_release(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "release",
+        "release",
+        "node:os",
+        "os.release",
+    )?;
+    Ok(os_release())
 }
 
 fn host_os_dev_null() -> &'static str {
@@ -2461,6 +2570,14 @@ fn host_os_dev_null() -> &'static str {
 }
 
 fn host_os_user_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "userInfo",
+        "node:os",
+        "os.userInfo",
+    )?;
     let info = os_user_info().map_err(|err| throw_core_error(&ctx, err))?;
     let obj = Object::new(ctx)?;
     // `f64` is exact for every `u32`. Casting here keeps ids above `i32::MAX`
@@ -2474,6 +2591,14 @@ fn host_os_user_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
 }
 
 fn host_os_network_interfaces<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "interfaces",
+        "networkInterfaces",
+        "node:os",
+        "os.networkInterfaces",
+    )?;
     let groups = os_network_interfaces_grouped().map_err(|err| throw_core_error(&ctx, err))?;
     let out = Array::new(ctx.clone())?;
     let mut index = 0usize;
@@ -2496,6 +2621,14 @@ fn host_os_network_interfaces<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
 }
 
 fn host_os_cpus<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "cpus",
+        "node:os",
+        "os.cpus",
+    )?;
     let out = Array::new(ctx.clone())?;
     for (index, info) in os_cpu_infos().into_iter().enumerate() {
         let times = Object::new(ctx.clone())?;
@@ -2520,26 +2653,66 @@ fn host_os_cpus<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
     Ok(out)
 }
 
-fn host_os_totalmem() -> f64 {
-    os_totalmem() as f64
+fn host_os_totalmem(ctx: Ctx<'_>) -> Result<f64> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "totalmem",
+        "node:os",
+        "os.totalmem",
+    )?;
+    Ok(os_totalmem() as f64)
 }
 
-fn host_os_freemem() -> f64 {
-    os_freemem() as f64
+fn host_os_freemem(ctx: Ctx<'_>) -> Result<f64> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "freemem",
+        "node:os",
+        "os.freemem",
+    )?;
+    Ok(os_freemem() as f64)
 }
 
-fn host_os_available_memory() -> f64 {
-    match vaeljs_std::os::sysinfo::memory() {
+fn host_os_available_memory(ctx: Ctx<'_>) -> Result<f64> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "freemem",
+        "node:os",
+        "os.availableMemory",
+    )?;
+    Ok(match vaeljs_std::os::sysinfo::memory() {
         Ok(memory) => memory.available_bytes as f64,
         Err(_) => os_freemem() as f64,
-    }
+    })
 }
 
-fn host_os_uptime() -> f64 {
-    os_uptime()
+fn host_os_uptime(ctx: Ctx<'_>) -> Result<f64> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "uptime",
+        "node:os",
+        "os.uptime",
+    )?;
+    Ok(os_uptime())
 }
 
 fn host_os_loadavg<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "loadavg",
+        "node:os",
+        "os.loadavg",
+    )?;
     let out = Array::new(ctx.clone())?;
     for (index, value) in os_loadavg().into_iter().enumerate() {
         out.set(index, value)?;
@@ -2547,15 +2720,39 @@ fn host_os_loadavg<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
     Ok(out)
 }
 
-fn host_os_version() -> String {
-    os_version()
+fn host_os_version(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "release",
+        "version",
+        "node:os",
+        "os.version",
+    )?;
+    Ok(os_version())
 }
 
 fn host_os_get_priority(ctx: Ctx<'_>, pid: i32) -> Result<i32> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "getPriority",
+        "node:os",
+        "os.getPriority",
+    )?;
     os_get_priority(pid).map_err(|err| throw_errno_error(&ctx, err, "uv_os_getpriority"))
 }
 
 fn host_os_set_priority(ctx: Ctx<'_>, pid: i32, priority: i32) -> Result<()> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "process",
+        "setPriority",
+        "node:os",
+        "os.setPriority",
+    )?;
     os_set_priority(pid, priority).map_err(|err| throw_errno_error(&ctx, err, "uv_os_setpriority"))
 }
 
@@ -2566,6 +2763,8 @@ fn host_process_info<'js>(
     force_tty: Option<bool>,
     stdin_terminal: Option<bool>,
 ) -> Result<Object<'js>> {
+    let perm_checked =
+        crate::perm_state::snapshot_from_node_state(&ctx).is_none_or(|snap| !snap.fast_path);
     let obj = Object::new(ctx.clone())?;
     let argv = Array::new(ctx.clone())?;
     let mut args: Vec<String> = std::env::args_os()
@@ -2579,11 +2778,15 @@ fn host_process_info<'js>(
     if let Some(script_argv) = ctx.userdata::<crate::runtime::ScriptArgv>() {
         args.clone_from(&script_argv.0);
     }
-    for (idx, arg) in args.into_iter().enumerate() {
-        argv.set(idx, arg)?;
+    if !perm_checked {
+        for (idx, arg) in args.into_iter().enumerate() {
+            argv.set(idx, arg)?;
+        }
     }
     let exec_argv = Array::new(ctx.clone())?;
-    if let Some(exec_argv_values) = ctx.userdata::<crate::runtime::ScriptExecArgv>() {
+    if !perm_checked
+        && let Some(exec_argv_values) = ctx.userdata::<crate::runtime::ScriptExecArgv>()
+    {
         for (idx, arg) in exec_argv_values.0.iter().enumerate() {
             exec_argv.set(idx, arg.as_str())?;
         }
@@ -2595,25 +2798,26 @@ fn host_process_info<'js>(
     versions.set("quickjs", "quickjs-ng")?;
 
     obj.set("argv", argv)?;
-    obj.set("argv0", argv0)?;
-    obj.set("execPath", exec_path_val)?;
+    obj.set("argv0", if perm_checked { "" } else { &argv0 })?;
+    obj.set("execPath", if perm_checked { "" } else { &exec_path_val })?;
     obj.set("execArgv", exec_argv)?;
     obj.set(
         "stdinIsTTY",
-        match force_tty {
-            Some(forced) => forced,
-            None => stdin_terminal.unwrap_or_else(|| std::io::stdin().is_terminal()),
-        },
+        !perm_checked
+            && match force_tty {
+                Some(forced) => forced,
+                None => stdin_terminal.unwrap_or_else(|| std::io::stdin().is_terminal()),
+            },
     )?;
     obj.set(
         "stdoutIsTTY",
-        crate::runtime::is_stdout_tty(stdout, force_tty, false),
+        !perm_checked && crate::runtime::is_stdout_tty(stdout, force_tty, false),
     )?;
     obj.set(
         "stderrIsTTY",
-        crate::runtime::is_stderr_tty(stderr, force_tty),
+        !perm_checked && crate::runtime::is_stderr_tty(stderr, force_tty),
     )?;
-    obj.set("pid", pid())?;
+    obj.set("pid", if perm_checked { 0.0 } else { pid() as f64 })?;
     obj.set("platform", os_platform())?;
     obj.set("arch", os_arch())?;
     obj.set("version", "v22.0.0")?;
@@ -2623,7 +2827,96 @@ fn host_process_info<'js>(
 }
 
 fn host_process_exec_path(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "exec-path",
+        "execPath",
+        "node:process",
+        "process.execPath",
+    )?;
     exec_path().map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_process_pid(ctx: Ctx<'_>) -> Result<u32> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "pid",
+        "node:process",
+        "process.pid",
+    )?;
+    Ok(pid())
+}
+
+fn host_process_argv<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process-args",
+        "argv",
+        "node:process",
+        "process.argv",
+    )?;
+    let mut args: Vec<String> = std::env::args_os()
+        .filter_map(|a| a.into_string().ok())
+        .collect();
+    if args.is_empty() {
+        args.push("vjs-lite".to_owned());
+    }
+    if let Some(script_argv) = ctx.userdata::<crate::runtime::ScriptArgv>() {
+        args.clone_from(&script_argv.0);
+    }
+    let argv = Array::new(ctx.clone())?;
+    for (idx, arg) in args.into_iter().enumerate() {
+        argv.set(idx, arg)?;
+    }
+    Ok(argv)
+}
+
+/// Original `argv[0]` (before any `with_script_argv` substitution),
+/// authorized separately from `process.argv`.
+fn host_process_argv0(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process-args",
+        "argv0",
+        "node:process",
+        "process.argv0",
+    )?;
+    let mut args: Vec<String> = std::env::args_os()
+        .filter_map(|a| a.into_string().ok())
+        .collect();
+    if args.is_empty() {
+        args.push("vjs-lite".to_owned());
+    }
+    Ok(args
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "vjs-lite".to_owned()))
+}
+
+/// Configured `process.execArgv`, authorized on
+/// `sys:read@resource:process-args`.
+fn host_process_exec_argv<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process-args",
+        "execArgv",
+        "node:process",
+        "process.execArgv",
+    )?;
+    let values = ctx
+        .userdata::<crate::runtime::ScriptExecArgv>()
+        .map_or_else(Vec::new, |argv| argv.0.clone());
+    let arr = Array::new(ctx.clone())?;
+    for (idx, arg) in values.iter().enumerate() {
+        arr.set(idx, arg.as_str())?;
+    }
+    Ok(arr)
 }
 
 fn host_process_write_stdout<'js>(
@@ -2631,6 +2924,14 @@ fn host_process_write_stdout<'js>(
     sink: Option<&crate::runtime::StdoutSink>,
     data: Value<'js>,
 ) -> Result<usize> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Stdout,
+        "stdio",
+        "stdout",
+        "node:process",
+        "process.stdout.write",
+    )?;
     let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
     if let Some(sink) = sink {
         return sink
@@ -2645,6 +2946,14 @@ fn host_process_write_stderr<'js>(
     sink: Option<&crate::runtime::StdoutSink>,
     data: Value<'js>,
 ) -> Result<usize> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Stderr,
+        "stdio",
+        "stderr",
+        "node:process",
+        "process.stderr.write",
+    )?;
     let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
     if let Some(sink) = sink {
         return sink
@@ -2655,6 +2964,14 @@ fn host_process_write_stderr<'js>(
 }
 
 fn host_process_cwd(ctx: Ctx<'_>) -> Result<String> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cwd",
+        "cwd",
+        "node:process",
+        "process.cwd",
+    )?;
     cwd()
         .map_err(|e| throw_core_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
@@ -2698,6 +3015,29 @@ fn host_process_chdir(ctx: Ctx<'_>, dir: String) -> Result<()> {
 
 /// Runtime permission gate for `node:process` env access (Node spelling
 /// `ERR_ACCESS_DENIED`).
+/// Runtime permission gate for `node:process`/`node:os` sys effects.
+fn check_node_sys(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::SysVerb,
+    resource: &str,
+    action: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<()> {
+    let snap = crate::perm_state::snapshot_from_node_state(ctx)
+        .unwrap_or_else(|| crate::perm_state::snapshot(ctx));
+    crate::perm_state::check_sys_snapshot(&snap, verb, resource, action, origin, operation).map_err(
+        |denied| {
+            throw_with_code(
+                ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                &format!("Permission denied: {}", denied.verb.name()),
+            )
+        },
+    )
+}
+
 fn check_node_env(
     ctx: &Ctx<'_>,
     verb: vaeljs_module_policy::permissions::EnvVerb,
@@ -3444,23 +3784,63 @@ fn opt_u32_to_js<'js>(ctx: &Ctx<'js>, value: Option<u32>) -> Value<'js> {
     }
 }
 
-fn host_process_getuid<'js>(ctx: Ctx<'js>) -> Value<'js> {
-    opt_u32_to_js(&ctx, process_uid())
+fn host_process_getuid<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "identity",
+        "getuid",
+        "node:process",
+        "process.getuid",
+    )?;
+    Ok(opt_u32_to_js(&ctx, process_uid()))
 }
 
-fn host_process_geteuid<'js>(ctx: Ctx<'js>) -> Value<'js> {
-    opt_u32_to_js(&ctx, process_euid())
+fn host_process_geteuid<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "identity",
+        "geteuid",
+        "node:process",
+        "process.geteuid",
+    )?;
+    Ok(opt_u32_to_js(&ctx, process_euid()))
 }
 
-fn host_process_getgid<'js>(ctx: Ctx<'js>) -> Value<'js> {
-    opt_u32_to_js(&ctx, process_gid())
+fn host_process_getgid<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "identity",
+        "getgid",
+        "node:process",
+        "process.getgid",
+    )?;
+    Ok(opt_u32_to_js(&ctx, process_gid()))
 }
 
-fn host_process_getegid<'js>(ctx: Ctx<'js>) -> Value<'js> {
-    opt_u32_to_js(&ctx, process_egid())
+fn host_process_getegid<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "identity",
+        "getegid",
+        "node:process",
+        "process.getegid",
+    )?;
+    Ok(opt_u32_to_js(&ctx, process_egid()))
 }
 
 fn host_process_getgroups<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "identity",
+        "getgroups",
+        "node:process",
+        "process.getgroups",
+    )?;
     let groups = process_groups().map_err(|err| throw_core_error(&ctx, err))?;
     let arr = Array::new(ctx.clone())?;
     for (idx, value) in groups.into_iter().enumerate() {
@@ -3495,8 +3875,16 @@ fn host_process_env_version(ctx: Ctx<'_>) -> u64 {
     store_version.wrapping_add(revision.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
-fn host_process_ppid() -> u32 {
-    process_ppid()
+fn host_process_ppid(ctx: Ctx<'_>) -> Result<u32> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "ppid",
+        "node:process",
+        "process.ppid",
+    )?;
+    Ok(process_ppid())
 }
 
 fn lite_is_worker(ctx: &Ctx<'_>) -> bool {
@@ -3521,6 +3909,25 @@ fn host_process_umask(ctx: Ctx<'_>, mask: Opt<Option<f64>>) -> Result<u32> {
             &ctx,
             "Setting process.umask() is not supported in workers",
         ));
+    }
+    if mask.is_some() {
+        check_node_sys(
+            &ctx,
+            vaeljs_module_policy::permissions::SysVerb::Control,
+            "umask",
+            "umask",
+            "node:process",
+            "process.umask",
+        )?;
+    } else {
+        check_node_sys(
+            &ctx,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "umask",
+            "umask",
+            "node:process",
+            "process.umask",
+        )?;
     }
     process_umask_for_role_fn(is_worker, mask).map_err(|err| throw_errno_error(&ctx, err, "umask"))
 }
@@ -3605,6 +4012,14 @@ fn host_process_setuid(ctx: Ctx<'_>, uid: u32) -> Result<()> {
             "process.setuid() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "setuid",
+        "node:process",
+        "process.setuid",
+    )?;
     process_setuid(uid).map_err(|err| throw_errno_error(&ctx, err, "setuid"))
 }
 
@@ -3615,6 +4030,14 @@ fn host_process_setuid_by_name(ctx: Ctx<'_>, name: String) -> Result<()> {
             "process.setuid() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "setuid",
+        "node:process",
+        "process.setuid",
+    )?;
     process_setuid_by_name(&name).map_err(|err| throw_errno_error(&ctx, err, "setuid"))
 }
 
@@ -3625,6 +4048,14 @@ fn host_process_seteuid(ctx: Ctx<'_>, uid: u32) -> Result<()> {
             "process.seteuid() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "seteuid",
+        "node:process",
+        "process.seteuid",
+    )?;
     process_seteuid(uid).map_err(|err| throw_errno_error(&ctx, err, "seteuid"))
 }
 
@@ -3635,6 +4066,14 @@ fn host_process_setgid(ctx: Ctx<'_>, gid: u32) -> Result<()> {
             "process.setgid() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "setgid",
+        "node:process",
+        "process.setgid",
+    )?;
     process_setgid(gid).map_err(|err| throw_errno_error(&ctx, err, "setgid"))
 }
 
@@ -3645,6 +4084,14 @@ fn host_process_setgid_by_name(ctx: Ctx<'_>, name: String) -> Result<()> {
             "process.setgid() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "setgid",
+        "node:process",
+        "process.setgid",
+    )?;
     process_setgid_by_name(&name).map_err(|err| throw_errno_error(&ctx, err, "setgid"))
 }
 
@@ -3655,6 +4102,14 @@ fn host_process_setegid(ctx: Ctx<'_>, gid: u32) -> Result<()> {
             "process.setegid() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "setegid",
+        "node:process",
+        "process.setegid",
+    )?;
     process_setegid(gid).map_err(|err| throw_errno_error(&ctx, err, "setegid"))
 }
 
@@ -3665,6 +4120,14 @@ fn host_process_setgroups(ctx: Ctx<'_>, groups: Vec<u32>) -> Result<()> {
             "process.setgroups() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "setgroups",
+        "node:process",
+        "process.setgroups",
+    )?;
     process_setgroups(&groups).map_err(|err| throw_errno_error(&ctx, err, "setgroups"))
 }
 
@@ -3675,10 +4138,26 @@ fn host_process_initgroups(ctx: Ctx<'_>, user: String, gid: u32) -> Result<()> {
             "process.initgroups() is not supported in workers",
         ));
     }
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "identity",
+        "initgroups",
+        "node:process",
+        "process.initgroups",
+    )?;
     process_initgroups(&user, gid).map_err(|err| throw_errno_error(&ctx, err, "initgroups"))
 }
 
 fn host_process_thread_cpu_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "cpuUsage",
+        "node:process",
+        "process.cpuUsage",
+    )?;
     let (user, system) = process_thread_cpu_times();
     let obj = Object::new(ctx.clone())?;
     obj.set("user", user as f64)?;
@@ -3686,11 +4165,27 @@ fn host_process_thread_cpu_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     Ok(obj)
 }
 
-fn host_process_constrained_memory() -> f64 {
-    process_constrained_memory() as f64
+fn host_process_constrained_memory(ctx: Ctx<'_>) -> Result<f64> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "constrainedMemory",
+        "node:process",
+        "process.constrainedMemory",
+    )?;
+    Ok(process_constrained_memory() as f64)
 }
 
 fn host_process_resource_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "resourceUsage",
+        "node:process",
+        "process.resourceUsage",
+    )?;
     let usage = process_resource_usage();
     let obj = Object::new(ctx.clone())?;
     obj.set("userCPUTime", usage.user_cpu_time_us as f64)?;
@@ -3718,8 +4213,16 @@ fn host_process_resource_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     Ok(obj)
 }
 
-fn host_process_rss() -> f64 {
-    process_resident_bytes() as f64
+fn host_process_rss(ctx: Ctx<'_>) -> Result<f64> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "memoryUsage",
+        "node:process",
+        "process.memoryUsage",
+    )?;
+    Ok(process_resident_bytes() as f64)
 }
 
 fn host_process_abort(ctx: Ctx<'_>) -> Result<bool> {
@@ -3738,6 +4241,14 @@ fn host_process_write_stdout_string<'js>(
     sink: Option<&crate::runtime::StdoutSink>,
     text: String,
 ) -> Result<()> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Stdout,
+        "stdio",
+        "stdout",
+        "node:process",
+        "process.stdout.write",
+    )?;
     if let Some(sink) = sink {
         return sink
             .write_bytes(text.as_bytes())
@@ -3754,6 +4265,14 @@ fn host_process_write_stderr_string<'js>(
     sink: Option<&crate::runtime::StdoutSink>,
     text: String,
 ) -> Result<()> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Stderr,
+        "stdio",
+        "stderr",
+        "node:process",
+        "process.stderr.write",
+    )?;
     if let Some(sink) = sink {
         return sink
             .write_bytes(text.as_bytes())
@@ -3766,6 +4285,14 @@ fn host_process_write_stderr_string<'js>(
 }
 
 fn host_process_read_stdin<'js>(ctx: Ctx<'js>, max_bytes: usize) -> Result<Value<'js>> {
+    check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Stdin,
+        "stdio",
+        "stdin",
+        "node:process",
+        "process.stdin.read",
+    )?;
     let cap = max_bytes.min(1024 * 1024);
     if cap == 0 {
         return Ok(Value::new_null(ctx.clone()));
@@ -3840,6 +4367,18 @@ fn host_tty_window_size<'js>(
     stdout_custom: bool,
     stderr_custom: bool,
 ) -> Result<Value<'js>> {
+    if check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "tty",
+        "windowSize",
+        "node:tty",
+        "tty.windowSize",
+    )
+    .is_err()
+    {
+        return Ok(Value::new_null(ctx));
+    }
     let Some(fd) = validated_tty_fd(fd) else {
         return Ok(Value::new_null(ctx.clone()));
     };
@@ -3867,6 +4406,30 @@ fn host_tty_set_raw_mode(
     let Some(fd) = validated_tty_fd(fd) else {
         return false;
     };
+    // Releasing a raw-mode lease this runtime itself acquired must
+    // stay possible after `sys:control@resource:tty` is revoked, so
+    // terminal cleanup (`setRawMode(false)` on exit) cannot strand
+    // the terminal in raw mode. `raw_mode_active` is this runtime's
+    // own lease state for the fd (the per-fd acquisition count);
+    // releasing removes it (`raw_mode_active = false`). A release
+    // for a lease never acquired here stays denied.
+    let raw_mode_active = ctx
+        .userdata::<NodeCompatState>()
+        .map(|state| state.raw_mode_fds.borrow().get(&fd).copied().unwrap_or(0) > 0)
+        .unwrap_or(false);
+    if check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "tty",
+        "setRawMode",
+        "node:tty",
+        "tty.setRawMode",
+    )
+    .is_err()
+        && (raw || !raw_mode_active)
+    {
+        return false;
+    }
     if lite_tty_fd_blocked(&ctx, fd, stdout_custom, stderr_custom) {
         return false;
     }
@@ -3936,6 +4499,18 @@ fn host_tty_read<'js>(
     stdout_custom: bool,
     stderr_custom: bool,
 ) -> Result<Value<'js>> {
+    if check_node_sys(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Stdin,
+        "stdio",
+        "stdin",
+        "node:tty",
+        "tty.read",
+    )
+    .is_err()
+    {
+        return Ok(Value::new_null(ctx));
+    }
     let Some(fd) = validated_tty_fd(fd) else {
         return Ok(Value::new_null(ctx.clone()));
     };
@@ -3975,6 +4550,32 @@ fn host_tty_write<'js>(
             Some("ENOTTY"),
             "fd is owned by a custom host I/O sink",
         ));
+    }
+    match fd {
+        0 => check_node_sys(
+            &ctx,
+            vaeljs_module_policy::permissions::SysVerb::Stdin,
+            "stdio",
+            "stdin",
+            "node:tty",
+            "tty.write",
+        )?,
+        2 => check_node_sys(
+            &ctx,
+            vaeljs_module_policy::permissions::SysVerb::Stderr,
+            "stdio",
+            "stderr",
+            "node:tty",
+            "tty.write",
+        )?,
+        _ => check_node_sys(
+            &ctx,
+            vaeljs_module_policy::permissions::SysVerb::Stdout,
+            "stdio",
+            "stdout",
+            "node:tty",
+            "tty.write",
+        )?,
     }
     vaeljs_node_core::tty::write_fd(fd, &bytes)
         .map(|_| ())
@@ -12614,6 +13215,14 @@ pub(super) fn install<'js>(
     host.set(
         "v8Heap",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            check_node_sys(
+                &ctx,
+                vaeljs_module_policy::permissions::SysVerb::Read,
+                "heap",
+                "heap",
+                "node:v8",
+                "v8.getHeapStatistics",
+            )?;
             let cached = {
                 let guard = heap_cache_for_fn.borrow();
                 guard
@@ -12792,6 +13401,8 @@ pub(super) fn install<'js>(
     )?;
 
     host.set("osInfo", Function::new(ctx.clone(), host_os_info)?)?;
+    host.set("osType", Function::new(ctx.clone(), host_os_type)?)?;
+    host.set("osMachine", Function::new(ctx.clone(), host_os_machine)?)?;
     host.set("osHomedir", Function::new(ctx.clone(), host_os_homedir)?)?;
     host.set("osTmpdir", Function::new(ctx.clone(), host_os_tmpdir)?)?;
     host.set("osHostname", Function::new(ctx.clone(), host_os_hostname)?)?;
@@ -12970,6 +13581,19 @@ pub(super) fn install<'js>(
     host.set(
         "processPpid",
         Function::new(ctx.clone(), host_process_ppid)?,
+    )?;
+    host.set("processPid", Function::new(ctx.clone(), host_process_pid)?)?;
+    host.set(
+        "processArgv",
+        Function::new(ctx.clone(), host_process_argv)?,
+    )?;
+    host.set(
+        "processArgv0",
+        Function::new(ctx.clone(), host_process_argv0)?,
+    )?;
+    host.set(
+        "processExecArgv",
+        Function::new(ctx.clone(), host_process_exec_argv)?,
     )?;
     host.set(
         "processUmask",
@@ -13488,7 +14112,19 @@ pub(super) fn install<'js>(
     let tty_stderr_custom = tty_stderr.is_some();
     host.set(
         "ttyIsatty",
-        Function::new(ctx.clone(), move |fd| {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, fd: i32| {
+            if check_node_sys(
+                &ctx,
+                vaeljs_module_policy::permissions::SysVerb::Read,
+                "tty",
+                "isatty",
+                "node:tty",
+                "tty.isatty",
+            )
+            .is_err()
+            {
+                return false;
+            }
             host_tty_isatty(
                 tty_stdout.as_ref(),
                 tty_stderr.as_ref(),
@@ -14789,7 +15425,25 @@ fn export_module_obj<'js>(
             set_null_proto(obj.ctx(), &inert)?;
             inert.into_value()
         } else if own_names.contains(*name) {
-            obj.get(*name)?
+            // Sensitive process fields are gated getters: a denied
+            // read at snapshot time yields `undefined` for the named
+            // export (the default export re-gates on guest access).
+            if matches!(
+                *name,
+                "argv" | "argv0" | "execPath" | "execArgv" | "pid" | "ppid"
+            ) {
+                match obj.get::<_, Value<'js>>(*name) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if ctx.has_exception() {
+                            let _ = ctx.catch();
+                        }
+                        Value::new_undefined(ctx.clone())
+                    }
+                }
+            } else {
+                obj.get(*name)?
+            }
         } else {
             Value::new_undefined(obj.ctx().clone())
         };

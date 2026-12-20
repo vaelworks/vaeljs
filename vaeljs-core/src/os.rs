@@ -121,6 +121,116 @@ fn err_outcome_with_code<'s>(
     out.into()
 }
 
+/// Sys gate for `vael:os*` ops: Err carries the canonical verb name.
+fn os_gate(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::SysVerb,
+    resource: &str,
+    action: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), &'static str> {
+    crate::perm_state::check_sys_for_state(state, verb, resource, action, origin, operation)
+        .map_err(|denied| denied.verb.name())
+}
+
+fn perm_denied_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    verb_name: &'static str,
+) -> v8::Local<'s, v8::Value> {
+    err_outcome_with_code(
+        scope,
+        "PermissionDenied",
+        "VAEL_PERMISSION_DENIED",
+        &format!("Permission denied: {verb_name}"),
+    )
+}
+
+fn throw_perm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    verb_name: &'static str,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response(scope);
+    set_string(scope, obj, "name", "PermissionDenied");
+    set_string(scope, obj, "code", "VAEL_PERMISSION_DENIED");
+    set_string(
+        scope,
+        obj,
+        "message",
+        &format!("Permission denied: {verb_name}"),
+    );
+    scope.throw_exception(obj.into());
+    v8::null(scope).into()
+}
+
+#[allow(dead_code)]
+const DIR_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PUBLIC",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+];
+
+/// In checked mode, directory resolution runs against a mock
+/// [`vaeljs_std::os::DirEnv`] populated only from env keys the engine
+/// allows (`env:read`), never the ambient host environment. `None`
+/// on the fast path (host resolution) or when no state is installed
+/// (the sys gate has already failed closed in that case).
+fn checked_dir_env(state: &OpState) -> Option<vaeljs_std::os::DirEnv> {
+    let perm = state.try_borrow::<crate::perm_state::PermissionRuntimeState>()?;
+    if perm.is_unrestricted_fast_path() {
+        return None;
+    }
+    #[allow(unused_mut)]
+    let mut env = vaeljs_std::os::DirEnv::mock(vaeljs_std::os::DirPlatform::current());
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-config",
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-trace",
+        feature = "vael-metrics",
+        feature = "vael-s3",
+        all(feature = "vael-otel", not(target_arch = "wasm32"))
+    ))]
+    {
+        let engine = std::sync::Arc::clone(&perm.engine);
+        let store = state.try_borrow::<crate::runtime::WorkerEnvStore>();
+        for key in DIR_ENV_KEYS {
+            if crate::perm_state::check_env(
+                &engine,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                key,
+                "vael:os/dirs",
+                "dirs",
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if let Some(value) = store.and_then(|store| store.process_get(key)) {
+                env = env.with_var(*key, value);
+            }
+        }
+    }
+    Some(env)
+}
+
 fn path_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     path: Option<PathBuf>,
@@ -294,7 +404,20 @@ fn read_uint8_array_bounded(
 }
 
 #[op2]
-fn op_vael_os_release<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_os_release<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "release",
+        "release",
+        "vael:os/release",
+        "release",
+    ) {
+        return throw_perm(scope, verb);
+    }
     let rel = vaeljs_std::os::release();
     os_release_to_v8(scope, &rel)
 }
@@ -523,7 +646,22 @@ fn user_json(user: &vaeljs_std::os::OsUser) -> String {
 
 #[op2]
 #[string]
-async fn op_vael_os_user_current_async() -> String {
+async fn op_vael_os_user_current_async(state: Rc<RefCell<OpState>>) -> String {
+    {
+        let st = state.borrow();
+        if crate::perm_state::check_sys_for_state(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "user",
+            "current",
+            "vael:os/user",
+            "currentAsync",
+        )
+        .is_err()
+        {
+            return "err:VAEL_PERMISSION_DENIED: Permission denied: sys:read".to_owned();
+        }
+    }
     match spawn_user(vaeljs_std::os::current_user).await {
         Ok(user) => format!("ok:{}", user_json(&user)),
         Err(msg) => format!("err:{msg}"),
@@ -533,10 +671,26 @@ async fn op_vael_os_user_current_async() -> String {
 #[op2]
 #[string]
 async fn op_vael_os_user_lookup_async(
+    state: Rc<RefCell<OpState>>,
     is_id: bool,
     id: u32,
     #[scoped] name: BoundedOsNameArg,
 ) -> String {
+    {
+        let st = state.borrow();
+        if crate::perm_state::check_sys_for_state(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "user",
+            "lookup",
+            "vael:os/user",
+            "lookupAsync",
+        )
+        .is_err()
+        {
+            return "err:VAEL_PERMISSION_DENIED: Permission denied: sys:read".to_owned();
+        }
+    }
     let name = name.0;
     if is_id {
         match spawn_user(move || vaeljs_std::os::lookup_user(vaeljs_std::os::LookupKey::Id(id)))
@@ -565,10 +719,26 @@ async fn op_vael_os_user_lookup_async(
 #[op2]
 #[string]
 async fn op_vael_os_user_lookup_group_async(
+    state: Rc<RefCell<OpState>>,
     is_id: bool,
     id: u32,
     #[scoped] name: BoundedOsNameArg,
 ) -> String {
+    {
+        let st = state.borrow();
+        if crate::perm_state::check_sys_for_state(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "user",
+            "lookupGroup",
+            "vael:os/user",
+            "lookupGroupAsync",
+        )
+        .is_err()
+        {
+            return "err:VAEL_PERMISSION_DENIED: Permission denied: sys:read".to_owned();
+        }
+    }
     let name = name.0;
     if is_id {
         return match spawn_user(move || {
@@ -596,9 +766,25 @@ async fn op_vael_os_user_lookup_group_async(
 #[op2]
 #[string]
 async fn op_vael_os_user_groups_async(
+    state: Rc<RefCell<OpState>>,
     has_name: bool,
     #[scoped] username: OptionalBoundedOsNameArg,
 ) -> String {
+    {
+        let st = state.borrow();
+        if crate::perm_state::check_sys_for_state(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "user",
+            "groups",
+            "vael:os/user",
+            "groupsAsync",
+        )
+        .is_err()
+        {
+            return "err:VAEL_PERMISSION_DENIED: Permission denied: sys:read".to_owned();
+        }
+    }
     let name = if has_name {
         let Some(username) = username.0 else {
             return "err:name must be a non-empty string".to_owned();
@@ -620,7 +806,20 @@ async fn op_vael_os_user_groups_async(
 }
 
 #[op2]
-fn op_vael_os_user_current<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_os_user_current<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "current",
+        "vael:os/user",
+        "current",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::current_user() {
         Ok(user) => {
             let val = os_user_to_v8(scope, &user);
@@ -659,8 +858,19 @@ fn parse_lookup_key_v8(
 #[op2]
 fn op_vael_os_user_lookup<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     name_or_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "lookup",
+        "vael:os/user",
+        "lookup",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     let key_owned = match parse_lookup_key_v8(scope, name_or_id) {
         Ok(k) => k,
         Err((name, msg)) => return err_outcome(scope, name, msg),
@@ -686,8 +896,19 @@ fn op_vael_os_user_lookup<'s, 'i>(
 #[op2]
 fn op_vael_os_user_lookup_group<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     name_or_id: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "lookupGroup",
+        "vael:os/user",
+        "lookupGroup",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     let key_owned = match parse_lookup_key_v8(scope, name_or_id) {
         Ok(k) => k,
         Err((name, msg)) => return err_outcome(scope, name, msg),
@@ -713,8 +934,19 @@ fn op_vael_os_user_lookup_group<'s, 'i>(
 #[op2]
 fn op_vael_os_user_groups<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     username: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "groups",
+        "vael:os/user",
+        "groups",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     let name = if username.is_undefined() {
         None
     } else {
@@ -741,7 +973,18 @@ fn op_vael_os_user_groups<'s, 'i>(
 #[op2]
 fn op_vael_os_user_is_elevated<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "isElevated",
+        "vael:os/user",
+        "isElevated",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::is_elevated() {
         Ok(elevated) => {
             let val = v8::Boolean::new(scope, elevated);
@@ -752,45 +995,171 @@ fn op_vael_os_user_is_elevated<'s, 'i>(
 }
 
 #[op2]
-fn op_vael_os_dirs_home<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::home_dir())
+fn op_vael_os_dirs_home<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "home",
+        "vael:os/dirs",
+        "home",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::home_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::home_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_config<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::config_dir())
+fn op_vael_os_dirs_config<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "config",
+        "vael:os/dirs",
+        "config",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::config_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::config_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_data<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::data_dir())
+fn op_vael_os_dirs_data<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "data",
+        "vael:os/dirs",
+        "data",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::data_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::data_dir()),
+    }
 }
 
 #[op2]
 fn op_vael_os_dirs_local_data<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::local_data_dir())
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "local_data",
+        "vael:os/dirs",
+        "local_data",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::local_data_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::local_data_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_cache<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::cache_dir())
+fn op_vael_os_dirs_cache<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "cache",
+        "vael:os/dirs",
+        "cache",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::cache_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::cache_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_state<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::state_dir())
+fn op_vael_os_dirs_state<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "state",
+        "vael:os/dirs",
+        "state",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::state_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::state_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_runtime<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::runtime_dir())
+fn op_vael_os_dirs_runtime<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "runtime",
+        "vael:os/dirs",
+        "runtime",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::runtime_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::runtime_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_temp<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let path = vaeljs_std::os::temp_dir();
+fn op_vael_os_dirs_temp<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "temp",
+        "vael:os/dirs",
+        "temp",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    let path = match checked_dir_env(state) {
+        Some(env) => vaeljs_std::os::temp_dir_with(&env),
+        None => vaeljs_std::os::temp_dir(),
+    };
     let s = path.to_string_lossy();
     v8::String::new(scope, &s)
         .map(Into::into)
@@ -798,28 +1167,93 @@ fn op_vael_os_dirs_temp<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'
 }
 
 #[op2]
-fn op_vael_os_dirs_desktop<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::desktop_dir())
+fn op_vael_os_dirs_desktop<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "desktop",
+        "vael:os/dirs",
+        "desktop",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::desktop_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::desktop_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_documents<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::documents_dir())
+fn op_vael_os_dirs_documents<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "documents",
+        "vael:os/dirs",
+        "documents",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::documents_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::documents_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_downloads<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::downloads_dir())
+fn op_vael_os_dirs_downloads<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "downloads",
+        "vael:os/dirs",
+        "downloads",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::downloads_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::downloads_dir()),
+    }
 }
 
 #[op2]
-fn op_vael_os_dirs_pictures<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_std::os::pictures_dir())
+fn op_vael_os_dirs_pictures<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "pictures",
+        "vael:os/dirs",
+        "pictures",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::pictures_dir_with(&env)),
+        None => path_to_v8(scope, vaeljs_std::os::pictures_dir()),
+    }
 }
 
 #[op2]
 fn op_vael_os_dirs_special_folder<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     folder: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = response(scope);
@@ -838,21 +1272,50 @@ fn op_vael_os_dirs_special_folder<'s, 'i>(
         set_string(scope, result, "message", "unknown special folder");
         return result.into();
     }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "specialFolder",
+        "vael:os/dirs",
+        "specialFolder",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     let name = string.to_rust_string_lossy(scope);
     let Some(sf) = vaeljs_std::os::SpecialFolder::parse(&name) else {
         set(scope, result, "ok", v8::Boolean::new(scope, false).into());
         set_string(scope, result, "message", "unknown special folder");
         return result.into();
     };
-    let value = path_to_v8(scope, vaeljs_std::os::special_folder(sf));
+    let value = match checked_dir_env(state) {
+        Some(env) => path_to_v8(scope, vaeljs_std::os::special_folder_with(sf, &env)),
+        None => path_to_v8(scope, vaeljs_std::os::special_folder(sf)),
+    };
     set(scope, result, "ok", v8::Boolean::new(scope, true).into());
     set(scope, result, "value", value);
     result.into()
 }
 
 #[op2]
-fn op_vael_os_dirs_xdg<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let xdg = vaeljs_std::os::xdg_dirs();
+fn op_vael_os_dirs_xdg<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "xdgDirs",
+        "vael:os/dirs",
+        "xdgDirs",
+    ) {
+        return throw_perm(scope, verb);
+    }
+    let xdg = match checked_dir_env(state) {
+        Some(env) => vaeljs_std::os::xdg_dirs_with(&env),
+        None => vaeljs_std::os::xdg_dirs(),
+    };
     let obj = response(scope);
     let config_home = path_to_v8(scope, xdg.config_home);
     set(scope, obj, "configHome", config_home);
@@ -1158,6 +1621,16 @@ fn op_vael_os_signals_subscribe<'s, 'i>(
             "VAEL_OS_PERMISSION_DENIED: workers cannot subscribe to process signals",
         );
     }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "subscribe",
+        "vael:os/signals",
+        "subscribe",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     let sig = match read_catchable_signal_v8(scope, signal_val) {
         Ok(s) => s,
         Err((name, msg)) => return err_outcome(scope, name, &msg),
@@ -1243,6 +1716,16 @@ fn op_vael_os_signals_wait_start<'s, 'i>(
             "VAEL_OS_PERMISSION_DENIED: workers cannot wait for process signals",
         );
     }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "subscribe",
+        "vael:os/signals",
+        "waitForSignal",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     let sig = match read_catchable_signal_v8(scope, signal_val) {
         Ok(s) => s,
         Err((name, msg)) => return err_outcome(scope, name, &msg),
@@ -1322,6 +1805,7 @@ fn op_vael_os_signals_wait_dispose(state: Rc<RefCell<OpState>>, #[smi] rid: Reso
 #[op2]
 fn op_vael_os_signals_send<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     pid_val: v8::Local<'s, v8::Value>,
     signal_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
@@ -1364,6 +1848,35 @@ fn op_vael_os_signals_send<'s, 'i>(
     } else {
         return err_outcome(scope, "TypeError", "signal must be a string or number");
     };
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "send",
+        "vael:os/signals",
+        "send",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
+    {
+        if let Some((engine, _cwd)) = crate::perm_state::checked_engine_for_state(state) {
+            let sig_name = match &target {
+                vaeljs_std::os::SignalSendTarget::Signal(sig) => sig.as_str().to_owned(),
+                vaeljs_std::os::SignalSendTarget::Number(n) => n.to_string(),
+            };
+            if crate::perm_state::check_run_kill(
+                &engine,
+                pid,
+                Some(&sig_name),
+                "vael:os/signals",
+                "send",
+            )
+            .is_err()
+            {
+                return perm_denied_outcome(scope, "run:kill");
+            }
+        }
+    }
     match vaeljs_std::os::send_signal(pid, target) {
         Ok(()) => ok_outcome(scope, v8::undefined(scope).into()),
         Err(err) => signal_error_outcome(scope, &err),
@@ -1373,6 +1886,7 @@ fn op_vael_os_signals_send<'s, 'i>(
 #[op2]
 fn op_vael_os_signals_raise<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     signal_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     if crate::runtime::is_worker() {
@@ -1382,6 +1896,16 @@ fn op_vael_os_signals_raise<'s, 'i>(
             "VAEL_OS_PERMISSION_DENIED",
             "VAEL_OS_PERMISSION_DENIED: workers cannot raise process signals",
         );
+    }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "raise",
+        "vael:os/signals",
+        "raise",
+    ) {
+        return perm_denied_outcome(scope, verb);
     }
     if signal_val.is_undefined() {
         return err_outcome(scope, "TypeError", "signal must be a string or number");
@@ -1423,7 +1947,18 @@ fn op_vael_os_signals_raise<'s, 'i>(
 #[op2]
 fn op_vael_os_sysinfo_hostname<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "hostname",
+        "hostname",
+        "vael:os/sysinfo",
+        "hostname",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::hostname() {
         Ok(host) => match v8::String::new(scope, &host) {
             Some(s) => ok_outcome(scope, s.into()),
@@ -1434,7 +1969,20 @@ fn op_vael_os_sysinfo_hostname<'s, 'i>(
 }
 
 #[op2]
-fn op_vael_os_sysinfo_uptime<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_os_sysinfo_uptime<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "uptime",
+        "vael:os/sysinfo",
+        "uptime",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::uptime() {
         Ok(secs) => {
             let num = v8::Number::new(scope, secs);
@@ -1445,7 +1993,20 @@ fn op_vael_os_sysinfo_uptime<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Lo
 }
 
 #[op2]
-fn op_vael_os_sysinfo_cpus<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_os_sysinfo_cpus<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "cpus",
+        "vael:os/sysinfo",
+        "cpus",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::cpus() {
         Ok(list) => {
             let mut elements = Vec::with_capacity(list.len());
@@ -1476,7 +2037,20 @@ fn op_vael_os_sysinfo_cpus<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Loca
 }
 
 #[op2]
-fn op_vael_os_sysinfo_memory<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_os_sysinfo_memory<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "memory",
+        "vael:os/sysinfo",
+        "memory",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::memory() {
         Ok(mem) => {
             let obj = response(scope);
@@ -1526,13 +2100,49 @@ fn op_vael_os_sysinfo_memory<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Lo
 #[op2]
 fn op_vael_os_sysinfo_disk_usage<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let path = match read_strict_string(scope, path_val, "path must be a string", 16_384) {
         Ok(s) => s,
         Err((name, msg)) => return err_outcome(scope, name, msg),
     };
-    match vaeljs_std::os::disk_usage(&path) {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "diskUsage",
+        "vael:os/sysinfo",
+        "diskUsage",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
+    let checked_path = {
+        if let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>()
+            && !perm.is_unrestricted_fast_path()
+        {
+            let engine = std::sync::Arc::clone(&perm.engine);
+            match crate::perm_state::check_fs_host_checked(
+                &engine,
+                perm.startup_cwd_path(),
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+                false,
+                "vael:os/sysinfo",
+                "diskUsage",
+            ) {
+                Ok(p) => Some(p),
+                Err(_) => return perm_denied_outcome(scope, "fs:read"),
+            }
+        } else {
+            None
+        }
+    };
+    let disk_path = checked_path
+        .as_deref()
+        .map(std::path::Path::to_string_lossy)
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed(path.as_str()));
+    match vaeljs_std::os::disk_usage(&disk_path) {
         Ok(usage) => {
             let obj = response(scope);
             set_string(scope, obj, "path", &usage.path);
@@ -1573,7 +2183,18 @@ fn op_vael_os_sysinfo_disk_usage<'s, 'i>(
 #[op2]
 fn op_vael_os_sysinfo_loadavg<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "loadavg",
+        "vael:os/sysinfo",
+        "loadavg",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::loadavg() {
         Ok(loads) => {
             let els = [
@@ -1592,7 +2213,18 @@ fn op_vael_os_sysinfo_loadavg<'s, 'i>(
 #[op2]
 fn op_vael_os_sysinfo_network_interfaces<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "interfaces",
+        "networkInterfaces",
+        "vael:os/sysinfo",
+        "networkInterfaces",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::network_interfaces() {
         Ok(map) => {
             let root = response(scope);
@@ -1672,6 +2304,16 @@ fn op_vael_os_proc_current<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "current",
+        "vael:os/proc",
+        "current",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::current_process() {
         Ok(mut info) => {
             if let Some(argv) = state.try_borrow::<crate::runtime::ScriptArgv>() {
@@ -1753,10 +2395,21 @@ fn deny_worker_proc<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s
 #[op2]
 fn op_vael_os_proc_list<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     options_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     if let Some(denied) = deny_worker_proc(scope) {
         return denied;
+    }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "list",
+        "vael:os/proc",
+        "list",
+    ) {
+        return perm_denied_outcome(scope, verb);
     }
     let query = match read_proc_query(scope, options_val, false) {
         Ok((query, _)) => query,
@@ -1771,11 +2424,22 @@ fn op_vael_os_proc_list<'s, 'i>(
 #[op2]
 fn op_vael_os_proc_get<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     pid_val: v8::Local<'s, v8::Value>,
     options_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     if let Some(denied) = deny_worker_proc(scope) {
         return denied;
+    }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "get",
+        "vael:os/proc",
+        "get",
+    ) {
+        return perm_denied_outcome(scope, verb);
     }
     let pid = match read_strict_pid_v8(scope, pid_val) {
         Ok(p) => p,
@@ -1798,11 +2462,22 @@ fn op_vael_os_proc_get<'s, 'i>(
 #[op2]
 fn op_vael_os_proc_find_by_name<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     name_val: v8::Local<'s, v8::Value>,
     options_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     if let Some(denied) = deny_worker_proc(scope) {
         return denied;
+    }
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "findByName",
+        "vael:os/proc",
+        "findByName",
+    ) {
+        return perm_denied_outcome(scope, verb);
     }
     let name = match read_strict_string(scope, name_val, "name must be a string", 4096) {
         Ok(s) => s,
@@ -1822,12 +2497,23 @@ fn op_vael_os_proc_find_by_name<'s, 'i>(
 #[op2]
 fn op_vael_os_proc_is_running<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     pid_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let pid = match read_strict_pid_v8(scope, pid_val) {
         Ok(p) => p,
         Err((name, msg)) => return err_outcome(scope, name, msg),
     };
+    if let Err(verb) = os_gate(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "isRunning",
+        "vael:os/proc",
+        "isRunning",
+    ) {
+        return perm_denied_outcome(scope, verb);
+    }
     match vaeljs_std::os::is_process_running(pid) {
         Ok(running) => ok_outcome(scope, v8::Boolean::new(scope, running).into()),
         Err(err) => proc_error_outcome(scope, &err),

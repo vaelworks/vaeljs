@@ -2201,6 +2201,33 @@ mod host_modules {
         f(key)
     }
 
+    /// Invocation-time `sys:read`/`sys:write` gate for `RegistryKey`
+    /// handle methods (handles survive revocation, so the check runs
+    /// on every call; `close` stays ungated as cleanup).
+    fn reg_key_gate(
+        ctx: &Ctx<'_>,
+        verb: vaeljs_module_policy::permissions::SysVerb,
+        operation: &str,
+    ) -> Result<()> {
+        let snap = crate::perm_state::snapshot(ctx);
+        crate::perm_state::check_sys_snapshot(
+            &snap,
+            verb,
+            "registry",
+            operation,
+            "vael:win32/registry",
+            operation,
+        )
+        .map_err(|d| {
+            throw_coded_error(
+                ctx,
+                Some("PermissionDenied"),
+                "VAEL_PERMISSION_DENIED",
+                &format!("Permission denied: {}", d.verb.name()),
+            )
+        })
+    }
+
     fn require_reg_key_receiver<'js>(
         ctx: &Ctx<'js>,
         this: &Value<'js>,
@@ -2349,6 +2376,11 @@ mod host_modules {
                                 ));
                             }
                             require_reg_key_receiver(ctx, &this.0, id)?;
+                            reg_key_gate(
+                                ctx,
+                                vaeljs_module_policy::permissions::SysVerb::Read,
+                                "getValue",
+                            )?;
                             let name = read_opt_str(
                                 ctx,
                                 a.0.first(),
@@ -2386,6 +2418,11 @@ mod host_modules {
                             ));
                         }
                         require_reg_key_receiver(&ctx, &this.0, id)?;
+                        reg_key_gate(
+                            &ctx,
+                            vaeljs_module_policy::permissions::SysVerb::Read,
+                            "getValueSync",
+                        )?;
                         let name = read_opt_str(
                             &ctx,
                             a.0.first(),
@@ -2422,6 +2459,11 @@ mod host_modules {
                                 ));
                             }
                             require_reg_key_receiver(ctx, &this.0, id)?;
+                            reg_key_gate(
+                                ctx,
+                                vaeljs_module_policy::permissions::SysVerb::Write,
+                                "setValue",
+                            )?;
                             let name = read_opt_str(
                                 ctx,
                                 Some(&a.0[0]),
@@ -2459,6 +2501,11 @@ mod host_modules {
                             ));
                         }
                         require_reg_key_receiver(&ctx, &this.0, id)?;
+                        reg_key_gate(
+                            &ctx,
+                            vaeljs_module_policy::permissions::SysVerb::Write,
+                            "setValueSync",
+                        )?;
                         let name = read_opt_str(
                             &ctx,
                             Some(&a.0[0]),
@@ -2492,6 +2539,11 @@ mod host_modules {
                                 ));
                             }
                             require_reg_key_receiver(ctx, &this.0, id)?;
+                            reg_key_gate(
+                                ctx,
+                                vaeljs_module_policy::permissions::SysVerb::Write,
+                                "deleteValue",
+                            )?;
                             let name = read_opt_str(
                                 ctx,
                                 a.0.first(),
@@ -2526,6 +2578,11 @@ mod host_modules {
                             ));
                         }
                         require_reg_key_receiver(&ctx, &this.0, id)?;
+                        reg_key_gate(
+                            &ctx,
+                            vaeljs_module_policy::permissions::SysVerb::Write,
+                            "deleteValueSync",
+                        )?;
                         let name = read_opt_str(
                             &ctx,
                             a.0.first(),
@@ -2558,6 +2615,11 @@ mod host_modules {
                                 ));
                             }
                             require_reg_key_receiver(ctx, &this.0, id)?;
+                            reg_key_gate(
+                                ctx,
+                                vaeljs_module_policy::permissions::SysVerb::Read,
+                                "listKeys",
+                            )?;
                             run_async(
                                 ctx,
                                 move || with_reg_slot(&slot, RegistryKey::list_keys),
@@ -2586,6 +2648,11 @@ mod host_modules {
                             ));
                         }
                         require_reg_key_receiver(&ctx, &this.0, id)?;
+                        reg_key_gate(
+                            &ctx,
+                            vaeljs_module_policy::permissions::SysVerb::Read,
+                            "listKeysSync",
+                        )?;
                         let items = with_reg_slot(&s, RegistryKey::list_keys)
                             .map_err(|e| throw_win32_err(&ctx, &e))?;
                         strings_to_frozen_array(&ctx, &items)
@@ -2613,6 +2680,11 @@ mod host_modules {
                                 ));
                             }
                             require_reg_key_receiver(ctx, &this.0, id)?;
+                            reg_key_gate(
+                                ctx,
+                                vaeljs_module_policy::permissions::SysVerb::Read,
+                                "listValues",
+                            )?;
                             run_async(
                                 ctx,
                                 move || with_reg_slot(&slot, RegistryKey::list_values),
@@ -2641,6 +2713,11 @@ mod host_modules {
                             ));
                         }
                         require_reg_key_receiver(&ctx, &this.0, id)?;
+                        reg_key_gate(
+                            &ctx,
+                            vaeljs_module_policy::permissions::SysVerb::Read,
+                            "listValuesSync",
+                        )?;
                         let items = with_reg_slot(&s, RegistryKey::list_values)
                             .map_err(|e| throw_win32_err(&ctx, &e))?;
                         named_reg_values_to_js(&ctx, &items)
@@ -2665,6 +2742,11 @@ mod host_modules {
                                 return Err(Exception::throw_type(ctx, "stat takes no arguments"));
                             }
                             require_reg_key_receiver(ctx, &this.0, id)?;
+                            reg_key_gate(
+                                ctx,
+                                vaeljs_module_policy::permissions::SysVerb::Read,
+                                "stat",
+                            )?;
                             run_async(
                                 ctx,
                                 move || with_reg_slot(&slot, RegistryKey::stat),
@@ -2690,6 +2772,11 @@ mod host_modules {
                             return Err(Exception::throw_type(&ctx, "statSync takes no arguments"));
                         }
                         require_reg_key_receiver(&ctx, &this.0, id)?;
+                        reg_key_gate(
+                            &ctx,
+                            vaeljs_module_policy::permissions::SysVerb::Read,
+                            "statSync",
+                        )?;
                         let st = with_reg_slot(&s, RegistryKey::stat)
                             .map_err(|e| throw_win32_err(&ctx, &e))?;
                         key_stat_to_js(&ctx, &st)
@@ -5033,7 +5120,26 @@ mod host_modules {
                         if a.0.len() != 1 {
                             return Err(Exception::throw_type(ctx, "create takes 1 argument"));
                         }
-                        let opts = parse_create_shortcut_opts(ctx, &a.0[0])?;
+                        let mut opts = parse_create_shortcut_opts(ctx, &a.0[0])?;
+                        {
+                            let snap = crate::perm_state::snapshot(ctx);
+                            opts.lnk_path = crate::perm_state::check_fs_host_snapshot_checked(
+                                &snap,
+                                vaeljs_module_policy::permissions::FsVerb::Write,
+                                &opts.lnk_path.to_string_lossy(),
+                                false,
+                                "vael:win32/shortcut",
+                                "create",
+                            )
+                            .map_err(|d| {
+                                throw_coded_error(
+                                    ctx,
+                                    Some("PermissionDenied"),
+                                    "VAEL_PERMISSION_DENIED",
+                                    &format!("Permission denied: {}", d.verb.name()),
+                                )
+                            })?;
+                        }
                         run_async(
                             ctx,
                             move || shortcut::create(&opts),
@@ -5053,7 +5159,26 @@ mod host_modules {
                     if a.0.len() != 1 {
                         return Err(Exception::throw_type(&ctx, "createSync takes 1 argument"));
                     }
-                    let opts = parse_create_shortcut_opts(&ctx, &a.0[0])?;
+                    let mut opts = parse_create_shortcut_opts(&ctx, &a.0[0])?;
+                    {
+                        let snap = crate::perm_state::snapshot(&ctx);
+                        opts.lnk_path = crate::perm_state::check_fs_host_snapshot_checked(
+                            &snap,
+                            vaeljs_module_policy::permissions::FsVerb::Write,
+                            &opts.lnk_path.to_string_lossy(),
+                            false,
+                            "vael:win32/shortcut",
+                            "createSync",
+                        )
+                        .map_err(|d| {
+                            throw_coded_error(
+                                &ctx,
+                                Some("PermissionDenied"),
+                                "VAEL_PERMISSION_DENIED",
+                                &format!("Permission denied: {}", d.verb.name()),
+                            )
+                        })?;
+                    }
                     shortcut::create(&opts).map_err(|e| throw_win32_err(&ctx, &e))
                 },
             )?,
@@ -5075,9 +5200,28 @@ mod host_modules {
                             "lnkPath must be a string",
                             MAX_STRING_ARG_BYTES,
                         )?;
+                        let checked = {
+                            let snap = crate::perm_state::snapshot(ctx);
+                            crate::perm_state::check_fs_host_snapshot_checked(
+                                &snap,
+                                vaeljs_module_policy::permissions::FsVerb::Read,
+                                &path,
+                                false,
+                                "vael:win32/shortcut",
+                                "read",
+                            )
+                            .map_err(|d| {
+                                throw_coded_error(
+                                    ctx,
+                                    Some("PermissionDenied"),
+                                    "VAEL_PERMISSION_DENIED",
+                                    &format!("Permission denied: {}", d.verb.name()),
+                                )
+                            })?
+                        };
                         run_async(
                             ctx,
-                            move || shortcut::read(PathBuf::from(path).as_path()),
+                            move || shortcut::read(&checked),
                             |ctx, s| shortcut_to_js(ctx, &s),
                         )
                     })
@@ -5100,8 +5244,26 @@ mod host_modules {
                         "lnkPath must be a string",
                         MAX_STRING_ARG_BYTES,
                     )?;
-                    let s = shortcut::read(PathBuf::from(path).as_path())
-                        .map_err(|e| throw_win32_err(&ctx, &e))?;
+                    let checked = {
+                        let snap = crate::perm_state::snapshot(&ctx);
+                        crate::perm_state::check_fs_host_snapshot_checked(
+                            &snap,
+                            vaeljs_module_policy::permissions::FsVerb::Read,
+                            &path,
+                            false,
+                            "vael:win32/shortcut",
+                            "readSync",
+                        )
+                        .map_err(|d| {
+                            throw_coded_error(
+                                &ctx,
+                                Some("PermissionDenied"),
+                                "VAEL_PERMISSION_DENIED",
+                                &format!("Permission denied: {}", d.verb.name()),
+                            )
+                        })?
+                    };
+                    let s = shortcut::read(&checked).map_err(|e| throw_win32_err(&ctx, &e))?;
                     shortcut_to_js(&ctx, &s)
                 },
             )?,

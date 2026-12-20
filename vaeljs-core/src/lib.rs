@@ -509,7 +509,9 @@ mod plain_object;
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
     feature = "vael-freebsd",
-    feature = "vael-os-facades"
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "vael-win32-pe"
 ))]
 mod platform_os;
 mod remote_redact;

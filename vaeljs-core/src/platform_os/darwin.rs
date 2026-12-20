@@ -596,16 +596,28 @@ impl ToV8Payload for LaunchdStatus {
 // ---------- vael:darwin/keychain ----------
 
 #[op2(fast)]
-fn op_vael_darwin_keychain_is_available() -> bool {
+fn op_vael_darwin_keychain_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "isAvailable").is_err() {
+        return false;
+    }
     keychain::is_available()
 }
 
 #[op2]
 fn op_vael_darwin_keychain_get_secret_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<DarwinStrArg>,
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<Vec<u8>>>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "getSecretSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -628,6 +640,16 @@ async fn op_vael_darwin_keychain_get_secret(
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<Vec<u8>>>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/keychain",
+        "getSecret",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -648,10 +670,19 @@ async fn op_vael_darwin_keychain_get_secret(
 
 #[op2]
 fn op_vael_darwin_keychain_get_secret_string_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<DarwinStrArg>,
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<String>>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "getSecretStringSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -674,6 +705,16 @@ async fn op_vael_darwin_keychain_get_secret_string(
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<String>>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/keychain",
+        "getSecretString",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -694,11 +735,20 @@ async fn op_vael_darwin_keychain_get_secret_string(
 
 #[op2]
 fn op_vael_darwin_keychain_save_secret_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<DarwinStrArg>,
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] secret: JsInput<DarwinSecretBytesArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "saveSecretSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -726,6 +776,16 @@ async fn op_vael_darwin_keychain_save_secret(
     #[scoped] secret: JsInput<DarwinSecretBytesArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/keychain",
+        "saveSecret",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -750,10 +810,19 @@ async fn op_vael_darwin_keychain_save_secret(
 
 #[op2]
 fn op_vael_darwin_keychain_remove_secret_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<DarwinStrArg>,
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<bool> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "removeSecretSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -776,6 +845,16 @@ async fn op_vael_darwin_keychain_remove_secret(
     #[scoped] account: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<bool> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/keychain",
+        "removeSecret",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -796,9 +875,18 @@ async fn op_vael_darwin_keychain_remove_secret(
 
 #[op2]
 fn op_vael_darwin_keychain_list_secrets_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<DarwinOptStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Vec<KeychainItem>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "listSecretsSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinOptStrArg(s)) => s,
@@ -816,6 +904,16 @@ async fn op_vael_darwin_keychain_list_secrets(
     #[scoped] service: JsInput<DarwinOptStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Vec<KeychainItem>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/keychain",
+        "listSecrets",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinOptStrArg(s)) => s,
@@ -832,9 +930,18 @@ async fn op_vael_darwin_keychain_list_secrets(
 
 #[op2]
 fn op_vael_darwin_keychain_list_accounts_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/keychain", "listAccountsSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -852,6 +959,16 @@ async fn op_vael_darwin_keychain_list_accounts(
     #[scoped] service: JsInput<DarwinStrArg>,
     #[scoped] options: JsInput<KeychainOptsArg>,
 ) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/keychain",
+        "listAccounts",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,
@@ -869,14 +986,26 @@ async fn op_vael_darwin_keychain_list_accounts(
 // ---------- vael:darwin/launchd ----------
 
 #[op2(fast)]
-fn op_vael_darwin_launchd_is_available() -> bool {
+fn op_vael_darwin_launchd_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "isAvailable").is_err() {
+        return false;
+    }
     launchd::is_available()
 }
 
 #[op2]
 fn op_vael_darwin_launchd_list_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<OptDomainArg>,
 ) -> JsOutcome<Vec<LaunchdJob>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "listSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match domain.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(OptDomainArg(r)) => match r {
@@ -891,6 +1020,14 @@ async fn op_vael_darwin_launchd_list(
     state: Rc<RefCell<OpState>>,
     #[scoped] domain: JsInput<OptDomainArg>,
 ) -> JsOutcome<Vec<LaunchdJob>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:darwin/launchd", "list")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match domain.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(OptDomainArg(r)) => match r {
@@ -907,9 +1044,18 @@ async fn op_vael_darwin_launchd_list(
 
 #[op2]
 fn op_vael_darwin_launchd_status_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<LaunchdStatus> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "statusSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -930,6 +1076,16 @@ async fn op_vael_darwin_launchd_status(
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<LaunchdStatus> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/launchd",
+        "status",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -949,9 +1105,18 @@ async fn op_vael_darwin_launchd_status(
 
 #[op2]
 fn op_vael_darwin_launchd_bootstrap_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] plist_path: JsInput<PlistPathArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "bootstrapSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -972,6 +1137,16 @@ async fn op_vael_darwin_launchd_bootstrap(
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] plist_path: JsInput<PlistPathArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/launchd",
+        "bootstrap",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -992,9 +1167,18 @@ async fn op_vael_darwin_launchd_bootstrap(
 
 #[op2]
 fn op_vael_darwin_launchd_bootout_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "bootoutSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1015,6 +1199,16 @@ async fn op_vael_darwin_launchd_bootout(
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/launchd",
+        "bootout",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1034,10 +1228,19 @@ async fn op_vael_darwin_launchd_bootout(
 
 #[op2]
 fn op_vael_darwin_launchd_kickstart_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
     #[scoped] kill_existing: JsInput<OptBoolArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "kickstartSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1063,6 +1266,16 @@ async fn op_vael_darwin_launchd_kickstart(
     #[scoped] label: JsInput<DarwinStrArg>,
     #[scoped] kill_existing: JsInput<OptBoolArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/launchd",
+        "kickstart",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1086,9 +1299,18 @@ async fn op_vael_darwin_launchd_kickstart(
 
 #[op2]
 fn op_vael_darwin_launchd_enable_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "enableSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1109,6 +1331,16 @@ async fn op_vael_darwin_launchd_enable(
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/launchd",
+        "enable",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1128,9 +1360,18 @@ async fn op_vael_darwin_launchd_enable(
 
 #[op2]
 fn op_vael_darwin_launchd_disable_sync(
+    state: &mut OpState,
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "disableSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1151,6 +1392,16 @@ async fn op_vael_darwin_launchd_disable(
     #[scoped] domain: JsInput<DomainArg>,
     #[scoped] label: JsInput<DarwinStrArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:darwin/launchd",
+        "disable",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let d = match domain.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DomainArg(r)) => match r {
@@ -1170,8 +1421,17 @@ async fn op_vael_darwin_launchd_disable(
 
 #[op2]
 fn op_vael_darwin_launchd_render_plist(
+    state: &mut OpState,
     #[scoped] spec: JsInput<LaunchdSpecArg>,
 ) -> JsOutcome<BytesPayload> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "renderPlist")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match spec.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(LaunchdSpecArg(s)) => JsOutcome::from_res(launchd::render_plist(&s).map(BytesPayload)),
@@ -1180,8 +1440,17 @@ fn op_vael_darwin_launchd_render_plist(
 
 #[op2]
 fn op_vael_darwin_launchd_parse_list(
+    state: &mut OpState,
     #[scoped] text: JsInput<DarwinStrArg>,
 ) -> JsOutcome<Vec<LaunchdJob>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "parseLaunchctlList")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match text.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(DarwinStrArg(t)) => JsOutcome(Ok(launchd::parse_launchctl_list(&t))),
@@ -1190,9 +1459,18 @@ fn op_vael_darwin_launchd_parse_list(
 
 #[op2]
 fn op_vael_darwin_launchd_parse_print(
+    state: &mut OpState,
     #[scoped] label: JsInput<DarwinStrArg>,
     #[scoped] text: JsInput<DarwinStrArg>,
 ) -> JsOutcome<LaunchdStatus> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/launchd", "parseLaunchctlPrint")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let l = match label.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(DarwinStrArg(s)) => s,

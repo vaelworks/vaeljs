@@ -603,12 +603,22 @@ impl ToV8Payload for PlistValue {
 // ---------- vael:darwin/plist ----------
 
 #[op2(fast)]
-fn op_vael_darwin_plist_is_available() -> bool {
-    true
+fn op_vael_darwin_plist_is_available(state: &mut OpState) -> bool {
+    crate::platform_os::gate_platform_op(state, "vael:darwin/plist", "isAvailable").is_ok()
 }
 
 #[op2]
-fn op_vael_darwin_plist_parse(#[scoped] input: JsInput<PlistInputArg>) -> JsOutcome<PlistValue> {
+fn op_vael_darwin_plist_parse(
+    state: &mut OpState,
+    #[scoped] input: JsInput<PlistInputArg>,
+) -> JsOutcome<PlistValue> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:darwin/plist", "parse")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match input.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistInputArg::Xml(xml)) => {
@@ -621,7 +631,18 @@ fn op_vael_darwin_plist_parse(#[scoped] input: JsInput<PlistInputArg>) -> JsOutc
 }
 
 #[op2]
-fn op_vael_darwin_plist_parse_xml(#[scoped] xml: JsInput<PlistXmlArg>) -> JsOutcome<PlistValue> {
+fn op_vael_darwin_plist_parse_xml(
+    state: &mut OpState,
+    #[scoped] xml: JsInput<PlistXmlArg>,
+) -> JsOutcome<PlistValue> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/plist", "parseXml")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match xml.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistXmlArg(s)) => JsOutcome(plist::parse_xml_plist(&s).map_err(map_plist_err)),
@@ -630,8 +651,17 @@ fn op_vael_darwin_plist_parse_xml(#[scoped] xml: JsInput<PlistXmlArg>) -> JsOutc
 
 #[op2]
 fn op_vael_darwin_plist_parse_binary(
+    state: &mut OpState,
     #[scoped] bytes: JsInput<PlistBytesArg>,
 ) -> JsOutcome<PlistValue> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/plist", "parseBinary")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match bytes.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistBytesArg(b)) => JsOutcome(plist::parse_binary_plist(&b).map_err(map_plist_err)),
@@ -640,8 +670,17 @@ fn op_vael_darwin_plist_parse_binary(
 
 #[op2]
 fn op_vael_darwin_plist_stringify_xml(
+    state: &mut OpState,
     #[scoped] value: JsInput<PlistValueArg>,
 ) -> JsOutcome<String> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/plist", "stringifyXml")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match value.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistValueArg(v)) => JsOutcome(plist::to_xml(&v).map_err(map_plist_err)),
@@ -650,8 +689,17 @@ fn op_vael_darwin_plist_stringify_xml(
 
 #[op2]
 fn op_vael_darwin_plist_encode_binary(
+    state: &mut OpState,
     #[scoped] value: JsInput<PlistValueArg>,
 ) -> JsOutcome<BytesPayload> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:darwin/plist", "encodeBinary")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match value.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistValueArg(v)) => JsOutcome(
@@ -662,14 +710,66 @@ fn op_vael_darwin_plist_encode_binary(
     }
 }
 
+/// `fs:read`/`fs:write` gate for plist host file operations at the
+/// Rust op boundary (missing permission state fails closed). Returns
+/// the checked anchored path the subsequent I/O must use.
+fn plist_fs_gate(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+    operation: &str,
+) -> Result<PathBuf, BindingError> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    let verb_name = if verb == FsVerb::Read {
+        "fs:read"
+    } else {
+        "fs:write"
+    };
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(PathBuf::from(path)),
+        Some(perm) => crate::perm_state::check_fs_host_checked(
+            &perm.engine,
+            perm.startup_cwd_path(),
+            verb,
+            path,
+            false,
+            "vael:darwin/plist",
+            operation,
+        )
+        .map_err(|d| {
+            BindingError::coded(
+                "VAEL_PERMISSION_DENIED",
+                format!("Permission denied: {}", d.verb.name()),
+            )
+        }),
+        None => Err(BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {verb_name}"),
+        )),
+    }
+}
+
 #[op2]
 fn op_vael_darwin_plist_read_file_sync(
+    state: Rc<RefCell<OpState>>,
     #[scoped] path: JsInput<PlistPathArg>,
 ) -> JsOutcome<PlistValue> {
     match path.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistPathArg(p)) => {
-            JsOutcome(plist::read_file(&PathBuf::from(p)).map_err(map_plist_io_err))
+            let checked = {
+                let st = state.borrow();
+                plist_fs_gate(
+                    &st,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    &p,
+                    "readFileSync",
+                )
+            };
+            match checked {
+                Err(e) => JsOutcome(Err(e)),
+                Ok(pb) => JsOutcome(plist::read_file(&pb).map_err(map_plist_io_err)),
+            }
         }
     }
 }
@@ -682,17 +782,31 @@ async fn op_vael_darwin_plist_read_file(
     match path.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(PlistPathArg(p)) => {
-            let pb = PathBuf::from(p);
-            run_blocking(state, DarwinErrorCode::System.as_str(), move || {
-                plist::read_file(&pb).map_err(map_plist_io_err)
-            })
-            .await
+            let checked = {
+                let st = state.borrow();
+                plist_fs_gate(
+                    &st,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    &p,
+                    "readFile",
+                )
+            };
+            match checked {
+                Err(e) => JsOutcome(Err(e)),
+                Ok(pb) => {
+                    run_blocking(state, DarwinErrorCode::System.as_str(), move || {
+                        plist::read_file(&pb).map_err(map_plist_io_err)
+                    })
+                    .await
+                }
+            }
         }
     }
 }
 
 #[op2]
 fn op_vael_darwin_plist_write_xml_file_sync(
+    state: Rc<RefCell<OpState>>,
     #[scoped] path: JsInput<PlistPathArg>,
     #[scoped] value: JsInput<PlistValueArg>,
 ) -> JsOutcome<()> {
@@ -704,7 +818,19 @@ fn op_vael_darwin_plist_write_xml_file_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(PlistValueArg(v)) => v,
     };
-    JsOutcome(plist::write_xml_file(&PathBuf::from(p), &v).map_err(map_plist_io_err))
+    let checked = {
+        let st = state.borrow();
+        plist_fs_gate(
+            &st,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &p,
+            "writeXmlFileSync",
+        )
+    };
+    match checked {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(pb) => JsOutcome(plist::write_xml_file(&pb, &v).map_err(map_plist_io_err)),
+    }
 }
 
 #[op2]
@@ -721,15 +847,29 @@ async fn op_vael_darwin_plist_write_xml_file(
         Err(e) => return JsOutcome(Err(e)),
         Ok(PlistValueArg(v)) => v,
     };
-    let pb = PathBuf::from(p);
-    run_blocking(state, DarwinErrorCode::System.as_str(), move || {
-        plist::write_xml_file(&pb, &v).map_err(map_plist_io_err)
-    })
-    .await
+    let checked = {
+        let st = state.borrow();
+        plist_fs_gate(
+            &st,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &p,
+            "writeXmlFile",
+        )
+    };
+    match checked {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(pb) => {
+            run_blocking(state, DarwinErrorCode::System.as_str(), move || {
+                plist::write_xml_file(&pb, &v).map_err(map_plist_io_err)
+            })
+            .await
+        }
+    }
 }
 
 #[op2]
 fn op_vael_darwin_plist_write_binary_file_sync(
+    state: Rc<RefCell<OpState>>,
     #[scoped] path: JsInput<PlistPathArg>,
     #[scoped] value: JsInput<PlistValueArg>,
 ) -> JsOutcome<()> {
@@ -741,7 +881,19 @@ fn op_vael_darwin_plist_write_binary_file_sync(
         Err(e) => return JsOutcome(Err(e)),
         Ok(PlistValueArg(v)) => v,
     };
-    JsOutcome(plist::write_binary_file(&PathBuf::from(p), &v).map_err(map_plist_io_err))
+    let checked = {
+        let st = state.borrow();
+        plist_fs_gate(
+            &st,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &p,
+            "writeBinaryFileSync",
+        )
+    };
+    match checked {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(pb) => JsOutcome(plist::write_binary_file(&pb, &v).map_err(map_plist_io_err)),
+    }
 }
 
 #[op2]
@@ -758,11 +910,24 @@ async fn op_vael_darwin_plist_write_binary_file(
         Err(e) => return JsOutcome(Err(e)),
         Ok(PlistValueArg(v)) => v,
     };
-    let pb = PathBuf::from(p);
-    run_blocking(state, DarwinErrorCode::System.as_str(), move || {
-        plist::write_binary_file(&pb, &v).map_err(map_plist_io_err)
-    })
-    .await
+    let checked = {
+        let st = state.borrow();
+        plist_fs_gate(
+            &st,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &p,
+            "writeBinaryFile",
+        )
+    };
+    match checked {
+        Err(e) => JsOutcome(Err(e)),
+        Ok(pb) => {
+            run_blocking(state, DarwinErrorCode::System.as_str(), move || {
+                plist::write_binary_file(&pb, &v).map_err(map_plist_io_err)
+            })
+            .await
+        }
+    }
 }
 
 deno_core::extension!(

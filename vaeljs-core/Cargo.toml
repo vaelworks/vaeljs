@@ -66,6 +66,9 @@ vael-dotenv = ["vaeljs-std/dotenv", "dep:serde_json"]
 # The `vael:os/env` process/store environment, PATH, expansion, and shell diff
 # module backed by `vaeljs-std/env`. Opt-outable with `--no-default-features`.
 vael-env = ["vaeljs-std/env", "dep:serde", "dep:serde_json"]
+# Alias matching the Lite `vael-os` feature name: on V8 the `vael:os*`
+# modules are builtins-driven and need no extra dependencies.
+vael-os = []
 # The shared `vael:error` tagged error and cause-chain module backed by `vaeljs-builtins/error`.
 vael-error = ["vaeljs-builtins/error"]
 # The `vael:exec` argv-only process execution, PATH lookup, and advisory file

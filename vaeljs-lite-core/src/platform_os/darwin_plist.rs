@@ -152,6 +152,34 @@ fn throw_plist_io_err(
     throw_coded_error(ctx, None, w.error_code(), &w.error_message())
 }
 
+/// `fs:read`/`fs:write` gate for plist host file operations at the
+/// Rust boundary. Returns the checked anchored path for the I/O.
+#[cfg(not(target_arch = "wasm32"))]
+fn plist_fs_gate_checked(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+    operation: &str,
+) -> Result<std::path::PathBuf> {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::check_fs_host_snapshot_checked(
+        &snap,
+        verb,
+        path,
+        false,
+        "vael:darwin/plist",
+        operation,
+    )
+    .map_err(|d| {
+        throw_coded_error(
+            ctx,
+            Some("PermissionDenied"),
+            "VAEL_PERMISSION_DENIED",
+            &format!("Permission denied: {}", d.verb.name()),
+        )
+    })
+}
+
 fn plist_fs_allowed(ctx: &Ctx<'_>) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -687,7 +715,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let pb = std::path::PathBuf::from(path);
+                    let pb = plist_fs_gate_checked(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &path,
+                        "readFile",
+                    )?;
                     super::run_async(
                         ctx,
                         "VAEL_DARWIN_SYSTEM",
@@ -727,7 +760,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let pb = std::path::PathBuf::from(path);
+                let pb = plist_fs_gate_checked(
+                    &ctx,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    &path,
+                    "readFileSync",
+                )?;
                 let val = plist::read_file(&pb).map_err(|e| throw_plist_io_err(&ctx, e))?;
                 plist_value_to_js(&ctx, val)
             }
@@ -766,7 +804,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let pb = std::path::PathBuf::from(path);
+                    let pb = plist_fs_gate_checked(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Write,
+                        &path,
+                        "writeXmlFile",
+                    )?;
                     super::run_async(
                         ctx,
                         "VAEL_DARWIN_SYSTEM",
@@ -812,7 +855,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let pb = std::path::PathBuf::from(path);
+                let pb = plist_fs_gate_checked(
+                    &ctx,
+                    vaeljs_module_policy::permissions::FsVerb::Write,
+                    &path,
+                    "writeXmlFileSync",
+                )?;
                 plist::write_xml_file(&pb, &val).map_err(|e| throw_plist_io_err(&ctx, e))?;
                 Ok(Value::new_undefined(ctx))
             }
@@ -854,7 +902,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let pb = std::path::PathBuf::from(path);
+                    let pb = plist_fs_gate_checked(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Write,
+                        &path,
+                        "writeBinaryFile",
+                    )?;
                     super::run_async(
                         ctx,
                         "VAEL_DARWIN_SYSTEM",
@@ -900,7 +953,12 @@ pub(crate) fn plist_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let pb = std::path::PathBuf::from(path);
+                let pb = plist_fs_gate_checked(
+                    &ctx,
+                    vaeljs_module_policy::permissions::FsVerb::Write,
+                    &path,
+                    "writeBinaryFileSync",
+                )?;
                 plist::write_binary_file(&pb, &val).map_err(|e| throw_plist_io_err(&ctx, e))?;
                 Ok(Value::new_undefined(ctx))
             }

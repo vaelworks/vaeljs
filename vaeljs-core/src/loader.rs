@@ -195,6 +195,15 @@ pub(crate) struct HostModuleEntry {
     pub(crate) native_specifier: String,
     pub(crate) native_source: String,
     pub(crate) wrapper_source: String,
+    /// Whether the wrapper is a custom `with_esm_wrapper` source
+    /// (vs. generated from metadata). Custom sources fail closed in
+    /// checked mode when denied-export stripping cannot safely
+    /// rewrite them; generated wrappers are re-emitted from metadata.
+    pub(crate) custom_wrapper: bool,
+    /// Callable (sync/async) export names: always preserved in the ESM
+    /// wrapper (they are re-gated in Rust at invocation time); only
+    /// constant exports are subject to `sys:host` filtering at load.
+    pub(crate) callable_exports: Vec<String>,
 }
 
 /// Collection of validated embedder [`HostModule`]s served by [`FileModuleLoader`].
@@ -212,6 +221,7 @@ impl HostModuleTable {
                 let module_id = u32::try_from(idx).expect("host module count fits u32");
                 let native_specifier = module.native_specifier();
                 let native_source = generate_native_module_source(module_id, module);
+                let custom_wrapper = module.esm_wrapper().is_some();
                 let wrapper_source = module
                     .esm_wrapper()
                     .map(str::to_owned)
@@ -222,6 +232,13 @@ impl HostModuleTable {
                     native_specifier,
                     native_source,
                     wrapper_source,
+                    custom_wrapper,
+                    callable_exports: module
+                        .sync_fns()
+                        .keys()
+                        .chain(module.async_fns().keys())
+                        .cloned()
+                        .collect(),
                 }
             })
             .collect();
@@ -321,6 +338,11 @@ pub(crate) struct FileModuleLoader {
     bare_node_specifiers: bool,
     host_modules: HostModuleTable,
     blocked_builtins: HashSet<String>,
+    perm: Option<(
+        std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+        std::path::PathBuf,
+        bool,
+    )>,
     /// A remote entry module prepared before loading starts.
     ///
     /// The runtime fetches and type-strips an entry before consuming itself, so
@@ -374,6 +396,7 @@ impl FileModuleLoader {
             bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
             blocked_builtins: HashSet::new(),
+            perm: None,
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
@@ -406,6 +429,7 @@ impl FileModuleLoader {
             bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
             blocked_builtins: HashSet::new(),
+            perm: None,
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
@@ -539,6 +563,138 @@ impl FileModuleLoader {
     pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked.into_iter().collect();
         self
+    }
+
+    /// Attaches the runtime permission snapshot for loader `fs:read`
+    /// checks. `None` (legacy internal loaders) skips gating.
+    pub(crate) fn with_permissions(
+        mut self,
+        engine: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+        cwd: std::path::PathBuf,
+    ) -> Self {
+        let fast = engine.is_unrestricted_fast_path();
+        self.perm = Some((engine, cwd, fast));
+        self
+    }
+
+    /// The checked, anchored path for `fs:read` on this host path, or
+    /// `Err(())` when denied in checked mode. Callers must open/read the
+    /// returned path, never the raw guest path (TOCTOU).
+    fn loader_checked_read_path(&self, path: &std::path::Path) -> Result<std::path::PathBuf, ()> {
+        let Some((engine, cwd, fast)) = &self.perm else {
+            return Ok(path.to_path_buf());
+        };
+        if *fast {
+            return Ok(path.to_path_buf());
+        }
+        crate::perm_state::check_fs_host_checked(
+            engine,
+            cwd,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path.to_string_lossy(),
+            false,
+            "loader",
+            "load",
+        )
+        .map_err(|_| ())
+    }
+
+    /// Whether `fs:read` on this host path is denied in checked mode.
+    #[allow(dead_code)]
+    fn loader_fs_read_denied(&self, path: &std::path::Path) -> bool {
+        self.loader_checked_read_path(path).is_err()
+    }
+
+    /// Whether this loader runs in checked (non-fast-path) mode.
+    fn loader_is_checked(&self) -> bool {
+        matches!(&self.perm, Some((_, _, false)))
+    }
+
+    /// Reads a checked local module file. On Unix in checked mode the
+    /// bytes come from a handle-relative `O_NOFOLLOW` open
+    /// (`read_file_checked_nofollow`), so a symlink swapped in after
+    /// the `fs:read` path check cannot redirect the read (F-13
+    /// TOCTOU). Other modes keep the plain path read.
+    fn read_local_module_bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
+        #[cfg(unix)]
+        if self.loader_is_checked() {
+            return vaeljs_std::fs::read_file_checked_nofollow(
+                path,
+                vaeljs_std::fs::ReadOptions::default(),
+            )
+            .map_err(|error| error.to_string());
+        }
+        std::fs::read(path).map_err(|error| error.to_string())
+    }
+
+    /// The ESM wrapper source for a host module with denied constant
+    /// exports stripped (`sys:host@op:<specifier>#<export>`); callable
+    /// exports are preserved and re-gated in Rust at invocation time.
+    fn host_wrapper_source(&self, entry: &HostModuleEntry) -> String {
+        let Some((engine, _cwd, fast)) = &self.perm else {
+            // Missing perm state is unexpected here: fail closed
+            // rather than serving the wrapper unfiltered.
+            return remote_denied_throw_source(entry.specifier.as_str(), "sys:host");
+        };
+        if *fast {
+            return entry.wrapper_source.clone();
+        }
+        let specifier = entry.specifier.as_str();
+        let callable = &entry.callable_exports;
+        let allowed = |name: &str| {
+            callable.iter().any(|c| c == name)
+                || crate::perm_state::check_sys_host(engine, specifier, name, specifier, name)
+                    .is_ok()
+        };
+        if entry.custom_wrapper {
+            // Fail closed: a custom wrapper whose exports cannot be
+            // filtered safely (wildcard, quoted names, denied
+            // destructuring, ...) loads as a module that throws
+            // VAEL_PERMISSION_DENIED during evaluation, so the code
+            // survives dynamic-import rejection stamping.
+            match vaeljs_module_policy::host::try_strip_denied_esm_exports(
+                &entry.wrapper_source,
+                allowed,
+            ) {
+                Ok(source) => source,
+                Err(_) => remote_denied_throw_source(specifier, "sys:host"),
+            }
+        } else {
+            // Generated wrapper: emit only permitted exports,
+            // directly from metadata.
+            vaeljs_module_policy::host::filtered_default_wrapper_source(
+                &entry.native_specifier,
+                &entry.callable_exports,
+                allowed,
+            )
+        }
+    }
+
+    /// Whether `fs:read` on this canonical npm id is denied. Independent
+    /// of `node-compat`: npm loads read the host-backed npm store and
+    /// must be gated whenever the `npm` feature is present.
+    #[cfg(feature = "npm")]
+    fn loader_npm_read_denied(&self, canonical: &str) -> bool {
+        let Some((engine, _cwd, fast)) = &self.perm else {
+            return false;
+        };
+        if *fast {
+            return false;
+        }
+        crate::perm_state::check_fs_npm(
+            engine,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            canonical,
+            "loader",
+            "load",
+        )
+        .is_err()
+    }
+
+    #[allow(dead_code)]
+    fn npm_canonical_id(url: &Url) -> String {
+        let host = url.host_str().unwrap_or("");
+        format!("{host}{}", url.path())
     }
 
     fn is_blocked_builtin(&self, canonical: &str) -> bool {
@@ -1621,7 +1777,7 @@ impl ModuleLoader for FileModuleLoader {
         {
             return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
                 ModuleType::JavaScript,
-                ModuleSourceCode::String(entry.wrapper_source.clone().into()),
+                ModuleSourceCode::String(self.host_wrapper_source(entry).into()),
                 module_specifier,
                 None,
             )));
@@ -1657,13 +1813,23 @@ impl ModuleLoader for FileModuleLoader {
         {
             return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
                 ModuleType::JavaScript,
-                ModuleSourceCode::String(entry.wrapper_source.clone().into()),
+                ModuleSourceCode::String(self.host_wrapper_source(entry).into()),
                 module_specifier,
                 None,
             )));
         }
         #[cfg(feature = "npm")]
         if module_specifier.scheme() == "npm" {
+            if self.loader_npm_read_denied(&Self::npm_canonical_id(module_specifier)) {
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(
+                        remote_denied_throw_source(&display, "fs:read").into(),
+                    ),
+                    module_specifier,
+                    None,
+                )));
+            }
             if typed {
                 return self.load_npm_attribute(module_specifier, &options.requested_module_type);
             }
@@ -1707,20 +1873,34 @@ impl ModuleLoader for FileModuleLoader {
                 "cannot load {display}: only file: and https: URLs are supported"
             ))));
         };
+        let checked_path = match self.loader_checked_read_path(&path) {
+            Ok(p) => p,
+            Err(()) => {
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(
+                        remote_denied_throw_source(&display, "fs:read").into(),
+                    ),
+                    module_specifier,
+                    None,
+                )));
+            }
+        };
         if typed {
             return self.load_file_attribute(
                 module_specifier,
-                &path,
+                &checked_path,
                 &options.requested_module_type,
             );
         }
-        if let Err(reason) = crate::import_with::refuse_untyped_json(&path.to_string_lossy(), None)
+        if let Err(reason) =
+            crate::import_with::refuse_untyped_json(&checked_path.to_string_lossy(), None)
         {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
                 "cannot load {display}: {reason}"
             ))));
         }
-        let format = match module_format(&path) {
+        let format = match module_format(&checked_path) {
             Ok(format) => format,
             Err(reason) => {
                 return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1729,7 +1909,7 @@ impl ModuleLoader for FileModuleLoader {
             }
         };
         let source = match format {
-            ModuleFormat::JavaScript => match std::fs::read(&path) {
+            ModuleFormat::JavaScript => match self.read_local_module_bytes(&checked_path) {
                 Ok(code) => ModuleSourceCode::Bytes(code.into_boxed_slice().into()),
                 Err(source) => {
                     return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1738,8 +1918,15 @@ impl ModuleLoader for FileModuleLoader {
                 }
             },
             ModuleFormat::TypeScript => {
-                let code = match std::fs::read_to_string(&path) {
-                    Ok(code) => code,
+                let code = match self.read_local_module_bytes(&checked_path) {
+                    Ok(code) => match String::from_utf8(code) {
+                        Ok(text) => text,
+                        Err(source) => {
+                            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                                "cannot load {display}: {source}"
+                            ))));
+                        }
+                    },
                     Err(source) => {
                         return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
                             "cannot load {display}: {source}"
@@ -1799,9 +1986,28 @@ fn attribute_response(
     }
 }
 
-fn read_local_attribute_bytes(path: &Path, display: &str) -> Result<Vec<u8>, JsErrorBox> {
+fn read_local_attribute_bytes(
+    path: &Path,
+    display: &str,
+    checked: bool,
+) -> Result<Vec<u8>, JsErrorBox> {
     use std::io::Read;
     let limit = vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES as u64 + 1;
+    // Checked mode on Unix: handle-relative `O_NOFOLLOW` read so a
+    // symlink swapped in after the `fs:read` check cannot redirect
+    // the attribute-module bytes (F-13).
+    #[cfg(unix)]
+    if checked {
+        return vaeljs_std::fs::read_file_checked_nofollow(
+            path,
+            vaeljs_std::fs::ReadOptions {
+                max_bytes: Some(limit),
+            },
+        )
+        .map_err(|source| JsErrorBox::generic(format!("cannot load {display}: {source}")));
+    }
+    #[cfg(not(unix))]
+    let _ = checked;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(source) => {
@@ -1835,10 +2041,24 @@ impl FileModuleLoader {
                 crate::import_with::unsupported_type_reason("unknown")
             ))));
         };
-        let bytes = match read_local_attribute_bytes(path, &display) {
-            Ok(bytes) => bytes,
-            Err(error) => return ModuleLoadResponse::Sync(Err(error)),
+        let checked_path = match self.loader_checked_read_path(path) {
+            Ok(p) => p,
+            Err(()) => {
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(
+                        remote_denied_throw_source(&display, "fs:read").into(),
+                    ),
+                    specifier,
+                    None,
+                )));
+            }
         };
+        let bytes =
+            match read_local_attribute_bytes(&checked_path, &display, self.loader_is_checked()) {
+                Ok(bytes) => bytes,
+                Err(error) => return ModuleLoadResponse::Sync(Err(error)),
+            };
         attribute_response(
             specifier,
             kind,

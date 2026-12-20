@@ -457,6 +457,115 @@ fn dto_err(code: &str, message: impl Into<String>) -> CjsOpDto {
     }
 }
 
+/// Strips any `?query` / `#fragment` suffix (on the raw spelling, so
+/// an encoded `%3F`/`%23` stays part of the path).
+fn strip_query_fragment(text: &str) -> &str {
+    let end = text.find(['?', '#']).unwrap_or(text.len());
+    &text[..end]
+}
+
+/// Percent-decodes `%XX` escapes; malformed escapes stay literal.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Canonical local id for the `fs:read` gate: `file://` URLs are
+/// decoded properly (percent-decoding, `localhost` host, query/
+/// fragment stripped, `host/path` spelled `//host/path`); plain
+/// paths pass through unchanged.
+fn canonical_local_cjs_id(id: &str) -> String {
+    let Some(rest) = strip_query_fragment(id).strip_prefix("file://") else {
+        return id.to_owned();
+    };
+    if rest == "localhost" {
+        return "/".to_owned();
+    }
+    let path = if let Some(stripped) = rest.strip_prefix("localhost/") {
+        format!("/{stripped}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        format!("//{rest}")
+    };
+    percent_decode(&path)
+}
+
+/// Canonical npm id (`host` + `path`) without the `url` crate, so the
+/// gate also compiles in `node-compat`-only builds. Query/fragment
+/// are stripped and the path percent-decoded so encoded spellings
+/// cannot slip past the `fs:read` npm check.
+fn npm_canonical_id(id: &str) -> String {
+    let rest = strip_query_fragment(id.strip_prefix("npm://").unwrap_or(id));
+    let decoded = percent_decode(rest);
+    match decoded.find('/') {
+        Some(idx) => format!("{}{}", &decoded[..idx], &decoded[idx..]),
+        None => decoded,
+    }
+}
+
+/// Windows drive-absolute specifiers (`C:\...`, `C:/...`) take the
+/// filesystem-specifier gate, not the bare-specifier one.
+fn is_windows_drive_absolute(specifier: &str) -> bool {
+    let bytes = specifier.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Whether `fs:read` on a local path / `file://` URL / `npm://` id is
+/// denied in checked mode (missing state fails closed).
+fn cjs_path_read_denied(state: &OpState, id: &str) -> bool {
+    use vaeljs_module_policy::permissions::FsVerb;
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => false,
+        Some(perm) => {
+            let engine = std::sync::Arc::clone(&perm.engine);
+            if id.starts_with("npm://") {
+                crate::perm_state::check_fs_npm(
+                    &engine,
+                    FsVerb::Read,
+                    &npm_canonical_id(id),
+                    "loader",
+                    "require",
+                )
+                .is_err()
+            } else {
+                let local = canonical_local_cjs_id(id);
+                crate::perm_state::check_fs_host_checked(
+                    &engine,
+                    perm.startup_cwd_path(),
+                    FsVerb::Read,
+                    &local,
+                    false,
+                    "loader",
+                    "require",
+                )
+                .is_err()
+            }
+        }
+        None => true,
+    }
+}
+
 fn shipped_builtin(specifier: &str) -> bool {
     crate::node_compat::resolve_specifier(specifier).is_some()
 }
@@ -842,8 +951,62 @@ pub(crate) fn op_npm_cjs_resolve(
     let Some(policy) = policy_for_token(state, &token) else {
         return dto_err("ERR_UNSUPPORTED", "access denied");
     };
+    // Permission gate before probing the filesystem: relative/absolute/
+    // `file:` specifiers require `fs:read` on the parent, `npm://`
+    // specifiers on the canonical npm id. Builtin (`node:`) specifiers
+    // never touch the filesystem and stay ungated here.
+    let fs_specifier = specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier == "."
+        || specifier == ".."
+        || specifier.starts_with('/')
+        || specifier.starts_with('\\')
+        || is_windows_drive_absolute(&specifier)
+        || specifier.starts_with("file://")
+        || specifier.starts_with("npm://")
+        || parent.starts_with("npm://");
+    if fs_specifier && !specifier.starts_with("node:") {
+        let probe = if specifier.starts_with("npm://") {
+            specifier.as_str()
+        } else {
+            parent.as_str()
+        };
+        if !probe.is_empty() && probe != "/" && cjs_path_read_denied(state, probe) {
+            return dto_err("ERR_ACCESS_DENIED", "Permission denied: fs:read");
+        }
+    }
+    // Bare specifiers probe `local_cjs_root` (the `node_modules` walk
+    // inside `resolve_host`) before the post-resolve target check, so
+    // gate the parent on `fs:read` first: a denied parent must yield
+    // `ERR_ACCESS_DENIED` whether or not the package exists (no
+    // existence oracle). Known bare Node builtins resolve without
+    // touching the filesystem and stay exempt, as do `npm://` parents
+    // (gated above).
+    let bare_local_probe = !fs_specifier
+        && !specifier.starts_with("node:")
+        && !specifier.starts_with('\\')
+        && !is_windows_drive_absolute(&specifier)
+        && !is_known_bare_node_module(&specifier)
+        && !parent.starts_with("npm://");
+    if bare_local_probe
+        && !parent.is_empty()
+        && parent != "/"
+        && cjs_path_read_denied(state, &parent)
+    {
+        return dto_err("ERR_ACCESS_DENIED", "Permission denied: fs:read");
+    }
     match resolve_host(&policy, &parent, &specifier) {
-        Ok(dto) => dto,
+        Ok(dto) => {
+            // The resolved target must also be readable; builtin
+            // resolutions are exempt (no filesystem access).
+            if dto.kind.as_deref() != Some("builtin")
+                && let Some(id) = dto.id.as_deref()
+                && cjs_path_read_denied(state, id)
+            {
+                return dto_err("ERR_ACCESS_DENIED", "Permission denied: fs:read");
+            }
+            dto
+        }
         Err(err) => dto_err(err.code, err.message),
     }
 }
@@ -858,6 +1021,11 @@ pub(crate) fn op_npm_cjs_load(
     let Some(policy) = policy_for_token(state, &token) else {
         return dto_err("ERR_UNSUPPORTED", "access denied");
     };
+    // Permission gate: local CJS/JSON loads (and npm package files)
+    // require `fs:read` in checked mode, before any file is read.
+    if cjs_path_read_denied(state, &id) {
+        return dto_err("ERR_ACCESS_DENIED", "Permission denied: fs:read");
+    }
     match load_host(&policy, &id) {
         Ok(source) => CjsOpDto {
             kind: None,
@@ -889,6 +1057,10 @@ pub(crate) fn op_npm_cjs_can_create_require(
     // the script name from C++ frame metadata, not Error.prepareStackTrace
     // and not `//# sourceURL=`.
     let caller = vaeljs_node_core::cjs_caller::public_caller(caller_url_from_stack(scope));
+    // Gate before `root.gate` probes the local filesystem / package.json.
+    if filename != "/" && cjs_path_read_denied(state, &filename) {
+        return denied_create();
+    }
     can_create(&policy, &filename, Some(&caller))
 }
 

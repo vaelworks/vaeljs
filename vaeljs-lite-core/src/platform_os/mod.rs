@@ -169,6 +169,346 @@ pub(super) fn freeze_obj<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Value<
     Ok(obj.into_value())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+enum PlatformGateCheck {
+    Sys(vaeljs_module_policy::permissions::SysVerb, &'static str),
+    RunKill,
+    FsReadArg0,
+    FsWriteArg0,
+}
+
+/// Permission checks for one platform function export, by module
+/// specifier and export name. Pure in-memory codecs (plist parsing,
+/// PE version parsing) return no checks.
+#[cfg(not(target_arch = "wasm32"))]
+fn platform_gate_checks(specifier: &str, name: &str) -> Vec<PlatformGateCheck> {
+    use vaeljs_module_policy::permissions::SysVerb;
+    let read = |resource| vec![PlatformGateCheck::Sys(SysVerb::Read, resource)];
+    let write = |resource| vec![PlatformGateCheck::Sys(SysVerb::Write, resource)];
+    let control = |resource| vec![PlatformGateCheck::Sys(SysVerb::Control, resource)];
+    match specifier {
+        "vael:darwin/plist" => {
+            // Pure in-memory codecs stay exempt; host file operations
+            // are gated here and again at the Rust closure boundary.
+            if name.contains("readFile") {
+                vec![PlatformGateCheck::FsReadArg0]
+            } else if name.contains("write") {
+                vec![PlatformGateCheck::FsWriteArg0]
+            } else {
+                Vec::new()
+            }
+        }
+        "vael:win32/pe" => {
+            if name.starts_with("parse") {
+                Vec::new()
+            } else {
+                vec![PlatformGateCheck::FsReadArg0]
+            }
+        }
+        "vael:win32/shortcut" => {
+            if name.contains("read") || name.contains("get") {
+                vec![PlatformGateCheck::FsReadArg0]
+            } else {
+                vec![PlatformGateCheck::FsWriteArg0]
+            }
+        }
+        // `umask` is handled arg-dependently in `platform_gate_run`.
+        "vael:unix/user" => {
+            if name == "umask" {
+                Vec::new()
+            } else {
+                read("user")
+            }
+        }
+        "vael:win32/accounts" => {
+            if name.contains("create")
+                || name.contains("update")
+                || name.contains("delete")
+                || name.contains("addGroupMember")
+                || name.contains("removeGroupMember")
+            {
+                control("accounts")
+            } else {
+                read("accounts")
+            }
+        }
+        "vael:linux/mounts" => read("mounts"),
+        "vael:unix/rlimit" => {
+            if name.starts_with("get") {
+                read("limits")
+            } else {
+                control("limits")
+            }
+        }
+        "vael:unix/signals" => {
+            if name.contains("kill") || name.contains("send") {
+                vec![
+                    PlatformGateCheck::Sys(SysVerb::Control, "signals"),
+                    PlatformGateCheck::RunKill,
+                ]
+            } else if name.contains("on")
+                || name.contains("once")
+                || name.contains("wait")
+                || name.contains("raise")
+                || name.contains("subscribe")
+            {
+                control("signals")
+            } else {
+                read("signals")
+            }
+        }
+        "vael:os/keyring"
+        | "vael:linux/keyring"
+        | "vael:linux/libsecret"
+        | "vael:darwin/keychain"
+        | "vael:win32/cred" => {
+            if name.contains("wipeSecret") {
+                Vec::new()
+            } else if name.contains("save")
+                || name.contains("set")
+                || name.contains("store")
+                || name.contains("create")
+                || name.contains("update")
+                || name.contains("remove")
+                || name.contains("delete")
+            {
+                write("keyring")
+            } else if name.contains("wipe") {
+                control("keyring")
+            } else {
+                read("keyring")
+            }
+        }
+        "vael:os/service"
+        | "vael:linux/systemd"
+        | "vael:darwin/launchd"
+        | "vael:freebsd/rc"
+        | "vael:win32/service" => {
+            if name.contains("list")
+                || name.contains("status")
+                || name.contains("get")
+                || name.contains("isAvailable")
+                || name.contains("isActive")
+                || name.contains("isEnabled")
+            {
+                read("service")
+            } else {
+                control("service")
+            }
+        }
+        "vael:freebsd/jails" => {
+            if name.contains("list") || name.contains("get") || name.contains("isAvailable") {
+                read("jails")
+            } else {
+                control("jails")
+            }
+        }
+        "vael:win32/scheduler" => {
+            if name.contains("list") || name.contains("get") {
+                read("scheduler")
+            } else {
+                control("scheduler")
+            }
+        }
+        "vael:win32/registry" | "vael:win32/env" => {
+            if name.contains("get") || name.contains("list") || name.contains("read") {
+                read("registry")
+            } else {
+                write("registry")
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Canonical signal spelling for `run:kill` authorization (mirrors
+/// `node_compat::signal_check_name` without depending on that module,
+/// which platform-only builds may not compile).
+#[cfg(not(target_arch = "wasm32"))]
+fn platform_signal_check_name(signal: i32) -> String {
+    // Canonical POSIX numbering (matching `vaeljs_std` signal numbers
+    // on Unix); unknown numbers keep their numeric spelling.
+    let name = match signal {
+        0 => return "0".to_owned(),
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        16 => "SIGSTKFLT",
+        17 => "SIGCHLD",
+        18 => "SIGCONT",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => "SIGURG",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => "SIGIO",
+        30 => "SIGPWR",
+        31 => "SIGSYS",
+        _ => return signal.to_string(),
+    };
+    name.to_owned()
+}
+
+/// Runs the permission checks for one platform call in Rust. Denials
+/// throw `VAEL_PERMISSION_DENIED` before the original runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn platform_gate_run(ctx: &Ctx<'_>, specifier: &str, name: &str, args: &[Value<'_>]) -> Result<()> {
+    use vaeljs_module_policy::permissions::{FsVerb, SysVerb};
+    let snap = crate::perm_state::snapshot(ctx);
+    let denied = |verb_name: &str| {
+        crate::native::throw_coded_error(
+            ctx,
+            Some("PermissionDenied"),
+            "VAEL_PERMISSION_DENIED",
+            &format!("Permission denied: {verb_name}"),
+        )
+    };
+    // `vael:unix/user.umask(mask)` mutates process state: control on
+    // `umask` when an argument is supplied, read on `user` otherwise.
+    if specifier == "vael:unix/user" && name == "umask" {
+        let setting = args.first().is_some_and(|v| !v.is_undefined());
+        let (verb, resource) = if setting {
+            (SysVerb::Control, "umask")
+        } else {
+            (SysVerb::Read, "user")
+        };
+        crate::perm_state::check_sys_snapshot(&snap, verb, resource, name, specifier, name)
+            .map_err(|d| denied(d.verb.name()))?;
+        return Ok(());
+    }
+    for check in platform_gate_checks(specifier, name) {
+        match check {
+            PlatformGateCheck::Sys(verb, resource) => {
+                crate::perm_state::check_sys_snapshot(&snap, verb, resource, name, specifier, name)
+                    .map_err(|d| denied(d.verb.name()))?;
+            }
+            PlatformGateCheck::RunKill => {
+                let pid = args
+                    .first()
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as u32)
+                    .unwrap_or(0);
+                let signal = args.get(1).and_then(|v| {
+                    v.as_string()
+                        .and_then(|s| s.to_string().ok())
+                        .or_else(|| v.as_number().map(|n| platform_signal_check_name(n as i32)))
+                });
+                let _ = SysVerb::Control;
+                crate::perm_state::check_run_kill_snapshot(
+                    &snap,
+                    pid,
+                    signal.as_deref(),
+                    specifier,
+                    name,
+                )
+                .map_err(|d| denied(d.verb.name()))?;
+            }
+            PlatformGateCheck::FsReadArg0 | PlatformGateCheck::FsWriteArg0 => {
+                let verb = if matches!(check, PlatformGateCheck::FsReadArg0) {
+                    FsVerb::Read
+                } else {
+                    FsVerb::Write
+                };
+                let arg0_path = args
+                    .first()
+                    .and_then(|v| v.as_string())
+                    .and_then(|s| s.to_string().ok())
+                    .or_else(|| {
+                        // Options-object path (`shortcut.create({ lnkPath })`).
+                        let first = args.first()?;
+                        let obj = Object::from_value(first.clone()).ok()?;
+                        let lnk: Value<'_> = obj.get("lnkPath").ok()?;
+                        lnk.as_string().and_then(|s| s.to_string().ok())
+                    });
+                if let Some(path) = arg0_path {
+                    crate::perm_state::check_fs_host_snapshot_checked(
+                        &snap, verb, &path, false, specifier, name,
+                    )
+                    .map_err(|d| denied(d.verb.name()))?;
+                } else if specifier == "vael:win32/shortcut" && name.starts_with("create") {
+                    // Fail closed: creation without a string `lnkPath`
+                    // never reaches the backend.
+                    return Err(denied(
+                        vaeljs_module_policy::permissions::Verb::Fs(verb).name(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wraps every function export of a platform module object with a
+/// Rust permission gate (see [`platform_gate_run`]); non-function
+/// exports are copied unchanged and the result is frozen.
+///
+/// The wrapper itself is a JS closure (built by a small factory
+/// evaluated here): capturing the original `Function` handles inside
+/// Rust `Function::new` opaques leaked QuickJS GC objects that
+/// survived runtime drop (`JS_FreeRuntime` assertion). The Rust gate
+/// function captures only strings; the JS factory captures the
+/// original functions on the JS heap where QuickJS GC owns them.
+/// The `apply` passed to the factory is the bootstrap-captured
+/// `Reflect.apply` primordial from [`crate::vael::VaelState`]
+/// (captured before any guest code ran), never a guest-realm
+/// `Reflect.apply` lookup (NEW-1).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wrap_gated_platform_obj<'js>(
+    ctx: &Ctx<'js>,
+    obj: Object<'js>,
+    specifier: &str,
+) -> Result<Object<'js>> {
+    let factory: Function<'js> = ctx.eval(
+        "((gate, apply) => (fn, spec, name) => function (...args) { gate(spec, name, args); return apply(fn, this, args); })",
+    )?;
+    let gate_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, spec: String, name: String, args: rquickjs::Array<'js>| -> Result<()> {
+            let mut values: Vec<Value<'js>> = Vec::new();
+            for item in args.iter() {
+                values.push(item?);
+            }
+            platform_gate_run(&ctx, &spec, &name, &values)
+        },
+    )?;
+    let apply_fn: Value<'js> = crate::vael::captured_reflect_apply(ctx)?.into_value();
+    let maker_val: Value<'js> = factory.call((gate_fn, apply_fn))?;
+    let maker = maker_val.into_function().ok_or(rquickjs::Error::Unknown)?;
+    let out = new_null_obj(ctx)?;
+    for entry in obj.props::<String, Value<'js>>() {
+        let (key, val) = entry?;
+        if let Some(func) = val.clone().into_function() {
+            let wrapped_val: Value<'js> = maker.call((func, specifier, key.clone()))?;
+            let wrapped = wrapped_val
+                .into_function()
+                .ok_or(rquickjs::Error::Unknown)?;
+            define_prop(&out, &key, wrapped)?;
+        } else {
+            define_prop(&out, &key, val)?;
+        }
+    }
+    freeze_native(ctx, &out)?;
+    Ok(out)
+}
+
 #[cfg(any(
     all(feature = "vael-unix", not(target_arch = "wasm32")),
     all(feature = "vael-linux", not(target_arch = "wasm32")),

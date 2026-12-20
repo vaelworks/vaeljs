@@ -82,6 +82,53 @@ enum Win32BindingError {
     Type(&'static str),
     Range(&'static str),
     Win32(Win32Error),
+    PermissionDenied(&'static str),
+}
+
+/// `VAEL_PERMISSION_DENIED` binding error for Rust-boundary gates.
+fn win32_perm_denied(verb_name: &'static str) -> Win32BindingError {
+    Win32BindingError::PermissionDenied(verb_name)
+}
+
+/// Rust-boundary `sys` gate for win32 registry handles and shortcut
+/// file paths (missing permission state fails closed).
+fn win32_sys_gate(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::SysVerb,
+    resource: &str,
+    operation: &str,
+) -> Result<(), Win32BindingError> {
+    crate::perm_state::check_sys_for_state(
+        state,
+        verb,
+        resource,
+        operation,
+        "vael:win32/registry",
+        operation,
+    )
+    .map_err(|d| win32_perm_denied(d.verb.name()))
+}
+
+fn win32_fs_gate(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &std::path::Path,
+    operation: &str,
+) -> Result<std::path::PathBuf, Win32BindingError> {
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(path.to_path_buf()),
+        Some(perm) => crate::perm_state::check_fs_host_checked(
+            &perm.engine,
+            perm.startup_cwd_path(),
+            verb,
+            &path.to_string_lossy(),
+            false,
+            "vael:win32/shortcut",
+            operation,
+        )
+        .map_err(|d| win32_perm_denied(d.verb.name())),
+        None => Err(win32_perm_denied("fs:write")),
+    }
 }
 
 impl From<Win32Error> for Win32BindingError {
@@ -102,6 +149,11 @@ impl Win32BindingError {
         match self {
             Self::Type(msg) => ("TypeError", None, (*msg).to_owned()),
             Self::Range(msg) => ("RangeError", None, (*msg).to_owned()),
+            Self::PermissionDenied(verb) => (
+                "PermissionDenied",
+                Some("VAEL_PERMISSION_DENIED"),
+                format!("Permission denied: {verb}"),
+            ),
             Self::Win32(err) => ("Error", Some(err.code_str()), err.to_string()),
         }
     }
@@ -2898,31 +2950,52 @@ fn clone_reg_key_slot(
 // ---------- Availability ops ----------
 
 #[op2(fast)]
-fn op_vael_win32_cred_is_available() -> bool {
+fn op_vael_win32_cred_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/cred", "isAvailable").is_err() {
+        return false;
+    }
     cred::is_available()
 }
 #[op2(fast)]
-fn op_vael_win32_reg_is_available() -> bool {
+fn op_vael_win32_reg_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/registry", "isAvailable").is_err() {
+        return false;
+    }
     registry::is_available()
 }
 #[op2(fast)]
-fn op_vael_win32_env_is_available() -> bool {
+fn op_vael_win32_env_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/env", "isAvailable").is_err() {
+        return false;
+    }
     env::is_available()
 }
 #[op2(fast)]
-fn op_vael_win32_acct_is_available() -> bool {
+fn op_vael_win32_acct_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "isAvailable").is_err() {
+        return false;
+    }
     accounts::is_available()
 }
 #[op2(fast)]
-fn op_vael_win32_shortcut_is_available() -> bool {
+fn op_vael_win32_shortcut_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/shortcut", "isAvailable").is_err() {
+        return false;
+    }
     shortcut::is_available()
 }
 #[op2(fast)]
-fn op_vael_win32_svc_is_available() -> bool {
+fn op_vael_win32_svc_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/service", "isAvailable").is_err() {
+        return false;
+    }
     service::is_available()
 }
 #[op2(fast)]
-fn op_vael_win32_sched_is_available() -> bool {
+fn op_vael_win32_sched_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "isAvailable").is_err() {
+        return false;
+    }
     scheduler::is_available()
 }
 
@@ -2930,7 +3003,15 @@ fn op_vael_win32_sched_is_available() -> bool {
 
 #[op2]
 #[scoped]
-fn op_vael_win32_cred_get_secret_sync(#[scoped] q: Win32Input<CredQueryArg>) -> Win32Outcome {
+fn op_vael_win32_cred_get_secret_sync(
+    state: &mut OpState,
+    #[scoped] q: Win32Input<CredQueryArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/cred", "getSecretSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CredQueryArg(q)) => {
@@ -2944,6 +3025,13 @@ async fn op_vael_win32_cred_get_secret(
     state: Rc<RefCell<OpState>>,
     #[scoped] q: Win32Input<CredQueryArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/cred",
+        "getSecret",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CredQueryArg(q)) => {
@@ -2960,8 +3048,14 @@ async fn op_vael_win32_cred_get_secret(
 #[op2]
 #[scoped]
 fn op_vael_win32_cred_get_secret_string_sync(
+    state: &mut OpState,
     #[scoped] q: Win32Input<CredQueryArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/cred", "getSecretStringSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CredQueryArg(q)) => {
@@ -2975,6 +3069,13 @@ async fn op_vael_win32_cred_get_secret_string(
     state: Rc<RefCell<OpState>>,
     #[scoped] q: Win32Input<CredQueryArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/cred",
+        "getSecretString",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CredQueryArg(q)) => {
@@ -2991,9 +3092,15 @@ async fn op_vael_win32_cred_get_secret_string(
 #[op2]
 #[scoped]
 fn op_vael_win32_cred_save_secret_sync(
+    state: &mut OpState,
     #[scoped] opts: Win32Input<SaveSecretOptsArg>,
     #[scoped] secret: Win32Input<SecretBytesArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/cred", "saveSecretSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (opts.into_result(), secret.into_result()) {
         (Ok(SaveSecretOptsArg(opts)), Ok(SecretBytesArg(sec))) => {
             Win32Outcome::from_res(cred::save_secret(&opts, &sec), |()| Win32Payload::Unit)
@@ -3008,6 +3115,13 @@ async fn op_vael_win32_cred_save_secret(
     #[scoped] opts: Win32Input<SaveSecretOptsArg>,
     #[scoped] secret: Win32Input<SecretBytesArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/cred",
+        "saveSecret",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (opts.into_result(), secret.into_result()) {
         (Ok(SaveSecretOptsArg(opts)), Ok(SecretBytesArg(sec))) => {
             run_blocking(
@@ -3023,7 +3137,15 @@ async fn op_vael_win32_cred_save_secret(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_cred_remove_secret_sync(#[scoped] q: Win32Input<CredQueryArg>) -> Win32Outcome {
+fn op_vael_win32_cred_remove_secret_sync(
+    state: &mut OpState,
+    #[scoped] q: Win32Input<CredQueryArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/cred", "removeSecretSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CredQueryArg(q)) => Win32Outcome::from_res(cred::remove_secret(&q), Win32Payload::Bool),
@@ -3035,6 +3157,13 @@ async fn op_vael_win32_cred_remove_secret(
     state: Rc<RefCell<OpState>>,
     #[scoped] q: Win32Input<CredQueryArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/cred",
+        "removeSecret",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CredQueryArg(q)) => {
@@ -3045,7 +3174,15 @@ async fn op_vael_win32_cred_remove_secret(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_cred_list_secrets_sync(#[scoped] svc: Win32Input<OptStrArg>) -> Win32Outcome {
+fn op_vael_win32_cred_list_secrets_sync(
+    state: &mut OpState,
+    #[scoped] svc: Win32Input<OptStrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/cred", "listSecretsSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match svc.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(OptStrArg(svc)) => Win32Outcome::from_res(
@@ -3060,6 +3197,13 @@ async fn op_vael_win32_cred_list_secrets(
     state: Rc<RefCell<OpState>>,
     #[scoped] svc: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/cred",
+        "listSecrets",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match svc.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(OptStrArg(svc)) => {
@@ -3075,7 +3219,15 @@ async fn op_vael_win32_cred_list_secrets(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_cred_list_accounts_sync(#[scoped] svc: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_cred_list_accounts_sync(
+    state: &mut OpState,
+    #[scoped] svc: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/cred", "listAccountsSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match svc.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(svc)) => Win32Outcome::from_res(cred::list_accounts(&svc), Win32Payload::StrList),
@@ -3087,6 +3239,13 @@ async fn op_vael_win32_cred_list_accounts(
     state: Rc<RefCell<OpState>>,
     #[scoped] svc: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/cred",
+        "listAccounts",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match svc.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(svc)) => {
@@ -3104,7 +3263,15 @@ async fn op_vael_win32_cred_list_accounts(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_reg_parse_path(#[scoped] path: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_reg_parse_path(
+    state: &mut OpState,
+    #[scoped] path: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "parseRegistryPath")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match path.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(p)) => {
@@ -3116,11 +3283,17 @@ fn op_vael_win32_reg_parse_path(#[scoped] path: Win32Input<StrArg>) -> Win32Outc
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_get_value_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "getValueSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         root.into_result(),
         subkey.into_result(),
@@ -3147,6 +3320,13 @@ async fn op_vael_win32_reg_get_value(
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "getValue",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         root.into_result(),
         subkey.into_result(),
@@ -3170,12 +3350,18 @@ async fn op_vael_win32_reg_get_value(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_set_value_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] value: Win32Input<RegValueArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "setValueSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         root.into_result(),
         subkey.into_result(),
@@ -3209,6 +3395,13 @@ async fn op_vael_win32_reg_set_value(
     #[scoped] value: Win32Input<RegValueArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "setValue",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         root.into_result(),
         subkey.into_result(),
@@ -3241,11 +3434,17 @@ async fn op_vael_win32_reg_set_value(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_delete_value_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "deleteValueSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         root.into_result(),
         subkey.into_result(),
@@ -3272,6 +3471,13 @@ async fn op_vael_win32_reg_delete_value(
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "deleteValue",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         root.into_result(),
         subkey.into_result(),
@@ -3295,10 +3501,16 @@ async fn op_vael_win32_reg_delete_value(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_delete_key_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "deleteKeySync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             Win32Outcome::from_res(registry::delete_key(r, &s, v), Win32Payload::Bool)
@@ -3314,6 +3526,13 @@ async fn op_vael_win32_reg_delete_key(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "deleteKey",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             run_blocking(
@@ -3330,10 +3549,16 @@ async fn op_vael_win32_reg_delete_key(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_delete_tree_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "deleteTreeSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             Win32Outcome::from_res(registry::delete_tree(r, &s, v), Win32Payload::Bool)
@@ -3349,6 +3574,13 @@ async fn op_vael_win32_reg_delete_tree(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "deleteTree",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             run_blocking(
@@ -3365,10 +3597,16 @@ async fn op_vael_win32_reg_delete_tree(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_list_keys_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "listKeysSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             Win32Outcome::from_res(registry::list_keys(r, &s, v), Win32Payload::StrList)
@@ -3384,6 +3622,13 @@ async fn op_vael_win32_reg_list_keys(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "listKeys",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             run_blocking(
@@ -3400,10 +3645,16 @@ async fn op_vael_win32_reg_list_keys(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_list_values_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "listValuesSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => Win32Outcome::from_res(
             registry::list_values(r, &s, v),
@@ -3420,6 +3671,13 @@ async fn op_vael_win32_reg_list_values(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "listValues",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             run_blocking(
@@ -3436,10 +3694,16 @@ async fn op_vael_win32_reg_list_values(
 #[op2]
 #[scoped]
 fn op_vael_win32_reg_stat_key_sync(
+    state: &mut OpState,
     #[scoped] root: Win32Input<RootKeyArg>,
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/registry", "statKeySync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             Win32Outcome::from_res(registry::stat_key(r, &s, v), Win32Payload::KeyStat)
@@ -3455,6 +3719,13 @@ async fn op_vael_win32_reg_stat_key(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<RegViewArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "statKey",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(RegViewArg(v))) => {
             run_blocking(
@@ -3476,6 +3747,13 @@ fn op_vael_win32_reg_open_key_sync(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<OpenKeyOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "openKeySync",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(OpenKeyOptsArg { rights, view })) => {
             if let Err(e) = acquire_reg_key_slot(&mut state.borrow_mut()) {
@@ -3508,6 +3786,13 @@ async fn op_vael_win32_reg_open_key(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<OpenKeyOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "openKey",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(OpenKeyOptsArg { rights, view })) => {
             let mut slot_guard = match RegKeySlotGuard::acquire(&state) {
@@ -3552,6 +3837,13 @@ fn op_vael_win32_reg_create_key_sync(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<CreateKeyOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "createKeySync",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(CreateKeyOptsArg { rights, view })) => {
             if let Err(e) = acquire_reg_key_slot(&mut state.borrow_mut()) {
@@ -3585,6 +3877,13 @@ async fn op_vael_win32_reg_create_key(
     #[scoped] subkey: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<CreateKeyOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/registry",
+        "createKey",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (root.into_result(), subkey.into_result(), opts.into_result()) {
         (Ok(RootKeyArg(r)), Ok(StrArg(s)), Ok(CreateKeyOptsArg { rights, view })) => {
             let mut slot_guard = match RegKeySlotGuard::acquire(&state) {
@@ -3627,6 +3926,17 @@ fn op_vael_win32_reg_key_get_value_sync(
     #[smi] id: ResourceId,
     #[scoped] name: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "getValueSync",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(OptStrArg(n)) => match clone_reg_key_slot(&state, id) {
@@ -3645,6 +3955,17 @@ async fn op_vael_win32_reg_key_get_value(
     #[smi] id: ResourceId,
     #[scoped] name: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "getValue",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(OptStrArg(n)) => match clone_reg_key_slot(&state, id) {
@@ -3669,6 +3990,17 @@ fn op_vael_win32_reg_key_set_value_sync(
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] value: Win32Input<RegValueArg>,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Write,
+            "registry",
+            "setValueSync",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match (name.into_result(), value.into_result()) {
         (Ok(OptStrArg(n)), Ok(RegValueArg(v))) => match clone_reg_key_slot(&state, id) {
             Err(e) => Win32Outcome(Err(e)),
@@ -3688,6 +4020,17 @@ async fn op_vael_win32_reg_key_set_value(
     #[scoped] name: Win32Input<OptStrArg>,
     #[scoped] value: Win32Input<RegValueArg>,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Write,
+            "registry",
+            "setValue",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match (name.into_result(), value.into_result()) {
         (Ok(OptStrArg(n)), Ok(RegValueArg(v))) => match clone_reg_key_slot(&state, id) {
             Err(e) => Win32Outcome(Err(e)),
@@ -3711,6 +4054,17 @@ fn op_vael_win32_reg_key_delete_value_sync(
     #[smi] id: ResourceId,
     #[scoped] name: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Write,
+            "registry",
+            "deleteValueSync",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(OptStrArg(n)) => match clone_reg_key_slot(&state, id) {
@@ -3729,6 +4083,17 @@ async fn op_vael_win32_reg_key_delete_value(
     #[smi] id: ResourceId,
     #[scoped] name: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Write,
+            "registry",
+            "deleteValue",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(OptStrArg(n)) => match clone_reg_key_slot(&state, id) {
@@ -3751,6 +4116,17 @@ fn op_vael_win32_reg_key_list_keys_sync(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "listKeysSync",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match clone_reg_key_slot(&state, id) {
         Err(e) => Win32Outcome(Err(e)),
         Ok(slot) => Win32Outcome::from_res(
@@ -3765,6 +4141,17 @@ async fn op_vael_win32_reg_key_list_keys(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "listKeys",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match clone_reg_key_slot(&state, id) {
         Err(e) => Win32Outcome(Err(e)),
         Ok(slot) => {
@@ -3784,6 +4171,17 @@ fn op_vael_win32_reg_key_list_values_sync(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "listValuesSync",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match clone_reg_key_slot(&state, id) {
         Err(e) => Win32Outcome(Err(e)),
         Ok(slot) => Win32Outcome::from_res(
@@ -3798,6 +4196,17 @@ async fn op_vael_win32_reg_key_list_values(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "listValues",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match clone_reg_key_slot(&state, id) {
         Err(e) => Win32Outcome(Err(e)),
         Ok(slot) => {
@@ -3817,6 +4226,17 @@ fn op_vael_win32_reg_key_stat_sync(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "statSync",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match clone_reg_key_slot(&state, id) {
         Err(e) => Win32Outcome(Err(e)),
         Ok(slot) => Win32Outcome::from_res(
@@ -3831,6 +4251,17 @@ async fn op_vael_win32_reg_key_stat(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
 ) -> Win32Outcome {
+    {
+        let st = state.borrow();
+        if let Err(e) = win32_sys_gate(
+            &st,
+            vaeljs_module_policy::permissions::SysVerb::Read,
+            "registry",
+            "stat",
+        ) {
+            return Win32Outcome(Err(e));
+        }
+    }
     match clone_reg_key_slot(&state, id) {
         Err(e) => Win32Outcome(Err(e)),
         Ok(slot) => {
@@ -3846,6 +4277,9 @@ async fn op_vael_win32_reg_key_stat(
 
 #[op2(fast)]
 fn op_vael_win32_reg_key_close(state: &mut OpState, #[smi] id: ResourceId) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/registry", "close").is_err() {
+        return false;
+    }
     if let Ok(res) = state.resource_table.take::<RegistryKeyResource>(id) {
         if let Ok(mut guard) = res.inner.lock() {
             let _ = guard.take();
@@ -3862,9 +4296,14 @@ fn op_vael_win32_reg_key_close(state: &mut OpState, #[smi] id: ResourceId) -> bo
 #[op2]
 #[scoped]
 fn op_vael_win32_env_get_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:win32/env", "getSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n))) => {
             Win32Outcome::from_res(env::get(sc, &n), Win32Payload::OptStr)
@@ -3879,6 +4318,11 @@ async fn op_vael_win32_env_get(
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/env", "get")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n))) => {
             run_blocking(state, move || env::get(sc, &n), Win32Payload::OptStr).await
@@ -3890,10 +4334,15 @@ async fn op_vael_win32_env_get(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_set_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] value: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:win32/env", "setSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result(), value.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n)), Ok(StrArg(v))) => {
             Win32Outcome::from_res(env::set(sc, &n, &v), |()| Win32Payload::Unit)
@@ -3909,6 +4358,11 @@ async fn op_vael_win32_env_set(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] value: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/env", "set")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result(), value.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n)), Ok(StrArg(v))) => {
             run_blocking(state, move || env::set(sc, &n, &v), |()| Win32Payload::Unit).await
@@ -3920,10 +4374,16 @@ async fn op_vael_win32_env_set(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_set_expand_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] value: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "setExpandSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result(), value.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n)), Ok(StrArg(v))) => {
             Win32Outcome::from_res(env::set_expand(sc, &n, &v), |()| Win32Payload::Unit)
@@ -3939,6 +4399,11 @@ async fn op_vael_win32_env_set_expand(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] value: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/env", "setExpand")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result(), value.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n)), Ok(StrArg(v))) => {
             run_blocking(
@@ -3955,9 +4420,15 @@ async fn op_vael_win32_env_set_expand(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_remove_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "removeSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n))) => {
             Win32Outcome::from_res(env::remove(sc, &n), Win32Payload::Bool)
@@ -3972,6 +4443,11 @@ async fn op_vael_win32_env_remove(
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/env", "remove")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), name.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(n))) => {
             run_blocking(state, move || env::remove(sc, &n), Win32Payload::Bool).await
@@ -3982,7 +4458,14 @@ async fn op_vael_win32_env_remove(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_env_list_sync(#[scoped] scope: Win32Input<EnvScopeArg>) -> Win32Outcome {
+fn op_vael_win32_env_list_sync(
+    state: &mut OpState,
+    #[scoped] scope: Win32Input<EnvScopeArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(state, "vael:win32/env", "listSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match scope.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(EnvScopeArg(sc)) => Win32Outcome::from_res(env::list(sc), Win32Payload::EnvMap),
@@ -3994,6 +4477,11 @@ async fn op_vael_win32_env_list(
     state: Rc<RefCell<OpState>>,
     #[scoped] scope: Win32Input<EnvScopeArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/env", "list")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match scope.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(EnvScopeArg(sc)) => {
@@ -4004,7 +4492,15 @@ async fn op_vael_win32_env_list(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_env_get_path_sync(#[scoped] scope: Win32Input<EnvScopeArg>) -> Win32Outcome {
+fn op_vael_win32_env_get_path_sync(
+    state: &mut OpState,
+    #[scoped] scope: Win32Input<EnvScopeArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "getPathSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match scope.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(EnvScopeArg(sc)) => Win32Outcome::from_res(env::get_path(sc), Win32Payload::StrList),
@@ -4016,6 +4512,11 @@ async fn op_vael_win32_env_get_path(
     state: Rc<RefCell<OpState>>,
     #[scoped] scope: Win32Input<EnvScopeArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/env", "getPath")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match scope.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(EnvScopeArg(sc)) => {
@@ -4027,9 +4528,15 @@ async fn op_vael_win32_env_get_path(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_append_path_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] entry: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "appendPathSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), entry.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(e))) => {
             Win32Outcome::from_res(env::append_path(sc, &e), Win32Payload::StrList)
@@ -4044,6 +4551,13 @@ async fn op_vael_win32_env_append_path(
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] entry: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/env",
+        "appendPath",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), entry.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(e))) => {
             run_blocking(
@@ -4060,9 +4574,15 @@ async fn op_vael_win32_env_append_path(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_prepend_path_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] entry: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "prependPathSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), entry.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(e))) => {
             Win32Outcome::from_res(env::prepend_path(sc, &e), Win32Payload::StrList)
@@ -4077,6 +4597,13 @@ async fn op_vael_win32_env_prepend_path(
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] entry: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/env",
+        "prependPath",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), entry.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(e))) => {
             run_blocking(
@@ -4093,9 +4620,15 @@ async fn op_vael_win32_env_prepend_path(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_remove_path_sync(
+    state: &mut OpState,
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] entry: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "removePathSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), entry.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(e))) => {
             Win32Outcome::from_res(env::remove_path(sc, &e), Win32Payload::StrList)
@@ -4110,6 +4643,13 @@ async fn op_vael_win32_env_remove_path(
     #[scoped] scope: Win32Input<EnvScopeArg>,
     #[scoped] entry: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/env",
+        "removePath",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (scope.into_result(), entry.into_result()) {
         (Ok(EnvScopeArg(sc)), Ok(StrArg(e))) => {
             run_blocking(
@@ -4126,8 +4666,14 @@ async fn op_vael_win32_env_remove_path(
 #[op2]
 #[scoped]
 fn op_vael_win32_env_broadcast_sync(
+    state: &mut OpState,
     #[scoped] timeout_ms: Win32Input<BroadcastTimeoutArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/env", "broadcastChangeSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match timeout_ms.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(BroadcastTimeoutArg(ms)) => {
@@ -4141,6 +4687,13 @@ async fn op_vael_win32_env_broadcast(
     state: Rc<RefCell<OpState>>,
     #[scoped] timeout_ms: Win32Input<BroadcastTimeoutArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/env",
+        "broadcastChange",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match timeout_ms.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(BroadcastTimeoutArg(ms)) => {
@@ -4158,17 +4711,37 @@ async fn op_vael_win32_env_broadcast(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_list_users_sync() -> Win32Outcome {
+fn op_vael_win32_acct_list_users_sync(state: &mut OpState) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "listUsersSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     Win32Outcome::from_res(accounts::list_users(), Win32Payload::Users)
 }
 #[op2]
 async fn op_vael_win32_acct_list_users(state: Rc<RefCell<OpState>>) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "listUsers",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     run_blocking(state, accounts::list_users, Win32Payload::Users).await
 }
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_get_user_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_acct_get_user_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "getUserSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(accounts::get_user(&n), Win32Payload::OptUser),
@@ -4179,6 +4752,13 @@ async fn op_vael_win32_acct_get_user(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "getUser",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4190,8 +4770,14 @@ async fn op_vael_win32_acct_get_user(
 #[op2]
 #[scoped]
 fn op_vael_win32_acct_create_user_sync(
+    state: &mut OpState,
     #[scoped] opts: Win32Input<CreateUserOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "createUserSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CreateUserOptsArg(o)) => {
@@ -4204,6 +4790,13 @@ async fn op_vael_win32_acct_create_user(
     state: Rc<RefCell<OpState>>,
     #[scoped] opts: Win32Input<CreateUserOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "createUser",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CreateUserOptsArg(o)) => {
@@ -4220,9 +4813,15 @@ async fn op_vael_win32_acct_create_user(
 #[op2]
 #[scoped]
 fn op_vael_win32_acct_update_user_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<UpdateUserOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "updateUserSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), opts.into_result()) {
         (Ok(StrArg(n)), Ok(UpdateUserOptsArg(o))) => {
             Win32Outcome::from_res(accounts::update_user(&n, &o), |()| Win32Payload::Unit)
@@ -4236,6 +4835,13 @@ async fn op_vael_win32_acct_update_user(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<UpdateUserOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "updateUser",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), opts.into_result()) {
         (Ok(StrArg(n)), Ok(UpdateUserOptsArg(o))) => {
             run_blocking(
@@ -4251,7 +4857,15 @@ async fn op_vael_win32_acct_update_user(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_delete_user_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_acct_delete_user_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "deleteUserSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(accounts::delete_user(&n), Win32Payload::Bool),
@@ -4262,6 +4876,13 @@ async fn op_vael_win32_acct_delete_user(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "deleteUser",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4272,17 +4893,37 @@ async fn op_vael_win32_acct_delete_user(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_list_groups_sync() -> Win32Outcome {
+fn op_vael_win32_acct_list_groups_sync(state: &mut OpState) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "listGroupsSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     Win32Outcome::from_res(accounts::list_groups(), Win32Payload::Groups)
 }
 #[op2]
 async fn op_vael_win32_acct_list_groups(state: Rc<RefCell<OpState>>) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "listGroups",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     run_blocking(state, accounts::list_groups, Win32Payload::Groups).await
 }
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_get_group_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_acct_get_group_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "getGroupSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(accounts::get_group(&n), Win32Payload::OptGroup),
@@ -4293,6 +4934,13 @@ async fn op_vael_win32_acct_get_group(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "getGroup",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4309,9 +4957,15 @@ async fn op_vael_win32_acct_get_group(
 #[op2]
 #[scoped]
 fn op_vael_win32_acct_create_group_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] comment: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "createGroupSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), comment.into_result()) {
         (Ok(StrArg(n)), Ok(OptStrArg(c))) => {
             Win32Outcome::from_res(accounts::create_group(&n, c.as_deref()), |()| {
@@ -4327,6 +4981,13 @@ async fn op_vael_win32_acct_create_group(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] comment: Win32Input<OptStrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "createGroup",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), comment.into_result()) {
         (Ok(StrArg(n)), Ok(OptStrArg(c))) => {
             run_blocking(
@@ -4342,7 +5003,15 @@ async fn op_vael_win32_acct_create_group(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_delete_group_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_acct_delete_group_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "deleteGroupSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(accounts::delete_group(&n), Win32Payload::Bool),
@@ -4353,6 +5022,13 @@ async fn op_vael_win32_acct_delete_group(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "deleteGroup",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4368,7 +5044,15 @@ async fn op_vael_win32_acct_delete_group(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_acct_list_group_members_sync(#[scoped] group: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_acct_list_group_members_sync(
+    state: &mut OpState,
+    #[scoped] group: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "listGroupMembersSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match group.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(g)) => {
@@ -4381,6 +5065,13 @@ async fn op_vael_win32_acct_list_group_members(
     state: Rc<RefCell<OpState>>,
     #[scoped] group: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "listGroupMembers",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match group.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(g)) => {
@@ -4397,9 +5088,15 @@ async fn op_vael_win32_acct_list_group_members(
 #[op2]
 #[scoped]
 fn op_vael_win32_acct_add_group_member_sync(
+    state: &mut OpState,
     #[scoped] group: Win32Input<StrArg>,
     #[scoped] member: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "addGroupMemberSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (group.into_result(), member.into_result()) {
         (Ok(StrArg(g)), Ok(StrArg(m))) => {
             Win32Outcome::from_res(accounts::add_group_member(&g, &m), |()| Win32Payload::Unit)
@@ -4413,6 +5110,13 @@ async fn op_vael_win32_acct_add_group_member(
     #[scoped] group: Win32Input<StrArg>,
     #[scoped] member: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "addGroupMember",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (group.into_result(), member.into_result()) {
         (Ok(StrArg(g)), Ok(StrArg(m))) => {
             run_blocking(
@@ -4429,9 +5133,15 @@ async fn op_vael_win32_acct_add_group_member(
 #[op2]
 #[scoped]
 fn op_vael_win32_acct_remove_group_member_sync(
+    state: &mut OpState,
     #[scoped] group: Win32Input<StrArg>,
     #[scoped] member: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/accounts", "removeGroupMemberSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (group.into_result(), member.into_result()) {
         (Ok(StrArg(g)), Ok(StrArg(m))) => {
             Win32Outcome::from_res(accounts::remove_group_member(&g, &m), |()| {
@@ -4447,6 +5157,13 @@ async fn op_vael_win32_acct_remove_group_member(
     #[scoped] group: Win32Input<StrArg>,
     #[scoped] member: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/accounts",
+        "removeGroupMember",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (group.into_result(), member.into_result()) {
         (Ok(StrArg(g)), Ok(StrArg(m))) => {
             run_blocking(
@@ -4465,12 +5182,26 @@ async fn op_vael_win32_acct_remove_group_member(
 #[op2]
 #[scoped]
 fn op_vael_win32_shortcut_create_sync(
+    state: Rc<RefCell<OpState>>,
     #[scoped] opts: Win32Input<CreateShortcutOptsArg>,
 ) -> Win32Outcome {
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
-        Ok(CreateShortcutOptsArg(o)) => {
-            Win32Outcome::from_res(shortcut::create(&o), |()| Win32Payload::Unit)
+        Ok(CreateShortcutOptsArg(mut o)) => {
+            let st = state.borrow();
+            match win32_fs_gate(
+                &st,
+                vaeljs_module_policy::permissions::FsVerb::Write,
+                &o.lnk_path,
+                "createSync",
+            ) {
+                Err(e) => Win32Outcome(Err(e)),
+                Ok(checked) => {
+                    drop(st);
+                    o.lnk_path = checked;
+                    Win32Outcome::from_res(shortcut::create(&o), |()| Win32Payload::Unit)
+                }
+            }
         }
     }
 }
@@ -4481,21 +5212,50 @@ async fn op_vael_win32_shortcut_create(
 ) -> Win32Outcome {
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
-        Ok(CreateShortcutOptsArg(o)) => {
-            run_blocking(state, move || shortcut::create(&o), |()| Win32Payload::Unit).await
+        Ok(CreateShortcutOptsArg(mut o)) => {
+            let checked = {
+                let st = state.borrow();
+                win32_fs_gate(
+                    &st,
+                    vaeljs_module_policy::permissions::FsVerb::Write,
+                    &o.lnk_path,
+                    "create",
+                )
+            };
+            match checked {
+                Err(e) => Win32Outcome(Err(e)),
+                Ok(checked) => {
+                    o.lnk_path = checked;
+                    run_blocking(state, move || shortcut::create(&o), |()| Win32Payload::Unit).await
+                }
+            }
         }
     }
 }
 
 #[op2]
 #[scoped]
-fn op_vael_win32_shortcut_read_sync(#[scoped] path: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_shortcut_read_sync(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] path: Win32Input<StrArg>,
+) -> Win32Outcome {
     match path.into_result() {
         Err(e) => Win32Outcome(Err(e)),
-        Ok(StrArg(p)) => Win32Outcome::from_res(
-            shortcut::read(PathBuf::from(p).as_path()),
-            Win32Payload::Shortcut,
-        ),
+        Ok(StrArg(p)) => {
+            let st = state.borrow();
+            match win32_fs_gate(
+                &st,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                PathBuf::from(p).as_path(),
+                "readSync",
+            ) {
+                Err(e) => Win32Outcome(Err(e)),
+                Ok(checked) => {
+                    drop(st);
+                    Win32Outcome::from_res(shortcut::read(&checked), Win32Payload::Shortcut)
+                }
+            }
+        }
     }
 }
 #[op2]
@@ -4506,12 +5266,26 @@ async fn op_vael_win32_shortcut_read(
     match path.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(p)) => {
-            run_blocking(
-                state,
-                move || shortcut::read(PathBuf::from(p).as_path()),
-                Win32Payload::Shortcut,
-            )
-            .await
+            let checked = {
+                let st = state.borrow();
+                win32_fs_gate(
+                    &st,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    PathBuf::from(p).as_path(),
+                    "read",
+                )
+            };
+            match checked {
+                Err(e) => Win32Outcome(Err(e)),
+                Ok(checked) => {
+                    run_blocking(
+                        state,
+                        move || shortcut::read(&checked),
+                        Win32Payload::Shortcut,
+                    )
+                    .await
+                }
+            }
         }
     }
 }
@@ -4520,17 +5294,35 @@ async fn op_vael_win32_shortcut_read(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_svc_list_sync() -> Win32Outcome {
+fn op_vael_win32_svc_list_sync(state: &mut OpState) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "listSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     Win32Outcome::from_res(service::list(), Win32Payload::ServiceList)
 }
 #[op2]
 async fn op_vael_win32_svc_list(state: Rc<RefCell<OpState>>) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/service", "list")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     run_blocking(state, service::list, Win32Payload::ServiceList).await
 }
 
 #[op2]
 #[scoped]
-fn op_vael_win32_svc_status_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_svc_status_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "statusSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(service::status(&n), Win32Payload::ServiceStatus),
@@ -4541,6 +5333,13 @@ async fn op_vael_win32_svc_status(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "status",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4556,7 +5355,15 @@ async fn op_vael_win32_svc_status(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_svc_config_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_svc_config_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "configSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(service::config(&n), Win32Payload::ServiceConfig),
@@ -4567,6 +5374,13 @@ async fn op_vael_win32_svc_config(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "config",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4583,9 +5397,15 @@ async fn op_vael_win32_svc_config(
 #[op2]
 #[scoped]
 fn op_vael_win32_svc_start_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] args: Win32Input<OptServiceArgsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "startSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), args.into_result()) {
         (Ok(StrArg(n)), Ok(OptServiceArgsArg(a))) => {
             let refs: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -4600,6 +5420,11 @@ async fn op_vael_win32_svc_start(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] args: Win32Input<OptServiceArgsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/service", "start")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), args.into_result()) {
         (Ok(StrArg(n)), Ok(OptServiceArgsArg(a))) => {
             run_blocking(
@@ -4618,7 +5443,15 @@ async fn op_vael_win32_svc_start(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_svc_stop_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_svc_stop_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "stopSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(service::stop(&n), Win32Payload::ServiceStatus),
@@ -4629,6 +5462,11 @@ async fn op_vael_win32_svc_stop(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/service", "stop")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4645,9 +5483,15 @@ async fn op_vael_win32_svc_stop(
 #[op2]
 #[scoped]
 fn op_vael_win32_svc_restart_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] timeout_ms: Win32Input<ServiceTimeoutArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "restartSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), timeout_ms.into_result()) {
         (Ok(StrArg(n)), Ok(ServiceTimeoutArg(ms))) => {
             Win32Outcome::from_res(service::restart(&n, ms), Win32Payload::ServiceStatus)
@@ -4661,6 +5505,13 @@ async fn op_vael_win32_svc_restart(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] timeout_ms: Win32Input<ServiceTimeoutArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "restart",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), timeout_ms.into_result()) {
         (Ok(StrArg(n)), Ok(ServiceTimeoutArg(ms))) => {
             // Async sequence (WIN32-04): short blocking SCM calls plus
@@ -4740,7 +5591,15 @@ async fn op_vael_win32_svc_restart(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_svc_create_sync(#[scoped] opts: Win32Input<CreateServiceOptsArg>) -> Win32Outcome {
+fn op_vael_win32_svc_create_sync(
+    state: &mut OpState,
+    #[scoped] opts: Win32Input<CreateServiceOptsArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "createSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CreateServiceOptsArg(o)) => {
@@ -4753,6 +5612,13 @@ async fn op_vael_win32_svc_create(
     state: Rc<RefCell<OpState>>,
     #[scoped] opts: Win32Input<CreateServiceOptsArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "create",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(CreateServiceOptsArg(o)) => {
@@ -4763,7 +5629,15 @@ async fn op_vael_win32_svc_create(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_svc_delete_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_svc_delete_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "deleteServiceSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(service::delete(&n), |()| Win32Payload::Unit),
@@ -4774,6 +5648,13 @@ async fn op_vael_win32_svc_delete(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "deleteService",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4785,9 +5666,15 @@ async fn op_vael_win32_svc_delete(
 #[op2]
 #[scoped]
 fn op_vael_win32_svc_set_start_type_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] start_type: Win32Input<ServiceStartTypeArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "setStartTypeSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), start_type.into_result()) {
         (Ok(StrArg(n)), Ok(ServiceStartTypeArg(st))) => {
             Win32Outcome::from_res(service::set_start_type(&n, st), |()| Win32Payload::Unit)
@@ -4801,6 +5688,13 @@ async fn op_vael_win32_svc_set_start_type(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] start_type: Win32Input<ServiceStartTypeArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "setStartType",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), start_type.into_result()) {
         (Ok(StrArg(n)), Ok(ServiceStartTypeArg(st))) => {
             run_blocking(
@@ -4817,10 +5711,16 @@ async fn op_vael_win32_svc_set_start_type(
 #[op2]
 #[scoped]
 fn op_vael_win32_svc_wait_for_state_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] target_state: Win32Input<ServiceStateArg>,
     #[scoped] timeout_ms: Win32Input<ServiceTimeoutArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/service", "waitForStateSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         name.into_result(),
         target_state.into_result(),
@@ -4842,6 +5742,13 @@ async fn op_vael_win32_svc_wait_for_state(
     #[scoped] target_state: Win32Input<ServiceStateArg>,
     #[scoped] timeout_ms: Win32Input<ServiceTimeoutArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/service",
+        "waitForState",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         name.into_result(),
         target_state.into_result(),
@@ -4866,7 +5773,15 @@ async fn op_vael_win32_svc_wait_for_state(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_sched_build_xml(#[scoped] opts: Win32Input<RegisterTaskOptsArg>) -> Win32Outcome {
+fn op_vael_win32_sched_build_xml(
+    state: &mut OpState,
+    #[scoped] opts: Win32Input<RegisterTaskOptsArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "buildTaskXml")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match opts.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(RegisterTaskOptsArg(o)) => {
@@ -4878,9 +5793,15 @@ fn op_vael_win32_sched_build_xml(#[scoped] opts: Win32Input<RegisterTaskOptsArg>
 #[op2]
 #[scoped]
 fn op_vael_win32_sched_parse_xml(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] xml: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "parseTaskXml")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), xml.into_result()) {
         (Ok(StrArg(n)), Ok(StrArg(x))) => {
             Win32Outcome::from_res(scheduler::parse_task_xml(&n, &x), Win32Payload::TaskInfo)
@@ -4891,17 +5812,37 @@ fn op_vael_win32_sched_parse_xml(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_sched_list_sync() -> Win32Outcome {
+fn op_vael_win32_sched_list_sync(state: &mut OpState) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "listSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     Win32Outcome::from_res(scheduler::list(), Win32Payload::TaskList)
 }
 #[op2]
 async fn op_vael_win32_sched_list(state: Rc<RefCell<OpState>>) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/scheduler",
+        "list",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     run_blocking(state, scheduler::list, Win32Payload::TaskList).await
 }
 
 #[op2]
 #[scoped]
-fn op_vael_win32_sched_get_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_sched_get_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "getSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(scheduler::get(&n), Win32Payload::TaskInfo),
@@ -4912,6 +5853,11 @@ async fn op_vael_win32_sched_get(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/scheduler", "get")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -4923,9 +5869,15 @@ async fn op_vael_win32_sched_get(
 #[op2]
 #[scoped]
 fn op_vael_win32_sched_register_sync(
+    state: &mut OpState,
     #[scoped] opts: Win32Input<RegisterTaskOptsArg>,
     #[scoped] reg_opts: Win32Input<RegisterOptsForceArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "registerSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (opts.into_result(), reg_opts.into_result()) {
         (Ok(RegisterTaskOptsArg(o)), Ok(RegisterOptsForceArg(f))) => {
             Win32Outcome::from_res(scheduler::register(&o, f), |()| Win32Payload::Unit)
@@ -4939,6 +5891,13 @@ async fn op_vael_win32_sched_register(
     #[scoped] opts: Win32Input<RegisterTaskOptsArg>,
     #[scoped] reg_opts: Win32Input<RegisterOptsForceArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/scheduler",
+        "register",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (opts.into_result(), reg_opts.into_result()) {
         (Ok(RegisterTaskOptsArg(o)), Ok(RegisterOptsForceArg(f))) => {
             run_blocking(
@@ -4955,10 +5914,16 @@ async fn op_vael_win32_sched_register(
 #[op2]
 #[scoped]
 fn op_vael_win32_sched_register_xml_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] xml: Win32Input<StrArg>,
     #[scoped] reg_opts: Win32Input<RegisterOptsForceArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "registerXmlSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         name.into_result(),
         xml.into_result(),
@@ -4977,6 +5942,13 @@ async fn op_vael_win32_sched_register_xml(
     #[scoped] xml: Win32Input<StrArg>,
     #[scoped] reg_opts: Win32Input<RegisterOptsForceArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/scheduler",
+        "registerXml",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (
         name.into_result(),
         xml.into_result(),
@@ -4996,7 +5968,15 @@ async fn op_vael_win32_sched_register_xml(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_sched_delete_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_sched_delete_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "deleteTaskSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(scheduler::delete(&n), |()| Win32Payload::Unit),
@@ -5007,6 +5987,13 @@ async fn op_vael_win32_sched_delete(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/scheduler",
+        "deleteTask",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -5022,7 +6009,15 @@ async fn op_vael_win32_sched_delete(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_sched_run_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_sched_run_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "runSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(scheduler::run(&n), |()| Win32Payload::Unit),
@@ -5033,6 +6028,11 @@ async fn op_vael_win32_sched_run(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:win32/scheduler", "run")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -5043,7 +6043,15 @@ async fn op_vael_win32_sched_run(
 
 #[op2]
 #[scoped]
-fn op_vael_win32_sched_stop_sync(#[scoped] name: Win32Input<StrArg>) -> Win32Outcome {
+fn op_vael_win32_sched_stop_sync(
+    state: &mut OpState,
+    #[scoped] name: Win32Input<StrArg>,
+) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "stopSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => Win32Outcome::from_res(scheduler::stop(&n), |()| Win32Payload::Unit),
@@ -5054,6 +6062,13 @@ async fn op_vael_win32_sched_stop(
     state: Rc<RefCell<OpState>>,
     #[scoped] name: Win32Input<StrArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/scheduler",
+        "stop",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match name.into_result() {
         Err(e) => Win32Outcome(Err(e)),
         Ok(StrArg(n)) => {
@@ -5065,9 +6080,15 @@ async fn op_vael_win32_sched_stop(
 #[op2]
 #[scoped]
 fn op_vael_win32_sched_set_enabled_sync(
+    state: &mut OpState,
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] enabled: Win32Input<BoolArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/scheduler", "setEnabledSync")
+    {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), enabled.into_result()) {
         (Ok(StrArg(n)), Ok(BoolArg(en))) => {
             Win32Outcome::from_res(scheduler::set_enabled(&n, en), |()| Win32Payload::Unit)
@@ -5081,6 +6102,13 @@ async fn op_vael_win32_sched_set_enabled(
     #[scoped] name: Win32Input<StrArg>,
     #[scoped] enabled: Win32Input<BoolArg>,
 ) -> Win32Outcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/scheduler",
+        "setEnabled",
+    ) {
+        return Win32Outcome(Err(win32_perm_denied(gate_err.0)));
+    }
     match (name.into_result(), enabled.into_result()) {
         (Ok(StrArg(n)), Ok(BoolArg(en))) => {
             run_blocking(

@@ -1262,6 +1262,22 @@ impl HostModule {
         )
     }
 
+    /// Generates a default ESM wrapper re-exporting only the
+    /// permitted registered operations from [`Self::native_specifier`],
+    /// directly from metadata. Checked loaders use this for modules
+    /// without a custom [`Self::esm_wrapper`] so denied exports are
+    /// never synthesized from wrapper text.
+    #[must_use]
+    pub fn generate_filtered_default_esm_wrapper(&self, allowed: impl Fn(&str) -> bool) -> String {
+        let names: Vec<String> = self
+            .sync_fns
+            .keys()
+            .chain(self.async_fns.keys())
+            .cloned()
+            .collect();
+        filtered_default_wrapper_source(&self.native_specifier(), &names, allowed)
+    }
+
     /// Validates this module's specifier, op names, and absence of sync/async
     /// op name collisions.
     pub fn validate(&self) -> Result<(), HostModuleValidationError> {
@@ -1325,6 +1341,1167 @@ impl HostModule {
         }
         Ok(())
     }
+}
+
+/// Skips whitespace and JS comments starting at `i`; returns the index of
+/// the first significant byte at or after `i`.
+fn skip_ws_comments(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if source[i..].starts_with("//") {
+            match source[i..].find('\n') {
+                Some(off) => i += off + 1,
+                None => return source.len(),
+            }
+        } else if source[i..].starts_with("/*") {
+            match source[i..].find("*/") {
+                Some(off) => i += off + 2,
+                None => return source.len(),
+            }
+        } else {
+            return i;
+        }
+    }
+}
+
+/// Whether `word` occurs at `i` as a whole identifier.
+fn word_at(source: &str, i: usize, word: &str) -> bool {
+    let rest = &source[i..];
+    if !rest.starts_with(word) {
+        return false;
+    }
+    let after = rest[word.len()..].chars().next();
+    after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+}
+
+/// Scans one string/template/comment starting at `i`, returning the index
+/// just past it. Template interpolations are scanned recursively so a
+/// quote inside `${...}` cannot mis-pair the template's closing backtick.
+fn scan_string_like(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    if source[i..].starts_with("//") {
+        return match source[i..].find('\n') {
+            Some(off) => i + off,
+            None => source.len(),
+        };
+    }
+    if source[i..].starts_with("/*") {
+        return match source[i..].find("*/") {
+            Some(off) => i + off + 2,
+            None => source.len(),
+        };
+    }
+    if bytes[i] == b'`' {
+        return scan_template(source, i);
+    }
+    let quote = bytes[i];
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    source.len()
+}
+
+/// Scans a template literal starting at the backtick at `i`, honoring
+/// nested `${...}` interpolations (with their own strings/templates).
+fn scan_template(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'`' => return i + 1,
+            b'$' if bytes.get(i + 1) == Some(&b'{') => i = scan_template_expr(source, i + 2),
+            _ => i += 1,
+        }
+    }
+    source.len()
+}
+
+/// Scans a template interpolation starting just after `${`, returning
+/// the index just past its matching `}`.
+fn scan_template_expr(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut depth: i32 = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = scan_string_like(source, i),
+            b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                i = scan_string_like(source, i)
+            }
+            b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    source.len()
+}
+
+/// Scans a regex literal starting at the `/` at `i`, returning the
+/// index just past its flags.
+fn scan_regex(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    i += 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' => {
+                in_class = false;
+                i += 1;
+            }
+            b'\n' if !in_class => return i,
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                return i;
+            }
+            _ => i += 1,
+        }
+    }
+    source.len()
+}
+
+/// Checked variant of [`scan_string_like`] for strict validation:
+/// returns `None` when a single/double/template string (or a block
+/// comment) reaches EOF without its terminator, so an unterminated
+/// literal can never swallow a following export statement to EOF.
+fn scan_string_like_checked(source: &str, i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if source[i..].starts_with("//") {
+        return Some(scan_string_like(source, i));
+    }
+    if source[i..].starts_with("/*") {
+        return source[i..].find("*/").map(|off| i + off + 2);
+    }
+    if bytes[i] == b'`' {
+        return scan_template_checked(source, i);
+    }
+    if bytes[i] == b'"' || bytes[i] == b'\'' {
+        let quote = bytes[i];
+        let mut j = i + 1;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' => j += 2,
+                b if b == quote => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        return None;
+    }
+    Some(scan_string_like(source, i))
+}
+
+/// Checked template scan: `None` if the template (or a nested
+/// interpolation/string) is unterminated at EOF.
+fn scan_template_checked(source: &str, mut i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'`' => return Some(i + 1),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = scan_template_expr_checked(source, i + 2)?;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Checked template-interpolation scan: `None` if EOF is reached
+/// before the matching `}` (or inside a nested literal).
+fn scan_template_expr_checked(source: &str, mut i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth: i32 = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = scan_string_like_checked(source, i)?,
+            b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                i = scan_string_like_checked(source, i)?
+            }
+            b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Whether the text immediately after a plain-ASCII identifier (`after`
+/// is the remainder starting right after `leading_ident`) ends the
+/// identifier with a unicode escape (`\`) or a non-ASCII character.
+/// Either means the real JS identifier differs from the ASCII prefix
+/// the lexical scan saw (e.g. `SECRET\u0031` is `SECRET1`), so strict
+/// validation must fail closed, mirroring the `const`/`let`/`var` check.
+fn ident_suffix_needs_fail_closed(after: &str) -> bool {
+    after.starts_with('\\') || after.chars().next().is_some_and(|c| !c.is_ascii())
+}
+
+/// Whether a non-comment `/` at `i` follows a `)` (after skipping
+/// whitespace), so it cannot be reliably classified as division vs.
+/// regex start by the lexical scan. Strict validation (the checked
+/// mode callers run only when a denial is possible) fails closed on
+/// ANY such slash: a regex like `/a'/` after `)` would otherwise be
+/// misread as division plus a string start, swallowing a following
+/// denied export up to a later quote. Legitimate division of a
+/// parenthesized expression is rejected too — wrappers can hoist
+/// the operand into a binding instead.
+fn slash_after_rparen(source: &str, i: usize) -> bool {
+    if source[i..].starts_with("//") || source[i..].starts_with("/*") {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let mut j = i;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    j > 0 && bytes[j - 1] == b')'
+}
+
+/// Whether a `/` at `i` can start a regex literal (rather than being
+/// division), based on the previous significant token. Quotes inside
+/// regex literals (e.g. `/ '/`) must not be mistaken for string starts.
+fn regex_allowed_before(source: &str, i: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut j = i;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 {
+        return true;
+    }
+    let prev = bytes[j - 1];
+    if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+        let mut start = j;
+        while start > 0 {
+            let b = bytes[start - 1];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        return matches!(
+            &source[start..j],
+            "return"
+                | "typeof"
+                | "case"
+                | "delete"
+                | "void"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "do"
+                | "else"
+                | "yield"
+                | "await"
+                | "new"
+        );
+    }
+    !matches!(prev, b')' | b']' | b'"' | b'\'' | b'`')
+}
+
+/// Whether `export` at `i` starts an export statement (not an
+/// identifier suffix like `myexport` or a property like `obj.export`).
+fn is_export_start(source: &str, i: usize) -> bool {
+    word_at(source, i, "export")
+        && source[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+}
+
+/// Non-ASCII ECMAScript whitespace (NBSP, line/paragraph separators,
+/// BOM, ...). The lexical scanners only skip ASCII whitespace, so an
+/// export separated by one of these is unrecognized -> fail closed.
+fn is_non_ascii_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// Whether `text` contains any non-ASCII JS whitespace character.
+fn has_non_ascii_js_whitespace(text: &str) -> bool {
+    text.chars().any(is_non_ascii_js_whitespace)
+}
+
+/// Whether `text` is a plain ASCII identifier.
+fn is_plain_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Index of the first top-level `=` in a declarator (assignment, not
+/// `==`/`=>`), respecting nesting, literals, comments, and regexes.
+fn find_top_level_eq(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = scan_string_like(text, i),
+            b'/' if text[i..].starts_with("//") || text[i..].starts_with("/*") => {
+                i = scan_string_like(text, i)
+            }
+            b'/' if regex_allowed_before(text, i) => i = scan_regex(text, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'=' if depth == 0 => {
+                let next = bytes.get(i + 1).copied();
+                let prev_gt = i > 0 && bytes[i - 1] == b'>';
+                if next != Some(b'=') && next != Some(b'>') && !prev_gt {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Finds the end of a statement starting the scan at `from`: the index just
+/// past the first top-level `;`, or end of input.
+fn find_stmt_end(source: &str, from: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut depth: i32 = 0;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = scan_string_like(source, i),
+            b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                i = scan_string_like(source, i)
+            }
+            b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b';' if depth == 0 => return i + 1,
+            _ => i += 1,
+        }
+    }
+    source.len()
+}
+
+/// Splits `text` on top-level commas, respecting nesting and literals.
+fn split_top_level_commas(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth: i32 = 0;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = scan_string_like(text, i),
+            b'/' if text[i..].starts_with("//") || text[i..].starts_with("/*") => {
+                i = scan_string_like(text, i)
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'/' if regex_allowed_before(text, i) => i = scan_regex(text, i),
+            b',' if depth == 0 => {
+                parts.push(text[start..i].to_owned());
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(text[start..].to_owned());
+    parts
+}
+
+/// The leading identifier of a declarator, or `None` for patterns.
+fn leading_ident(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    let ident: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    if ident.is_empty() || ident.as_bytes()[0].is_ascii_digit() {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+/// Bound names of a destructuring declarator pattern (best effort: any
+/// identifier not immediately followed by `:`).
+fn pattern_bound_names(pattern: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_alphabetic() || c == '_' || c == '$' {
+            let start = i;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let word = &pattern[start..i];
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b':' {
+                names.push(word.to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    names
+}
+
+/// Extracts the string literal of a trailing `from "..."` clause in
+/// `tail` (the text after an export list's closing brace), if present.
+fn from_literal(tail: &str) -> Option<String> {
+    let trimmed = tail.trim_start();
+    if !word_at(trimmed, 0, "from") {
+        return None;
+    }
+    let rest = trimmed[4..].trim_start();
+    let quote = *rest.as_bytes().first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let end = scan_string_like(rest, 0);
+    Some(rest[..end].to_owned())
+}
+
+/// Attempts to rewrite one export statement starting at `start` (the index
+/// of `export`). Returns `(replacement, next_index)` when a denied export
+/// must be stripped, or `None` to keep the source verbatim.
+fn rewrite_export(
+    source: &str,
+    start: usize,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Option<(String, usize)> {
+    let after_export = skip_ws_comments(source, start + "export".len());
+    // `export default ...`
+    if word_at(source, after_export, "default") {
+        if allowed("default") {
+            return None;
+        }
+        return Some((
+            String::new(),
+            skip_ws_comments(source, after_export + "default".len()),
+        ));
+    }
+    // `export const|let|var ...;`
+    for kw in ["const", "let", "var"] {
+        if word_at(source, after_export, kw) {
+            let kw_end = after_export + kw.len();
+            let stmt_end = find_stmt_end(source, kw_end);
+            let body_end = if source[..stmt_end].ends_with(';') {
+                stmt_end - 1
+            } else {
+                stmt_end
+            };
+            let declarators = split_top_level_commas(&source[kw_end..body_end]);
+            // Classify declarators in source order. The rewrite below
+            // emits one statement per declarator IN ORDER, preserving
+            // initializer evaluation order (grouping kept declarators
+            // first would reorder side effects). Only reached after
+            // `validate_strict_export` has rejected denied
+            // destructuring, so patterns here are fully allowed.
+            let mut classified: Vec<(bool, String)> = Vec::new();
+            let mut stripped_any = false;
+            for decl in &declarators {
+                let trimmed = decl.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let names: Vec<String> = match leading_ident(trimmed) {
+                    Some(name) => vec![name],
+                    None => {
+                        let pattern_end = find_top_level_eq(trimmed).unwrap_or(trimmed.len());
+                        pattern_bound_names(&trimmed[..pattern_end])
+                    }
+                };
+                let keep = names.iter().all(|n| allowed(n));
+                stripped_any |= !keep;
+                classified.push((keep, trimmed.to_owned()));
+            }
+            if !stripped_any {
+                return None;
+            }
+            let mut out = String::new();
+            for (keep, decl) in &classified {
+                if *keep {
+                    out.push_str(&format!("export {kw} {decl};"));
+                } else {
+                    out.push_str(&format!("{kw} {decl};"));
+                }
+            }
+            return Some((out, stmt_end));
+        }
+    }
+    // `export [async] function NAME` / `export class NAME`
+    let mut kw_start = after_export;
+    if word_at(source, kw_start, "async") {
+        let j = skip_ws_comments(source, kw_start + "async".len());
+        if word_at(source, j, "function") {
+            kw_start = j;
+        }
+    }
+    if word_at(source, kw_start, "function") || word_at(source, kw_start, "class") {
+        let kw_len = if word_at(source, kw_start, "function") {
+            "function".len()
+        } else {
+            "class".len()
+        };
+        let mut name_at = skip_ws_comments(source, kw_start + kw_len);
+        if name_at < source.len() && source.as_bytes()[name_at] == b'*' {
+            name_at = skip_ws_comments(source, name_at + 1);
+        }
+        let name = leading_ident(&source[name_at..])?;
+        // A `\` or non-ASCII char right after the ASCII name means
+        // the real identifier differs (unicode escape / unicode
+        // identifier continuation): never keep it on the prefix's
+        // permission; strip the export (strict validation rejects
+        // the wrapper outright before this rewrite runs).
+        if !ident_suffix_needs_fail_closed(&source[name_at + name.len()..]) && allowed(&name) {
+            return None;
+        }
+        return Some((String::new(), kw_start));
+    }
+    // `export { ... } [from "..."];`
+    if source[after_export..].starts_with('{') {
+        let bytes = source.as_bytes();
+        let mut depth: i32 = 0;
+        let mut i = after_export;
+        let mut close = source.len();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' | b'`' => i = scan_string_like(source, i),
+                b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                    i = scan_string_like(source, i)
+                }
+                b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        close = i;
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        let inner = &source[after_export + 1..close.saturating_sub(1)];
+        let stmt_end = find_stmt_end(source, close);
+        let tail = &source[close..stmt_end];
+        let from_lit = from_literal(tail);
+        let mut kept: Vec<String> = Vec::new();
+        let mut any_denied = false;
+        for item in split_top_level_commas(inner) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // `local as exported`: the exported name follows the last separator.
+            let exported = trimmed.split(" as ").last().unwrap_or(trimmed).trim();
+            if allowed(exported) {
+                kept.push(trimmed.to_owned());
+            } else {
+                any_denied = true;
+            }
+        }
+        if !any_denied {
+            return None;
+        }
+        if kept.is_empty() {
+            return Some((
+                match from_lit {
+                    Some(lit) => format!("import {lit};"),
+                    None => "export {};".to_owned(),
+                },
+                stmt_end,
+            ));
+        }
+        let from_part = match &from_lit {
+            Some(lit) => format!(" from {lit}"),
+            None => String::new(),
+        };
+        return Some((
+            format!("export {{ {} }}{from_part};", kept.join(", ")),
+            stmt_end,
+        ));
+    }
+    // `export * as NAME from "...";`
+    if source[after_export..].starts_with('*') {
+        let name_at = skip_ws_comments(source, after_export + 1);
+        if word_at(source, name_at, "as") {
+            let aname_at = skip_ws_comments(source, name_at + 2);
+            let name = leading_ident(&source[aname_at..])?;
+            if allowed(&name) {
+                return None;
+            }
+            let stmt_end = find_stmt_end(source, aname_at);
+            let from_lit = from_literal(&source[aname_at..stmt_end]);
+            return Some((
+                match from_lit {
+                    Some(lit) => format!("import {lit};"),
+                    None => "export {};".to_owned(),
+                },
+                stmt_end,
+            ));
+        }
+    }
+    None
+}
+
+/// Why denied-export stripping refused a custom ESM wrapper: the
+/// wrapper contains an export form that cannot be filtered safely,
+/// so serving it would risk leaking a denied constant. Callers
+/// (loaders in checked mode) fail the load closed with
+/// `VAEL_PERMISSION_DENIED` instead of serving the wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedExportStripError {
+    reason: String,
+}
+
+impl DeniedExportStripError {
+    fn new(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// The refusal reason (no wrapper source content is included).
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl fmt::Display for DeniedExportStripError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot safely strip denied ESM exports: {}", self.reason)
+    }
+}
+
+impl std::error::Error for DeniedExportStripError {}
+
+fn strip_err(reason: &str) -> DeniedExportStripError {
+    DeniedExportStripError::new(reason)
+}
+
+/// Strict statement-end scan: like [`find_stmt_end`], but a top-level
+/// `export` before the terminating `;` is an ASI hazard (the next
+/// statement would be swallowed into this one) and fails closed.
+fn find_stmt_end_strict(source: &str, from: usize) -> Result<usize, DeniedExportStripError> {
+    let bytes = source.as_bytes();
+    let mut depth: i32 = 0;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                i = scan_string_like_checked(source, i)
+                    .ok_or_else(|| strip_err("unterminated string literal"))?;
+            }
+            b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                i = scan_string_like(source, i)
+            }
+            b'/' if slash_after_rparen(source, i) => {
+                return Err(strip_err("ambiguous slash after `)`"));
+            }
+            b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b';' if depth == 0 => return Ok(i + 1),
+            b'e' if depth == 0 && i > from && is_export_start(source, i) => {
+                return Err(strip_err("ASI before next export statement"));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(source.len())
+}
+
+/// Whether the declaration at `at` (`[async] function [*] NAME` or
+/// `class NAME`) has a plain bound name.
+fn named_decl_at(source: &str, at: usize) -> bool {
+    let mut kw = at;
+    if word_at(source, kw, "async") {
+        let j = skip_ws_comments(source, kw + "async".len());
+        if !word_at(source, j, "function") {
+            return false;
+        }
+        kw = j;
+    }
+    let is_function = word_at(source, kw, "function");
+    let is_class = word_at(source, kw, "class");
+    if !is_function && !is_class {
+        return false;
+    }
+    let kw_len = if is_function {
+        "function".len()
+    } else {
+        "class".len()
+    };
+    let mut name_at = skip_ws_comments(source, kw + kw_len);
+    if name_at < source.len() && source.as_bytes()[name_at] == b'*' {
+        name_at = skip_ws_comments(source, name_at + 1);
+    }
+    match leading_ident(&source[name_at..]) {
+        Some(name) => {
+            // `SECRET\u0031` / non-ASCII continuation: the real
+            // bound name is not the ASCII prefix, so this is not a
+            // plain named declaration strict validation can trust.
+            if ident_suffix_needs_fail_closed(&source[name_at + name.len()..]) {
+                return false;
+            }
+            // `class extends ...` is anonymous despite the keyword.
+            !(is_class && name == "extends")
+        }
+        None => false,
+    }
+}
+
+/// Validates one export statement at `start` is in a canonical form
+/// the lexical rewriter can filter safely. Any exotic or ambiguous
+/// form (wildcard, quoted/`as`-commented list items, denied
+/// destructuring, unicode-escape or non-ASCII-whitespace separated
+/// identifiers, anonymous default, ASI, unrecognized syntax) fails
+/// closed so it can never slip a denied export past the filter.
+fn validate_strict_export(
+    source: &str,
+    start: usize,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<(), DeniedExportStripError> {
+    let after_export = skip_ws_comments(source, start + "export".len());
+    if has_non_ascii_js_whitespace(&source[start + "export".len()..after_export])
+        || source[after_export..]
+            .chars()
+            .next()
+            .is_some_and(is_non_ascii_js_whitespace)
+    {
+        return Err(strip_err("non-ASCII whitespace in export"));
+    }
+    // `export default ...`
+    if word_at(source, after_export, "default") {
+        if allowed("default") {
+            return Ok(());
+        }
+        let rest = skip_ws_comments(source, after_export + "default".len());
+        if named_decl_at(source, rest) {
+            return Ok(());
+        }
+        return Err(strip_err("anonymous default export"));
+    }
+    // `export const|let|var ...;`
+    for kw in ["const", "let", "var"] {
+        if word_at(source, after_export, kw) {
+            let kw_end = after_export + kw.len();
+            let decl_start = skip_ws_comments(source, kw_end);
+            if has_non_ascii_js_whitespace(&source[kw_end..decl_start])
+                || source[decl_start..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_non_ascii_js_whitespace)
+            {
+                return Err(strip_err("non-ASCII whitespace in export"));
+            }
+            let stmt_end = find_stmt_end_strict(source, kw_end)?;
+            let body_end = if source[..stmt_end].ends_with(';') {
+                stmt_end - 1
+            } else {
+                stmt_end
+            };
+            for decl in split_top_level_commas(&source[kw_end..body_end]) {
+                let prefix_len = decl.len() - decl.trim_start().len();
+                if has_non_ascii_js_whitespace(&decl[..prefix_len]) {
+                    return Err(strip_err("non-ASCII whitespace in export"));
+                }
+                let trimmed = decl.trim();
+                if trimmed.is_empty() {
+                    return Err(strip_err("empty declarator"));
+                }
+                if trimmed.starts_with(['{', '[']) {
+                    let pattern_end = find_top_level_eq(trimmed).unwrap_or(trimmed.len());
+                    let pattern = &trimmed[..pattern_end];
+                    if pattern.contains('\\') || !pattern.is_ascii() {
+                        return Err(strip_err("unicode escape in destructuring"));
+                    }
+                    let names = pattern_bound_names(pattern);
+                    if names.is_empty() {
+                        return Err(strip_err("unrecognized destructuring export"));
+                    }
+                    if names.iter().any(|n| !allowed(n)) {
+                        return Err(strip_err("destructuring export"));
+                    }
+                } else if trimmed.starts_with('\\') {
+                    return Err(strip_err("unicode-escape identifier"));
+                } else {
+                    let Some(name) = leading_ident(trimmed) else {
+                        return Err(strip_err("unrecognized declarator"));
+                    };
+                    let after_name = &trimmed[name.len()..];
+                    if after_name.starts_with('\\')
+                        || after_name
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_ascii() && !c.is_whitespace())
+                    {
+                        return Err(strip_err("unicode-escape identifier"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    // `export [async] function NAME` / `export class NAME`
+    let mut kw_start = after_export;
+    if word_at(source, kw_start, "async") {
+        let j = skip_ws_comments(source, kw_start + "async".len());
+        if !word_at(source, j, "function") {
+            return Err(strip_err("unrecognized async export"));
+        }
+        kw_start = j;
+    }
+    if word_at(source, kw_start, "function") || word_at(source, kw_start, "class") {
+        // Fail closed when the char right after the ASCII name is
+        // `\` (unicode escape, e.g. `SECRET\u0031` == `SECRET1`) or
+        // non-ASCII: the exported name is not the scanned prefix.
+        {
+            let kw_len = if word_at(source, kw_start, "function") {
+                "function".len()
+            } else {
+                "class".len()
+            };
+            let mut name_at = skip_ws_comments(source, kw_start + kw_len);
+            if name_at < source.len() && source.as_bytes()[name_at] == b'*' {
+                name_at = skip_ws_comments(source, name_at + 1);
+            }
+            if let Some(name) = leading_ident(&source[name_at..])
+                && ident_suffix_needs_fail_closed(&source[name_at + name.len()..])
+            {
+                return Err(strip_err("unicode-escape identifier"));
+            }
+        }
+        if !named_decl_at(source, kw_start) {
+            return Err(strip_err("anonymous function/class export"));
+        }
+        return Ok(());
+    }
+    // `export { ... } [from "..."];`
+    if source[after_export..].starts_with('{') {
+        let bytes = source.as_bytes();
+        let mut depth: i32 = 0;
+        let mut i = after_export;
+        let mut close = source.len();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' | b'`' => i = scan_string_like(source, i),
+                b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                    i = scan_string_like(source, i)
+                }
+                b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        close = i;
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if close >= source.len() {
+            return Err(strip_err("unterminated export list"));
+        }
+        let inner = &source[after_export + 1..close - 1];
+        if inner.contains("/*") || inner.contains("//") {
+            return Err(strip_err("comment in export list"));
+        }
+        if inner.contains(['"', '\'', '\\']) {
+            return Err(strip_err("quoted or escaped export name"));
+        }
+        if has_non_ascii_js_whitespace(inner) {
+            return Err(strip_err("non-ASCII whitespace in export list"));
+        }
+        for item in split_top_level_commas(inner) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            match tokens.as_slice() {
+                [single] if is_plain_ident(single) => {}
+                [local, "as", exported] if is_plain_ident(local) && is_plain_ident(exported) => {
+                    if trimmed != format!("{local} as {exported}") {
+                        return Err(strip_err("non-canonical export alias spacing"));
+                    }
+                }
+                _ => return Err(strip_err("unrecognized export list item")),
+            }
+        }
+        let stmt_end = find_stmt_end_strict(source, close)?;
+        let tail = &source[close..stmt_end];
+        match from_literal(tail) {
+            Some(lit) => {
+                let lit_end = tail.find(&lit).map_or(tail.len(), |off| off + lit.len());
+                let rest = tail[lit_end..].trim();
+                if !rest.is_empty() && rest != ";" {
+                    return Err(strip_err("trailing content after export list"));
+                }
+            }
+            None => {
+                let rest = tail.trim();
+                if !rest.is_empty() && rest != ";" {
+                    return Err(strip_err("unrecognized export list tail"));
+                }
+            }
+        }
+        return Ok(());
+    }
+    // `export * ...` (wildcard or namespace re-export): the exported
+    // names are not enumerable from this source, so filtered serving
+    // would leak. Fail closed.
+    if source[after_export..].starts_with('*') {
+        return Err(strip_err("wildcard export"));
+    }
+    Err(strip_err("unrecognized export statement"))
+}
+
+/// Validates every export statement in a custom wrapper source.
+fn validate_strict_exports(
+    source: &str,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<(), DeniedExportStripError> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            // An unclosed string/template reaching EOF must never
+            // swallow a following export statement: fail closed.
+            b'"' | b'\'' | b'`' => {
+                i = scan_string_like_checked(source, i)
+                    .ok_or_else(|| strip_err("unterminated string literal"))?;
+            }
+            b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                i = scan_string_like_checked(source, i)
+                    .ok_or_else(|| strip_err("unterminated comment"))?;
+            }
+            // Any non-comment `/` after `)` cannot be
+            // disambiguated (division vs. regex holding a quote,
+            // e.g. `if (true) /a'/; export const SECRET = 1;`):
+            // fail closed rather than risk swallowing the export.
+            b'/' if slash_after_rparen(source, i) => {
+                return Err(strip_err("ambiguous slash after `)`"));
+            }
+            b'/' if regex_allowed_before(source, i) => i = scan_regex(source, i),
+            b'e' if is_export_start(source, i) => {
+                validate_strict_export(source, i, allowed)?;
+                i += "export".len();
+            }
+            _ => {
+                let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `source` with every denied export removed, for use when serving
+/// an embedder [`HostModule`] ESM wrapper to guest code: `allowed(name)`
+/// decides per export name (the `default` export is checked as `"default"`).
+///
+/// Denied `const`/`let`/`var` declarators become module-private bindings,
+/// denied function/class exports lose their `export` keyword, denied
+/// list items are dropped from `export { ... }`, and a fully denied list
+/// degrades to `export {};` (or a side-effect import when re-exporting
+/// from another module). Allowed exports are preserved verbatim. This is
+/// a lexical rewrite (string/comment aware), not a full parse: exotic
+/// wrappers (regex literals containing `export`, template nesting) may
+/// need embedder adjustment, but the common wrapper shapes are handled.
+fn strip_denied_esm_exports_inner(source: &str, allowed: &dyn Fn(&str) -> bool) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                let end = scan_string_like(source, i);
+                out.push_str(&source[i..end]);
+                i = end;
+            }
+            b'/' if source[i..].starts_with("//") || source[i..].starts_with("/*") => {
+                let end = scan_string_like(source, i);
+                out.push_str(&source[i..end]);
+                i = end;
+            }
+            b'/' if regex_allowed_before(source, i) => {
+                let end = scan_regex(source, i);
+                out.push_str(&source[i..end]);
+                i = end;
+            }
+            b'e' if is_export_start(source, i) => match rewrite_export(source, i, allowed) {
+                Some((replacement, next)) => {
+                    out.push_str(&replacement);
+                    i = next;
+                }
+                None => {
+                    out.push_str("export");
+                    i += "export".len();
+                }
+            },
+            _ => {
+                let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&source[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+/// Fail-closed denied-export stripping for custom ESM wrappers:
+/// validates every export statement is in a canonical, safely
+/// rewritable form first (strict export validation), then
+/// rewrites denied exports out. When no export is denied the source
+/// passes through unchanged (fast path). Any exotic or ambiguous
+/// export form — `export *`, quoted export names, comments around
+/// `as`, denied destructuring, unicode-escape identifiers,
+/// non-ASCII whitespace in `export`, anonymous `export default`,
+/// ASI-ambiguous statements, or any unrecognized export — returns
+/// [`DeniedExportStripError`] instead of risking a leak; loaders in
+/// checked mode surface that as `VAEL_PERMISSION_DENIED`.
+pub fn try_strip_denied_esm_exports(
+    source: &str,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<String, DeniedExportStripError> {
+    validate_strict_exports(source, &allowed)?;
+    Ok(strip_denied_esm_exports_inner(source, &allowed))
+}
+
+/// Legacy `String`-returning denied-export stripping: on a wrapper
+/// [`try_strip_denied_esm_exports`] rejects, fails closed to an
+/// empty export list (`export {};`) rather than serving the source.
+/// Checked loaders should prefer the fallible form so the load
+/// throws `VAEL_PERMISSION_DENIED`.
+#[must_use]
+pub fn strip_denied_esm_exports(source: &str, allowed: impl Fn(&str) -> bool) -> String {
+    match try_strip_denied_esm_exports(source, &allowed) {
+        Ok(stripped) => stripped,
+        Err(_) => "export {};\n".to_owned(),
+    }
+}
+
+/// Builds a generated ESM wrapper re-exporting only the permitted
+/// `export_names` from `native_specifier`, directly from metadata.
+/// Used for [`HostModule`]s without a custom `with_esm_wrapper`
+/// source in checked mode, where denied exports must never be
+/// synthesized from wrapper text.
+#[must_use]
+pub fn filtered_default_wrapper_source(
+    native_specifier: &str,
+    export_names: &[String],
+    allowed: impl Fn(&str) -> bool,
+) -> String {
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for name in export_names {
+        if allowed(name) {
+            names.insert(name.as_str());
+        }
+    }
+    if names.is_empty() {
+        return "export {};\n".to_owned();
+    }
+    let escaped_native = native_specifier.replace('\\', "\\\\").replace('"', "\\\"");
+    let export_list: Vec<&str> = names.into_iter().collect();
+    format!(
+        "export {{ {} }} from \"{escaped_native}\";\n",
+        export_list.join(", ")
+    )
 }
 
 impl fmt::Debug for HostModule {
@@ -1754,5 +2931,191 @@ mod tests {
         let dbg = format!("{module:?}");
         assert!(dbg.contains("vael:demo"));
         assert!(dbg.contains("ping"));
+    }
+
+    #[test]
+    fn strip_denied_esm_exports_drops_denied_constants() {
+        let deny_secret = |name: &str| name != "SECRET" && name != "TOKEN" && name != "ALIAS";
+        let src = "export const SECRET = \"s\";\nexport const PUBLIC = 1;\n\
+                   export { ping, SECRET as ALIAS } from \"vael-host-native:x\";\n\
+                   export function helper() {}\nexport const A = 1, TOKEN = 2, B = 3;\n";
+        let out = strip_denied_esm_exports(src, deny_secret);
+        assert!(!out.contains("export const SECRET"), "{out}");
+        assert!(out.contains("export const PUBLIC = 1"), "{out}");
+        assert!(
+            out.contains("export { ping } from \"vael-host-native:x\""),
+            "{out}"
+        );
+        assert!(!out.contains("ALIAS"), "{out}");
+        assert!(out.contains("export function helper()"), "{out}");
+        // Declarators keep source evaluation order: one statement
+        // per declarator, denied ones demoted in place.
+        let a_at = out.find("export const A = 1;").expect("A kept");
+        let token_at = out.find("const TOKEN = 2;").expect("TOKEN demoted");
+        let b_at = out.find("export const B = 3;").expect("B kept");
+        assert!(a_at < token_at && token_at < b_at, "{out}");
+        // All-allowed source is unchanged.
+        let all = strip_denied_esm_exports(src, |_| true);
+        assert_eq!(all, src);
+        // Fully denied list degrades to a side-effect import.
+        let out2 = strip_denied_esm_exports("export { SECRET } from \"./inner.js\";\n", |name| {
+            name != "SECRET"
+        });
+        assert_eq!(out2.trim(), "import \"./inner.js\";");
+    }
+
+    #[test]
+    fn try_strip_denied_esm_exports_fails_closed_on_exotic_forms() {
+        let deny_secret = |name: &str| name != "SECRET";
+        // Wildcard re-export: exported names are not enumerable.
+        assert!(
+            try_strip_denied_esm_exports(
+                "export const PUBLIC = 1;\nexport * from \"./inner.js\";\n",
+                deny_secret
+            )
+            .is_err()
+        );
+        assert!(
+            try_strip_denied_esm_exports("export * as ns from \"./inner.js\";\n", deny_secret)
+                .is_err()
+        );
+        // ES2022 quoted export names.
+        assert!(
+            try_strip_denied_esm_exports("export { secret as \"SECRET\" };\n", deny_secret)
+                .is_err()
+        );
+        // Comments around `as`.
+        assert!(
+            try_strip_denied_esm_exports("export { secret/*x*/as/*y*/SECRET };\n", deny_secret)
+                .is_err()
+        );
+        // Non-canonical spacing around `as`.
+        assert!(
+            try_strip_denied_esm_exports("export { secret  as  SECRET };\n", deny_secret).is_err()
+        );
+        // Destructuring with a denied binding behind a default value.
+        assert!(
+            try_strip_denied_esm_exports(
+                "export const { a = 1, b: SECRET = 2 } = obj;\n",
+                deny_secret
+            )
+            .is_err()
+        );
+        // Unicode-escape identifier spelling a denied name.
+        assert!(
+            try_strip_denied_esm_exports("export const \\u0053ECRET = 1;\n", deny_secret).is_err()
+        );
+        // Non-ASCII whitespace separating `export`.
+        assert!(
+            try_strip_denied_esm_exports("export\u{00a0}const SECRET = 1;\n", deny_secret).is_err()
+        );
+        // ASI between consecutive export statements.
+        assert!(
+            try_strip_denied_esm_exports(
+                "export const a = 1\nexport const SECRET = 2;\n",
+                deny_secret
+            )
+            .is_err()
+        );
+        // Anonymous default export that is denied.
+        let deny_default = |name: &str| name != "SECRET" && name != "default";
+        assert!(try_strip_denied_esm_exports("export default class {}\n", deny_default).is_err());
+        assert!(
+            try_strip_denied_esm_exports("export default async function() {}\n", deny_default)
+                .is_err()
+        );
+        // Unrecognized export form.
+        assert!(try_strip_denied_esm_exports("export abstract class C {}\n", deny_secret).is_err());
+        // Legacy String API fails closed to an empty export list.
+        let legacy = strip_denied_esm_exports("export * from \"./inner.js\";\n", deny_secret);
+        assert_eq!(legacy, "export {};\n");
+    }
+
+    #[test]
+    fn try_strip_denied_esm_exports_fails_closed_on_lexical_edge_cases() {
+        let deny_secret1 = |name: &str| name != "SECRET1" && name != "SECRET";
+        // Unicode escape right after the ASCII function name: the
+        // real bound name is SECRET1, not the scanned SECRET prefix.
+        assert!(
+            try_strip_denied_esm_exports("export function SECRET\\u0031() {}\n", deny_secret1)
+                .is_err()
+        );
+        assert!(
+            try_strip_denied_esm_exports("export class SECRET\\u0031 {}\n", deny_secret1).is_err()
+        );
+        // Non-ASCII identifier continuation after the ASCII name.
+        assert!(
+            try_strip_denied_esm_exports("export function SECRETé() {}\n", deny_secret1).is_err()
+        );
+        // Slash after `)` before a quote: the quote must never be
+        // misread as a string start swallowing the denied export.
+        assert!(
+            try_strip_denied_esm_exports("if (true) /'/; export const SECRET = 1;\n", deny_secret1)
+                .is_err()
+        );
+        // Same shape with the quote closed again later (paired-quote
+        // swallow): the ambiguous slash alone fails closed.
+        assert!(
+            try_strip_denied_esm_exports(
+                "if (true) /'/; export const SECRET = 1; '/';\n",
+                deny_secret1
+            )
+            .is_err()
+        );
+        // Quote-free prefix of the regex (next significant char is not
+        // a quote): paired later by the trailing comment quote.
+        assert!(
+            try_strip_denied_esm_exports(
+                "if (true) /a'/; export const SECRET = 1;\n// '",
+                deny_secret1
+            )
+            .is_err()
+        );
+        assert!(
+            try_strip_denied_esm_exports(
+                "if (true) /a\"/; export const SECRET = 1;\n// \"",
+                deny_secret1
+            )
+            .is_err()
+        );
+        // Plain unterminated string reaching EOF.
+        assert!(
+            try_strip_denied_esm_exports("const s = 'x; export const SECRET = 1;\n", deny_secret1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn try_strip_denied_esm_exports_passes_through_when_nothing_denied() {
+        let src = "export const PUBLIC = 1;\nexport { ping } from \"./x.js\";\n\
+                   export function helper() {}\nexport default function make() {}\n";
+        let out = try_strip_denied_esm_exports(src, |name| name != "SECRET")
+            .expect("nothing denied passes through");
+        assert_eq!(out, src);
+        // Allowed destructuring and anonymous default also pass.
+        let src2 = "export const { a, b: c } = obj;\nexport default class {}\n";
+        let out2 = try_strip_denied_esm_exports(src2, |_| true).expect("allowed forms pass");
+        assert_eq!(out2, src2);
+        // Regex/template literals must not swallow later exports.
+        let src3 = "const r = /'/;\nexport const SECRET = 1;\n\
+                    const t = `${\"`\"}`;\nexport const PUBLIC = 2;\n";
+        let out3 = try_strip_denied_esm_exports(src3, |name| name != "SECRET")
+            .expect("regex/template source validates");
+        assert!(!out3.contains("export const SECRET"), "{out3}");
+        assert!(out3.contains("export const PUBLIC = 2"), "{out3}");
+    }
+
+    #[test]
+    fn filtered_default_wrapper_emits_only_permitted_metadata_exports() {
+        let module = HostModule::new("vael:tasks")
+            .with_sync_fn("ping", |_, _| Ok(HostValue::Undefined))
+            .with_async_fn("exec", |_, _| async { Ok(HostValue::Undefined) });
+        let out = module.generate_filtered_default_esm_wrapper(|name| name == "ping");
+        assert_eq!(
+            out,
+            "export { ping } from \"vael-host-native:vael:tasks\";\n"
+        );
+        let none = module.generate_filtered_default_esm_wrapper(|_| false);
+        assert_eq!(none, "export {};\n");
     }
 }

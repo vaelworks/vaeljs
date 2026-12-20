@@ -415,7 +415,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
             r#"(v) => {{
     "use strict";
     const {{
-        Deno, ops, coreIsPromise, coreCreateTimer, coreCancelTimer, observePromise,
+        Deno, ops, gatePlatform, coreIsPromise, coreCreateTimer, coreCancelTimer, observePromise,
         print, setUnhandledRejectionHandler, eventLoopHasMoreWork, activeWorkIds,
         defineProperty, freeze, objectCreate, hasOwn, makeError, makeRangeError, makeTypeError,
         makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength,
@@ -590,35 +590,35 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-unix")]
         "unix" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{UNIX_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:unix/rlimit\": m.rlimit, \"vael:unix/signals\": m.signals, \"vael:unix/user\": m.user }});"
+            "const m = (\n{UNIX_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:unix/rlimit\": gatePlatform(\"vael:unix/rlimit\", m.rlimit), \"vael:unix/signals\": gatePlatform(\"vael:unix/signals\", m.signals), \"vael:unix/user\": gatePlatform(\"vael:unix/user\", m.user) }});"
         ))),
         #[cfg(feature = "vael-linux")]
         "linux" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{LINUX_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:linux/keyring\": m.keyring, \"vael:linux/libsecret\": m.libsecret, \"vael:linux/mounts\": m.mounts, \"vael:linux/systemd\": m.systemd }});"
+            "const m = (\n{LINUX_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:linux/keyring\": gatePlatform(\"vael:linux/keyring\", m.keyring), \"vael:linux/libsecret\": gatePlatform(\"vael:linux/libsecret\", m.libsecret), \"vael:linux/mounts\": gatePlatform(\"vael:linux/mounts\", m.mounts), \"vael:linux/systemd\": gatePlatform(\"vael:linux/systemd\", m.systemd) }});"
         ))),
         #[cfg(feature = "vael-darwin")]
         "darwin" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{DARWIN_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/keychain\": m.keychain, \"vael:darwin/launchd\": m.launchd, \"vael:darwin/plist\": m.plist }});"
+            "const m = (\n{DARWIN_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/keychain\": gatePlatform(\"vael:darwin/keychain\", m.keychain), \"vael:darwin/launchd\": gatePlatform(\"vael:darwin/launchd\", m.launchd), \"vael:darwin/plist\": gatePlatform(\"vael:darwin/plist\", m.plist) }});"
         ))),
         #[cfg(all(feature = "vael-darwin-plist", not(feature = "vael-darwin")))]
         "darwin-plist" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{DARWIN_PLIST_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/plist\": m.plist }});"
+            "const m = (\n{DARWIN_PLIST_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/plist\": gatePlatform(\"vael:darwin/plist\", m.plist) }});"
         ))),
         #[cfg(feature = "vael-freebsd")]
         "freebsd" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{FREEBSD_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:freebsd/jails\": m.jails, \"vael:freebsd/rc\": m.rc }});"
+            "const m = (\n{FREEBSD_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:freebsd/jails\": gatePlatform(\"vael:freebsd/jails\", m.jails), \"vael:freebsd/rc\": gatePlatform(\"vael:freebsd/rc\", m.rc) }});"
         ))),
         #[cfg(feature = "vael-os-facades")]
         "os_facades" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{OS_FACADES_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:os/keyring\": m.keyring, \"vael:os/service\": m.service }});"
+            "const m = (\n{OS_FACADES_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:os/keyring\": gatePlatform(\"vael:os/keyring\", m.keyring), \"vael:os/service\": gatePlatform(\"vael:os/service\", m.service) }});"
         ))),
         #[cfg(feature = "vael-win32")]
         "win32" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{WIN32_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, FinalizationRegistry, registryRegister, registryUnregister }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/accounts\": m.accounts, \"vael:win32/cred\": m.cred, \"vael:win32/env\": m.env, \"vael:win32/pe\": m.pe, \"vael:win32/registry\": m.registry, \"vael:win32/scheduler\": m.scheduler, \"vael:win32/service\": m.service, \"vael:win32/shortcut\": m.shortcut }});"
+            "const m = (\n{WIN32_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, FinalizationRegistry, registryRegister, registryUnregister }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/accounts\": gatePlatform(\"vael:win32/accounts\", m.accounts), \"vael:win32/cred\": gatePlatform(\"vael:win32/cred\", m.cred), \"vael:win32/env\": gatePlatform(\"vael:win32/env\", m.env), \"vael:win32/pe\": gatePlatform(\"vael:win32/pe\", m.pe), \"vael:win32/registry\": gatePlatform(\"vael:win32/registry\", m.registry), \"vael:win32/scheduler\": gatePlatform(\"vael:win32/scheduler\", m.scheduler), \"vael:win32/service\": gatePlatform(\"vael:win32/service\", m.service), \"vael:win32/shortcut\": gatePlatform(\"vael:win32/shortcut\", m.shortcut) }});"
         ))),
         #[cfg(all(feature = "vael-win32-pe", not(feature = "vael-win32")))]
         "win32-pe" => Some(cached_lazy_vael!(format!(
-            "const m = (\n{WIN32_PE_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/pe\": m.pe }});"
+            "const m = (\n{WIN32_PE_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/pe\": gatePlatform(\"vael:win32/pe\", m.pe) }});"
         ))),
         #[cfg(feature = "vael-redis")]
         "redis" => Some(cached_lazy_vael!(format!(

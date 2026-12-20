@@ -19,6 +19,7 @@ enum Failure {
     Write,
     Unavailable,
     Read,
+    PermissionDenied,
 }
 
 impl Failure {
@@ -38,6 +39,7 @@ impl Failure {
             Self::Write => ("VAEL_STDIO_WRITE", "cannot write to the standard stream"),
             Self::Unavailable => ("VAEL_STDIO_UNAVAILABLE", "standard input is unavailable"),
             Self::Read => ("VAEL_STDIO_READ", "cannot read from standard input"),
+            Self::PermissionDenied => ("VAEL_PERMISSION_DENIED", "permission denied"),
         }
     }
 }
@@ -240,6 +242,15 @@ fn bytes_response<'js>(ctx: &Ctx<'js>, outcome: Outcome<Vec<u8>>) -> Result<Obje
     response(ctx, Ok(array), Some(length))
 }
 
+fn check_stdio_perm(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::SysVerb,
+) -> Outcome<()> {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::check_sys_snapshot(&snap, verb, "stdio", "stdio", "vael:stdio", "stdio")
+        .map_err(|_| Failure::PermissionDenied)
+}
+
 fn read(input: Option<&Stdin>, target: Value<'_>) -> Outcome<Vec<u8>> {
     let target = TypedArray::from_value(target).map_err(|_| Failure::ReadTargetType)?;
     let len = length(&target)?;
@@ -326,7 +337,9 @@ pub(super) fn install<'js>(
     host.set(
         "read",
         Function::new(ctx.clone(), move |ctx, target| {
-            bytes_response(&ctx, read(stdin.as_ref(), target))
+            let outcome = check_stdio_perm(&ctx, vaeljs_module_policy::permissions::SysVerb::Stdin)
+                .and_then(|()| read(stdin.as_ref(), target));
+            bytes_response(&ctx, outcome)
         })?,
     )?;
     let stdout = stdout.cloned();
@@ -336,8 +349,15 @@ pub(super) fn install<'js>(
     host.set(
         "write",
         Function::new(ctx.clone(), move |ctx, stream: u8, input| {
-            let outcome = copy_input(&ctx, input, MAX_BYTES).and_then(|bytes| {
-                write_stream_bytes(stream, &bytes, stdout.as_ref(), stderr.as_ref())
+            let verb = if stream == 2 {
+                vaeljs_module_policy::permissions::SysVerb::Stderr
+            } else {
+                vaeljs_module_policy::permissions::SysVerb::Stdout
+            };
+            let outcome = check_stdio_perm(&ctx, verb).and_then(|()| {
+                copy_input(&ctx, input, MAX_BYTES).and_then(|bytes| {
+                    write_stream_bytes(stream, &bytes, stdout.as_ref(), stderr.as_ref())
+                })
             });
             response(&ctx, outcome, None)
         })?,
@@ -345,26 +365,33 @@ pub(super) fn install<'js>(
     host.set(
         "writeBytes",
         Function::new(ctx.clone(), move |ctx, stream: u8, input| {
-            let outcome = view(input).and_then(|view| {
-                let length = length(&view)?;
-                if length > MAX_BYTES {
-                    return Err(Failure::Limit);
-                }
-                if length == 0 {
-                    return write_stream_bytes(
-                        stream,
-                        &[],
-                        stdout_bytes.as_ref(),
-                        stderr_bytes.as_ref(),
-                    );
-                }
-                let Some(raw) = view.as_raw() else {
-                    return Err(Failure::Detached);
-                };
-                // SAFETY: the typed array owns its backing store for the
-                // duration of this host call, and no JS runs while writing.
-                let bytes = unsafe { raw.as_ref() };
-                write_stream_bytes(stream, bytes, stdout_bytes.as_ref(), stderr_bytes.as_ref())
+            let verb = if stream == 2 {
+                vaeljs_module_policy::permissions::SysVerb::Stderr
+            } else {
+                vaeljs_module_policy::permissions::SysVerb::Stdout
+            };
+            let outcome = check_stdio_perm(&ctx, verb).and_then(|()| {
+                view(input).and_then(|view| {
+                    let length = length(&view)?;
+                    if length > MAX_BYTES {
+                        return Err(Failure::Limit);
+                    }
+                    if length == 0 {
+                        return write_stream_bytes(
+                            stream,
+                            &[],
+                            stdout_bytes.as_ref(),
+                            stderr_bytes.as_ref(),
+                        );
+                    }
+                    let Some(raw) = view.as_raw() else {
+                        return Err(Failure::Detached);
+                    };
+                    // SAFETY: the typed array owns its backing store for the
+                    // duration of this host call, and no JS runs while writing.
+                    let bytes = unsafe { raw.as_ref() };
+                    write_stream_bytes(stream, bytes, stdout_bytes.as_ref(), stderr_bytes.as_ref())
+                })
             });
             response(&ctx, outcome, None)
         })?,

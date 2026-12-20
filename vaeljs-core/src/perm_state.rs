@@ -412,7 +412,7 @@ pub(crate) fn check_fs_virtual(
 /// Checks one npm-virtual-filesystem effect. A leading `/` (and the
 /// `/__vael_npm__/` routing prefix used by the node facade) is stripped
 /// before the canonical npm id is formed.
-#[cfg(feature = "node-compat")]
+#[cfg(any(feature = "npm", feature = "node-compat"))]
 pub(crate) fn check_fs_npm(
     engine: &PermissionEngine,
     verb: FsVerb,
@@ -2332,6 +2332,87 @@ pub(crate) fn native_authorizer_from_engine(
         engine: Arc::clone(engine),
         cwd: startup_cwd(),
     }))
+}
+
+/// Checks one `sys:host` effect (`op:<specifier>#<export>`).
+pub(crate) fn check_sys_host(
+    engine: &PermissionEngine,
+    specifier: &str,
+    export: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = event(
+        origin,
+        operation,
+        PermissionDetail::Sys {
+            verb: SysVerb::Host,
+            resource: "host".to_owned(),
+            action: export.to_owned(),
+            module: Some(specifier.to_owned()),
+            export_name: Some(export.to_owned()),
+        },
+    );
+    engine.evaluate(&event)
+}
+
+/// Gate for `sys` effects from an `OpState`: `Ok` on the sealed fast
+/// path, otherwise the engine decision; missing state fails closed.
+pub(crate) fn check_sys_for_state(
+    state: &OpState,
+    verb: SysVerb,
+    resource: &str,
+    action: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(()),
+        Some(perm) => check_sys(&perm.engine, verb, resource, action, origin, operation),
+        None => Err(PermissionDenied {
+            verb: Verb::Sys(verb),
+            by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+            operation: operation.to_owned(),
+        }),
+    }
+}
+
+/// `sys:vm` gate from an `OpState` on resource `eval`: `Err(())` when
+/// denied (missing state fails closed).
+#[allow(dead_code)]
+pub(crate) fn check_sys_vm_for_scope(state: &OpState, operation: &str) -> Result<(), ()> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(()),
+        Some(perm) => check_sys(
+            &perm.engine,
+            SysVerb::Vm,
+            "eval",
+            operation,
+            "node:vm",
+            operation,
+        )
+        .map_err(|_| ()),
+        None => Err(()),
+    }
+}
+
+/// `sys:host` gate from an `OpState` (see [`check_sys_for_state`]).
+pub(crate) fn check_sys_host_for_state(
+    state: &OpState,
+    specifier: &str,
+    export: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(()),
+        Some(perm) => check_sys_host(&perm.engine, specifier, export, origin, operation),
+        None => Err(PermissionDenied {
+            verb: Verb::Sys(SysVerb::Host),
+            by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+            operation: operation.to_owned(),
+        }),
+    }
 }
 
 #[cfg(test)]

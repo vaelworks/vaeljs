@@ -525,6 +525,15 @@ pub(super) struct HostModuleEntry {
     pub(super) native_specifier: String,
     pub(super) native_source: String,
     pub(super) wrapper_source: String,
+    /// Whether the wrapper is a custom `with_esm_wrapper` source
+    /// (vs. generated from metadata). Custom sources fail closed in
+    /// checked mode when denied-export stripping cannot safely
+    /// rewrite them; generated wrappers are re-emitted from metadata.
+    pub(super) custom_wrapper: bool,
+    /// Callable (sync/async) export names: always preserved in the ESM
+    /// wrapper (re-gated in Rust at invocation); only constants are
+    /// subject to `sys:host` filtering at load.
+    pub(super) callable_exports: Vec<String>,
 }
 
 /// Collection of validated embedder [`HostModule`]s served by [`FileResolver`]
@@ -543,6 +552,7 @@ impl HostModuleTable {
                 let module_id = u32::try_from(idx).expect("host module count fits u32");
                 let native_specifier = module.native_specifier();
                 let native_source = generate_native_module_source(module_id, module);
+                let custom_wrapper = module.esm_wrapper().is_some();
                 let wrapper_source = module
                     .esm_wrapper()
                     .map(str::to_owned)
@@ -553,6 +563,13 @@ impl HostModuleTable {
                     native_specifier,
                     native_source,
                     wrapper_source,
+                    custom_wrapper,
+                    callable_exports: module
+                        .sync_fns()
+                        .keys()
+                        .chain(module.async_fns().keys())
+                        .cloned()
+                        .collect(),
                 }
             })
             .collect();
@@ -1985,7 +2002,6 @@ pub(crate) fn display_specifier(specifier: &str) -> String {
 /// `VAEL_PERMISSION_DENIED` code for a typed remote permission
 /// denial, so guest `catch` handlers can match on `error.code`
 /// rather than message text.
-#[cfg(feature = "remote")]
 fn permission_denied_exception(ctx: &Ctx<'_>, message: String) -> Error {
     match rquickjs::Exception::from_message(ctx.clone(), &message) {
         Ok(exception) => {
@@ -1993,6 +2009,89 @@ fn permission_denied_exception(ctx: &Ctx<'_>, message: String) -> Error {
             exception.throw()
         }
         Err(error) => error,
+    }
+}
+
+/// Quotes `text` as a double-quoted JavaScript string literal.
+fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if ch.is_control() => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Synthetic module source that throws the typed permission denial
+/// during evaluation, so its `VAEL_PERMISSION_DENIED` code reaches
+/// the importer's `catch` through dynamic-import rejection (a
+/// loader `Err` is rebuilt by the module system and loses the code).
+fn denied_host_throw_source(specifier: &str) -> String {
+    let message = format!(
+        "cannot load `{}`: Permission denied: sys:host",
+        display_specifier(specifier)
+    );
+    format!(
+        "throw Object.assign(new Error({}), {{ code: \"VAEL_PERMISSION_DENIED\" }});\n",
+        js_string_literal(&message)
+    )
+}
+
+/// The ESM wrapper source for a host module with denied constant
+/// exports stripped (`sys:host@op:<specifier>#<export>`); callable
+/// exports are preserved and re-gated in Rust at invocation time.
+pub(super) fn host_wrapper_source(ctx: &Ctx<'_>, entry: &HostModuleEntry) -> Result<String> {
+    let snap = crate::perm_state::snapshot(ctx);
+    // Unrestricted fast path: preserve the embedder's original
+    // wrapper verbatim (matching the V8 loader), so forms the
+    // checked-mode stripper must reject (e.g. `export *`) keep
+    // working under `allow_all()`.
+    if snap.fast_path {
+        return Ok(entry.wrapper_source.clone());
+    }
+    let specifier = entry.specifier.as_str();
+    let allowed = |name: &str| {
+        entry.callable_exports.iter().any(|c| c == name)
+            || crate::perm_state::check_sys_host_snapshot(&snap, specifier, name, specifier, name)
+                .is_ok()
+    };
+    if entry.custom_wrapper {
+        // Fail closed: a custom wrapper whose exports cannot be
+        // filtered safely (wildcard, quoted names, denied
+        // destructuring, ...) throws VAEL_PERMISSION_DENIED instead
+        // of loading.
+        // NOTE: no pending JS exception may be raised here — the
+        // preload path discards this `Err` and continues in the same
+        // context. Loader callers translate it to a throw-source
+        // module so the VAEL_PERMISSION_DENIED code survives.
+        vaeljs_module_policy::host::try_strip_denied_esm_exports(&entry.wrapper_source, allowed)
+            .map_err(|_| {
+                Error::new_loading_message(
+                    display_specifier(specifier),
+                    "Permission denied: sys:host",
+                )
+            })
+    } else {
+        // Generated wrapper: emit only permitted exports, directly
+        // from metadata.
+        Ok(vaeljs_module_policy::host::filtered_default_wrapper_source(
+            &entry.native_specifier,
+            &entry.callable_exports,
+            allowed,
+        ))
     }
 }
 
@@ -2111,10 +2210,40 @@ fn synthesize_text_module(bytes: &[u8]) -> std::result::Result<String, String> {
 /// Reads at most [`MAX_ATTRIBUTE_MODULE_BYTES`](vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES)
 /// plus one byte. The extra byte lets [`enforce_size`](vaeljs_module_policy::import_attr::enforce_size)
 /// reject an oversize file without allocating the rest of it.
-fn read_capped_attribute_file(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Reads a checked local module file. On Unix in checked mode the
+/// bytes come from a handle-relative `O_NOFOLLOW` open
+/// (`read_file_checked_nofollow`), so a symlink swapped in after
+/// the `fs:read` path check cannot redirect the read (F-13 TOCTOU).
+/// Builds without a `vaeljs-std` fs backend fall back to the plain
+/// path read.
+fn read_local_module_bytes(path: &Path, checked: bool) -> std::io::Result<Vec<u8>> {
+    #[cfg(all(unix, any(feature = "node-compat", feature = "vael-fs")))]
+    if checked {
+        return vaeljs_std::fs::read_file_checked_nofollow(
+            path,
+            vaeljs_std::fs::ReadOptions::default(),
+        )
+        .map_err(|error| std::io::Error::other(error.to_string()));
+    }
+    let _ = checked;
+    std::fs::read(path)
+}
+
+fn read_capped_attribute_file(path: &Path, checked: bool) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
     let limit = vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES as u64 + 1;
+    #[cfg(all(unix, any(feature = "node-compat", feature = "vael-fs")))]
+    if checked {
+        return vaeljs_std::fs::read_file_checked_nofollow(
+            path,
+            vaeljs_std::fs::ReadOptions {
+                max_bytes: Some(limit),
+            },
+        )
+        .map_err(|error| std::io::Error::other(error.to_string()));
+    }
+    let _ = checked;
+    let mut file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.by_ref().take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -2431,7 +2560,70 @@ impl FileLoader {
         ctx: &Ctx<'js>,
         canonical: &str,
     ) -> Result<(Vec<u8>, Option<String>, String)> {
-        let _ = ctx;
+        // Permission gate: typed-attribute imports read host/npm/virtual
+        // files and require `fs:read` in checked mode (remote gated by
+        // the remote authorizer).
+        let mut checked_local_path: Option<PathBuf> = None;
+        {
+            let snap = crate::perm_state::snapshot(ctx);
+            if !snap.fast_path {
+                let denied = if canonical.starts_with("npm://") {
+                    let canonical_id = Url::parse(canonical)
+                        .map(|u| format!("{}{}", u.host_str().unwrap_or(""), u.path()))
+                        .unwrap_or_default();
+                    crate::perm_state::check_fs_npm_snapshot(
+                        &snap,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &canonical_id,
+                        "loader",
+                        "load",
+                    )
+                    .is_err()
+                } else if canonical.starts_with("https:") || canonical.starts_with("github-pkg:") {
+                    false
+                } else {
+                    #[cfg(feature = "virtual-fs")]
+                    let virtual_denied = self.virtual_fs.is_some()
+                        && crate::perm_state::check_fs_virtual_snapshot(
+                            &snap,
+                            vaeljs_module_policy::permissions::FsVerb::Read,
+                            canonical,
+                            "loader",
+                            "load",
+                        )
+                        .is_err();
+                    #[cfg(not(feature = "virtual-fs"))]
+                    let virtual_denied = false;
+                    if virtual_denied {
+                        true
+                    } else {
+                        match crate::perm_state::check_fs_host_snapshot_checked(
+                            &snap,
+                            vaeljs_module_policy::permissions::FsVerb::Read,
+                            canonical,
+                            false,
+                            "loader",
+                            "load",
+                        ) {
+                            Ok(p) => {
+                                checked_local_path = Some(p);
+                                false
+                            }
+                            Err(_) => true,
+                        }
+                    }
+                };
+                if denied {
+                    return Err(permission_denied_exception(
+                        ctx,
+                        format!(
+                            "cannot load `{}`: Permission denied: fs:read",
+                            display_specifier(canonical)
+                        ),
+                    ));
+                }
+            }
+        }
         #[cfg(feature = "npm")]
         if canonical.starts_with("npm://") {
             let mut url = Url::parse(canonical).map_err(|error| {
@@ -2514,7 +2706,11 @@ impl FileLoader {
             })?;
             return Ok((bytes, None, canonical.to_owned()));
         }
-        let bytes = read_capped_attribute_file(Path::new(canonical)).map_err(|error| {
+        let local_read_path = checked_local_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(canonical));
+        let checked_mode = !crate::perm_state::snapshot(ctx).fast_path;
+        let bytes = read_capped_attribute_file(local_read_path, checked_mode).map_err(|error| {
             Error::new_loading_message(
                 display_specifier(canonical),
                 format!("cannot read file: {error}"),
@@ -2549,7 +2745,11 @@ impl Loader for FileLoader {
             return Module::declare(ctx.clone(), name, entry.native_source.as_str());
         }
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
-            return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
+            let source = match host_wrapper_source(ctx, entry) {
+                Ok(source) => source,
+                Err(_) => denied_host_throw_source(entry.specifier.as_str()),
+            };
+            return Module::declare(ctx.clone(), name, source.as_str());
         }
         #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
         if name == vaeljs_builtins::stdio::SPECIFIER {
@@ -3156,7 +3356,11 @@ impl Loader for FileLoader {
         }
 
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(false)) {
-            return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
+            let source = match host_wrapper_source(ctx, entry) {
+                Ok(source) => source,
+                Err(_) => denied_host_throw_source(entry.specifier.as_str()),
+            };
+            return Module::declare(ctx.clone(), name, source.as_str());
         }
 
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -3183,6 +3387,31 @@ impl Loader for FileLoader {
         // Virtual `npm://` modules from verified CAS storage.
         #[cfg(feature = "npm")]
         if is_npm_referrer(name) {
+            {
+                let snap = crate::perm_state::snapshot(ctx);
+                if !snap.fast_path {
+                    let canonical = Url::parse(name)
+                        .map(|u| format!("{}{}", u.host_str().unwrap_or(""), u.path()))
+                        .unwrap_or_default();
+                    if crate::perm_state::check_fs_npm_snapshot(
+                        &snap,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &canonical,
+                        "loader",
+                        "load",
+                    )
+                    .is_err()
+                    {
+                        return Err(permission_denied_exception(
+                            ctx,
+                            format!(
+                                "cannot load `{}`: Permission denied: fs:read",
+                                display_specifier(name)
+                            ),
+                        ));
+                    }
+                }
+            }
             let url = Url::parse(name).map_err(|error| {
                 Error::new_loading_message(display_specifier(name), error.to_string())
             })?;
@@ -3278,6 +3507,26 @@ impl Loader for FileLoader {
         // Virtual filesystem modules (never touches host `std::fs`).
         #[cfg(feature = "virtual-fs")]
         if let Some(vfs) = &self.virtual_fs {
+            {
+                let snap = crate::perm_state::snapshot(ctx);
+                if crate::perm_state::check_fs_virtual_snapshot(
+                    &snap,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    name,
+                    "loader",
+                    "load",
+                )
+                .is_err()
+                {
+                    return Err(permission_denied_exception(
+                        ctx,
+                        format!(
+                            "cannot load `{}`: Permission denied: fs:read",
+                            display_specifier(name)
+                        ),
+                    ));
+                }
+            }
             let path = Path::new(name);
             let format =
                 module_format(path).map_err(|reason| Error::new_loading_message(name, reason))?;
@@ -3322,13 +3571,38 @@ impl Loader for FileLoader {
         }
 
         // Local filesystem modules.
-        let path = Path::new(name);
+        let checked_mode = !crate::perm_state::snapshot(ctx).fast_path;
+        let checked_path = {
+            let snap = crate::perm_state::snapshot(ctx);
+            match crate::perm_state::check_fs_host_snapshot_checked(
+                &snap,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                name,
+                false,
+                "loader",
+                "load",
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err(permission_denied_exception(
+                        ctx,
+                        format!(
+                            "cannot load `{}`: Permission denied: fs:read",
+                            display_specifier(name)
+                        ),
+                    ));
+                }
+            }
+        };
+        let path = &checked_path;
         let format =
             module_format(path).map_err(|reason| Error::new_loading_message(name, reason))?;
         let source = match format {
-            ModuleFormat::JavaScript => std::fs::read(path).map_err(|error| {
-                Error::new_loading_message(name, format!("cannot read file: {error}"))
-            })?,
+            ModuleFormat::JavaScript => {
+                read_local_module_bytes(path, checked_mode).map_err(|error| {
+                    Error::new_loading_message(name, format!("cannot read file: {error}"))
+                })?
+            }
             ModuleFormat::TypeScript => {
                 #[cfg(not(feature = "typescript"))]
                 {
@@ -3345,7 +3619,10 @@ impl Loader for FileLoader {
                             "the path cannot be represented as a file URL; use a UTF-8 path",
                         )
                     })?;
-                    let text = std::fs::read_to_string(path).map_err(|error| {
+                    let bytes = read_local_module_bytes(path, checked_mode).map_err(|error| {
+                        Error::new_loading_message(name, format!("cannot read file: {error}"))
+                    })?;
+                    let text = String::from_utf8(bytes).map_err(|error| {
                         Error::new_loading_message(name, format!("cannot read file: {error}"))
                     })?;
                     check_ts_file_size(name, text.as_bytes(), self.max_ts_file_bytes)?;

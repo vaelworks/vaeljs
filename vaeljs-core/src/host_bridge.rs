@@ -171,6 +171,50 @@ impl JsErrorClass for ConsoleWriteError {
     }
 }
 
+/// `VAEL_PERMISSION_DENIED` error thrown when `sys:stdout`/`sys:stderr`
+/// denies a console write in checked mode.
+#[derive(Debug)]
+struct ConsolePermissionDenied {
+    is_err: bool,
+}
+
+impl fmt::Display for ConsolePermissionDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_err {
+            f.write_str("Permission denied: sys:stderr")
+        } else {
+            f.write_str("Permission denied: sys:stdout")
+        }
+    }
+}
+
+impl std::error::Error for ConsolePermissionDenied {}
+
+impl JsErrorClass for ConsolePermissionDenied {
+    fn get_class(&self) -> Cow<'static, str> {
+        // See `SysGateError`: fast ops cannot materialize custom
+        // error classes; `code` carries VAEL_PERMISSION_DENIED.
+        Cow::Borrowed("Error")
+    }
+
+    fn get_message(&self) -> Cow<'static, str> {
+        Cow::Owned(self.to_string())
+    }
+
+    fn get_additional_properties(
+        &self,
+    ) -> Box<dyn Iterator<Item = (Cow<'static, str>, PropertyValue)>> {
+        Box::new(std::iter::once((
+            Cow::Borrowed("code"),
+            PropertyValue::String(Cow::Borrowed("VAEL_PERMISSION_DENIED")),
+        )))
+    }
+
+    fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+}
+
 /// Returns whether a console output error is an ordinary closed-pipe/full-fd
 /// condition that must not turn logging into a thrown exception. Node's console
 /// ignores these as well.
@@ -201,6 +245,24 @@ fn op_vael_host_print(
     #[string] msg: &str,
     is_err: bool,
 ) -> Result<(), JsErrorBox> {
+    // Checked mode gates console writes on `sys:stdout`/`sys:stderr`
+    // (fast path and granted streams pass through unaffected).
+    {
+        let (verb, action) = if is_err {
+            (vaeljs_module_policy::permissions::SysVerb::Stderr, "stderr")
+        } else {
+            (vaeljs_module_policy::permissions::SysVerb::Stdout, "stdout")
+        };
+        crate::perm_state::check_sys_for_state(
+            state,
+            verb,
+            "stdio",
+            action,
+            "vael:console",
+            "console",
+        )
+        .map_err(|_| JsErrorBox::from_err(ConsolePermissionDenied { is_err }))?;
+    }
     let result = if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
         if is_err {
             sinks.write_stderr(msg.as_bytes())
@@ -400,7 +462,7 @@ impl HostPluginRegistry {
 /// `module` at `module_id`.
 pub(crate) fn generate_native_module_source(module_id: u32, module: &HostModule) -> String {
     let mut out = String::from(
-        "const { op_vael_host_call_sync, op_vael_host_call_async } = Deno.core.ops;\n\
+        "const { op_vael_host_call_sync, op_vael_host_call_async, op_vael_host_gate } = Deno.core.ops;\n\
          function __unwrap(outcome) {\n\
            if (outcome[0]) return outcome[1];\n\
            throw outcome[1];\n\
@@ -413,7 +475,7 @@ pub(crate) fn generate_native_module_source(module_id: u32, module: &HostModule)
     }
     for (fn_id, name) in module.async_fns().keys().enumerate() {
         out.push_str(&format!(
-            "export async function {name}(...args) {{\n  return __unwrap(await op_vael_host_call_async({module_id}, {fn_id}, args));\n}}\n"
+            "export async function {name}(...args) {{\n  try {{ op_vael_host_gate({module_id}, {fn_id}); }} catch (e) {{ if (e !== null && (typeof e === \"object\" || typeof e === \"function\")) {{ try {{ Object.defineProperty(e, \"code\", {{ value: \"VAEL_PERMISSION_DENIED\", enumerable: true, configurable: true, writable: true }}); }} catch {{}} }} throw e; }}\n  return __unwrap(await op_vael_host_call_async({module_id}, {fn_id}, args));\n}}\n"
         ));
     }
     out
@@ -429,6 +491,7 @@ pub(crate) struct HostMarshalError {
     class: &'static str,
     message: String,
     invalid_handle: Option<u64>,
+    code: Option<&'static str>,
 }
 
 impl HostMarshalError {
@@ -437,6 +500,7 @@ impl HostMarshalError {
             class: "TypeError",
             message: message.into(),
             invalid_handle: None,
+            code: None,
         }
     }
 
@@ -445,6 +509,7 @@ impl HostMarshalError {
             class: "RangeError",
             message: message.into(),
             invalid_handle: None,
+            code: None,
         }
     }
 
@@ -453,6 +518,17 @@ impl HostMarshalError {
             class: "Error",
             message: message.into(),
             invalid_handle: None,
+            code: None,
+        }
+    }
+
+    /// Typed `VAEL_PERMISSION_DENIED` error for `sys:host` gate denials.
+    pub(crate) fn permission_denied() -> Self {
+        Self {
+            class: "Error",
+            message: "Permission denied: sys:host".to_owned(),
+            invalid_handle: None,
+            code: Some("VAEL_PERMISSION_DENIED"),
         }
     }
 
@@ -464,6 +540,7 @@ impl HostMarshalError {
                 handle.as_raw()
             ),
             invalid_handle: Some(handle.as_raw()),
+            code: None,
         }
     }
 
@@ -496,8 +573,17 @@ impl JsErrorClass for HostMarshalError {
     fn get_additional_properties(
         &self,
     ) -> Box<dyn Iterator<Item = (Cow<'static, str>, PropertyValue)>> {
-        Box::new(std::iter::empty())
+        match self.code {
+            Some(code) => Box::new(std::iter::once((
+                Cow::Borrowed("code"),
+                PropertyValue::String(Cow::Borrowed(code)),
+            )))
+                as Box<dyn Iterator<Item = (Cow<'static, str>, PropertyValue)>>,
+            None => Box::new(std::iter::empty()),
+        }
     }
+    // NOTE: `code` is also stamped by the generated wrapper via
+    // `Object.defineProperty` (see `generate_native_module_source`).
 
     fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
         self
@@ -1230,11 +1316,23 @@ fn host_error_to_v8<'s>(
 // ---------------------------------------------------------------------------
 
 /// `FromV8` input wrapper decoding the JS `...args` array into `Vec<HostValue>`.
-pub(crate) struct HostArgsInput(Vec<HostValue>);
+pub(crate) struct HostArgsInput {
+    values: Vec<HostValue>,
+    handles: Vec<JsFunctionHandle>,
+}
 
 impl HostArgsInput {
     fn into_vec(self) -> Vec<HostValue> {
-        self.0
+        self.values
+    }
+
+    /// Releases callback handles captured during unmarshaling (used
+    /// when a permission denial stops the call after conversion).
+    fn release_captured(&self, shared: &SharedHostCallbackRegistry) {
+        let mut callbacks = shared.callbacks.borrow_mut();
+        for handle in &self.handles {
+            callbacks.release(*handle);
+        }
     }
 }
 
@@ -1282,8 +1380,12 @@ impl<'a> FromV8<'a> for HostArgsInput {
             };
             args.push(elem);
         }
-        ctx.commit();
-        Ok(Self(args))
+        let handles = std::mem::take(&mut ctx.captured_handles);
+        ctx.committed = true;
+        Ok(Self {
+            values: args,
+            handles,
+        })
     }
 }
 
@@ -1321,19 +1423,46 @@ impl<'a> ToV8<'a> for HostCallOutcome {
     }
 }
 
+/// `sys:host` gate for one host op call: evaluated in Rust before
+/// arguments are unmarshaled (no callback transfer) and before the
+/// handler runs. Denial is returned as a host error outcome so the
+/// JS wrapper throws `VAEL_PERMISSION_DENIED`.
+fn host_perm_check(state: &OpState, ctx: &HostCallContext) -> Result<(), HostError> {
+    crate::perm_state::check_sys_host_for_state(
+        state,
+        ctx.module_specifier(),
+        ctx.op_name(),
+        ctx.module_specifier(),
+        ctx.op_name(),
+    )
+    .map_err(|_| HostError {
+        name: "PermissionDenied".to_owned(),
+        code: Some("VAEL_PERMISSION_DENIED".to_owned()),
+        message: "Permission denied: sys:host".to_owned(),
+        meta: None,
+    })
+}
+
 #[op2]
-#[scoped]
-fn op_vael_host_call_sync(
+fn op_vael_host_call_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<RefCell<OpState>>,
     #[smi] module_id: u32,
     #[smi] fn_id: u32,
-    #[scoped] args: HostArgsInput,
+    args: v8::Local<'s, v8::Value>,
 ) -> Result<HostCallOutcome, HostMarshalError> {
     let (handler, ctx, limits) = {
         let st = state.borrow();
         let reg = st.borrow::<HostPluginRegistry>();
         reg.resolve_sync(module_id, fn_id)?
     };
+    {
+        let st = state.borrow();
+        if let Err(err) = host_perm_check(&st, &ctx) {
+            return Ok(HostCallOutcome::new(Err(err), limits));
+        }
+    }
+    let args = HostArgsInput::from_v8(scope, args)?;
     let outcome = handler(&ctx, args.into_vec());
     Ok(HostCallOutcome::new(outcome, limits))
 }
@@ -1350,15 +1479,84 @@ async fn op_vael_host_call_async(
         let reg = st.borrow::<HostPluginRegistry>();
         reg.resolve_async(module_id, fn_id)?
     };
+    // The generated wrapper runs `op_vael_host_gate` synchronously
+    // before this op, so guest-reachable calls are gated before any
+    // argument unmarshaling. This in-op check covers direct callers:
+    // on denial, callback handles captured during unmarshaling are
+    // released (the shared registry is installed in `OpState` at
+    // runtime assembly) so nothing transfers to the handler.
+    {
+        let st = state.borrow();
+        if let Err(err) = host_perm_check(&st, &ctx) {
+            if let Some(shared) = st.try_borrow::<SharedHostCallbackRegistry>() {
+                args.release_captured(shared);
+            }
+            return Ok(HostCallOutcome::new(Err(err), limits));
+        }
+    }
     // No `OpState` or `HostCallbackRegistry` borrow is held across `.await`.
     let fut = handler(&ctx, args.into_vec());
     let outcome = fut.await;
+    // Re-check `sys:host` before delivering the result: a revocation
+    // that landed while the handler ran discards the undelivered
+    // outcome instead of exposing it to the guest.
+    {
+        let st = state.borrow();
+        if let Err(err) = host_perm_check(&st, &ctx) {
+            return Ok(HostCallOutcome::new(Err(err), limits));
+        }
+    }
     Ok(HostCallOutcome::new(outcome, limits))
+}
+
+/// Synchronous pre-gate for async host calls: the generated wrapper
+/// invokes this Rust check before the async op (and thus before any
+/// argument unmarshaling/callback transfer) runs.
+#[op2(fast)]
+fn op_vael_host_gate(
+    state: &OpState,
+    #[smi] module_id: u32,
+    #[smi] fn_id: u32,
+) -> Result<bool, JsErrorBox> {
+    let (ctx, _limits) = {
+        let reg = state.borrow::<HostPluginRegistry>();
+        let module = reg.modules.get(module_id as usize).ok_or_else(|| {
+            JsErrorBox::from_err(HostMarshalError::error(format!(
+                "unknown host module id {module_id}"
+            )))
+        })?;
+        let op = module.async_ops.get(fn_id as usize).ok_or_else(|| {
+            JsErrorBox::from_err(HostMarshalError::error(format!(
+                "unknown host async op id {fn_id}"
+            )))
+        })?;
+        (op.ctx.clone(), reg.limits)
+    };
+    host_perm_check(state, &ctx)
+        .map_err(|_| JsErrorBox::from_err(HostMarshalError::permission_denied()))?;
+    Ok(true)
+}
+
+/// Whether one host export (constant or callable) is permitted by
+/// `sys:host@op:<specifier>#<export>`; used to filter eager
+/// `Vael.getBuiltInModule` snapshots so denied constants never leak.
+#[op2(fast)]
+fn op_vael_host_export_allowed(
+    state: &OpState,
+    #[string] specifier: &str,
+    #[string] export: &str,
+) -> bool {
+    crate::perm_state::check_sys_host_for_state(state, specifier, export, specifier, export).is_ok()
 }
 
 deno_core::extension!(
     vaeljs_host_plugin,
-    ops = [op_vael_host_call_sync, op_vael_host_call_async],
+    ops = [
+        op_vael_host_call_sync,
+        op_vael_host_call_async,
+        op_vael_host_gate,
+        op_vael_host_export_allowed
+    ],
     docs = "Generic embedder host plugin sync and async op bridge."
 );
 

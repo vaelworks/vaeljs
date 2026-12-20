@@ -36,6 +36,7 @@ enum Win32BindingError {
     Range(&'static str),
     Win32(Win32Error),
     Pe(PeError),
+    PermissionDenied(&'static str),
 }
 
 impl From<Win32Error> for Win32BindingError {
@@ -73,6 +74,11 @@ impl Win32BindingError {
                 };
                 ("Error", Some(code), err.to_string())
             }
+            Self::PermissionDenied(verb) => (
+                "Error",
+                Some("VAEL_PERMISSION_DENIED"),
+                format!("Permission denied: {verb}"),
+            ),
         }
     }
 }
@@ -713,7 +719,10 @@ where
 // ---------- vael:win32/pe ----------
 
 #[op2(fast)]
-fn op_vael_win32_pe_is_available() -> bool {
+fn op_vael_win32_pe_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/pe", "isAvailable").is_err() {
+        return false;
+    }
     #[cfg(feature = "vael-win32")]
     {
         pe::is_available()
@@ -725,7 +734,10 @@ fn op_vael_win32_pe_is_available() -> bool {
 }
 
 #[op2(fast)]
-fn op_vael_win32_pe_can_verify_signature() -> bool {
+fn op_vael_win32_pe_can_verify_signature(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:win32/pe", "canVerifySignature").is_err() {
+        return false;
+    }
     #[cfg(feature = "vael-win32")]
     {
         pe::can_verify_signature()
@@ -738,7 +750,15 @@ fn op_vael_win32_pe_can_verify_signature() -> bool {
 
 #[op2]
 #[scoped]
-fn op_vael_win32_pe_parse(#[scoped] bytes: Win32Input<PeBytesArg>) -> PeOutcome {
+fn op_vael_win32_pe_parse(
+    state: &mut OpState,
+    #[scoped] bytes: Win32Input<PeBytesArg>,
+) -> PeOutcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/pe", "parseVersionInfo")
+    {
+        return PeOutcome(Err(Win32BindingError::PermissionDenied(gate_err.0)));
+    }
     match bytes.into_result() {
         Err(e) => PeOutcome(Err(e)),
         Ok(PeBytesArg(b)) => PeOutcome::from_res(pe::parse_pe_version(&b), PePayload::PeVersion),
@@ -747,7 +767,15 @@ fn op_vael_win32_pe_parse(#[scoped] bytes: Win32Input<PeBytesArg>) -> PeOutcome 
 
 #[op2]
 #[scoped]
-fn op_vael_win32_pe_read_sync(#[scoped] path: Win32Input<StrArg>) -> PeOutcome {
+fn op_vael_win32_pe_read_sync(
+    state: &mut OpState,
+    #[scoped] path: Win32Input<StrArg>,
+) -> PeOutcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/pe", "readVersionInfoSync")
+    {
+        return PeOutcome(Err(Win32BindingError::PermissionDenied(gate_err.0)));
+    }
     match path.into_result() {
         Err(e) => PeOutcome(Err(e)),
         Ok(StrArg(p)) => PeOutcome::from_res(
@@ -762,6 +790,13 @@ async fn op_vael_win32_pe_read(
     state: Rc<RefCell<OpState>>,
     #[scoped] path: Win32Input<StrArg>,
 ) -> PeOutcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/pe",
+        "readVersionInfo",
+    ) {
+        return PeOutcome(Err(Win32BindingError::PermissionDenied(gate_err.0)));
+    }
     match path.into_result() {
         Err(e) => PeOutcome(Err(e)),
         Ok(StrArg(p)) => {
@@ -778,9 +813,15 @@ async fn op_vael_win32_pe_read(
 #[op2]
 #[scoped]
 fn op_vael_win32_pe_verify_sync(
+    state: &mut OpState,
     #[scoped] path: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<VerifySigOptsArg>,
 ) -> PeOutcome {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:win32/pe", "verifySignatureSync")
+    {
+        return PeOutcome(Err(Win32BindingError::PermissionDenied(gate_err.0)));
+    }
     match (path.into_result(), opts.into_result()) {
         (Ok(StrArg(p)), Ok(VerifySigOptsArg(o))) => {
             #[cfg(feature = "vael-win32")]
@@ -808,6 +849,13 @@ async fn op_vael_win32_pe_verify(
     #[scoped] path: Win32Input<StrArg>,
     #[scoped] opts: Win32Input<VerifySigOptsArg>,
 ) -> PeOutcome {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:win32/pe",
+        "verifySignature",
+    ) {
+        return PeOutcome(Err(Win32BindingError::PermissionDenied(gate_err.0)));
+    }
     match (path.into_result(), opts.into_result()) {
         (Ok(StrArg(p)), Ok(VerifySigOptsArg(o))) => {
             #[cfg(feature = "vael-win32")]

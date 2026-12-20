@@ -55,6 +55,15 @@ fn op_vael_ansi_fmt_get_env<'s, 'i>(
             None => v8::undefined(scope).into(),
         };
     }
+    // Checked mode never reads the ambient process environment: the
+    // runtime store above is the only source (denied/missing = absent).
+    let checked = match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) => !perm.is_unrestricted_fast_path(),
+        None => true,
+    };
+    if checked {
+        return v8::undefined(scope).into();
+    }
     match std::env::var(&name) {
         Ok(value) => match v8::String::new(scope, &value) {
             Some(v8_str) => v8_str.into(),
@@ -81,6 +90,18 @@ deno_core::extension!(
 #[op2(fast)]
 fn op_vael_ansi_is_stdout_tty(state: &mut OpState) -> bool {
     use std::io::IsTerminal;
+    if crate::perm_state::check_sys_for_state(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "tty",
+        "isStdoutTty",
+        "vael:ansi",
+        "isStdoutTty",
+    )
+    .is_err()
+    {
+        return false;
+    }
     if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
         return sinks.is_stdout_tty();
     }
@@ -152,6 +173,18 @@ fn op_vael_fmt_write_stdout(state: &mut OpState, #[string] text: &str) -> String
     if text.is_empty() {
         return String::new();
     }
+    if crate::perm_state::check_sys_for_state(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Stdout,
+        "stdio",
+        "stdout",
+        "vael:fmt",
+        "writeStdout",
+    )
+    .is_err()
+    {
+        return "VAEL_PERMISSION_DENIED".to_owned();
+    }
     if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
         return match sinks.write_stdout(text.as_bytes()) {
             Ok(()) => String::new(),
@@ -171,6 +204,18 @@ fn op_vael_fmt_write_stdout(state: &mut OpState, #[string] text: &str) -> String
 fn op_vael_fmt_write_stderr(state: &mut OpState, #[string] text: &str) -> String {
     if text.is_empty() {
         return String::new();
+    }
+    if crate::perm_state::check_sys_for_state(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Stderr,
+        "stdio",
+        "stderr",
+        "vael:fmt",
+        "writeStderr",
+    )
+    .is_err()
+    {
+        return "VAEL_PERMISSION_DENIED".to_owned();
     }
     if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
         return match sinks.write_stderr(text.as_bytes()) {

@@ -141,7 +141,16 @@ function createVaelUnix(deps) {
     ]);
 
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-    const signalNames = unwrap(ops.op_vael_unix_signals_list());
+    // The signal enum is built eagerly at factory time; under a
+    // deny-all policy the Rust-boundary gate denies the raw list op,
+    // so fall back to an empty enum instead of failing the import.
+    // Direct guest calls stay gated on `sys:read@resource:signals`.
+    let signalNames = [];
+    try {
+        signalNames = unwrap(ops.op_vael_unix_signals_list());
+    } catch {
+        signalNames = [];
+    }
     const signalPairs = [];
     for (let i = 0; i < signalNames.length; i += 1) {
         const s = signalNames[i];

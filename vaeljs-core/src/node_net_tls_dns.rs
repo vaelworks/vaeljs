@@ -881,6 +881,18 @@ async fn write_all_stream<W: AsyncWrite + Unpin>(
 
 #[op2(fast)]
 pub(crate) fn op_node_tty_isatty(state: &mut OpState, fd: i32) -> bool {
+    if crate::perm_state::check_sys_for_state(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "tty",
+        "isatty",
+        "node:tty",
+        "tty.isatty",
+    )
+    .is_err()
+    {
+        return false;
+    }
     // The JS layer validates the full fd range before calling, so this
     // i32 conversion can never wrap an out-of-range value onto stdio.
     if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {

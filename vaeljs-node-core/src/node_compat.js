@@ -3801,6 +3801,17 @@
             return stringSlice(p, start, end);
         }
 
+        // A Win32 root-relative path (`\foo`, leading `\` or `/`
+        // WITHOUT a drive prefix) still needs the cwd to supply its
+        // drive letter: only a full drive-rooted path
+        // (`^[A-Za-z]:[\\/]`) or a UNC path (`^\\\\`) is self-contained
+        // and can skip the cwd (`sys:read`) entirely. POSIX paths
+        // keep the plain absolute test.
+        const win32FullyRooted = (p) =>
+            typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\/.test(p));
+        const selfContainedRoot = (p) =>
+            isWin ? win32FullyRooted(p) : host.pathIsAbsolute(isWin, p);
+
         const dialect = {
             sep,
             delimiter,
@@ -3808,11 +3819,25 @@
                 return decodePathString(host.pathJoin(isWin, encodePathArgs(paths)));
             },
             resolve(...paths) {
+                const encoded = encodePathArgs(paths);
+                // The cwd is only consulted (and disclosed) when no
+                // argument is self-contained; fully rooted resolutions
+                // never touch `sys:read` cwd. A Win32 root-relative
+                // argument (`\foo`) is NOT self-contained (see
+                // `win32FullyRooted` above): the cwd must supply its
+                // drive letter.
+                let needsCwd = true;
+                for (let i = paths.length - 1; i >= 0; i--) {
+                    if (typeof paths[i] === "string" && selfContainedRoot(paths[i])) {
+                        needsCwd = false;
+                        break;
+                    }
+                }
                 return decodePathString(
                     host.pathResolve(
                         isWin,
-                        encodePathArgs(paths),
-                        validatedEncodedCwd(),
+                        encoded,
+                        needsCwd ? validatedEncodedCwd() : "",
                         isWin ? win32EnvEntries() : [],
                     ),
                 );
@@ -3821,12 +3846,15 @@
                 return decodePathString(host.pathNormalize(isWin, assertPathString(p, "path")));
             },
             relative(from, to) {
+                const fromStr = assertPathString(from, "from");
+                const toStr = assertPathString(to, "to");
+                const needsCwd = !(selfContainedRoot(fromStr) && selfContainedRoot(toStr));
                 return decodePathString(
                     host.pathRelative(
                         isWin,
-                        assertPathString(from, "from"),
-                        assertPathString(to, "to"),
-                        validatedEncodedCwd(),
+                        fromStr,
+                        toStr,
+                        needsCwd ? validatedEncodedCwd() : "",
                         isWin ? win32EnvEntries() : [],
                     ),
                 );
@@ -3861,11 +3889,12 @@
             toNamespacedPath(p) {
                 // Node passes non-strings and empty strings through unchanged.
                 if (typeof p !== "string" || p.length === 0) return p;
+                const pStr = assertPathString(p, "path");
                 return decodePathString(
                     host.pathToNamespacedPath(
                         isWin,
-                        assertPathString(p, "path"),
-                        isWin ? validatedEncodedCwd() : "",
+                        pStr,
+                        isWin && !win32FullyRooted(pStr) ? validatedEncodedCwd() : "",
                         isWin ? win32EnvEntries() : [],
                     ),
                 );
@@ -4209,8 +4238,8 @@
         hostname: () => host.osHostname(),
         cpus: osCpus,
         endianness: () => osMeta.endianness,
-        type: () => osMeta.type,
-        machine: () => osMeta.machine,
+        type: () => (typeof host.osType === "function" ? host.osType() : osMeta.type),
+        machine: () => (typeof host.osMachine === "function" ? host.osMachine() : osMeta.machine),
         availableParallelism: () => host.osAvailableParallelism(),
         release: () => host.osRelease(),
         devNull: host.osDevNull(),

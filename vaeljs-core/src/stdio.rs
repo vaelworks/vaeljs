@@ -47,6 +47,7 @@ enum ErrorCode {
     Write,
     Unavailable,
     Read,
+    PermissionDenied,
 }
 
 impl ErrorCode {
@@ -66,6 +67,7 @@ impl ErrorCode {
             Self::Write => Some("VAEL_STDIO_WRITE"),
             Self::Unavailable => Some("VAEL_STDIO_UNAVAILABLE"),
             Self::Read => Some("VAEL_STDIO_READ"),
+            Self::PermissionDenied => Some("VAEL_PERMISSION_DENIED"),
         }
     }
 
@@ -79,6 +81,7 @@ impl ErrorCode {
             Self::Write => "cannot write to the standard stream",
             Self::Unavailable => "standard input is unavailable",
             Self::Read => "cannot read from standard input",
+            Self::PermissionDenied => "permission denied",
         }
     }
 }
@@ -418,6 +421,15 @@ fn number_outcome<'s>(
     object.into()
 }
 
+/// Permission gate for real stdio streams in checked mode.
+fn check_stdio_perm(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::SysVerb,
+) -> Result<(), StdioError> {
+    crate::perm_state::check_sys_for_state(state, verb, "stdio", "stdio", "vael:stdio", "stdio")
+        .map_err(|_| StdioError::new(ErrorCode::PermissionDenied))
+}
+
 /// Copies an attached `Uint8Array`, or UTF-8 encodes a string, with a bound.
 #[op2]
 fn op_vael_stdio_copy<'s, 'i>(
@@ -480,6 +492,13 @@ fn op_vael_stdio_write<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let stream = Stream::from_value(scope, stream)?;
+        check_stdio_perm(
+            state,
+            match stream {
+                Stream::Stdout => vaeljs_module_policy::permissions::SysVerb::Stdout,
+                Stream::Stderr => vaeljs_module_policy::permissions::SysVerb::Stderr,
+            },
+        )?;
         let bytes = copy_input(scope, value, MAX_BYTES)?;
         let sinks = state.try_borrow::<HostIoSinks>();
         stream.write_with_sinks(sinks, &bytes)
@@ -500,6 +519,13 @@ fn op_vael_stdio_write_bytes<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let stream = Stream::from_value(scope, stream)?;
+        check_stdio_perm(
+            state,
+            match stream {
+                Stream::Stdout => vaeljs_module_policy::permissions::SysVerb::Stdout,
+                Stream::Stderr => vaeljs_module_policy::permissions::SysVerb::Stderr,
+            },
+        )?;
         if bytes.len() > MAX_BYTES {
             return Err(StdioError::new(ErrorCode::Limit));
         }
@@ -529,6 +555,7 @@ fn op_vael_stdio_read<'s, 'i>(
         if length > MAX_BYTES {
             return Err(StdioError::new(ErrorCode::Limit));
         }
+        check_stdio_perm(state, vaeljs_module_policy::permissions::SysVerb::Stdin)?;
         let reader = state
             .try_borrow::<Stdin>()
             .ok_or_else(|| StdioError::new(ErrorCode::Unavailable))?;

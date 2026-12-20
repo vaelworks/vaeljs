@@ -203,7 +203,9 @@ mod permissions_api;
             feature = "vael-freebsd",
             feature = "vael-linux",
             feature = "vael-os-facades",
-            feature = "vael-unix"
+            feature = "vael-unix",
+            feature = "vael-win32",
+            feature = "vael-win32-pe"
         )
     )
 ))]

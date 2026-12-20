@@ -1990,7 +1990,9 @@
         let chunk = null;
         try {
             chunk = host.processReadStdin(65536);
-        } catch {
+        } catch (err) {
+            // Permission denials surface instead of masquerading as EOF.
+            if (err && ownOpt(err, "code") === "ERR_ACCESS_DENIED") throw err;
             stdinState.eof = true;
             return true;
         }
@@ -2183,7 +2185,7 @@
     let sourceMapsEnabledState = false;
     let uncaughtCaptureCallbacks = [];
     let processExitEmitted = false;
-    let processTitleState = stringCoerce(procMeta.execPath ?? procMeta.argv0 ?? procMeta.argv[0] ?? "vjs");
+    let processTitleState = stringCoerce(procMeta.execPath || procMeta.argv0 || procMeta.argv[0] || "vjs");
 
     function dispatchProcessUncaught(err) {
         try {
@@ -2565,22 +2567,92 @@
         };
     }
     processMod.dlopen = nativeDlopen;
-    processMod.argv = [];
-    if (arrayIsArray(procMeta.argv)) {
-        for (let i = 0; i < procMeta.argv.length; i++) {
-            arrayPushIntrinsic(processMod.argv, procMeta.argv[i]);
-        }
+    // Sensitive process fields are served through gated getters: in
+    // checked mode the Rust snapshot is scrubbed and each access
+    // re-authorizes (`sys:read` on process/process-args/exec-path) in
+    // Rust before any value is returned.
+    let processArgvCache = null;
+    let processArgv0Cache = undefined;
+    let processExecPathOverride = undefined;
+    let processExecArgvCache = null;
+    function gatedProcessArgv() {
+        if (typeof host.processArgv === "function") return host.processArgv();
+        return null;
     }
-    processMod.argv0 = procMeta.argv0 ?? procMeta.argv[0] ?? "vjs";
-    processMod.execPath = typeof host.processExecPath === "function"
-        ? host.processExecPath()
-        : (procMeta.execPath ?? procMeta.argv[0] ?? "vjs");
-    processMod.execArgv = [];
-    if (arrayIsArray(procMeta.execArgv)) {
-        for (let i = 0; i < procMeta.execArgv.length; i++) {
-            arrayPushIntrinsic(processMod.execArgv, procMeta.execArgv[i]);
-        }
-    }
+    objectDefineProperty(processMod, "argv", {
+        enumerable: true, configurable: true,
+        get() {
+            const fresh = gatedProcessArgv();
+            if (processArgvCache === null) {
+                processArgvCache = [];
+                const src = fresh !== null ? fresh : procMeta.argv;
+                if (arrayIsArray(src)) {
+                    for (let i = 0; i < src.length; i++) arrayPushIntrinsic(processArgvCache, src[i]);
+                }
+            }
+            return processArgvCache;
+        },
+        set(value) { processArgvCache = value; },
+    });
+    objectDefineProperty(processMod, "argv0", {
+        enumerable: true, configurable: true,
+        get() {
+            // The original argv0 is authorized separately from
+            // `process.argv` (which may be a substituted script argv).
+            if (typeof host.processArgv0 === "function") {
+                const fresh0 = host.processArgv0();
+                if (processArgv0Cache === undefined) {
+                    processArgv0Cache = fresh0 ?? "vjs";
+                }
+                return processArgv0Cache;
+            }
+            const fresh = gatedProcessArgv();
+            if (processArgv0Cache === undefined) {
+                processArgv0Cache = fresh !== null
+                    ? (procMeta.argv0 ?? fresh[0] ?? "vjs")
+                    : (procMeta.argv0 ?? procMeta.argv[0] ?? "vjs");
+            }
+            return processArgv0Cache;
+        },
+        set(value) { processArgv0Cache = value; },
+    });
+    objectDefineProperty(processMod, "execPath", {
+        enumerable: true, configurable: true,
+        get() {
+            if (processExecPathOverride !== undefined) return processExecPathOverride;
+            if (typeof host.processExecPath === "function") return host.processExecPath();
+            return procMeta.execPath ?? procMeta.argv[0] ?? "vjs";
+        },
+        set(value) { processExecPathOverride = value; },
+    });
+    objectDefineProperty(processMod, "execArgv", {
+        enumerable: true, configurable: true,
+        get() {
+            if (typeof host.processExecArgv === "function") {
+                const freshExec = host.processExecArgv();
+                if (processExecArgvCache === null) {
+                    processExecArgvCache = [];
+                    if (arrayIsArray(freshExec)) {
+                        for (let i = 0; i < freshExec.length; i++) {
+                            arrayPushIntrinsic(processExecArgvCache, freshExec[i]);
+                        }
+                    }
+                }
+                return processExecArgvCache;
+            }
+            gatedProcessArgv();
+            if (processExecArgvCache === null) {
+                processExecArgvCache = [];
+                if (arrayIsArray(procMeta.execArgv)) {
+                    for (let i = 0; i < procMeta.execArgv.length; i++) {
+                        arrayPushIntrinsic(processExecArgvCache, procMeta.execArgv[i]);
+                    }
+                }
+            }
+            return processExecArgvCache;
+        },
+        set(value) { processExecArgvCache = value; },
+    });
     processMod.cwd = () => host.processCwd();
     processMod.chdir = (dir) => host.processChdir(assertString(dir, "directory"));
     processMod.env = processEnv;
@@ -2605,8 +2677,26 @@
     };
     processMod.platform = procMeta.platform;
     processMod.arch = procMeta.arch;
-    processMod.pid = procMeta.pid;
-    processMod.ppid = typeof host.processPpid === "function" ? host.processPpid() : 0;
+    let processPidOverride = undefined;
+    let processPpidOverride = undefined;
+    objectDefineProperty(processMod, "pid", {
+        enumerable: true, configurable: true,
+        get() {
+            if (processPidOverride !== undefined) return processPidOverride;
+            if (typeof host.processPid === "function") return host.processPid();
+            return procMeta.pid;
+        },
+        set(value) { processPidOverride = value; },
+    });
+    objectDefineProperty(processMod, "ppid", {
+        enumerable: true, configurable: true,
+        get() {
+            if (processPpidOverride !== undefined) return processPpidOverride;
+            if (typeof host.processPpid === "function") return host.processPpid();
+            return 0;
+        },
+        set(value) { processPpidOverride = value; },
+    });
     processMod.version = procMeta.version;
     {
         const versionsCopy = { ...procMeta.versions };

@@ -31,6 +31,25 @@ pub(super) struct VaelState {
     stdio: Persistent<Object<'static>>,
     /// Bootstrap-captured `Object.freeze` intrinsic.
     pub(super) object_freeze: Persistent<Function<'static>>,
+    /// Bootstrap-captured `Reflect.apply` intrinsic, captured once at
+    /// context bootstrap before any guest code runs. The platform
+    /// gate wrapper invokes raw platform functions exclusively
+    /// through this handle, never through a guest-reachable
+    /// `Reflect.apply` lookup (NEW-1).
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-darwin",
+            feature = "vael-darwin-plist",
+            feature = "vael-freebsd",
+            feature = "vael-linux",
+            feature = "vael-os-facades",
+            feature = "vael-unix",
+            feature = "vael-win32",
+            feature = "vael-win32-pe"
+        )
+    ))]
+    pub(super) reflect_apply: Persistent<Function<'static>>,
     /// Bootstrap-captured `JSON.parse` intrinsic.
     pub(super) json_parse: Persistent<Function<'static>>,
     /// Bootstrap-captured `JSON.stringify` intrinsic.
@@ -758,6 +777,24 @@ pub(super) fn install<'js>(
         let freeze_fn: Function<'js> = object_constructor.get("freeze")?;
         Persistent::save(ctx, freeze_fn)
     };
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-darwin",
+            feature = "vael-darwin-plist",
+            feature = "vael-freebsd",
+            feature = "vael-linux",
+            feature = "vael-os-facades",
+            feature = "vael-unix",
+            feature = "vael-win32",
+            feature = "vael-win32-pe"
+        )
+    ))]
+    let reflect_apply: Persistent<Function<'static>> = {
+        let reflect_obj: Object<'js> = ctx.globals().get("Reflect")?;
+        let apply_fn: Function<'js> = reflect_obj.get("apply")?;
+        Persistent::save(ctx, apply_fn)
+    };
     let (json_parse, json_stringify): (
         Persistent<Function<'static>>,
         Persistent<Function<'static>>,
@@ -1399,6 +1436,20 @@ pub(super) fn install<'js>(
         #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
         stdio,
         object_freeze,
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-darwin",
+                feature = "vael-darwin-plist",
+                feature = "vael-freebsd",
+                feature = "vael-linux",
+                feature = "vael-os-facades",
+                feature = "vael-unix",
+                feature = "vael-win32",
+                feature = "vael-win32-pe"
+            )
+        ))]
+        reflect_apply,
         json_parse,
         json_stringify,
         boot_intrinsics,
@@ -2592,7 +2643,15 @@ impl SharedEnvStore {
             .collect()
     }
 
-    #[cfg(feature = "node-compat")]
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
     pub(super) fn process_get(&self, key: &str) -> Option<String> {
         if !process_env_snapshot_key_valid(key) {
             return None;
@@ -2736,7 +2795,7 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
     }
     // Permission gate: `vael:ansi`/`vael:fmt` env lookups go through
     // `env:read` in checked mode; denial reads as absent (fail closed).
-    {
+    let perm_checked = {
         let snap = crate::perm_state::snapshot(&ctx);
         if !snap.fast_path
             && crate::perm_state::check_env_snapshot(
@@ -2750,7 +2809,8 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
         {
             return Ok(Value::new_undefined(ctx));
         }
-    }
+        !snap.fast_path
+    };
     let (found, in_virtual_fs) = ctx
         .userdata::<VaelState>()
         .map(|s| (s.env_store.borrow().get_vael(&name), s.in_virtual_fs))
@@ -2759,7 +2819,8 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
         Some(val) => Some(val),
         // Color-capability variables remain visible in a virtual filesystem so
         // Lite and V8 agree on FORCE_COLOR/NO_COLOR/TERM.
-        None if in_virtual_fs
+        None if !perm_checked
+            && in_virtual_fs
             && matches!(
                 name.as_str(),
                 "NO_COLOR"
@@ -2813,7 +2874,20 @@ fn build_ansi<'js>(
         ctx,
         &host,
         "isStdoutTty",
-        Function::new(ctx.clone(), move || -> bool {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> bool {
+            let snap = crate::perm_state::snapshot(&ctx);
+            if crate::perm_state::check_sys_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::SysVerb::Read,
+                "tty",
+                "isStdoutTty",
+                "vael:ansi",
+                "isStdoutTty",
+            )
+            .is_err()
+            {
+                return false;
+            }
             crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
         })?,
     )?;
@@ -2848,6 +2922,19 @@ fn build_fmt<'js>(
         &host,
         "writeStdout",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: Opt<Value<'js>>| {
+            let snap = crate::perm_state::snapshot(&ctx);
+            if crate::perm_state::check_sys_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::SysVerb::Stdout,
+                "stdio",
+                "stdout",
+                "vael:fmt",
+                "writeStdout",
+            )
+            .is_err()
+            {
+                return Ok("VAEL_PERMISSION_DENIED".to_owned());
+            }
             crate::runtime::write_stream_arg(&ctx, write_sink.as_ref(), text, false)
         })?,
     )?;
@@ -2857,6 +2944,19 @@ fn build_fmt<'js>(
         &host,
         "writeStderr",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: Opt<Value<'js>>| {
+            let snap = crate::perm_state::snapshot(&ctx);
+            if crate::perm_state::check_sys_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::SysVerb::Stderr,
+                "stdio",
+                "stderr",
+                "vael:fmt",
+                "writeStderr",
+            )
+            .is_err()
+            {
+                return Ok("VAEL_PERMISSION_DENIED".to_owned());
+            }
             crate::runtime::write_stream_arg(&ctx, error_sink.as_ref(), text, true)
         })?,
     )?;
@@ -2871,7 +2971,20 @@ fn build_fmt<'js>(
         ctx,
         &host,
         "isStdoutTty",
-        Function::new(ctx.clone(), move || -> bool {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> bool {
+            let snap = crate::perm_state::snapshot(&ctx);
+            if crate::perm_state::check_sys_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::SysVerb::Read,
+                "tty",
+                "isStdoutTty",
+                "vael:ansi",
+                "isStdoutTty",
+            )
+            .is_err()
+            {
+                return false;
+            }
             crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
         })?,
     )?;
@@ -3684,7 +3797,20 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         ctx,
         &host,
         "isStdoutTty",
-        Function::new(ctx.clone(), move || -> bool {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> bool {
+            let snap = crate::perm_state::snapshot(&ctx);
+            if crate::perm_state::check_sys_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::SysVerb::Read,
+                "tty",
+                "isStdoutTty",
+                "vael:ansi",
+                "isStdoutTty",
+            )
+            .is_err()
+            {
+                return false;
+            }
             crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
         })?,
     )?;
@@ -4777,10 +4903,24 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
     }
     #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
     if name == super::platform_os::darwin_plist::PLIST_SPECIFIER {
+        // Wrapped like every other platform module (pure codecs stay
+        // exempt inside the gate); the file operations additionally
+        // gate inside their Rust closures.
         let obj = get_or_init_obj(
             ctx,
             |s| &s.darwin_plist,
-            super::platform_os::darwin_plist::plist_object,
+            |ctx| {
+                let o = super::platform_os::darwin_plist::plist_object(ctx)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:darwin/plist")
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = ctx;
+                    Ok(o)
+                }
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4792,7 +4932,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.darwin_keychain,
-            super::platform_os::darwin::keychain_object,
+            |ctx| {
+                let o = super::platform_os::darwin::keychain_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:darwin/keychain")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4804,7 +4947,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.darwin_launchd,
-            super::platform_os::darwin::launchd_object,
+            |ctx| {
+                let o = super::platform_os::darwin::launchd_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:darwin/launchd")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4816,7 +4962,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.freebsd_jails,
-            super::platform_os::freebsd::jails_object,
+            |ctx| {
+                let o = super::platform_os::freebsd::jails_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:freebsd/jails")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4828,7 +4977,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.freebsd_rc,
-            super::platform_os::freebsd::rc_object,
+            |ctx| {
+                let o = super::platform_os::freebsd::rc_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:freebsd/rc")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4840,7 +4992,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.linux_keyring,
-            super::platform_os::linux::keyring_object,
+            |ctx| {
+                let o = super::platform_os::linux::keyring_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:linux/keyring")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4852,7 +5007,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.linux_libsecret,
-            super::platform_os::linux::libsecret_object,
+            |ctx| {
+                let o = super::platform_os::linux::libsecret_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:linux/libsecret")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4864,7 +5022,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.linux_mounts,
-            super::platform_os::linux::mounts_object,
+            |ctx| {
+                let o = super::platform_os::linux::mounts_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:linux/mounts")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4876,7 +5037,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.linux_systemd,
-            super::platform_os::linux::systemd_object,
+            |ctx| {
+                let o = super::platform_os::linux::systemd_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:linux/systemd")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4888,7 +5052,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.os_keyring,
-            super::platform_os::os_facades::keyring_object,
+            |ctx| {
+                let o = super::platform_os::os_facades::keyring_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:os/keyring")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4900,7 +5067,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.os_service,
-            super::platform_os::os_facades::service_object,
+            |ctx| {
+                let o = super::platform_os::os_facades::service_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:os/service")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4912,7 +5082,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.unix_rlimit,
-            super::platform_os::unix::rlimit_object,
+            |ctx| {
+                let o = super::platform_os::unix::rlimit_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:unix/rlimit")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4924,7 +5097,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(
             ctx,
             |s| &s.unix_signals,
-            super::platform_os::unix::signals_object,
+            |ctx| {
+                let o = super::platform_os::unix::signals_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:unix/signals")
+            },
         )?;
         return Ok(Some(obj.into_value()));
     }
@@ -4933,12 +5109,36 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.unix_user, super::platform_os::unix::user_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.unix_user,
+            |ctx| {
+                let o = super::platform_os::unix::user_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:unix/user")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
     if name == super::win32::PE_SPECIFIER {
-        let obj = get_or_init_obj(ctx, |s| &s.win32_pe, super::win32::pe_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_pe,
+            |ctx| {
+                let o = super::win32::pe_object(ctx)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/pe")
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // No host filesystem on wasm32 (PE file ops are
+                    // unavailable there), so no wrapper is registered.
+                    let _ = ctx;
+                    Ok(o)
+                }
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4946,7 +5146,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_cred, super::win32::cred_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_cred,
+            |ctx| {
+                let o = super::win32::cred_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/cred")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4954,7 +5161,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_registry, super::win32::registry_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_registry,
+            |ctx| {
+                let o = super::win32::registry_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/registry")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4962,7 +5176,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_env, super::win32::env_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_env,
+            |ctx| {
+                let o = super::win32::env_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/env")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4970,7 +5191,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_accounts, super::win32::accounts_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_accounts,
+            |ctx| {
+                let o = super::win32::accounts_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/accounts")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4978,7 +5206,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_shortcut, super::win32::shortcut_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_shortcut,
+            |ctx| {
+                let o = super::win32::shortcut_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/shortcut")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4986,7 +5221,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_service, super::win32::service_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_service,
+            |ctx| {
+                let o = super::win32::service_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/service")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -4994,7 +5236,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if in_virtual_fs {
             return Ok(None);
         }
-        let obj = get_or_init_obj(ctx, |s| &s.win32_scheduler, super::win32::scheduler_object)?;
+        let obj = get_or_init_obj(
+            ctx,
+            |s| &s.win32_scheduler,
+            |ctx| {
+                let o = super::win32::scheduler_object(ctx)?;
+                super::platform_os::wrap_gated_platform_obj(ctx, o, "vael:win32/scheduler")
+            },
+        )?;
         return Ok(Some(obj.into_value()));
     }
     Ok(None)
@@ -5375,9 +5624,28 @@ pub(super) fn register_host_module<'js>(
     namespace: &Object<'js>,
 ) -> Result<()> {
     let snapshot = Object::new(ctx.clone())?;
+    let perm_snap = crate::perm_state::snapshot(ctx);
+    let mut kept = 0usize;
     for entry in namespace.props::<String, Value<'js>>() {
         let (key, val) = entry?;
+        // Filter denied constant exports out of the eager snapshot
+        // (`sys:host@op:<specifier>#<export>`); callable exports stay
+        // but are re-gated in Rust at invocation time.
+        if !val.is_function()
+            && crate::perm_state::check_sys_host_snapshot(
+                &perm_snap, specifier, &key, specifier, &key,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        kept += 1;
         crate::native::define_own_prop(ctx, &snapshot, &key, val)?;
+    }
+    // A module whose exports are all denied stays out of the registry
+    // (and therefore out of `Vael.getBuiltInModulesList()`).
+    if kept == 0 {
+        return Ok(());
     }
     freeze(ctx, &snapshot)?;
 
@@ -5502,6 +5770,33 @@ pub(super) fn captured_object_freeze<'js>(ctx: &Ctx<'js>) -> Result<Function<'js
     }
     let object_constructor: Object<'js> = ctx.globals().get("Object")?;
     object_constructor.get("freeze")
+}
+
+/// Returns the bootstrap-captured `Reflect.apply` intrinsic function.
+///
+/// Captured once during context bootstrap, before any guest code
+/// runs, so a guest replacement of `Reflect.apply` (or
+/// `globalThis.Reflect`) can never intercept platform-gate
+/// invocations or steal a raw platform function handle (NEW-1).
+/// Fails closed when no bootstrap state is installed.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
+        feature = "vael-freebsd",
+        feature = "vael-linux",
+        feature = "vael-os-facades",
+        feature = "vael-unix",
+        feature = "vael-win32",
+        feature = "vael-win32-pe"
+    )
+))]
+pub(super) fn captured_reflect_apply<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    if let Some(state) = ctx.userdata::<VaelState>() {
+        return state.reflect_apply.clone().restore(ctx);
+    }
+    Err(rquickjs::Error::Unknown)
 }
 
 /// Returns the bootstrap-captured `JSON.parse` intrinsic function.

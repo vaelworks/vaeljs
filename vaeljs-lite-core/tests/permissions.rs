@@ -293,7 +293,10 @@ fn env_and_fs_enforcement_paired_with_revoke() {
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
         .replace("__CHECKED_FS_OK__", checked_fs_ok());
-    run_scoped(&source, &tree_flags(&root), &root);
+    let mut flags = tree_flags(&root);
+    // The acceptance script ends with a console.log pass marker.
+    flags.push("--allow-sys=stdout,stderr".to_owned());
+    run_scoped(&source, &flags, &root);
     // Denied writes must never have created, truncated, or mutated files.
     assert!(
         !root.join("secret/new.txt").exists(),
@@ -758,6 +761,8 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
     std::fs::write(root.join("in/baseline.sql"), "SELECT 1;\n").unwrap();
     std::fs::write(root.join("secret/b.txt"), "top\n").unwrap();
     let flags = vec![
+        // The acceptance script ends with a console.log pass marker.
+        "--allow-sys=stdout,stderr".to_owned(),
         "--allow-env=read@key:OSTYPE".to_owned(),
         "--deny-env=read@key:OS".to_owned(),
         "--allow-env=write@key:OS".to_owned(),

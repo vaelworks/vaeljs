@@ -1869,6 +1869,41 @@ pub(crate) fn ffi_authorizer_from_snapshot(
     Some(Arc::new(EngineFfiAuthorizer { snap: snap.clone() }))
 }
 
+/// Checks one `sys:host` effect (`op:<specifier>#<export>`) against a snapshot.
+pub(crate) fn check_sys_host_snapshot(
+    snap: &PermSnapshot,
+    specifier: &str,
+    export: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let event = event(
+        origin,
+        operation,
+        PermissionDetail::Sys {
+            verb: SysVerb::Host,
+            resource: "host".to_owned(),
+            action: export.to_owned(),
+            module: Some(specifier.to_owned()),
+            export_name: Some(export.to_owned()),
+        },
+    );
+    snap.engine.evaluate(&event)
+}
+
+/// Checks one `sys:vm` effect on resource `context` or `eval` against a snapshot.
+pub(crate) fn check_sys_vm_snapshot(
+    snap: &PermSnapshot,
+    resource: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    check_sys_snapshot(snap, SysVerb::Vm, resource, operation, origin, operation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

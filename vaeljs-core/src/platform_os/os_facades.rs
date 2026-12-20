@@ -198,7 +198,10 @@ impl ToV8Payload for ServiceInfo {
 // ---------- vael:os/keyring ----------
 
 #[op2(fast)]
-fn op_vael_os_keyring_is_available() -> bool {
+fn op_vael_os_keyring_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:os/keyring", "isAvailable").is_err() {
+        return false;
+    }
     keyring::is_available()
 }
 
@@ -209,9 +212,18 @@ fn op_vael_os_keyring_is_available() -> bool {
 /// `.constructor` or `.buffer`.
 #[op2]
 fn op_vael_os_keyring_wipe_secret(
+    state: &mut OpState,
     scope: &mut v8::PinScope<'_, '_>,
     val: v8::Local<'_, v8::Value>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "wipeSecret")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match crate::secret_wipe::wipe_uint8_array(scope, val) {
         Ok(()) => JsOutcome(Ok(())),
         Err(message) => JsOutcome(Err(BindingError::Type(message))),
@@ -220,6 +232,16 @@ fn op_vael_os_keyring_wipe_secret(
 
 #[op2]
 async fn op_vael_os_keyring_is_available_async(state: Rc<RefCell<OpState>>) -> JsOutcome<bool> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "isAvailableAsync",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     run_blocking(state, KeyringErrorCode::System.as_str(), || {
         Ok::<bool, vaeljs_std::os_facades::keyring::KeyringError>(keyring::is_available())
     })
@@ -228,10 +250,19 @@ async fn op_vael_os_keyring_is_available_async(state: Rc<RefCell<OpState>>) -> J
 
 #[op2]
 fn op_vael_os_keyring_get_secret_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<Vec<u8>>>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "getSecretSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -257,6 +288,16 @@ async fn op_vael_os_keyring_get_secret(
     #[scoped] account: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<Vec<u8>>>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "getSecret",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -280,10 +321,19 @@ async fn op_vael_os_keyring_get_secret(
 
 #[op2]
 fn op_vael_os_keyring_get_secret_string_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<String>>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "getSecretStringSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -309,6 +359,16 @@ async fn op_vael_os_keyring_get_secret_string(
     #[scoped] account: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Option<Zeroizing<String>>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "getSecretString",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -332,11 +392,20 @@ async fn op_vael_os_keyring_get_secret_string(
 
 #[op2]
 fn op_vael_os_keyring_save_secret_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
     #[scoped] secret: JsInput<SecretBytesArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "saveSecretSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -367,6 +436,16 @@ async fn op_vael_os_keyring_save_secret(
     #[scoped] secret: JsInput<SecretBytesArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<()> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "saveSecret",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -394,10 +473,19 @@ async fn op_vael_os_keyring_save_secret(
 
 #[op2]
 fn op_vael_os_keyring_remove_secret_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] account: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<bool> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "removeSecretSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -423,6 +511,16 @@ async fn op_vael_os_keyring_remove_secret(
     #[scoped] account: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<bool> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "removeSecret",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -446,9 +544,18 @@ async fn op_vael_os_keyring_remove_secret(
 
 #[op2]
 fn op_vael_os_keyring_list_secrets_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<OptStrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Vec<KeyringEntry>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "listSecretsSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(OptStrArg(s)) => s,
@@ -469,6 +576,16 @@ async fn op_vael_os_keyring_list_secrets(
     #[scoped] service: JsInput<OptStrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Vec<KeyringEntry>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "listSecrets",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(OptStrArg(s)) => s,
@@ -488,9 +605,18 @@ async fn op_vael_os_keyring_list_secrets(
 
 #[op2]
 fn op_vael_os_keyring_list_accounts_sync(
+    state: &mut OpState,
     #[scoped] service: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/keyring", "listAccountsSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -511,6 +637,16 @@ async fn op_vael_os_keyring_list_accounts(
     #[scoped] service: JsInput<StrArg>,
     #[scoped] options: JsInput<KeyringOptsArg>,
 ) -> JsOutcome<Vec<String>> {
+    if let Err(gate_err) = crate::platform_os::gate_platform_op(
+        &mut state.borrow_mut(),
+        "vael:os/keyring",
+        "listAccounts",
+    ) {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let svc = match service.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(StrArg(s)) => s,
@@ -531,14 +667,26 @@ async fn op_vael_os_keyring_list_accounts(
 // ---------- vael:os/service ----------
 
 #[op2(fast)]
-fn op_vael_os_service_is_available() -> bool {
+fn op_vael_os_service_is_available(state: &mut OpState) -> bool {
+    if crate::platform_os::gate_platform_op(state, "vael:os/service", "isAvailable").is_err() {
+        return false;
+    }
     service::is_available()
 }
 
 #[op2]
 fn op_vael_os_service_list_sync(
+    state: &mut OpState,
     #[scoped] scope: JsInput<OptServiceScopeArg>,
 ) -> JsOutcome<Vec<ServiceInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/service", "listSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match scope.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(OptServiceScopeArg(r)) => match r {
@@ -553,6 +701,14 @@ async fn op_vael_os_service_list(
     state: Rc<RefCell<OpState>>,
     #[scoped] scope: JsInput<OptServiceScopeArg>,
 ) -> JsOutcome<Vec<ServiceInfo>> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:os/service", "list")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     match scope.into_result() {
         Err(e) => JsOutcome(Err(e)),
         Ok(OptServiceScopeArg(r)) => match r {
@@ -569,9 +725,18 @@ async fn op_vael_os_service_list(
 
 #[op2]
 fn op_vael_os_service_status_sync(
+    state: &mut OpState,
     #[scoped] scope: JsInput<ServiceScopeArg>,
     #[scoped] name: JsInput<StrArg>,
 ) -> JsOutcome<ServiceInfo> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(state, "vael:os/service", "statusSync")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let sc = match scope.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(ServiceScopeArg(r)) => match r {
@@ -592,6 +757,14 @@ async fn op_vael_os_service_status(
     #[scoped] scope: JsInput<ServiceScopeArg>,
     #[scoped] name: JsInput<StrArg>,
 ) -> JsOutcome<ServiceInfo> {
+    if let Err(gate_err) =
+        crate::platform_os::gate_platform_op(&mut state.borrow_mut(), "vael:os/service", "status")
+    {
+        return JsOutcome(Err(crate::platform_os::BindingError::coded(
+            "VAEL_PERMISSION_DENIED",
+            format!("Permission denied: {}", gate_err.0),
+        )));
+    }
     let sc = match scope.into_result() {
         Err(e) => return JsOutcome(Err(e)),
         Ok(ServiceScopeArg(r)) => match r {

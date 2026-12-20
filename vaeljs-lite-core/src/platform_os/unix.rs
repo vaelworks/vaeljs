@@ -398,6 +398,28 @@ pub(crate) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     "mask is out of range",
                 )? as u32),
             };
+            if mask.is_some() {
+                // Mutation requires `sys:control@resource:umask` at
+                // the Rust boundary (the 0-argument query is gated as
+                // `sys:read@resource:user` by the wrapper).
+                let snap = crate::perm_state::snapshot(&ctx);
+                crate::perm_state::check_sys_snapshot(
+                    &snap,
+                    vaeljs_module_policy::permissions::SysVerb::Control,
+                    "umask",
+                    "umask",
+                    "vael:unix/user",
+                    "umask",
+                )
+                .map_err(|d| {
+                    crate::native::throw_coded_error(
+                        &ctx,
+                        Some("PermissionDenied"),
+                        "VAEL_PERMISSION_DENIED",
+                        &format!("Permission denied: {}", d.verb.name()),
+                    )
+                })?;
+            }
             let is_worker = ctx
                 .userdata::<crate::vael::VaelState>()
                 .ok_or(rquickjs::Error::Unknown)?

@@ -378,6 +378,31 @@ pub(super) fn host_print(
         .0
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
+    // Checked mode gates console writes on `sys:stdout`/`sys:stderr`.
+    {
+        let snap = crate::perm_state::snapshot(ctx);
+        let (verb, action) = if is_error {
+            (vaeljs_module_policy::permissions::SysVerb::Stderr, "stderr")
+        } else {
+            (vaeljs_module_policy::permissions::SysVerb::Stdout, "stdout")
+        };
+        crate::perm_state::check_sys_snapshot(
+            &snap,
+            verb,
+            "stdio",
+            action,
+            "vael:console",
+            "console",
+        )
+        .map_err(|d| {
+            crate::native::throw_coded_error(
+                ctx,
+                Some("PermissionDenied"),
+                "VAEL_PERMISSION_DENIED",
+                &format!("Permission denied: {}", d.verb.name()),
+            )
+        })?;
+    }
     if is_error {
         if let Some(err_sink) = stderr_sink {
             write_stdout_text(Some(err_sink), &text);
@@ -3335,13 +3360,19 @@ impl Runtime {
                 continue;
             }
             let spec = entry.specifier.as_str();
-            let evaluated = self.declare_and_eval(
-                spec,
-                spec,
-                entry.wrapper_source.as_str(),
-                None,
-                defer_namespace,
-            )?;
+            // Filter denied constants at preload (same as loader-served
+            // imports): the preloaded namespace must not leak them.
+            // Fail closed: a custom wrapper that cannot be stripped
+            // safely is not preloaded into the snapshot at all; the
+            // loader path throws VAEL_PERMISSION_DENIED on import.
+            let filtered = match self
+                .ctx()
+                .with(|ctx| crate::loader::host_wrapper_source(&ctx, entry))
+            {
+                Ok(filtered) => filtered,
+                Err(_) => continue,
+            };
+            let evaluated = self.declare_and_eval(spec, spec, filtered, None, defer_namespace)?;
             let _ = self.drive_promise_root_sync(
                 spec,
                 evaluated.promise,

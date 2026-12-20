@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use deno_core::{FromV8, OpState, ToV8, v8};
+use deno_core::{FromV8, OpState, ToV8, op2, v8};
 use deno_error::JsErrorBox;
 
 #[cfg(feature = "vael-darwin")]
@@ -1280,7 +1280,9 @@ pub(crate) fn zeroizing_bytes_to_v8<'s>(
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
     feature = "vael-freebsd",
-    feature = "vael-os-facades"
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "vael-win32-pe"
 ))]
 pub(crate) fn own_descriptor_bool(
     scope: &v8::PinScope<'_, '_>,
@@ -1305,7 +1307,9 @@ pub(crate) fn own_descriptor_bool(
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
     feature = "vael-freebsd",
-    feature = "vael-os-facades"
+    feature = "vael-os-facades",
+    feature = "vael-win32",
+    feature = "vael-win32-pe"
 ))]
 pub(crate) fn own_descriptor_field<'s>(
     scope: &v8::PinScope<'s, '_>,
@@ -1742,6 +1746,329 @@ pub(crate) fn read_uint8_array(
 ) -> Result<Vec<u8>, BindingError> {
     read_uint8_array_with_code(scope, val, type_msg, max_bytes, "VAEL_LIMIT_EXCEEDED")
 }
+
+/// `VAEL_PERMISSION_DENIED` error for the platform gate ops.
+#[derive(Debug)]
+pub(crate) struct SysGateError(pub(crate) &'static str);
+
+impl std::fmt::Display for SysGateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Permission denied: {}", self.0)
+    }
+}
+
+impl std::error::Error for SysGateError {}
+
+impl deno_error::JsErrorClass for SysGateError {
+    fn get_class(&self) -> std::borrow::Cow<'static, str> {
+        // `Error` (not a custom class name): fast ops cannot
+        // materialize unregistered error classes in JS (they would
+        // arrive as `undefined`); the `code` property below carries
+        // `VAEL_PERMISSION_DENIED`.
+        std::borrow::Cow::Borrowed("Error")
+    }
+
+    fn get_message(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(self.to_string())
+    }
+
+    fn get_additional_properties(
+        &self,
+    ) -> Box<dyn Iterator<Item = (std::borrow::Cow<'static, str>, deno_error::PropertyValue)>> {
+        Box::new(std::iter::once((
+            std::borrow::Cow::Borrowed("code"),
+            deno_error::PropertyValue::String(std::borrow::Cow::Borrowed("VAEL_PERMISSION_DENIED")),
+        )))
+    }
+
+    fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+}
+
+/// `sys` classification for one platform export, mirroring the
+/// JS-side `platformGateRun` table in `builtins/vael.js` (substring
+/// matching on the public export name). Filesystem-only specs
+/// (`vael:darwin/plist`, `vael:win32/pe`, `vael:win32/shortcut`)
+/// have no `sys` checks here: their path gates already live in Rust
+/// at the op boundary. `vael:unix/user.umask` is arg-dependent
+/// (read vs control) and stays gated inside its own op.
+#[allow(dead_code)] // unused in builds without platform callers
+fn platform_sys_checks(
+    specifier: &str,
+    name: &str,
+) -> Vec<(vaeljs_module_policy::permissions::SysVerb, &'static str)> {
+    use vaeljs_module_policy::permissions::SysVerb;
+    let read = |resource| vec![(SysVerb::Read, resource)];
+    let write = |resource| vec![(SysVerb::Write, resource)];
+    let control = |resource| vec![(SysVerb::Control, resource)];
+    let inc = |needle: &str| name.contains(needle);
+    match specifier {
+        "vael:darwin/plist" | "vael:win32/pe" | "vael:win32/shortcut" => Vec::new(),
+        "vael:unix/user" => {
+            if name == "umask" {
+                Vec::new()
+            } else {
+                read("user")
+            }
+        }
+        "vael:win32/accounts" => {
+            if inc("create")
+                || inc("update")
+                || inc("delete")
+                || inc("addGroupMember")
+                || inc("removeGroupMember")
+            {
+                control("accounts")
+            } else {
+                read("accounts")
+            }
+        }
+        "vael:linux/mounts" => read("mounts"),
+        "vael:unix/rlimit" => {
+            if name.starts_with("get") {
+                read("limits")
+            } else {
+                control("limits")
+            }
+        }
+        "vael:unix/signals" => {
+            if inc("kill")
+                || inc("send")
+                || inc("on")
+                || inc("once")
+                || inc("wait")
+                || inc("raise")
+                || inc("subscribe")
+            {
+                control("signals")
+            } else {
+                read("signals")
+            }
+        }
+        "vael:os/keyring"
+        | "vael:linux/keyring"
+        | "vael:linux/libsecret"
+        | "vael:darwin/keychain"
+        | "vael:win32/cred" => {
+            if inc("wipeSecret") {
+                Vec::new()
+            } else if inc("save")
+                || inc("set")
+                || inc("store")
+                || inc("create")
+                || inc("update")
+                || inc("remove")
+                || inc("delete")
+            {
+                write("keyring")
+            } else if inc("wipe") {
+                control("keyring")
+            } else {
+                read("keyring")
+            }
+        }
+        "vael:os/service"
+        | "vael:linux/systemd"
+        | "vael:darwin/launchd"
+        | "vael:freebsd/rc"
+        | "vael:win32/service" => {
+            if inc("list")
+                || inc("status")
+                || inc("get")
+                || inc("isAvailable")
+                || inc("isActive")
+                || inc("isEnabled")
+            {
+                read("service")
+            } else {
+                control("service")
+            }
+        }
+        "vael:freebsd/jails" => {
+            if inc("list") || inc("get") || inc("isAvailable") {
+                read("jails")
+            } else {
+                control("jails")
+            }
+        }
+        "vael:win32/scheduler" => {
+            if inc("list") || inc("get") {
+                read("scheduler")
+            } else {
+                control("scheduler")
+            }
+        }
+        "vael:win32/registry" | "vael:win32/env" => {
+            if inc("get") || inc("list") || inc("read") {
+                read("registry")
+            } else {
+                write("registry")
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Rust-boundary permission gate for one raw platform op: runs the
+/// same `sys` classification as the JS wrapper gate
+/// (`op_vael_sys_gate`) at op entry, so even a caller that reaches
+/// the raw op without the JS facade is gated (defense in depth,
+/// F-02). The sealed unrestricted fast path returns immediately
+/// with no event construction.
+#[allow(dead_code)] // unused in builds without platform callers
+pub(crate) fn gate_platform_op(
+    state: &mut OpState,
+    specifier: &str,
+    export_name: &str,
+) -> Result<(), SysGateError> {
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(gate) if gate.is_unrestricted_fast_path() => return Ok(()),
+        _ => {}
+    }
+    for (verb, resource) in platform_sys_checks(specifier, export_name) {
+        crate::perm_state::check_sys_for_state(
+            state,
+            verb,
+            resource,
+            export_name,
+            specifier,
+            export_name,
+        )
+        .map_err(|denied| SysGateError(denied.verb.name()))?;
+    }
+    Ok(())
+}
+
+/// Permission gate op for platform module facades (`vael:unix/*`,
+/// `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`, `vael:os/keyring`,
+/// `vael:os/service`, `vael:win32/*`): the JS factory wrapper invokes
+/// this Rust check before every platform function, so the decision is
+/// made in Rust at invocation time (revocation included) and denied
+/// calls never reach the underlying op. Fast path returns `true`
+/// with no event construction beyond the engine's own sealed check.
+#[op2(fast)]
+fn op_vael_sys_gate(
+    state: &mut OpState,
+    #[string] verb: &str,
+    #[string] resource: &str,
+) -> Result<bool, JsErrorBox> {
+    let verb = match verb {
+        "read" => vaeljs_module_policy::permissions::SysVerb::Read,
+        "write" => vaeljs_module_policy::permissions::SysVerb::Write,
+        "control" => vaeljs_module_policy::permissions::SysVerb::Control,
+        _ => {
+            return Err(JsErrorBox::from_err(SysGateError("sys:read")));
+        }
+    };
+    crate::perm_state::check_sys_for_state(state, verb, resource, resource, "platform", "gate")
+        .map_err(|denied| JsErrorBox::from_err(SysGateError(denied.verb.name())))?;
+    Ok(true)
+}
+
+/// Canonical signal spelling for `run:kill` authorization when the
+/// guest supplied a numeric signal (JS forwards its decimal string).
+fn platform_signal_check_name(signal: i32) -> String {
+    let name = match signal {
+        0 => return "0".to_owned(),
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        16 => "SIGSTKFLT",
+        17 => "SIGCHLD",
+        18 => "SIGCONT",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => "SIGURG",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => "SIGIO",
+        30 => "SIGPWR",
+        31 => "SIGSYS",
+        _ => return signal.to_string(),
+    };
+    name.to_owned()
+}
+
+/// `run:kill` gate op for platform signal sends.
+#[op2(fast)]
+fn op_vael_sys_gate_kill(
+    state: &mut OpState,
+    #[smi] pid: i32,
+    #[string] signal: &str,
+) -> Result<bool, JsErrorBox> {
+    if let Some((engine, _cwd)) = crate::perm_state::checked_engine_for_state(state) {
+        let pid_u32 = u32::try_from(pid).unwrap_or(0);
+        let canonical;
+        let signal = match signal.parse::<i32>() {
+            Ok(n) => {
+                canonical = platform_signal_check_name(n);
+                canonical.as_str()
+            }
+            Err(_) => signal,
+        };
+        crate::perm_state::check_run_kill(&engine, pid_u32, Some(signal), "platform", "gate")
+            .map_err(|denied| JsErrorBox::from_err(SysGateError(denied.verb.name())))?;
+    }
+    Ok(true)
+}
+
+/// `fs:read`/`fs:write` gate op on one host path for platform helpers
+/// that operate on a guest-selected file (shortcut/PE helpers).
+#[op2(fast)]
+fn op_vael_sys_gate_fs(
+    state: &mut OpState,
+    #[string] verb: &str,
+    #[string] path: &str,
+) -> Result<bool, JsErrorBox> {
+    let verb = match verb {
+        "read" => vaeljs_module_policy::permissions::FsVerb::Read,
+        "write" => vaeljs_module_policy::permissions::FsVerb::Write,
+        _ => {
+            return Err(JsErrorBox::from_err(SysGateError("fs:read")));
+        }
+    };
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(true),
+        Some(perm) => {
+            let engine = std::sync::Arc::clone(&perm.engine);
+            crate::perm_state::check_fs_host_checked(
+                &engine,
+                perm.startup_cwd_path(),
+                verb,
+                path,
+                false,
+                "platform",
+                "gate",
+            )
+            .map_err(|denied| JsErrorBox::from_err(SysGateError(denied.verb.name())))?;
+            Ok(true)
+        }
+        None => Err(JsErrorBox::from_err(SysGateError("fs:read"))),
+    }
+}
+
+deno_core::extension!(
+    vaeljs_platform_gate,
+    ops = [op_vael_sys_gate, op_vael_sys_gate_kill, op_vael_sys_gate_fs]
+);
 
 #[cfg(test)]
 mod tests {

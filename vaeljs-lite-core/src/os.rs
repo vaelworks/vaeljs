@@ -321,11 +321,102 @@ fn read_strict_string<'js>(
     Ok(text)
 }
 
+/// Sys gate for `vael:os*` fns (Lite): throws `VAEL_PERMISSION_DENIED`.
+fn os_perm_error(ctx: &Ctx<'_>, verb_name: &str) -> rquickjs::Error {
+    crate::native::throw_coded_error(
+        ctx,
+        None,
+        "VAEL_PERMISSION_DENIED",
+        &format!("Permission denied: {verb_name}"),
+    )
+}
+
+fn os_gate(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::SysVerb,
+    resource: &str,
+    action: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<()> {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::check_sys_snapshot(&snap, verb, resource, action, origin, operation)
+        .map_err(|denied| os_perm_error(ctx, denied.verb.name()))
+}
+
+#[allow(dead_code)]
+const DIR_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PUBLIC",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+];
+
+/// Checked-mode `DirEnv` from the runtime env store (env:read-filtered);
+/// `None` on the fast path.
+fn checked_dir_env(ctx: &Ctx<'_>) -> Option<os_core::DirEnv> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return None;
+    }
+    #[allow(unused_mut)]
+    let mut env = os_core::DirEnv::mock(os_core::DirPlatform::current());
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
+    if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+        for key in DIR_ENV_KEYS {
+            if crate::perm_state::check_env_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                key,
+                "vael:os/dirs",
+                "dirs",
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if let Some(value) = state.env_store.borrow().process_get(key) {
+                env = env.with_var(*key, value);
+            }
+        }
+    }
+    Some(env)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn release_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "release takes no arguments"));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "release",
+        "release",
+        "vael:os/release",
+        "release",
+    )?;
     let info = os_core::release();
     os_release_to_js(&ctx, &info)
 }
@@ -454,6 +545,14 @@ fn parse_lookup_key<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<OwnedLook
 
 #[cfg(not(target_arch = "wasm32"))]
 fn user_current_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "current",
+        "vael:os/user",
+        "current",
+    )?;
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "current takes no arguments"));
     }
@@ -471,6 +570,14 @@ fn user_lookup_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
             "lookup takes exactly one argument",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "lookup",
+        "vael:os/user",
+        "lookup",
+    )?;
     let key_owned = parse_lookup_key(&ctx, &args.0[0])?;
     let key = match &key_owned {
         OwnedLookupKey::Name(name) => os_core::LookupKey::Name(name),
@@ -492,6 +599,14 @@ fn user_lookup_group_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
             "lookupGroup takes exactly one argument",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "lookupGroup",
+        "vael:os/user",
+        "lookupGroup",
+    )?;
     let key_owned = parse_lookup_key(&ctx, &args.0[0])?;
     let key = match &key_owned {
         OwnedLookupKey::Name(name) => os_core::LookupKey::Name(name),
@@ -513,6 +628,14 @@ fn user_groups_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'j
             "groups takes at most one argument",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "groups",
+        "vael:os/user",
+        "groups",
+    )?;
     let username = match args.0.first() {
         Some(v) if !v.is_undefined() => Some(read_strict_string(
             &ctx,
@@ -589,6 +712,14 @@ fn user_current_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
             "currentAsync takes no arguments",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "current",
+        "vael:os/user",
+        "currentAsync",
+    )?;
     user_async(&ctx, os_core::current_user, |ctx, user| {
         Ok(os_user_to_js(ctx, &user)?.into_value())
     })
@@ -602,6 +733,14 @@ fn user_lookup_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
             "lookupAsync takes exactly one argument",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "lookup",
+        "vael:os/user",
+        "lookupAsync",
+    )?;
     let key = parse_lookup_key(&ctx, &args.0[0])?;
     user_async(
         &ctx,
@@ -627,6 +766,14 @@ fn user_lookup_group_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Res
             "lookupGroupAsync takes exactly one argument",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "lookupGroup",
+        "vael:os/user",
+        "lookupGroupAsync",
+    )?;
     let key = parse_lookup_key(&ctx, &args.0[0])?;
     user_async(
         &ctx,
@@ -662,6 +809,14 @@ fn user_groups_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
             64,
         )?)
     };
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "groups",
+        "vael:os/user",
+        "groupsAsync",
+    )?;
     user_async(
         &ctx,
         move || os_core::user_groups(username.as_deref()),
@@ -682,6 +837,14 @@ fn user_groups_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn user_is_elevated_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "user",
+        "isElevated",
+        "vael:os/user",
+        "isElevated",
+    )?;
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "isElevated takes no arguments"));
     }
@@ -844,6 +1007,14 @@ fn register_signal_listener<'js>(
             "vael:os/signals is unavailable in virtual-fs mode",
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "subscribe",
+        "vael:os/signals",
+        "subscribe",
+    )?;
     if let Some(err) = worker_host_denied(&ctx, "workers cannot subscribe to process signals") {
         return Err(err);
     }
@@ -1043,6 +1214,14 @@ fn register_signal_listener<'js>(
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(not(target_arch = "wasm32"))]
 fn signals_raise_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "raise",
+        "vael:os/signals",
+        "raise",
+    )?;
     if let Some(err) = worker_host_denied(&ctx, "workers cannot raise process signals") {
         return Err(err);
     }
@@ -1169,6 +1348,14 @@ fn signals_wait_for_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Val
                 "vael:os/signals is unavailable in virtual-fs mode",
             ));
         }
+        os_gate(
+            ctx,
+            vaeljs_module_policy::permissions::SysVerb::Control,
+            "signals",
+            "subscribe",
+            "vael:os/signals",
+            "waitFor",
+        )?;
         if let Some(err) = worker_host_denied(ctx, "workers cannot wait for process signals") {
             return Err(err);
         }
@@ -1289,11 +1476,42 @@ fn signals_send_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
             ));
         }
     };
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "signals",
+        "send",
+        "vael:os/signals",
+        "send",
+    )?;
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        let sig_name = match &target {
+            os_core::SignalSendTarget::Signal(sig) => sig.as_str().to_owned(),
+            os_core::SignalSendTarget::Number(n) => n.to_string(),
+        };
+        crate::perm_state::check_run_kill_snapshot(
+            &snap,
+            pid,
+            Some(&sig_name),
+            "vael:os/signals",
+            "send",
+        )
+        .map_err(|denied| os_perm_error(&ctx, denied.verb.name()))?;
+    }
     os_core::send_signal(pid, target).map_err(|err| throw_signal_error(&ctx, &err))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sysinfo_hostname_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "hostname",
+        "hostname",
+        "vael:os/sysinfo",
+        "hostname",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1308,6 +1526,14 @@ fn sysinfo_hostname_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Str
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sysinfo_uptime_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<f64> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "uptime",
+        "vael:os/sysinfo",
+        "uptime",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1322,6 +1548,14 @@ fn sysinfo_uptime_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<f64> 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sysinfo_cpus_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "cpus",
+        "vael:os/sysinfo",
+        "cpus",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1351,6 +1585,14 @@ fn sysinfo_cpus_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sysinfo_memory_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "memory",
+        "memory",
+        "vael:os/sysinfo",
+        "memory",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1375,6 +1617,14 @@ fn sysinfo_memory_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sysinfo_disk_usage_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "diskUsage",
+        "vael:os/sysinfo",
+        "diskUsage",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1388,7 +1638,19 @@ fn sysinfo_disk_usage_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<O
         ));
     }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string", 16_384)?;
-    let usage = match os_core::disk_usage(&path) {
+    let checked_path = {
+        let snap = crate::perm_state::snapshot(&ctx);
+        crate::perm_state::check_fs_host_snapshot_checked(
+            &snap,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+            "vael:os/sysinfo",
+            "diskUsage",
+        )
+        .map_err(|denied| os_perm_error(&ctx, denied.verb.name()))?
+    };
+    let usage = match os_core::disk_usage(&checked_path.to_string_lossy()) {
         Ok(u) => u,
         Err(os_core::SysInfoError::InvalidInput(msg)) => {
             return Err(Exception::throw_type(&ctx, msg));
@@ -1408,6 +1670,14 @@ fn sysinfo_disk_usage_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<O
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sysinfo_loadavg_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "cpu",
+        "loadavg",
+        "vael:os/sysinfo",
+        "loadavg",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1435,6 +1705,14 @@ fn sysinfo_network_interfaces_fn<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<Object<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "interfaces",
+        "networkInterfaces",
+        "vael:os/sysinfo",
+        "networkInterfaces",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1547,6 +1825,14 @@ fn throw_proc_error(ctx: &Ctx<'_>, err: &os_core::ProcError) -> rquickjs::Error 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn proc_current_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "current",
+        "vael:os/proc",
+        "current",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1569,6 +1855,14 @@ fn proc_current_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
 
 #[cfg(not(target_arch = "wasm32"))]
 fn proc_list_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "list",
+        "vael:os/proc",
+        "list",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1600,6 +1894,14 @@ fn proc_list_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>
 
 #[cfg(not(target_arch = "wasm32"))]
 fn proc_get_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "get",
+        "vael:os/proc",
+        "get",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1623,6 +1925,14 @@ fn proc_get_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
 
 #[cfg(not(target_arch = "wasm32"))]
 fn proc_find_by_name_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "findByName",
+        "vael:os/proc",
+        "findByName",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1656,6 +1966,14 @@ fn proc_find_by_name_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ar
 
 #[cfg(not(target_arch = "wasm32"))]
 fn proc_is_running_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "process",
+        "isRunning",
+        "vael:os/proc",
+        "isRunning",
+    )?;
     if is_virtual_fs(&ctx) {
         return Err(Exception::throw_message(
             &ctx,
@@ -1684,10 +2002,37 @@ fn zero_arg_opt_dir<'js>(
             &format!("{name} takes no arguments"),
         ));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        name,
+        "vael:os/dirs",
+        name,
+    )?;
     if is_virtual_fs(&ctx) {
         return Ok(Value::new_null(ctx));
     }
-    opt_path_to_js(&ctx, resolver())
+    match checked_dir_env(&ctx) {
+        Some(env) => opt_path_to_js(
+            &ctx,
+            match name {
+                "homeDir" => os_core::home_dir_with(&env),
+                "configDir" => os_core::config_dir_with(&env),
+                "dataDir" => os_core::data_dir_with(&env),
+                "localDataDir" => os_core::local_data_dir_with(&env),
+                "cacheDir" => os_core::cache_dir_with(&env),
+                "stateDir" => os_core::state_dir_with(&env),
+                "runtimeDir" => os_core::runtime_dir_with(&env),
+                "desktopDir" => os_core::desktop_dir_with(&env),
+                "documentsDir" => os_core::documents_dir_with(&env),
+                "downloadsDir" => os_core::downloads_dir_with(&env),
+                "picturesDir" => os_core::pictures_dir_with(&env),
+                _ => resolver(),
+            },
+        ),
+        None => opt_path_to_js(&ctx, resolver()),
+    }
 }
 
 fn temp_dir_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -1702,7 +2047,21 @@ fn temp_dir_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
         // slot upfront), consistent with `std::env::temp_dir()`.
         return Ok(JsString::from_str(ctx.clone(), "/tmp")?.into_value());
     }
-    opt_path_to_js(&ctx, Some(os_core::temp_dir()))
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "tempDir",
+        "vael:os/dirs",
+        "tempDir",
+    )?;
+    opt_path_to_js(
+        &ctx,
+        Some(match checked_dir_env(&ctx) {
+            Some(env) => os_core::temp_dir_with(&env),
+            None => os_core::temp_dir(),
+        }),
+    )
 }
 
 fn special_folder_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -1738,17 +2097,42 @@ fn special_folder_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
     if is_virtual_fs(&ctx) {
         return Ok(Value::new_null(ctx));
     }
-    opt_path_to_js(&ctx, os_core::special_folder(folder))
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "specialFolder",
+        "vael:os/dirs",
+        "specialFolder",
+    )?;
+    opt_path_to_js(
+        &ctx,
+        match checked_dir_env(&ctx) {
+            Some(env) => os_core::special_folder_with(folder, &env),
+            None => os_core::special_folder(folder),
+        },
+    )
 }
 
 fn xdg_dirs_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "xdgDirs takes no arguments"));
     }
+    os_gate(
+        &ctx,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "dirs",
+        "xdgDirs",
+        "vael:os/dirs",
+        "xdgDirs",
+    )?;
     let dirs = if is_virtual_fs(&ctx) {
         os_core::XdgDirs::default()
     } else {
-        os_core::xdg_dirs()
+        match checked_dir_env(&ctx) {
+            Some(env) => os_core::xdg_dirs_with(&env),
+            None => os_core::xdg_dirs(),
+        }
     };
     let obj = Object::new(ctx.clone())?;
     set_null_proto(&ctx, &obj)?;

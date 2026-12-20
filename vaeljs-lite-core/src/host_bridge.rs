@@ -1378,6 +1378,68 @@ fn settled_promise_from_outcome<'js>(
     Ok(promise.into_value())
 }
 
+/// `sys:host` gate outcome for one host call, evaluated before any
+/// argument unmarshaling (callback transfer) or handler invocation.
+/// Any failure to construct the denial error propagates as `Err`
+/// (fail closed) — it must never collapse into "allowed".
+fn host_perm_denied_error<'js>(
+    ctx: &Ctx<'js>,
+    call_ctx: &HostCallContext,
+) -> Result<Option<Value<'js>>, rquickjs::Error> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if crate::perm_state::check_sys_host_snapshot(
+        &snap,
+        call_ctx.module_specifier(),
+        call_ctx.op_name(),
+        call_ctx.module_specifier(),
+        call_ctx.op_name(),
+    )
+    .is_ok()
+    {
+        return Ok(None);
+    }
+    let err = HostError {
+        name: "PermissionDenied".to_owned(),
+        code: Some("VAEL_PERMISSION_DENIED".to_owned()),
+        message: "Permission denied: sys:host".to_owned(),
+        meta: None,
+    };
+    let ud = ctx.userdata::<HostBridgeUserdata>();
+    match ud {
+        Some(ud) => {
+            let shared = ud.shared.clone();
+            let limits = shared.limits;
+            drop(ud);
+            Ok(Some(host_error_to_js(ctx, &err, &shared, limits)?))
+        }
+        None => Err(crate::native::throw_coded_error(
+            ctx,
+            Some("PermissionDenied"),
+            "VAEL_PERMISSION_DENIED",
+            "Permission denied: sys:host",
+        )),
+    }
+}
+
+/// Whether `sys:host` for one op is currently denied (post-await
+/// re-check before delivering an async host result).
+#[cfg(not(target_arch = "wasm32"))]
+fn host_perm_revoked(ctx: &Ctx<'_>, specifier: &str, op_name: &str) -> bool {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::check_sys_host_snapshot(&snap, specifier, op_name, specifier, op_name)
+        .is_err()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_permission_host_error() -> HostError {
+    HostError {
+        name: "PermissionDenied".to_owned(),
+        code: Some("VAEL_PERMISSION_DENIED".to_owned()),
+        message: "Permission denied: sys:host".to_owned(),
+        meta: None,
+    }
+}
+
 fn call_sync<'js>(
     ctx: Ctx<'js>,
     module_id: u32,
@@ -1397,6 +1459,9 @@ fn call_sync<'js>(
         }
     };
 
+    if let Some(err_val) = host_perm_denied_error(&ctx, &call_ctx)? {
+        return Err(ctx.throw(err_val));
+    }
     let args_val = args_val
         .0
         .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
@@ -1441,6 +1506,9 @@ fn call_async<'js>(
         }
     };
 
+    if let Some(err_val) = host_perm_denied_error(&ctx, &call_ctx)? {
+        return rejected_promise_from_value(&ctx, err_val);
+    }
     let args_val = args_val
         .0
         .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
@@ -1495,8 +1563,13 @@ fn call_async<'js>(
             }
         };
         let completions = reactor.borrow().completions_handle();
+        let (gate_spec, gate_op) = (
+            call_ctx.module_specifier().to_owned(),
+            call_ctx.op_name().to_owned(),
+        );
         let join = handle.spawn(async move {
             let outcome = fut.await;
+            let (gate_spec, gate_op) = (gate_spec, gate_op);
             completions.push_resolve(
                 op_id,
                 Box::new(move |ctx| {
@@ -1506,6 +1579,11 @@ fn call_async<'js>(
                     let shared = ud.shared.clone();
                     let limits = ud.limits;
                     drop(ud);
+                    let outcome = if host_perm_revoked(ctx, &gate_spec, &gate_op) {
+                        Err(host_permission_host_error())
+                    } else {
+                        outcome
+                    };
                     outcome_to_js(ctx, outcome, &shared, limits)
                 }),
             );
@@ -1539,8 +1617,13 @@ fn call_async<'js>(
             crate::reactor::CancelHandle::Flag(Arc::clone(&cancel)),
         );
         let completions = reactor.borrow().completions_handle();
+        let (gate_spec, gate_op) = (
+            call_ctx.module_specifier().to_owned(),
+            call_ctx.op_name().to_owned(),
+        );
         let spawn_res = reactor.borrow_mut().spawn_worker(Box::new(move || {
             if let Ok(outcome) = crate::reactor::block_on_cancellable(fut, &cancel, None) {
+                let (gate_spec, gate_op) = (gate_spec, gate_op);
                 completions.push_resolve(
                     op_id,
                     Box::new(move |ctx| {
@@ -1550,6 +1633,11 @@ fn call_async<'js>(
                         let shared = ud.shared.clone();
                         let limits = ud.limits;
                         drop(ud);
+                        let outcome = if host_perm_revoked(ctx, &gate_spec, &gate_op) {
+                            Err(host_permission_host_error())
+                        } else {
+                            outcome
+                        };
                         outcome_to_js(ctx, outcome, &shared, limits)
                     }),
                 );

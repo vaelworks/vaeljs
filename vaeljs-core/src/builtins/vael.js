@@ -3432,7 +3432,18 @@
     function hydrateOsJson(text) {
         if (text === "null") return null;
         if (textStarts(text, "err:")) {
-            throw new makeError(textSlice(text, 4));
+            const errText = textSlice(text, 4);
+            const err = new makeError(errText);
+            if (textStarts(errText, "VAEL_PERMISSION_DENIED")) {
+                defineProperty(err, "code", {
+                    __proto__: null,
+                    value: "VAEL_PERMISSION_DENIED",
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+            }
+            throw err;
         }
         const raw = jsonParse(textStarts(text, "ok:") ? textSlice(text, 3) : text);
         return hydrateOsValue(raw);
@@ -4811,8 +4822,183 @@
         typeof vaelOps.op_vael_redis_take_error_symbol === "function"
             ? vaelOps.op_vael_redis_take_error_symbol()
             : undefined;
+    // Platform-module permission wrapper: every function export of a
+    // platform OS module is wrapped so the Rust gate ops decide
+    // (`sys:read`/`write`/`control`, `run:kill`, `fs:read`/`write`)
+    // at invocation time, before the original function runs.
+    // Pure in-memory codecs (`vael:darwin/plist`, PE parsing) are
+    // exempt. Denials throw `VAEL_PERMISSION_DENIED` from Rust.
+    const opSysGate = osOps.op_vael_sys_gate;
+    const opSysGateKill = osOps.op_vael_sys_gate_kill;
+    const opSysGateFs = osOps.op_vael_sys_gate_fs;
+    // Bootstrap-captured primordials: the wrapped raw functions are
+    // invoked exclusively through the captured `Reflect.apply`, never
+    // via mutable `Function.prototype.apply` or `.constructor` reads.
+    const ReflectApply = primReflectApply;
+    const platformObjectToString = primObjectToString;
+    function platformGateRun(spec, name, args) {
+        const P = vaelPrimordials;
+        const inc = (s) => P.stringIncludes(name, s);
+        const hasGate = typeof opSysGate === "function";
+        const gateDenied = (verbName) => {
+            const err = new makeError("Permission denied: " + verbName);
+            defineProperty(err, "name", {
+                __proto__: null, value: "PermissionDenied",
+                writable: true, enumerable: true, configurable: true,
+            });
+            defineProperty(err, "code", {
+                __proto__: null, value: "VAEL_PERMISSION_DENIED",
+                writable: true, enumerable: true, configurable: true,
+            });
+            throw err;
+        };
+        const sys = (verb, resource) => {
+            // Fail closed when the Rust gate extension is absent.
+            if (!hasGate) gateDenied("sys:" + verb);
+            opSysGate(verb, resource);
+        };
+        const fsGate = (verb, path) => {
+            if (typeof path !== "string") return;
+            if (typeof opSysGateFs !== "function") gateDenied("fs:" + verb);
+            opSysGateFs(verb, path);
+        };
+        if (spec === "vael:darwin/plist") {
+            // Pure in-memory codecs stay exempt; host file operations
+            // are gated here and again at the Rust op boundary.
+            if (inc("readFile")) { fsGate("read", args[0]); return; }
+            if (inc("write")) { fsGate("write", args[0]); return; }
+            return;
+        }
+        if (spec === "vael:win32/pe") {
+            if (inc("parse")) return;
+            fsGate("read", args[0]);
+            return;
+        }
+        if (spec === "vael:win32/shortcut") {
+            const shortcutPath = typeof args[0] === "string"
+                ? args[0]
+                : (args[0] !== null && typeof args[0] === "object" ? args[0].lnkPath : undefined);
+            fsGate(inc("read") || inc("get") ? "read" : "write", shortcutPath);
+            return;
+        }
+        if (spec === "vael:unix/user") {
+            if (name === "umask" && args[0] !== undefined) { sys("control", "umask"); return; }
+            sys("read", "user");
+            return;
+        }
+        if (spec === "vael:win32/accounts") {
+            if (
+                inc("create") || inc("update") || inc("delete") ||
+                inc("addGroupMember") || inc("removeGroupMember")
+            ) {
+                sys("control", "accounts");
+            } else {
+                sys("read", "accounts");
+            }
+            return;
+        }
+        if (spec === "vael:linux/mounts") { sys("read", "mounts"); return; }
+        if (spec === "vael:unix/rlimit") {
+            sys(P.stringStartsWith(name, "get") ? "read" : "control", "limits");
+            return;
+        }
+        if (spec === "vael:unix/signals") {
+            if (inc("kill") || inc("send")) {
+                sys("control", "signals");
+                if (typeof opSysGateKill === "function" && typeof args[0] === "number") {
+                    const sigArg = typeof args[1] === "number"
+                        ? String(args[1])
+                        : (typeof args[1] === "string" ? args[1] : "SIGTERM");
+                    opSysGateKill(args[0], sigArg);
+                }
+                return;
+            }
+            if (inc("on") || inc("once") || inc("wait") || inc("raise") || inc("subscribe")) {
+                sys("control", "signals");
+                return;
+            }
+            sys("read", "signals");
+            return;
+        }
+        if (
+            spec === "vael:os/keyring" || spec === "vael:linux/keyring" ||
+            spec === "vael:linux/libsecret" || spec === "vael:darwin/keychain" ||
+            spec === "vael:win32/cred"
+        ) {
+            if (inc("wipeSecret")) {
+                // In-memory secret cleanup: always allowed so buffers
+                // can be wiped after revocation.
+                return;
+            }
+            if (inc("save") || inc("set") || inc("store") || inc("create") || inc("update") || inc("remove") || inc("delete")) {
+                sys("write", "keyring");
+            } else if (inc("wipe")) {
+                sys("control", "keyring");
+            } else {
+                sys("read", "keyring");
+            }
+            return;
+        }
+        if (
+            spec === "vael:os/service" || spec === "vael:linux/systemd" ||
+            spec === "vael:darwin/launchd" || spec === "vael:freebsd/rc" ||
+            spec === "vael:win32/service"
+        ) {
+            if (inc("list") || inc("status") || inc("get") || inc("isAvailable") || inc("isActive") || inc("isEnabled")) {
+                sys("read", "service");
+            } else {
+                sys("control", "service");
+            }
+            return;
+        }
+        if (spec === "vael:freebsd/jails") {
+            if (inc("list") || inc("get") || inc("isAvailable")) sys("read", "jails");
+            else sys("control", "jails");
+            return;
+        }
+        if (spec === "vael:win32/scheduler") {
+            if (inc("list") || inc("get")) sys("read", "scheduler");
+            else sys("control", "scheduler");
+            return;
+        }
+        if (spec === "vael:win32/registry" || spec === "vael:win32/env") {
+            if (inc("get") || inc("list") || inc("read")) sys("read", "registry");
+            else sys("write", "registry");
+            return;
+        }
+    }
+    function gatePlatform(spec, obj) {
+        if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return obj;
+        const out = objectCreate(null);
+        const keys = vaelObjectKeys(obj);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            const val = obj[key];
+            if (typeof val !== "function") {
+                defineProperty(out, key, { __proto__: null, value: val, writable: true, enumerable: true, configurable: true });
+                continue;
+            }
+            const isAsync = platformObjectToString(val) === "[object AsyncFunction]";
+            let wrapped;
+            if (isAsync) {
+                wrapped = async function gatedAsync(...args) {
+                    platformGateRun(spec, key, args);
+                    return ReflectApply(val, this, args);
+                };
+            } else {
+                wrapped = function gated(...args) {
+                    platformGateRun(spec, key, args);
+                    return ReflectApply(val, this, args);
+                };
+            }
+            defineProperty(out, key, { __proto__: null, value: wrapped, writable: true, enumerable: true, configurable: true });
+        }
+        return freeze(out);
+    }
+
     const vaelEnv = freeze({
         __proto__: null,
+        gatePlatform,
         intrinsics: vaelIntrinsics,
         fetchInstrumentation: vaelFetchInstrumentationSlot,
         primordials: vaelPrimordials,
@@ -5129,7 +5315,26 @@
             }
             mapDelete(lazyBuilders, specifier);
             mapDelete(lazyMemberGroups, specifier);
-            mapSet(modules, specifier, freeze({ ...namespace }));
+            // Filter denied constant exports out of the eager snapshot
+            // (`sys:host@op:<specifier>#<export>`); callable exports
+            // stay but are re-gated in Rust at invocation time.
+            const exportAllowed = Deno.core.ops.op_vael_host_export_allowed;
+            const snapshot = {};
+            const nsKeys = Object.keys(namespace);
+            for (let i = 0; i < nsKeys.length; i++) {
+                const k = nsKeys[i];
+                const v = namespace[k];
+                if (typeof v !== "function" && typeof exportAllowed === "function") {
+                    let allowed = false;
+                    try { allowed = exportAllowed(specifier, k) === true; } catch { allowed = false; }
+                    if (!allowed) continue;
+                }
+                snapshot[k] = v;
+            }
+            // A module whose exports are all denied stays out of the
+            // registry (and therefore out of `getBuiltInModulesList()`).
+            if (vaelObjectKeys(snapshot).length === 0) return;
+            mapSet(modules, specifier, freeze(snapshot));
             rebuildBuiltInList();
         },
         writable: false,

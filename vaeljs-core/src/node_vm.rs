@@ -320,6 +320,21 @@ fn vm_error(scope: &mut v8::PinScope<'_, '_>, code: &str, message: &str) {
     scope.throw_exception(exception);
 }
 
+/// Permission gate for every VM effect (`sys:vm` on `eval`): throws
+/// `ERR_ACCESS_DENIED` in checked mode when denied. Returns `true`
+/// when the caller must abort (the exception is already thrown).
+fn vm_perm_denied(scope: &mut v8::PinScope<'_, '_>, operation: &str) -> bool {
+    let op_state = JsRuntime::op_state_from(scope);
+    let result = crate::perm_state::check_sys_vm_for_scope(&op_state.borrow(), operation);
+    match result {
+        Ok(()) => false,
+        Err(()) => {
+            vm_error(scope, "ERR_ACCESS_DENIED", "Permission denied: sys:vm");
+            true
+        }
+    }
+}
+
 fn valid_size(scope: &mut v8::PinScope<'_, '_>, text: v8::Local<v8::String>, max: usize) -> bool {
     if text.length() <= max && text.utf8_length(scope) <= max {
         true
@@ -456,6 +471,9 @@ pub(crate) fn op_node_vm_check<'s>(
     filename: v8::Local<'s, v8::String>,
     options: v8::Local<'s, v8::Array>,
 ) {
+    if vm_perm_denied(scope, "vmCheck") {
+        return;
+    }
     if valid_size(scope, code, MAX_SCRIPT_BYTES) && valid_size(scope, filename, MAX_METADATA_BYTES)
     {
         let state = state(scope);
@@ -494,6 +512,9 @@ pub(crate) fn op_node_vm_run<'s>(
     timeout: u32,
     sigint: bool,
 ) -> Option<v8::Local<'s, v8::Value>> {
+    if vm_perm_denied(scope, "vmRun") {
+        return None;
+    }
     if !target.is_null() {
         vm_error(
             scope,
@@ -621,6 +642,9 @@ pub(crate) fn op_node_vm_call<'s>(
     args: v8::Local<'s, v8::Array>,
     sigint: bool,
 ) -> Option<v8::Local<'s, v8::Value>> {
+    if vm_perm_denied(scope, "vmCall") {
+        return None;
+    }
     let state = state(scope);
     if sigint {
         state.sigint.arm(scope.thread_safe_handle());
@@ -708,6 +732,9 @@ pub(crate) fn op_node_vm_compile_function<'s>(
     params: v8::Local<'s, v8::Array>,
     extensions: v8::Local<'s, v8::Array>,
 ) -> Option<v8::Local<'s, v8::Value>> {
+    if vm_perm_denied(scope, "vmCompileFunction") {
+        return None;
+    }
     if !target.is_null() {
         vm_error(
             scope,

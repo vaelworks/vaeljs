@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use deno_core::{op2, v8};
+use deno_core::{OpState, op2, v8};
 use serde::Serialize;
 
 type Counters = BTreeMap<&'static str, usize>;
@@ -13,7 +13,25 @@ macro_rules! counters {
 
 #[op2]
 #[serde]
-pub(super) fn op_node_v8_heap(isolate: &mut v8::Isolate) -> Counters {
+pub(super) fn op_node_v8_heap(
+    state: &mut OpState,
+    isolate: &mut v8::Isolate,
+) -> Result<Counters, crate::node_compat::NodeOpError> {
+    crate::perm_state::check_sys_for_state(
+        state,
+        vaeljs_module_policy::permissions::SysVerb::Read,
+        "heap",
+        "heap",
+        "node:v8",
+        "v8.getHeapStatistics",
+    )
+    .map_err(|denied| {
+        crate::node_compat::NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            format!("Permission denied: {}", denied.verb.name()),
+        )
+    })?;
     let stats = isolate.get_heap_statistics();
     let mut result = counters!(
         stats,
@@ -32,7 +50,7 @@ pub(super) fn op_node_v8_heap(isolate: &mut v8::Isolate) -> Counters {
         number_of_detached_contexts,
     );
     result.insert("does_zap_garbage", usize::from(stats.does_zap_garbage()));
-    result
+    Ok(result)
 }
 
 #[derive(Serialize)]
