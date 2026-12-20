@@ -16,14 +16,14 @@ use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 /// Writes a module into a fresh temporary directory and runs it.
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -845,7 +845,7 @@ try {
     )
     .expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     block_on_std(runtime.run_file_async(&file)).expect("module assertions");
 }
 
@@ -867,7 +867,7 @@ try {
     )
     .expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let caller = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_time()
@@ -898,7 +898,7 @@ if (mac !== "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") 
     )
     .expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let caller = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("caller runtime");

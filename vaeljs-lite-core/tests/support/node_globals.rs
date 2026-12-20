@@ -138,12 +138,12 @@ fn assert_all_absent(source_prefix: &str) -> String {
 #[test]
 fn default_runtime_does_not_install_node_globals() {
     run(
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
         &assert_default_layer("/* default */"),
     )
     .expect("default runtime");
     run(
-        RuntimeOptions::new().with_node_globals(false),
+        RuntimeOptions::allow_all().with_node_globals(false),
         &assert_default_layer("/* explicit false */"),
     )
     .expect("explicit false");
@@ -152,7 +152,7 @@ fn default_runtime_does_not_install_node_globals() {
 #[test]
 fn node_globals_installs_identity_and_event_abort_primitives() {
     run(
-        RuntimeOptions::new().with_node_globals(true),
+        RuntimeOptions::allow_all().with_node_globals(true),
         &probe_source(),
     )
     .expect("node globals");
@@ -163,8 +163,8 @@ fn abort_signal_timeout_does_not_hang_exit() {
     let start = std::time::Instant::now();
     if cfg!(feature = "timers") {
         for opts in [
-            RuntimeOptions::new(),
-            RuntimeOptions::new().with_node_globals(true),
+            RuntimeOptions::allow_all(),
+            RuntimeOptions::allow_all().with_node_globals(true),
         ] {
             run(
                 opts,
@@ -177,7 +177,7 @@ if (signal.aborted !== false) throw new Error("aborted immediately");
         }
     } else {
         let error = run(
-            RuntimeOptions::new().with_node_globals(true),
+            RuntimeOptions::allow_all().with_node_globals(true),
             r#"
 AbortSignal.timeout(60_000);
 "#,
@@ -195,7 +195,7 @@ AbortSignal.timeout(60_000);
 #[test]
 fn node_globals_without_node_compat_is_a_no_op() {
     run(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(false)
             .with_node_globals(true),
         &assert_all_absent("/* compat off */"),

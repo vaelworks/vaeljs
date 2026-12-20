@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 #[derive(Clone, Debug)]
 struct CapturedRequest {
@@ -195,7 +195,7 @@ fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -1004,12 +1004,12 @@ if (res.bytes().length !== 8 * 1024 * 1024) throw new Error("fresh runtime body 
     let fresh_file = dir.path().join("fresh.js");
     fs::write(&exhaust_file, exhaust_script).expect("write exhaust script");
     fs::write(&fresh_file, fresh_script).expect("write fresh script");
-    let mut runtime1 = Runtime::new().expect("runtime1");
+    let mut runtime1 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime1");
     runtime1
         .run_file(&exhaust_file)
         .expect("runtime1 exhausts its own budget");
     drop(runtime1);
-    let mut runtime2 = Runtime::new().expect("runtime2");
+    let mut runtime2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime2");
     runtime2
         .run_file(&fresh_file)
         .expect("runtime2 gets a fresh independent budget");

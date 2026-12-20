@@ -13,7 +13,7 @@ use neotales_resilience::{
 };
 use neotales_retry::{Delay, RetryPolicy};
 use serde_json::Value;
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn run_js_value(script_body: &str) -> Value {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -50,7 +50,7 @@ writeTextFile({path_literal}, JSON.stringify(__result));
     );
 
     fs::write(&entry_path, js).expect("write oracle.js");
-    let mut runtime = Runtime::new().expect("boot V8 Runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("boot V8 Runtime");
     runtime.run_file(&entry_path).expect("run oracle.js");
     let raw = fs::read_to_string(&report_path).expect("read oracle.json");
     serde_json::from_str(&raw).expect("parse oracle.json")

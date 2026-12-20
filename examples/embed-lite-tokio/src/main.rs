@@ -4,7 +4,7 @@
 //!
 //! Demonstrates:
 //! - Sharing the host's Tokio runtime into QuickJS via
-//!   `RuntimeOptions::new().with_tokio_handle(tokio::runtime::Handle::current())`
+//!   `RuntimeOptions::allow_all().with_tokio_handle(tokio::runtime::Handle::current())`
 //!   (zero second Tokio runtime)
 //! - Async `Runtime` session methods (`load_file_async`,
 //!   `call_function_async`, `release_function`) driven from `#[tokio::main]`
@@ -295,7 +295,10 @@ pub async fn run_example_from_path(tasks_path: &Path) -> Result<RunSummary, Erro
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
 
-    let options = RuntimeOptions::new()
+    // Trusted embedder code only: `allow_all()` is the sealed unrestricted
+    // fast path. Untrusted guests need `RuntimeOptions::new()` plus scoped
+    // `with_permissions(...)` grants instead (EMBEDDING.md §2.5).
+    let options = RuntimeOptions::allow_all()
         .with_tokio_handle(tokio::runtime::Handle::current())
         .with_host_module(build_tasks_module(Arc::clone(&tasks)))
         .with_host_module(build_tools_module(Arc::clone(&installed_tools)))
@@ -490,7 +493,7 @@ mod tests {
     fn zero_tokio_default_vs_tokio_handle_override_behavior() {
         // 1. Overriding a compiled Lite built-in (`vael:os`) without opt-in fails closed.
         let collision = Runtime::with_options(
-            RuntimeOptions::new().with_host_module(HostModule::new("vael:os")),
+            RuntimeOptions::allow_all().with_host_module(HostModule::new("vael:os")),
         )
         .err()
         .expect("overriding built-in vael:os without opt-in must fail");
@@ -505,7 +508,7 @@ mod tests {
         //    registers without an override flag because it is not a Lite built-in.
         let scheduled = Arc::new(Mutex::new(Vec::new()));
         let mut sync_rt = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_host_module(
                     HostModule::new("vael:os")
                         .allow_override_builtin(true)
@@ -558,7 +561,7 @@ mod tests {
 
         let installed = Arc::new(Mutex::new(Vec::new()));
         let mut async_rt = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_tokio_handle(tokio_rt.handle().clone())
                 .with_host_module(build_tools_module(Arc::clone(&installed))),
         )

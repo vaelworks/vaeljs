@@ -63,7 +63,7 @@ fn build_async_tools_module(counter: Arc<AtomicUsize>) -> HostModule {
 fn multi_turn_session_sync_async_handles_and_release() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_host_module(build_tasks_module())
             .with_host_module(build_async_tools_module(Arc::clone(&calls))),
     )
@@ -221,7 +221,7 @@ fn custom_wrapper_builtin_override_and_collision_rules() {
     #[cfg(feature = "vael-error")]
     {
         let err = Runtime::with_options(
-            RuntimeOptions::new().with_host_module(
+            RuntimeOptions::allow_all().with_host_module(
                 HostModule::new("vael:error")
                     .with_sync_fn("customErr", |_ctx, _args| Ok(HostValue::Int(1))),
             ),
@@ -242,7 +242,7 @@ export function tagged(msg) {
 }
 "#;
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new().with_host_module(
+        RuntimeOptions::allow_all().with_host_module(
             HostModule::new("vael:error")
                 .allow_override_builtin(true)
                 .with_sync_fn("customErr", |_ctx, args| {
@@ -286,9 +286,10 @@ fn referrer_lock_blocks_internal_native_imports() {
         "VAEL-HOST-NATIVE:vael:tasks",
         "vael-host-native:__ops",
     ] {
-        let mut rt =
-            Runtime::with_options(RuntimeOptions::new().with_host_module(build_tasks_module()))
-                .expect("runtime");
+        let mut rt = Runtime::with_options(
+            RuntimeOptions::allow_all().with_host_module(build_tasks_module()),
+        )
+        .expect("runtime");
         let err = rt
             .run_source("evil.js", &format!(r#"import "{target}";"#))
             .expect_err("direct import of internal host native module must fail");
@@ -307,7 +308,7 @@ fn marshal_limits_anti_proxy_cycles_and_memory_limit() {
         max_captured_functions: 2,
     };
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_marshal_limits(limits)
             .with_host_module(build_tasks_module()),
     )
@@ -403,7 +404,7 @@ export function captureThirdFn() {
 
     // Runtime memory limit check returns Error::MemoryLimitExceeded.
     let mut mem_rt =
-        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+        Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(8 * 1024 * 1024))
             .expect("mem_rt");
     let oom_err = mem_rt
         .run_source(
@@ -420,7 +421,7 @@ export function captureThirdFn() {
 #[test]
 fn memory_limit_inside_iife_returns_memory_limit_exceeded() {
     let mut mem_rt =
-        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+        Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(8 * 1024 * 1024))
             .expect("mem_rt");
     let oom_err = mem_rt
         .run_source(
@@ -437,7 +438,7 @@ fn memory_limit_inside_iife_returns_memory_limit_exceeded() {
 #[test]
 fn explicit_throw_null_under_memory_limit_returns_module_error() {
     let mut mem_rt =
-        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+        Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(8 * 1024 * 1024))
             .expect("mem_rt");
     let err = mem_rt
         .run_source("throw_null.js", "throw null;")
@@ -475,7 +476,7 @@ fn host_module_cannot_be_shadowed_by_manifest() {
     let resolver = vaeljs_manifest::ImportResolver::from_manifest(&found);
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_import_resolver(resolver)
             .with_host_module(build_tasks_module())
             .with_host_module(
@@ -522,7 +523,7 @@ export function add(a: number, b: number): number {
 "#,
     )
     .expect("write calc.ts");
-    let mut rt = Runtime::new().expect("rt");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("rt");
     let file_mod = rt.load_file(&ts_path).expect("load_file .ts");
     assert_eq!(
         rt.call_export(
@@ -562,7 +563,7 @@ export function run() {
         .to_vec(),
     );
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_virtual_fs(files)
             .with_host_module(build_tasks_module())
             .with_host_module(
@@ -595,7 +596,7 @@ fn tokio_reactor_shared_handle_lazy_fallback_and_blocking_guard() {
     // 1. Shared embedder Tokio handle + async API methods.
     let counter = Arc::new(AtomicUsize::new(0));
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_tokio_handle(tokio_rt.handle().clone())
             .with_host_module(build_tasks_module())
             .with_host_module(build_async_tools_module(Arc::clone(&counter))),
@@ -656,7 +657,8 @@ export function makeCb() {
     // 2. Internal lazy Tokio fallback (no explicit `with_tokio_handle`) also works and drops cleanly inside Tokio.
     let counter_lazy = Arc::new(AtomicUsize::new(0));
     let mut lazy_rt = Runtime::with_options(
-        RuntimeOptions::new().with_host_module(build_async_tools_module(Arc::clone(&counter_lazy))),
+        RuntimeOptions::allow_all()
+            .with_host_module(build_async_tools_module(Arc::clone(&counter_lazy))),
     )
     .expect("lazy tokio runtime");
     let lazy_loaded = lazy_rt
@@ -685,7 +687,7 @@ fn security_and_parity_regressions() {
     //    partial marshal handle rollback, oversized BigInt, 1n<<100n accuracy, __proto__ & NUL keys,
     //    HostValue::Function roundtrip & cross-Runtime rejection.
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_host_module(build_tasks_module())
             .with_host_module(
                 HostModule::new("hearth:sec")
@@ -874,7 +876,7 @@ export function returnHostFn() {
     assert_eq!(back, HostValue::Int(42));
 
     // Cross-Runtime JsFunctionHandle rejection.
-    let mut rt_other = Runtime::new().expect("other runtime");
+    let mut rt_other = Runtime::with_options(RuntimeOptions::allow_all()).expect("other runtime");
     let other_mod = rt_other
         .load_source("other.js", "export function f() { return (x) => x; }")
         .expect("load other");
@@ -915,7 +917,7 @@ fn entry_names_cannot_shadow_host_or_native_modules_and_run_source_strips_ts() {
         "VAEL:tasks",
     ] {
         let mut rt_run = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_host_module(build_tasks_module())
                 .with_host_module(HostModule::new("hearth:tools")),
         )
@@ -929,7 +931,7 @@ fn entry_names_cannot_shadow_host_or_native_modules_and_run_source_strips_ts() {
         );
 
         let mut rt_load = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_host_module(build_tasks_module())
                 .with_host_module(HostModule::new("hearth:tools")),
         )
@@ -945,7 +947,7 @@ fn entry_names_cannot_shadow_host_or_native_modules_and_run_source_strips_ts() {
 
     #[cfg(feature = "typescript")]
     {
-        let mut rt = Runtime::new().expect("rt");
+        let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("rt");
         rt.run_source(
             "run_inline.ts",
             r#"
@@ -960,7 +962,7 @@ if (add(20, 22) !== 42) throw new Error("ts strip in run_source failed");
 #[cfg(all(feature = "timers", feature = "vael-concurrency"))]
 #[test]
 fn multi_turn_session_error_preserves_live_timers() {
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded = rt
         .load_source(
             "timers_session.js",
@@ -1010,7 +1012,7 @@ fn node_process_stdout_stderr_and_tty_follow_embedder_sinks() {
     let err_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
 
     let mut rt_default_tty = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&out_buf))
             .with_stderr(Arc::clone(&err_buf)),
     )
@@ -1044,7 +1046,7 @@ process.stderr.write("hello-err");
     let out_tty: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let err_tty: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let mut rt_forced_tty = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(out_tty)
             .with_stderr(err_tty)
             .with_force_tty(true),
@@ -1066,8 +1068,9 @@ if (tty.isatty(1) !== true || tty.isatty(2) !== true) {
         )
         .expect("proc_tty forced true");
 
-    let mut rt_forced_false = Runtime::with_options(RuntimeOptions::new().with_force_tty(false))
-        .expect("runtime with force_tty(false)");
+    let mut rt_forced_false =
+        Runtime::with_options(RuntimeOptions::allow_all().with_force_tty(false))
+            .expect("runtime with force_tty(false)");
     rt_forced_false
         .run_source(
             "proc_tty_false.js",
@@ -1094,9 +1097,10 @@ fn tokio_blocking_guard_all_sync_methods_and_virtual_fs_no_lazy_tokio() {
         .build()
         .expect("tokio runtime");
 
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_tokio_handle(tokio_rt.handle().clone()))
-            .expect("rt");
+    let mut rt = Runtime::with_options(
+        RuntimeOptions::allow_all().with_tokio_handle(tokio_rt.handle().clone()),
+    )
+    .expect("rt");
     let loaded = rt
         .load_source(
             "sync_check.js",
@@ -1111,7 +1115,7 @@ export function makeFn() { return (x) => x; }
     };
 
     tokio_rt.block_on(async {
-        let mut rt_fresh = Runtime::new().expect("fresh rt");
+        let mut rt_fresh = Runtime::with_options(RuntimeOptions::allow_all()).expect("fresh rt");
         assert!(matches!(
             rt_fresh.run_source("x.js", "1;"),
             Err(Error::BlockingInAsyncContext)
@@ -1151,7 +1155,7 @@ if (!errMsg.includes("virtual-fs")) {
             .to_vec(),
         );
         let mut vfs_rt = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_virtual_fs(files)
                 .with_host_module(HostModule::new("hearth:vfs_async").with_async_fn(
                     "sleepYield",
@@ -1190,7 +1194,7 @@ fn load_source_and_run_tests_process_exit_parity() {
     }
 
     // 1. Sync `process.exit()` in `load_source` errors and locks out `run_tests`.
-    let mut rt_sync = Runtime::new().expect("rt_sync");
+    let mut rt_sync = Runtime::with_options(RuntimeOptions::allow_all()).expect("rt_sync");
     let err = rt_sync
         .load_source(
             "exit_sync_load.js",
@@ -1206,7 +1210,8 @@ fn load_source_and_run_tests_process_exit_parity() {
     ));
 
     // 2. Async `await ...; process.exit()` in `load_source` errors and locks out `run_tests`.
-    let mut rt_async_load = Runtime::new().expect("rt_async_load");
+    let mut rt_async_load =
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("rt_async_load");
     let err = rt_async_load
         .load_source(
             "exit_async_load.js",
@@ -1221,7 +1226,7 @@ fn load_source_and_run_tests_process_exit_parity() {
     ));
 
     // 3. Async `await ...; process.exit()` in `load_source_async` errors and locks out `run_tests_async`.
-    let mut rt_async_fn = Runtime::new().expect("rt_async_fn");
+    let mut rt_async_fn = Runtime::with_options(RuntimeOptions::allow_all()).expect("rt_async_fn");
     let err = poll_ready(rt_async_fn.load_source_async(
         "exit_async_fn.js",
         "import process from 'node:process'; await Promise.resolve(); process.exit(15);",
@@ -1235,7 +1240,7 @@ fn load_source_and_run_tests_process_exit_parity() {
     ));
 
     // 4. `process.exit()` inside `call_export` locks out `run_tests`.
-    let mut rt_call = Runtime::new().expect("rt_call");
+    let mut rt_call = Runtime::with_options(RuntimeOptions::allow_all()).expect("rt_call");
     let loaded = rt_call
         .load_source(
             "exit_call.js",

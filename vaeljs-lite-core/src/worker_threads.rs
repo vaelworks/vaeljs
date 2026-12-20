@@ -5584,7 +5584,7 @@ mod tests {
         )
         .expect("write main140 mjs");
         let mut runtime140 = crate::Runtime::with_options(
-            crate::RuntimeOptions::new()
+            crate::RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_node_compat(true)
                 .with_worker_host(true),
@@ -5610,7 +5610,7 @@ mod tests {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let mut runtime = crate::Runtime::with_options(
-                    crate::RuntimeOptions::new()
+                    crate::RuntimeOptions::allow_all()
                         .with_local_cjs_root(local_root)
                         .with_node_compat(true)
                         .with_worker_host(true)
@@ -5657,7 +5657,7 @@ mod tests {
         .expect("write main");
         let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut runtime = crate::Runtime::with_options(
-            crate::RuntimeOptions::new()
+            crate::RuntimeOptions::allow_all()
                 .with_node_compat(true)
                 .with_worker_host(true)
                 .with_stdout(std::sync::Arc::clone(&sink))

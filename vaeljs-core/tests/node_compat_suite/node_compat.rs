@@ -122,7 +122,7 @@ try {
     await rm(root, { recursive: true, force: true });
 }
 "#,
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
     )
     .expect("node:fs/promises works on V8");
 }
@@ -164,7 +164,7 @@ if (cbResult.stdout !== "cb-ok" || cbResult.stderr !== "") {
     throw new Error(`unexpected callback result: ${JSON.stringify(cbResult)}`);
 }
 "#,
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
     )
     .expect("node:child_process execFile works on V8");
 }
@@ -178,7 +178,7 @@ fn v8_runtime_options_no_node_compat_refuses_all_node_specifiers() {
     for spec in vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES {
         let err = run_with_options(
             &format!("import \"{spec}\";\n"),
-            RuntimeOptions::new().with_node_compat(false),
+            RuntimeOptions::allow_all().with_node_compat(false),
         )
         .expect_err("node:* must be rejected when RuntimeOptions::with_node_compat(false)");
         assert!(
@@ -197,7 +197,7 @@ if (list.some((s) => s.startsWith("node:"))) {
 }
 if (Vael.getBuiltInModule("node:fs") !== undefined) throw new Error("node:fs leaked");
 "#,
-        RuntimeOptions::new().with_node_compat(false),
+        RuntimeOptions::allow_all().with_node_compat(false),
     )
     .expect("runtime still boots with node_compat disabled");
 }
@@ -227,7 +227,7 @@ const process = (await import("node:process")).default;
 if (process.getBuiltinModule("node:sys") !== undefined) throw new Error("getBuiltinModule node:sys leaked");
 if (process.getBuiltinModule("node:util") !== undefined) throw new Error("getBuiltinModule node:util leaked");
 "#,
-            RuntimeOptions::new().with_blocked_builtins(vec![escaped.to_owned()]),
+            RuntimeOptions::allow_all().with_blocked_builtins(vec![escaped.to_owned()]),
         )
         .unwrap_or_else(|err| panic!("blocked={blocked:?} must deny sys/util: {err}"));
     }
@@ -248,7 +248,7 @@ process.exit(17);
 fs.writeFileSync({marker_lit}, "should-not-run");
 "#
     );
-    let exit_code = run_with_options(&src, RuntimeOptions::new())
+    let exit_code = run_with_options(&src, RuntimeOptions::allow_all())
         .expect("process.exit must terminate script cleanly without Runtime error");
     assert_eq!(exit_code, Some(17));
     assert!(
@@ -261,7 +261,7 @@ fs.writeFileSync({marker_lit}, "should-not-run");
 import process from "node:process";
 process.exitCode = 23;
 "#,
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
     )
     .expect("process.exitCode script finishes cleanly");
     assert_eq!(code_exit, Some(23));
@@ -335,7 +335,7 @@ try {
     fs.rmSync(root, { recursive: true, force: true });
 }
 "#,
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
     )
     .expect(
         "RAB-backed Uint8Array works across fs, fs/promises, child_process, buffer, and crypto",
@@ -426,7 +426,7 @@ if (fakeCalls !== 0) {
     throw new Error(`poisoned EventEmitter called: ${fakeCalls}`);
 }
 "#,
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
     )
     .expect("node:worker_threads must capture EventEmitter at bootstrap");
 }
@@ -513,7 +513,7 @@ if (msg !== "ok") {
     throw new Error(`unexpected worker message: ${String(msg)}`);
 }
 "#,
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
     )
     .expect("EventEmitter own-property initialization must bypass Object.prototype symbol setters");
 }
@@ -566,7 +566,7 @@ process.env[KEY] = "temporary";
 delete process.env[KEY];
 if (env.has(KEY)) throw new Error("delete process.env did not remove from overlay store");
 "#;
-    run_with_options(source, RuntimeOptions::new()).expect("env overlay shared");
+    run_with_options(source, RuntimeOptions::allow_all()).expect("env overlay shared");
 }
 
 #[cfg(all(feature = "vael-env", feature = "node-compat"))]
@@ -594,7 +594,7 @@ process.env[KEY] = "temporary";
 delete process.env[KEY];
 if (env.has(KEY)) throw new Error("delete process.env did not remove from overlay store");
 "#;
-    run_with_options(source, RuntimeOptions::new()).expect("env overlay shared");
+    run_with_options(source, RuntimeOptions::allow_all()).expect("env overlay shared");
 }
 
 #[cfg(feature = "vael-env")]
@@ -618,7 +618,7 @@ if (caught === null || caught.code !== "VAEL_ENV_SYNTAX") {
     throw new Error(`deep expand must fail with VAEL_ENV_SYNTAX, got ${caught}`);
 }
 "#;
-    run_with_options(source, RuntimeOptions::new()).expect("expand depth bounded");
+    run_with_options(source, RuntimeOptions::allow_all()).expect("expand depth bounded");
 }
 
 #[cfg(all(feature = "node-compat", unix))]
@@ -644,7 +644,8 @@ setTimeout(() => {{}}, 5_000);
 "#
     );
     let started = std::time::Instant::now();
-    let code = run_with_options(&source, RuntimeOptions::new()).expect("process.exit interval");
+    let code =
+        run_with_options(&source, RuntimeOptions::allow_all()).expect("process.exit interval");
     assert_eq!(code, Some(7));
     assert_eq!(fs::read_to_string(&marker).expect("ticks"), "12");
     assert!(
@@ -737,7 +738,7 @@ if (process.platform === "win32") {{
 }}
 "#
     );
-    run_with_options(&source, RuntimeOptions::new())
+    run_with_options(&source, RuntimeOptions::allow_all())
         .expect("process identity and fs stat identity");
 }
 
@@ -787,7 +788,7 @@ if (typeof (osMod.platform ?? osMod.default?.platform) !== "function") {
     )
     .expect("write main");
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_bare_node_specifiers(true)
             .with_blocked_builtins(vec![
                 "node:fs".into(),
@@ -823,7 +824,7 @@ let loaded = false;
 try { await import("node:stream/promises"); loaded = true; } catch {}
 if (loaded) throw new Error("import leaked node:stream/promises");
 "#,
-        RuntimeOptions::new().with_blocked_builtins(vec![
+        RuntimeOptions::allow_all().with_blocked_builtins(vec![
             "node:stream/promises".into(),
             "node:stream/consumers".into(),
         ]),
@@ -841,7 +842,7 @@ for (const name of ["node:stream", "node:stream/promises", "node:stream/consumer
     if (loaded) throw new Error(`import leaked ${name}`);
 }
 "#,
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:stream".into()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:stream".into()]),
     )
     .expect("parent-blocked stream subpaths must fail");
 
@@ -856,7 +857,7 @@ let loaded = false;
 try { await import("node:assert/strict"); loaded = true; } catch {}
 if (loaded) throw new Error("import leaked node:assert/strict");
 "#,
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:assert".into()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:assert".into()]),
     )
     .expect("parent-blocked assert must block strict subpath");
 }
@@ -909,7 +910,7 @@ if (result.processValue !== undefined || result.envValue !== undefined
 env.remove(KEY);
 "#
     .replace("__WORKER_LIT__", &worker_lit);
-    run_with_options(&source, RuntimeOptions::new().with_worker_host(true))
+    run_with_options(&source, RuntimeOptions::allow_all().with_worker_host(true))
         .expect("worker env scrubbing applies to children");
 }
 
@@ -937,7 +938,7 @@ if (!denied) throw new Error("filesystem access was not confined for blocked ent
         );
         run_with_options(
             &source,
-            RuntimeOptions::new().with_blocked_builtins(vec![entry.to_owned()]),
+            RuntimeOptions::allow_all().with_blocked_builtins(vec![entry.to_owned()]),
         )
         .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"));
     }
@@ -958,7 +959,7 @@ if (process.getBuiltinModule("node:path") === undefined) throw new Error("unrela
 "#;
         run_with_options(
             source,
-            RuntimeOptions::new().with_blocked_builtins(vec![entry.to_owned()]),
+            RuntimeOptions::allow_all().with_blocked_builtins(vec![entry.to_owned()]),
         )
         .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"));
     }
@@ -976,7 +977,7 @@ for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {
 "#;
             run_with_options(
                 source,
-                RuntimeOptions::new()
+                RuntimeOptions::allow_all()
                     .with_node_compat(node_compat)
                     .with_blocked_builtins(vec![entry.to_owned()]),
             )
@@ -1013,7 +1014,7 @@ if (child.status !== 0 || child.stdout !== "ok|unset") {
     throw new Error(`invalid env poisoned child: ${JSON.stringify(child)}`);
 }
 "#;
-    run_with_options(source, RuntimeOptions::new()).expect("process.env validation");
+    run_with_options(source, RuntimeOptions::allow_all()).expect("process.env validation");
 }
 
 #[cfg(all(feature = "node-compat", feature = "vael-env", windows))]
@@ -1031,7 +1032,7 @@ for (const key of Object.keys(process.env)) {
     if (key.toLowerCase() === "vaelcasekey") throw new Error("old casing survived delete");
 }
 "#;
-    run_with_options(source, RuntimeOptions::new()).expect("windows env casing");
+    run_with_options(source, RuntimeOptions::allow_all()).expect("windows env casing");
 }
 
 #[cfg(feature = "node-compat")]
@@ -1072,7 +1073,7 @@ if (!tapOut.includes("fallback \\#hash \\\\ slash")) {
 "#;
     let result = run_with_options(
         source,
-        RuntimeOptions::new().with_blocked_builtins(vec![
+        RuntimeOptions::allow_all().with_blocked_builtins(vec![
             "node:assert".to_owned(),
             "node:test/reporters".to_owned(),
         ]),

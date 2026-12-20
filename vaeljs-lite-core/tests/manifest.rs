@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::TempDir;
-use vaeljs_lite_core::{ImportResolver, Runtime};
+use vaeljs_lite_core::{ImportResolver, Runtime, RuntimeOptions};
 use vaeljs_manifest::{DiscoveredManifest, Manifest, PackageName, Workspace};
 
 fn write(root: &Path, relative: &str, content: &str) -> std::path::PathBuf {
@@ -48,7 +48,7 @@ fn runtime_new_performs_no_implicit_manifest_discovery() {
         "import { hello } from 'greet';\nconsole.log(hello('world'));\n",
     );
 
-    let err = Runtime::new()
+    let err = Runtime::with_options(RuntimeOptions::allow_all())
         .expect("runtime")
         .run_file(&main)
         .expect_err("Runtime::new must not discover vael.jsonc implicitly");
@@ -140,10 +140,12 @@ if (greet("lite") !== "hello lite" || add(3, 4) !== 7 || fromA !== "member-a" ||
     let active = PackageName::parse("@lite/a").expect("pkg name");
     let resolver = ImportResolver::from_workspace(&workspace, Some(&active)).expect("resolver");
 
-    Runtime::with_import_resolver(resolver.clone())
-        .expect("runtime")
-        .run_file(&entry)
-        .expect("workspace imports succeed");
+    Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+    )
+    .expect("runtime")
+    .run_file(&entry)
+    .expect("workspace imports succeed");
 
     // Unexported subpath must be rejected.
     let bad_entry = write(
@@ -151,10 +153,12 @@ if (greet("lite") !== "hello lite" || add(3, 4) !== 7 || fromA !== "member-a" ||
         "packages/a/bad.js",
         r#"import { secret } from "@lite/b/secret"; console.log(secret);"#,
     );
-    let err = Runtime::with_import_resolver(resolver)
-        .expect("runtime")
-        .run_file(&bad_entry)
-        .expect_err("unexported subpath must fail");
+    let err = Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+    )
+    .expect("runtime")
+    .run_file(&bad_entry)
+    .expect_err("unexported subpath must fail");
     assert!(err.to_string().contains("not exported"), "{err}");
 }
 
@@ -192,10 +196,12 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         "os.js",
         "import { platform } from 'vael:os';\nimport { platform as upper } from 'VAEL:os';\nif (platform === 'fake' || upper === 'fake' || platform !== upper) throw new Error('shadowed');\n",
     );
-    Runtime::with_import_resolver(resolver.clone())
-        .expect("runtime")
-        .run_file(&os_entry)
-        .expect("vael:os and VAEL:os succeed");
+    Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+    )
+    .expect("runtime")
+    .run_file(&os_entry)
+    .expect("vael:os and VAEL:os succeed");
 
     // `node:fs` must use the built-in (never `./fake-fs.js`), `node:fs/promises`
     // must succeed under `node-compat`, while disabled
@@ -207,23 +213,27 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
             "node.js",
             "import { existsSync } from 'node:fs';\nif (typeof existsSync !== 'function') throw new Error('shadowed');\n",
         );
-        Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&node_entry)
-            .expect("node:fs succeeds and is not shadowed");
+        Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&node_entry)
+        .expect("node:fs succeeds and is not shadowed");
 
         let node_promises_entry = write(
             dir.path(),
             "node_promises.js",
             "import { readFile } from 'node:fs/promises';\nif (typeof readFile !== 'function') throw new Error('missing readFile');\n",
         );
-        Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&node_promises_entry)
-            .expect("node:fs/promises succeeds on lite");
+        Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&node_promises_entry)
+        .expect("node:fs/promises succeeds on lite");
 
         let node_disabled_err = Runtime::with_options(
-            vaeljs_lite_core::RuntimeOptions::new()
+            vaeljs_lite_core::RuntimeOptions::allow_all()
                 .with_import_resolver(resolver.clone())
                 .with_node_compat(false),
         )
@@ -239,10 +249,12 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
     #[cfg(not(feature = "node-compat"))]
     {
         let node_entry = write(dir.path(), "node.js", "import 'node:fs';\n");
-        let node_err = Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&node_entry)
-            .expect_err("node:fs without node-compat feature must fail");
+        let node_err = Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&node_entry)
+        .expect_err("node:fs without node-compat feature must fail");
         assert!(node_err.to_string().contains("node:"), "{node_err}");
     }
 
@@ -253,10 +265,12 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
             "node_sqlite.js",
             "import { DatabaseSync } from 'node:sqlite';\nconst db = new DatabaseSync(':memory:');\ndb.exec('CREATE TABLE t (x)');\n",
         );
-        Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&sqlite_entry)
-            .expect("node:sqlite succeeds on native Lite");
+        Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&sqlite_entry)
+        .expect("node:sqlite succeeds on native Lite");
     }
 
     // Remote `https:`, `gh:`, `jsr:` targets fail closed without `Runtime::with_remote`,
@@ -267,10 +281,12 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         ("jsr.js", "jsr-dep"),
     ] {
         let entry = write(dir.path(), file, &format!("import '{spec}';\n"));
-        let err = Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&entry)
-            .expect_err("remote target must fail closed without remote opt-in");
+        let err = Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&entry)
+        .expect_err("remote target must fail closed without remote opt-in");
         let msg = err.to_string();
         assert!(
             msg.contains("remote module loading is disabled")
@@ -281,10 +297,12 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
     }
 
     let npm_entry = write(dir.path(), "npm.js", "import 'npm-dep';\n");
-    let npm_err = Runtime::with_import_resolver(resolver.clone())
-        .expect("runtime")
-        .run_file(&npm_entry)
-        .expect_err("uncached npm target without remote must fail");
+    let npm_err = Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+    )
+    .expect("runtime")
+    .run_file(&npm_entry)
+    .expect_err("uncached npm target without remote must fail");
     let npm_msg = npm_err.to_string();
     #[cfg(feature = "npm")]
     assert!(
@@ -307,16 +325,20 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         "import { x } from 'ts-dep';\nif (x !== 1) throw new Error('bad ts-dep');\n",
     );
     #[cfg(feature = "typescript")]
-    Runtime::with_import_resolver(resolver)
-        .expect("runtime")
-        .run_file(&ts_entry)
-        .expect(".ts target succeeds when typescript feature is enabled");
+    Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+    )
+    .expect("runtime")
+    .run_file(&ts_entry)
+    .expect(".ts target succeeds when typescript feature is enabled");
     #[cfg(not(feature = "typescript"))]
     {
-        let ts_err = Runtime::with_import_resolver(resolver)
-            .expect("runtime")
-            .run_file(&ts_entry)
-            .expect_err(".ts target must fail when typescript feature is disabled");
+        let ts_err = Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+        )
+        .expect("runtime")
+        .run_file(&ts_entry)
+        .expect_err(".ts target must fail when typescript feature is disabled");
         assert!(
             ts_err
                 .to_string()

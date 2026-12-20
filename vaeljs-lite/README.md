@@ -113,6 +113,20 @@ vjs-lite types --profile v8 > vjs.d.ts
 
 **Opt-in native OTLP/HTTP export (`vael:otel`).** Build with `cargo build --locked -p vaeljs-lite --features vael-otel` to expose `vael:otel` without Tokio or V8 (never default). Loopback/plaintext require explicit options, custom headers are limited to one verified HTTPS origin, and environment configuration is read once per exporter. Delivery is bounded best effort with explicit `flush()`/`shutdown()`/`Symbol.dispose` and no implicit exit flush; types include `vael:otel` even when the Cargo feature is disabled, and the module is absent in virtual-fs/wasm32.
 
+**Runtime permissions are deny-by-default.** Only console output
+(`sys:stdout,stderr@resource:stdio`) and `fs:read` on the entry file
+itself are granted; environment, other files/imports, network, and
+subprocesses deny (`VAEL_PERMISSION_DENIED` / `ERR_ACCESS_DENIED`)
+until granted with `--allow-all` (trusted code, sealed fast path),
+scoped `--allow-<domain>[=verbs[@selector]]` grants, or
+`VAELJS_ALLOW_ALL=1` / `VAELJS_ALLOW_<DOMAIN>` env vars. Any
+`--deny-<domain>` (or `VAELJS_DENY_*`) veto wins; `--policy=<file>`
+runs trusted JS authorizers in an isolated policy VM;
+`--only-explicit` ignores env vars and `vael.jsonc` `permissions`.
+`--allow-all` keeps `--allow-remote` / `--allow-scripts` as separate
+gates, and `vjs-lite add` / `install` need no `--allow-net`. See
+[`EMBEDDING.md`](../EMBEDDING.md#25-runtime-permissions-deny-by-default).
+
 ## Scope
 
 `vaeljs-lite` (`vjs-lite`) is the secondary command-line wrapper around [`vaeljs-lite-core`](../vaeljs-lite-core/README.md), providing a QuickJS-NG CLI with **zero `tokio`, zero `hyper`, and zero V8** in default builds. Async I/O, timers, and offloaded CPU work run on `vaeljs-lite-core`'s zero-Tokio `HostReactor` (`std::sync::Condvar` + bounded `WorkerPool` + native `TimerQueue`).
@@ -186,7 +200,7 @@ For Rust embedding, `wasm32-unknown-unknown` builds, and `RuntimeOptions::with_t
 * **Zero Tokio, zero V8, zero Hyper by default:** No HTTP server (`vael:http`) or broker clients (`vael:{redis,nats,amqp}`). Default `vjs-lite` uses the zero-Tokio `HostReactor` + `WorkerPool` + `TimerQueue` for async `vael:*` and `node:*` modules (`vael:fetch`, `vael:ssh`, `vael:archive`, `vael:crypto`, `vael:exec`, `vael:test { timeout }`, `node:timers*`, `node:fs/promises`, async `node:zlib`/`node:crypto`, `node:child_process.execFile`).
 * **V8-only modules are absent:** `vael:age`, `vael:amqp`, `vael:cron`, `vael:http`, `vael:nats`, and `vael:redis` are V8-only. `node:async_hooks`, `node:readline`, and `node:readline/promises` are available on both engines, and native Linux/macOS/Windows builds also provide real `node:net`, `node:tls`, `node:dns`, `node:dns/promises`, `node:http`, `node:https`, and `node:http2` wire transports (the last via the zero-Tokio `simoom-h2` engine). `vael:db` and `vael:db/migrate` require building with `--features vael-db`..`vael-db-all`.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, and `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts` files are rejected.
-* **No permissions or sandbox:** Scripts run with the user's host filesystem and network authority. For `wasm32` in-browser sandboxing, see [`vaeljs-lite-core`](../vaeljs-lite-core/README.md) and [`EMBEDDING.md`](../EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix).
+* **Permissions are not a sandbox:** Guest code is deny-by-default (console + entry-file read only) with Rust-boundary enforcement across `vael:*`/`node:*`/loader paths, but broadly granted scripts (`--allow-all`, `run:spawn`, FFI) have process-equivalent authority. For `wasm32` in-browser confinement, see [`vaeljs-lite-core`](../vaeljs-lite-core/README.md) and [`EMBEDDING.md`](../EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix).
 
 ## Verification
 

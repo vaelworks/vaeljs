@@ -169,6 +169,50 @@ Both crates share `with_host_module`, `with_host_modules`, `with_marshal_limits`
   * **`vaeljs-core` (`with_memory_limit`):** Bounds V8's managed JS heap (`heap_limits`) with a **non-aborting** `near_heap_limit_callback` (+4 MiB emergency unwind grace) that terminates JS execution and returns `Error::MemoryLimitExceeded`. Values below **8 MiB** are clamped up to 8 MiB so V8 snapshots can initialize. Does **not** account for Rust heap allocations inside host ops or Tokio buffers; a single monolithic JS allocation much larger than `bytes + 4 MiB` (such as a huge `Uint8Array`) can still trigger V8's internal OOM handler before the callback fires.
   * **`vaeljs-lite-core` (`with_memory_limit`, `with_max_stack_size`, `with_interrupt_budget`):** QuickJS intercepts every `js_malloc` allocation byte-accurately down to a **64 KiB** floor, enforces deterministic VM stack bounds (`16 KiB` floor; `256 KiB` cap on `wasm32`), and supports `with_interrupt_budget(ticks)` for deterministic loop bounding without OS timer threads.
 
+### 2.5 Runtime Permissions (Deny-by-Default)
+
+Both engines are **deny-by-default**. `Runtime::new()` and
+`RuntimeOptions::new()` / `RuntimeOptions::default()` install a closed
+policy (`PermissionPolicy::deny_all()`): every ambient effect
+(`env:*`, `fs:*`, `net:*`, `run:*`, `ffi:*`, `native:*`, `sys:*`) denies
+with `VAEL_PERMISSION_DENIED` (Vael surfaces) or `ERR_ACCESS_DENIED`
+(Node surfaces) until granted. Pure computation, timers/clocks, and
+guest-owned bytes need no grant.
+
+```rust
+use vaeljs_core::{Runtime, RuntimeOptions}; // same API on vaeljs_lite_core
+
+let closed = Runtime::new()?;                                  // deny everything
+let one_call = RuntimeOptions::deny_all();                    // explicit closed
+let trusted = RuntimeOptions::allow_all();                    // sealed unrestricted fast path
+let scoped = RuntimeOptions::new().with_permissions(engine);  // your PermissionEngine
+let js_policy = RuntimeOptions::new().with_permission_policy_source(src); // isolated policy VM
+let mut runtime = Runtime::with_options(scoped)?;
+```
+
+* **`RuntimeOptions::allow_all()`** opts into the sealed unconditional
+  unrestricted fast path (zero per-effect hook overhead). Trusted code
+  only: a guest that can reach `run:spawn`, `sys:control`, FFI, or
+  native addons has process-equivalent authority. Independent host
+  switches (`with_allow_ffi`, `with_allow_native`, remote loading)
+  still apply on top of the grant.
+* **`with_permissions` / `with_permissions_arc`** install a scoped
+  `PermissionEngine` (build one with `PermissionEngine::builder(policy)`,
+  `.with_hook(...)` / `.with_observer(...)` for Rust vetoes/audits).
+  The same `Arc` propagates to `node:worker_threads` children, so a
+  child can never widen rights and a parent `Vael.permissions.revokeSync`
+  narrows live children immediately.
+* **`with_permission_policy_source(...)`** runs trusted JS authorizers
+  in an isolated policy VM (never the guest realm). With no explicit
+  engine it starts from an unsealed deny-by-default engine; JS hooks
+  can only veto, never grant what the static policy denies. Guests
+  start locked (`Vael.permissions.on` in guest code throws
+  `VAEL_PERMISSIONS_LOCKED`).
+* Denials happen at the effect boundary in Rust, identically across
+  `vael:*`, `node:*`, global, loader, and host-module paths. A denied
+  operation never starts (no file open, DNS lookup, connection, or
+  spawn is attempted).
+
 ---
 
 ## 3. Opt-In Tokio & `vael:db` Hooks on `vaeljs-lite-core`

@@ -124,7 +124,7 @@ fn vaelhearth_end_to_end_tasks_async_tools_and_sqlite_db() {
     let (tasks_mod, tools_mod) = build_vaelhearth_modules(Arc::clone(&tasks), Arc::clone(&events));
 
     let stdout = Arc::new(Mutex::new(Vec::new()));
-    let opts = RuntimeOptions::new()
+    let opts = RuntimeOptions::allow_all()
         .with_host_module(tasks_mod)
         .with_host_module(tools_mod)
         .with_stdout(Arc::clone(&stdout));
@@ -261,7 +261,7 @@ async fn async_session_methods_and_blocking_guard() {
     let (tasks_mod, tools_mod) = build_vaelhearth_modules(Arc::clone(&tasks), Arc::clone(&events));
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_host_module(tasks_mod)
             .with_host_module(tools_mod),
     )
@@ -336,10 +336,11 @@ async fn async_session_methods_and_blocking_guard() {
 #[test]
 fn custom_scheme_builtin_override_and_vael_registry_parity() {
     // 1. Built-in collision without allow_override_builtin(true) fails closed.
-    let err =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(HostModule::new("vael:cron")))
-            .err()
-            .expect("collision without override must fail");
+    let err = Runtime::with_options(
+        RuntimeOptions::allow_all().with_host_module(HostModule::new("vael:cron")),
+    )
+    .err()
+    .expect("collision without override must fail");
     assert!(matches!(
         err,
         Error::HostModule(HostModuleValidationError::BuiltinCollision { ref specifier })
@@ -366,7 +367,7 @@ fn custom_scheme_builtin_override_and_vael_registry_parity() {
         .with_sync_fn("version", |_ctx, _args| Ok(HostValue::Int(42)));
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_host_module(cron_override)
             .with_host_module(custom_scheme)
             .with_host_module(custom_vael),
@@ -437,7 +438,8 @@ fn native_host_scheme_referrer_lock_fails_closed() {
 
     // Direct user import of `vael-host-native:vael:secret` must fail.
     let mut rt1 =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(custom.clone())).expect("rt1");
+        Runtime::with_options(RuntimeOptions::allow_all().with_host_module(custom.clone()))
+            .expect("rt1");
     let err = rt1
         .run_source(
             "attack.js",
@@ -452,7 +454,8 @@ fn native_host_scheme_referrer_lock_fails_closed() {
 
     // Case-variant dynamic import must also fail.
     let mut rt2 =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(custom.clone())).expect("rt2");
+        Runtime::with_options(RuntimeOptions::allow_all().with_host_module(custom.clone()))
+            .expect("rt2");
     let err2 = rt2
         .run_source(
             "attack_ci.js",
@@ -463,7 +466,7 @@ fn native_host_scheme_referrer_lock_fails_closed() {
 
     // Cross-module wrapper import must fail.
     let mut rt3 = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_host_module(custom)
             .with_host_module(thief),
     )
@@ -520,7 +523,7 @@ fn manifest_and_package_json_cannot_shadow_host_modules() {
     let resolver = ImportResolver::from_manifest(&found);
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_import_resolver(resolver)
             .with_host_module(
                 HostModule::new("vael:tasks").with_sync_fn("ok", |_ctx, _args| {
@@ -562,8 +565,8 @@ fn host_value_full_roundtrip_and_host_error_properties() {
             Err(HostError::type_error("bad async arg").with_meta_entry("detail", "oops"))
         });
 
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(host_mod)).expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_host_module(host_mod))
+        .expect("runtime");
 
     let loaded = rt
         .load_source(
@@ -707,7 +710,7 @@ fn host_marshal_limits_and_anti_proxy_getter_cycle_guards() {
         .with_sync_fn("sink", |_ctx, _args| Ok(HostValue::Undefined));
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_marshal_limits(limits)
             .with_host_module(mod_def),
     )
@@ -762,7 +765,7 @@ fn output_redirection_and_force_tty_across_subsystems() {
     let stderr = Arc::new(Mutex::new(Vec::new()));
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&stdout))
             .with_stderr(Arc::clone(&stderr))
             .with_force_tty(true),
@@ -812,7 +815,7 @@ fn output_redirection_and_force_tty_across_subsystems() {
     // Also verify default virtual TTY is false when stdout is redirected and force_tty is unset.
     let non_tty_out = Arc::new(Mutex::new(Vec::new()));
     let mut rt_non_tty =
-        Runtime::with_options(RuntimeOptions::new().with_stdout(Arc::clone(&non_tty_out)))
+        Runtime::with_options(RuntimeOptions::allow_all().with_stdout(Arc::clone(&non_tty_out)))
             .expect("rt_non_tty");
     rt_non_tty
         .run_source(
@@ -839,7 +842,7 @@ fn memory_limit_returns_error_without_aborting_and_drop_cleans_captured_handles(
     // still deterministically exceeds it and traps as
     // `Error::MemoryLimitExceeded` without aborting.
     let mut oom_rt =
-        Runtime::with_options(RuntimeOptions::new().with_memory_limit(24 * 1024 * 1024))
+        Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(24 * 1024 * 1024))
             .expect("oom_rt");
     let err = oom_rt
         .run_source(
@@ -866,8 +869,8 @@ fn memory_limit_returns_error_without_aborting_and_drop_cleans_captured_handles(
             }
             Ok(HostValue::Undefined)
         });
-        let mut rt =
-            Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("rt");
+        let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_host_module(mod_def))
+            .expect("rt");
         let _ = rt
             .load_source(
                 "hold.js",
@@ -885,7 +888,7 @@ fn memory_limit_returns_error_without_aborting_and_drop_cleans_captured_handles(
 
 #[test]
 fn run_source_single_shot_and_export_errors() {
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "single.ts",
         "const x: number = 1 + 2; if (x !== 3) throw new Error('bad');",
@@ -900,7 +903,7 @@ fn run_source_single_shot_and_export_errors() {
         Err(Error::RuntimeConsumed)
     ));
 
-    let mut session_rt = Runtime::new().expect("session_rt");
+    let mut session_rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("session_rt");
     let loaded = session_rt
         .load_source(
             "mod.ts",
@@ -929,8 +932,8 @@ fn run_source_single_shot_and_export_errors() {
 fn shared_and_detached_buffers_are_rejected_across_host_boundary() {
     let mod_def =
         HostModule::new("vael:buf").with_sync_fn("sink", |_ctx, _args| Ok(HostValue::Undefined));
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_host_module(mod_def))
+        .expect("runtime");
 
     let loaded = rt
         .load_source(
@@ -1022,7 +1025,7 @@ fn partial_marshaling_failure_rolls_back_captured_function_handles() {
     });
 
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_marshal_limits(limits)
             .with_host_module(mod_def),
     )
@@ -1114,7 +1117,7 @@ fn host_value_function_roundtrip_and_cross_runtime_rejection() {
         });
 
     let mut rt1 =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("rt1");
+        Runtime::with_options(RuntimeOptions::allow_all().with_host_module(mod_def)).expect("rt1");
     let loaded1 = rt1
         .load_source(
             "fn_roundtrip.js",
@@ -1150,7 +1153,7 @@ fn host_value_function_roundtrip_and_cross_runtime_rejection() {
     assert_eq!(via_export, HostValue::Int(123));
 
     // Cross-Runtime rejection: another Runtime must reject `handle` from `rt1`.
-    let mut rt2 = Runtime::new().expect("rt2");
+    let mut rt2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("rt2");
     let loaded2 = rt2
         .load_source("rt2.js", "export function id(x) { return x; }")
         .expect("load rt2.js");
@@ -1171,8 +1174,8 @@ fn proto_and_nul_keys_roundtrip_without_prototype_pollution() {
     let mod_def = HostModule::new("vael:keys").with_sync_fn("echo", |_ctx, args| {
         Ok(args.into_iter().next().unwrap_or(HostValue::Undefined))
     });
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_host_module(mod_def))
+        .expect("runtime");
 
     let loaded = rt
         .load_source(
@@ -1261,8 +1264,8 @@ fn session_process_exit_returns_undefined_preserves_exit_code_and_terminates_cle
             Ok(HostValue::Undefined)
         });
 
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_host_module(mod_def))
+        .expect("runtime");
     let loaded = rt
         .load_source(
             "exit_session.js",
@@ -1345,8 +1348,8 @@ async fn async_session_process_exit_mid_export_returns_undefined_and_cancels_ter
             }
             Ok(HostValue::Undefined)
         });
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_host_module(mod_def))
+        .expect("runtime");
 
     let loaded = rt
         .load_source_async(
@@ -1389,7 +1392,7 @@ async fn async_session_process_exit_mid_export_returns_undefined_and_cancels_ter
 
     // Also verify `call_function_async` with `process.exit()` mid-callback.
     let mut rt_fn = Runtime::with_options(
-        RuntimeOptions::new().with_host_module(
+        RuntimeOptions::allow_all().with_host_module(
             HostModule::new("vael:wait")
                 .with_async_fn("pause", |_ctx, _args| async move {
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -1457,7 +1460,7 @@ fn lazy_group_preserves_host_override_across_access_orders() {
     // 1. Override-first: inspect overridden member, then load sibling, then verify registry + ESM.
     {
         let mut rt = Runtime::with_options(
-            RuntimeOptions::new().with_host_module(make_fmt_bytes_override()),
+            RuntimeOptions::allow_all().with_host_module(make_fmt_bytes_override()),
         )
         .expect("override-first runtime");
         rt.run_source(
@@ -1494,7 +1497,7 @@ fn lazy_group_preserves_host_override_across_access_orders() {
     // 2. Sibling-first: load sibling via both ESM and registry BEFORE touching overridden member.
     {
         let mut rt = Runtime::with_options(
-            RuntimeOptions::new().with_host_module(make_fmt_bytes_override()),
+            RuntimeOptions::allow_all().with_host_module(make_fmt_bytes_override()),
         )
         .expect("sibling-first runtime");
         rt.run_source(
@@ -1533,7 +1536,7 @@ fn lazy_group_preserves_host_override_across_access_orders() {
                 Ok(HostValue::String("host-linux-keyring".to_owned()))
             });
         let mut rt =
-            Runtime::with_options(RuntimeOptions::new().with_host_module(keyring_override))
+            Runtime::with_options(RuntimeOptions::allow_all().with_host_module(keyring_override))
                 .expect("linux sibling-first runtime");
         rt.run_source(
             "linux_sibling_first.mjs",

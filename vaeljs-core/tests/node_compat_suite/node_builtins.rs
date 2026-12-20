@@ -4,7 +4,7 @@ use vaeljs_core::{Runtime, RuntimeOptions};
 
 #[test]
 fn sys_alias_punycode_and_native_v8_wire() {
-    let mut runtime = Runtime::new().unwrap();
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
     runtime
         .run_source(
             "node-builtins.mjs",
@@ -28,7 +28,7 @@ assert.equal(require("node:process").getBuiltinModule("node:sys"), util);
 "#,
     )
     .unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(directory.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(directory.path()))
         .unwrap()
         .run_cjs_file(&entry)
         .unwrap();
@@ -45,7 +45,7 @@ const DOUBLE_DONE: &str =
 #[test]
 fn node_test_runner_standalone_and_managed() {
     let output = Arc::new(Mutex::new(Vec::new()));
-    let options = RuntimeOptions::new().with_stdout(Arc::clone(&output));
+    let options = RuntimeOptions::allow_all().with_stdout(Arc::clone(&output));
     let cases = [
         ("pass.mjs", RUNNER, 4, 4, 0, 0, None),
         ("fail.mjs", FAILURE, 4, 1, 1, 2, Some("timed out")),
@@ -129,7 +129,7 @@ fn node_test_runner_standalone_and_managed() {
 #[test]
 fn node_test_standalone_observes_reporter_failure() {
     let error = Arc::new(Mutex::new(Vec::new()));
-    let options = RuntimeOptions::new()
+    let options = RuntimeOptions::allow_all()
         .with_stdout(Arc::new(Mutex::new(Vec::new())))
         .with_stderr(Arc::clone(&error));
     let mut runtime = Runtime::with_options(options).unwrap();
@@ -150,7 +150,7 @@ fn node_test_standalone_observes_reporter_failure() {
 #[cfg(feature = "node-sqlite")]
 #[test]
 fn sqlite_bindings_statements_and_resource_limits() {
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_source(
             "sqlite.mjs",
@@ -170,7 +170,7 @@ fn sqlite_files_read_only_and_foreign_key_options() {
         extra_path.display().to_string().replace('\'', "''")
     ))
     .unwrap();
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_source(
             "sqlite-files.mjs",
@@ -211,7 +211,8 @@ throw new Error("unreachable after process.exit");
     )
     .unwrap();
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(directory.path())).unwrap();
+        Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(directory.path()))
+            .unwrap();
     runtime
         .run_cjs_file(&entry)
         .expect("process.exit in local CJS must be handled as a clean exit");
@@ -224,7 +225,7 @@ throw new Error("unreachable after process.exit");
 #[test]
 fn node_test_degrades_when_transitive_builtins_blocked() {
     let output = Arc::new(Mutex::new(Vec::new()));
-    let options = RuntimeOptions::new()
+    let options = RuntimeOptions::allow_all()
         .with_stdout(Arc::clone(&output))
         .with_blocked_builtins(vec![
             "node:test/reporters".into(),
@@ -255,7 +256,7 @@ test("still runs", (t) => {
 #[test]
 fn timers_block_removes_timer_globals() {
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_blocked_builtins(vec!["node:timers".into()])
             .with_node_globals(true),
     )
@@ -293,7 +294,7 @@ if (globalThis.clearImmediate !== undefined) {
 #[test]
 fn timers_promises_block_hides_promises_property() {
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:timers/promises".into()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:timers/promises".into()]),
     )
     .unwrap();
     runtime
@@ -328,7 +329,7 @@ if (directError === null) {
 #[test]
 fn perf_hooks_block_removes_global_performance() {
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:perf_hooks".into()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:perf_hooks".into()]),
     )
     .unwrap();
     runtime
@@ -356,7 +357,7 @@ fn websocket_blocked_net_and_tls_fail_closed() {
         ("node:tls", "wss://127.0.0.1:9/"),
     ] {
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new().with_blocked_builtins(vec![blocked.to_owned()]),
+            RuntimeOptions::allow_all().with_blocked_builtins(vec![blocked.to_owned()]),
         )
         .unwrap();
         let source = format!(

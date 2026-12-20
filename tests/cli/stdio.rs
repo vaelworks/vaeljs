@@ -19,7 +19,7 @@ fn atlas_0010_stdio_binary_pipe_and_empty_pipe() {
             let mut cmd = Command::new(BIN);
             cmd.env_remove("VAELJS_NODE_GLOBALS")
                 .env_remove("VAELJS_ALLOW_REMOTE")
-                .args(["--no-config", "--no-allow-remote"]);
+                .args(["--allow-all", "--no-config", "--no-allow-remote"]);
             if cfg!(feature = "npm") {
                 cmd.arg("--no-npm");
             }

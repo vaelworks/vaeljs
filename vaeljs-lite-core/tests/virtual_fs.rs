@@ -9,7 +9,7 @@ use vaeljs_lite_core::{Runtime, RuntimeOptions};
 #[test]
 fn virtual_fs_shared_surface_and_inode_lifetime() {
     Runtime::with_options(
-        RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+        RuntimeOptions::allow_all().with_virtual_fs(std::collections::BTreeMap::new()),
     )
     .unwrap()
     .run_source(
@@ -50,10 +50,12 @@ check(disposed);
 
 #[cfg(feature = "virtual-fs")]
 fn run_vfs(source: &str) {
-    Runtime::with_options(RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()))
-        .unwrap()
-        .run_source("/contract.js", source)
-        .unwrap();
+    Runtime::with_options(
+        RuntimeOptions::allow_all().with_virtual_fs(std::collections::BTreeMap::new()),
+    )
+    .unwrap()
+    .run_source("/contract.js", source)
+    .unwrap();
 }
 
 #[cfg(feature = "virtual-fs")]
@@ -350,7 +352,7 @@ fn virtual_fs_never_writes_host_paths_or_host_temp_directory() {
     let target = host.path().join("vfs-only");
     let quoted = serde_json::to_string(target.to_str().unwrap()).unwrap();
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+        RuntimeOptions::allow_all().with_virtual_fs(std::collections::BTreeMap::new()),
     )
     .unwrap();
     runtime
@@ -380,7 +382,7 @@ fn stderr_sink_captures_console_error_without_affecting_stdout() {
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&stdout))
             .with_stderr(Arc::clone(&stderr)),
     )
@@ -407,7 +409,7 @@ console.error("err-1");
 #[test]
 fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
     let mut inf_rt =
-        Runtime::with_options(RuntimeOptions::new().with_interrupt_budget(5)).expect("rt");
+        Runtime::with_options(RuntimeOptions::allow_all().with_interrupt_budget(5)).expect("rt");
     let err = inf_rt
         .run_source("loop.js", "while (true) {}")
         .expect_err("infinite loop should abort");
@@ -417,14 +419,15 @@ fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
     );
 
     let mut stack_rt =
-        Runtime::with_options(RuntimeOptions::new().with_max_stack_size(256 * 1024)).expect("rt");
+        Runtime::with_options(RuntimeOptions::allow_all().with_max_stack_size(256 * 1024))
+            .expect("rt");
     let err = stack_rt
         .run_source("rec.js", "function f(n) { return f(n + 1) + 1; } f(0);")
         .expect_err("deep recursion should throw");
     assert!(!err.to_string().is_empty());
 
     let mut zero_stack_rt =
-        Runtime::with_options(RuntimeOptions::new().with_max_stack_size(0)).expect("rt");
+        Runtime::with_options(RuntimeOptions::allow_all().with_max_stack_size(0)).expect("rt");
     let err = zero_stack_rt
         .run_source("rec.js", "function f(n) { return f(n + 1) + 1; } f(0);")
         .expect_err("deep recursion should throw");
@@ -434,7 +437,7 @@ fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
     );
 
     let mut mem_rt =
-        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+        Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(8 * 1024 * 1024))
             .expect("rt");
     let err = mem_rt
         .run_source(
@@ -445,7 +448,7 @@ fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
     assert!(!err.to_string().is_empty());
 
     // Zero must not silently disable memory/stack enforcement.
-    let zero_mem_err = Runtime::with_options(RuntimeOptions::new().with_memory_limit(0));
+    let zero_mem_err = Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(0));
     assert!(zero_mem_err.is_err());
 }
 
@@ -454,7 +457,7 @@ fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
 fn force_tty_overrides_is_stdout_tty_even_with_captured_stdout() {
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&stdout))
             .with_force_tty(false),
     )
@@ -497,7 +500,7 @@ fn virtual_fs_runs_multi_file_typescript_via_run_virtual_file_and_run_file() {
 
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&stdout))
             .with_virtual_fs(files),
     )
@@ -516,7 +519,7 @@ fn virtual_fs_runs_multi_file_typescript_via_run_virtual_file_and_run_file() {
     );
     let stdout2 = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut runtime2 = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&stdout2))
             .with_virtual_fs(files2),
     )
@@ -623,7 +626,7 @@ try {
     );
 
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     runtime
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
@@ -874,7 +877,7 @@ if (hasPe) {{
     );
 
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     runtime
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
@@ -925,7 +928,7 @@ assert(keyErr === "INVALID_DATA", `expected key INVALID_DATA, got ${keyErr}`);
     );
 
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     runtime
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
@@ -1072,7 +1075,7 @@ for (const spec of [
     );
 
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(true)
             .with_virtual_fs(files),
     )
@@ -1130,7 +1133,7 @@ assert(asyncCode === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLA
     );
 
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     runtime
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
@@ -1188,7 +1191,7 @@ assert(frag.querySelectorAll("li.row").length === 2);
     );
 
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     runtime
         .run_virtual_file("/main.ts")
         .expect("run_virtual_file");
@@ -1224,7 +1227,7 @@ console.log(mul(p.a, p.b), dyn.mul(2, 3));
 
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut rt = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_stdout(Arc::clone(&stdout))
             .with_virtual_fs(files.clone()),
     )
@@ -1236,8 +1239,9 @@ console.log(mul(p.a, p.b), dyn.mul(2, 3));
         "42 6\n"
     );
 
-    let mut rt_bad = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files.clone()))
-        .expect("runtime");
+    let mut rt_bad =
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files.clone()))
+            .expect("runtime");
     let err = rt_bad
         .run_virtual_file("/app/bad.vts")
         .expect_err("non-erasable .vts must fail");
@@ -1247,7 +1251,7 @@ console.log(mul(p.a, p.b), dyn.mul(2, 3));
     );
 
     let mut rt_decl =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     let err = rt_decl
         .run_virtual_file("/app/types.d.vts")
         .expect_err(".d.vts must fail");
@@ -1292,7 +1296,7 @@ if (dynamic.default !== data) throw new Error("dynamic identity");
     files.insert("/blob.bin".to_owned(), vec![0x00, 0xff, 0x80]);
     files.insert("/mod.js".to_owned(), b"export const value = 1;\n".to_vec());
 
-    Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))
+    Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files))
         .expect("runtime")
         .run_virtual_file("/main.js")
         .expect("virtual-fs import attributes");
@@ -1327,7 +1331,7 @@ if (bytes.default[0] !== 0 || bytes.default[1] !== 255) throw new Error("bytes h
     );
     files.insert("/blob.bin".to_owned(), vec![0x00, 0xff]);
 
-    Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))
+    Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files))
         .expect("runtime")
         .run_virtual_file("/main.js")
         .expect("virtual-fs hijack resistance");
@@ -1385,7 +1389,7 @@ const asyncCfg = await buildConfig({{ sources: [jsonFile({{ name: "asyncjson", p
 check(asyncCfg.get("from") === "vfs", "async virtual json not read");
 "##
     );
-    let result = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))
+    let result = Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files))
         .expect("runtime")
         .run_source("/config.js", &source);
     let _ = std::fs::remove_dir_all(&host_dir);
@@ -1400,7 +1404,7 @@ check(asyncCfg.get("from") === "vfs", "async virtual json not read");
 #[test]
 fn virtual_fs_log_file_fails_closed_with_unsupported() {
     let result = Runtime::with_options(
-        RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+        RuntimeOptions::allow_all().with_virtual_fs(std::collections::BTreeMap::new()),
     )
     .unwrap()
     .run_source(
@@ -1435,7 +1439,7 @@ fn virtual_fs_telemetry_env_never_seeds_from_host() {
     const CHILD_MARKER: &str = "VAEL_VIRTUAL_FS_TELEMETRY_TEST_CHILD";
     if std::env::var_os(CHILD_MARKER).is_some() {
         let result = Runtime::with_options(
-            RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+            RuntimeOptions::allow_all().with_virtual_fs(std::collections::BTreeMap::new()),
         )
         .unwrap()
         .run_source(

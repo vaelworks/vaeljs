@@ -153,6 +153,17 @@ fn run_file(path: &Path) -> Output {
     vaeljs_command().arg(path).output().expect("spawn vaeljs")
 }
 
+/// Runs a file with `--allow-all`: the explicit Phase 7 opt-in for
+/// cases whose guest code imports sibling files or touches ambient
+/// host resources (deny-by-default otherwise).
+fn run_file_allow_all(path: &Path) -> Output {
+    vaeljs_command()
+        .arg("--allow-all")
+        .arg(path)
+        .output()
+        .expect("spawn vaeljs")
+}
+
 /// Runs the command and fails the test if it is still alive at `timeout`.
 ///
 /// A regression in the V8/Tokio lifecycle aborts the process, which `output`
@@ -168,10 +179,24 @@ fn run_file_with_timeout(path: &Path, timeout: Duration) -> Output {
     run_child(child, timeout)
 }
 
+/// [`run_file_with_timeout`] with `--allow-all` (Phase 7 opt-in for
+/// cases whose guest code touches ambient host resources).
+fn run_file_with_timeout_allow_all(path: &Path, timeout: Duration) -> Output {
+    let child = vaeljs_command()
+        .arg("--allow-all")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vaeljs");
+    run_child(child, timeout)
+}
+
 /// Runs `vaeljs` with an isolated `SSH_AUTH_SOCK`, for agent tests.
 #[cfg(unix)]
 fn run_file_with_agent(path: &Path, socket: &Path, timeout: Duration) -> Output {
     let child = vaeljs_command()
+        .arg("--allow-all")
         .arg(path)
         .env("SSH_AUTH_SOCK", socket)
         .stdout(Stdio::piped())
@@ -379,7 +404,7 @@ fn resolves_relative_imports_from_each_module() {
         "export function square(n) { return n * n; }\n",
     );
 
-    let output = run_file(&project.path("main.js"));
+    let output = run_file_allow_all(&project.path("main.js"));
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "9\n");
@@ -395,7 +420,7 @@ fn resolves_a_file_url_import() {
         &format!("import {{ value }} from \"{url}\";\nconsole.log(value);\n"),
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "8\n");
@@ -424,7 +449,7 @@ fn resolves_dynamic_imports() {
         "const module = await import(\"./greet.js\");\nconsole.log(module.greet());\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "hi\n");
@@ -938,7 +963,7 @@ fn a_local_module_named_age_is_not_shadowed() {
         "import { value } from \"./age.js\";\nimport { generateIdentity } from \"vael:age\";\nconsole.log(value, generateIdentity().identity.startsWith(\"AGE-SECRET-KEY-PQ-1\"));\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "7 true\n");
@@ -954,7 +979,7 @@ fn a_local_module_named_crypto_is_not_shadowed() {
         "import { value } from \"./crypto.js\";\nimport { generateEnvelopeKey } from \"vael:crypto\";\nconsole.log(value, generateEnvelopeKey().length);\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "7 32\n");
@@ -970,7 +995,7 @@ fn a_local_module_named_console_is_not_shadowed() {
         "import { value } from \"./console.js\";\nimport * as builtin from \"vael:console\";\nconsole.log(value, builtin.default === globalThis.console);\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "7 true\n");
@@ -1514,7 +1539,7 @@ fn a_local_module_named_chars_is_not_shadowed() {
         "import { value } from \"./chars.js\";\nconsole.log(value);\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "7\n");
@@ -1529,7 +1554,7 @@ fn a_local_module_named_path_is_not_shadowed() {
         "import { value } from \"./path.js\";\nimport { posix } from \"vael:path\";\nconsole.log(value, posix.join(\"/a\", \"b\"));\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "7 /a/b\n");
@@ -1637,7 +1662,7 @@ export function area(shape: { width: number }): number {
     );
 
     let mut file = project.path("main.ts");
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "square 9\n[square 9]\n42\n");
@@ -1648,7 +1673,7 @@ export function area(shape: { width: number }): number {
         "main.js",
         "import { area } from \"./lib/math.ts\";\nconsole.log(area({ width: 4 }));\n",
     );
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "16\n");
@@ -1757,7 +1782,7 @@ fn refuses_a_tsx_import_and_exits_1() {
         "import { x } from \"./view.tsx\";\nconsole.log(x);\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
@@ -1774,7 +1799,7 @@ fn reports_a_typescript_import_that_cannot_be_stripped_and_exits_1() {
         "import { Color } from \"./bad.ts\";\nconsole.log(Color.Red);\n",
     );
 
-    let output = run_file(&file);
+    let output = run_file_allow_all(&file);
 
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
@@ -1833,7 +1858,7 @@ fn help_describes_the_exit_codes_the_cli_uses() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
     assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
-    assert!(text.lines().count() < 46, "{}", text.lines().count());
+    assert!(text.lines().count() < 50, "{}", text.lines().count());
 }
 
 #[test]
@@ -1940,8 +1965,7 @@ fn expected_help() -> String {
     let add_install_lines = "";
 
     #[cfg(feature = "vael-env")]
-    let eval_example =
-        "vjs MY_VAR=test -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\"";
+    let eval_example = "vjs MY_VAR=test --allow-all -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\"";
     #[cfg(not(feature = "vael-env"))]
     let eval_example = "vjs -e \"console.log(1 + 1);\"";
 
@@ -1963,8 +1987,11 @@ Subcommands:
 {db_line}
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}{allow_native_line}  --only-explicit/--allow-<domain>/--deny-<domain>  permission flags (e.g. --allow-env=read@glob:APP_*)
-  --allow-all/--deny-all  grant/deny every permission domain
+{remote_options}{allow_native_line}  --only-explicit      use only CLI permission flags (ignore VAELJS_* env and vael.jsonc permissions)
+  --allow-<domain>/--deny-<domain>  scoped grants/denies (e.g. --allow-env=read@glob:APP_*, --deny-fs=write@path:./secret, --deny-sys=stdout,stderr); denies always win
+  --allow-all/--deny-all  grant/deny every permission domain (--allow-all keeps --allow-native/--allow-remote/--allow-scripts as separate gates)
+  --policy=<file>      trusted JS policy script run in an isolated policy VM (see VAELJS_POLICY)
+  Permissions are deny-by-default: with no permission flags, VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console output (sys:stdout,stderr) and reading the entry file itself are granted. Use --allow-all for trusted code, or --allow-<domain> for scoped grants. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>, VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY mirror the flags.
   --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
@@ -2346,7 +2373,7 @@ fn rejects_import_attributes_and_exits_1() {
 
     for (name, source, expected) in cases {
         let file = project.write(name, source);
-        let output = run_file(&file);
+        let output = run_file_allow_all(&file);
         assert_eq!(output.status.code(), Some(1), "{name}");
         let message = stderr(&output);
         assert!(
@@ -2915,7 +2942,7 @@ console.log("ssh ok");
     .replace("__HOST_KEY__", &ssh_bytes(&fixture.host_key));
     let file = project.write("ssh-cli.js", &script);
 
-    let output = run_file_with_timeout(&file, Duration::from_secs(30));
+    let output = run_file_with_timeout_allow_all(&file, Duration::from_secs(30));
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "ssh ok\n");
     assert_eq!(stderr(&output), "");
@@ -3354,8 +3381,9 @@ fn run_args_with_env_and_cache_home(
 fn seed_remote_cache(cache_home: &Path, url: &str) {
     let cache_dir = cache_home.join("vaeljs").join("packages");
     let expected = url.to_string();
-    let mut runtime = Runtime::with_remote_transport(
-        RemoteOptions::new().with_cache_dir(&cache_dir),
+    let mut runtime = Runtime::with_options_and_transport(
+        vaeljs_core::RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(&cache_dir)),
         move |requested, _timeout, _if_none_match, _if_modified_since| {
             if requested != expected {
                 return Err("unexpected remote URL".to_string());
@@ -3387,8 +3415,8 @@ fn test_command_accepts_allow_remote_for_remote_imports() {
     let path = file.to_str().expect("utf-8 path");
 
     for prefix in [
-        ["--allow-remote", "test"].as_slice(),
-        ["test", "--allow-remote"].as_slice(),
+        ["--allow-all", "--allow-remote", "test"].as_slice(),
+        ["test", "--allow-all", "--allow-remote"].as_slice(),
     ] {
         let mut args = prefix.to_vec();
         args.push(path);
@@ -3428,7 +3456,7 @@ fn test_command_allow_remote_reaches_every_selected_file() {
     let second = second.to_str().expect("utf-8 path");
 
     let output = run_args_with_cache_home(
-        &["--allow-remote", "test", first, second],
+        &["--allow-all", "--allow-remote", "test", first, second],
         &cache_home,
         Duration::from_secs(20),
     );
@@ -3470,7 +3498,11 @@ fn test_command_refuses_remote_imports_without_allow_remote() {
     seed_remote_cache(&cache_home, loopback.url());
     let path = file.to_str().expect("utf-8 path");
 
-    let output = run_args_with_cache_home(&["test", path], &cache_home, Duration::from_secs(10));
+    let output = run_args_with_cache_home(
+        &["--allow-all", "test", path],
+        &cache_home,
+        Duration::from_secs(10),
+    );
 
     assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
     let message = stderr(&output);
@@ -3497,7 +3529,7 @@ fn env_allow_remote_absent_and_false_keep_remote_disabled() {
             .into_iter()
             .collect();
         let output = run_args_with_env_and_cache_home(
-            &["test", path],
+            &["--allow-all", "test", path],
             &environment,
             &cache_home,
             Duration::from_secs(10),
@@ -3533,7 +3565,7 @@ fn env_allow_remote_true_enables_remote_imports_in_a_module() {
     let path = file.to_str().expect("utf-8 path");
 
     let output = run_args_with_env_and_cache_home(
-        &[path],
+        &["--allow-all", path],
         &[("VAELJS_ALLOW_REMOTE", "1")],
         &cache_home,
         Duration::from_secs(10),
@@ -3554,7 +3586,7 @@ fn env_allow_remote_true_enables_remote_imports_in_the_test_command() {
     let path = file.to_str().expect("utf-8 path");
 
     let output = run_args_with_env_and_cache_home(
-        &["test", path],
+        &["--allow-all", "test", path],
         &[("VAELJS_ALLOW_REMOTE", "true")],
         &cache_home,
         Duration::from_secs(10),
@@ -3634,7 +3666,7 @@ fn explicit_remote_flags_override_the_environment_setting() {
     let path = file.to_str().expect("utf-8 path");
 
     let disabled = run_args_with_env_and_cache_home(
-        &["--no-allow-remote", "test", path],
+        &["--allow-all", "--no-allow-remote", "test", path],
         &[("VAELJS_ALLOW_REMOTE", "true")],
         &cache_home,
         Duration::from_secs(10),
@@ -3652,7 +3684,7 @@ fn explicit_remote_flags_override_the_environment_setting() {
     );
 
     let enabled = run_args_with_env_and_cache_home(
-        &["test", "--allow-remote", path],
+        &["test", "--allow-all", "--allow-remote", path],
         &[("VAELJS_ALLOW_REMOTE", "false")],
         &cache_home,
         Duration::from_secs(10),
@@ -4273,7 +4305,7 @@ console.log(`${greet("vael")}:${double(21)}`);
 "#,
     );
 
-    let output = run_file(&entry);
+    let output = run_file_allow_all(&entry);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "hi vael:42\n");
 }
@@ -4293,7 +4325,7 @@ fn discovers_vael_json_for_run_and_test() {
         "src/main.js",
         "import { greet } from \"greet\";\nconsole.log(greet);\n",
     );
-    let output = run_file(&entry);
+    let output = run_file_allow_all(&entry);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "hi\n");
 
@@ -4301,7 +4333,7 @@ fn discovers_vael_json_for_run_and_test() {
         "src/greet.test.js",
         "import test from \"vael:test\";\nimport { greet } from \"greet\";\ntest(\"vael.json import\", () => {\n  if (greet !== \"hi\") throw new Error(\"bad\");\n});\n",
     );
-    let tested = run_args(&["test", test_file.to_str().unwrap()]);
+    let tested = run_args(&["--allow-all", "test", test_file.to_str().unwrap()]);
     assert_eq!(tested.status.code(), Some(0), "stderr: {}", stderr(&tested));
     assert!(
         stdout(&tested).contains("ok 1 - vael.json import"),
@@ -4360,7 +4392,7 @@ console.log([shared, local, bMain, bExtra].join("|"));
 "#,
     );
 
-    let output = run_file(&entry);
+    let output = run_file_allow_all(&entry);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "from-root|from-a|from-b|extra-b\n");
 
@@ -4369,7 +4401,7 @@ console.log([shared, local, bMain, bExtra].join("|"));
         "packages/a/bad.ts",
         r#"import { priv } from "@ws/b/private"; console.log(priv);"#,
     );
-    let bad_output = run_file(&bad);
+    let bad_output = run_file_allow_all(&bad);
     assert_eq!(bad_output.status.code(), Some(1));
     assert!(
         stderr(&bad_output).contains("not exported"),
@@ -4411,7 +4443,7 @@ fn unrelated_nested_standalone_manifest_does_not_get_overridden_by_parent_worksp
         "import { who } from 'alias';\nconsole.log(who);\n",
     );
 
-    let output = run_file(&entry);
+    let output = run_file_allow_all(&entry);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), "standalone\n");
 }
@@ -4470,12 +4502,12 @@ fn config_and_no_config_flags_control_manifest_loading_and_reject_conflicts() {
     let custom_cfg_path = custom_cfg.to_str().expect("utf-8 path");
 
     // `--config <path>` overrides discovery (bypassing the malformed root `vael.jsonc`).
-    let ok = run_args(&["--config", custom_cfg_path, entry_path]);
+    let ok = run_args(&["--allow-all", "--config", custom_cfg_path, entry_path]);
     assert_eq!(ok.status.code(), Some(0), "stderr: {}", stderr(&ok));
     assert_eq!(stdout(&ok), "from-explicit-config\n");
 
     // `--no-config` ignores the malformed `vael.jsonc` and runs without import map -> fails at runtime (1).
-    let no_cfg = run_args(&["--no-config", entry_path]);
+    let no_cfg = run_args(&["--allow-all", "--no-config", entry_path]);
     assert_eq!(no_cfg.status.code(), Some(1), "stderr: {}", stderr(&no_cfg));
     assert!(
         stderr(&no_cfg).contains("bare module specifiers"),
@@ -4591,10 +4623,19 @@ fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
                 "import test from \"vael:test\";\nimport {{ val }} from \"dep\";\ntest(\"cfg\", () => {{\n  if (val !== \"{marker}\") throw new Error(\"bad\");\n}});\n"
             ),
         );
-        let ran = run_in(dir, &["--config", file_name, "main.js"]);
+        let ran = run_in(dir, &["--allow-all", "--config", file_name, "main.js"]);
         assert_eq!(ran.status.code(), Some(0), "{file_name}: {}", stderr(&ran));
         assert_eq!(stdout(&ran), format!("{marker}\n"));
-        let tested = run_in(dir, &["--config", file_name, "test", "sample.test.js"]);
+        let tested = run_in(
+            dir,
+            &[
+                "--allow-all",
+                "--config",
+                file_name,
+                "test",
+                "sample.test.js",
+            ],
+        );
         assert_eq!(
             tested.status.code(),
             Some(0),
@@ -4769,7 +4810,8 @@ fn manifest_https_target_respects_allow_remote_gate() {
     let path = entry.to_str().expect("utf-8 path");
 
     // Without `--allow-remote`: fails closed even though cache is seeded.
-    let denied = run_args_with_cache_home(&[path], &cache_home, Duration::from_secs(10));
+    let denied =
+        run_args_with_cache_home(&["--allow-all", path], &cache_home, Duration::from_secs(10));
     assert_eq!(denied.status.code(), Some(1), "stderr: {}", stderr(&denied));
     assert!(
         stderr(&denied).contains("remote module loading is disabled"),
@@ -4779,7 +4821,7 @@ fn manifest_https_target_respects_allow_remote_gate() {
 
     // With `--allow-remote`: resolves `remote-mod` through manifest and loads cached HTTPS module.
     let allowed = run_args_with_cache_home(
-        &["--allow-remote", path],
+        &["--allow-all", "--allow-remote", path],
         &cache_home,
         Duration::from_secs(10),
     );
@@ -4838,11 +4880,11 @@ test("workspace import in vjs test", () => {
     );
     let test_path = test_file.to_str().expect("utf-8 path");
 
-    let pass = run_args(&["test", test_path]);
+    let pass = run_args(&["--allow-all", "test", test_path]);
     assert_eq!(pass.status.code(), Some(0), "stderr: {}", stderr(&pass));
     assert!(stdout(&pass).contains("ok 1 - workspace import in vjs test"));
 
-    let disabled = run_args(&["test", "--no-config", test_path]);
+    let disabled = run_args(&["--allow-all", "test", "--no-config", test_path]);
     assert_eq!(
         disabled.status.code(),
         Some(1),
@@ -5184,7 +5226,7 @@ console.log(npmGreet("explicit"));
         let main_str = main.to_str().unwrap();
 
         let out = run_args_with_env(
-            &["--frozen-lockfile", "--offline", main_str],
+            &["--allow-all", "--frozen-lockfile", "--offline", main_str],
             &[("XDG_CACHE_HOME", cache_str)],
         );
         assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -5213,7 +5255,7 @@ console.log(npmGreet("explicit"));
         bad_lock.write_atomic(&project.path("vael.lock")).unwrap();
 
         let tampered_out = run_args_with_env(
-            &["--frozen-lockfile", "--offline", main_str],
+            &["--allow-all", "--frozen-lockfile", "--offline", main_str],
             &[("XDG_CACHE_HOME", cache_str)],
         );
         assert_eq!(tampered_out.status.code(), Some(1));
@@ -5257,6 +5299,7 @@ console.log(`${a}:${b}`);
             .env_remove("HOME")
             .env_remove("XDG_CACHE_HOME")
             .env_remove("USERPROFILE")
+            .arg("--allow-all")
             .arg(&main)
             .output()
             .expect("spawn vaeljs");
@@ -5328,7 +5371,12 @@ console.log(`${a}:${b}`);
             .env("HOME", home.path())
             .env("XDG_CACHE_HOME", xdg_cache.path())
             .env("VAEL_SECRET_SENTINEL", "top_secret_token")
-            .args(["--no-config", "--offline", "--frozen-lockfile"])
+            .args([
+                "--allow-all",
+                "--no-config",
+                "--offline",
+                "--frozen-lockfile",
+            ])
             .arg(&main)
             .output()
             .expect("spawn vaeljs --no-config");
@@ -5512,8 +5560,12 @@ test("ancestor vael.jsonc npm exact and prefix subpath", async () => {
 
         // 1. `vjs apps/nested/sub/main.ts` and `vjs test apps/nested/sub/app.test.ts`
         // succeed offline from pre-seeded CAS + ancestor `vael.lock`.
-        let npm_run =
-            run_in_project(&["--frozen-lockfile", "--offline", "apps/nested/sub/main.ts"]);
+        let npm_run = run_in_project(&[
+            "--allow-all",
+            "--frozen-lockfile",
+            "--offline",
+            "apps/nested/sub/main.ts",
+        ]);
         assert_eq!(
             npm_run.status.code(),
             Some(0),
@@ -5523,6 +5575,7 @@ test("ancestor vael.jsonc npm exact and prefix subpath", async () => {
         assert_eq!(stdout(&npm_run), "cli-npm-root|cli-npm-sub|cli-npm-root\n");
 
         let npm_test = run_in_project(&[
+            "--allow-all",
             "test",
             "--frozen-lockfile",
             "--offline",
@@ -5728,7 +5781,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
                 .expect("ancestor vael.jsonc");
         let resolver = vaeljs_core::ImportResolver::from_manifest(&discovered);
         let replies_ref = Arc::clone(&remote_replies);
-        let seed_opts = vaeljs_core::RuntimeOptions::new()
+        let seed_opts = vaeljs_core::RuntimeOptions::allow_all()
             .with_remote(RemoteOptions::new().with_cache_dir(&packages_cache))
             .with_npm_cache_dir(&packages_cache)
             .with_offline(true)
@@ -5754,6 +5807,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         .expect("seed all remote schemes into XDG_CACHE_HOME");
 
         let cli_all_run = run_in_project(&[
+            "--allow-all",
             "--allow-remote",
             "--offline",
             "apps/nested/sub/all_schemes.ts",
@@ -5770,6 +5824,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         );
 
         let cli_all_test = run_in_project(&[
+            "--allow-all",
             "test",
             "--allow-remote",
             "--offline",
@@ -6095,6 +6150,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
             "import { value } from \"hello-vael\";\nif (value !== 7) throw new Error(\"bad\");\nconsole.log(\"offline-ok\");\n",
         );
         let ran = npm_cmd(&work, cache_str, home_str)
+            .arg("--allow-all")
             .arg("app.vjs")
             .output()
             .expect("spawn run");
@@ -6335,6 +6391,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         )
         .unwrap();
         let ran = npm_cmd(&member_b, cache_str, home_str)
+            .arg("--allow-all")
             .arg("app.vjs")
             .output()
             .expect("spawn member script");
@@ -6768,7 +6825,11 @@ fn webapp_example_passes_vaeljs_test_suite() {
         .expect("workspace root")
         .join("examples/webapp/app.test.ts");
     let output = run_args_with_timeout(
-        &["test", test_file.to_str().expect("utf-8 test path")],
+        &[
+            "--allow-all",
+            "test",
+            test_file.to_str().expect("utf-8 test path"),
+        ],
         Duration::from_secs(30),
     );
     assert_eq!(
@@ -6814,6 +6875,7 @@ fn webapp_example_main_serves_live_http_round_trip() {
 
     let mut guard = ChildGuard(Some(
         vaeljs_command()
+            .arg("--allow-all")
             .arg(&main_file)
             .env("HOST", "127.0.0.1")
             .env("PORT", "0")
@@ -7013,6 +7075,7 @@ console.log(
         .env_remove("VAELJS_ALLOW_REMOTE")
         .env_remove("NO_COLOR")
         .env_remove("FORCE_COLOR")
+        .arg("--allow-all")
         .arg(&file)
         .output()
         .expect("run vjs");
@@ -7023,6 +7086,7 @@ console.log(
         .env_remove("VAELJS_ALLOW_REMOTE")
         .env("NO_COLOR", "1")
         .env("FORCE_COLOR", "3")
+        .arg("--allow-all")
         .arg(&file)
         .output()
         .expect("run vjs FORCE_COLOR=3");
@@ -7033,6 +7097,7 @@ console.log(
         .env_remove("VAELJS_ALLOW_REMOTE")
         .env_remove("FORCE_COLOR")
         .env("NO_COLOR", "1")
+        .arg("--allow-all")
         .arg(&file)
         .output()
         .expect("run vjs NO_COLOR=1");
@@ -7700,6 +7765,7 @@ fn eval_anchors_relative_imports_and_import_meta_to_cwd() {
     let output = run_in(
         project.dir.path(),
         &[
+            "--allow-all",
             "-e",
             "import { value } from './helper.vjs'; console.log(value); console.log(import.meta.url);",
         ],
@@ -7734,7 +7800,7 @@ fn eval_discovers_manifest_and_honors_flags_on_either_side() {
     project.write("greet.js", "export const greet = 'hi';\n");
     let code = "import { greet } from 'greet'; console.log(greet);";
 
-    let found = run_in(project.dir.path(), &["-e", code]);
+    let found = run_in(project.dir.path(), &["--allow-all", "-e", code]);
     assert_eq!(found.status.code(), Some(0), "{}", stderr(&found));
     assert_eq!(stdout(&found), "hi\n");
 
@@ -7787,7 +7853,11 @@ fn eval_discovers_manifest_and_honors_flags_on_either_side() {
         project.write("msg.js", "export const msg = 'pkg';\n");
         let pkg = run_in(
             project.dir.path(),
-            &["-e", "import { msg } from '#msg'; console.log(msg);"],
+            &[
+                "--allow-all",
+                "-e",
+                "import { msg } from '#msg'; console.log(msg);",
+            ],
         );
         assert_eq!(pkg.status.code(), Some(0), "{}", stderr(&pkg));
         assert_eq!(stdout(&pkg), "pkg\n");
@@ -7825,7 +7895,7 @@ import process from "node:process";
 import { spawnSync } from "node:child_process";
 if (get("MY_VAR") !== "from-inline") process.exit(2);
 if (process.env.MY_VAR !== "from-inline") process.exit(3);
-const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:os/env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
+const child = spawnSync(process.execPath, ["--allow-all", "-e", "import { get } from 'vael:os/env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
 if (child.error) {
   console.error(String(child.error));
   process.exit(6);
@@ -7836,7 +7906,10 @@ if (child.status !== 0) {
 }
 console.log("child-ok");
 "#;
-    let output = run_in(project.dir.path(), &["MY_VAR=from-inline", "-e", code]);
+    let output = run_in(
+        project.dir.path(),
+        &["MY_VAR=from-inline", "--allow-all", "-e", code],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "child-ok\n");
 
@@ -7847,6 +7920,7 @@ console.log("child-ok");
             "FOO=a=b=c",
             "BAR=hello world",
             "BAZ=",
+            "--allow-all",
             "-e",
             "import { get } from 'vael:os/env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
         ],
@@ -7861,7 +7935,13 @@ console.log("child-ok");
     let test_file = project.path("env.test.js");
     let test_out = vaeljs_command()
         .current_dir(project.dir.path())
-        .args(["A=1", "B=2", "test", test_file.to_str().unwrap()])
+        .args([
+            "A=1",
+            "B=2",
+            "--allow-all",
+            "test",
+            test_file.to_str().unwrap(),
+        ])
         .output()
         .expect("spawn vaeljs");
     assert_eq!(test_out.status.code(), Some(0), "{}", stderr(&test_out));
@@ -7920,7 +8000,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run_args(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(text.lines().count() < 46, "{}", text.lines().count());
+    assert!(text.lines().count() < 50, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",
@@ -7945,7 +8025,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     #[cfg(feature = "vael-env")]
     assert!(
         text.contains(
-            "vjs MY_VAR=test -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\""
+            "vjs MY_VAR=test --allow-all -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\""
         ),
         "missing vael:os/env eval example: {text}"
     );
@@ -8109,7 +8189,7 @@ fn task_shorthand_loses_to_files_builtins_and_no_config() {
             "env-file.vjs",
             "import { get } from 'vael:os/env'; console.log(get('ENV'));\n",
         );
-        let with_env = run_tasks(dir, &["ENV=prod", "./env-file.vjs"]);
+        let with_env = run_tasks(dir, &["ENV=prod", "--allow-all", "./env-file.vjs"]);
         assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
         assert_eq!(stdout(&with_env), "prod\n");
     }
@@ -8829,7 +8909,7 @@ fn cli_deny_overrides_manifest_allow() {
     let project = permission_project();
     project.write(
         "vael.jsonc",
-        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"sys\", \"verbs\": [\"stdout\", \"stderr\"] } ] } }\n",
     );
     let output = run_in_project(
         &project,
@@ -8933,13 +9013,42 @@ fn permission_env_var_scopes_run() {
     assert!(contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"), "{out}");
 }
 
+/// Phase 7 cutover: a bare invocation is deny-by-default (the CLI
+/// baseline still lets `console.*` print and the entry file load, but
+/// env/fs effects deny), while `--allow-all` preserves the old
+/// unrestricted behavior.
 #[test]
 #[cfg(all(feature = "vael-env", feature = "node-compat"))]
-fn default_unrestricted_invocation_unaffected() {
+fn default_invocation_is_deny_by_default_and_allow_all_unaffected() {
     let project = permission_project();
     let output = run_in_project(
         &project,
         &["main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(
+        contains_line(&out, "private:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(
+        contains_line(&out, "secretfile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(
+        contains_line(&out, "writesecret:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(!project.path("secret/new.txt").exists());
+
+    let output = run_in_project(
+        &project,
+        &["--allow-all", "main.js"],
         &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -8950,13 +9059,228 @@ fn default_unrestricted_invocation_unaffected() {
     assert!(contains_line(&out, "writesecret:ok"), "{out}");
 }
 
+/// Phase 7 cutover (CLI): with no permission flags the CLI baseline
+/// (`sys:stdout,stderr@resource:stdio` plus `fs:read` on the single
+/// trusted entry file) keeps `console.*` and entry loading working,
+/// while `vael:os/env`, `vael:fs` reads of other files, and `fetch`
+/// deny by default. `--allow-all` opts back into unrestricted access.
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn cli_default_baseline_allows_console_and_entry_but_denies_ambient_io() {
+    let project = Project::new();
+    project.write("sibling.txt", "sibling-secret\n");
+
+    // Console output works by default (baseline sys:stdout grant).
+    let console = run_in(
+        project.dir.path(),
+        &["-e", "console.log('hi'); console.error('err');"],
+    );
+    assert_eq!(console.status.code(), Some(0), "{}", stderr(&console));
+    assert_eq!(stdout(&console), "hi\n");
+    assert_eq!(stderr(&console), "err\n");
+
+    // Load-bearing default-network proof: a real listening loopback
+    // server counts connections. The denied run must throw a permission
+    // error with zero connections received (not merely fail to connect
+    // to a dead port), and the `--allow-all` control below must connect.
+    let (probe_port, fetch_connections, stop_fetch_server, fetch_server) = {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("listener nonblocking");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_connections = Arc::clone(&connections);
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        server_connections.fetch_add(1, Ordering::SeqCst);
+                        use std::io::{Read as _, Write as _};
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, connections, stop, server)
+    };
+
+    // Env reads deny by default; net queries deny; fetch never connects.
+    let probe = r#"
+        import { get } from 'vael:os/env';
+        try { get('P7_X'); console.log('env:ok'); }
+        catch (e) { console.log('env:' + e.code); }
+        const net = Vael.permissions.querySync({ domain: 'net', verb: 'connect', target: 'host:127.0.0.1:__PORT__' });
+        console.log('net:' + net.state);
+        try { await fetch('http://127.0.0.1:__PORT__/'); console.log('fetch:ok'); }
+        catch (e) { console.log('fetch:' + e.code); }
+        "#
+    .replace("__PORT__", &probe_port.to_string());
+    let denied = run_in(project.dir.path(), &["P7_X=1", "-e", &probe]);
+    assert_eq!(denied.status.code(), Some(0), "{}", stderr(&denied));
+    let out = stdout(&denied);
+    assert!(contains_line(&out, "env:VAEL_PERMISSION_DENIED"), "{out}");
+    assert!(contains_line(&out, "net:denied"), "{out}");
+    assert!(
+        contains_line(&out, "fetch:ERR_ACCESS_DENIED")
+            || contains_line(&out, "fetch:VAEL_PERMISSION_DENIED"),
+        "default fetch must throw a permission-denied code, got: {out}"
+    );
+    assert!(!out.contains("fetch:ok"), "{out}");
+    assert_eq!(
+        fetch_connections.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "denied default fetch must not open any connection"
+    );
+
+    // The baseline grants fs:read on the entry file itself only:
+    // reading `./main.js` succeeds, reading a sibling file denies.
+    project.write(
+        "main.js",
+        r#"
+        import { readFileSync } from 'node:fs';
+        const self = readFileSync('./main.js', 'utf8');
+        console.log('self:' + self.includes('ENTRY_MARKER'));
+        try { readFileSync('./sibling.txt', 'utf8'); console.log('sibling:ok'); }
+        catch (e) { console.log('sibling:' + e.code); }
+        // ENTRY_MARKER
+        "#,
+    );
+    let entry_run = run_in(project.dir.path(), &["main.js"]);
+    assert_eq!(entry_run.status.code(), Some(0), "{}", stderr(&entry_run));
+    let out = stdout(&entry_run);
+    assert!(contains_line(&out, "self:true"), "{out}");
+    assert!(contains_line(&out, "sibling:ERR_ACCESS_DENIED"), "{out}");
+
+    // `--allow-all` grants env/fs/net again.
+    let allowed_probe = probe.replace("get('P7_X')", "console.log('env:' + get('P7_X'))");
+    let allowed = run_in(
+        project.dir.path(),
+        &["P7_X=1", "--allow-all", "-e", allowed_probe.as_str()],
+    );
+    assert_eq!(allowed.status.code(), Some(0), "{}", stderr(&allowed));
+    let out = stdout(&allowed);
+    assert!(contains_line(&out, "env:1"), "{out}");
+    assert!(contains_line(&out, "net:granted"), "{out}");
+    assert!(
+        contains_line(&out, "fetch:ok"),
+        "allow-all fetch must connect: {out}"
+    );
+    assert!(
+        fetch_connections.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "allow-all control must have opened a connection"
+    );
+    stop_fetch_server.store(true, std::sync::atomic::Ordering::SeqCst);
+    fetch_server.join().expect("fetch counting server thread");
+
+    let allowed_entry = run_in(project.dir.path(), &["--allow-all", "main.js"]);
+    assert_eq!(
+        allowed_entry.status.code(),
+        Some(0),
+        "{}",
+        stderr(&allowed_entry)
+    );
+    let out = stdout(&allowed_entry);
+    assert!(contains_line(&out, "sibling:ok"), "{out}");
+}
+
+/// Phase 7 cutover (CLI): the console baseline is removable with
+/// `--deny-sys=stdout,stderr` or `--deny-all`.
+#[test]
+fn cli_deny_sys_and_deny_all_remove_the_console_baseline() {
+    for args in [
+        &["--deny-sys=stdout,stderr", "-e", "console.log('hi');"][..],
+        &["--deny-all", "-e", "console.log('hi');"][..],
+    ] {
+        let output = run_args(args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "", "{args:?}");
+    }
+}
+
+/// Rev #1: adding a scoped grant must not drop the CLI baseline. With
+/// only `--allow-env=read@key:FOO`, `console.log` and reading the entry
+/// file itself still work (baseline), the granted key reads, and every
+/// other env/fs effect still denies. An explicit
+/// `--deny-sys=stdout,stderr` still removes the console baseline.
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn cli_scoped_grant_keeps_console_and_entry_baseline() {
+    let project = Project::new();
+    project.write("sibling.txt", "sibling-secret\n");
+    project.write(
+        "main.js",
+        r#"        import { get } from 'vael:os/env';
+        import { readFileSync } from 'node:fs';
+        console.log('hello');
+        function attempt(label, fn) {
+          try { console.log(label + ':' + fn()); }
+          catch (e) { console.log(label + ':ERR:' + e.code); }
+        }
+        attempt('foo', () => get('FOO'));
+        attempt('bar', () => get('BAR'));
+        attempt('self', () => String(readFileSync('./main.js', 'utf8').includes('ENTRY_MARKER')));
+        attempt('sibling', () => readFileSync('./sibling.txt', 'utf8'));
+        // ENTRY_MARKER"#,
+    );
+
+    let output = run_in_project(
+        &project,
+        &["--allow-env=read@key:FOO", "main.js"],
+        &[("FOO", "fooval"), ("BAR", "barval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "hello"), "{out}");
+    assert!(contains_line(&out, "foo:fooval"), "{out}");
+    assert!(
+        contains_line(&out, "bar:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(contains_line(&out, "self:true"), "{out}");
+    assert!(
+        contains_line(&out, "sibling:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+
+    // The explicit deny still wins over the composed baseline.
+    let denied = run_in_project(
+        &project,
+        &[
+            "--allow-env=read@key:FOO",
+            "--deny-sys=stdout,stderr",
+            "main.js",
+        ],
+        &[("FOO", "fooval"), ("BAR", "barval")],
+    );
+    assert_eq!(denied.status.code(), Some(1), "{}", stderr(&denied));
+    assert_eq!(stdout(&denied), "");
+}
+
 #[test]
 #[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn explicit_allow_intersects_manifest_and_never_widens_it() {
     let project = permission_project();
     project.write(
         "vael.jsonc",
-        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" } ] } }\n",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" }, { \"domain\": \"sys\", \"verbs\": [\"stdout\", \"stderr\"] } ] } }\n",
     );
     // An explicit launcher allow must not be widened by the manifest fs
     // grant: the intersection grants neither fs nor env here.

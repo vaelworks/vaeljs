@@ -754,16 +754,66 @@ fn permission_env_entries(skip_policy_env: bool) -> Result<Vec<(String, String)>
     Ok(entries)
 }
 
+/// Builds the deny-by-default CLI baseline policy (Phase 7 cutover): the
+/// launcher's own
+/// stdout/stderr (`sys:stdout,stderr@resource:stdio`, so `console.*`
+/// works) plus `fs:read` on the single trusted local entry script file
+/// when one was selected. Everything else stays denied; a dynamic
+/// import or `fs` read of any other file still requires an explicit
+/// `--allow-fs` grant. An entry path that cannot be canonicalized or
+/// parsed simply gets no baseline read grant (fail closed).
+fn cli_baseline_policy(
+    entry_path: Option<&Path>,
+    cwd: &Path,
+) -> Result<vaeljs_module_policy::permissions::PermissionPolicy, String> {
+    use vaeljs_module_policy::permissions::{PermissionPolicy, parse_cli_permission_flag};
+    let mut policy = PermissionPolicy::deny_all();
+    let stdout_flag = "--allow-sys=stdout,stderr@resource:stdio";
+    let rule = parse_cli_permission_flag(stdout_flag, cwd).map_err(|error| {
+        format!(
+            "invalid permission flag `{stdout_flag}`: {}",
+            error.message()
+        )
+    })?;
+    policy = policy
+        .with_rule(rule)
+        .map_err(|error| format!("invalid permissions: {}", error.message()))?;
+    if let Some(entry) = entry_path {
+        let absolute = if entry.is_absolute() {
+            entry.to_path_buf()
+        } else {
+            cwd.join(entry)
+        };
+        if let Ok(canonical) = absolute.canonicalize() {
+            let canonical = strip_windows_verbatim_prefix(&canonical);
+            if let Some(text) = canonical.to_str() {
+                let flag = format!("--allow-fs=read@path:{text}");
+                if let Ok(rule) = parse_cli_permission_flag(&flag, cwd) {
+                    policy = policy
+                        .with_rule(rule)
+                        .map_err(|error| format!("invalid permissions: {}", error.message()))?;
+                }
+            }
+        }
+    }
+    Ok(policy)
+}
+
 /// Resolves the effective permission engine for one run.
 ///
 /// With no CLI permission flags, no `--only-explicit`, no `VAELJS_*`
-/// permission variables, and no manifest `permissions` block, this is the
-/// sealed `allow_all` fast path (zero behavior change for existing
-/// scripts). When any input is present, CLI, environment, and active
-/// local manifest layers compose via `compose_cli_permissions` with
-/// revocation enabled (a purely unconditional `--allow-all` composition
-/// keeps the sealed fast path instead). `--only-explicit` discards the
-/// environment and manifest layers entirely.
+/// permission variables, and no manifest `permissions` block, this is
+/// the deny-by-default CLI baseline ([`cli_baseline_policy`]) alone.
+/// When any input is present, CLI, environment, and active local
+/// manifest layers compose via `compose_cli_permissions` with
+/// revocation enabled, and the baseline is then composed underneath
+/// as the base allow layer (`union_allow_layer`): scoped grants such
+/// as `--allow-env=read@key:FOO` keep `console.*` and entry-file reads
+/// working, while an explicit `--deny-sys=stdout,stderr`, `--deny-fs`,
+/// or `--deny-all` deny still vetoes the matching baseline grant (a
+/// purely unconditional `--allow-all` composition instead keeps the
+/// sealed fast path and skips the baseline). `--only-explicit`
+/// discards the environment and manifest layers entirely.
 /// Maximum accepted `--policy` / `VAELJS_POLICY` script size (256 KiB).
 pub(crate) const MAX_POLICY_SCRIPT_BYTES: u64 = 256 * 1024;
 
@@ -899,6 +949,7 @@ pub(crate) fn resolve_cli_permissions(
     cli: &CliPermissions,
     manifest_layers: Vec<vaeljs_module_policy::permissions::ManifestPermissionLayer>,
     remote_run: bool,
+    entry_path: Option<&Path>,
 ) -> Result<
     (
         std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
@@ -932,7 +983,13 @@ pub(crate) fn resolve_cli_permissions(
         || env_config.policy_path.is_some()
         || !manifest_layers.is_empty();
     if !any_present {
-        return Ok((std::sync::Arc::new(PermissionEngine::allow_all()), None));
+        let policy = cli_baseline_policy(entry_path, &cwd)?;
+        let engine = PermissionEngine::builder(policy)
+            .with_revocation(true)
+            .try_build()
+            .map_err(|error| format!("invalid permissions: {}", error.message()))?;
+        engine.lock();
+        return Ok((std::sync::Arc::new(engine), None));
     }
     let mut cli_layer = PermissionLayer::closed();
     for flag in &cli.flags {
@@ -961,7 +1018,17 @@ pub(crate) fn resolve_cli_permissions(
     let engine = if composed.policy.is_unrestricted_fast_path() && policy_source.is_none() {
         PermissionEngine::allow_all()
     } else {
-        PermissionEngine::builder(composed.policy)
+        // Compose the CLI baseline (console stdio + entry-file read)
+        // underneath the scoped grants: without this, any scoped flag
+        // would silently drop stdout/entry access. Explicit denies in
+        // the composed policy still veto the matching baseline grant,
+        // because `union_allow_layer` keeps every original deny.
+        let baseline = cli_baseline_policy(entry_path, &cwd)?;
+        let policy = composed
+            .policy
+            .union_allow_layer(baseline.local_layer())
+            .map_err(|error| format!("invalid permissions: {}", error.message()))?;
+        PermissionEngine::builder(policy)
             .with_revocation(true)
             .try_build()
             .map_err(|error| format!("invalid permissions: {}", error.message()))?
@@ -2517,10 +2584,15 @@ fn run(
         Err(message) => return startup_failure(prog_name, &message),
     };
 
+    let entry_path = match &input {
+        Input::Path(path) => Some(path.as_path()),
+        Input::Url(_) | Input::Eval(_) => None,
+    };
     let (permissions_engine, policy_source) = match resolve_cli_permissions(
         &permissions,
         manifest_permissions,
         matches!(input, Input::Url(_)),
+        entry_path,
     ) {
         Ok(resolved) => resolved,
         Err(message) => return startup_failure(prog_name, &message),
@@ -2786,11 +2858,15 @@ fn run_tests(
     let mut failed_files = 0usize;
     for (file, (resolver, effective, manifest_permissions)) in files.iter().zip(settings) {
         println!("test {}:", file.display());
-        let (permissions_engine, policy_source) =
-            match resolve_cli_permissions(&permissions, manifest_permissions, false) {
-                Ok(resolved) => resolved,
-                Err(message) => return startup_failure(prog_name, &message),
-            };
+        let (permissions_engine, policy_source) = match resolve_cli_permissions(
+            &permissions,
+            manifest_permissions,
+            false,
+            Some(file.as_path()),
+        ) {
+            Ok(resolved) => resolved,
+            Err(message) => return startup_failure(prog_name, &message),
+        };
         let mut runtime_options = match filter {
             Some(selected) => RuntimeOptions::new()
                 .with_test_filter(selected.to_owned())
@@ -3077,7 +3153,7 @@ fn help(prog_name: &str) -> String {
     // that feature is disabled.
     #[cfg(feature = "vael-env")]
     let eval_example = format!(
-        "{prog_name} MY_VAR=test -e \"import {{ get }} from 'vael:os/env'; console.log(get('MY_VAR'));\""
+        "{prog_name} MY_VAR=test --allow-all -e \"import {{ get }} from 'vael:os/env'; console.log(get('MY_VAR'));\""
     );
     #[cfg(not(feature = "vael-env"))]
     let eval_example = format!("{prog_name} -e \"console.log(1 + 1);\"");
@@ -3100,8 +3176,11 @@ Subcommands:
 {db_line}
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}{allow_native_line}  --only-explicit/--allow-<domain>/--deny-<domain>  permission flags (e.g. --allow-env=read@glob:APP_*)
-  --allow-all/--deny-all  grant/deny every permission domain
+{remote_options}{allow_native_line}  --only-explicit      use only CLI permission flags (ignore VAELJS_* env and vael.jsonc permissions)
+  --allow-<domain>/--deny-<domain>  scoped grants/denies (e.g. --allow-env=read@glob:APP_*, --deny-fs=write@path:./secret, --deny-sys=stdout,stderr); denies always win
+  --allow-all/--deny-all  grant/deny every permission domain (--allow-all keeps --allow-native/--allow-remote/--allow-scripts as separate gates)
+  --policy=<file>      trusted JS policy script run in an isolated policy VM (see VAELJS_POLICY)
+  Permissions are deny-by-default: with no permission flags, VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console output (sys:stdout,stderr) and reading the entry file itself are granted. Use --allow-all for trusted code, or --allow-<domain> for scoped grants. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>, VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY mirror the flags.
   --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)

@@ -3,10 +3,10 @@
 //! Every network test uses a deterministic local loopback TCP server; no
 //! external network access is performed.
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run_js(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("fetch-test.js", source)
         .expect("fetch test module");
@@ -1441,7 +1441,7 @@ if (code !== 1 || Date.now() - wT0 >= 3000) {{
         let started = Instant::now();
         let result = std::panic::catch_unwind(|| {
             let mut runtime = vaeljs_lite_core::Runtime::with_options(
-                vaeljs_lite_core::RuntimeOptions::new().with_worker_host(true),
+                vaeljs_lite_core::RuntimeOptions::allow_all().with_worker_host(true),
             )
             .expect("worker host runtime");
             runtime
@@ -1888,7 +1888,8 @@ if (
 }}
 "#
         );
-        let mut runtime = super::Runtime::new().expect("runtime");
+        let mut runtime =
+            super::Runtime::with_options(super::RuntimeOptions::allow_all()).expect("runtime");
         runtime
             .load_source("fetch-throwing-species-test.js", &script)
             .expect("fetch test module must drain cleanly with zero unhandled rejections");
@@ -2060,7 +2061,8 @@ if (syncAbortOnlyErr !== abortReason) {{
         );
 
         let started = std::time::Instant::now();
-        let mut runtime = super::Runtime::new().expect("runtime");
+        let mut runtime =
+            super::Runtime::with_options(super::RuntimeOptions::allow_all()).expect("runtime");
         runtime
             .load_source("fetch-sync-abort-throw-test.js", &script)
             .expect(

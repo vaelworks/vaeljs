@@ -45,7 +45,7 @@ fn forwards_script_arguments_without_reparsing() {
     ] {
         let output = std::process::Command::new(BIN)
             .current_dir(dir.path())
-            .args(["--node-globals", "--no-config"])
+            .args(["--allow-all", "--node-globals", "--no-config"])
             .args(&args)
             .output()
             .unwrap();

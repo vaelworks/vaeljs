@@ -6,12 +6,12 @@
 
 use std::sync::Mutex;
 
-use vaeljs_lite_core::{Runtime, test_support};
+use vaeljs_lite_core::{Runtime, RuntimeOptions, test_support};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn run_js(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("memory.js", source)
         .expect("module assertions");

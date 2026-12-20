@@ -29,7 +29,7 @@ fn profiles() -> impl Iterator<Item = (&'static str, RuntimeOptions)> {
         .map(|(name, compat, globals)| {
             (
                 name,
-                RuntimeOptions::new()
+                RuntimeOptions::allow_all()
                     .with_node_compat(compat)
                     .with_node_globals(globals),
             )
@@ -156,7 +156,7 @@ fn unavailable_stdin_and_failed_host_io_never_succeed() {
 
 #[test]
 fn broken_pipe_writes_are_benign() {
-    let mut options = RuntimeOptions::new().with_stdout(Arc::new(Mutex::new(BrokenPipeWriter)));
+    let mut options = RuntimeOptions::allow_all().with_stdout(Arc::new(Mutex::new(BrokenPipeWriter)));
     options = options.with_stderr(Arc::new(Mutex::new(BrokenPipeWriter)));
     Runtime::with_options(options)
         .unwrap()
@@ -184,7 +184,7 @@ fn poisoned_input_lock_is_a_read_error() {
         .is_err()
     );
     assert_input_error(
-        RuntimeOptions::new().with_stdin(input),
+        RuntimeOptions::allow_all().with_stdin(input),
         "VAEL_STDIO_READ",
         false,
     );
@@ -196,7 +196,7 @@ fn workers_inherit_stdout_and_stderr_sinks() {
     let out = Arc::new(Mutex::new(Vec::new()));
     let err = Arc::new(Mutex::new(Vec::new()));
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_worker_host(true)
             .with_stdout(Arc::clone(&out))
             .with_stderr(Arc::clone(&err)),
@@ -240,7 +240,7 @@ fn workers_inherit_stdout_and_stderr_sinks() {
 #[test]
 fn workers_do_not_inherit_standard_input() {
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_worker_host(true)
             .with_stdin(Arc::new(Mutex::new(io::Cursor::new([7])))),
     )

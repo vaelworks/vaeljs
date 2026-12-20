@@ -178,7 +178,7 @@ fn locked_jsr_runs_offline_from_import_map() {
         .expect("vael.jsonc");
     let resolver = vaeljs_manifest::ImportResolver::from_manifest(&found);
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(&cache)
             .with_import_resolver(resolver),
     )

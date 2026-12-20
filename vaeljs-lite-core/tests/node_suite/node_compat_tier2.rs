@@ -10,7 +10,7 @@ mod node_builtins;
 mod node_ffi;
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
-    let mut rt = Runtime::new()?;
+    let mut rt = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())?;
     rt.run_source("node_compat_tier2_test.js", source)
 }
 
@@ -502,7 +502,8 @@ const exited = new Promise((resolve) => server.once("exit", resolve));
 server.close();
 await exited;
 "#;
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_sea_assets(assets)).unwrap();
     runtime
         .run_source("node_sea_repl_lite_test.mjs", source)
         .expect("node:sea and node:repl on Lite");
@@ -520,7 +521,7 @@ for (const getter of [
     assert.throws(getter, (error) => error.code === "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION");
 }
 "#;
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_source("node_sea_standard_lite_test.mjs", source)
         .expect("node:sea standard mode on Lite");
@@ -588,7 +589,8 @@ try {
     TextDecoder.prototype.decode = savedDecode;
 }
 "#;
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_sea_assets(assets)).unwrap();
     runtime
         .run_source("node_sea_repl_pollution_lite_test.mjs", source)
         .expect("node:sea pollution immunity on Lite");
@@ -619,7 +621,8 @@ try {
     TextDecoder.prototype.decode = savedDecode;
 }
 "#;
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_sea_assets(assets)).unwrap();
     runtime
         .run_source("node_sea_boot_capture_lite_test.mjs", source)
         .expect("node:sea boot-captured decode on Lite");
@@ -656,7 +659,8 @@ try {
     delete Object.prototype[0];
 }
 "#;
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_sea_assets(assets)).unwrap();
     runtime
         .run_source("node_sea_index_setter_lite_test.mjs", source)
         .expect("node:sea index-setter immunity on Lite");
@@ -694,7 +698,8 @@ assert.equal(sea.getAsset(), "stubbed");
 assert.equal(getAsset("euro.txt", "utf-8").length, 1);
 sea.getAsset = getAsset;
 "#;
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_sea_assets(assets)).unwrap();
     runtime
         .run_source("node_sea_encodings_lite_test.mjs", source)
         .expect("node:sea encodings on Lite");
@@ -736,7 +741,7 @@ assert.deepEqual(result.keys, ["config.json", "raw.bin"]);
 "#
     );
     let mut runtime = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_worker_host(true)
             .with_sea_assets(assets),
     )

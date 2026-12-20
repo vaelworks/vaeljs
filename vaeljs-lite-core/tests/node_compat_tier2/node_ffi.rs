@@ -7,7 +7,7 @@ use std::process::Command;
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
-    let mut rt = Runtime::new()?;
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all())?;
     rt.run_source("node_ffi_lite_test.js", source)
 }
 
@@ -206,7 +206,7 @@ assert.equal(closedSeen, 13);
 assert.throws(() => lib.getSymbol("vjs_add"), (error) => error.code === "ERR_FFI_LIBRARY_CLOSED");
 "#
     );
-    run_with_options(RuntimeOptions::new(), &source).expect("compiled fixture");
+    run_with_options(RuntimeOptions::allow_all(), &source).expect("compiled fixture");
 }
 
 fn current_process_namespace() {
@@ -281,7 +281,8 @@ assert.throws(() => exportString("x", 1n, 2), (error) => error.code === "ERR_ACC
 assert.throws(() => getRawPointer(new ArrayBuffer(0)), (error) => error.code === "ERR_ACCESS_DENIED");
 assert.throws(() => getRawPointer(new Uint8Array(1)), (error) => error.code === "ERR_ACCESS_DENIED");
 "#;
-    run_with_options(RuntimeOptions::new().with_allow_ffi(false), source).expect("access denied");
+    run_with_options(RuntimeOptions::allow_all().with_allow_ffi(false), source)
+        .expect("access denied");
 }
 
 #[test]
@@ -387,7 +388,7 @@ try {
 }
 "#;
     run_with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:ffi".to_owned()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:ffi".to_owned()]),
         source,
     )
     .expect("blocked node:ffi");
@@ -406,7 +407,7 @@ try {
 }
 "#;
     run_with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:util".to_owned()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:util".to_owned()]),
         sys_source,
     )
     .expect("blocked node:sys alias");
@@ -435,7 +436,7 @@ await new Promise((resolve, reject) => {
 });
 "#;
     run_with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_allow_ffi(false)
             .with_worker_host(true),
         source,

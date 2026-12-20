@@ -27,10 +27,12 @@ A build that keeps `node-compat` but not `node-http2` (`--no-default-features --
 **Embed V8 and run a local `.ts`/`.mts`/`.vts` or `.js`/`.mjs`/`.vjs` module.** `Runtime::new` creates a single-use V8 isolate with its own Tokio drivers, strips erasable TypeScript via `vaeljs-module-policy`, and drains the event loop.
 
 ```rust,no_run
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn main() -> Result<(), vaeljs_core::Error> {
-    let mut runtime = Runtime::new()?;
+    // Trusted local code: `allow_all()` opts out of the deny-by-default
+    // policy (`Runtime::new()` alone would deny `fs:*` module loads).
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all())?;
     runtime.run_file("main.ts")
 }
 ```
@@ -41,7 +43,10 @@ fn main() -> Result<(), vaeljs_core::Error> {
 use vaeljs_core::{RemoteOptions, Runtime, RuntimeOptions};
 
 fn main() -> Result<(), vaeljs_core::Error> {
-    let options = RuntimeOptions::new()
+    // Trusted remote code: `allow_all()` grants the runtime permissions
+    // the fetched module's effects require (`RuntimeOptions::new()`
+    // would deny them); loading itself still needs `with_remote`.
+    let options = RuntimeOptions::allow_all()
         .with_remote(RemoteOptions::new())
         .with_node_compat(true);
     let mut runtime = Runtime::with_options(options)?;
@@ -52,19 +57,24 @@ fn main() -> Result<(), vaeljs_core::Error> {
 **Resolve `vael.jsonc` `imports` and workspaces.** `Runtime::new` performs zero implicit manifest discovery; construct an `ImportResolver` from `vaeljs_manifest` and pass it to `Runtime::with_import_resolver`.
 
 ```rust,no_run
-use vaeljs_core::{ImportResolver, Runtime};
+use vaeljs_core::{ImportResolver, Runtime, RuntimeOptions};
 use vaeljs_manifest::{Workspace, discover_manifest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut runtime = match discover_manifest(".", None)? {
-        Some(found) if !found.manifest.workspaces.is_empty() => {
+    // Trusted local project code: `allow_all()` grants the `fs:*` reads
+    // module loading needs; the resolver only maps specifiers.
+    let mut options = RuntimeOptions::allow_all();
+    if let Some(found) = discover_manifest(".", None)? {
+        let resolver = if !found.manifest.workspaces.is_empty() {
             let ws = Workspace::load(&found.path)?;
             let active = ws.member_for_path("main.ts")?.map(|m| m.name());
-            Runtime::with_import_resolver(ImportResolver::from_workspace(&ws, active)?)?
-        }
-        Some(found) => Runtime::with_import_resolver(ImportResolver::from_manifest(&found))?,
-        None => Runtime::new()?,
-    };
+            ImportResolver::from_workspace(&ws, active)?
+        } else {
+            ImportResolver::from_manifest(&found)?
+        };
+        options = options.with_import_resolver(resolver);
+    }
+    let mut runtime = Runtime::with_options(options)?;
     runtime.run_file("main.ts")?;
     Ok(())
 }
@@ -105,7 +115,10 @@ fn main() -> Result<(), vaeljs_core::Error> {
         );
 
     let stdout = Arc::new(Mutex::new(Vec::new()));
-    let options = RuntimeOptions::new()
+    // Trusted embedder session code (own host modules): `allow_all()`
+    // grants the `sys:host` calls the session makes; a deny-by-default
+    // `RuntimeOptions::new()` would reject them.
+    let options = RuntimeOptions::allow_all()
         .with_host_module(tasks)
         .with_stdout(Arc::clone(&stdout))
         .with_force_tty(false)
@@ -133,10 +146,12 @@ fn main() -> Result<(), vaeljs_core::Error> {
 **Run `vael:test` suites and inspect structured results.** `Runtime::run_tests` runs registered tests with a bounded event-loop settle check and returns a `TestReport`.
 
 ```rust,no_run
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn main() -> Result<(), vaeljs_core::Error> {
-    let mut runtime = Runtime::new()?;
+    // Trusted local test code: `allow_all()` grants the ambient effects
+    // the suite exercises (`Runtime::new()` alone is deny-by-default).
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all())?;
     runtime.run_file("app.test.ts")?;
     let report = runtime.run_tests()?;
     assert!(report.all_passed(), "{:?}", report.failures);
@@ -201,10 +216,20 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` v2 CAS resolution (`vaeljs-npm`). |
 | `test-support` | No | Test-only fault-injection and clock hooks (`vaeljs_core::test_support`). |
 
+**Runtime permissions are deny-by-default:** `Runtime::new()` and
+`RuntimeOptions::new()` / `default()` install a closed policy — every
+ambient effect denies (`VAEL_PERMISSION_DENIED` / `ERR_ACCESS_DENIED`)
+until granted. Use `RuntimeOptions::allow_all()` for the sealed
+unrestricted fast path (trusted code only),
+`RuntimeOptions::deny_all()` for an explicit closed policy,
+`.with_permissions(engine)` for a scoped `PermissionEngine`, or
+`.with_permission_policy_source(src)` for JS authorizers in an
+isolated policy VM. See [`EMBEDDING.md` §2.5](../EMBEDDING.md#25-runtime-permissions-deny-by-default).
+
 ## Limitations
 
 * **Native-only (not `wasm32`):** V8 (`deno_core`) and Tokio require native OS targets. For `wasm32-unknown-unknown`, use [`vaeljs-lite-core`](../vaeljs-lite-core/README.md) (see the [Wasm compatibility matrix](../EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix)).
-* **Not a sandbox:** Local and remote modules run with the host process's filesystem and network authority; `RemoteOptions` is not SSRF protection or a host allowlist.
+* **Not a sandbox:** Broadly granted guest code (`RuntimeOptions::allow_all()`, `run:spawn`, FFI, native addons) has process-equivalent authority; `RemoteOptions` is not SSRF protection or a host allowlist. For hostile tenants, also run under OS-level confinement.
 * **Memory limit caveats:** `with_memory_limit` bounds V8's managed JS heap (not Rust heap allocations inside host ops or Tokio buffers); a single monolithic JS allocation far larger than `limit + 4 MiB` can still hit V8's internal OOM handler.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, and Wasm modules are rejected; `.node` addons require the opt-in `native-addons` feature and `RuntimeOptions::with_allow_native(true)`.
 * **Single-shot vs session exclusivity:** Calling a second `run_*` entry (or mixing `run_*` with `load_*`) returns `Error::RuntimeConsumed`; cancelling `run_file_async` after preflight also consumes the runtime.

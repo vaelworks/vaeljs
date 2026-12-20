@@ -175,7 +175,7 @@ pub(crate) fn run(
         Err(message) => return super::startup_failure(prog_name, &message),
     };
     let (permissions_engine, policy_source) =
-        match super::resolve_cli_permissions(&permissions, manifest_permissions, false) {
+        match super::resolve_cli_permissions(&permissions, manifest_permissions, false, None) {
             Ok(resolved) => resolved,
             Err(message) => return super::startup_failure(prog_name, &message),
         };

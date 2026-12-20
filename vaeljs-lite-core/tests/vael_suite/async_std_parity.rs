@@ -7,7 +7,8 @@
 fn crypto_async_helpers_promise_all_and_pending_job_budget() {
     use vaeljs_lite_core::Runtime;
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "crypto-async.js",
@@ -94,7 +95,8 @@ fn archive_async_create_list_read_entry_and_extract() {
     let out_js = serde_json::to_string(out_dir.to_str().expect("utf8")).unwrap();
     let arch_js = serde_json::to_string(archive_path.to_str().expect("utf8")).unwrap();
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "archive-async.js",
@@ -280,7 +282,8 @@ fn exec_async_commands_spawn_child_process_lock_file_and_runtime_drop() {
         serde_json::to_string("vael-test-helper").unwrap(),
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "exec-async.js",
@@ -379,7 +382,8 @@ await child[Symbol.asyncDispose]();
     );
     let pid_file_js = serde_json::to_string(pid_file.to_str().unwrap()).unwrap();
     {
-        let mut drop_rt = Runtime::new().expect("drop runtime");
+        let mut drop_rt = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("drop runtime");
         drop_rt
             .run_source(
                 "exec-drop.js",
@@ -529,7 +533,8 @@ fn fetch_async_promise_all_progress_abort_signal_and_runtime_drop() {
     let dl2_js = serde_json::to_string(dl2.to_str().unwrap()).unwrap();
     let dl_abort_js = serde_json::to_string(dl_abort.to_str().unwrap()).unwrap();
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "fetch-async.js",
@@ -618,7 +623,8 @@ if (!(midErr instanceof FetchError) || midErr.code !== "VAEL_FETCH_ABORTED") {{
     // Runtime::drop mid-flight on a stalled fetch must return promptly without waiting for 60s.
     let started = Instant::now();
     {
-        let mut drop_rt = Runtime::new().expect("drop runtime");
+        let mut drop_rt = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("drop runtime");
         drop_rt
             .run_source(
                 "fetch-drop.js",
@@ -686,8 +692,8 @@ if (!(d instanceof Uint8Array) || d.byteLength !== 16) throw new Error("vfs pbkd
 "#
         .to_vec(),
     );
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("vfs runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files))
+        .expect("vfs runtime");
     rt.run_file("/app/main.js").expect("vfs async inline");
 }
 
@@ -715,7 +721,8 @@ fn cross_module_promise_all_concurrent_dispatch() {
     let arch_js = serde_json::to_string(archive_path.to_str().expect("utf8")).unwrap();
     let fs_js = serde_json::to_string(fs_file.to_str().expect("utf8")).unwrap();
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "cross_module_promise_all.js",
         &format!(

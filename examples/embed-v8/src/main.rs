@@ -339,7 +339,10 @@ pub fn run_example_from_path(tasks_path: &Path) -> Result<RunSummary, Error> {
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
 
-    let options = RuntimeOptions::new()
+    // Trusted embedder code only: `allow_all()` is the sealed unrestricted
+    // fast path. Untrusted guests need `RuntimeOptions::new()` plus scoped
+    // `with_permissions(...)` grants instead (EMBEDDING.md §2.5).
+    let options = RuntimeOptions::allow_all()
         .with_host_module(build_tasks_module(Arc::clone(&tasks)))
         .with_host_module(build_tools_module(Arc::clone(&installed_tools)))
         .with_host_module(build_cron_override_module(Arc::clone(&scheduled_jobs)))
@@ -522,7 +525,7 @@ mod tests {
     #[test]
     fn vael_cron_override_requires_opt_in_and_replaces_builtin() {
         let collision = Runtime::with_options(
-            RuntimeOptions::new().with_host_module(HostModule::new("vael:cron")),
+            RuntimeOptions::allow_all().with_host_module(HostModule::new("vael:cron")),
         )
         .err()
         .expect("overriding built-in vael:cron without opt-in must fail");
@@ -534,7 +537,7 @@ mod tests {
 
         let scheduled = Arc::new(Mutex::new(Vec::new()));
         let mut rt = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_host_module(build_cron_override_module(Arc::clone(&scheduled))),
         )
         .expect("override runtime");

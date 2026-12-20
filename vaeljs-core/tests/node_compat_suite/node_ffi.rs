@@ -207,7 +207,7 @@ assert.equal(closedSeen, 13);
 assert.throws(() => lib.getSymbol("vjs_add"), (error) => error.code === "ERR_FFI_LIBRARY_CLOSED");
 "#
     );
-    run_with_options(RuntimeOptions::new(), &source).expect("compiled fixture");
+    run_with_options(RuntimeOptions::allow_all(), &source).expect("compiled fixture");
 }
 
 fn current_process_namespace_fallback() {
@@ -232,7 +232,7 @@ assert.equal(selfHandle.path, null);
 selfHandle.close();
 "#
     );
-    run_with_options(RuntimeOptions::new(), &source).expect("process namespace");
+    run_with_options(RuntimeOptions::allow_all(), &source).expect("process namespace");
 }
 
 #[test]
@@ -267,7 +267,7 @@ lib.unregisterCallback(callback);
 lib.close();
 "#
     );
-    run_with_options(RuntimeOptions::new(), &source).expect("qsort callback");
+    run_with_options(RuntimeOptions::allow_all(), &source).expect("qsort callback");
 }
 
 #[test]
@@ -286,7 +286,8 @@ assert.throws(() => exportString("x", 1n, 2), (error) => error.code === "ERR_ACC
 assert.throws(() => getRawPointer(new ArrayBuffer(0)), (error) => error.code === "ERR_ACCESS_DENIED");
 assert.throws(() => getRawPointer(new Uint8Array(1)), (error) => error.code === "ERR_ACCESS_DENIED");
 "#;
-    run_with_options(RuntimeOptions::new().with_allow_ffi(false), source).expect("access denied");
+    run_with_options(RuntimeOptions::allow_all().with_allow_ffi(false), source)
+        .expect("access denied");
 }
 
 #[test]
@@ -307,7 +308,7 @@ assert.throws(() => setInt8(pointer, 0, 128), (error) => error.code === "ERR_OUT
 assert.throws(() => toArrayBuffer(pointer, 2 ** 31), (error) => error.code === "ERR_OUT_OF_RANGE");
 lib.close();
 "#;
-    run_with_options(RuntimeOptions::new(), source).expect("typed errors");
+    run_with_options(RuntimeOptions::allow_all(), source).expect("typed errors");
 }
 
 #[test]
@@ -374,7 +375,7 @@ other.close();
 assert.throws(() => lib.symbols, (error) => error.code === "ERR_FFI_LIBRARY_CLOSED");
 "#
     );
-    run_with_options(RuntimeOptions::new(), &source).expect("node v26 contracts");
+    run_with_options(RuntimeOptions::allow_all(), &source).expect("node v26 contracts");
 }
 
 #[test]
@@ -392,7 +393,7 @@ try {
 }
 "#;
     run_with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:ffi".to_owned()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:ffi".to_owned()]),
         source,
     )
     .expect("blocked node:ffi");
@@ -411,7 +412,7 @@ try {
 }
 "#;
     run_with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:util".to_owned()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:util".to_owned()]),
         sys_source,
     )
     .expect("blocked node:sys alias");
@@ -439,6 +440,6 @@ await new Promise((resolve, reject) => {
     });
 });
 "#;
-    run_with_options(RuntimeOptions::new().with_allow_ffi(false), source)
+    run_with_options(RuntimeOptions::allow_all().with_allow_ffi(false), source)
         .expect("worker inherits allow_ffi=false");
 }

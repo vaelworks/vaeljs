@@ -6,7 +6,7 @@ use std::path::Path;
 use vaeljs_lite_core::Runtime;
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
-    let mut rt = Runtime::new()?;
+    let mut rt = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())?;
     rt.run_source("node_compat_tier1_test.js", source)
 }
 
@@ -231,9 +231,10 @@ strictEqual(Vael.getBuiltInModule("fs"), undefined);
 
 #[test]
 fn node_registry_respects_runtime_opt_out() {
-    let mut runtime =
-        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_node_compat(false))
-            .unwrap();
+    let mut runtime = Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_node_compat(false),
+    )
+    .unwrap();
     runtime
         .run_source(
             "node-registry-disabled.mjs",
@@ -1210,9 +1211,9 @@ assert.strictEqual(schedAbortErr && schedAbortErr.name, "AbortError");
 
 #[test]
 fn process_exit_mid_flight_and_post_exit_session_consumed() {
-    use vaeljs_lite_core::{Error, HostValue};
+    use vaeljs_lite_core::{Error, HostValue, RuntimeOptions};
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded = rt
         .load_source(
             "exit_session.js",
@@ -1417,7 +1418,7 @@ if (error === null) throw new Error("node:quic must be denied in virtual-fs");
     let files =
         std::collections::BTreeMap::from([("/main.mjs".to_owned(), source.as_bytes().to_vec())]);
     let mut runtime =
-        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_virtual_fs(files))
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all().with_virtual_fs(files))
             .expect("virtual-fs runtime");
     runtime
         .run_source("/main.mjs", source)
@@ -1626,7 +1627,7 @@ if (typeof (osMod.platform ?? osMod.default?.platform) !== "function") {
     )
     .expect("write main");
     vaeljs_lite_core::Runtime::with_options(
-        vaeljs_lite_core::RuntimeOptions::new()
+        vaeljs_lite_core::RuntimeOptions::allow_all()
             .with_bare_node_specifiers(true)
             .with_blocked_builtins(vec![
                 "node:fs".into(),
@@ -1695,7 +1696,7 @@ env.remove(KEY);
 "#
     .replace("__WORKER_LIT__", &worker_lit);
     vaeljs_lite_core::Runtime::with_options(
-        vaeljs_lite_core::RuntimeOptions::new().with_worker_host(true),
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_worker_host(true),
     )
     .expect("runtime")
     .run_source("worker-env-scrub.js", &source)
@@ -1725,7 +1726,8 @@ if (!denied) throw new Error("filesystem access was not confined for blocked ent
 "#
         );
         vaeljs_lite_core::Runtime::with_options(
-            vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec![entry.to_owned()]),
+            vaeljs_lite_core::RuntimeOptions::allow_all()
+                .with_blocked_builtins(vec![entry.to_owned()]),
         )
         .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"))
         .run_source("/sqlite-confined.mjs", &source)
@@ -1737,7 +1739,7 @@ if (!denied) throw new Error("filesystem access was not confined for blocked ent
 #[test]
 fn lite_blocked_stream_subpath_hides_parent_namespace_properties() {
     vaeljs_lite_core::Runtime::with_options(
-        vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec![
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_blocked_builtins(vec![
             "node:stream/promises".to_owned(),
             "node:stream/consumers".to_owned(),
         ]),
@@ -1759,7 +1761,7 @@ if (loaded) throw new Error("import leaked node:stream/promises");
     .expect("subpath-blocked stream parent must hide blocked properties");
 
     vaeljs_lite_core::Runtime::with_options(
-        vaeljs_lite_core::RuntimeOptions::new()
+        vaeljs_lite_core::RuntimeOptions::allow_all()
             .with_blocked_builtins(vec!["node:assert".to_owned()]),
     )
     .expect("runtime")
@@ -1792,7 +1794,8 @@ if (loaded) throw new Error("import leaked node:fs");
 if (process.getBuiltinModule("node:path") === undefined) throw new Error("unrelated builtin blocked");
 "#;
         vaeljs_lite_core::Runtime::with_options(
-            vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec![entry.to_owned()]),
+            vaeljs_lite_core::RuntimeOptions::allow_all()
+                .with_blocked_builtins(vec![entry.to_owned()]),
         )
         .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"))
         .run_source("/blocked-normalized.mjs", source)
@@ -1811,7 +1814,7 @@ for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {
 }
 "#;
             vaeljs_lite_core::Runtime::with_options(
-                vaeljs_lite_core::RuntimeOptions::new()
+                vaeljs_lite_core::RuntimeOptions::allow_all()
                     .with_node_compat(node_compat)
                     .with_blocked_builtins(vec![entry.to_owned()]),
             )

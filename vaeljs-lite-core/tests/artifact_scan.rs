@@ -7,7 +7,7 @@
 
 use std::fs;
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 /// `NON_SCALAR_MESSAGE` from the Rust `chars` implementation and binding.
 const CHARS_SEQUENCE_ONE_HEX: &str =
@@ -93,7 +93,7 @@ fn assert_sequences(artifact: &[u8], sequences: &[&str], expected: bool, descrip
 
 #[test]
 fn shared_source_bytes_follow_the_features() {
-    drop(Runtime::new().expect("runtime"));
+    drop(Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime"));
 
     let artifact = fs::read(std::env::current_exe().expect("current exe")).expect("read artifact");
     let control = decode_hex(CONTROL_HEX);

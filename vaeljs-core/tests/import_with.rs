@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
@@ -20,7 +20,7 @@ fn write(dir: &Path, name: &str, source: &str) -> PathBuf {
 
 fn run(dir: &Path, source: &str) -> Result<(), String> {
     let file = write(dir, "main.js", source);
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .expect("runtime")
         .run_file(&file)
         .map(|_| ())
@@ -263,7 +263,7 @@ mod npm_json {
     fn run_npm(project: &Path, cache: &Path, script: &str, npm_cjs: bool) -> Result<(), String> {
         let main = write(project, "main.mjs", script);
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_npm_cache_dir(cache)
                 .with_npm_cjs(npm_cjs),
         )

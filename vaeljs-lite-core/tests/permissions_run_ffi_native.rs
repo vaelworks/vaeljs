@@ -40,6 +40,88 @@ fn canonical_temp_root(dir: &tempfile::TempDir) -> PathBuf {
     canonical
 }
 
+/// The system C runtime library used for the `strlen` FFI probes.
+///
+/// On Unix `dlopen(null)` (the process image) exports `strlen` from
+/// libc, so the probe uses the self image. The Windows process image
+/// does not reliably export `strlen`, so the probe opens the canonical
+/// `ucrtbase.dll` under `%SystemRoot%\System32` by absolute path
+/// instead (a bare soname would authorize by soname spelling, and a
+/// path open additionally requires an `fs:read` grant).
+#[cfg(windows)]
+fn ffi_strlen_library() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let dll = root.join(r"System32\ucrtbase.dll");
+    let canonical = std::fs::canonicalize(&dll).unwrap_or(dll);
+    let Some(text) = canonical.to_str() else {
+        return canonical;
+    };
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && matches!(rest.as_bytes()[2], b'\\' | b'/')
+            {
+                return PathBuf::from(rest);
+            }
+            return canonical;
+        }
+    }
+    canonical
+}
+
+/// JS expression opening the `strlen` probe library: `null` (self
+/// image) on Unix, the JSON-escaped absolute `ucrtbase.dll` path on
+/// Windows.
+fn ffi_open_arg() -> String {
+    #[cfg(windows)]
+    {
+        serde_json::to_string(
+            ffi_strlen_library()
+                .to_str()
+                .expect("system directory path is utf8"),
+        )
+        .expect("json string")
+    }
+    #[cfg(not(windows))]
+    {
+        "null".to_owned()
+    }
+}
+
+/// Permission target naming the probe library image:
+/// `image:self` on Unix, `lib:<canonical ucrtbase.dll>` on Windows.
+fn ffi_lib_target() -> String {
+    #[cfg(windows)]
+    {
+        format!("lib:{}", ffi_strlen_library().display())
+    }
+    #[cfg(not(windows))]
+    {
+        "image:self".to_owned()
+    }
+}
+
+/// Extra flags a path-based probe open needs on Windows: `fs:read` on
+/// the exact `ucrtbase.dll` (path opens are fs-authorized in checked
+/// mode). Empty on Unix, where the self image needs no fs grant.
+fn ffi_lib_extra_flags() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![format!(
+            "--allow-fs=read@path:{}",
+            ffi_strlen_library().display()
+        )]
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 #[allow(dead_code)]
 fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
     let mut policy = PermissionPolicy::deny_all();
@@ -462,26 +544,29 @@ assert(codeOf(() => getRawPointer(new Uint8Array(4))) === "ERR_ACCESS_DENIED", "
         true,
     );
 
-    // open+symbol+memory granted; call denied.
-    run_ffi_scoped(
-        r#"
+    // open+symbol+memory granted; call denied. On Windows the probe
+    // library is `ucrtbase.dll` by absolute path (the process image has
+    // no reliable `strlen` export), so grants name `lib:<dll>` and the
+    // open also needs the `fs:read` flag from `ffi_lib_extra_flags`.
+    let lib_target = ffi_lib_target();
+    let phase3_source = r#"
         import { dlopen, getRawPointer } from "node:ffi";
         function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
-        const { lib, functions } = dlopen(null, { strlen: { arguments: ["pointer"], return: "int32" } });
+        const { lib, functions } = dlopen(__LIB__, { strlen: { arguments: ["pointer"], return: "int32" } });
         const ptr = getRawPointer(new Uint8Array([97, 0]));
         let code = null;
         try { functions.strlen(ptr); } catch (e) { code = e.code; }
         assert(code === "ERR_ACCESS_DENIED", "ffi:call denied: " + code);
         lib.close();
-        "#,
-        &[
-            "--allow-ffi=open@image:self".to_owned(),
-            "--allow-ffi=symbol@image:self".to_owned(),
-            "--allow-ffi=memory@image:raw".to_owned(),
-        ],
-        &root,
-        true,
-    );
+        "#
+    .replace("__LIB__", &ffi_open_arg());
+    let mut phase3_flags = vec![
+        format!("--allow-ffi=open@{lib_target}"),
+        format!("--allow-ffi=symbol@{lib_target}"),
+        "--allow-ffi=memory@image:raw".to_owned(),
+    ];
+    phase3_flags.extend(ffi_lib_extra_flags());
+    run_ffi_scoped(&phase3_source, &phase3_flags, &root, true);
 }
 
 #[cfg(all(unix, feature = "node-ffi", not(target_arch = "wasm32")))]
@@ -528,28 +613,27 @@ fn ffi_allow_all_verbs_succeeds_and_allow_ffi_false_dominates() {
 fn ffi_existing_capabilities_blocked_after_revocation() {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = canonical_temp_root(&dir);
-    run_ffi_scoped(
-        r#"
+    let source = r#"
         import { dlopen, getRawPointer, toArrayBuffer, toBuffer } from "node:ffi";
         function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
         function deniedCode(fn) {
           try { fn(); } catch (e) { return e.code; }
           return "NO-THROW";
         }
-        const { lib, functions } = dlopen(null, { strlen: { arguments: ["pointer"], return: "int32" } });
+        const { lib, functions } = dlopen(__LIB__, { strlen: { arguments: ["pointer"], return: "int32" } });
         const ptr = getRawPointer(new Uint8Array([97, 0]));
         assert(functions.strlen(ptr) === 1, "ffi call allowed before revoke");
         // Zero-copy view works while ffi:memory is granted.
         const view = toArrayBuffer(ptr, 1, false);
         assert(view.byteLength === 1, "zero-copy view before revoke");
         // Revoke ffi:call: the already-resolved symbol capability dies.
-        Vael.permissions.revokeSync({ domain: "ffi", verb: "call", target: "image:self" });
+        Vael.permissions.revokeSync({ domain: "ffi", verb: "call", target: __TARGET__ });
         assert(
           deniedCode(() => functions.strlen(ptr)) === "ERR_ACCESS_DENIED",
           "ffi:call denied after revoke for existing symbol",
         );
         // Revoke ffi:symbol: resolving through the open handle dies.
-        Vael.permissions.revokeSync({ domain: "ffi", verb: "symbol", target: "image:self" });
+        Vael.permissions.revokeSync({ domain: "ffi", verb: "symbol", target: __TARGET__ });
         assert(
           deniedCode(() => lib.getSymbol("memcpy")) === "ERR_ACCESS_DENIED",
           "ffi:symbol denied after revoke for open handle",
@@ -569,11 +653,15 @@ fn ffi_existing_capabilities_blocked_after_revocation() {
           "ffi:memory denied after revoke (toBuffer zero-copy)",
         );
         lib.close();
-        "#,
-        &["--allow-ffi".to_owned()],
-        &root,
-        true,
+        "#
+    .replace("__LIB__", &ffi_open_arg())
+    .replace(
+        "__TARGET__",
+        &serde_json::to_string(&ffi_lib_target()).expect("target json"),
     );
+    let mut revoke_flags = vec!["--allow-ffi".to_owned()];
+    revoke_flags.extend(ffi_lib_extra_flags());
+    run_ffi_scoped(&source, &revoke_flags, &root, true);
 }
 
 #[cfg(all(unix, feature = "vael-exec", not(target_arch = "wasm32")))]

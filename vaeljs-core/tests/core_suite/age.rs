@@ -8,14 +8,14 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 /// Writes a module into a fresh temporary directory and runs it.
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -24,7 +24,7 @@ fn run_js_error(source: &str) -> String {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect_err("module must fail")
@@ -259,7 +259,7 @@ if (import.meta.resolve("VAEL:age") !== "vael:age") throw Error("scheme is not c
         "import { encrypt as a } from \"vael:age\";\nimport { encrypt as b } from \"./consumer.js\";\nif (a !== b) throw new Error(\"cross-module identity failed\");\n",
     )
     .expect("write main");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("cross-module identity");
 }
 
@@ -867,7 +867,7 @@ mod cctv {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use flate2::read::ZlibDecoder;
-    use vaeljs_core::Runtime;
+    use vaeljs_core::{Runtime, RuntimeOptions};
 
     #[derive(Debug)]
     struct CctvVector {
@@ -1052,7 +1052,7 @@ export { decrypt };
 
         let main = dir.path().join("main.mjs");
         fs::write(&main, script).expect("write main");
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         if let Err(err) = runtime.run_file(&main) {
             panic!("CCTV vector assertions failed:\n{err}");
         }
@@ -1163,7 +1163,7 @@ if (unsupportedCode !== "VAEL_AGE_UNSUPPORTED") {{
             ),
         )
         .expect("write inspect main");
-        Runtime::new()
+        Runtime::with_options(RuntimeOptions::allow_all())
             .expect("runtime")
             .run_file(&inspect_main)
             .expect("PQ inspect and unsupported recipient check");

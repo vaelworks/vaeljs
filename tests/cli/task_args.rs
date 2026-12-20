@@ -95,7 +95,7 @@ fn appended_arguments_arrive_as_exact_argv() {
     manifest(
         root,
         "vael.jsonc",
-        json!({ "argv": format!("{PROG} argv.js") }),
+        json!({ "argv": format!("{PROG} --allow-all argv.js") }),
     );
     fs::write(
         root.join("argv.js"),

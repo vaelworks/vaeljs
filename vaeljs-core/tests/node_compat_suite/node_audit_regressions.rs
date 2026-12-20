@@ -8,7 +8,7 @@ fn run_js(source: &str) -> Result<Option<i32>, vaeljs_core::Error> {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.mjs");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::with_options(RuntimeOptions::default()).expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file)?;
     Ok(runtime.exit_code())
 }
@@ -1526,10 +1526,11 @@ try {{
     );
 
     let sender = std::thread::spawn(move || {
-        let mut runtime = Runtime::with_options(RuntimeOptions::default()).expect("sender runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("sender runtime");
         runtime.run_source("quic-pressure-sender.mjs", &sender_script)
     });
-    let mut runtime = Runtime::with_options(RuntimeOptions::default()).expect("receiver runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("receiver runtime");
     let receiver_result = runtime.run_source("quic-pressure-receiver.mjs", &receiver_script);
     let sender_result = sender.join().expect("sender thread");
     if let Err(error) = receiver_result {

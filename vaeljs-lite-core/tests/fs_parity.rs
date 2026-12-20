@@ -21,7 +21,7 @@ fn run(body: &str) {
         {body}
     "#
     );
-    Runtime::new()
+    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
         .unwrap()
         .run_source("fs-parity.js", &source)
         .unwrap();
@@ -29,7 +29,7 @@ fn run(body: &str) {
 
 #[test]
 fn native_export_inventory_and_registry_identity() {
-    Runtime::new().unwrap().run_source("fs-parity.js", r#"
+    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).unwrap().run_source("fs-parity.js", r#"
         const fs = Vael.getBuiltInModule("vael:fs");
         const ns = await import("vael:fs");
         if (Object.keys(fs).length !== 87) throw Error("Expected 87 fs exports");
@@ -284,7 +284,7 @@ fn no_node_compat_keeps_native_fs_and_refuses_fake_intrinsics() {
     use vaeljs_lite_core::RuntimeOptions;
     let dir = tempfile::tempdir().unwrap();
     let path = serde_json::to_string(dir.path().join("data").to_str().unwrap()).unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_node_compat(false))
+    Runtime::with_options(RuntimeOptions::allow_all().with_node_compat(false))
         .unwrap()
         .run_source(
             "fs-no-node.js",
@@ -501,7 +501,7 @@ fn reactor_lock_is_nonblocking_and_timer_can_release_external_lock() {
         Ok(HostValue::Undefined)
     });
     let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_host_module(host))
+    Runtime::with_options(RuntimeOptions::allow_all().with_host_module(host))
         .unwrap()
         .run_source(
             "fs-reactor-lock.js",
@@ -845,10 +845,12 @@ fn reactor_read_and_write_allow_timers_during_blocked_io() {
                 "if (resultText !== \"slow\") throw new Error(\"read\");".to_string(),
             )
         };
-        let result = Runtime::new().unwrap().run_source(
-            "fs-reactor-io.js",
-            &format!(
-                r#"
+        let result = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .unwrap()
+            .run_source(
+                "fs-reactor-io.js",
+                &format!(
+                    r#"
 import * as fs from "vael:fs";
 import {{ writeFileSync as nodeWriteFileSync }} from "node:fs";
 let readDone = false;
@@ -862,8 +864,8 @@ const resultText = await pending;
 if ({done_flag} !== true) throw new Error("native I/O completion flag");
 {check}
 "#
-            ),
-        );
+                ),
+            );
         let peer_result = peer.join().expect("fifo peer thread panicked");
         result.expect("nonblocking native I/O");
         let drained = peer_result.expect("fifo peer handshake");
@@ -951,7 +953,7 @@ fn idle_fifo_reads_are_capped_and_do_not_starve_async_io() {
     )
     .unwrap();
     let side_path = serde_json::to_string(side.to_str().unwrap()).unwrap();
-    let outcome = Runtime::new().unwrap().run_source(
+    let outcome = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).unwrap().run_source(
         "fs-fifo-cap.js",
         &format!(
             r#"
@@ -1085,7 +1087,7 @@ fn poisoned_weakmap_mid_flight_fifo_abort_reports_cause() {
     });
     let path = serde_json::to_string(fifo.to_str().unwrap()).unwrap();
     let marker = serde_json::to_string(connected.to_str().unwrap()).unwrap();
-    let outcome = Runtime::new().unwrap().run_source(
+    let outcome = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).unwrap().run_source(
         "fs-fifo-abort-poison.js",
         &format!(
             r#"
@@ -1159,7 +1161,7 @@ fn concurrent_reads_writes_and_dispatch_staging_limits_recover() {
 #[test]
 fn worker_process_context_may_query_but_not_mutate_umask() {
     use vaeljs_lite_core::RuntimeOptions;
-    Runtime::with_options(RuntimeOptions::new().with_worker_host(true)).unwrap()
+    Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true)).unwrap()
         .run_source("fs-worker.js", r#"
             import {Worker} from "node:worker_threads";
             const worker = new Worker(`
@@ -1225,7 +1227,7 @@ fn worker_unix_user_may_query_but_not_mutate_umask() {
                 : result.queryCode === "VAEL_UNIX_PERMISSION_DENIED" && result.afterCode === "VAEL_UNIX_PERMISSION_DENIED";
             if (!queryOk || result.mutated || result.mutateCode !== "VAEL_UNIX_PERMISSION_DENIED" || result.restoreCode !== undefined || !result.refused) throw Error("worker Unix user umask authority");
         "#;
-    Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+    Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
         .unwrap()
         .run_source("unix-user-worker.js", &source)
         .unwrap();

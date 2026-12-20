@@ -74,8 +74,11 @@ assert.throws(() => getRawAsset("missing"), (error) =>
 assert.throws(() => getAssetAsBlob("missing"), (error) =>
     error.code === "ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND");
 "#;
-    run_with_options(RuntimeOptions::new().with_sea_assets(sea_assets()), source)
-        .expect("node:sea in SEA mode");
+    run_with_options(
+        RuntimeOptions::allow_all().with_sea_assets(sea_assets()),
+        source,
+    )
+    .expect("node:sea in SEA mode");
 }
 
 #[test]
@@ -100,7 +103,7 @@ for (const getter of [
 }
 assert.throws(() => getAsset(1), (error) => error.code === "ERR_INVALID_ARG_TYPE");
 "#;
-    run_with_options(RuntimeOptions::new(), source).expect("node:sea standard mode");
+    run_with_options(RuntimeOptions::allow_all(), source).expect("node:sea standard mode");
 }
 
 #[test]
@@ -158,7 +161,7 @@ const exited = new Promise((resolve) => server.once("exit", resolve));
 server.close();
 await exited;
 "#;
-    run_with_options(RuntimeOptions::new(), source).expect("node:repl basic");
+    run_with_options(RuntimeOptions::allow_all(), source).expect("node:repl basic");
 }
 
 #[test]
@@ -217,8 +220,11 @@ try {
     TextDecoder.prototype.decode = savedDecode;
 }
 "#;
-    run_with_options(RuntimeOptions::new().with_sea_assets(sea_assets()), source)
-        .expect("node:sea prototype pollution immunity");
+    run_with_options(
+        RuntimeOptions::allow_all().with_sea_assets(sea_assets()),
+        source,
+    )
+    .expect("node:sea prototype pollution immunity");
 }
 
 #[test]
@@ -239,8 +245,11 @@ try {
     TextDecoder.prototype.decode = savedDecode;
 }
 "#;
-    run_with_options(RuntimeOptions::new().with_sea_assets(sea_assets()), source)
-        .expect("node:sea boot-captured decode");
+    run_with_options(
+        RuntimeOptions::allow_all().with_sea_assets(sea_assets()),
+        source,
+    )
+    .expect("node:sea boot-captured decode");
 }
 
 #[test]
@@ -266,7 +275,7 @@ assert.equal(getAsset("lodz.txt", "iso-8859-2"), "\u0142");
 assert.throws(() => getAsset("euro.txt", "shift_jis"),
     (error) => error instanceof RangeError && error.code === "ERR_ENCODING_NOT_SUPPORTED");
 "#;
-    run_with_options(RuntimeOptions::new().with_sea_assets(assets), source)
+    run_with_options(RuntimeOptions::allow_all().with_sea_assets(assets), source)
         .expect("node:sea WHATWG encodings on V8");
 }
 
@@ -298,7 +307,7 @@ assert.deepEqual(result.keys, ["config.json", "raw.bin", "greeting.txt"]);
 "#
     );
     run_with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_worker_host(true)
             .with_sea_assets(sea_assets()),
         &source,

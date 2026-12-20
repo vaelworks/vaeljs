@@ -80,15 +80,16 @@ console.log(JSON.stringify([typeof globalThis.process, ...process.argv.slice(2)]
 
     for (args, expected) in [
         (
-            ["--no-config", "script.js", "--foo"].as_slice(),
+            ["--allow-all", "--no-config", "script.js", "--foo"].as_slice(),
             r#"["undefined","--foo"]"#,
         ),
         (
-            ["script.js", "--no-config", "--allow-scripts"].as_slice(),
+            ["--allow-all", "script.js", "--no-config", "--allow-scripts"].as_slice(),
             r#"["object","--no-config","--allow-scripts"]"#,
         ),
         (
             [
+                "--allow-all",
                 "--config",
                 "vael.jsonc",
                 "script.js",
@@ -193,13 +194,16 @@ fn npm_cjs_is_gated_separately_and_lifecycle_deny_is_audited_from_cache() {
     };
     write_manifest(true);
     let code = "import n from 'fixture'; console.log(n);";
-    let good = run(root, &["--offline", "-e", code]);
+    let good = run(root, &["--allow-all", "--offline", "-e", code]);
     assert!(good.status.success(), "{good:?}");
     assert_eq!(String::from_utf8_lossy(&good.stdout).trim(), "42");
-    let denied_cjs = run(root, &["--offline", "--no-npm-cjs", "-e", code]);
+    let denied_cjs = run(
+        root,
+        &["--allow-all", "--offline", "--no-npm-cjs", "-e", code],
+    );
     assert!(!denied_cjs.status.success(), "{denied_cjs:?}");
     write_manifest(false);
-    let denied_cjs = run(root, &["--offline", "-e", code]);
+    let denied_cjs = run(root, &["--allow-all", "--offline", "-e", code]);
     assert!(!denied_cjs.status.success(), "{denied_cjs:?}");
     let ignored = run(root, &["install", "--offline"]);
     assert!(ignored.status.success(), "{ignored:?}");
@@ -336,7 +340,7 @@ fn no_config_uses_local_npm_and_jsr_pins_without_parsing_manifests() {
             format!("import value from '{specifier}'; console.log(value);"),
         )
         .unwrap();
-        let mut args = vec!["--offline", "--frozen-lockfile"];
+        let mut args = vec!["--allow-all", "--offline", "--frozen-lockfile"];
         if no_config {
             args.push("--no-config");
         }
@@ -419,13 +423,16 @@ fn member_and_eval_select_imports_and_compat_together() {
     .unwrap();
     fs::write(root.join("value.js"), "export default 42;").unwrap();
     let code = "import value from 'value'; import 'node:path'; console.log(value, typeof URL, typeof Buffer, typeof process);";
-    let out = run(&member, &["-e", code]);
+    let out = run(&member, &["--allow-all", "-e", code]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         "42 function undefined undefined"
     );
-    let out = run(&member, &["VAELJS_NODE_GLOBALS=TrUe", "-e", code]);
+    let out = run(
+        &member,
+        &["VAELJS_NODE_GLOBALS=TrUe", "--allow-all", "-e", code],
+    );
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
@@ -433,7 +440,13 @@ fn member_and_eval_select_imports_and_compat_together() {
     );
     let out = run(
         &member,
-        &["VAELJS_NODE_GLOBALS=1", "--no-node-globals", "-e", code],
+        &[
+            "VAELJS_NODE_GLOBALS=1",
+            "--allow-all",
+            "--no-node-globals",
+            "-e",
+            code,
+        ],
     );
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
@@ -594,12 +607,19 @@ fn url_auto_ignores_config_and_explicit_workspace_url_uses_root() {
         }),
     );
     client.fetch_entry(&url.parse().unwrap()).unwrap();
-    let auto = run(root, &["--allow-remote", "--offline", url]);
+    let auto = run(root, &["--allow-all", "--allow-remote", "--offline", url]);
     assert!(auto.status.success(), "{auto:?}");
     assert_eq!(String::from_utf8_lossy(&auto.stdout), "undefined\n");
     let explicit = run(
         root,
-        &["--config", "vael.jsonc", "--allow-remote", "--offline", url],
+        &[
+            "--allow-all",
+            "--config",
+            "vael.jsonc",
+            "--allow-remote",
+            "--offline",
+            url,
+        ],
     );
     assert!(explicit.status.success(), "{explicit:?}");
     assert_eq!(String::from_utf8_lossy(&explicit.stdout), "function\n");
@@ -616,7 +636,7 @@ fn standalone_entry_and_task_child_ignore_unrelated_ancestor_defaults() {
         "name": "@test/ancestor",
         "compat": {"nodeGlobals": true},
         "imports": {"value": "./value.js"},
-        "tasks": {"launch": format!("echo \"$1\"; echo \"$2\"; {} child/entry.js", binary_name())},
+        "tasks": {"launch": format!("echo \"$1\"; echo \"$2\"; {} --allow-all child/entry.js", binary_name())},
     });
     fs::write(root.join("vael.json"), ancestor.to_string()).unwrap();
     fs::write(root.join("value.js"), "export default 'ancestor';").unwrap();
@@ -631,7 +651,7 @@ fn standalone_entry_and_task_child_ignore_unrelated_ancestor_defaults() {
         "import value from 'value'; console.log(value, typeof Buffer);",
     )
     .unwrap();
-    let standalone = run(root, &["child/entry.js"]);
+    let standalone = run(root, &["--allow-all", "child/entry.js"]);
     assert!(standalone.status.success(), "{standalone:?}");
     assert_eq!(
         String::from_utf8_lossy(&standalone.stdout),

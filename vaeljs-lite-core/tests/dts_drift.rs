@@ -47,7 +47,7 @@ use std::fs;
 use vaeljs_dts::{
     Profile, expected_exports, globals_dts, module_dts, parse_declared_exports, render_bundle,
 };
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 #[derive(Debug)]
 struct ObservedModule {
@@ -292,7 +292,8 @@ writeTextFile("{escaped_path}", lines.join("\n"));
 "#
     );
 
-    let mut runtime = Runtime::new().expect("boot QuickJS Runtime");
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("boot QuickJS Runtime");
     runtime
         .run_source("lite-drift.js", &js)
         .expect("run lite-drift.js");

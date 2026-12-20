@@ -8,7 +8,8 @@ fn run(test: &str) {
     let (done, completed) = mpsc::channel();
     let source = format!("{FIXTURE}\n{test}");
     thread::spawn(move || {
-        let result = Runtime::new().and_then(|mut runtime| runtime.run_source("udp.mjs", &source));
+        let result = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .and_then(|mut runtime| runtime.run_source("udp.mjs", &source));
         let _ = done.send(result.map_err(|error| error.to_string()));
     });
     completed
@@ -58,7 +59,8 @@ fn dgram_unref() {
 fn dgram_is_not_available_in_virtual_fs() {
     use vaeljs_lite_core::RuntimeOptions;
     let files = [("main.mjs".to_owned(), b"import 'node:dgram';".to_vec())].into();
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).unwrap();
     let error = runtime.run_virtual_file("/main.mjs").unwrap_err();
     assert!(error.to_string().contains("node:dgram"), "{error}");
 }

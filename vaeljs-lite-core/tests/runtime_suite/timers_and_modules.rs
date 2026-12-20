@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 ))]
 use vaeljs_lite_core::Error;
 #[cfg(any(feature = "vael-concurrency", feature = "vael-resilience"))]
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 #[cfg(all(
     feature = "vael-concurrency",
@@ -24,7 +24,7 @@ use vaeljs_lite_core::Runtime;
 ))]
 #[test]
 fn sleep_fires_in_order_with_fifo_tie_breaking() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "timers-order.js",
@@ -55,7 +55,7 @@ assert.equals(order, ["0-a", "0-b", "25-a", "25-b", "80"]);
 ))]
 #[test]
 fn equal_deadline_timer_drains_microtasks_and_cancels_sibling_before_next_timer() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "timers-microtask-cancel-sibling.js",
@@ -111,7 +111,7 @@ for (const delay of [0, 5]) {
 #[test]
 fn cancelled_long_timer_exits_fast_without_hanging() {
     let start = Instant::now();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "timers-cancel.js",
@@ -148,7 +148,7 @@ assert(caught instanceof CancelledError);
 ))]
 #[test]
 fn timeout_resolves_before_deadline_and_rejects_after_deadline() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "timers-timeout.js",
@@ -190,7 +190,7 @@ assert(innerAborted === true);
 #[test]
 fn max_active_timers_4096_throws_range_error_and_cancels_cleanly() {
     let start = Instant::now();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "timers-limit.js",
@@ -235,7 +235,7 @@ await sleep(1);
 ))]
 #[test]
 fn runtime_drop_with_active_uncancelled_timers_cleans_up_without_crashing() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let err = runtime
         .run_source(
             "timers-drop.js",
@@ -259,7 +259,7 @@ throw new Error("boom while timers armed");
 ))]
 #[test]
 fn resilience_delayed_retry_timeout_hedge_and_rate_limiter_run_natively() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "resilience-timers.js",
@@ -323,7 +323,7 @@ assert(retryAfter("1") === 1000);
 #[cfg(all(feature = "vael-concurrency", not(feature = "timers")))]
 #[test]
 fn concurrency_without_timers_reports_has_timers_false_and_rejects_sleep_timeout() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "no-timers.js",
@@ -365,7 +365,7 @@ if (!(timeoutErr instanceof ConcurrencyError) || timeoutErr.code !== "VAEL_CONCU
 #[test]
 fn vael_test_awaits_sleep_and_catches_leaked_timer_as_unsettled_without_hanging() {
     let start = Instant::now();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "test-timers.js",
@@ -412,7 +412,7 @@ test("leaked timer is flagged as unsettled", () => {
 #[test]
 fn unrefed_cancellation_signal_timeout_does_not_hang_exit() {
     let start = Instant::now();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "unref-signal-timeout.js",
@@ -441,7 +441,7 @@ assert(sig.aborted === false);
 #[test]
 fn vael_test_does_not_flag_unrefed_cancellation_signal_timeout_as_unsettled() {
     let start = Instant::now();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "test-unref-signal-timeout.js",
@@ -471,7 +471,7 @@ test("unrefed CancellationSignal.timeout does not block test runner", () => {
 #[test]
 fn sub_ms_sleep_and_rate_limiter_acquire_do_not_spin_zero() {
     let start = Instant::now();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "sub-ms-timers.js",
@@ -506,7 +506,9 @@ await limiter.acquire();
 ))]
 #[test]
 fn lite_timer_turns_reset_job_budget_across_parks() {
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     runtime
         .run_source(
             "timers-long-running.js",
@@ -551,7 +553,9 @@ if (ran !== batch * batches) {
 #[test]
 fn lite_immediates_do_not_starve_interval_timers() {
     let start = std::time::Instant::now();
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     runtime
         .run_source(
             "timers-immediate-fairness.js",
@@ -591,7 +595,9 @@ if (result !== 3) throw new Error(`expected 3 interval ticks, got ${result}`);
 ))]
 #[test]
 fn lite_clear_immediate_during_batch_cancels_queued_sibling() {
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     runtime
         .run_source(
             "timers-clear-immediate-batch.js",
@@ -631,7 +637,9 @@ if (events.join(",") !== "first,third") {
 fn lite_continuously_ready_async_turns_reset_job_budget_without_parking() {
     const ROUNDS: usize = 420;
     const PER_ROUND: usize = 250;
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     runtime
         .run_source(
             "timers-continuously-ready-budget.js",
@@ -680,7 +688,9 @@ if (timers !== rounds) {{
 ))]
 #[test]
 fn lite_synchronous_promise_chain_still_hits_non_converging_jobs() {
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     let error = runtime
         .run_source(
             "timers-sync-job-budget.js",
@@ -709,7 +719,9 @@ fn lite_reactor_completion_batch_resets_job_budget_per_completion() {
     let file = dir.path().join("batch.txt");
     std::fs::write(&file, "batch").expect("write fixture");
     let file_json = serde_json::to_string(file.to_str().expect("utf8 path")).expect("json path");
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     runtime
         .run_source(
             "reactor-completion-batch-budget.js",
@@ -765,7 +777,9 @@ fn lite_reactor_single_completion_infinite_microtask_chain_fails_closed() {
     let file = dir.path().join("single.txt");
     std::fs::write(&file, "single").expect("write fixture");
     let file_json = serde_json::to_string(file.to_str().expect("utf8 path")).expect("json path");
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("runtime");
     let error = runtime
         .run_source(
             "reactor-completion-infinite-chain.js",

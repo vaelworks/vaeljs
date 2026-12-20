@@ -2214,7 +2214,7 @@ mod tests {
     fn native_weak_finalization_reclaims_receiver_cycles_and_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = serde_json::to_string(dir.path().join("gc").to_str().unwrap()).unwrap();
-        crate::Runtime::new()
+        crate::Runtime::with_options(crate::RuntimeOptions::allow_all())
             .unwrap()
             .run_source(
                 "fs-gc.js",

@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn write_module(dir: &tempfile::TempDir, name: &str, source: &str) -> PathBuf {
     let path = dir.path().join(name);
@@ -22,7 +22,7 @@ fn write_module(dir: &tempfile::TempDir, name: &str, source: &str) -> PathBuf {
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_module(&dir, "main.js", source);
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 

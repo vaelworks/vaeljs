@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use vaeljs_core::Error;
 use vaeljs_core::RemoteOptions;
-use vaeljs_core::Runtime;
 use vaeljs_core::test_support::TestRemoteResponse;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 #[derive(Clone, Default)]
 struct Reply {
@@ -391,7 +391,7 @@ fn a_remote_module_cannot_import_a_file_url() {
 
 #[test]
 fn remote_loading_is_disabled_by_default_for_urls_and_imports() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_url("https://mods.test/main.js")
         .expect_err("URL entry must be disabled");
@@ -400,7 +400,7 @@ fn remote_loading_is_disabled_by_default_for_urls_and_imports() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, "import \"https://mods.test/main.js\";\n").expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("remote import must fail");

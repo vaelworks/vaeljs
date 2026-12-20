@@ -20,8 +20,10 @@
 //! relative imports against it, and cannot import `file:`. Only `https:` is a
 //! remote transport; redirects must stay credential-free HTTPS and within the
 //! configured limit. The client sends no ambient credentials and reads no proxy
-//! environment. It is not SSRF protection and not a sandbox: remote code runs
-//! with the process's authority. Downloads are cached in one user-profile
+//! environment. It is not SSRF protection, and it is a sandbox only while
+//! permissions stay narrow: `Runtime::new()`/`RuntimeOptions::new()` deny
+//! ambient effects by default, whereas `RuntimeOptions::allow_all()`
+//! (trusted code only) gives remote code the process's authority. Downloads are cached in one user-profile
 //! package cache, `$XDG_CACHE_HOME/vaeljs/packages` or
 //! `$HOME/.cache/vaeljs/packages`, keyed by a hash of the canonical URL
 //! including its query; entries are written atomically, verify a body length

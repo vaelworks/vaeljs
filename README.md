@@ -58,11 +58,39 @@ vjs types --out-dir ./types
 vjs-lite types --out-dir ./types
 
 # Run the zero-framework Go-style webapp prototype and its tests
-vjs examples/webapp/main.ts
-vjs test examples/webapp/app.test.ts
+# (trusted example code, so scoped deny-by-default is opted out wholesale)
+vjs --allow-all examples/webapp/main.ts
+vjs --allow-all test examples/webapp/app.test.ts
 ```
 
 Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) is disabled by default in both `vjs` and `vjs-lite`; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` to opt in.
+
+**Runtime permissions are deny-by-default.** A bare `vjs script.js` (or
+`vjs -e 'console.log(1)'`) runs with only console output
+(`sys:stdout,stderr@resource:stdio`) and `fs:read` on the entry file
+itself granted; environment reads, other files/imports, network,
+subprocesses, and system resources deny (`VAEL_PERMISSION_DENIED` /
+`ERR_ACCESS_DENIED`). Grant scoped rights or opt in wholesale:
+
+```sh
+vjs --allow-all script.js                       # trusted code (sealed fast path)
+vjs --allow-env=read@glob:APP_* --allow-fs=read@tree:./in --allow-fs=write@tree:./out script.js
+vjs --allow-net=dns@name:api.example.org --allow-net=connect@host:api.example.org:443 script.js
+vjs --allow-all --deny-run --deny-native --deny-ffi script.js   # exceptions; any deny wins
+```
+
+Flags: `--allow-<domain>[=verbs[@selector]]`, `--deny-<domain>...`,
+`--allow-all` / `--deny-all`, `--policy=<file>` (trusted JS policy in an
+isolated VM), and `--only-explicit` (ignore `VAELJS_*` env vars and the
+`vael.jsonc` `permissions` block). Domains are `fs`, `env`, `net`,
+`run`, `ffi`, `sys`, `native`. Environment mirrors:
+`VAELJS_ALLOW_ALL=1`, `VAELJS_ALLOW_<DOMAIN>`, `VAELJS_DENY_<DOMAIN>`,
+`VAELJS_PERMISSIONS` (flag list), `VAELJS_POLICY`. Local project runs
+also honor a `vael.jsonc` `permissions` block unless `--no-config` or
+`--only-explicit` is passed (CLI/env denies always override it).
+`--allow-all` keeps `--allow-native` / `--allow-remote` /
+`--allow-scripts` as separate gates, and `vjs add` / `install` /
+`remove` / `update` are unaffected (they never need `--allow-net`).
 
 Publishing a library to JSR? See [JSR publishing for VaelJS](docs/jsr-publishing.md)
 for optional built-in lookups that work across runtimes.

@@ -6,7 +6,7 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 /// The same fixture the QuickJS runtime runs; see the file header for the tokens.
 const CONTRACT: &str = include_str!("../../../vaeljs-builtins/tests/fixtures/strings_contract.js");
@@ -29,7 +29,7 @@ for (const name of Object.keys(strings)) {
     )
     .expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("native strings exports");
 }
 
@@ -45,6 +45,6 @@ fn shared_strings_contract_holds_on_v8() {
     )
     .expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("shared strings contract");
 }

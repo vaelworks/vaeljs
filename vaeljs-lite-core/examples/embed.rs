@@ -10,7 +10,7 @@
 
 use std::process::ExitCode;
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn main() -> ExitCode {
     let Some(path) = std::env::args_os().nth(1) else {
@@ -18,7 +18,8 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let mut runtime = match Runtime::new() {
+    // Trusted code: the operator explicitly names the module to run.
+    let mut runtime = match Runtime::with_options(RuntimeOptions::allow_all()) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("embed: {error}");

@@ -104,8 +104,11 @@
 //! * **V8-only modules are absent.** This includes `vael:age` and `vael:cron`.
 //!   Synchronous `node:sqlite` and native `node:ffi` are available on native
 //!   targets (both excluded on `wasm32`).
-//! * **No sandbox.** Permissions, host capabilities, and isolation are not
-//!   implemented (outside opt-in `virtual-fs` path/module confinement).
+//! * **No sandbox guarantee.** Runtime permissions are deny-by-default
+//!   (`Runtime::new()`/`RuntimeOptions::new()` install a closed policy; see
+//!   `EMBEDDING.md` §2.5), but broadly granted guest code (e.g.
+//!   `RuntimeOptions::allow_all()`) still has process-equivalent authority.
+//!   Opt-in `virtual-fs` adds in-memory path/module confinement only.
 //!
 //! These are current limitations, not planned API contracts. Check the tests
 //! and the crate-level documentation for the surface that exists today.

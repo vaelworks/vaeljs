@@ -7,7 +7,7 @@ use vaeljs_lite_core::HostValue;
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("lite-net.mjs", source)
         .expect("network script");
@@ -674,7 +674,7 @@ fn dns_ignores_spoofed_answers_and_times_out_without_valid_response() {
         }
         udp // Keep the resolver endpoint open during the timeout.
     });
-    let mut runtime = Runtime::new().unwrap();
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
     let result = runtime.run_source(
         "dns-loopback.mjs",
         &r#"
@@ -828,7 +828,7 @@ for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2
 "#,
     )
     .unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(dir.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(dir.path()))
         .unwrap()
         .run_file(path)
         .unwrap();
@@ -837,7 +837,7 @@ for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2
 #[cfg(feature = "node-http2")]
 #[test]
 fn lite_http2_serves_more_than_4096_sequential_streams_on_one_session() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded = runtime
         .load_source(
             "h2-sequential.mjs",
@@ -979,7 +979,7 @@ fn spawn_raw_h2_peer() -> u16 {
 #[test]
 fn lite_http2_serves_more_than_4096_locally_closed_streams_on_one_session() {
     let port = spawn_raw_h2_peer();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded = runtime
         .load_source(
             "h2-locally-closed.mjs",
@@ -1098,7 +1098,7 @@ server.unref();
 #[cfg(feature = "node-http2")]
 #[test]
 fn lite_http2_graceful_goaway_drains_and_abrupt_close_settles() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded = runtime
         .load_source(
             "h2-goaway.mjs",
@@ -1240,7 +1240,7 @@ fn lite_http2_goaway_delivered_without_spurious_reset() {
     // Regression (Windows ARM64 smoke): a graceful GOAWAY must reach the
     // peer as a goaway event, not be clobbered by a TCP RST from closing
     // the sending socket with unread inbound bytes.
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded = runtime
         .load_source(
             "h2-goaway-delivery.mjs",
@@ -1333,7 +1333,7 @@ fn virtual_filesystem_denies_network_work() {
     ] {
         let source = format!("import 'node:{module}';");
         let err = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_virtual_fs([("/main.mjs".into(), source.as_bytes().into())].into()),
         )
         .unwrap()

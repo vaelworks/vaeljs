@@ -17,7 +17,7 @@ fn runtime_with_fixture() {
         ),
     )
     .unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(dir.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(dir.path()))
         .unwrap()
         .run_file(path)
         .unwrap();
@@ -28,7 +28,7 @@ fn runtime_with_fixture() {
 #[test]
 fn vm_blocked_builtins_repl_fails_closed() {
     let error = Runtime::with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:vm".to_string()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:vm".to_string()]),
     )
     .unwrap()
     .run_source(
@@ -53,7 +53,7 @@ start({ input: new PassThrough(), output: new PassThrough(), terminal: false });
 #[test]
 fn vm_blocked_builtins_is_valid_syntax_fails_closed() {
     Runtime::with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:vm".to_string()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:vm".to_string()]),
     )
     .unwrap()
     .run_source(
@@ -96,7 +96,7 @@ await load();
     )
     .unwrap();
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_local_cjs_root(dir.path())
             .with_bare_node_specifiers(true),
     )
@@ -111,7 +111,7 @@ await load();
 /// closures, arrow functions) still compile and run.
 #[test]
 fn r3_vm_compile_function_breakout_bodies_throw_without_side_effects() {
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_source(
             "r3_vm_breakout.mjs",
@@ -197,7 +197,7 @@ if (require("./valid-strict.js") !== 42) throw new Error("strict CJS body did no
     )
     .unwrap();
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_local_cjs_root(dir.path())
             .with_bare_node_specifiers(true),
     )
@@ -212,7 +212,7 @@ fn vm_lite_subprocess_safety() {
         match scenario.as_str() {
             "lite-guest-realm" => runtime_with_fixture(),
             "lite-unhandled-rejection" => {
-                let error = Runtime::new()
+                let error = Runtime::with_options(RuntimeOptions::allow_all())
                     .unwrap()
                     .run_source(
                         "reject.mjs",
@@ -225,7 +225,7 @@ fn vm_lite_subprocess_safety() {
                 );
             }
             "lite-worker-termination" => {
-                Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+                Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
                     .unwrap()
                     .run_source(
                         "vm_worker.mjs",
@@ -235,7 +235,7 @@ fn vm_lite_subprocess_safety() {
             }
             "lite-memory-limit" => {
                 let error =
-                    Runtime::with_options(RuntimeOptions::new().with_memory_limit(32 << 20))
+                    Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(32 << 20))
                         .unwrap()
                         .run_source("vm_limit.mjs", subprocess::MEMORY_LIMIT_SOURCE)
                         .expect_err("allocation must hit the runtime memory limit first");

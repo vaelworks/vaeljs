@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use vaeljs_core::Error;
 use vaeljs_core::RemoteOptions;
-use vaeljs_core::Runtime;
 use vaeljs_core::test_support::TestRemoteResponse;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 #[derive(Clone, Default)]
 struct Reply {
@@ -361,14 +361,14 @@ fn github_loading_is_disabled_without_an_opt_in() {
     let file = dir.path().join("main.js");
     fs::write(&file, "import \"gh:acme/widgets@v1/main.js\";\n").expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime.run_file(&file).expect_err("import must fail");
     let Error::Core(error) = error else {
         panic!("unexpected error: {error:?}");
     };
     assert!(error.to_string().contains("disabled"), "{error}");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_url("gh:acme/widgets@v1/main.js")
         .expect_err("entry must fail");

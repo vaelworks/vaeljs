@@ -177,7 +177,7 @@ fn locked_jsr_runs_offline_from_import_map_and_direct_specifier() {
     let found = discover_manifest(&dir, None).unwrap().expect("vael.jsonc");
     let resolver = ImportResolver::from_manifest(&found);
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(&cache)
             .with_import_resolver(resolver),
     )
@@ -191,7 +191,7 @@ fn locked_jsr_runs_offline_from_import_map_and_direct_specifier() {
         "import { assertEquals } from \"jsr:@std/assert@1.0.13\";\nassertEquals(1, 1);\n",
     );
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(&cache)
             .without_npm(),
     )
@@ -230,7 +230,7 @@ fn tampered_cas_blob_fails_closed() {
         "tamper.js",
         "import { assertEquals } from \"jsr:@std/assert@1.0.13\";\nassertEquals(1, 1);\n",
     );
-    let err = Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(&cache))
+    let err = Runtime::with_options(RuntimeOptions::allow_all().with_npm_cache_dir(&cache))
         .unwrap()
         .run_file(&direct)
         .expect_err("tampered CAS blob must fail closed");
@@ -262,7 +262,7 @@ fn import_map_jsr_with_remote_offline_loads_from_cas_without_network() {
         .with_timeout(Duration::ZERO)
         .without_cache();
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_remote(remote)
             .with_offline(true)
             .with_frozen_lockfile(true)
@@ -292,7 +292,7 @@ fn import_map_jsr_with_remote_offline_loads_from_cas_without_network() {
     }
     fs::write(&blob, b"export const tampered = true;\n").unwrap();
     let err = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_remote(
                 RemoteOptions::new()
                     .with_timeout(Duration::ZERO)
@@ -349,7 +349,7 @@ fn locked_jsr_in_a_workspace_member_reads_the_root_lock() {
         "import { assertEquals } from \"jsr:@std/assert@1.0.13\";\nassertEquals(1, 1);\n",
     );
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(&cache)
             .without_npm(),
     )

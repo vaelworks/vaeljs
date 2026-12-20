@@ -1,8 +1,8 @@
 use base64::Engine as _;
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("node-net-tls-dns.mjs", source)
         .expect("script");
@@ -1167,10 +1167,11 @@ await waitForFile(doneFile, "done");
     );
 
     let sender = std::thread::spawn(move || {
-        let mut runtime = Runtime::new().expect("sender runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("sender runtime");
         runtime.run_source("quic-pressure-sender.mjs", &sender_script)
     });
-    let mut runtime = Runtime::new().expect("receiver runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("receiver runtime");
     let receiver_result = runtime.run_source("quic-pressure-receiver.mjs", &receiver_script);
     let sender_result = sender.join().expect("sender thread");
     if let Err(error) = receiver_result {

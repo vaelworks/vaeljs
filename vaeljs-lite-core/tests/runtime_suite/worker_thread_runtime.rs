@@ -23,7 +23,9 @@ fn receive<T>(rx: &mpsc::Receiver<T>, what: &str) -> T {
 fn quickjs_runtime_runs_on_a_worker_os_thread() {
     let (ready_tx, ready_rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let mut runtime = vaeljs_lite_core::Runtime::new().expect("worker runtime");
+        let mut runtime =
+            vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                .expect("worker runtime");
         runtime
             .run_source("<vaeljs:worker-probe>", "globalThis.workerProbe = 6 * 7;")
             .expect("worker source");
@@ -46,7 +48,7 @@ fn worker_runtimes_run_concurrently_with_isolated_globals() {
         let barrier = std::sync::Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             use vaeljs_lite_core::HostValue;
-            let mut runtime = vaeljs_lite_core::Runtime::new().expect("worker runtime");
+            let mut runtime = vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("worker runtime");
             let module = runtime
                 .load_source(
                     "<vaeljs:worker-isolation>",
@@ -93,7 +95,9 @@ fn worker_runtimes_run_concurrently_with_isolated_globals() {
 #[test]
 fn a_failed_entry_script_surfaces_the_error_and_consumes_the_worker_runtime() {
     let handle = std::thread::spawn(|| {
-        let mut runtime = vaeljs_lite_core::Runtime::new().expect("worker runtime");
+        let mut runtime =
+            vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                .expect("worker runtime");
         let error = runtime
             .run_source("<vaeljs:worker-error>", "throw new Error(\"worker-boom\");")
             .expect_err("worker entry script must fail");
@@ -117,7 +121,9 @@ fn a_failed_entry_script_surfaces_the_error_and_consumes_the_worker_runtime() {
 #[cfg(feature = "node-compat")]
 #[test]
 fn node_module_does_not_read_optional_host_callbacks_from_prototype() {
-    let mut runtime = vaeljs_lite_core::Runtime::new().expect("node-compatible runtime");
+    let mut runtime =
+        vaeljs_lite_core::Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+            .expect("node-compatible runtime");
     runtime
         .run_source(
             "poisoned-module-host.mjs",
@@ -163,7 +169,9 @@ mod node_compat {
         let worker_group = group.clone();
         let mut slot = budget
             .spawn(1, move |context| {
-                let mut runtime = Runtime::new().expect("worker runtime");
+                let mut runtime =
+                    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                        .expect("worker runtime");
                 let module = runtime
                     .load_source(
                         "<vaeljs:worker-message>",
@@ -209,7 +217,9 @@ mod node_compat {
         let (started_tx, started_rx) = mpsc::channel();
         let mut slot = budget
             .spawn(1, move |context| {
-                let mut runtime = Runtime::new().expect("worker runtime");
+                let mut runtime =
+                    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                        .expect("worker runtime");
                 runtime
                     .load_source("<vaeljs:worker-terminate:0>", "globalThis.ticks = 0;")
                     .expect("worker setup");
@@ -245,7 +255,9 @@ mod node_compat {
         let (done_tx, done_rx) = mpsc::channel();
         let mut outer = budget
             .spawn(1, move |context| {
-                let mut runtime = Runtime::new().expect("outer worker runtime");
+                let mut runtime =
+                    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                        .expect("outer worker runtime");
                 runtime
                     .run_source("<vaeljs:outer-worker>", "globalThis.outer = true;")
                     .expect("outer worker source");
@@ -261,7 +273,9 @@ mod node_compat {
                 let mut inner = context
                     .budget
                     .spawn(outer_depth + 1, move |inner_context| {
-                        let mut runtime = Runtime::new().expect("nested worker runtime");
+                        let mut runtime =
+                            Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                                .expect("nested worker runtime");
                         runtime
                             .run_source("<vaeljs:nested-worker>", "globalThis.nested = true;")
                             .expect("nested worker source");
@@ -384,7 +398,7 @@ mod node_compat {
             .allow_override_builtin(true)
             .with_sync_fn("ping", |_, _| Ok(HostValue::from("assert-override")));
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_worker_host(true)
                 .with_host_module(env_override)
                 .with_host_module(assert_override),
@@ -482,7 +496,7 @@ mod node_compat {
         .expect("write child worker");
 
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_worker_host(true)
                 .with_worker_entry_policy(WorkerEntryPolicy {
                     allow_eval: false,
@@ -546,7 +560,7 @@ mod node_compat {
         )
         .expect("write cjs");
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_worker_host(true),
         )
@@ -555,7 +569,8 @@ mod node_compat {
         .expect("confined CJS worker spawn must fail with ERR_ACCESS_DENIED");
 
         let mut dir_runtime =
-            Runtime::with_options(RuntimeOptions::new().with_worker_host(true)).expect("runtime");
+            Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
+                .expect("runtime");
         let dir_check = format!(
             r#"
             import {{ Worker }} from "node:worker_threads";
@@ -606,7 +621,7 @@ mod node_compat {
                 )
                 .expect("write deep cjs");
                 Runtime::with_options(
-                    RuntimeOptions::new()
+                    RuntimeOptions::allow_all()
                         .with_max_stack_size(12 * 1024 * 1024)
                         .with_local_cjs_root(dir.path())
                         .with_worker_host(true),
@@ -633,8 +648,8 @@ mod node_compat {
             .expect("invoke mkfifo");
         assert!(status.success(), "mkfifo failed");
 
-        let mut rt =
-            Runtime::with_options(RuntimeOptions::new().with_worker_host(true)).expect("runtime");
+        let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
+            .expect("runtime");
         let started = std::time::Instant::now();
         let src = format!(
             r#"
@@ -714,7 +729,7 @@ mod node_compat {
                 .expect("write entry.mjs");
 
                 Runtime::with_options(
-                    RuntimeOptions::new()
+                    RuntimeOptions::allow_all()
                         .with_max_stack_size(12 * 1024 * 1024)
                         .with_local_cjs_root(dir.path())
                         .with_worker_host(true),
@@ -781,7 +796,7 @@ mod node_compat {
                 .expect("write entry.mjs");
 
                 Runtime::with_options(
-                    RuntimeOptions::new()
+                    RuntimeOptions::allow_all()
                         .with_max_stack_size(12 * 1024 * 1024)
                         .with_local_cjs_root(dir.path())
                         .with_worker_host(true),
@@ -799,8 +814,8 @@ mod node_compat {
     fn array_prototype_zero_pollution_does_not_corrupt_wire_decode_or_grant_reclaim() {
         use vaeljs_lite_core::RuntimeOptions;
 
-        let mut rt =
-            Runtime::with_options(RuntimeOptions::new().with_worker_host(true)).expect("runtime");
+        let mut rt = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
+            .expect("runtime");
         rt.run_source(
             "wire-proto-zero.mjs",
             r#"
@@ -913,7 +928,7 @@ mod node_compat {
 
     #[test]
     fn lazy_worker_threads_import_uses_bootstrap_intrinsics_and_local_port_start_accounting() {
-        let mut rt = Runtime::new().expect("default runtime");
+        let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("default runtime");
         rt.run_source(
             "lazy-bootstrap-tamper.mjs",
             r#"
@@ -1057,7 +1072,7 @@ mod node_compat {
         .expect("lazy worker_threads import and local start() accounting must resist intrinsic tampering");
 
         use vaeljs_lite_core::RuntimeOptions;
-        let mut host_rt = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut host_rt = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host runtime");
         host_rt
             .run_source(

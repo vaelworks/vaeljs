@@ -3,10 +3,10 @@
 //! Network tests use a deterministic loopback mock S3 server; no external
 //! network access is performed.
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run_js(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("s3-test.js", source)
         .expect("s3 test module");
@@ -385,7 +385,7 @@ c.close();
         }
         let result = std::panic::catch_unwind(|| {
             let mut runtime = vaeljs_lite_core::Runtime::with_options(
-                vaeljs_lite_core::RuntimeOptions::new().with_worker_host(true),
+                vaeljs_lite_core::RuntimeOptions::allow_all().with_worker_host(true),
             )
             .expect("worker-host runtime");
             runtime

@@ -53,6 +53,31 @@ Arguments after the script path go to `node:process`'s `argv`, including any
 literal `--` there (as in Node.js and Deno). With inline code, use
 `vjs -e '…' -- --flag value`; the separator itself is not passed to the script.
 
+### Runtime permissions (deny-by-default) 🔐
+
+Guest code starts closed: only console output
+(`sys:stdout,stderr@resource:stdio`) and `fs:read` on the entry file
+itself are granted. Environment, other files/imports, network,
+subprocesses, and system resources deny
+(`VAEL_PERMISSION_DENIED` / `ERR_ACCESS_DENIED`) until granted:
+
+```sh
+vjs --allow-all app.ts                                   # trusted code (sealed fast path)
+vjs --allow-env=read@glob:APP_* --allow-fs=read@tree:./in app.ts
+vjs --allow-all --deny-run --deny-native app.ts          # exceptions; any deny wins
+```
+
+`--allow-<domain>[=verbs[@selector]]` / `--deny-<domain>...` cover
+`fs`, `env`, `net`, `run`, `ffi`, `sys`, `native`; `--policy=<file>`
+runs trusted JS authorizers in an isolated policy VM;
+`--only-explicit` ignores `VAELJS_*` env vars and `vael.jsonc`
+`permissions`. Env mirrors: `VAELJS_ALLOW_ALL=1`,
+`VAELJS_ALLOW_<DOMAIN>`, `VAELJS_DENY_<DOMAIN>`, `VAELJS_PERMISSIONS`,
+`VAELJS_POLICY`. `--allow-all` keeps `--allow-native` /
+`--allow-remote` / `--allow-scripts` as separate gates; `vjs add` /
+`install` are unaffected. Rust embedders: see
+[`EMBEDDING.md`](../EMBEDDING.md#25-runtime-permissions-deny-by-default).
+
 For a manifest task or `package.json` script, use `vjs tasks run <name> [args...]`
 or `vjs tasks <name> [args...]`. A task named `run` takes precedence over the
 alias. Arguments are appended literally to the target task's final command
@@ -183,7 +208,7 @@ console.log(res.status, res.json());
 ## Limitations
 
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, and Wasm modules are rejected; `.node` addons require building with `--features native-addons` and opting in with `--allow-native`.
-* **No sandbox:** Scripts run with the user's host filesystem and network authority (`--allow-remote` is not SSRF protection or a host allowlist).
+* **Not a sandbox:** Permissions are deny-by-default and enforced at the Rust effect boundary, but a script granted broad rights (`--allow-all`, `run:spawn`, FFI, native addons) has process-equivalent authority; `--allow-remote` is not SSRF protection or a host allowlist. For hostile tenants, also run under OS-level confinement (separate user, mounts, network namespace).
 
 ## Verification
 

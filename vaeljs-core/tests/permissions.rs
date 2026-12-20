@@ -335,16 +335,110 @@ fn seal_and_lock_semantics() {
     );
 }
 
+/// Phase 7 cutover: `Runtime::new()` / `RuntimeOptions::new()` are
+/// deny-by-default. Query probes are feature-independent; the actual
+/// env/fs/spawn attempts run only when those modules are compiled in.
 #[test]
-fn default_runtime_is_sealed_allow_all_fast_path() {
+fn default_runtime_is_deny_by_default() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    std::fs::create_dir_all(root.join("in")).unwrap();
+    std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
+    // SAFETY: disjoint VAEL_P7_* test key, set before runtime creation.
+    unsafe { std::env::set_var("VAEL_P7_X", "xval") };
+    let bin = if cfg!(windows) {
+        r"C:\Windows\System32\cmd.exe"
+    } else {
+        "/bin/true"
+    };
+    let source = r#"
+            const p = Vael.permissions;
+            const denied = (d) => p.querySync(d).state === "denied";
+            if (!denied({ domain: "env", verb: "read", target: "key:VAEL_P7_X" })) throw new Error("env:read must default-deny");
+            if (!denied({ domain: "fs", verb: "read", target: "path:" + __ROOT__ + "/in/a.txt" })) throw new Error("fs:read must default-deny");
+            if (!denied({ domain: "net", verb: "connect", target: "host:example.com:443" })) throw new Error("net:connect must default-deny");
+            if (!denied({ domain: "run", verb: "spawn", target: "bin:" + __BIN__ })) throw new Error("run:spawn must default-deny");
+            "#
+    .replace(
+        "__ROOT__",
+        &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
+    )
+    .replace("__BIN__", &serde_json::to_string(bin).expect("bin json"));
     let mut runtime = Runtime::new().expect("default runtime");
+    runtime
+        .run_source("permissions-default.js", &source)
+        .expect("deny-by-default query script succeeds");
+
+    // `RuntimeOptions::default()` matches `Runtime::new()`.
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::default()).expect("default options runtime");
+    runtime
+        .run_source("permissions-default.js", &source)
+        .expect("deny-by-default options script succeeds");
+}
+
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+#[test]
+fn default_runtime_denies_actual_env_fs_and_spawn_attempts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    std::fs::create_dir_all(root.join("in")).unwrap();
+    std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
+    // SAFETY: disjoint VAEL_P7_* test key, set before runtime creation.
+    unsafe { std::env::set_var("VAEL_P7_Y", "yval") };
+    let probe = r#"
+        import { get } from "vael:os/env";
+        import * as vfs from "vael:fs";
+        import * as nfs from "node:fs";
+        function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
+        function throwsCode(fn, code, msg) {
+          try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ")"); return; }
+          throw new Error("expected throw: " + msg);
+        }
+        const ROOT = __ROOT__;
+        throwsCode(() => get("VAEL_P7_Y"), "VAEL_PERMISSION_DENIED", "vael env read default-deny");
+        throwsCode(() => vfs.readTextFileSync(ROOT + "/in/a.txt"), "VAEL_PERMISSION_DENIED", "vael fs read default-deny");
+        throwsCode(() => nfs.readFileSync(ROOT + "/in/a.txt", "utf8"), "ERR_ACCESS_DENIED", "node fs read default-deny");
+        "#
+    .replace(
+        "__ROOT__",
+        &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
+    );
+    let mut runtime = Runtime::new().expect("default runtime");
+    runtime
+        .run_source("permissions-default-attempts.js", &probe)
+        .expect("deny-by-default attempts are denied");
+    #[cfg(unix)]
+    {
+        let spawn_probe = r#"
+            import { spawnSync } from "node:child_process";
+            let code = null;
+            try {
+              const result = spawnSync("/bin/true", [], { encoding: "utf8" });
+              code = result && result.error && result.error.code;
+            } catch (e) { code = e.code; }
+            if (code !== "ERR_ACCESS_DENIED") throw new Error("spawn default-deny code: " + code);
+            "#;
+        let mut runtime = Runtime::new().expect("default runtime");
+        runtime
+            .run_source("permissions-default-spawn.js", spawn_probe)
+            .expect("deny-by-default spawn attempt is denied");
+    }
+}
+
+/// Phase 7 cutover: `RuntimeOptions::allow_all()` opts into the sealed
+/// unconditional unrestricted fast path.
+#[test]
+fn allow_all_options_is_sealed_fast_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("allow-all runtime");
     // The query target must be an absolute path in the host flavor:
     // `tree:/anywhere` is Unix-only spelling and is rejected on Windows.
     let source = r#"
             const p = Vael.permissions;
             const ANYWHERE = "tree:" + __ROOT__ + "/anywhere";
-            if (!p.isSealed() || !p.isLocked()) throw new Error("default engine must start sealed+locked");
+            if (!p.isSealed() || !p.isLocked()) throw new Error("allow_all engine must start sealed+locked");
             const s = p.querySync({ domain: "fs", verb: "write", target: ANYWHERE });
             if (s.state !== "granted") throw new Error("allow-all query must grant");
             let code = null;
@@ -357,8 +451,8 @@ fn default_runtime_is_sealed_allow_all_fast_path() {
         &serde_json::to_string(canonical_temp_root(&dir).to_str().expect("utf8 temp path")).expect("path json"),
     );
     runtime
-        .run_source("permissions-default.js", &source)
-        .expect("default allow-all script succeeds");
+        .run_source("permissions-allow-all.js", &source)
+        .expect("allow-all script succeeds");
 }
 
 #[cfg(all(feature = "vael-env", feature = "node-compat"))]

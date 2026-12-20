@@ -8,7 +8,7 @@
 
 use std::fs;
 
-use vaeljs_lite_core::{Error, Runtime};
+use vaeljs_lite_core::{Error, Runtime, RuntimeOptions};
 
 /// The same fixture the V8 runtime runs; see the file header for the tokens.
 const CONTRACT: &str = include_str!("../../vaeljs-builtins/tests/fixtures/chars_contract.js");
@@ -45,7 +45,7 @@ for (const name of Object.keys(chars)) {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("native chars exports");
 }
 
@@ -54,7 +54,7 @@ fn shared_chars_contract_holds_on_quickjs() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write(&dir, "main.js", &contract_source());
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("shared chars contract");
 }
 
@@ -63,7 +63,7 @@ fn only_the_canonical_specifier_is_a_builtin() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write(&dir, "main.js", "import * as chars from \"chars\";\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("bare chars must not load");
@@ -83,7 +83,7 @@ fn canonical_builtin_rejects_import_attributes() {
         "import * as chars from \"vael:chars\" with { type: \"json\" };\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("builtin attributes must not be ignored");
@@ -105,7 +105,7 @@ fn a_query_or_fragment_does_not_alias_the_builtin() {
         "import * as chars from \"vael:chars?x\";\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("a query must not resolve the builtin");

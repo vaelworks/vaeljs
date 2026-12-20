@@ -10,7 +10,8 @@ use vaeljs_lite_core::Runtime;
 const CANARY: &str = "s3cret-canary-value";
 
 fn run_js(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("keepass-test.js", source)
         .expect("module assertions");
@@ -309,7 +310,7 @@ if (!openRefused) throw Error("saveAsSync must be unsupported in virtual-fs");
         .to_vec(),
     );
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files)).expect("runtime");
     runtime
         .run_virtual_file("/main.js")
         .expect("virtual module");

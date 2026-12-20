@@ -343,7 +343,7 @@ fn loader_static_dynamic_live_counter_and_single_evaluation() {
     );
     let output = run_repl(
         &dir,
-        &[],
+        &["--allow-all"],
         "\
 import def, { counter, bump } from \"./fixture.vts\"
 def
@@ -411,7 +411,7 @@ fn dot_load_with_spaces_and_hash_publishes_binding_and_save_transcript() {
     );
     let output = run_repl(
         &dir,
-        &[],
+        &["--allow-all"],
         "\
 .load \"sub dir/load me #1.vts\"
 loadedValue
@@ -519,7 +519,7 @@ fn timers_and_host_io_and_exit_code() {
     write(&dir, "data.txt", "host-data");
     let output = run_repl(
         &dir,
-        &[],
+        &["--allow-all"],
         "\
 import { readTextFile } from \"vael:fs\"
 await readTextFile(\"./data.txt\")
@@ -705,7 +705,7 @@ fn repl_argv_and_reserved_script_paths() {
              console.log(argv[argv.length - 1]);\n",
         );
         let output = base_command(&dir)
-            .args(["app.vts", "repl"])
+            .args(["--allow-all", "app.vts", "repl"])
             .output()
             .expect("run app");
         assert_eq!(output.status.code(), Some(0), "{}", err(&output));

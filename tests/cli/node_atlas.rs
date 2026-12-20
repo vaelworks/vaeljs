@@ -33,7 +33,7 @@ fn atlas_0008_node_builtin_registry() {
     fs::write(dir.path().join("probe.mjs"), source).unwrap();
     for lane in ["N", "C", "G"] {
         let output = profile(dir.path(), lane)
-            .args(["probe.mjs", lane])
+            .args(["--allow-all", "probe.mjs", lane])
             .output()
             .unwrap();
         let expected = match lane {
@@ -93,7 +93,7 @@ parentPort.postMessage(code);
     for lane in ["C", "G"] {
         success(
             profile(dir.path(), lane)
-                .args(["project/main.mjs", "no-root"])
+                .args(["--allow-all", "project/main.mjs", "no-root"])
                 .output()
                 .unwrap(),
             "ERR_UNSUPPORTED",
@@ -102,6 +102,7 @@ parentPort.postMessage(code);
         success(
             profile(dir.path(), lane)
                 .args([
+                    "--allow-all",
                     "run",
                     "--local-cjs-root",
                     "project",
@@ -115,7 +116,7 @@ parentPort.postMessage(code);
         );
         success(
             profile(dir.path(), lane)
-                .args(["--local-cjs-root", "project", "project/main.mjs", symlink])
+                .args(["--allow-all", "--local-cjs-root", "project", "project/main.mjs", symlink])
                 .output()
                 .unwrap(),
             "local CJS confined",

@@ -77,7 +77,7 @@ fn runtime(project: &Path, cache: &Path, npm_enabled: bool) -> Runtime {
     let discovered = discover_manifest(project, None).unwrap().expect("manifest");
     let resolver = ImportResolver::from_manifest(&discovered);
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_import_resolver(resolver)
             .with_npm(
                 NpmOptions::new()

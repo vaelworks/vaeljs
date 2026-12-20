@@ -1057,7 +1057,7 @@ assert.ok(err && err.code === "ERR_ACCESS_DENIED", "quic listen denied, got " + 
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Sealed fast path sanity (default runtime unchanged)
+// Sealed fast path sanity (explicit allow_all runtime unchanged)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(feature = "vael-fetch", feature = "node-compat"))]
@@ -1065,7 +1065,8 @@ assert.ok(err && err.code === "ERR_ACCESS_DENIED", "quic listen denied, got " + 
 fn fast_path_default_runtime_unchanged() {
     let server = CountingServer::start(Some(200));
     let url = server.url("/hello");
-    let mut runtime = Runtime::new().expect("default runtime");
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("allow-all runtime");
     runtime
         .run_source(
             "fast-path-test.js",

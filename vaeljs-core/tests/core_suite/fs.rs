@@ -11,7 +11,7 @@ use std::fs;
 use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn fixture(source: &str) {
-    fixture_options(source, RuntimeOptions::new());
+    fixture_options(source, RuntimeOptions::allow_all());
 }
 
 fn fixture_options(source: &str, options: RuntimeOptions) {
@@ -410,7 +410,10 @@ check(results[32].status === "rejected" && results[32].reason.code === "VAEL_FS_
 check(await handles[32].read(new Uint8Array(1)) === 1, "staging reservation leaked");
 for (const handle of handles) handle.close();
 "#;
-    fixture_options(&source, RuntimeOptions::new().with_host_module(release));
+    fixture_options(
+        &source,
+        RuntimeOptions::allow_all().with_host_module(release),
+    );
     drop(cleanup);
     for peer in peers {
         peer.join().unwrap();
@@ -441,7 +444,7 @@ for (const value of ["https://example.com/", "file://remote/file", "file:///a%2f
 }
 check(!("Deno" in globalThis) && !("__bootstrap" in globalThis));
 "#,
-            RuntimeOptions::new().with_node_compat(node_compat),
+            RuntimeOptions::allow_all().with_node_compat(node_compat),
         );
     }
 }
@@ -758,7 +761,7 @@ check(fs.readTextFileSync(root + "/copied") === "minimal");
 check(globalThis.ReadableStream === undefined && globalThis.WritableStream === undefined);
 check(Object.keys(fs).length === 87);
 "#,
-        RuntimeOptions::new().with_node_compat(false),
+        RuntimeOptions::allow_all().with_node_compat(false),
     );
 }
 
@@ -1033,10 +1036,12 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
         } else {
             "if (resultBytes?.length !== 4 || resultBytes[0] !== 115 || resultBytes[1] !== 108 || resultBytes[2] !== 111 || resultBytes[3] !== 119) throw new Error('read');"
         };
-        let result = Runtime::new().unwrap().run_source(
-            "slow-fs.mjs",
-            &format!(
-                r#"
+        let result = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .run_source(
+                "slow-fs.mjs",
+                &format!(
+                    r#"
 import * as fs from "vael:fs";
 import {{ writeFileSync as nodeWriteFileSync }} from "node:fs";
 let readDone = false;
@@ -1050,8 +1055,8 @@ const resultBytes = await pending;
 if ({done_flag} !== true) throw new Error("native I/O completion flag");
 {check}
 "#
-            ),
-        );
+                ),
+            );
         // Join without dropping the cancel guard first: the guard is what
         // lets the peer's drain treat cancellation as fatal, and dropping
         // it the instant run_source returns could spuriously abort a
@@ -1097,7 +1102,7 @@ fn fs_mid_native_read_abort_collects_blocking_work() {
         let _ = file.write_all(b"second");
     });
     let path = serde_json::to_string(fifo.to_str().unwrap()).unwrap();
-    let result = Runtime::new().unwrap().run_source("abort-fs.mjs", &format!(r#"
+    let result = Runtime::with_options(RuntimeOptions::allow_all()).unwrap().run_source("abort-fs.mjs", &format!(r#"
 import * as fs from "vael:fs";
 const controller = new AbortController();
 const pending = fs.readFile({path}, {{signal: controller.signal}});
@@ -1139,10 +1144,12 @@ fn fs_native_lock_wait_is_async_and_handle_stays_busy() {
     });
     let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
     let timer_fired = serde_json::to_string(timer_fired_path.to_str().unwrap()).unwrap();
-    let result = Runtime::new().unwrap().run_source(
-        "lock-fs.mjs",
-        &format!(
-            r#"
+    let result = Runtime::with_options(RuntimeOptions::allow_all())
+        .unwrap()
+        .run_source(
+            "lock-fs.mjs",
+            &format!(
+                r#"
 import * as fs from "vael:fs";
 const file = fs.openSync({path});
 const firedPath = {timer_fired};
@@ -1158,8 +1165,8 @@ await file.unlock();
 file.lockSync(false); file.unlockSync();
 file.close();
 "#
-        ),
-    );
+            ),
+        );
     unlock.join().unwrap();
     result.expect("async native locks");
 }
@@ -1248,7 +1255,7 @@ fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -1368,6 +1375,6 @@ if (isDirSync(linkDir)) throw new Error("linkDir still exists after remove");
 
     let main = dir.path().join("test.js");
     fs::write(&main, script).expect("write script");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&main).expect("symlink test");
 }

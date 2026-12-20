@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use serde_json::Value;
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 use vaeljs_dts::{
     Profile, expected_exports, globals_dts, module_dts, parse_declared_exports, render_bundle,
 };
@@ -229,7 +229,7 @@ writeTextFile(reportPath, JSON.stringify(report));
     );
 
     fs::write(&entry_path, js).expect("write inspect.js");
-    let mut runtime = Runtime::new().expect("boot V8 Runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("boot V8 Runtime");
     runtime.run_file(&entry_path).expect("run inspect.js");
 
     let raw = fs::read_to_string(&report_path).expect("read v8-drift.json");
@@ -443,7 +443,7 @@ fn net_tls_declared_members_exist_at_runtime() {
     // NNET-22/NTLS-15: class members declared in the .d.ts files must exist
     // at runtime (the export-level drift checks above only compare module
     // keys). This pins the members added by the 6A-1 batch.
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "net-tls-members.mjs",

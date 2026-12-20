@@ -5,13 +5,13 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn run_script(filename: &str, source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join(filename);
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("script assertions");
 }
 

@@ -5,10 +5,10 @@
 //! and passwords/keys are synthetic test fixtures. No real credential file is
 //! read and no external host is contacted.
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run_js(source: &str) {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("ssh-test.js", source)
         .expect("module assertions");
@@ -1039,7 +1039,8 @@ if (res.status !== 0) throw Error("status");
             blob = blob,
         );
         {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                .expect("runtime");
             runtime.run_source("leak-check.js", &js).expect("run");
         }
         let start = Instant::now();
@@ -1594,11 +1595,14 @@ function text(bytes) {{
     return out;
 }}
 
+// Suffix (not equality) stdout matches below: a developer host's login
+// profile may print preamble lines before command output under a real
+// sshd (status/stderr/SFTP payloads stay exact).
 const execRes = conn.execSync("printf 'lite-agent-ok'; printf 'warning' >&2");
-if (execRes.status !== 0 || text(execRes.stdout) !== "lite-agent-ok") {{
+if (execRes.status !== 0 || !text(execRes.stdout).endsWith("lite-agent-ok")) {{
     throw Error("agent exec failed");
 }}
-if (!(execRes.stderr instanceof Uint8Array) || execRes.text() !== "lite-agent-ok" ||
+if (!(execRes.stderr instanceof Uint8Array) || !execRes.text().endsWith("lite-agent-ok") ||
     execRes.stderrText() !== "warning") throw Error("agent exec streams");
 
 if (Object.getPrototypeOf(conn.sftp) !== null || !Object.isFrozen(conn.sftp)) {{
@@ -1705,7 +1709,7 @@ try {{
 if (!missingFailed || conn.closed) throw Error("VAEL_SSH_SFTP recovery failed");
 
 const followUp = conn.execSync("printf 'still-open'");
-if (followUp.status !== 0 || text(followUp.stdout) !== "still-open") {{
+if (followUp.status !== 0 || !text(followUp.stdout).endsWith("still-open")) {{
     throw Error("follow-up exec after VAEL_SSH_SFTP failed");
 }}
 
@@ -1746,7 +1750,7 @@ if (!closedFailed) throw Error("sftp after close succeeded");
     }};
     await using asyncConn = await connect(connectionOptions);
     const aExec = await asyncConn.exec("printf 'lite-async-sshd'; printf 'failure' >&2; exit 42");
-    if (aExec.status !== 42 || text(aExec.stdout) !== "lite-async-sshd" ||
+    if (aExec.status !== 42 || !text(aExec.stdout).endsWith("lite-async-sshd") ||
         text(aExec.stderr) !== "failure" || aExec.stderrText() !== "failure") {{
         throw Error("async agent exec failed");
     }}
@@ -1763,7 +1767,7 @@ if (!closedFailed) throw Error("sftp after close succeeded");
     await asyncConn.sftp.rmdir({remote_dir});
     const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
     const bounded = await asyncConn.exec("printf ok; " + stderrAtLimit);
-    if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+    if (!bounded.text().endsWith("ok") || bounded.stderr.length !== 8388608) throw Error("stderr budget");
     const overflowConn = await connect(connectionOptions);
     try {{
         await overflowConn.exec(stderrAtLimit + "; printf x >&2");
@@ -2059,7 +2063,9 @@ if (!abortedErr || abortedErr.name !== "SshError" || abortedErr.code !== "VAEL_S
             });
             let started = Instant::now();
             {
-                let mut runtime = Runtime::new().expect("runtime");
+                let mut runtime =
+                    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                        .expect("runtime");
                 runtime
                     .run_source(
                         "ssh-drop.js",

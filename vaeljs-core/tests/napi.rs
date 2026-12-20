@@ -21,7 +21,7 @@ fn repeated_isolates_dispatch_and_finalize_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     fixture::fixtures(dir.path());
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let options = RuntimeOptions::new()
+    let options = RuntimeOptions::allow_all()
         .with_local_cjs_root(dir.path())
         .with_allow_native(true)
         .with_stdout(stdout.clone());
@@ -70,7 +70,7 @@ fn confined_require_defaults_to_deny() {
     ",
     )
     .unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(dir.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(dir.path()))
         .unwrap()
         .run_file(entry)
         .unwrap();

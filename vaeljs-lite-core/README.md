@@ -25,10 +25,12 @@ cargo add vaeljs-lite-core --no-default-features
 **Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. Lite uses the published `vaeljs-rquickjs-core 0.0.0-alpha.0` and `vaeljs-quickjs-sys 0.0.0-alpha.0` crates from the [VaelJS QuickJS fork](https://github.com/vaelworks/vaeljs-quickjs), which fixes top-level await module settlement and rejection order, and RegExp `/v` parsing. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
 
 ```rust,no_run
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn main() -> Result<(), vaeljs_lite_core::Error> {
-    let mut runtime = Runtime::new()?;
+    // Trusted local code: `allow_all()` opts out of the deny-by-default
+    // policy (`Runtime::new()` alone would deny `fs:*` module loads).
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all())?;
     runtime.run_file("main.js")
 }
 ```
@@ -79,7 +81,10 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
         );
 
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let options = RuntimeOptions::new()
+    // Trusted embedder session code (own host modules): `allow_all()`
+    // grants the `sys:host` calls the session makes; a deny-by-default
+    // `RuntimeOptions::new()` would reject them.
+    let options = RuntimeOptions::allow_all()
         .with_host_module(tasks)
         .with_stdout(Arc::clone(&stdout))
         .with_force_tty(false)
@@ -271,6 +276,14 @@ For the full cross-engine matrix, see [`../EMBEDDING.md`](../EMBEDDING.md#5-expl
 | Native-only host OS & I/O (`timers`, `vael:{fs/acl,exec,fetch,ssh,archive}`, `vael:os/{release,user,signals,sysinfo,proc,service,keyring}`, host `win32/*`/`unix/*`/`linux/*`/`darwin/*`/`freebsd/*`, `node:*`) | Yes | Yes | **No** |
 | `tokio-reactor` / `with_tokio_handle` / `vael:db*` | Off by default | Yes | **Compiled out** |
 
+**Runtime permissions are deny-by-default** on QuickJS too:
+`Runtime::new()` and `RuntimeOptions::new()` / `default()` deny every
+ambient effect until granted (`RuntimeOptions::allow_all()` = sealed
+unrestricted fast path for trusted code; `.with_permissions(engine)`
+for scoped policies; `.with_permission_policy_source(src)` for JS
+authorizers in an isolated policy VM). See
+[`EMBEDDING.md` §2.5](../EMBEDDING.md#25-runtime-permissions-deny-by-default).
+
 ## Limitations
 
 * **Native UDP:** `node:dgram` works without Tokio when `node-compat` is enabled. Its reactor-owned driver is not available on `wasm32` or in `virtual-fs` mode.
@@ -280,7 +293,7 @@ For the full cross-engine matrix, see [`../EMBEDDING.md`](../EMBEDDING.md#5-expl
 * **Native QUIC:** `node:quic` (default `node-quic` feature, native only) drives the shared sans-I/O `quinn-proto 0.11.19` engine over `HostReactor` with one blocking receiver thread per endpoint and a command/timer driver, with zero Tokio and no `quinn-udp`. It exposes transport-only bidi/uni streams, RFC 9221 datagrams, ALPN, PEM `certs`/`keys`/`ca`, fail-closed `rejectUnauthorized`, `reno`/`cubic`/`bbr`, bounded endpoints/sessions/streams/buffers, and `ref()`/`unref()`. `--no-default-features` (with or without `node-compat`) and `wasm32` omit `quinn-proto`.
 
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, and `.d.ts` are rejected.
-* **Feature selection is not a sandbox:** Cargo features unify additively across the dependency graph; host calls run with the process's authority unless isolated with `virtual-fs` (or a `wasm32` Web Worker sandbox).
+* **Feature selection is not a sandbox:** Cargo features unify additively across the dependency graph. Runtime permissions are deny-by-default (`Runtime::new()` / `RuntimeOptions::new()` install a closed policy; use `RuntimeOptions::allow_all()` for the sealed unrestricted fast path or `.with_permissions(engine)` / `.with_permission_policy_source(src)` for scoped/JS policy — see [`EMBEDDING.md` §2.5](../EMBEDDING.md#25-runtime-permissions-deny-by-default)), but broadly granted guest code still has process-equivalent authority; combine with `virtual-fs` (or a `wasm32` Web Worker sandbox) for confinement.
 
 ## Verification
 

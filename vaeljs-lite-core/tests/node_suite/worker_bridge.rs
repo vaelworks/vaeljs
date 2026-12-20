@@ -37,7 +37,8 @@ fn spawn_runs_a_quickjs_runtime_on_the_worker_os_thread() {
                 thread.worker_data(),
                 Some(&WorkerValue::String("payload".to_owned()))
             );
-            let mut runtime = Runtime::new().expect("worker runtime");
+            let mut runtime =
+                Runtime::with_options(RuntimeOptions::allow_all()).expect("worker runtime");
             let module = runtime
                 .load_source(
                     "<worker:eval>",
@@ -89,7 +90,7 @@ fn spawn_runtime_executes_an_eval_entry_and_exits_cleanly() {
         1,
         None,
         WorkerEntry::Eval("globalThis.answer = 42;".to_owned()),
-        |_thread| Runtime::new(),
+        |_thread| Runtime::with_options(RuntimeOptions::allow_all()),
     )
     .expect("spawn runtime worker");
 
@@ -115,7 +116,7 @@ fn spawn_runtime_reports_an_uncaught_entry_error() {
         1,
         None,
         WorkerEntry::Eval("throw new Error(\"worker boom\");".to_owned()),
-        |_thread| Runtime::new(),
+        |_thread| Runtime::with_options(RuntimeOptions::allow_all()),
     )
     .expect("spawn runtime worker");
 
@@ -257,7 +258,7 @@ fn budget_rejects_out_of_range_depth() {
 
 #[test]
 fn host_bridge_runs_eval_worker_messages_and_exit_end_to_end() {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
         .expect("host-enabled runtime");
     runtime
         .run_source(
@@ -296,7 +297,7 @@ if (code !== 0) throw new Error(`worker exit ${code}`);
 #[cfg(feature = "timers")]
 #[test]
 fn host_bridge_terminate_stops_a_parked_worker_with_code_one() {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
         .expect("host-enabled runtime");
     runtime
         .run_source(
@@ -356,7 +357,7 @@ armed();"#
                 let _ = tx.send(());
                 Ok(HostValue::Undefined)
             });
-            Runtime::with_options(RuntimeOptions::new().with_host_module(module))
+            Runtime::with_options(RuntimeOptions::allow_all().with_host_module(module))
         },
     )
     .expect("spawn timer-only runtime worker");
@@ -396,7 +397,7 @@ armed();"#
 #[cfg(feature = "timers")]
 #[test]
 fn host_bridge_timer_only_worker_wakes_and_terminates() {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
         .expect("host-enabled runtime");
     runtime
         .run_source(
@@ -435,7 +436,7 @@ if (elapsed >= 1000) {
 
 #[test]
 fn host_bridge_port_transfer_waiter_revocation() {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
         .expect("host-enabled runtime");
     runtime
         .run_source(

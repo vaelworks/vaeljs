@@ -12,7 +12,7 @@ fn run_probe(options: RuntimeOptions, check: &str) {
 #[test]
 fn native_web_platform_without_node() {
     run_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(false)
             .with_node_globals(false),
         "await run('N'); await testTextDecodeByteLimit();",
@@ -23,7 +23,7 @@ fn native_web_platform_without_node() {
 #[test]
 fn native_web_platform_with_node_modules_only() {
     run_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(true)
             .with_node_globals(false),
         "await run('C');",
@@ -34,7 +34,7 @@ fn native_web_platform_with_node_modules_only() {
 #[test]
 fn native_web_platform_with_node_globals() {
     run_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(true)
             .with_node_globals(true),
         "await run('G');",

@@ -11,8 +11,9 @@ use vaeljs_lite_core::RuntimeOptions;
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 fn run_with_captured_stdout(source: &str) -> String {
     let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_stdout(Arc::clone(&buffer)))
-        .expect("runtime");
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::allow_all().with_stdout(Arc::clone(&buffer)))
+            .expect("runtime");
     runtime
         .run_source("ansi_fmt.js", source)
         .expect("run_source");
@@ -175,7 +176,7 @@ if (fmtDuration.format(90_061_001, { ignoreZero: true }) !== "1d 1h 1m 1s 1ms") 
 #[cfg(not(feature = "vael-ansi"))]
 #[test]
 fn ansi_opted_out_is_unavailable() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "no_ansi.js",
@@ -201,7 +202,7 @@ if (!failed) throw new Error("vael:ansi import should fail when disabled");
 #[cfg(not(feature = "vael-fmt"))]
 #[test]
 fn fmt_opted_out_is_unavailable() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "no_fmt.js",

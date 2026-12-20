@@ -46,7 +46,7 @@ fn runtime_new_performs_no_implicit_manifest_discovery() {
         "import { hello } from 'greet';\nif (hello('world') !== 'hi world') throw new Error('bad');\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let err = runtime
         .run_file(&main)
         .expect_err("Runtime::new must not discover vael.jsonc implicitly");
@@ -102,7 +102,10 @@ if (!resolved.startsWith("file://") || !resolved.endsWith("/src/greet.ts")) {
     );
 
     let resolver = load_standalone_resolver(&manifest_path);
-    let mut runtime = Runtime::with_import_resolver(resolver).expect("runtime");
+    let mut runtime = Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+    )
+    .expect("runtime");
     runtime.run_file(&main).expect("run succeeds");
 }
 
@@ -185,7 +188,10 @@ if (fromA !== "member-a" || rootTag !== "root" || bName !== "pkg-b" || subVal !=
     let active = PackageName::parse("@ws/a").expect("pkg name");
     let resolver = ImportResolver::from_workspace(&workspace, Some(&active)).expect("resolver");
 
-    let mut runtime = Runtime::with_import_resolver(resolver.clone()).expect("runtime");
+    let mut runtime = Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+    )
+    .expect("runtime");
     runtime.run_file(&entry).expect("workspace imports succeed");
 
     let bad_entry = write(
@@ -193,7 +199,10 @@ if (fromA !== "member-a" || rootTag !== "root" || bName !== "pkg-b" || subVal !=
         "packages/a/bad.ts",
         r#"import { secret } from "@ws/b/secret"; console.log(secret);"#,
     );
-    let mut bad_runtime = Runtime::with_import_resolver(resolver).expect("runtime");
+    let mut bad_runtime = Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+    )
+    .expect("runtime");
     let err = bad_runtime
         .run_file(&bad_entry)
         .expect_err("unexported subpath must fail");
@@ -246,10 +255,12 @@ if (platform === "fake" || upperPlatform === "fake" || platform !== upperPlatfor
 }
 "#,
     );
-    Runtime::with_import_resolver(resolver.clone())
-        .expect("runtime")
-        .run_file(&os_main)
-        .expect("vael:os and VAEL:os succeed");
+    Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+    )
+    .expect("runtime")
+    .run_file(&os_main)
+    .expect("vael:os and VAEL:os succeed");
 
     // `node:fs` must use the real built-in rather than `./fake-fs.js` (when
     // `node-compat` is enabled), and uppercase `NODE:fs` / unsupported `node:*`
@@ -261,13 +272,15 @@ if (platform === "fake" || upperPlatform === "fake" || platform !== upperPlatfor
             "node_fs_check.ts",
             "import { existsSync } from \"node:fs\";\nif (typeof existsSync !== \"function\") throw new Error(\"node:fs shadowed\");\n",
         );
-        Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&node_fs_main)
-            .expect("node:fs succeeds and is not shadowed");
+        Runtime::with_options(
+            vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&node_fs_main)
+        .expect("node:fs succeeds and is not shadowed");
 
         let node_disabled_err = Runtime::with_options(
-            vaeljs_core::RuntimeOptions::new()
+            vaeljs_core::RuntimeOptions::allow_all()
                 .with_import_resolver(resolver.clone())
                 .with_node_compat(false),
         )
@@ -283,10 +296,12 @@ if (platform === "fake" || upperPlatform === "fake" || platform !== upperPlatfor
     #[cfg(not(feature = "node-compat"))]
     {
         let node_fs_main = write(dir.path(), "node_fs_disabled.ts", "import \"node:fs\";\n");
-        let err = Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&node_fs_main)
-            .expect_err("node:fs without node-compat feature must be rejected");
+        let err = Runtime::with_options(
+            vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&node_fs_main)
+        .expect_err("node:fs without node-compat feature must be rejected");
         assert!(err.to_string().contains("Node.js built-in"), "{err}");
     }
 
@@ -295,29 +310,33 @@ if (platform === "fake" || upperPlatform === "fake" || platform !== upperPlatfor
         ("node_upper_check.ts", "NODE:fs"),
     ] {
         let node_main = write(dir.path(), file, &format!("import \"{spec}\";\n"));
-        let err = Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&node_main)
-            .expect_err(
-                "unsupported or noncanonical Node specifier must not fall through to imports",
-            );
+        let err = Runtime::with_options(
+            vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&node_main)
+        .expect_err("unsupported or noncanonical Node specifier must not fall through to imports");
         assert!(err.to_string().contains("Node.js built-in"), "{err}");
     }
 
     // `.cjs` target must fail vaeljs-module-policy check.
     let cjs_main = write(dir.path(), "cjs_check.ts", r#"import "bad-cjs";"#);
-    let err = Runtime::with_import_resolver(resolver.clone())
-        .expect("runtime")
-        .run_file(&cjs_main)
-        .expect_err(".cjs must be rejected");
+    let err = Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+    )
+    .expect("runtime")
+    .run_file(&cjs_main)
+    .expect_err(".cjs must be rejected");
     assert!(err.to_string().contains(".cjs extension"), "{err}");
 
     // `npm:` target must fail clearly when disabled or missing from offline CAS/lockfile.
     let npm_main = write(dir.path(), "npm_check.ts", r#"import "npm-dep";"#);
-    let err = Runtime::with_import_resolver(resolver)
-        .expect("runtime")
-        .run_file(&npm_main)
-        .expect_err("npm: without cache/remote must fail");
+    let err = Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+    )
+    .expect("runtime")
+    .run_file(&npm_main)
+    .expect_err("npm: without cache/remote must fail");
     #[cfg(not(feature = "npm"))]
     assert!(
         err.to_string().contains("npm: modules are not implemented"),
@@ -353,10 +372,12 @@ fn remote_targets_in_imports_fail_closed_without_remote_enabled() {
         ("jsr.ts", "jsr-dep"),
     ] {
         let entry = write(dir.path(), name, &format!("import \"{spec}\";\n"));
-        let err = Runtime::with_import_resolver(resolver.clone())
-            .expect("runtime")
-            .run_file(&entry)
-            .expect_err("remote target must fail closed without remote enabled");
+        let err = Runtime::with_options(
+            vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver.clone()),
+        )
+        .expect("runtime")
+        .run_file(&entry)
+        .expect_err("remote target must fail closed without remote enabled");
         assert!(
             matches!(err, Error::Core(_)),
             "expected Error::Core for {spec}, got {err:?}"
@@ -369,9 +390,9 @@ fn remote_targets_in_imports_fail_closed_without_remote_enabled() {
         );
     }
 
-    // Also verify RuntimeOptions::new().with_import_resolver(...) behaves identically.
+    // Also verify RuntimeOptions::allow_all().with_import_resolver(...) behaves identically.
     let entry = dir.path().join("https.ts");
-    let err = Runtime::with_options(RuntimeOptions::new().with_import_resolver(resolver))
+    let err = Runtime::with_options(RuntimeOptions::allow_all().with_import_resolver(resolver))
         .expect("runtime")
         .run_file(&entry)
         .expect_err("RuntimeOptions without with_remote must fail closed");
@@ -918,7 +939,7 @@ if (httpsVal !== "https-root" || httpsSubVal !== "https-sub") {
         // and writes `vael.lock` next to the ancestor `vael.jsonc`.
         let routes_ref = Arc::clone(&routes);
         let urls_ref = Arc::clone(&requested_urls);
-        let opts = RuntimeOptions::new()
+        let opts = RuntimeOptions::allow_all()
             .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
             .with_import_resolver(resolver.clone());
         let mut rt = Runtime::with_options_and_transport(
@@ -993,7 +1014,7 @@ if (
             .expect("ancestor vael.jsonc");
         let offline_resolver = ImportResolver::from_manifest(&rediscovered);
 
-        let offline_opts = RuntimeOptions::new()
+        let offline_opts = RuntimeOptions::allow_all()
             .with_offline(true)
             .with_frozen_lockfile(true)
             .with_npm_cache_dir(cache.path())
@@ -1014,7 +1035,7 @@ if (dynJsr.jsrVal !== "jsr-root") {
 }
 "#,
         );
-        let jsr_opts = RuntimeOptions::new()
+        let jsr_opts = RuntimeOptions::allow_all()
             .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
             .with_import_resolver(offline_resolver);
         Runtime::with_options_and_transport(

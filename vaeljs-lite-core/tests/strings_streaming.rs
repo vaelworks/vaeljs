@@ -5,7 +5,7 @@
 //! counters that the native adapter increments when it copies a text window.
 #![cfg(all(feature = "vael-strings", feature = "test-support"))]
 
-use vaeljs_lite_core::{Runtime, test_support};
+use vaeljs_lite_core::{Runtime, RuntimeOptions, test_support};
 
 /// Mirrors `vaeljs_builtins::strings::WINDOW_UNITS`.
 const WINDOW_UNITS: usize = 1024;
@@ -23,7 +23,7 @@ const result = lastIndexOfFold(text, "q", {limit});
 if (result !== -1) throw new Error(`unexpected result: ${{result}}`);
 "#
     );
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     test_support::reset_strings_text_reads();
     runtime
         .run_source("memory.js", &source)
@@ -80,7 +80,7 @@ for (let index = 0; index < 50000; index += 1) text += "a";
 const result = lastIndexOfFold(text, "q", 10000);
 if (result !== -1) throw new Error(`unexpected result: ${result}`);
 "#;
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     test_support::reset_strings_text_reads();
     runtime
         .run_source("memory.js", source)
@@ -111,7 +111,7 @@ if (caught.message !== "injected strings read failure") {
     throw new Error(`the original exception was masked: ${caught.message}`);
 }
 "#;
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     test_support::reset_strings_text_reads();
     test_support::fail_strings_after_loads(1);
     runtime

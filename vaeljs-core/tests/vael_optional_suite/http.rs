@@ -2,13 +2,13 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("vael:http assertions");
 }
 
@@ -430,7 +430,8 @@ if ({is_unix}) {{
         );
 
         fs::write(&entry, js).expect("write main.js");
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime =
+            Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file(&entry).expect("static assertions");
     }
 
@@ -518,7 +519,8 @@ await server.finished;
         fs::write(&entry, js).expect("write server.js");
 
         let handle = std::thread::spawn(move || {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime =
+                Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
             runtime.run_file(&entry).expect("live server run_file");
         });
 
@@ -684,7 +686,8 @@ await server.finished;
         fs::write(&entry, js).expect("write handler.js");
 
         let handle = std::thread::spawn(move || {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime =
+                Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
             runtime.run_file(&entry).expect("plain handler run_file");
         });
 
@@ -761,7 +764,8 @@ await server.finished;
         fs::write(&entry, js).expect("write concurrent.js");
 
         let handle = std::thread::spawn(move || {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime =
+                Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
             runtime
                 .run_file(&entry)
                 .expect("concurrent server run_file");
@@ -1017,7 +1021,8 @@ await server.finished;
         fs::write(&entry, js).expect("write framing.js");
 
         let handle = std::thread::spawn(move || {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime =
+                Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
             runtime.run_file(&entry).expect("framing server run_file");
         });
 
@@ -1088,7 +1093,8 @@ await server.finished;
         fs::write(&entry, js).expect("write test server script");
 
         let handle = std::thread::spawn(move || {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime =
+                Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
             runtime.run_file(&entry).expect("test server run_file");
         });
 
@@ -1490,7 +1496,8 @@ await server.finished;
         );
         fs::write(&entry, js).expect("write budget server");
         let handle = std::thread::spawn(move || {
-            let mut runtime = Runtime::new().expect("runtime");
+            let mut runtime =
+                Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("runtime");
             runtime.run_file(&entry).expect("budget server");
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2274,7 +2281,8 @@ if (globalThis.__vaelHttpBootstrap && "inspectWebResponseBody" in globalThis.__v
         )
         .expect("write main.js");
         let mut runtime = Runtime::with_options(
-            vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec!["vael:http".to_owned()]),
+            vaeljs_core::RuntimeOptions::allow_all()
+                .with_blocked_builtins(vec!["vael:http".to_owned()]),
         )
         .expect("runtime");
         runtime

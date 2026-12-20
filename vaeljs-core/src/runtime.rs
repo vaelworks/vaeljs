@@ -1840,11 +1840,11 @@ pub struct RuntimeOptions {
     test_filter: Option<String>,
     permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
     /// Whether the caller explicitly supplied the engine via
-    /// `with_permissions`/`with_permissions_arc`. Distinguishes the sealed
-    /// default `allow_all` engine (which
-    /// `with_permission_policy_source` replaces with an unsealed default)
-    /// from a caller-supplied sealed engine (which is kept and then
-    /// rejected at activation).
+    /// `with_permissions`/`with_permissions_arc`. Distinguishes the
+    /// implicit deny-by-default engine (which
+    /// `with_permission_policy_source` replaces with an unsealed
+    /// deny-by-default engine) from a caller-supplied sealed engine
+    /// (which is kept and then rejected at activation).
     permissions_explicit: bool,
     permission_policy_source: Option<std::sync::Arc<str>>,
 }
@@ -1887,7 +1887,7 @@ impl Default for RuntimeOptions {
             telemetry_sink: None,
             test_filter: None,
             permissions: std::sync::Arc::new(
-                vaeljs_module_policy::permissions::PermissionEngine::allow_all(),
+                vaeljs_module_policy::permissions::PermissionEngine::deny_all(),
             ),
             permissions_explicit: false,
             permission_policy_source: None,
@@ -1948,12 +1948,15 @@ impl RuntimeOptions {
     /// adapters on both the `vael:*` and `node:*` surfaces and exposed to
     /// guests as the frozen `Vael.permissions` facade.
     ///
-    /// The default is a sealed `allow_all` engine (the zero-overhead
-    /// unrestricted fast path). Passing a scoped engine enables checked
-    /// dispatch; the engine is locked before guest evaluation. The same
-    /// `Arc` is propagated to `node:worker_threads` children, so a child
-    /// can never widen rights beyond its parent and a parent revocation
-    /// narrows live children immediately.
+    /// The default is a deny-by-default engine (`PermissionEngine::deny_all()`):
+    /// every ambient effect (`env`, `fs`, `net`, `run`, `ffi`, `native`, `sys`)
+    /// is denied until granted. Use [`Self::allow_all`] for the sealed
+    /// unconditional unrestricted fast path (zero per-effect hook overhead),
+    /// or pass a scoped engine here to enable checked dispatch; the engine
+    /// is locked before guest evaluation. The same `Arc` is propagated to
+    /// `node:worker_threads` children, so a child can never widen rights
+    /// beyond its parent and a parent revocation narrows live children
+    /// immediately.
     #[must_use = "RuntimeOptions is a builder; use the returned value"]
     pub fn with_permissions(
         mut self,
@@ -1976,6 +1979,29 @@ impl RuntimeOptions {
         self
     }
 
+    /// Creates options with the sealed unconditional unrestricted
+    /// `allow_all` permission engine: every permission domain is granted
+    /// and the runtime takes the zero-overhead fast path with no
+    /// per-effect hook dispatch. This is a trusted-code-only choice;
+    /// guest code that can reach `run:spawn`, `sys:control`, FFI or
+    /// native addons has process-equivalent authority. Independent host
+    /// switches (`with_allow_ffi`, `with_allow_native`, remote loading)
+    /// still apply on top of this grant.
+    #[must_use]
+    pub fn allow_all() -> Self {
+        Self::new()
+            .with_permissions(vaeljs_module_policy::permissions::PermissionEngine::allow_all())
+    }
+
+    /// Creates options with a deny-by-default permission engine: no
+    /// ambient effect is granted. Equivalent to [`Self::new`], named for
+    /// call sites that want the intent to be explicit.
+    #[must_use]
+    pub fn deny_all() -> Self {
+        Self::new()
+            .with_permissions(vaeljs_module_policy::permissions::PermissionEngine::deny_all())
+    }
+
     /// Returns the shared permission engine for this runtime.
     #[must_use]
     pub fn permissions(
@@ -1990,19 +2016,22 @@ impl RuntimeOptions {
     /// `Vael.permissions.on(...)` / `once(...)` (including
     /// `{ mode: "audit" }` observers); it is auto-locked afterwards.
     ///
-    /// When unset (the default) no policy thread is spawned and the
-    /// sealed `allow_all` fast path is untouched. Static `--deny-*` rules
-    /// and Rust hook vetoes always win over JS authorizers. On
-    /// `wasm32-unknown-unknown`, [`Runtime::with_options`] rejects a
-    /// configured source with a typed error instead of ignoring it.
+    /// When unset (the default) no policy thread is spawned. Static
+    /// `--deny-*` rules and Rust hook vetoes always win over JS
+    /// authorizers. On `wasm32-unknown-unknown`,
+    /// [`Runtime::with_options`] rejects a configured source with a
+    /// typed error instead of ignoring it.
     ///
     /// # Engine sealing
     ///
     /// `RuntimeOptions::new().with_permission_policy_source(source)` works
     /// out of the box: when no engine was explicitly supplied via
     /// [`Self::with_permissions`] or [`Self::with_permissions_arc`], this
-    /// replaces the sealed default `allow_all` engine with an unsealed
-    /// (revocation-enabled) `allow_all` engine so the policy VM can attach.
+    /// replaces the implicit deny-by-default engine with an unsealed
+    /// (revocation-enabled) deny-by-default engine so the policy VM can
+    /// attach. JS authorizers can only veto; they cannot grant what the
+    /// static policy denies, so grant the static rights you need via
+    /// [`Self::with_permissions`] with an unsealed engine.
     /// If you explicitly pass a sealed `PermissionEngine` (for example
     /// `PermissionEngine::allow_all()`) together with a policy source,
     /// [`Runtime::with_options`] returns a sealed-permission error and no
@@ -2034,7 +2063,7 @@ impl RuntimeOptions {
         if !self.permissions_explicit {
             self.permissions = std::sync::Arc::new(
                 vaeljs_module_policy::permissions::PermissionEngine::builder(
-                    vaeljs_module_policy::permissions::PermissionPolicy::allow_all(),
+                    vaeljs_module_policy::permissions::PermissionPolicy::deny_all(),
                 )
                 .with_revocation(true)
                 .build(),
@@ -2058,8 +2087,10 @@ impl RuntimeOptions {
         self
     }
 
-    /// Creates default options: local-only loading with no import resolver and
-    /// `node:*` compatibility modules enabled (when compiled with `node-compat`).
+    /// Creates default options: local-only loading with no import resolver,
+    /// `node:*` compatibility modules enabled (when compiled with
+    /// `node-compat`), and deny-by-default permissions (see
+    /// [`Self::deny_all`]; use [`Self::allow_all`] for trusted code).
     pub fn new() -> Self {
         Self::default()
     }
@@ -2490,14 +2521,11 @@ pub(crate) struct ScriptArgv(pub Vec<String>);
 #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
 pub(crate) struct ScriptExecArgv(pub Vec<String>);
 
-// Under `node-compat` the worker bridge defaults on, which a derive cannot
-// express. Every other feature combination has only plain-default fields, so
-// derive there and keep the manual impl behind the same cfg that adds the
-// worker fields.
-#[cfg_attr(
-    not(all(feature = "node-compat", not(target_arch = "wasm32"))),
-    derive(Default)
-)]
+// The manual `Default` impl below is unconditional (not cfg-gated): a
+// derived default would delegate `permissions` to
+// `PermissionEngine::default()`, and the worker bridge defaults on under
+// `node-compat`, which a derive cannot express. Every feature combination
+// gets the same deny-by-default permissions and `ffi_allowed: false`.
 struct HostRuntimeConfig {
     #[cfg(feature = "native-addons")]
     allow_native: bool,
@@ -2529,14 +2557,13 @@ struct HostRuntimeConfig {
     permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 }
 
-#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 impl Default for HostRuntimeConfig {
     fn default() -> Self {
         Self {
             #[cfg(feature = "native-addons")]
             allow_native: false,
             #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-            ffi_allowed: true,
+            ffi_allowed: false,
             #[cfg(feature = "native-addons")]
             local_cjs_root: None,
             host_modules: Vec::new(),
@@ -2559,7 +2586,7 @@ impl Default for HostRuntimeConfig {
             telemetry_sink: None,
             test_filter: None,
             permissions: std::sync::Arc::new(
-                vaeljs_module_policy::permissions::PermissionEngine::allow_all(),
+                vaeljs_module_policy::permissions::PermissionEngine::deny_all(),
             ),
         }
     }
@@ -2601,10 +2628,7 @@ impl Runtime {
     /// which indicates a broken embedded script. V8 creates its isolate on a
     /// single thread; create one `Runtime` per thread and per entry module.
     pub fn new() -> Result<Self, Error> {
-        Self::with_shims(
-            deno_core::ModuleCodeString::from_static(console_shim()),
-            deno_core::ModuleCodeString::from_static(vael_shim()),
-        )
+        Self::with_options(RuntimeOptions::new())
     }
 
     /// Creates a runtime that can also load modules from `https:` URLs.
@@ -3038,6 +3062,7 @@ impl Runtime {
     /// error path drops the isolate first and then stops the driver through
     /// [`Runtime`]'s `Drop`, which does not block. Building the runtimes is the
     /// only failure before a `Runtime` exists.
+    #[cfg(test)]
     fn with_shims(
         console: deno_core::ModuleCodeString,
         builtins: deno_core::ModuleCodeString,
@@ -3055,6 +3080,7 @@ impl Runtime {
     /// this to install a loader backed by an in-memory registry. This method is
     /// crate-private; [`Runtime::with_remote`] is the public constructor that
     /// enables remote and `jsr:` loading.
+    #[cfg(test)]
     fn with_module_loader(
         console: deno_core::ModuleCodeString,
         builtins: deno_core::ModuleCodeString,
@@ -4779,7 +4805,7 @@ mod fs_lifecycle_tests {
     fn fs_native_weak_finalizer_releases_unreachable_receiver() {
         let directory = tempfile::tempdir().unwrap();
         let path = serde_json::to_string(directory.path().join("file").to_str().unwrap()).unwrap();
-        let mut runtime = Runtime::new().unwrap();
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
         let js = runtime.js.as_mut().unwrap();
         let table = crate::fs::resource_table(js);
         js.execute_script(
@@ -4805,7 +4831,7 @@ mod fs_lifecycle_tests {
         let blocker = std::fs::File::create(&path).unwrap();
         blocker.lock().unwrap();
         let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
-        let mut runtime = Runtime::new().unwrap();
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
         let driver = runtime.ops.as_ref().unwrap().handle().clone();
         let _entered = driver.enter();
         let js = runtime.js.as_mut().unwrap();
@@ -6092,7 +6118,7 @@ if ({node_compat}) {{
         )
         .unwrap();
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_blocked_builtins(vec!["node:fs".into()]),
         )
@@ -6300,11 +6326,13 @@ if ({node_compat}) {{
     #[test]
     fn sqlite_confinement_follows_blocked_filesystem_builtins() {
         use super::{Runtime, RuntimeOptions};
-        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
-            .unwrap()
-            .run_source(
-                "sqlite-confined.mjs",
-                r#"
+        Runtime::with_options(
+            RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:fs".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "sqlite-confined.mjs",
+            r#"
             import { DatabaseSync } from "node:sqlite";
             import process from "node:process";
             if (process.getBuiltinModule("node:fs") !== undefined) {
@@ -6329,8 +6357,8 @@ if ({node_compat}) {{
             if (!defensiveDenied) throw new Error("defensive disable was not denied");
             defensive.close();
             "#,
-            )
-            .unwrap();
+        )
+        .unwrap();
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -6363,7 +6391,7 @@ if ({node_compat}) {{
     #[test]
     fn node_registry_respects_worker_builtin_policy() {
         let mut runtime = super::Runtime::with_options(
-            super::RuntimeOptions::new()
+            super::RuntimeOptions::allow_all()
                 .with_worker_host(true)
                 .with_blocked_builtins(vec!["node:fs".into(), "node:util".into()]),
         )
@@ -6611,7 +6639,7 @@ if ({node_compat}) {{
         // 1. memory_limit clamps local native fetch budget (both main runtime and worker_threads)
         //    and enforces it cleanly before hitting V8 heap OOM.
         let mut clamped_rt = Runtime::with_options(
-            super::RuntimeOptions::new()
+            super::RuntimeOptions::allow_all()
                 .with_memory_limit(20 * 1024 * 1024)
                 .with_worker_host(true),
         )
@@ -6684,7 +6712,7 @@ await workerExited;
 
         // 2. Stalled abort + live stream reader cancel + worker termination reset accounting.
         let mut runtime =
-            Runtime::with_options(super::RuntimeOptions::new().with_worker_host(true))
+            Runtime::with_options(super::RuntimeOptions::allow_all().with_worker_host(true))
                 .expect("worker host runtime");
         let shared = crate::node_compat::web_fetch_shared(runtime.js.as_mut().unwrap())
             .expect("web_fetch_shared");
@@ -6779,7 +6807,8 @@ await exited;
                 }
             }
         });
-        let mut reap_rt = Runtime::new().expect("reap runtime");
+        let mut reap_rt =
+            Runtime::with_options(super::RuntimeOptions::allow_all()).expect("reap runtime");
         let reap_shared =
             crate::node_compat::web_fetch_shared(reap_rt.js.as_mut().unwrap()).expect("shared");
         reap_shared.insert_expired_dummy_stream_for_test(999_001);
@@ -6839,7 +6868,7 @@ export async function check() {{
             }
         });
         let mut tight_rt = Runtime::with_options(
-            super::RuntimeOptions::new()
+            super::RuntimeOptions::allow_all()
                 .with_memory_limit(20 * 1024 * 1024)
                 .with_worker_host(true),
         )
@@ -6905,7 +6934,7 @@ export async function check() {{
             }
         });
 
-        let mut rt = Runtime::new().expect("v8 runtime");
+        let mut rt = Runtime::with_options(crate::RuntimeOptions::allow_all()).expect("v8 runtime");
         let shared = crate::node_compat::web_fetch_shared(rt.js.as_mut().unwrap()).expect("shared");
         shared.set_stream_deadline_override_for_test(100);
         let mod_h = rt
@@ -7054,7 +7083,7 @@ export async function run() {{
             }
         });
 
-        let mut rt = Runtime::new().expect("v8 runtime");
+        let mut rt = Runtime::with_options(super::RuntimeOptions::allow_all()).expect("v8 runtime");
         let mod_h = rt
             .load_source(
                 "v8-empty-and-framing.mjs",
@@ -7139,7 +7168,7 @@ export async function check() {{
 
         // 12: Chunk reservation denial inside V8 worker closes stream cleanly.
         let mut tight_rt = Runtime::with_options(
-            super::RuntimeOptions::new()
+            super::RuntimeOptions::allow_all()
                 .with_memory_limit(20 * 1024 * 1024)
                 .with_worker_host(true),
         )
@@ -7253,7 +7282,7 @@ await res.text();
         // 8 MiB native fetch headroom) share WebFetchByteBudget cleanly.
         {
             let mut rt = Runtime::with_options(
-                super::RuntimeOptions::new()
+                super::RuntimeOptions::allow_all()
                     .with_memory_limit(20 * 1024 * 1024)
                     .with_worker_host(true),
             )
@@ -7368,8 +7397,9 @@ export async function readThird() {{
 
         // Leg 2: Worker shares parent's WebFetchTreeBudget for Brotli decompression.
         {
-            let mut rt = Runtime::with_options(super::RuntimeOptions::new().with_worker_host(true))
-                .expect("worker host V8 runtime");
+            let mut rt =
+                Runtime::with_options(super::RuntimeOptions::allow_all().with_worker_host(true))
+                    .expect("worker host V8 runtime");
             let shared =
                 crate::node_compat::web_fetch_shared(rt.js.as_mut().unwrap()).expect("shared");
             let mod_h = rt
@@ -7469,7 +7499,8 @@ if (!plainMod.default || plainMod.default.own !== 9) throw new Error("expected p
         .expect("write entry.mjs");
 
         for lie in ["false", "true"] {
-            let mut rt = Runtime::new().expect("runtime");
+            let mut rt =
+                Runtime::with_options(crate::RuntimeOptions::allow_all()).expect("runtime");
             rt.js
                 .as_mut()
                 .expect("isolate")

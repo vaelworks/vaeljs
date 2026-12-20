@@ -15,7 +15,7 @@ fn run_js(source: &str) -> Result<Option<i32>, vaeljs_core::Error> {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.mjs");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::with_options(RuntimeOptions::default()).expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file)?;
     Ok(runtime.exit_code())
 }
@@ -25,7 +25,7 @@ fn run_js_blocked(source: &str, blocked: Vec<String>) -> Result<Option<i32>, vae
     let file = dir.path().join("main.mjs");
     fs::write(&file, source).expect("write source");
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::default().with_blocked_builtins(blocked))
+        Runtime::with_options(RuntimeOptions::allow_all().with_blocked_builtins(blocked))
             .expect("runtime");
     runtime.run_file(&file)?;
     Ok(runtime.exit_code())
@@ -58,7 +58,7 @@ fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
 fn tty_supports_color_and_process_brand() {
     for force_tty in [false, true] {
         let mut runtime =
-            Runtime::with_options(RuntimeOptions::new().with_force_tty(force_tty)).unwrap();
+            Runtime::with_options(RuntimeOptions::allow_all().with_force_tty(force_tty)).unwrap();
         let source = include_str!("../../../tests/js/shared/node_tty_supports_color.mjs");
         runtime
             .run_source(

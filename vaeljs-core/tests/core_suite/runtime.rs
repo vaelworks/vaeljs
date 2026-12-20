@@ -10,13 +10,13 @@ use std::task::Wake;
 use std::task::Waker;
 
 use vaeljs_core::Error;
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 #[cfg(feature = "node-compat")]
 #[test]
 fn lazy_node_facades_use_bootstrap_own_reads_after_prototype_poisoning() {
     for lie in ["false", "true"] {
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime
             .run_source(
                 "facade-own-read.mjs",
@@ -62,7 +62,7 @@ try {{
 #[cfg(feature = "node-compat")]
 #[test]
 fn lazy_worker_threads_does_not_rebind_through_guest_function_call() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "lazy-worker-call.mjs",
@@ -95,7 +95,7 @@ fn embedded_runtime_runs_a_module_file() {
     let file = dir.path().join("main.js");
     fs::write(&file, "console.log(\"embedded\");\n").expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
 }
 
@@ -150,7 +150,7 @@ if (loaded !== "done") throw new Error("top-level await failed");
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("erasable TypeScript");
 }
 
@@ -168,7 +168,7 @@ if (missing !== undefined) throw new Error("the cast added a value");
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("a type error must not stop the program");
@@ -209,7 +209,7 @@ fn rejects_typescript_that_needs_a_transform() {
 
     for (name, source, expected) in cases {
         let file = write_module(&dir, name, source);
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let error = runtime
             .run_file(&file)
             .expect_err("construct must be refused");
@@ -231,7 +231,7 @@ fn reports_invalid_typescript_with_a_position() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_module(&dir, "invalid.ts", "const value: = 1;\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("invalid syntax must fail");
@@ -253,7 +253,7 @@ fn a_typescript_strip_error_leaves_the_runtime_unused() {
     let broken = write_module(&dir, "broken.ts", "enum E { A }\n");
     let valid = write_module(&dir, "valid.js", "console.log(\"valid\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&broken)
         .expect_err("unsupported TypeScript must fail");
@@ -294,7 +294,7 @@ fn rejects_jsx_commonjs_typescript_and_declarations() {
 
     for (name, source, expected) in cases {
         let path = write_module(&dir, name, source);
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let error = runtime.run_file(&path).expect_err("file must be refused");
         match error {
             Error::UnsupportedEntry { reason, .. } => {
@@ -354,7 +354,7 @@ export { label };
         "export const label: string = \"ok\";\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(dir.path().join("main.js"))
         .expect("mixed module graph");
@@ -392,7 +392,7 @@ if (dynamic.double(2) !== 4) throw new Error("dynamic import failed");
         "export const double = (value: number): number => value * 2;\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(dir.path().join("main.mts"))
         .expect("TypeScript entry with mixed imports");
@@ -416,7 +416,7 @@ if (value !== 7) throw new Error("value was not imported");
     );
     write_module(&dir, "values.ts", "export const value: number = 7;\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("type-only imports must not be loaded");
@@ -457,7 +457,7 @@ fn rejects_import_attributes_for_files_and_builtins() {
         let dir = tempfile::tempdir().expect("temp dir");
         let file = write_module(&dir, "main.js", source);
         write_module(&dir, "data.js", "export const value = 1;\n");
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let error = runtime
             .run_file(&file)
             .expect_err("import attributes must be rejected");
@@ -492,7 +492,7 @@ if (!chars.isLetter(65)) throw new Error("builtin function failed");
     );
     write_module(&dir, "data.js", "export const value = 1;\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("untyped dynamic imports must keep working");
@@ -503,7 +503,7 @@ fn a_missing_typescript_import_reports_the_specifier() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_module(&dir, "main.ts", "import \"./missing.ts\";\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("missing import must fail");
@@ -524,7 +524,7 @@ fn an_imported_typescript_error_names_the_module() {
     write_module(&dir, "bad.ts", "export enum Color { Red }\n");
     let valid = write_module(&dir, "valid.js", "console.log(\"valid\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&file)
         .expect_err("an import that cannot be stripped must fail");
@@ -543,7 +543,7 @@ fn reports_a_missing_entry_with_its_path() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("missing.js");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime.run_file(&file).expect_err("missing file must fail");
     let message = error.to_string();
 
@@ -561,7 +561,8 @@ fn run_file_works_inside_tokio_through_the_async_form() {
         .build()
         .expect("tokio runtime");
     runtime.block_on(async {
-        let mut runtime = Runtime::new().expect("vaeljs runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("vaeljs runtime");
         runtime.run_file_async(&file).await.expect("run file");
     });
 }
@@ -572,7 +573,8 @@ fn sync_entry_refuses_to_block_inside_tokio() {
         .build()
         .expect("tokio runtime");
     runtime.block_on(async {
-        let mut runtime = Runtime::new().expect("vaeljs runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("vaeljs runtime");
         let error = runtime
             .run_file("unused.js")
             .expect_err("blocking must be refused");
@@ -599,7 +601,7 @@ if (!chars.isLetter("A".codePointAt(0))) throw new Error("dynamic builtin failed
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     block_on_std(runtime.run_file_async(&file)).expect("async entry outside Tokio");
 }
 
@@ -611,7 +613,9 @@ fn a_runtime_created_inside_tokio_runs_outside_it() {
     let caller = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("tokio runtime");
-    let mut runtime = caller.block_on(async { Runtime::new().expect("vaeljs runtime") });
+    let mut runtime = caller.block_on(async {
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("vaeljs runtime")
+    });
     drop(caller);
 
     runtime
@@ -628,7 +632,7 @@ fn a_runtime_created_outside_tokio_runs_async_inside_it() {
         "const value: number = await Promise.resolve(7);\nif (value !== 7) throw new Error(\"bad\");\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let caller = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("tokio runtime");
@@ -647,7 +651,8 @@ fn a_runtime_can_be_created_and_dropped_inside_tokio() {
         .expect("tokio runtime");
     caller.block_on(async {
         for _ in 0..3 {
-            let runtime = Runtime::new().expect("vaeljs runtime");
+            let runtime =
+                Runtime::with_options(RuntimeOptions::allow_all()).expect("vaeljs runtime");
             drop(runtime);
         }
     });
@@ -666,7 +671,7 @@ if (values.length !== 1000) throw new Error("values were not built");
     );
 
     for round in 0..3 {
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         if round % 2 == 0 {
             runtime.run_file(&file).expect("sync entry");
         } else {
@@ -681,7 +686,7 @@ fn a_never_settling_entry_is_reported_and_consumes_the_runtime() {
     let pending = write_module(&dir, "pending.js", "await new Promise(() => {});\n");
     let valid = write_module(&dir, "valid.js", "console.log(\"valid\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = block_on_std(runtime.run_file_async(&pending))
         .expect_err("a module that never settles must fail");
     assert!(error.to_string().contains("never resolved"), "{error:?}");
@@ -728,7 +733,7 @@ fn write_module(dir: &tempfile::TempDir, name: &str, source: &str) -> std::path:
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_module(&dir, "main.js", source);
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -816,7 +821,7 @@ for (const value of values) {
 fn run_js_error(source: &str) -> String {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_module(&dir, "main.js", source);
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime.run_file(&file).expect_err("module must fail");
     error.to_string()
 }
@@ -887,7 +892,7 @@ if (!bareRejected) throw new Error("bare chars import was accepted");
         "export { isLetter } from \"vael:chars\";\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(dir.path().join("main.js"))
         .expect("module assertions");
@@ -1087,7 +1092,7 @@ if (extensionless !== 8) throw new Error("extensionless ./chars was not loaded")
     write_module(&dir, "chars.js", "export const value = 7;\n");
     write_module(&dir, "chars", "export const value = 8;\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(dir.path().join("main.js"))
         .expect("local modules");
@@ -1286,7 +1291,7 @@ if (import.meta.resolve("vael:console") !== "vael:console") {
         "export { log } from \"vael:console\";\n",
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(dir.path().join("main.js"))
         .expect("module assertions");
@@ -1507,7 +1512,7 @@ if (check.identity !== true) throw new Error("console identity failed from TypeS
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("TypeScript imports the console module");
@@ -1528,7 +1533,7 @@ if (builtin.default !== globalThis.console) throw new Error("the built-in was no
     );
     write_module(&dir, "console.js", "export const value = 7;\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(dir.path().join("main.js"))
         .expect("local module");
@@ -1541,7 +1546,7 @@ fn runs_only_one_entry_module() {
     let second = write_module(&dir, "second.js", "console.log(\"second\");\n");
     let typed = dir.path().join("typed.ts");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&first).expect("first entry");
 
     let error = runtime
@@ -1562,7 +1567,7 @@ fn a_failed_load_consumes_the_runtime() {
     let broken = write_module(&dir, "broken.js", "import \"./missing.js\";\n");
     let valid = write_module(&dir, "valid.js", "console.log(\"valid\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&broken)
         .expect_err("broken module must fail");
@@ -1573,7 +1578,7 @@ fn a_failed_load_consumes_the_runtime() {
         .expect_err("a failed load must consume the runtime");
     assert!(matches!(error, Error::RuntimeConsumed), "{error:?}");
 
-    let mut fresh = Runtime::new().expect("fresh runtime");
+    let mut fresh = Runtime::with_options(RuntimeOptions::allow_all()).expect("fresh runtime");
     fresh
         .run_file(&valid)
         .expect("fresh runtime runs the valid file");
@@ -1585,7 +1590,7 @@ fn a_preflight_failure_leaves_the_runtime_unused() {
     let missing = dir.path().join("missing.js");
     let valid = write_module(&dir, "valid.js", "console.log(\"valid\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&missing)
         .expect_err("missing entry must fail");
@@ -1602,7 +1607,7 @@ fn an_unsupported_entry_leaves_the_runtime_unused() {
     let typed = dir.path().join("view.tsx");
     let valid = write_module(&dir, "valid.js", "console.log(\"valid\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_file(&typed)
         .expect_err("unsupported entry must fail");
@@ -1623,7 +1628,8 @@ fn the_async_entry_point_is_also_single_use() {
         .build()
         .expect("tokio runtime");
     runtime.block_on(async {
-        let mut runtime = Runtime::new().expect("vaeljs runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("vaeljs runtime");
         runtime.run_file_async(&first).await.expect("first entry");
         let error = runtime
             .run_file_async(&second)
@@ -1639,7 +1645,7 @@ fn consumed_check_precedes_the_tokio_guard() {
     let first = write_module(&dir, "first.js", "console.log(\"first\");\n");
     let second = write_module(&dir, "second.js", "console.log(\"second\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&first).expect("first entry");
 
     let tokio_runtime = tokio::runtime::Builder::new_current_thread()
@@ -1659,7 +1665,7 @@ fn an_unpolled_async_entry_leaves_the_runtime_unused() {
     let first = write_module(&dir, "first.js", "console.log(\"first\");\n");
     let second = write_module(&dir, "second.js", "console.log(\"second\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     {
         let _unpolled = runtime.run_file_async(&first);
     }
@@ -1679,7 +1685,8 @@ fn an_async_preflight_failure_leaves_the_runtime_unused() {
         .build()
         .expect("tokio runtime");
     tokio_runtime.block_on(async {
-        let mut runtime = Runtime::new().expect("vaeljs runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("vaeljs runtime");
         let error = runtime
             .run_file_async(&missing)
             .await
@@ -3084,7 +3091,7 @@ test("pending case");
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
     let report = runtime.run_tests().expect("run tests");
 
@@ -3110,7 +3117,7 @@ test("never", () => new Promise(() => {}), { timeout: 10 });
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
     let report = runtime.run_tests().expect("run tests");
 
@@ -3135,7 +3142,7 @@ test("schedules a rejection", () => {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
     let report = runtime.run_tests().expect("run tests");
 
@@ -3159,7 +3166,7 @@ fn test_built_in_reports_nothing_when_unused() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = write_module(&dir, "main.js", "console.log(\"plain\");\n");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
     let report = runtime.run_tests().expect("run tests");
 
@@ -3185,7 +3192,7 @@ test("async pass", async () => { await Promise.resolve(); });
         .build()
         .expect("caller runtime");
     caller.block_on(async {
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file_async(&file).await.expect("run file");
         let report = runtime.run_tests_async().await.expect("run tests");
         assert_eq!(report.total, 1);
@@ -3213,7 +3220,7 @@ if (!first || !second) throw new Error(`repeated run: ${first}/${second}`);
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("both default runs must throw and be caught");
@@ -3243,7 +3250,7 @@ test("leaves a long timer", () => {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
     let report = runtime.run_tests().expect("run tests");
 
@@ -3284,7 +3291,7 @@ test("late rejection", () => {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("run file");
     let report = runtime.run_tests().expect("run tests");
 
@@ -3358,7 +3365,7 @@ try {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("vael:chars remains intact and tamper-resistant");
@@ -3418,7 +3425,7 @@ try {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("vael:strings remains intact and tamper-resistant");
@@ -3698,7 +3705,7 @@ try {
 "#,
     );
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_file(&file)
         .expect("all 41 node:* modules preserve identity and tamper-resistance");
@@ -3809,7 +3816,10 @@ if (!nodeFsRejected) {
 
     let main = write_module(&dir, "main.js", &checks.join("\n"));
 
-    let mut runtime = Runtime::with_import_resolver(resolver).expect("runtime");
+    let mut runtime = Runtime::with_options(
+        vaeljs_core::RuntimeOptions::allow_all().with_import_resolver(resolver),
+    )
+    .expect("runtime");
     runtime
         .run_file(&main)
         .expect("built-in specifiers cannot be overridden");
@@ -3871,14 +3881,14 @@ if (greet("vael") !== "hi:vael:8" || dyn.fromTs(5) !== 10) {
     );
 
     // 1. run_file on .vts and .vjs entries
-    let mut rt_vts = Runtime::new().expect("runtime");
+    let mut rt_vts = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt_vts.run_file(&vts_entry).expect("run_file .vts");
 
-    let mut rt_vjs = Runtime::new().expect("runtime");
+    let mut rt_vjs = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt_vjs.run_file(&vjs_entry).expect("run_file .vjs");
 
     // 2. load_file + call_export on .vts and .vjs
-    let mut rt_session = Runtime::new().expect("runtime");
+    let mut rt_session = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let loaded_vts = rt_session.load_file(&vts_entry).expect("load_file .vts");
     let loaded_vjs = rt_session.load_file(&vjs_entry).expect("load_file .vjs");
     let out = rt_session
@@ -3895,7 +3905,7 @@ if (greet("vael") !== "hi:vael:8" || dyn.fromTs(5) !== 10) {
     drop(loaded_vjs);
 
     // 3. run_source with .vts and .vjs virtual names
-    let mut rt_src_vts = Runtime::new().expect("runtime");
+    let mut rt_src_vts = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt_src_vts
         .run_source(
             "inline.vts",
@@ -3903,7 +3913,7 @@ if (greet("vael") !== "hi:vael:8" || dyn.fromTs(5) !== 10) {
         )
         .expect("run_source .vts");
 
-    let mut rt_src_vjs = Runtime::new().expect("runtime");
+    let mut rt_src_vjs = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt_src_vjs
         .run_source(
             "inline.vjs",
@@ -3925,7 +3935,7 @@ test("vts test", () => {
 });
 "#,
     );
-    let mut rt_test_vts = Runtime::new().expect("runtime");
+    let mut rt_test_vts = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt_test_vts.run_file(&vts_test).expect("load .test.vts");
     let report = rt_test_vts.run_tests().expect("run_tests .vts");
     assert!(report.all_passed(), "{report:?}");
@@ -3943,7 +3953,7 @@ test("vjs test", () => {
 });
 "#,
     );
-    let mut rt_test_vjs = Runtime::new().expect("runtime");
+    let mut rt_test_vjs = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt_test_vjs.run_file(&vjs_test).expect("load .test.vjs");
     let report = rt_test_vjs.run_tests().expect("run_tests .vjs");
     assert!(report.all_passed(), "{report:?}");
@@ -3951,7 +3961,7 @@ test("vjs test", () => {
 
     // 5. Reject non-erasable TypeScript in .vts and reject .d.vts
     let non_erasable = write_module(&dir, "bad.vts", "enum Color { Red }\n");
-    let mut rt_bad = Runtime::new().expect("runtime");
+    let mut rt_bad = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let err = rt_bad
         .run_file(&non_erasable)
         .expect_err("non-erasable .vts must fail");
@@ -3961,7 +3971,7 @@ test("vjs test", () => {
     );
 
     let decl_vts = dir.path().join("types.d.vts");
-    let mut rt_decl = Runtime::new().expect("runtime");
+    let mut rt_decl = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let err = rt_decl.run_file(&decl_vts).expect_err(".d.vts must fail");
     assert!(
         matches!(err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
@@ -3972,7 +3982,7 @@ test("vjs test", () => {
 #[test]
 fn run_source_and_load_source_reject_declaration_files() {
     for name in ["types.d.vts", "TYPES.D.VTS", "types.d.ts"] {
-        let mut rt_run = Runtime::new().expect("runtime");
+        let mut rt_run = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let run_err = rt_run
             .run_source(name, "export declare const x: number;\n")
             .expect_err("run_source must reject declaration file");
@@ -3981,7 +3991,7 @@ fn run_source_and_load_source_reject_declaration_files() {
             "{name}: {run_err:?}"
         );
 
-        let mut rt_load = Runtime::new().expect("runtime");
+        let mut rt_load = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let load_err = rt_load
             .load_source(name, "export declare const x: number;\n")
             .expect_err("load_source must reject declaration file");
@@ -3995,7 +4005,8 @@ fn run_source_and_load_source_reject_declaration_files() {
 #[cfg(feature = "node-compat")]
 #[test]
 fn default_web_channel_globals_match_worker_threads_and_hide_without_node_compat() {
-    let mut rt_default = Runtime::new().expect("default runtime");
+    let mut rt_default =
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("default runtime");
     rt_default
         .run_source(
             "web_channels_default.mjs",
@@ -4052,7 +4063,7 @@ if (bcMsg !== "hello-bc") {
         );
 
     let mut rt_disabled =
-        Runtime::with_options(vaeljs_core::RuntimeOptions::new().with_node_compat(false))
+        Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all().with_node_compat(false))
             .expect("runtime with node_compat disabled");
     rt_disabled
         .run_source(
@@ -4068,7 +4079,7 @@ for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
         .expect("channel globals must stay absent under --no-node-compat");
 
     let mut rt_worker =
-        Runtime::with_options(vaeljs_core::RuntimeOptions::new().with_worker_host(true))
+        Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all().with_worker_host(true))
             .expect("runtime with worker host");
     rt_worker
         .run_source(

@@ -17,7 +17,7 @@ fn runtime_with_fixture() {
         ),
     )
     .unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(dir.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(dir.path()))
         .unwrap()
         .run_file(path)
         .unwrap();
@@ -77,7 +77,7 @@ fn probe_embedder_slots() {
 #[test]
 fn vm_blocked_builtins_repl_fails_closed() {
     let error = Runtime::with_options(
-        RuntimeOptions::new().with_blocked_builtins(vec!["node:vm".to_string()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["node:vm".to_string()]),
     )
     .unwrap()
     .run_source(
@@ -124,7 +124,7 @@ await load();
     )
     .unwrap();
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_local_cjs_root(dir.path())
             .with_bare_node_specifiers(true),
     )
@@ -141,7 +141,7 @@ fn vm_v8_subprocess_safety() {
         match scenario.as_str() {
             "v8-embedder-slot-probe" => probe_embedder_slots(),
             "v8-main-realm" => runtime_with_fixture(),
-            "v8-wasm-streaming" => Runtime::new()
+            "v8-wasm-streaming" => Runtime::with_options(RuntimeOptions::allow_all())
                 .unwrap()
                 .run_source(
                     "vm_wasm_streaming.mjs",
@@ -161,7 +161,7 @@ assert.ok(new WebAssembly.Module(bytes) instanceof WebAssembly.Module);
                 )
                 .unwrap(),
             "v8-unhandled-rejection" => {
-                let error = Runtime::new()
+                let error = Runtime::with_options(RuntimeOptions::allow_all())
                     .unwrap()
                     .run_source(
                         "reject.mjs",
@@ -174,7 +174,7 @@ assert.ok(new WebAssembly.Module(bytes) instanceof WebAssembly.Module);
                 );
             }
             "v8-worker-termination" => {
-                Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+                Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
                     .unwrap()
                     .run_source(
                         "vm_worker.mjs",
@@ -184,7 +184,7 @@ assert.ok(new WebAssembly.Module(bytes) instanceof WebAssembly.Module);
             }
             "v8-memory-limit" => {
                 let error =
-                    Runtime::with_options(RuntimeOptions::new().with_memory_limit(32 << 20))
+                    Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(32 << 20))
                         .unwrap()
                         .run_source("vm_limit.mjs", subprocess::MEMORY_LIMIT_SOURCE)
                         .expect_err("allocation must hit the isolate memory limit first");

@@ -1,6 +1,6 @@
 //! Integration tests for the `vael:exec` built-in through the QuickJS [`Runtime`].
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 /// `output_budget_in_use()` is a process-global counter, so sibling `exec`
 /// tests running concurrently under `cargo test` allocate/drop captured
@@ -18,7 +18,7 @@ pub(crate) fn lock_exec_budget_test() -> std::sync::MutexGuard<'static, ()> {
 
 fn run_js(source: &str) {
     let _guard = lock_exec_budget_test();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("exec-test.js", source)
         .expect("exec test module");
@@ -57,7 +57,7 @@ fn dropping_js_output_releases_process_output_budget() {
     use vaeljs_std::exec::output_budget_in_use;
 
     let before = output_budget_in_use();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .load_source(
             "hold-budget.js",
@@ -92,7 +92,7 @@ fn output_stdout_buffer_keeps_budget_after_output_dropped() {
     use vaeljs_std::exec::output_budget_in_use;
 
     let before = output_budget_in_use();
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .load_source(
             "hold-buffer.js",
@@ -561,7 +561,8 @@ if ({symlink_js} !== null) {{
         // 5. Runtime drop releases un-unlocked OS advisory locks!
         {
             let _guard = super::lock_exec_budget_test();
-            let mut rt = Runtime::new().expect("runtime");
+            let mut rt = Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all())
+                .expect("runtime");
             rt.run_source(
                 "leak-lock.js",
                 &format!(
@@ -770,8 +771,8 @@ pathFinder.clear();
 #[test]
 fn blocked_vael_exec_blocks_script_and_all_runner_subpaths() {
     let _guard = lock_exec_budget_test();
-    let options =
-        vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec!["vael:exec".to_owned()]);
+    let options = vaeljs_lite_core::RuntimeOptions::allow_all()
+        .with_blocked_builtins(vec!["vael:exec".to_owned()]);
     let mut runtime = Runtime::with_options(options).expect("runtime");
     runtime
         .run_source(
@@ -811,7 +812,7 @@ for (const spec of specs) {
 #[test]
 fn blocked_runner_subpath_blocks_only_that_runner() {
     let _guard = lock_exec_budget_test();
-    let options = vaeljs_lite_core::RuntimeOptions::new()
+    let options = vaeljs_lite_core::RuntimeOptions::allow_all()
         .with_blocked_builtins(vec!["vael:exec/bash".to_owned()]);
     let mut runtime = Runtime::with_options(options).expect("runtime");
     runtime

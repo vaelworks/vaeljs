@@ -4,7 +4,7 @@ use std::fs;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 use vaeljs_std::exec::{FileLock, LockMode, LockOptions};
 
 /// `output_budget_in_use()` is a process-global counter, so sibling `exec`
@@ -26,7 +26,7 @@ fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -401,7 +401,7 @@ writeTextFile({pid_json}, String(child.pid));
             ),
         )
         .unwrap();
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file(&main).expect("run");
         // Drop runtime without disposing `child`.
     }
@@ -589,7 +589,7 @@ if (!held.locked) throw new Error("expected locked");
             ),
         )
         .unwrap();
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file(&main).expect("run");
     }
 
@@ -977,7 +977,7 @@ if (globalThis.held.stdout.byteLength !== 5) {
 "#,
         )
         .expect("write source");
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file(&file).expect("hold captured output");
         let charged = output_budget_in_use();
         assert!(
@@ -1037,8 +1037,8 @@ for (const spec of specs) {
 "#,
     )
     .expect("write source");
-    let options =
-        vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec!["vael:exec".to_owned()]);
+    let options = vaeljs_core::RuntimeOptions::allow_all()
+        .with_blocked_builtins(vec!["vael:exec".to_owned()]);
     let mut runtime = Runtime::with_options(options).expect("runtime");
     runtime
         .run_file(&file)
@@ -1069,8 +1069,8 @@ if (typeof sh.inline !== "function") throw new Error("vael:exec/sh must stay imp
 "#,
     )
     .expect("write source");
-    let options =
-        vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec!["vael:exec/bash".to_owned()]);
+    let options = vaeljs_core::RuntimeOptions::allow_all()
+        .with_blocked_builtins(vec!["vael:exec/bash".to_owned()]);
     let mut runtime = Runtime::with_options(options).expect("runtime");
     runtime
         .run_file(&file)

@@ -1561,7 +1561,7 @@ if ("fromD5" in mod) {
         )
         .unwrap();
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_npm_cache_dir(cache.path())
                 .with_small_package_meta_cache_for_tests(),
         )

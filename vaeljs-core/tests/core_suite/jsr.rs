@@ -23,8 +23,8 @@ use sha2::Digest;
 use sha2::Sha256;
 use vaeljs_core::Error;
 use vaeljs_core::RemoteOptions;
-use vaeljs_core::Runtime;
 use vaeljs_core::test_support::TestRemoteResponse;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 const REGISTRY: &str = "https://jsr.io";
 
@@ -258,7 +258,9 @@ fn run_default(source: &str) -> Result<(), Error> {
     let directory = tempfile::tempdir().expect("temp dir");
     let entry = directory.path().join("main.js");
     fs::write(&entry, source).expect("write entry");
-    Runtime::new().expect("runtime").run_file(&entry)
+    Runtime::with_options(RuntimeOptions::allow_all())
+        .expect("runtime")
+        .run_file(&entry)
 }
 
 fn error_message(result: Result<(), Error>) -> String {

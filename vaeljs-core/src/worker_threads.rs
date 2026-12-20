@@ -289,6 +289,13 @@ struct WorkerRuntimeRole {
     /// never widen rights beyond its parent, and a parent `revokeSync`
     /// narrows this worker immediately.
     permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    /// Direct Rust embedder spawn (`spawn_worker`/`spawn_worker_with_policy`)
+    /// rather than a guest `new Worker(...)`: the embedder call itself is
+    /// the spawn authorization, so the in-thread `run:worker`/`fs:read`
+    /// re-authorization (which exists to catch parent revocation between
+    /// a JS spawn and thread start) is skipped. Guest code still runs
+    /// under the deny-all engine passed by those helpers.
+    direct_spawn: bool,
     /// Parent runtime startup-cwd anchor for relative entry paths.
     startup_cwd: std::path::PathBuf,
     /// Parent runtime stdout/stderr sinks so worker console/stdio output stays
@@ -675,6 +682,13 @@ pub enum WorkerBridgeError {
 ///
 /// The new thread constructs its own [`Runtime`]; the parent's options are not
 /// moved across threads. `depth` is validated by [`WorkerBudget::spawn`].
+/// Direct spawns are deny-by-default: the worker runs with a closed
+/// permission policy and FFI disabled, so embedders spawning untrusted
+/// worker code get no ambient authority. The embedder call itself is
+/// the spawn authorization (the in-thread `run:worker` re-check that
+/// guards guest spawns against parent revocation is skipped), but no
+/// guest ambient effect is granted. (Guest `new Worker(...)` instead
+/// inherits the parent runtime's engine.)
 pub fn spawn_worker(
     budget: &WorkerBudget,
     group: Arc<WorkerGroupState>,
@@ -689,15 +703,16 @@ pub fn spawn_worker(
         HashMap::new(),
         Vec::new(),
         crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
-        true,
+        false,
         None,
         None,
         None,
         Vec::new(),
         Vec::new(),
         None,
-        std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
+        std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::deny_all()),
         crate::perm_state::startup_cwd_fallback(),
+        true,
     )
 }
 
@@ -713,6 +728,10 @@ fn default_worker_entry_policy() -> WorkerEntryPolicy {
 }
 
 /// Spawns a V8 worker with an explicit inherited entrypoint policy.
+///
+/// Like [`spawn_worker`], the worker runs deny-by-default (closed
+/// permission policy, FFI disabled); the entry policy only gates which
+/// entrypoints may load, it does not grant runtime permissions.
 pub fn spawn_worker_with_policy(
     budget: &WorkerBudget,
     group: Arc<WorkerGroupState>,
@@ -728,15 +747,16 @@ pub fn spawn_worker_with_policy(
         HashMap::new(),
         Vec::new(),
         crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
-        true,
+        false,
         None,
         None,
         None,
         Vec::new(),
         Vec::new(),
         None,
-        std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
+        std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::deny_all()),
         crate::perm_state::startup_cwd_fallback(),
+        true,
     )
 }
 
@@ -778,6 +798,7 @@ fn spawn_worker_inner(
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
     startup_cwd: std::path::PathBuf,
+    direct_spawn: bool,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -838,6 +859,7 @@ fn spawn_worker_inner(
                 ffi_allowed,
                 sea_assets,
                 permissions,
+                direct_spawn,
                 startup_cwd,
                 stdout,
                 stderr,
@@ -1070,7 +1092,7 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
     // cwd (`process.chdir` may have moved it) and canonicalize a
     // second time, diverging from the path that was just checked.
     let mut verified_entry: Option<std::path::PathBuf> = None;
-    if !role.permissions.is_unrestricted_fast_path() {
+    if !role.direct_spawn && !role.permissions.is_unrestricted_fast_path() {
         let (kind, entry_path) = worker_entry_kind_path(&options.entry);
         crate::perm_state::check_run_worker(
             &role.permissions,
@@ -2272,6 +2294,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         sea_assets,
         permissions,
         startup_cwd,
+        false,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();
@@ -5127,7 +5150,7 @@ mod worker_host_regression_tests {
 
     #[test]
     fn worker_round_trips_null_undefined_and_negative_bigint() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(

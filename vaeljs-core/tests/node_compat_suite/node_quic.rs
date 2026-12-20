@@ -10,7 +10,7 @@ const KEY_PEM: &str = include_str!("../../../tests/js/shared/fixtures/quic/serve
 const CA_PEM: &str = include_str!("../../../tests/js/shared/fixtures/quic/ca.pem");
 
 fn run(source: &str) -> Result<(), vaeljs_core::Error> {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new())?;
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all())?;
     runtime.run_source("node_quic_test.mjs", source)
 }
 

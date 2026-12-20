@@ -170,7 +170,7 @@ fn locked_jsr_runs_offline_from_direct_specifier() {
         "import { assertEquals } from \"jsr:@std/assert@1.0.13\";\nassertEquals(1, 1);\n",
     );
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(&cache)
             .without_npm(),
     )
@@ -209,7 +209,7 @@ fn tampered_cas_blob_fails_closed() {
         "tamper.js",
         "import { assertEquals } from \"jsr:@std/assert@1.0.13\";\nassertEquals(1, 1);\n",
     );
-    let err = Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(&cache))
+    let err = Runtime::with_options(RuntimeOptions::allow_all().with_npm_cache_dir(&cache))
         .unwrap()
         .run_file(&direct)
         .expect_err("tampered CAS blob must fail closed");
@@ -250,7 +250,7 @@ fn locked_jsr_in_a_workspace_member_reads_the_root_lock() {
         "import { assertEquals } from \"jsr:@std/assert@1.0.13\";\nassertEquals(1, 1);\n",
     );
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(&cache)
             .without_npm(),
     )

@@ -23,7 +23,9 @@ fn receive<T>(rx: &mpsc::Receiver<T>, what: &str) -> T {
 fn v8_runtime_runs_on_a_worker_os_thread() {
     let (ready_tx, ready_rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let mut runtime = vaeljs_core::Runtime::new().expect("worker runtime");
+        let mut runtime =
+            vaeljs_core::Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all())
+                .expect("worker runtime");
         runtime
             .run_source("<vaeljs:worker-probe>", "globalThis.workerProbe = 6 * 7;")
             .expect("worker source");
@@ -47,7 +49,7 @@ fn worker_runtimes_run_concurrently_with_isolated_globals() {
         let barrier = std::sync::Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             use vaeljs_core::HostValue;
-            let mut runtime = vaeljs_core::Runtime::new().expect("worker runtime");
+            let mut runtime = vaeljs_core::Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all()).expect("worker runtime");
             let module = runtime
                 .load_source(
                     "<vaeljs:worker-isolation>",
@@ -94,7 +96,9 @@ fn worker_runtimes_run_concurrently_with_isolated_globals() {
 #[test]
 fn a_failed_entry_script_surfaces_the_error_and_consumes_the_worker_runtime() {
     let handle = std::thread::spawn(|| {
-        let mut runtime = vaeljs_core::Runtime::new().expect("worker runtime");
+        let mut runtime =
+            vaeljs_core::Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all())
+                .expect("worker runtime");
         let error = runtime
             .run_source("<vaeljs:worker-error>", "throw new Error(\"worker-boom\");")
             .expect_err("worker entry script must fail");
@@ -142,7 +146,8 @@ mod node_compat {
         let worker_group = group.clone();
         let mut slot = budget
             .spawn(1, move |context| {
-                let mut runtime = Runtime::new().expect("worker runtime");
+                let mut runtime = Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all())
+                    .expect("worker runtime");
                 let module = runtime
                     .load_source(
                         "<vaeljs:worker-message>",
@@ -188,7 +193,8 @@ mod node_compat {
         let (started_tx, started_rx) = mpsc::channel();
         let mut slot = budget
             .spawn(1, move |context| {
-                let mut runtime = Runtime::new().expect("worker runtime");
+                let mut runtime = Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all())
+                    .expect("worker runtime");
                 runtime
                     .load_source("<vaeljs:worker-terminate:0>", "globalThis.ticks = 0;")
                     .expect("worker setup");
@@ -224,7 +230,8 @@ mod node_compat {
         let (done_tx, done_rx) = mpsc::channel();
         let mut outer = budget
             .spawn(1, move |context| {
-                let mut runtime = Runtime::new().expect("outer worker runtime");
+                let mut runtime = Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all())
+                    .expect("outer worker runtime");
                 runtime
                     .run_source("<vaeljs:outer-worker>", "globalThis.outer = true;")
                     .expect("outer worker source");
@@ -240,7 +247,9 @@ mod node_compat {
                 let mut inner = context
                     .budget
                     .spawn(outer_depth + 1, move |inner_context| {
-                        let mut runtime = Runtime::new().expect("nested worker runtime");
+                        let mut runtime =
+                            Runtime::with_options(vaeljs_core::RuntimeOptions::allow_all())
+                                .expect("nested worker runtime");
                         runtime
                             .run_source("<vaeljs:nested-worker>", "globalThis.nested = true;")
                             .expect("nested worker source");
@@ -389,7 +398,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn host_worker_round_trips_worker_data_and_messages() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_file(fixture("worker_threads/main.mjs"))
@@ -398,8 +407,9 @@ mod v8_worker_bridge {
 
     #[test]
     fn worker_stays_unimplemented_without_the_host() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(false))
-            .expect("default runtime");
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(false))
+                .expect("default runtime");
         runtime
             .run_source(
                 "default-worker.mjs",
@@ -418,7 +428,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn worker_native_envelopes_ignore_poisoned_prototype_fields() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -453,7 +463,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn node_module_does_not_read_optional_host_callbacks_from_prototype() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_node_compat(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_node_compat(true))
             .expect("node-compatible runtime");
         runtime
             .run_source(
@@ -581,7 +591,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn accessor_backed_transfer_list_is_atomic_and_snapshots_once() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -691,7 +701,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn stateful_getter_and_weakset_poison_cannot_bypass_single_traversal_marks() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -792,7 +802,7 @@ mod v8_worker_bridge {
     fn user_termination_exception_error_is_not_suppressed_on_worker_or_parent() {
         // Worker-side entry & message handler errors named/containing TerminationException
         // must still reach the parent Worker 'error' event and emit exit(1).
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -843,7 +853,7 @@ mod v8_worker_bridge {
 
         // Parent listener throwing TerminationException must surface cleanly from the parent runtime.
         let mut parent_runtime =
-            Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+            Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
                 .expect("host-enabled runtime");
         let err = parent_runtime
             .run_source(
@@ -1027,7 +1037,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn poisoned_listener_count_and_promise_resolve_still_reap_worker_slots() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         let script = format!(
             r#"
@@ -1056,7 +1066,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn effective_v8_eight_mib_floor_and_clamping_are_reported() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -1171,7 +1181,7 @@ mod v8_worker_bridge {
             .allow_override_builtin(true)
             .with_sync_fn("ping", |_, _| Ok(HostValue::from("cron-override")));
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_worker_host(true)
                 .with_host_module(env_override)
                 .with_host_module(cron_override),
@@ -1261,7 +1271,7 @@ mod v8_worker_bridge {
         )
         .expect("write cjs");
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_worker_host(true),
         )
@@ -1306,7 +1316,7 @@ mod v8_worker_bridge {
         // the embedder's captured sinks, including the forced-TTY policy.
         let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_worker_host(true)
                 .with_stdout(std::sync::Arc::clone(&sink))
                 .with_force_tty(true),
@@ -1400,7 +1410,7 @@ mod v8_worker_bridge {
         )
         .expect("write main mjs");
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_worker_host(true),
         )
@@ -1524,7 +1534,7 @@ mod v8_worker_bridge {
         )
         .expect("write main mjs");
         let mut runtime = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_worker_host(true),
         )
@@ -1536,7 +1546,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn polluted_object_prototype_get_on_error_event_still_delivers_exit_and_reaps() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -1578,7 +1588,7 @@ mod v8_worker_bridge {
 
     #[test]
     fn non_detachable_wasm_buffer_rejected_before_commit_on_v8() {
-        let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host-enabled runtime");
         runtime
             .run_source(
@@ -1641,7 +1651,7 @@ mod v8_worker_bridge {
         )
         .expect("write deep cjs");
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_local_cjs_root(dir.path())
                 .with_worker_host(true),
         )
@@ -1650,7 +1660,7 @@ mod v8_worker_bridge {
         .expect("deep CJS stack must remain denied");
 
         // Confirm V8 child worker keeps npm CJS disabled (`with_npm_cjs(false)`).
-        let mut parent = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut parent = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("parent runtime");
         parent
             .run_source(
@@ -1729,7 +1739,8 @@ mod v8_worker_bridge {
 
     #[test]
     fn lazy_worker_threads_import_uses_bootstrap_intrinsics_and_local_port_start_accounting() {
-        let mut rt = Runtime::new().expect("default isolate runtime");
+        let mut rt =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("default isolate runtime");
         rt.run_source(
             "lazy-bootstrap-tamper.mjs",
             r#"
@@ -1876,7 +1887,7 @@ mod v8_worker_bridge {
         .expect("lazy worker_threads import and local start() accounting must resist intrinsic tampering");
 
         // Also test host-port wire encode/decode (exercises boot-captured String.prototype.charCodeAt & TypedArray ctors).
-        let mut host_rt = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        let mut host_rt = Runtime::with_options(RuntimeOptions::allow_all().with_worker_host(true))
             .expect("host runtime");
         host_rt
             .run_source(

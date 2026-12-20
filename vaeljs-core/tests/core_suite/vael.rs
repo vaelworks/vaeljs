@@ -10,7 +10,7 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 /// Builds the JS array literal for the modules this build selected.
 fn expected_specifiers() -> String {
@@ -203,7 +203,7 @@ fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -343,7 +343,7 @@ fn a_bare_built_in_name_is_rejected_with_the_canonical_suggestion() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, "import { isLetter } from \"chars\";\n").expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime.run_file(&file).expect_err("a bare name must fail");
     let message = error.to_string();
 
@@ -1037,7 +1037,7 @@ fn v8_keepass_unstarted_worker_drop_settles_promise_and_drains_surviving_runtime
     let pool_handle = pool_rt.handle().clone();
     pool_rt.shutdown_background();
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let source = format!(
         r#"
 import * as kp from "vael:keepass";
@@ -1149,8 +1149,8 @@ if (mod !== null) {
 "#,
         )
         .expect("write source");
-        let options =
-            vaeljs_core::RuntimeOptions::new().with_blocked_builtins(vec![blocked.to_owned()]);
+        let options = vaeljs_core::RuntimeOptions::allow_all()
+            .with_blocked_builtins(vec![blocked.to_owned()]);
         let mut runtime = Runtime::with_options(options).expect("runtime");
         runtime
             .run_file(&file)

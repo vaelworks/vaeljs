@@ -13,7 +13,7 @@ fn remote_and_npm_are_disabled_when_features_are_off() {
         "jsr:@scope/pkg@1.0.0",
         "npm:lodash@4.17.21",
     ] {
-        let mut rt = Runtime::new().expect("runtime");
+        let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let err = rt
             .run_source("entry.js", &format!("import '{spec}';\n"))
             .expect_err("feature-disabled scheme must fail");
@@ -31,7 +31,8 @@ mod remote_surface {
 
     #[test]
     fn runtime_new_is_offline_by_default_and_rejects_run_url() {
-        let mut rt = Runtime::new().expect("runtime");
+        let mut rt =
+            Runtime::with_options(vaeljs_lite_core::RuntimeOptions::allow_all()).expect("runtime");
         let err = rt
             .run_url("https://example.test/mod.js")
             .expect_err("default runtime must reject run_url");
@@ -168,8 +169,8 @@ if (sub !== "sub-ok" || ghVal !== "gh-ok" || githubVal !== "gh-ok" || dyn.dyn !=
         ]));
 
         let routes_ref = Arc::clone(&routes);
-        let opts =
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
+        let opts = RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
         let mut rt = Runtime::with_options_and_transport(opts, move |url, _timeout, _inm, _ims| {
             routes_ref
                 .get(url)
@@ -272,8 +273,8 @@ if (sub !== "sub-ok" || ghVal !== "gh-ok" || githubVal !== "gh-ok" || dyn.dyn !=
 
         // Direct `jsr:` entry URL via `Runtime::run_url`.
         let routes_ref = Arc::clone(&routes);
-        let opts =
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
+        let opts = RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
         let mut rt = Runtime::with_options_and_transport(opts.clone(), move |url, _, _, _| {
             routes_ref
                 .get(url)
@@ -380,8 +381,8 @@ if (sub !== "sub-ok" || ghVal !== "gh-ok" || githubVal !== "gh-ok" || dyn.dyn !=
         // 1. Verified `jsr:` followed by direct `https://jsr.io/...` reuses verified module;
         //    an ordinary redirect onto that verified JSR identity is refused.
         let routes_ref = Arc::clone(&routes);
-        let opts =
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
+        let opts = RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
         let mut rt = Runtime::with_options_and_transport(opts.clone(), move |url, _, _, _| {
             routes_ref
                 .get(url)
@@ -459,8 +460,8 @@ await import("jsr:@scope/pkg@1.0.0");
 
         // Stack trace + module identity redact query secrets.
         let r1 = Arc::clone(&routes);
-        let opts =
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
+        let opts = RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
         let mut rt1 = Runtime::with_options_and_transport(opts.clone(), move |url, _, _, _| {
             r1.get(url).cloned().ok_or_else(|| format!("404 {url}"))
         })
@@ -509,7 +510,7 @@ await import("jsr:@scope/pkg@1.0.0");
                 ok_response("enum E { A }\n"),
             )]));
             let mut rt4 = Runtime::with_options_and_transport(
-                RuntimeOptions::new()
+                RuntimeOptions::allow_all()
                     .with_remote(RemoteOptions::new().with_cache_dir(cache.path())),
                 move |url, _, _, _| {
                     routes_ts
@@ -572,7 +573,8 @@ if (!sawErr || direct.bad !== 1 || ok.value !== 42) throw new Error("unexpected 
         )
         .expect("write");
         let mut rt = Runtime::with_options_and_transport(
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path())),
+            RuntimeOptions::allow_all()
+                .with_remote(RemoteOptions::new().with_cache_dir(cache.path())),
             move |url, _, _, _| {
                 routes
                     .get(url)
@@ -793,7 +795,7 @@ if (
             let routes_ref = Arc::clone(&routes);
             let auth_ref = Arc::clone(&seen_auth);
 
-            let opts = RuntimeOptions::new()
+            let opts = RuntimeOptions::allow_all()
                 .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
                 .with_npm(NpmOptions::new().with_npmrc_home_dir(home.path()));
             let mut rt = Runtime::with_options_and_auth_transport(
@@ -831,7 +833,7 @@ if (
             );
 
             // Offline replay with --frozen-lockfile and no transport succeeds.
-            let offline_opts = RuntimeOptions::new().with_npm(
+            let offline_opts = RuntimeOptions::allow_all().with_npm(
                 NpmOptions::new()
                     .with_offline(true)
                     .with_frozen_lockfile(true)
@@ -873,7 +875,7 @@ if (
             let cjs_entry = write_file(bad_dir.path(), "cjs.js", "import 'npm:cjs-pkg@^1.0.0';\n");
             let br1 = Arc::clone(&bad_routes);
             let cjs_err = Runtime::with_options_and_transport(
-                RuntimeOptions::new()
+                RuntimeOptions::allow_all()
                     .with_npm_cjs(false)
                     .with_remote(RemoteOptions::new().with_cache_dir(cache.path())),
                 move |url, _, _, _| {
@@ -898,7 +900,7 @@ if (
             );
             let br2 = Arc::clone(&bad_routes);
             let esc_err = Runtime::with_options_and_transport(
-                RuntimeOptions::new()
+                RuntimeOptions::allow_all()
                     .with_remote(RemoteOptions::new().with_cache_dir(cache.path())),
                 move |url, _, _, _| {
                     br2.get(url)
@@ -1078,7 +1080,7 @@ if (httpsVal !== "https-root" || httpsSubVal !== "https-sub") {
             let resolver = ImportResolver::from_manifest(&discovered);
 
             let routes_ref = Arc::clone(&routes);
-            let opts = RuntimeOptions::new()
+            let opts = RuntimeOptions::allow_all()
                 .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
                 .with_import_resolver(resolver);
             let mut rt = Runtime::with_options_and_transport(opts, move |url, _, _, _| {
@@ -1130,7 +1132,7 @@ if (npmSubVal !== "npm-sub" || scopedVal !== "npm-scoped" || dynNpm.npmVal !== "
                 .expect("discover")
                 .expect("ancestor vael.jsonc");
             let offline_resolver = ImportResolver::from_manifest(&rediscovered);
-            let offline_opts = RuntimeOptions::new()
+            let offline_opts = RuntimeOptions::allow_all()
                 .with_offline(true)
                 .with_frozen_lockfile(true)
                 .with_npm_cache_dir(cache.path())
@@ -1151,7 +1153,7 @@ if (dynJsr.jsrVal !== "jsr-root") {
 }
 "#,
             );
-            let jsr_opts = RuntimeOptions::new()
+            let jsr_opts = RuntimeOptions::allow_all()
                 .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
                 .with_import_resolver(offline_resolver);
             Runtime::with_options_and_transport(jsr_opts, |_url, _, _, _| {
@@ -1177,7 +1179,7 @@ if (dynJsr.jsrVal !== "jsr-root") {
 
             let hits = Arc::new(Mutex::new(Vec::<String>::new()));
             let hits_ref = Arc::clone(&hits);
-            let opts = RuntimeOptions::new()
+            let opts = RuntimeOptions::allow_all()
                 .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
                 .with_npm(NpmOptions::new().with_npmrc_home_dir(home.path()));
             let err = Runtime::with_options_and_auth_transport(

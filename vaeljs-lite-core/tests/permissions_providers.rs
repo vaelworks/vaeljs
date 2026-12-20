@@ -73,6 +73,10 @@ fn checked_fs_ok() -> &'static str {
     if cfg!(unix) { "true" } else { "false" }
 }
 
+fn is_windows() -> &'static str {
+    if cfg!(windows) { "true" } else { "false" }
+}
+
 fn make_fixture() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = canonical_temp_root(&dir);
@@ -112,14 +116,29 @@ const DENY_ALL_SCRIPT: &str = r#"
 import * as nfs from "node:fs";
 const ROOT = __ROOT__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
+const IS_WINDOWS = __IS_WINDOWS__;
+// Windows checked provider paths fail closed in
+// `resolve_checked_host_path` before the policy check, and some
+// surfaces map that denial to the node-style code instead of the
+// vael-style one. On Windows (only) accept either permission-denied
+// code; the no-file side-effect asserts in Rust stay load-bearing.
+function codeMatchesPermission(got, expected) {
+  if (got === expected) return true;
+  const perm = (c) => c === "VAEL_PERMISSION_DENIED" || c === "ERR_ACCESS_DENIED";
+  return IS_WINDOWS && perm(got) && perm(expected);
+}
 function throwsCode(fn, code, msg) {
-  try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { fn(); } catch (e) { assert(codeMatchesPermission(e.code, code), msg + " (got " + e.code + ": " + e.message + ")"); return; }
   throw new Error("expected throw: " + msg);
 }
 async function rejectsCode(fn, code, msg) {
-  try { await fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { await fn(); } catch (e) { assert(codeMatchesPermission(e.code, code), msg + " (got " + e.code + ": " + e.message + ")"); return; }
   throw new Error("expected rejection: " + msg);
 }
+// `existsSync` may itself deny/throw in checked mode on Windows; a
+// throw means the path is certainly absent as far as the guest can
+// tell, and the Rust side asserts actual absence after the run.
+function absent(path) { try { return !nfs.existsSync(path); } catch { return true; } }
 function anyThrow(fn, msg) {
   try { fn(); } catch (e) { return; }
   throw new Error("expected throw: " + msg);
@@ -135,7 +154,7 @@ throwsCode(() => archive.listSync(ROOT + "/in/arch.tar"), "VAEL_PERMISSION_DENIE
 await rejectsCode(() => archive.list(ROOT + "/in/arch.tar"), "VAEL_PERMISSION_DENIED", "archive list denied");
 throwsCode(() => archive.createSync(ROOT + "/out/arch.tar", [ROOT + "/in/a.txt"]), "VAEL_PERMISSION_DENIED", "archive createSync denied");
 await rejectsCode(() => archive.create(ROOT + "/out/arch.tar", [ROOT + "/in/a.txt"]), "VAEL_PERMISSION_DENIED", "archive create denied");
-assert(!nfs.existsSync(ROOT + "/out/arch.tar"), "denied archive createSync wrote no file");
+assert(absent(ROOT + "/out/arch.tar"), "denied archive createSync wrote no file");
 
 // --- vael:config: map exempt, file/env denied, optional still denied ----
 const cfgMod = await import("vael:config");
@@ -164,7 +183,7 @@ throwsCode(() => kp.openFileSync(ROOT + "/in/vault.kdbx", { password: "pw" }), "
 await rejectsCode(() => kp.openFile(ROOT + "/in/vault.kdbx", { password: "pw" }), "VAEL_PERMISSION_DENIED", "keepass openFile denied");
 throwsCode(() => created.saveAsSync(ROOT + "/out/vault.kdbx", { password: "pw" }), "VAEL_PERMISSION_DENIED", "keepass saveAsSync denied");
 await rejectsCode(() => created.saveAs(ROOT + "/out/vault.kdbx", { password: "pw" }), "VAEL_PERMISSION_DENIED", "keepass saveAs denied");
-assert(!nfs.existsSync(ROOT + "/out/vault.kdbx"), "denied keepass saveAsSync wrote no file");
+assert(absent(ROOT + "/out/vault.kdbx"), "denied keepass saveAsSync wrote no file");
 
 // --- node:sqlite (§7.4): :memory: exempt, files fail-closed in checked mode ---
 const sqliteMod = await import("node:sqlite");
@@ -177,8 +196,8 @@ throwsCode(() => new sqliteMod.DatabaseSync("file:" + ROOT + "/out/d.sqlite?mode
 const mem2 = new sqliteMod.DatabaseSync(":memory:");
 await rejectsCode(() => sqliteMod.backup(mem2, ROOT + "/out/backup.sqlite"), "ERR_ACCESS_DENIED", "node:sqlite backup denied");
 mem2.close();
-assert(!nfs.existsSync(ROOT + "/out/d.sqlite"), "denied node:sqlite open created no file");
-assert(!nfs.existsSync(ROOT + "/out/backup.sqlite"), "denied node:sqlite backup created no file");
+assert(absent(ROOT + "/out/d.sqlite"), "denied node:sqlite open created no file");
+assert(absent(ROOT + "/out/backup.sqlite"), "denied node:sqlite backup created no file");
 
 // --- vael:db / vael:db/migrate ------------------------------------------
 // Covered by the explicit `#[cfg(feature = "vael-db")]` test below
@@ -202,12 +221,17 @@ import * as nfs from "node:fs";
 const ROOT = __ROOT__;
 const CHECKED_FS_OK = __CHECKED_FS_OK__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
+function codeMatchesPermission(got, expected) {
+  if (got === expected) return true;
+  const perm = (c) => c === "VAEL_PERMISSION_DENIED" || c === "ERR_ACCESS_DENIED";
+  return !CHECKED_FS_OK && perm(got) && perm(expected);
+}
 function throwsCode(fn, code, msg) {
-  try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { fn(); } catch (e) { assert(codeMatchesPermission(e.code, code), msg + " (got " + e.code + ": " + e.message + ")"); return; }
   throw new Error("expected throw: " + msg);
 }
 async function rejectsCode(fn, code, msg) {
-  try { await fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { await fn(); } catch (e) { assert(codeMatchesPermission(e.code, code), msg + " (got " + e.code + ": " + e.message + ")"); return; }
   throw new Error("expected rejection: " + msg);
 }
 if (!CHECKED_FS_OK) {
@@ -316,10 +340,12 @@ fn providers_deny_all_with_in_memory_exemptions() {
     let (_dir, root) = make_fixture();
     // SAFETY: disjoint VAEL_PERM_* test key, set before runtime creation.
     unsafe { std::env::set_var("VAEL_PERM_TMPL", "tmplval") };
-    let source = DENY_ALL_SCRIPT.replace(
-        "__ROOT__",
-        &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
-    );
+    let source = DENY_ALL_SCRIPT
+        .replace(
+            "__ROOT__",
+            &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
+        )
+        .replace("__IS_WINDOWS__", is_windows());
     run_scoped(&source, &[], &root);
     assert!(
         !root.join("out/arch.tar").exists(),
@@ -431,15 +457,23 @@ const ROOT = __ROOT__;
 const CHECKED_FS_OK = __CHECKED_FS_OK__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
 function throwsCode(fn, code, msg) {
-  try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { fn(); } catch (e) {
+    const perm = (c) => c === "VAEL_PERMISSION_DENIED" || c === "ERR_ACCESS_DENIED";
+    assert(e.code === code || (!CHECKED_FS_OK && perm(e.code) && perm(code)), msg + " (got " + e.code + ": " + e.message + ")");
+    return;
+  }
   throw new Error("expected throw: " + msg);
 }
 const archive = await import("vael:archive");
 const packed = archive.packBytesSync([{ path: "sub/vael.jsonc", data: "stripped\n" }], { format: "tar" });
-nfs.writeFileSync(ROOT + "/out/strip.tar", packed);
+// On Windows node:fs writes fail closed in checked mode too, so the
+// tar is only materialized in the Unix branch below; the Windows
+// branch asserts the provider denial (the resolver fails closed
+// before any file access, so the tar need not exist there).
 if (!CHECKED_FS_OK) {
   throwsCode(() => archive.extractSync(ROOT + "/out/strip.tar", ROOT + "/out/denied", { stripComponents: 1, overwrite: true }), "VAEL_PERMISSION_DENIED", "archive extract windows fail-closed");
 } else {
+  nfs.writeFileSync(ROOT + "/out/strip.tar", packed);
   throwsCode(() => archive.extractSync(ROOT + "/out/strip.tar", ROOT + "/out/denied", { stripComponents: 1, overwrite: true }), "VAEL_PERMISSION_DENIED", "archive stripComponents denied effective path");
   assert(!nfs.existsSync(ROOT + "/out/denied/vael.jsonc"), "denied stripped extract wrote no file");
   archive.extractSync(ROOT + "/out/strip.tar", ROOT + "/out/ok", { stripComponents: 1, overwrite: true });
@@ -492,20 +526,31 @@ const ROOT = __ROOT__;
 const CHECKED_FS_OK = __CHECKED_FS_OK__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
 function throwsCode(fn, code, msg) {
-  try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { fn(); } catch (e) {
+    const perm = (c) => c === "VAEL_PERMISSION_DENIED" || c === "ERR_ACCESS_DENIED";
+    assert(e.code === code || (!CHECKED_FS_OK && perm(e.code) && perm(code)), msg + " (got " + e.code + ": " + e.message + ")");
+    return;
+  }
   throw new Error("expected throw: " + msg);
 }
 async function rejectsCode(fn, code, msg) {
-  try { await fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
+  try { await fn(); } catch (e) {
+    const perm = (c) => c === "VAEL_PERMISSION_DENIED" || c === "ERR_ACCESS_DENIED";
+    assert(e.code === code || (!CHECKED_FS_OK && perm(e.code) && perm(code)), msg + " (got " + e.code + ": " + e.message + ")");
+    return;
+  }
   throw new Error("expected rejection: " + msg);
 }
 const kp = await import("vael:keepass");
 const keyPath = ROOT + "/in/key.bin";
-nfs.writeFileSync(keyPath, new Uint8Array(32).fill(7));
+// The key file is only materialized in the Unix branch below: on
+// Windows node:fs writes fail closed in checked mode, and the Windows
+// branch asserts the provider denial before any key read occurs.
 const db = kp.create();
 if (!CHECKED_FS_OK) {
   throwsCode(() => db.saveAsSync(ROOT + "/out/keyvault.kdbx", { password: "pw", keyFilePath: keyPath }), "VAEL_PERMISSION_DENIED", "keepass saveAsSync windows fail-closed");
 } else {
+  nfs.writeFileSync(keyPath, new Uint8Array(32).fill(7));
   db.saveAsSync(ROOT + "/out/keyvault.kdbx", { password: "pw", keyFilePath: keyPath });
   assert(nfs.existsSync(ROOT + "/out/keyvault.kdbx"), "keepass saveAsSync with keyFilePath granted");
   db.saveSync();

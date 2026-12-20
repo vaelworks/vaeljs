@@ -1,6 +1,6 @@
 use std::{sync::mpsc, thread, time::Duration};
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 const FIXTURE: &str = include_str!("../../../tests/js/fixtures/node_dgram_loopback.mjs");
 
@@ -11,7 +11,8 @@ fn run(test: &str) {
         let temp = tempfile::tempdir().expect("temp directory");
         let path = temp.path().join("udp.mjs");
         std::fs::write(&path, source).expect("write UDP fixture");
-        let result = Runtime::new().and_then(|mut runtime| runtime.run_file(&path));
+        let result = Runtime::with_options(RuntimeOptions::allow_all())
+            .and_then(|mut runtime| runtime.run_file(&path));
         let _ = done.send(result.map_err(|error| error.to_string()));
     });
     completed

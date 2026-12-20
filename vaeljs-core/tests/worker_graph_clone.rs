@@ -133,7 +133,7 @@ fn restricted_policy() -> WorkerEntryPolicy {
 
 #[test]
 fn runtime_new_enables_the_worker_host_without_opt_in() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source(
             "worker-default-enabled.mjs",
@@ -157,7 +157,7 @@ fn runtime_new_enables_the_worker_host_without_opt_in() {
 
 #[test]
 fn worker_data_preserves_cycles_and_shared_identity() {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new()).expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("worker-graph-main.mjs", GRAPH_MAIN)
         .expect("workerData graph roundtrip");
@@ -165,7 +165,7 @@ fn worker_data_preserves_cycles_and_shared_identity() {
 
 #[test]
 fn messages_preserve_cycles_and_shared_identity() {
-    let mut runtime = Runtime::with_options(RuntimeOptions::new()).expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime
         .run_source("worker-message-graph.mjs", MESSAGE_GRAPH_MAIN)
         .expect("message graph roundtrip");
@@ -173,9 +173,10 @@ fn messages_preserve_cycles_and_shared_identity() {
 
 #[test]
 fn workers_inherit_and_cannot_widen_the_entry_policy() {
-    let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_worker_entry_policy(restricted_policy()))
-            .expect("restricted runtime");
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::allow_all().with_worker_entry_policy(restricted_policy()),
+    )
+    .expect("restricted runtime");
     runtime
         .run_source("worker-restricted-policy.mjs", RESTRICTED_POLICY_MAIN)
         .expect("restricted entry policy");

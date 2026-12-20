@@ -14,7 +14,7 @@ fn run_with(options: RuntimeOptions, source: &str) -> Result<(), String> {
 #[test]
 fn module_surface_and_disabled_lifecycle_are_bounded() {
     run_with(
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
         r#"
 import * as otel from "vael:otel";
 const keys = Object.keys(otel).sort().join(",");
@@ -43,7 +43,7 @@ exporter[Symbol.dispose]();
 #[test]
 fn policy_and_lock_reject_before_creation() {
     run_with(
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
         r#"
 import { createOtlpExporter } from "vael:otel";
 let code = "";
@@ -58,7 +58,7 @@ if (code !== "VAEL_OTEL_POLICY") throw new Error(`unexpected code: ${code}`);
     .expect("policy rejection");
 
     run_with(
-        RuntimeOptions::new().with_telemetry_provider_lock(true),
+        RuntimeOptions::allow_all().with_telemetry_provider_lock(true),
         r#"
 import { createOtlpExporter } from "vael:otel";
 let code = "";
@@ -77,7 +77,7 @@ if (code !== "VAEL_TELEMETRY_PROVIDER_LOCKED") throw new Error(`unexpected code:
 #[test]
 fn virtual_fs_hides_and_rejects_otel() {
     run_with(
-        RuntimeOptions::new().with_virtual_fs(Default::default()),
+        RuntimeOptions::allow_all().with_virtual_fs(Default::default()),
         r#"
 if (Vael.getBuiltInModulesList().includes("vael:otel")) throw new Error("virtually listed");
 if (Vael.getBuiltInModule("vael:otel") !== undefined) throw new Error("virtually registered");
@@ -92,7 +92,7 @@ if (imported) throw new Error("virtually importable");
 #[test]
 fn blocked_builtin_removes_otel_surface() {
     run_with(
-        RuntimeOptions::new().with_blocked_builtins(vec!["vael:otel".to_owned()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["vael:otel".to_owned()]),
         r#"
 import { getDefaultProvider } from "vael:log";
 void getDefaultProvider();
@@ -109,7 +109,7 @@ if (imported) throw new Error("importable");
 #[test]
 fn blocked_dependency_hides_otel_before_and_after_telemetry_sibling_import() {
     run_with(
-        RuntimeOptions::new().with_blocked_builtins(vec!["vael:fetch".to_owned()]),
+        RuntimeOptions::allow_all().with_blocked_builtins(vec!["vael:fetch".to_owned()]),
         r#"
 import { getDefaultProvider } from "vael:log";
 void getDefaultProvider();
@@ -126,7 +126,7 @@ if (imported) throw new Error("dependency-blocked importable");
 #[test]
 fn pre_import_intrinsic_tampering_does_not_break_lazy_otel_import() {
     run_with(
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
         r#"
 const origDefine = Object.defineProperty;
 const origApply = Function.prototype.apply;
@@ -179,7 +179,7 @@ try {
 #[test]
 fn locked_provider_dispatch_survives_intrinsic_tampering() {
     run_with(
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
         r#"
 import { MemoryProvider, getDefaultProvider, setDefaultProvider } from "vael:log";
 import { createOtlpExporter } from "vael:otel";
@@ -217,7 +217,7 @@ if (memory.records[0].message !== "still delivered") throw new Error("record con
 
 #[test]
 fn host_override_of_telemetry_dependency_hides_otel_surface() {
-    let options = RuntimeOptions::new().with_host_module(
+    let options = RuntimeOptions::allow_all().with_host_module(
         HostModule::new("vael:fetch")
             .allow_override_builtin(true)
             .with_sync_fn("marker", |_ctx, _args| {

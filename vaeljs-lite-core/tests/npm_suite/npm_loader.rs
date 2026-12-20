@@ -299,7 +299,7 @@ if (nodeFirst.side !== "node") throw new Error("node-first key order: " + nodeFi
 "##,
     );
 
-    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_npm_cache_dir(cache.path()))
         .unwrap()
         .run_file(&main)
         .expect("vael condition runs on the QuickJS import path");
@@ -320,7 +320,7 @@ if (nodeFirst.side !== "vael") throw new Error("node before vael under --no-npm-
 "##,
     );
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(cache.path())
             .with_npm_cjs(false),
     )
@@ -337,7 +337,7 @@ if (nodeFirst.side !== "vael") throw new Error("node before vael under --no-npm-
     );
     for npm_cjs in [true, false] {
         let error = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_npm_cache_dir(cache.path())
                 .with_npm_cjs(npm_cjs),
         )
@@ -431,7 +431,7 @@ if (plainProbe.side !== "node") throw new Error("plain require fallback: " + pla
 "##,
     );
 
-    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_npm_cache_dir(cache.path()))
         .unwrap()
         .run_file(&main)
         .expect("vael condition runs on the QuickJS require path");

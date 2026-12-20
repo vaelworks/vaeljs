@@ -11,7 +11,7 @@ fn sqlite_memory_and_file_queries_builder_types_and_transactions() {
     let db_file = dir.path().join("app.sqlite");
     let db_file_str = db_file.to_str().expect("utf8 path").replace('\\', "/");
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let script = format!(
         r#"
 import {{
@@ -208,9 +208,10 @@ fn migrate_lifecycle_and_shared_tokio_handle() {
         .build()
         .expect("tokio runtime");
 
-    let mut rt =
-        Runtime::with_options(RuntimeOptions::new().with_tokio_handle(tokio_rt.handle().clone()))
-            .expect("runtime with tokio handle");
+    let mut rt = Runtime::with_options(
+        RuntimeOptions::allow_all().with_tokio_handle(tokio_rt.handle().clone()),
+    )
+    .expect("runtime with tokio handle");
 
     let js = format!(
         r#"
@@ -298,15 +299,17 @@ if (Vael.getBuiltInModule("vael:db") !== undefined || Vael.getBuiltInModule("vae
         br#"import "vael:db/migrate";"#.to_vec(),
     );
 
-    let mut rt_refl = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files.clone()))
-        .expect("vfs runtime");
+    let mut rt_refl =
+        Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files.clone()))
+            .expect("vfs runtime");
     rt_refl
         .run_virtual_file("/check_reflection.js")
         .expect("reflection check");
 
     for entry in ["/try_db.js", "/try_migrate.js"] {
-        let mut rt = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files.clone()))
-            .expect("vfs runtime");
+        let mut rt =
+            Runtime::with_options(RuntimeOptions::allow_all().with_virtual_fs(files.clone()))
+                .expect("vfs runtime");
         let err = rt
             .run_virtual_file(entry)
             .expect_err("importing vael:db* in virtual-fs must fail");
@@ -326,7 +329,8 @@ fn db_rollback_on_drop_nested_savepoints_poisoned_tx_async_dispose_and_negative_
 
     // 1. Rollback-on-drop: uncommitted transaction is rolled back when Runtime drops.
     {
-        let mut rt_setup = Runtime::new().expect("setup runtime");
+        let mut rt_setup =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("setup runtime");
         rt_setup
             .run_source(
                 "setup.js",
@@ -343,7 +347,7 @@ await db.close();
             .expect("setup db");
     }
     {
-        let mut rt_drop = Runtime::new().expect("drop runtime");
+        let mut rt_drop = Runtime::with_options(RuntimeOptions::allow_all()).expect("drop runtime");
         let loaded = rt_drop
             .load_source(
                 "uncommitted.js",
@@ -375,7 +379,8 @@ export function startPendingTx() {{
             .expect("pump");
     }
     {
-        let mut rt_verify = Runtime::new().expect("verify runtime");
+        let mut rt_verify =
+            Runtime::with_options(RuntimeOptions::allow_all()).expect("verify runtime");
         rt_verify
             .run_source(
                 "verify_drop.js",
@@ -395,7 +400,7 @@ if (rows.length !== 1 || rows[0].label !== "committed") {{
     }
 
     // 2. Nested 3-level savepoints, poisoned/closed tx error, [Symbol.asyncDispose], and DRIVER_UNAVAILABLE.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_qa.js",
         &format!(
@@ -513,7 +518,8 @@ for (const [driver, enabled] of checks) {{
         .expect("write init.down.sql");
 
     let mig_db = dir.path().join("neg_migrate.sqlite");
-    let mut rt_mig = Runtime::new().expect("migrate neg runtime");
+    let mut rt_mig =
+        Runtime::with_options(RuntimeOptions::allow_all()).expect("migrate neg runtime");
     rt_mig
         .run_source(
             "migrate_negative.js",
@@ -569,7 +575,7 @@ await db.close();
 
 #[test]
 fn audit_batch_3c_db_regressions_lite() {
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "audit_batch_3c_db.js",
         r#"
@@ -671,7 +677,7 @@ fn promise_poison_before_first_import_cannot_affect_vael_db() {
     // at runtime creation. Mutating Promise statics / the prototype
     // hook / species BEFORE the first dynamic import in a fresh
     // runtime must not change `vael:db` behavior.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_promise_poison.js",
         r##"
@@ -752,7 +758,7 @@ fn concurrent_tx_ops_survive_promise_poison_pump_scope() {
     // concurrent queued operations settle through the pump even
     // when `Promise.resolve`/`Promise.prototype.then` are poisoned
     // before the first import.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_concurrent_promise_poison.js",
         r##"
@@ -841,7 +847,7 @@ fn get_prototype_of_poison_before_first_import_cannot_affect_vael_db() {
     // Lite `boot` bag) and skip the
     // `Object.getPrototypeOf(Uint8Array.prototype)` lookup entirely
     // when all four bootstrap typed-array getters are present.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_get_prototype_of_poison.js",
         r##"
@@ -899,7 +905,7 @@ fn concurrent_tx_ops_survive_poisoned_promise_prototype_constructor() {
     // awaits never consult the poisoned getter while it is
     // active. The test-side `pinCtor` mirrors that for the
     // user-visible tx op promises it awaits itself.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_ctor_poison.js",
         r##"
@@ -1007,7 +1013,7 @@ fn caller_callbacks_never_mutate_promise_prototype_constructor_descriptor() {
     // callback-installed NON-configurable descriptor must also
     // survive untouched (native dispatch fails closed INTERNAL
     // rather than overwriting it).
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_ctor_descriptor_regression.js",
         r##"
@@ -1117,7 +1123,7 @@ fn char_code_at_poison_before_first_import_cannot_affect_savepoint_validation() 
     // `vael:db` must therefore not corrupt
     // `assertValidSavepointName`: a lone high surrogate must STILL
     // reject with INVALID_PARAM instead of being counted as ASCII.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_char_code_at_poison.js",
         r##"
@@ -1178,7 +1184,7 @@ fn object_keys_poison_before_first_import_cannot_bypass_fragment_blob_bound() {
     // `sql.uuid(...)` payload rejects at construction on its
     // measured byte length (exactly 16 bytes, R13) before any copy,
     // and a valid genuine wrapper still works under the poison.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_object_keys_poison.js",
         r##"
@@ -1260,7 +1266,7 @@ fn non_configurable_poisoned_promise_ctor_fails_closed_before_mutation() {
     let db_file_str = db_file.to_str().expect("utf8 path").replace('\\', "/");
     let db_path_json = format!("{:?}", db_file_str);
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let first = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1296,7 +1302,7 @@ if (err === null || err.code !== "INTERNAL" || !/non-configurable/.test(err.mess
         .expect("non-configurable ctor poison fail-closed (lite)");
     drop(rt);
 
-    let mut rt2 = Runtime::new().expect("runtime");
+    let mut rt2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let second = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1319,7 +1325,7 @@ fn r15_call_native_op_guard_uses_no_instanceof_db_error() {
     // DbError must neither be consulted nor replace the deliberate
     // INTERNAL failure. Fresh runtime, so the irreversible
     // non-configurable poison is discarded with the context.
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_r15_hasinstance_sentinel.js",
         r##"
@@ -1395,7 +1401,7 @@ fn non_configurable_promise_ctor_after_begin_aborts_tx_sync_and_rolls_back() {
     let db_file_str = db_file.to_str().expect("utf8 path").replace('\\', "/");
     let db_path_json = format!("{:?}", db_file_str);
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let first = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1512,7 +1518,7 @@ await new Promise((resolve) => setTimeout(resolve, 500));
         conn.close();
     }
 
-    let mut rt2 = Runtime::new().expect("runtime");
+    let mut rt2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let second = r##"
 const mod = await import("vael:db");
 // R14: single-connection pool, so the busy-timeout check and the
@@ -1577,7 +1583,7 @@ fn r14_bind_budget_bootstrap_array_isarray_fragments_and_bad_container() {
     // unrecognized param containers reject with a validation
     // DbError. ("€" is 3 UTF-8 bytes per char, so 3 Mi chars =
     // 9 MiB per occurrence — two occurrences exceed 16 MiB.)
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_r14_bind_budget.js",
         r##"
@@ -1653,7 +1659,7 @@ fn promise_species_poison_guarded_in_native_dispatch() {
     // throwing getter): dispatch fails closed with INTERNAL
     // BEFORE the native op, so the INSERT never mutates the DB
     // (verified from a fresh runtime over the same file).
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     rt.run_source(
         "db_species_poison.js",
         r##"
@@ -1691,7 +1697,7 @@ await db.close();
     let db_file_str = db_file.to_str().expect("utf8 path").replace('\\', "/");
     let db_path_json = format!("{:?}", db_file_str);
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let first = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1733,7 +1739,7 @@ if (curDesc.get !== poisonSpeciesGet || curDesc.configurable !== false) {
         .expect("non-configurable species poison fail-closed (lite)");
     drop(rt);
 
-    let mut rt2 = Runtime::new().expect("runtime");
+    let mut rt2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let second = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1763,7 +1769,7 @@ fn fake_global_symbol_species_still_fails_closed_on_locked_promise_species() {
     let db_file_str = db_file.to_str().expect("utf8 path").replace('\\', "/");
     let db_path_json = format!("{:?}", db_file_str);
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let first = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1807,7 +1813,7 @@ if (curDesc.get !== poisonSpeciesGet || curDesc.configurable !== false) {
         .expect("fake global Symbol still fails closed on locked species (lite)");
     drop(rt);
 
-    let mut rt2 = Runtime::new().expect("runtime");
+    let mut rt2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let second = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1839,7 +1845,7 @@ fn close_sync_fallback_closes_pool_under_locked_promise_ctor() {
     let db_file_str = db_file.to_str().expect("utf8 path").replace('\\', "/");
     let db_path_json = format!("{:?}", db_file_str);
 
-    let mut rt = Runtime::new().expect("runtime");
+    let mut rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let first = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);
@@ -1891,7 +1897,7 @@ if (curDesc.get !== poisonCtorGet || curDesc.configurable !== false) {
         .expect("close sync fallback under locked ctor (lite)");
     drop(rt);
 
-    let mut rt2 = Runtime::new().expect("runtime");
+    let mut rt2 = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let second = r##"
 const mod = await import("vael:db");
 const db = await mod.openSqlite(__DB_PATH_JSON__);

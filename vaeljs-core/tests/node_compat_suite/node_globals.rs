@@ -122,12 +122,12 @@ fn assert_all_absent(source_prefix: &str) -> String {
 #[test]
 fn default_runtime_does_not_install_node_globals() {
     run(
-        RuntimeOptions::new(),
+        RuntimeOptions::allow_all(),
         &assert_default_layer("/* default */"),
     )
     .expect("default runtime");
     run(
-        RuntimeOptions::new().with_node_globals(false),
+        RuntimeOptions::allow_all().with_node_globals(false),
         &assert_default_layer("/* explicit false */"),
     )
     .expect("explicit false");
@@ -135,15 +135,15 @@ fn default_runtime_does_not_install_node_globals() {
 
 #[test]
 fn node_globals_installs_identity_and_event_abort_primitives() {
-    run(RuntimeOptions::new().with_node_globals(true), PROBE).expect("node globals");
+    run(RuntimeOptions::allow_all().with_node_globals(true), PROBE).expect("node globals");
 }
 
 #[test]
 fn abort_signal_timeout_does_not_hang_exit() {
     let start = std::time::Instant::now();
     for opts in [
-        RuntimeOptions::new(),
-        RuntimeOptions::new().with_node_globals(true),
+        RuntimeOptions::allow_all(),
+        RuntimeOptions::allow_all().with_node_globals(true),
     ] {
         run(
             opts,
@@ -173,14 +173,15 @@ function hasFlag(flag, args = globalThis.Deno ? globalThis.Deno.args : process.a
 }
 if (typeof hasFlag("no-color") !== "number") throw new Error("hasFlag");
 "#;
-    run(RuntimeOptions::new(), script).expect("default hides Deno");
-    run(RuntimeOptions::new().with_node_globals(true), script).expect("node-globals hides Deno");
+    run(RuntimeOptions::allow_all(), script).expect("default hides Deno");
+    run(RuntimeOptions::allow_all().with_node_globals(true), script)
+        .expect("node-globals hides Deno");
 }
 
 #[test]
 fn node_globals_without_node_compat_is_a_no_op() {
     run(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(false)
             .with_node_globals(true),
         &assert_all_absent("/* compat off */"),
@@ -437,7 +438,7 @@ if (!ssrfBlocked) throw new Error("vael:fetch did not block loopback SSRF");
         base_json = serde_json::to_string(&base).unwrap(),
     );
 
-    let res = run(RuntimeOptions::new(), &script);
+    let res = run(RuntimeOptions::allow_all(), &script);
     shutdown.store(true, Ordering::Release);
     let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
     let _ = server_handle.join();
@@ -678,7 +679,7 @@ if (code !== 1 || Date.now() - wT0 >= 1000) {{
     );
 
     let started = Instant::now();
-    let res = run(RuntimeOptions::new().with_worker_host(true), &script);
+    let res = run(RuntimeOptions::allow_all().with_worker_host(true), &script);
     shutdown.store(true, Ordering::Release);
     let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
     let _ = server_handle.join();

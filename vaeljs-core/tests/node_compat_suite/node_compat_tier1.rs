@@ -11,7 +11,7 @@ fn run(source: &str) -> Result<Option<i32>, vaeljs_core::Error> {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::with_options(RuntimeOptions::new()).expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file)?;
     Ok(runtime.exit_code())
 }

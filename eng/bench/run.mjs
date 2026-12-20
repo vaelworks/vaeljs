@@ -2119,7 +2119,7 @@ async function runOne(workload, runtime, ctx) {
     }
     const outcome = await runChild(
       runtime.path,
-      ["--offline", "--frozen-lockfile", ctx.fixtures.npm.mainPath],
+      ["--allow-all", "--offline", "--frozen-lockfile", ctx.fixtures.npm.mainPath],
       {
         cwd: ctx.fixtures.npm.project,
         env: workloadEnv(workload, runtime, ctx),
@@ -2145,7 +2145,7 @@ async function runOne(workload, runtime, ctx) {
   }
 
   const scriptPath = ctx.scripts[workload.id];
-  const args = runtime.kind === "vael" ? ["--no-config", scriptPath] : [scriptPath];
+  const args = runtime.kind === "vael" ? ["--allow-all", "--no-config", scriptPath] : [scriptPath];
   const outcome = await runChild(runtime.path, args, {
     cwd: join(ctx.workRoot, runtime.id),
     env: workloadEnv(workload, runtime, ctx),

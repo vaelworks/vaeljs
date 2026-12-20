@@ -41,7 +41,7 @@ export { bump };
 "#,
     )
     .unwrap();
-    let mut runtime = Runtime::new().unwrap();
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
     let loaded = runtime.load_file(entry).unwrap();
     let HostValue::String(trace) = runtime.call_export(&loaded, "trace", vec![]).unwrap() else {
         panic!("trace must be a string");
@@ -86,7 +86,7 @@ fn diamond_tla_propagates_rejections_without_running_ancestors() {
             "import './left.js'; import './right.js'; globalThis.entry = true;",
         )
         .unwrap();
-        let mut runtime = Runtime::new().unwrap();
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
         let error = runtime.load_file(entry).unwrap_err();
         assert!(
             matches!(&error, Error::Module { message, .. } if message.contains(expected)),
@@ -154,7 +154,7 @@ export function readTrace() { return globalThis.trace.join(", "); }
         fs::write(dir.path().join(file), source).unwrap();
     }
     let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_interrupt_budget(32)).unwrap();
+        Runtime::with_options(RuntimeOptions::allow_all().with_interrupt_budget(32)).unwrap();
     let loaded = runtime.load_file(dir.path().join("entry.js")).unwrap();
     let HostValue::String(trace) = runtime.call_export(&loaded, "readTrace", vec![]).unwrap()
     else {
@@ -179,7 +179,7 @@ fn run_graph_with_tokio(entry: &std::path::Path) -> Result<(), Error> {
         .enable_time()
         .build()
         .unwrap();
-    let options = RuntimeOptions::new().with_tokio_handle(driver.handle().clone());
+    let options = RuntimeOptions::allow_all().with_tokio_handle(driver.handle().clone());
     let mut runtime = Runtime::with_options(options).unwrap();
     driver.block_on(async {
         tokio::time::timeout(
@@ -194,7 +194,7 @@ fn run_graph_with_tokio(entry: &std::path::Path) -> Result<(), Error> {
 fn assert_graph_runs(modules: &[(&str, &str)]) {
     let dir = write_graph(modules);
     let entry = dir.path().join("entry.js");
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&entry)
         .expect("synchronous module evaluation");
@@ -340,7 +340,7 @@ const MUTUALLY_WAITING_GRAPH: &[(&str, &str)] = &[
 #[test]
 fn sync_mutually_waiting_module_promises_report_no_driver() {
     let dir = write_graph(MUTUALLY_WAITING_GRAPH);
-    let error = Runtime::new()
+    let error = Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(dir.path().join("entry.js"))
         .unwrap_err();
@@ -382,7 +382,7 @@ if (order.join() !== "leaf,resumed,left,right") throw Error(order.join());
     ] {
         fs::write(dir.path().join(file), source).unwrap();
     }
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(dir.path().join("entry.js"))
         .unwrap();
@@ -402,7 +402,7 @@ fn session_quarantines_aborted_module_evaluation() {
         ),
     ] {
         let mut runtime =
-            Runtime::with_options(RuntimeOptions::default().with_interrupt_budget(32)).unwrap();
+            Runtime::with_options(RuntimeOptions::allow_all().with_interrupt_budget(32)).unwrap();
         let loaded = runtime
             .load_source("ready.js", "export function value() { return 42; }")
             .unwrap();
@@ -423,7 +423,7 @@ fn session_quarantines_aborted_module_evaluation() {
 fn session_quarantines_oom_before_and_after_await() {
     for prefix in ["", "await 0;"] {
         let mut runtime =
-            Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+            Runtime::with_options(RuntimeOptions::allow_all().with_memory_limit(8 * 1024 * 1024))
                 .unwrap();
         let loaded = runtime
             .load_source("ready.js", "export function value() { return 42; }")
@@ -491,7 +491,7 @@ export function read() { return value; }
             })
             .with_esm_wrapper("export { record } from 'vael-host-native:test:observer';");
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_host_module(observer)
                 .with_memory_limit(8 * 1024 * 1024)
                 .with_interrupt_budget(32),
@@ -572,7 +572,7 @@ fn interrupt_in_suspended_cycle_quarantines_session_and_fresh_runtime_recovers()
 #[test]
 fn async_session_drains_microtasks_and_quarantines_exhausted_job_budget() {
     use std::task::{Context, Poll, Waker};
-    let mut runtime = Runtime::new().unwrap();
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
     let mut cx = Context::from_waker(Waker::noop());
     let result = std::pin::pin!(runtime.load_source_async(
         "rejection.js",
@@ -623,7 +623,7 @@ export async function finish() {
 "#,
     )
     .unwrap();
-    let mut runtime = Runtime::with_options(RuntimeOptions::default()).unwrap();
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
     let loaded = runtime.load_file(entry).unwrap();
     assert!(matches!(
         runtime.call_export(&loaded, "finish", vec![]).unwrap(),
@@ -638,7 +638,7 @@ export async function finish() {
 ))]
 #[test]
 fn single_shot_drains_unawaited_refed_timer() {
-    let mut runtime = Runtime::new().unwrap();
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
     let error = runtime
         .run_source(
             "single-shot.js",
@@ -668,9 +668,10 @@ fn dropping_a_pending_async_load_consumes_the_session() {
         .enable_time()
         .build()
         .unwrap();
-    let mut runtime =
-        Runtime::with_options(RuntimeOptions::new().with_tokio_handle(driver.handle().clone()))
-            .unwrap();
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::allow_all().with_tokio_handle(driver.handle().clone()),
+    )
+    .unwrap();
     driver.block_on(async {
         {
             let mut load = std::pin::pin!(runtime.load_source_async(

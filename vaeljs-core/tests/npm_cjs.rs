@@ -151,7 +151,7 @@ fn lock_one(project: &Path, name: &str, version: &str, sri: &str, tree: &str) {
 
 fn run(project: &Path, cache: &Path, script: &str) -> Result<(), String> {
     let main = write_file(project, "main.mjs", script);
-    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache))
+    Runtime::with_options(RuntimeOptions::allow_all().with_npm_cache_dir(cache))
         .unwrap()
         .run_file(&main)
         .map_err(|err| err.to_string())
@@ -161,7 +161,7 @@ fn run(project: &Path, cache: &Path, script: &str) -> Result<(), String> {
 fn user_js_is_not_wrapped_and_cjs_extension_is_rejected() {
     let project = tempfile::tempdir().unwrap();
     let js = write_file(project.path(), "app.js", "module.exports = 1;\n");
-    let err = Runtime::new()
+    let err = Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&js)
         .expect_err("user js stays ESM");
@@ -171,7 +171,7 @@ fn user_js_is_not_wrapped_and_cjs_extension_is_rejected() {
         "{msg}"
     );
     let cjs = write_file(project.path(), "old.cjs", "module.exports = 1;\n");
-    let err = Runtime::new()
+    let err = Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&cjs)
         .expect_err("user cjs rejected");
@@ -426,7 +426,7 @@ fn no_npm_cjs_restores_the_old_error() {
         "import x from \"npm:cjs-off@1.0.0\";\n",
     );
     let err = Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(cache.path())
             .with_npm_cjs(false),
     )
@@ -636,14 +636,14 @@ if (helper.ok !== true) throw new Error("local createRequire");
         "module.exports = { ok: true };\n",
     );
 
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(root.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(root.path()))
         .unwrap()
         .run_cjs_file(&root.path().join("dist/index.js"))
         .expect("local cjs");
 
     let esm = root.path().join("esm.mjs");
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_local_cjs_root(root.path())
             .with_bare_node_specifiers(true),
     )
@@ -651,7 +651,7 @@ if (helper.ok !== true) throw new Error("local createRequire");
     .run_file(&esm)
     .expect("esm plus createRequire");
 
-    let rejected = Runtime::with_options(RuntimeOptions::new())
+    let rejected = Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&esm)
         .expect_err("defaults reject bare and createRequire");
@@ -681,7 +681,7 @@ try {
 }
 "#,
     );
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&main)
         .expect("user createRequire throws ERR_UNSUPPORTED");
@@ -695,7 +695,7 @@ async fn run_cjs_file_async_inside_tokio() {
         "main.js",
         "if (module.exports) module.exports.ok = true;\n",
     );
-    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(root.path()))
+    Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(root.path()))
         .unwrap()
         .run_cjs_file_async(&root.path().join("main.js"))
         .await
@@ -777,7 +777,7 @@ fn symlinked_package_json_outside_local_root_is_rejected() {
         root.path().join("pkg/package.json"),
     )
     .unwrap();
-    let err = Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(root.path()))
+    let err = Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(root.path()))
         .unwrap()
         .run_cjs_file(&root.path().join("pkg/main.js"))
         .expect_err("symlinked package.json");
@@ -970,7 +970,7 @@ try {{
     );
     let main = write_file(root.path(), "main.mjs", &script);
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(cache.path())
             .with_local_cjs_root(root.path()),
     )
@@ -1722,15 +1722,15 @@ for (const key of ["Deno", "__bootstrap"]) {
 }
 "#;
     let main = write_file(project.path(), "main.mjs", script);
-    Runtime::with_options(RuntimeOptions::new())
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&main)
         .expect("default mode");
-    Runtime::with_options(RuntimeOptions::new().with_npm_cjs(false))
+    Runtime::with_options(RuntimeOptions::allow_all().with_npm_cjs(false))
         .unwrap()
         .run_file(&main)
         .expect("npm_cjs(false) mode");
-    Runtime::with_options(RuntimeOptions::new().with_node_compat(false))
+    Runtime::with_options(RuntimeOptions::allow_all().with_node_compat(false))
         .unwrap()
         .run_file(&main)
         .expect("node_compat(false) mode");
@@ -1749,7 +1749,7 @@ if (typeof globalThis.__vaelTestSupport !== "undefined" || "__vaelTestSupport" i
 }
 "#,
     );
-    Runtime::with_options(RuntimeOptions::new())
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&main)
         .expect("no test support global");
@@ -1882,7 +1882,7 @@ if (!esmRes.startsWith("rejected:") || esmRes.includes("vael.lock")) {
 "#,
     );
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(cache.path())
             .with_remote(RemoteOptions::new().without_cache()),
     )
@@ -1954,7 +1954,7 @@ for (const key of ["esmVael", "esmCustom", "evalCustom", "cjsCustom"]) {
         .allow_override_builtin(true)
         .with_sync_fn("lookup", |_ctx, _args| Ok(HostValue::Undefined));
     Runtime::with_options(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_npm_cache_dir(cache.path())
             .with_host_module(cron_override)
             .with_host_module(custom_override),

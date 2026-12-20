@@ -6,7 +6,7 @@
 
 use std::fs;
 
-use vaeljs_core::{Runtime, test_support};
+use vaeljs_core::{Runtime, RuntimeOptions, test_support};
 
 /// Mirrors `vaeljs_builtins::strings::WINDOW_UNITS`.
 const WINDOW_UNITS: usize = 1024;
@@ -31,7 +31,7 @@ if (result !== -1) throw new Error(`unexpected result: ${{result}}`);
     )
     .expect("write source");
 
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     test_support::reset_strings_text_reads();
     runtime.run_file(&file).expect("module assertions");
     let (units, windows) = test_support::strings_text_reads();
@@ -94,7 +94,7 @@ if (result !== -1) throw new Error(`unexpected result: ${result}`);
 "#,
     )
     .expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     test_support::reset_strings_text_reads();
     runtime.run_file(&file).expect("rope search");
     let (units, windows) = test_support::strings_text_reads();

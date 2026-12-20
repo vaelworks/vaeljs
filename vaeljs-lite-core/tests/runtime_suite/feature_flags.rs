@@ -25,7 +25,7 @@ fn stdio_absent_when_disabled() {
 }
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_source("memory.js", source)
 }
 
@@ -52,7 +52,7 @@ fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
             if (name in globalThis) throw new Error(`${name} present in a text-only build`);
         }"#
     };
-    run_web_platform_probe(RuntimeOptions::new().with_node_compat(false), check);
+    run_web_platform_probe(RuntimeOptions::allow_all().with_node_compat(false), check);
 }
 
 #[cfg(all(
@@ -63,7 +63,7 @@ fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
 #[test]
 fn native_web_platform_without_node() {
     run_web_platform_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(false)
             .with_node_globals(false),
         "await run('N');",
@@ -78,7 +78,7 @@ fn native_web_platform_without_node() {
 #[test]
 fn native_web_platform_with_node_modules_only() {
     run_web_platform_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(true)
             .with_node_globals(false),
         "await run('C');",
@@ -93,7 +93,7 @@ fn native_web_platform_with_node_modules_only() {
 #[test]
 fn native_web_platform_with_node_globals() {
     run_web_platform_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(true)
             .with_node_globals(true),
         "await run('G');",
@@ -104,7 +104,7 @@ fn native_web_platform_with_node_globals() {
 #[test]
 fn native_web_platform_text_decode_byte_limit() {
     run_web_platform_probe(
-        RuntimeOptions::new().with_node_compat(false),
+        RuntimeOptions::allow_all().with_node_compat(false),
         "await testTextDecodeByteLimit();",
     );
 }
@@ -113,7 +113,7 @@ fn native_web_platform_text_decode_byte_limit() {
 #[test]
 fn native_web_platform_aes_unwrap_ignores_inherited_setters() {
     run_web_platform_probe(
-        RuntimeOptions::new()
+        RuntimeOptions::allow_all()
             .with_node_compat(true)
             .with_node_globals(false),
         "await testAesUnwrapHostResult();",
@@ -1268,7 +1268,7 @@ if (typeof globalThis.fetch !== "function") {
 #[test]
 #[cfg(not(feature = "vael-test"))]
 fn run_tests_returns_error_when_test_feature_is_disabled() {
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     let error = runtime
         .run_tests()
         .expect_err("run_tests must fail when vael-test is disabled");
@@ -1456,15 +1456,16 @@ if (bareImported) throw new Error("bare \"fs\" was importable");
 "#)
     .expect("lite node-compat feature enabled");
 
-    let mut disabled =
-        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_node_compat(false))
-            .expect("runtime with node_compat disabled");
+    let mut disabled = Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::allow_all().with_node_compat(false),
+    )
+    .expect("runtime with node_compat disabled");
     let err = disabled
         .run_source("disabled.js", "import 'node:path';\n")
         .expect_err("node:path must fail when node_compat is disabled");
     assert!(err.to_string().contains("node:"), "{err}");
 
-    let mut exit_rt = Runtime::new().expect("runtime");
+    let mut exit_rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     exit_rt
         .run_source(
             "exit.js",
@@ -1473,7 +1474,7 @@ if (bareImported) throw new Error("bare \"fs\" was importable");
         .expect("process.exit terminates cleanly");
     assert_eq!(exit_rt.exit_code(), Some(19));
 
-    let mut code_rt = Runtime::new().expect("runtime");
+    let mut code_rt = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     code_rt
         .run_source(
             "exit_code.js",
@@ -2308,7 +2309,7 @@ fn freebsd_abort_signal_brand_hook_without_vael_fs() {
 #[test]
 fn blocked_log_file_or_fs_blocks_file_provider_even_via_vael_log() {
     for blocked in ["vael:log/file", "vael:fs"] {
-        let options = RuntimeOptions::new().with_blocked_builtins(vec![blocked.to_owned()]);
+        let options = RuntimeOptions::allow_all().with_blocked_builtins(vec![blocked.to_owned()]);
         let mut runtime = Runtime::with_options(options).expect("runtime");
         runtime
             .run_source(

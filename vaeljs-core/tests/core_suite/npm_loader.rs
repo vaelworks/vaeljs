@@ -149,7 +149,7 @@ if (dyn.fmt("ok") !== "OK") throw new Error("dynamic npm: failed");
 "#,
         );
 
-        let opts = RuntimeOptions::new().with_npm_cache_dir(cache.path());
+        let opts = RuntimeOptions::allow_all().with_npm_cache_dir(cache.path());
         Runtime::with_options(opts)
             .unwrap()
             .run_file(&main)
@@ -265,7 +265,7 @@ if (localVal !== 42) throw new Error("local #import failed");
 "##,
         );
 
-        let opts = RuntimeOptions::new()
+        let opts = RuntimeOptions::allow_all()
             .with_frozen_lockfile(true)
             .with_offline(true)
             .with_npm_cache_dir(cache.path());
@@ -340,7 +340,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
 "#,
         );
 
-        let opts = RuntimeOptions::new()
+        let opts = RuntimeOptions::allow_all()
             .with_frozen_lockfile(true)
             .with_offline(true)
             .with_npm_cache_dir(cache.path());
@@ -401,7 +401,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
 
         // Matching entry succeeds.
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_frozen_lockfile(true)
                 .with_offline(true)
                 .with_npm_cache_dir(cache.path()),
@@ -413,7 +413,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
         // Missing entry fails closed.
         let missing = write_file(project.path(), "missing.js", r#"import "extra-pkg";"#);
         let err = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_frozen_lockfile(true)
                 .with_offline(true)
                 .with_npm_cache_dir(cache.path()),
@@ -433,7 +433,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
         tampered.write_atomic(&lock_path).unwrap();
 
         let err_tamper = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_frozen_lockfile(true)
                 .with_offline(true)
                 .with_npm_cache_dir(cache.path()),
@@ -514,7 +514,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
             "main.js",
             r#"import { safe } from "npm:evil-scripts@^1.0.0"; if (safe !== "ok") throw new Error("bad");"#,
         );
-        Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache.path()))
+        Runtime::with_options(RuntimeOptions::allow_all().with_npm_cache_dir(cache.path()))
             .unwrap()
             .run_file(&main)
             .expect("package with ignored lifecycle scripts runs");
@@ -529,7 +529,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
             r#"import x from "npm:cjs-only@^1.0.0"; console.log(x);"#,
         );
         let err = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_npm_cache_dir(cache.path())
                 .with_npm_cjs(false),
         )
@@ -577,7 +577,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
             r#"import "npm:greeter@^1.0.0";"#,
         );
         let err = Runtime::with_options(
-            RuntimeOptions::new().with_npm(
+            RuntimeOptions::allow_all().with_npm(
                 NpmOptions::new()
                     .with_enabled(false)
                     .with_cache_dir(cache.path()),
@@ -589,7 +589,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
         assert!(err.to_string().contains("disabled"), "{err}");
 
         let main_bare = write_file(project.path(), "main_bare.js", r#"import "greeter";"#);
-        let err_bare = Runtime::with_options(RuntimeOptions::new().without_npm())
+        let err_bare = Runtime::with_options(RuntimeOptions::allow_all().without_npm())
             .unwrap()
             .run_file(&main_bare)
             .expect_err("without_npm must not consult package.json");
@@ -680,7 +680,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
                 &format!("import {{ x }} from 'npm:{name}@^1.0.0'; console.log(x);"),
             );
             let err = Runtime::with_options(
-                RuntimeOptions::new()
+                RuntimeOptions::allow_all()
                     .with_frozen_lockfile(true)
                     .with_offline(true)
                     .with_npm_cache_dir(cache.path()),
@@ -736,7 +736,7 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
             r#"import { ok } from "npm:tamper-pkg@^1.0.0"; console.log(ok);"#,
         );
         let err = Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_frozen_lockfile(true)
                 .with_offline(true)
                 .with_npm_cache_dir(cache.path()),
@@ -777,7 +777,7 @@ if (a !== 99 || b !== 99) throw new Error("local #imports/self-ref failed");
         );
         // Point cache dir at a nonexistent/unwritable-never-used path; local-only
         // `#imports` and self-reference must never touch CasStore.
-        let opts = RuntimeOptions::new()
+        let opts = RuntimeOptions::allow_all()
             .with_npm_cache_dir(project.path().join("nonexistent-cas"))
             .with_offline(true);
         Runtime::with_options(opts)
@@ -940,8 +940,8 @@ if (greet("neo") !== "hello neo" || fmt("x") !== "hello x") throw new Error("bad
 "#,
         );
 
-        let opts =
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
+        let opts = RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
         Runtime::with_options_and_transport(opts, server.transport())
             .unwrap()
             .run_file(&main)
@@ -963,7 +963,7 @@ if (greet("neo") !== "hello neo" || fmt("x") !== "hello x") throw new Error("bad
 
         // Second run: frozen + offline, zero network requests.
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_frozen_lockfile(true)
                 .with_offline(true)
                 .with_npm_cache_dir(cache.path()),
@@ -1027,8 +1027,8 @@ if (plugTag !== "plug+host-1") throw new Error("sibling peer failed");
 "#,
         );
 
-        let opts =
-            RuntimeOptions::new().with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
+        let opts = RuntimeOptions::allow_all()
+            .with_remote(RemoteOptions::new().with_cache_dir(cache.path()));
         Runtime::with_options_and_transport(opts, server.transport())
             .unwrap()
             .run_file(&main)
@@ -1043,7 +1043,7 @@ if (plugTag !== "plug+host-1") throw new Error("sibling peer failed");
 
         // Frozen offline run succeeds without network and without `unused-pkg`.
         Runtime::with_options(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_frozen_lockfile(true)
                 .with_offline(true)
                 .with_npm_cache_dir(cache.path()),
@@ -1167,7 +1167,7 @@ if (secretMessage("v8") !== "private:v8") throw new Error("unexpected result");
 
         // Default no-remote mode must NEVER hit network even with .npmrc present.
         let no_remote_err = Runtime::with_options(
-            RuntimeOptions::new().with_npm(
+            RuntimeOptions::allow_all().with_npm(
                 NpmOptions::new()
                     .with_cache_dir(cache.path())
                     .with_npmrc_home_dir(home.path()),
@@ -1182,7 +1182,7 @@ if (secretMessage("v8") !== "private:v8") throw new Error("unexpected result");
         );
 
         // Live remote run with mock transport routes @private/pkg to custom HTTPS registry with Bearer auth from ~/.npmrc.
-        let opts = RuntimeOptions::new()
+        let opts = RuntimeOptions::allow_all()
             .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
             .with_npm(NpmOptions::new().with_npmrc_home_dir(home.path()));
         Runtime::with_options_and_auth_transport(opts, auth_transport.clone())
@@ -1212,7 +1212,7 @@ if (secretMessage("v8") !== "private:v8") throw new Error("unexpected result");
         // --offline --frozen-lockfile succeeds with zero network requests even with .npmrc present.
         let count_before = seen.lock().unwrap().len();
         Runtime::with_options_and_auth_transport(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
                 .with_npm(
                     NpmOptions::new()
@@ -1247,7 +1247,7 @@ if (secretMessage("v8") !== "private:v8") throw new Error("unexpected result");
 
         let hits = Arc::new(Mutex::new(Vec::<String>::new()));
         let hits_ref = Arc::clone(&hits);
-        let opts = RuntimeOptions::new()
+        let opts = RuntimeOptions::allow_all()
             .with_remote(RemoteOptions::new().with_cache_dir(cache.path()))
             .with_npm(NpmOptions::new().with_npmrc_home_dir(home.path()));
         let err = Runtime::with_options_and_auth_transport(
@@ -1291,7 +1291,7 @@ fn compile_time_disabled_npm_feature_rejects_npm_and_package_json() {
         "main_npm.js",
         r#"import "npm:greeter@^1.0.0";"#,
     );
-    let err = Runtime::new()
+    let err = Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&main_npm)
         .expect_err("compile-time disabled npm feature must reject npm:");
@@ -1301,7 +1301,7 @@ fn compile_time_disabled_npm_feature_rejects_npm_and_package_json() {
     );
 
     let main_bare = write_file(project.path(), "main_bare.js", r#"import "greeter";"#);
-    let err_bare = Runtime::new()
+    let err_bare = Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_file(&main_bare)
         .expect_err("compile-time disabled npm feature must not consult package.json");

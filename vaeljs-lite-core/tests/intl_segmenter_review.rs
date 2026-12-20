@@ -1,8 +1,8 @@
 #![cfg(feature = "intl-segmenter")]
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn check(source: &str) {
-    Runtime::new()
+    Runtime::with_options(RuntimeOptions::allow_all())
         .unwrap()
         .run_source("segmenter-review.js", source)
         .unwrap();

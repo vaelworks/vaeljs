@@ -3,13 +3,13 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -1249,7 +1249,7 @@ void mem.query("SELECT * FROM t");
             ),
         )
         .expect("write clean drop script");
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         runtime.run_file(&file).expect("clean exit run");
         drop(runtime);
     }
@@ -1288,7 +1288,7 @@ throw new Error("intentional error exit with open vael:db resources");
             ),
         )
         .expect("write error drop script");
-        let mut runtime = Runtime::new().expect("runtime");
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
         let err = runtime
             .run_file(&file)
             .expect_err("expected uncaught JS error");
@@ -2544,7 +2544,7 @@ await new Promise((resolve) => setTimeout(resolve, 500));
     // that STAYS ALIVE for the whole verification below.
     let first_file = dir.path().join("abort_sync_first.js");
     fs::write(&first_file, &first).expect("write first source");
-    let mut first_runtime = Runtime::new().expect("runtime");
+    let mut first_runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     first_runtime
         .run_file(&first_file)
         .expect("non-configurable ctor after BEGIN sync-aborts tx (live first runtime)");
@@ -2655,7 +2655,7 @@ await db.close();
     .replace("__DB_PATH_JSON__", &db_path_json);
     let second_file = dir.path().join("abort_sync_second.js");
     fs::write(&second_file, &second).expect("write second source");
-    let mut second_runtime = Runtime::new().expect("runtime");
+    let mut second_runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     second_runtime
         .run_file(&second_file)
         .expect("sync-aborted tx rolled back and lock released while first runtime alive");

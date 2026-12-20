@@ -4,7 +4,7 @@ use std::fs;
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 use std::process::Command;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 const BEGIN_MARKER: &str = "<<VAEL_ANSI_FMT_BEGIN>>";
@@ -15,7 +15,7 @@ fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(&file, source).expect("write source");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("module assertions");
 }
 
@@ -32,7 +32,7 @@ fn child_runner() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("child.js");
     fs::write(&file, script).expect("write child script");
-    let mut runtime = Runtime::new().expect("runtime");
+    let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).expect("runtime");
     runtime.run_file(&file).expect("child script failed");
 }
 

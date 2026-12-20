@@ -618,6 +618,38 @@ impl PermissionPolicy {
         Ok(self)
     }
 
+    /// Unions one layer's grants into every layer of this policy.
+    ///
+    /// Policy evaluation requires every layer to allow and no layer to deny,
+    /// so unioning `layer` into only the local layer would still be vetoed
+    /// by a ceiling that does not grant it. Distributing the union over
+    /// every layer computes `(A ∩ B) ∪ layer == (A ∪ layer) ∩ (B ∪ layer)`:
+    /// effects the layer grants become allowed unless some layer denies
+    /// them, so an explicit deny in any original layer (or in `layer`
+    /// itself) still always wins. The CLI launcher uses this to compose
+    /// its baseline (`sys:stdio` plus entry-file `fs:read`) underneath
+    /// scoped CLI/env/manifest grants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionError::InvalidTarget`] when `layer` contains a
+    /// host path selector whose flavor does not match this policy's
+    /// platform, or [`PermissionError::LimitExceeded`] on bound overflow.
+    pub fn union_allow_layer(self, layer: &PermissionLayer) -> Result<Self, PermissionError> {
+        layer.validate_for_platform(self.platform)?;
+        let mut layers: Vec<PermissionLayer> = Vec::with_capacity(self.ceiling_count() + 1);
+        for existing in self.layers() {
+            layers.push(existing.union_with(layer)?);
+        }
+        // `layers()` always yields at least the local layer.
+        let local = layers.pop().expect("local layer present");
+        Ok(Self {
+            ceilings: layers,
+            local,
+            platform: self.platform,
+        })
+    }
+
     /// Intersects two policies, freezing both inputs as immutable ceilings and
     /// starting a fresh unrestricted identity local layer.
     ///
@@ -1557,10 +1589,11 @@ impl PermissionEngine {
         Self::new(PermissionPolicy::deny_all())
     }
 
-    /// Creates the sealed unrestricted `allow_all` engine (the default).
+    /// Creates the default engine: the closed `deny_all` policy, matching
+    /// [`PermissionPolicy::default`].
     #[must_use]
     pub fn default_engine() -> Self {
-        Self::allow_all()
+        Self::deny_all()
     }
 
     /// Alias for [`Self::new`], validating selector flavors against the policy
@@ -2504,9 +2537,11 @@ impl PermissionEngine {
 }
 
 impl Default for PermissionEngine {
-    /// The default engine is the sealed unrestricted `allow_all` fast path.
+    /// The default engine is the closed `deny_all` policy, matching
+    /// [`PermissionPolicy::default`], `Runtime::new()`, and
+    /// `RuntimeOptions::default()` (deny-by-default).
     fn default() -> Self {
-        Self::allow_all()
+        Self::deny_all()
     }
 }
 
@@ -2543,8 +2578,14 @@ mod activation_lock_tests {
         let first_guard = engine.lock_policy_vm_activation();
 
         let (acquired_tx, acquired_rx) = mpsc::channel::<()>();
+        let (attempting_tx, attempting_rx) = mpsc::channel::<()>();
         let waiter_engine = engine.clone();
         let waiter = std::thread::spawn(move || {
+            // Signal immediately before contending for the lock so the
+            // main thread can synchronize without any sleep/timer: the
+            // waiter cannot acquire (and thus cannot send `acquired`)
+            // until the first activator releases its guard.
+            let _ = attempting_tx.send(());
             let guard = waiter_engine.lock_policy_vm_activation();
             let _ = acquired_tx.send(());
             // Simulate the waiter attaching its own source once the first
@@ -2567,13 +2608,16 @@ mod activation_lock_tests {
             drop(guard);
         });
 
-        // While the first activator holds the guard, the waiter must not
-        // acquire it (and thus cannot spawn/execute any policy source).
+        // Deterministic handshake (no sleep): wait until the waiter is
+        // about to contend for the lock, then prove it has not acquired
+        // it. The waiter can only send `acquired` after `lock...` returns,
+        // which requires this thread to release `first_guard` first, so
+        // Windows timer granularity/scheduling cannot race the assertion.
+        attempting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter must reach the activation lock attempt");
         assert!(
-            matches!(
-                acquired_rx.recv_timeout(Duration::from_millis(250)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
+            matches!(acquired_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "concurrent activation acquired the activation lock while held"
         );
         assert!(!engine.policy_vm_attached());
@@ -2606,8 +2650,12 @@ mod activation_lock_tests {
         let guard = engine.lock_policy_vm_activation();
 
         let (done_tx, done_rx) = mpsc::channel::<bool>();
+        let (attempting_tx, attempting_rx) = mpsc::channel::<()>();
         let direct_engine = engine.clone();
         let direct = std::thread::spawn(move || {
+            // Signal immediately before the blocking direct attach (see
+            // the handshake rationale in the test above).
+            let _ = attempting_tx.send(());
             let hook: Arc<dyn PermissionHook> =
                 Arc::new(|_: &PermissionEvent| PermissionDecision::Allow);
             let observer: Arc<dyn PermissionObserver> =
@@ -2624,11 +2672,11 @@ mod activation_lock_tests {
             let _ = done_tx.send(attached);
         });
 
+        attempting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("direct attach thread must reach the attach attempt");
         assert!(
-            matches!(
-                done_rx.recv_timeout(Duration::from_millis(250)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
+            matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "direct attach completed while the activation guard was held"
         );
         assert!(!engine.policy_vm_attached());
