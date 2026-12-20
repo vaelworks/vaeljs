@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let active = ws.member_for_path("main.ts")?.map(|m| m.name());
             ImportResolver::from_workspace(&ws, active)?
         } else {
-            ImportResolver::from_manifest(&found)?
+            ImportResolver::from_manifest(&found)
         };
         options = options.with_import_resolver(resolver);
     }

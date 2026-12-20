@@ -104,6 +104,7 @@ pub(super) fn define_prop<'js>(
     )
 }
 
+#[allow(dead_code)] // unused in builds without the platform_os submodules that call it
 pub(super) fn define_method<'js>(
     object: &Object<'js>,
     name: &str,
@@ -163,6 +164,7 @@ pub(super) fn shield_then_value<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result
     Ok(())
 }
 
+#[allow(dead_code)] // unused in builds without linux/darwin/freebsd (str_map_to_frozen_obj)
 pub(super) fn freeze_obj<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Value<'js>> {
     shield_then_obj(ctx, &obj)?;
     freeze_native(ctx, &obj)?;

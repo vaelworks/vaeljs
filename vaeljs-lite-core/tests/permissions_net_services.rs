@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::io::BufRead;
 #[cfg(any(feature = "vael-s3", feature = "vael-otel"))]
 use std::io::BufReader;
+#[cfg(any(feature = "vael-s3", feature = "vael-ssh", feature = "remote"))]
 use std::io::Read;
 #[cfg(any(feature = "vael-s3", feature = "vael-otel"))]
 use std::io::Write;

@@ -1233,6 +1233,7 @@ impl vaeljs_std::fetch::FetchNetAuthorizer for EngineFetchAuthorizer {
     feature = "vael-s3",
     all(feature = "vael-otel", not(target_arch = "wasm32"))
 ))]
+#[allow(dead_code)] // caller(s) gated narrower than this helper in solo builds
 pub(crate) fn fetch_authorizer_from_state(
     state: &OpState,
     origin: &'static str,
@@ -1249,6 +1250,7 @@ pub(crate) fn fetch_authorizer_from_state(
     feature = "vael-s3",
     all(feature = "vael-otel", not(target_arch = "wasm32"))
 ))]
+#[allow(dead_code)] // caller(s) gated narrower than this helper in solo builds
 pub(crate) fn net_authorizer_from_state(
     state: &OpState,
     origin: &'static str,

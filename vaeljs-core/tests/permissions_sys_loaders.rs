@@ -49,6 +49,7 @@ fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
         .build()
 }
 
+#[allow(dead_code)] // only feature-gated tests call it in no-default builds
 fn run_scoped(source: &str, flags: &[String], base: &Path) {
     let engine = scoped_engine(flags, base);
     let runtime = Runtime::with_options(RuntimeOptions::new().with_permissions(engine));
@@ -73,6 +74,7 @@ fn run_scoped_with_host(source: &str, flags: &[String], base: &Path, module: Hos
 
 /// Env marker distinguishing the isolated child process (see
 /// [`run_isolated_child`]) from a normal test run.
+#[allow(dead_code)] // only isolated-child tests (feature-gated below) read it
 const CHILD_ENV: &str = "VAEL_PERM_P5B_CHILD";
 
 /// Runs the calling test's body in a subprocess when not already the
@@ -80,6 +82,7 @@ const CHILD_ENV: &str = "VAEL_PERM_P5B_CHILD";
 /// must not race sibling tests running in parallel threads. Returns
 /// `true` in the child (caller should run its body), `false` in the
 /// parent after spawning (caller should return immediately).
+#[allow(dead_code)] // only feature-gated isolated tests call it in solo builds
 fn run_isolated_child(test_name: &str, extra_env: &[(&str, &str)]) -> bool {
     if std::env::var_os(CHILD_ENV).is_some() {
         return true;
@@ -101,6 +104,7 @@ fn run_isolated_child(test_name: &str, extra_env: &[(&str, &str)]) -> bool {
     false
 }
 
+#[allow(dead_code)] // only the node-compat-gated local-loaders test calls it
 fn run_scoped_file(entry: &Path, flags: &[String], base: &Path) {
     let engine = scoped_engine(flags, base);
     let runtime = Runtime::with_options(
@@ -126,6 +130,7 @@ async function rejectsCode(fn, code, msg) {
 }
 "#;
 
+#[cfg(feature = "node-compat")]
 #[test]
 fn vm_deny_and_allow() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -155,6 +160,7 @@ assert(fn(20, 22) === 42, "vm compileFunction allowed");
     run_scoped(allow, &["--allow-sys=vm".to_owned()], &root);
 }
 
+#[cfg(feature = "node-compat")]
 #[test]
 fn process_and_os_deny_and_allow() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -258,6 +264,18 @@ assert(typeof os.machine() === "string" && os.machine().length > 0, "machine all
     );
 }
 
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-config",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-trace",
+    feature = "vael-metrics",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
 #[test]
 fn vael_os_deny_and_allow() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -307,6 +325,7 @@ assert(typeof release().kernelVersion === "string" || typeof release().id === "s
     );
 }
 
+#[cfg(feature = "vael-ansi")]
 #[test]
 fn stdio_and_ansi_deny_and_allow() {
     // The child process inherits FORCE_COLOR=3 (no in-process env
@@ -433,7 +452,7 @@ throwsCode(() => m.ping(), "VAEL_PERMISSION_DENIED", "sync op denied after revok
     );
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "node-compat"))]
 #[test]
 fn local_loaders_deny_and_allow() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -511,6 +530,7 @@ if (code !== "ERR_ACCESS_DENIED" && code !== "VAEL_PERMISSION_DENIED") {
 
 /// Umask/cwd mutations mutate process-wide state, so they run only in
 /// the isolated child process (see [`run_isolated_child`]).
+#[cfg(feature = "node-compat")]
 #[test]
 fn process_umask_and_chdir_isolated() {
     if !run_isolated_child("process_umask_and_chdir_isolated", &[]) {
@@ -599,6 +619,7 @@ assert(!("SECRET" in ns), "secret absent from ESM namespace");
 /// Rev #8: `process.argv0` is the original argv0 (not the substituted
 /// script argv), and `process.execArgv` returns the configured values
 /// in checked mode.
+#[cfg(feature = "node-compat")]
 #[test]
 fn process_argv0_and_exec_argv_checked() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -644,6 +665,7 @@ throwsCode(() => process.execArgv, "ERR_ACCESS_DENIED", "execArgv denied");
 
 /// F-18 + F-16: console writes need `sys:stdout`/`sys:stderr` and
 /// `os.availableParallelism()` needs `sys:read@resource:cpu`.
+#[cfg(feature = "node-compat")]
 #[test]
 fn console_and_available_parallelism_gated() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -750,7 +772,7 @@ assert(back.greeting === "hello", "plist roundtrip, got " + JSON.stringify(back)
 /// Non-Windows only: with a control grant the (unavailable) backend
 /// error is distinguishable from a permission denial, while on
 /// Windows the mutation would really run.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "vael-win32"))]
 #[test]
 fn win32_accounts_and_shortcut_classification() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -803,7 +825,7 @@ assert(code !== "VAEL_PERMISSION_DENIED", "control grant passes gate (backend co
 /// Rev #5: `vael:unix/user.umask()` is a read (`sys:read@resource:user`)
 /// while `umask(mask)` mutates process state (`sys:control@resource:umask`).
 /// Runs isolated: umask is process-wide.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "vael-unix"))]
 #[test]
 fn unix_user_umask_read_vs_control_isolated() {
     if !run_isolated_child("unix_user_umask_read_vs_control_isolated", &[]) {
@@ -863,6 +885,7 @@ assert(umask() === orig, "umask restored");
 /// passes the gate (backend errors are distinguishable), a
 /// control-only grant does not authorize them, and mutations
 /// (`startSync`) still need control.
+#[cfg(feature = "vael-os-facades")]
 #[test]
 fn service_is_active_enabled_are_sys_read() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -915,6 +938,7 @@ assert(code === "VAEL_PERMISSION_DENIED", "startSync needs control, got " + code
 /// Rev #5: `wipeSecret(bytes)` is in-memory cleanup and stays
 /// allowed with no keyring grant at all (and after revocation), so
 /// secrets can always be scrubbed.
+#[cfg(feature = "vael-os-facades")]
 #[test]
 fn wipe_secret_allowed_after_keyring_revocation() {
     let dir = tempfile::tempdir().expect("temp dir");

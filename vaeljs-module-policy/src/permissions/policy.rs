@@ -2579,6 +2579,7 @@ mod activation_lock_tests {
 
         let (acquired_tx, acquired_rx) = mpsc::channel::<()>();
         let (attempting_tx, attempting_rx) = mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
         let waiter_engine = engine.clone();
         let waiter = std::thread::spawn(move || {
             // Signal immediately before contending for the lock so the
@@ -2588,6 +2589,10 @@ mod activation_lock_tests {
             let _ = attempting_tx.send(());
             let guard = waiter_engine.lock_policy_vm_activation();
             let _ = acquired_tx.send(());
+            // Hold off attaching until the main thread has verified
+            // the failed first activation left nothing attached, so
+            // that check cannot race this waiter's own attach.
+            let _ = proceed_rx.recv();
             // Simulate the waiter attaching its own source once the first
             // activator has released the guard without attaching (failed
             // init rollback).
@@ -2623,16 +2628,20 @@ mod activation_lock_tests {
         assert!(!engine.policy_vm_attached());
 
         // First activator fails/releases without attaching: the reservation
-        // rolls back cleanly, leaving nothing attached.
+        // rolls back cleanly, leaving nothing attached. The waiter has
+        // acquired the lock by now but is blocked on `proceed_rx` before
+        // attaching, so this assertion is deterministic (the waiter's
+        // later attach is what the final source assertion checks).
         drop(first_guard);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter must acquire the activation lock after rollback");
         assert!(
             !engine.policy_vm_attached(),
             "failed activation must not leave an attachment behind"
         );
+        let _ = proceed_tx.send(());
 
-        acquired_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("waiter must acquire the activation lock after rollback");
         waiter.join().expect("waiter thread panicked");
         assert_eq!(
             engine.attached_policy_vm_source().as_deref(),

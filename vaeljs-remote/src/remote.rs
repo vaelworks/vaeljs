@@ -1126,7 +1126,7 @@ impl RemoteClient {
     /// check is the enforcement point (injected transports are
     /// trusted adapters and never dial by themselves in tests);
     /// production clients created with
-    /// [`Self::new_with_authorizer`] additionally authorize every
+    /// `Self::new_with_authorizer` additionally authorize every
     /// resolved IP in the SSRF-guard resolver.
     #[must_use]
     pub fn with_net_authorizer(mut self, authorizer: Option<Arc<dyn RemoteNetAuthorizer>>) -> Self {
