@@ -730,7 +730,10 @@ if (CHECKED_FS_OK) {
 } else {
   throwsCode(() => createdDb.saveAsSync(ROOT + "/out/saved.kdbx"), "VAEL_PERMISSION_DENIED", "keepass saveAsSync windows fail-closed");
   await rejectsCode(() => createdDb.saveAs(ROOT + "/out/saved.kdbx"), "VAEL_PERMISSION_DENIED", "keepass saveAs windows fail-closed");
-  throwsCode(() => createdDb.saveSync(), "VAEL_PERMISSION_DENIED", "keepass saveSync windows fail-closed");
+  // Unbound in-memory DB: saveSync() reports the missing bound path
+  // (VAEL_KEEPASS_INVALID) before any host-file write is attempted;
+  // the saveAsSync() assertions above cover the host-file denial.
+  throwsCode(() => createdDb.saveSync(), "VAEL_KEEPASS_INVALID", "keepass saveSync unbound windows");
 }
 assert(createdDb.toBytesSync({ password: "pw" }).length > 0, "keepass in-memory toBytesSync remains allowed");
 

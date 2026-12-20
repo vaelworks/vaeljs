@@ -223,7 +223,11 @@ impl FfiRuntime {
                         return self.insert_opened_library(image, library);
                     }
                 };
-                let image = FfiImageKind::Path(canonical.clone());
+                // Capture the normalized (verbatim-stripped) spelling
+                // as the image identity so policy matching sees the
+                // ordinary drive path; the loader still opens the
+                // exact canonical path below.
+                let image = FfiImageKind::Path(strip_windows_verbatim_prefix(&canonical));
                 self.authorize("open", image.clone(), None)?;
                 let library = LibraryRegistry::load_canonical_path(&canonical)?;
                 (image, library)
@@ -825,6 +829,28 @@ fn checkin_arg_storage(mut storage: Vec<ArgStorage>) {
 /// `C:foo`) are never bare sonames.
 fn is_bare_soname(raw: &str) -> bool {
     !raw.is_empty() && !raw.contains('/') && !raw.contains('\\') && !raw.contains(':')
+}
+
+/// Strips a Windows verbatim (`\\?\`) prefix from a canonicalized
+/// path (`\\?\UNC\server\share` becomes `\\server\share`, and
+/// `\\?\C:\...` becomes `C:\...`). Permission selectors and the
+/// canonical-path matcher spell ordinary drive paths, so the FFI
+/// image identity captured at `open` must use the normalized
+/// spelling; the verbatim spelling is rejected as a device/UNC
+/// namespace and would never match a granted `lib:<path>` target.
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    for (verbatim, unc) in [
+        (r"\\?\UNC\", r"\\"),
+        ("//?/UNC/", "//"),
+        (r"\\?\", ""),
+        ("//?/", ""),
+    ] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            return std::path::PathBuf::from(format!("{unc}{rest}"));
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Largest integer exactly representable as a JavaScript `number` (2^53 - 1).

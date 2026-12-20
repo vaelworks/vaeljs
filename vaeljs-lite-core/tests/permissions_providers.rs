@@ -243,7 +243,9 @@ if (!CHECKED_FS_OK) {
   throwsCode(() => archive.listSync(ROOT + "/in/arch.tar"), "VAEL_PERMISSION_DENIED", "archive list windows fail-closed");
   const tmpl = await import("vael:template");
   assert(tmpl.render("Hi {{.n}}", { n: "x" }) === "Hi x", "template pure render windows checked");
-  throwsCode(() => tmpl.render('{{ env "VAEL_PERM_TMPL" }}', {}), "VAEL_PERMISSION_DENIED", "template env windows fail-closed");
+  // vael:template env rendering touches no host FS, so the granted
+  // env read succeeds on Windows checked mode just like on Unix.
+  assert(tmpl.render('{{ env "VAEL_PERM_TMPL" }}', {}) === "tmplval", "template env granted windows checked");
   const sqliteMod = await import("node:sqlite");
   const winMem = new sqliteMod.DatabaseSync(":memory:");
   throwsCode(() => new sqliteMod.DatabaseSync(ROOT + "/out/d.sqlite"), "ERR_ACCESS_DENIED", "node:sqlite file open windows fail-closed");

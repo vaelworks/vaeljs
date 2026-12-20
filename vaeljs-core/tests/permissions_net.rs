@@ -103,53 +103,71 @@ impl CountingServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         hits_c.fetch_add(1, Ordering::Relaxed);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        // Read until the full header block arrives:
-                        // a single read may return partial headers,
-                        // and closing with unread data still queued
-                        // makes Windows send a TCP RST that the
-                        // client sees as a network I/O error.
-                        let mut request = Vec::new();
-                        let mut buf = [0u8; 4096];
-                        loop {
-                            match stream.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    request.extend_from_slice(&buf[..n]);
-                                    if request.windows(4).any(|w| w == b"\r\n\r\n".as_slice())
-                                        || request.windows(2).any(|w| w == b"\n\n".as_slice())
-                                        || request.len() > 64 * 1024
-                                    {
-                                        break;
+                        // Per-connection thread: the bounded drain
+                        // below must never head-of-line block the
+                        // accept loop (a following sequential fetch
+                        // would otherwise stall behind it).
+                        let mode_c = mode.clone();
+                        std::thread::spawn(move || {
+                            // Accepted sockets on Windows inherit the
+                            // listener's non-blocking mode: reads would
+                            // return `WouldBlock` instantly, leaving the
+                            // request unread and the close a TCP RST the
+                            // client sees as a network I/O error. Force
+                            // blocking mode explicitly on every platform.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            // Read until the full header block arrives:
+                            // a single read may return partial headers,
+                            // and closing with unread data still queued
+                            // makes Windows send a TCP RST that the
+                            // client sees as a network I/O error.
+                            let mut request = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        request.extend_from_slice(&buf[..n]);
+                                        if request.windows(4).any(|w| w == b"\r\n\r\n".as_slice())
+                                            || request.windows(2).any(|w| w == b"\n\n".as_slice())
+                                            || request.len() > 64 * 1024
+                                        {
+                                            break;
+                                        }
                                     }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => break,
                                 }
-                                Err(_) => break,
                             }
-                        }
-                        let response = match &mode {
-                            Mode::Status(status) => format!(
-                                "HTTP/1.1 {status} OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
-                            ),
-                            #[cfg(feature = "vael-fetch")]
-                            Mode::Redirect(target) => format!(
-                                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            ),
-                        };
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(std::net::Shutdown::Write);
-                        // Drain until peer EOF (bounded) so the
-                        // close cannot RST away the response on
-                        // Windows when the client sent trailing
-                        // bytes we have not consumed.
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                        loop {
-                            match stream.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(_) => continue,
-                                Err(_) => break,
+                            let response = match &mode_c {
+                                Mode::Status(status) => format!(
+                                    "HTTP/1.1 {status} OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                                ),
+                                #[cfg(feature = "vael-fetch")]
+                                Mode::Redirect(target) => format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                ),
+                            };
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            // Drain until peer EOF (bounded) so the
+                            // close cannot RST away the response on
+                            // Windows when the client sent trailing
+                            // bytes we have not consumed.
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(_) => continue,
+                                    Err(_) => break,
+                                }
                             }
-                        }
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -176,6 +194,7 @@ impl CountingServer {
     }
 }
 
+#[derive(Clone)]
 enum Mode {
     Status(u16),
     #[cfg(feature = "vael-fetch")]

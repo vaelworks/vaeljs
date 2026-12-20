@@ -1887,7 +1887,15 @@ pub(crate) fn check_fs_canonical(
     origin: &str,
     operation: &str,
 ) -> Result<(), PermissionDenied> {
-    let text = canonical_abs.to_string_lossy().into_owned();
+    // Windows `canonicalize` yields `\\?\`-verbatim paths, which
+    // `CanonicalPath::resolve` rejects as device/UNC namespaces.
+    // This path is already canonicalized by the caller (loader /
+    // exec resolution), so strip the prefix and policy-check the
+    // normalized absolute path directly via `check_fs_resolved`
+    // (the engine event), never via the Unix-only checked host-path
+    // resolver that fails closed on Windows for provider opens.
+    let stripped = strip_windows_verbatim_prefix(canonical_abs);
+    let text = stripped.to_string_lossy().into_owned();
     let canonical = match CanonicalPath::resolve(&text, base) {
         Ok(canonical) => canonical.as_str().to_owned(),
         Err(_) => {
@@ -2099,7 +2107,9 @@ pub(crate) fn check_native_load(
     origin: &str,
     operation: &str,
 ) -> Result<(), PermissionDenied> {
-    let text = canonical_abs.to_string_lossy().into_owned();
+    // Strip any Windows verbatim prefix (see `check_fs_canonical`).
+    let stripped = strip_windows_verbatim_prefix(canonical_abs);
+    let text = stripped.to_string_lossy().into_owned();
     let canonical = match CanonicalPath::resolve(&text, base) {
         Ok(canonical) => canonical.as_str().to_owned(),
         Err(_) => {
@@ -2318,7 +2328,14 @@ impl vaeljs_ffi::FfiPermissionAuthorizer for EngineFfiAuthorizer {
                     )
                     .map_err(|denied| denied.verb.name().to_owned())?;
                 }
-                (Image::Library, Some(path.to_string_lossy().into_owned()))
+                (
+                    Image::Library,
+                    Some(
+                        strip_windows_verbatim_prefix(path)
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                )
             }
             vaeljs_ffi::FfiImageKind::Soname(soname) => (Image::Library, Some(soname.clone())),
             vaeljs_ffi::FfiImageKind::SelfImage => (Image::SelfImage, None),

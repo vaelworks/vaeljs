@@ -139,6 +139,13 @@ fn kp_resolve_key_file(
     if perm.fast {
         return keepass::resolve_key_file_once(input).map_err(BindingError::from);
     }
+    // Path-less credentials (password-only / in-memory `keyFile` bytes)
+    // touch no host file: never fail them closed on non-Unix checked
+    // mode, where host-file reads are unmediated. Only an actual
+    // `key_file_path` needs the checked reader below.
+    if input.key_file_path.is_none() {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         if input.key_file.is_none()
