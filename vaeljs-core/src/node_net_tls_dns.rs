@@ -90,6 +90,9 @@ struct NetSocketEntry {
     reader: Arc<AsyncMutex<Option<NetReadHalf>>>,
     writer: Arc<AsyncMutex<Option<NetWriteHalf>>>,
     tcp_ctrl: Option<Arc<StdMutex<TcpSocketCtrl>>>,
+    /// Reusable 64 KiB read scratch (taken briefly around each read);
+    /// avoids a fresh 64 KiB allocation + page faults on every read.
+    read_buf: Arc<StdMutex<Vec<u8>>>,
     addr: SocketAddressInfo,
     cancel: watch::Sender<bool>,
     /// Bumped by a TLS upgrade to cancel only the parked read so the socket
@@ -146,6 +149,8 @@ struct TlsSocketEntry {
     authorized: bool,
     authorization_error: Option<String>,
     cancel: watch::Sender<bool>,
+    /// Reusable 64 KiB read scratch, as on `NetSocketEntry`.
+    read_buf: Arc<StdMutex<Vec<u8>>>,
     _fallback_admission: Option<Arc<OwnedSemaphorePermit>>,
 }
 
@@ -734,15 +739,39 @@ impl<'a> ToV8<'a> for ReadBytesOutcome {
     }
 }
 
+/// Takes the per-socket reusable read scratch out of its holder (brief
+/// lock); `put_read_buf` returns it after the read. Serialized per
+/// socket by the reader-half lock, so contention is negligible.
+fn take_read_buf(holder: &Arc<StdMutex<Vec<u8>>>) -> Vec<u8> {
+    holder.lock().map_or_else(
+        |_| Vec::with_capacity(MAX_READ_CHUNK),
+        |mut g| std::mem::take(&mut *g),
+    )
+}
+
+fn put_read_buf(holder: &Arc<StdMutex<Vec<u8>>>, mut buf: Vec<u8>) {
+    if let Ok(mut g) = holder.lock()
+        && g.capacity() < buf.capacity()
+    {
+        std::mem::swap(&mut *g, &mut buf);
+    }
+}
+
 async fn read_with_cancel<R: AsyncRead + Unpin>(
     reader: &mut R,
     cancel_rx: &mut watch::Receiver<bool>,
     mut transfer_rx: Option<&mut watch::Receiver<u64>>,
+    scratch: &mut Vec<u8>,
 ) -> Result<ReadBytesOutcome, NetOpError> {
-    // Uninitialized spare capacity: the kernel copy overwrites the received
-    // prefix, so the 64 KiB buffer is neither zero-filled nor shrunk per read.
-    let mut buf: Vec<u8> = Vec::with_capacity(MAX_READ_CHUNK);
-    let mut read_buf = tokio::io::ReadBuf::uninit(buf.spare_capacity_mut());
+    // Reused per-socket scratch in uninitialized spare capacity: the
+    // kernel copy overwrites the received prefix, so the 64 KiB buffer
+    // is neither zero-filled nor reallocated/shrunk per read. Only the
+    // filled prefix is copied into the right-sized chunk returned to V8.
+    scratch.clear();
+    if scratch.capacity() < MAX_READ_CHUNK {
+        scratch.reserve(MAX_READ_CHUNK - scratch.capacity());
+    }
+    let mut read_buf = tokio::io::ReadBuf::uninit(scratch.spare_capacity_mut());
     let transfer_generation = transfer_rx.as_ref().map(|rx| *rx.borrow());
     loop {
         if *cancel_rx.borrow() {
@@ -781,7 +810,6 @@ async fn read_with_cancel<R: AsyncRead + Unpin>(
                         // Copy exactly the filled prefix into a right-sized
                         // allocation (no 64 KiB zero-fill, no shrink copy).
                         let chunk = read_buf.filled().to_vec();
-                        let _ = buf;
                         return Ok(ReadBytesOutcome::Chunk(chunk));
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -842,6 +870,7 @@ async fn write_all_stream<W: AsyncWrite + Unpin>(
     writer: &mut W,
     data: &[u8],
     cancel_rx: &mut watch::Receiver<bool>,
+    flush: bool,
 ) -> Result<u32, NetOpError> {
     if *cancel_rx.borrow() {
         return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
@@ -859,7 +888,10 @@ async fn write_all_stream<W: AsyncWrite + Unpin>(
             }
         }
     }
-    {
+    // Raw TCP/Unix `poll_flush` is a no-op that only costs a second
+    // cancel-raced select per write; TLS keeps the flush (it pushes any
+    // buffered records to the wire).
+    if flush {
         let flush = writer.flush();
         tokio::pin!(flush);
         tokio::select! {
@@ -998,8 +1030,10 @@ fn insert_tcp_socket(
     reserved: bool,
     attempted: Vec<String>,
 ) -> Result<u32, NetOpError> {
-    // Match `node:net`: Nagle's algorithm remains enabled unless requested.
-    let _ = stream.set_nodelay(false);
+    // TCP_NODELAY by default (Node/Bun HTTP behaviour); JS only calls
+    // `setNoDelay` when the caller explicitly requests a value, so an
+    // explicit `setNoDelay(false)` still disables it via `tcp_ctrl`.
+    let _ = stream.set_nodelay(true);
     let addr = tcp_socket_addr_info(&stream).with_attempted_addresses(attempted);
     let (r, w) = stream.into_split();
     let (cancel, _) = watch::channel(false);
@@ -1009,12 +1043,13 @@ fn insert_tcp_socket(
         reader: Arc::new(AsyncMutex::new(Some(NetReadHalf::Tcp(r)))),
         writer: Arc::new(AsyncMutex::new(Some(NetWriteHalf::Tcp(w)))),
         tcp_ctrl: Some(Arc::new(StdMutex::new(TcpSocketCtrl {
-            nodelay: false,
+            nodelay: true,
             nodelay_pending: false,
             keepalive: false,
             keepalive_delay_ms: 0,
             keepalive_pending: false,
         }))),
+        read_buf: Arc::new(StdMutex::new(Vec::with_capacity(MAX_READ_CHUNK))),
         addr,
         cancel,
         transfer,
@@ -1717,6 +1752,7 @@ fn insert_unix_stream(
         reader: Arc::new(AsyncMutex::new(Some(NetReadHalf::Unix(r)))),
         writer: Arc::new(AsyncMutex::new(Some(NetWriteHalf::Unix(w)))),
         tcp_ctrl: None,
+        read_buf: Arc::new(StdMutex::new(Vec::with_capacity(MAX_READ_CHUNK))),
         addr: SocketAddressInfo::default(),
         cancel,
         transfer,
@@ -1829,14 +1865,19 @@ pub(crate) async fn op_node_net_socket_read(
     let Some(ref mut half) = *reader_guard else {
         return Ok(ReadBytesOutcome::Eof);
     };
-    match half {
+    let mut scratch = take_read_buf(&entry.read_buf);
+    let result = match half {
         NetReadHalf::Tcp(r) => {
             apply_pending_nodelay(&entry, r.as_ref());
-            read_with_cancel(r, &mut rx, Some(&mut transfer_rx)).await
+            read_with_cancel(r, &mut rx, Some(&mut transfer_rx), &mut scratch).await
         }
         #[cfg(unix)]
-        NetReadHalf::Unix(r) => read_with_cancel(r, &mut rx, Some(&mut transfer_rx)).await,
-    }
+        NetReadHalf::Unix(r) => {
+            read_with_cancel(r, &mut rx, Some(&mut transfer_rx), &mut scratch).await
+        }
+    };
+    put_read_buf(&entry.read_buf, scratch);
+    result
 }
 
 fn drop_net_socket_halves(entry: &NetSocketEntry) {
@@ -1901,10 +1942,10 @@ pub(crate) async fn op_node_net_socket_write(
         match half {
             NetWriteHalf::Tcp(w) => {
                 apply_pending_nodelay(&entry, w.as_ref());
-                write_all_stream(w, &bytes, &mut cancel_rx).await
+                write_all_stream(w, &bytes, &mut cancel_rx, false).await
             }
             #[cfg(unix)]
-            NetWriteHalf::Unix(w) => write_all_stream(w, &bytes, &mut cancel_rx).await,
+            NetWriteHalf::Unix(w) => write_all_stream(w, &bytes, &mut cancel_rx, false).await,
         }
     };
     if result.is_err() && *cancel_rx.borrow() {
@@ -3221,6 +3262,19 @@ pub(crate) fn build_tls_client_config(
     build_tls_client_config_with_outcome(opts, None).map(|(config, _)| config)
 }
 
+/// Nodelay to carry into a TLS socket created by upgrading an existing
+/// TCP socket: the transferred entry's recorded setting wins (an
+/// explicit `setNoDelay(false)` must survive the upgrade, including
+/// while pending replay), falling back to the socket's live option.
+fn preserved_tcp_nodelay(entry: &NetSocketEntry, tcp: &TcpStream) -> bool {
+    entry
+        .tcp_ctrl
+        .as_ref()
+        .and_then(|ctrl| ctrl.lock().ok())
+        .map(|ctrl| ctrl.nodelay)
+        .unwrap_or_else(|| tcp.nodelay().unwrap_or(true))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_tls_stream(
     inner: &Arc<NetInner>,
@@ -3230,12 +3284,17 @@ fn insert_tls_stream(
     server_auth: Option<Arc<ServerAuthContext>>,
     own_cert_der: Option<Vec<u8>>,
     session_store: Option<Arc<rustls::client::ClientSessionMemoryCache>>,
+    // TCP_NODELAY for the new TLS socket: `true` (the default, see
+    // `insert_tcp_socket`) for fresh connections, or the transferred
+    // socket's preserved setting on TLS upgrade.
+    nodelay: bool,
 ) -> Result<u32, NetOpError> {
     let (tcp_ref, conn) = tls_stream.get_ref();
     let addr = tcp_socket_addr_info(tcp_ref);
     let tcp_handle = vaeljs_node_core::net::dup_tcp_handle(tcp_ref)
         .ok()
         .map(Arc::new);
+    let _ = tcp_ref.set_nodelay(nodelay);
     let alpn = conn
         .alpn_protocol()
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -3368,12 +3427,13 @@ fn insert_tls_stream(
         reader: Arc::new(AsyncMutex::new(Some(r))),
         writer: Arc::new(AsyncMutex::new(Some(w))),
         tcp_ctrl: Arc::new(StdMutex::new(TcpSocketCtrl {
-            nodelay: false,
+            nodelay,
             nodelay_pending: false,
             keepalive: false,
             keepalive_delay_ms: 0,
             keepalive_pending: false,
         })),
+        read_buf: Arc::new(StdMutex::new(Vec::with_capacity(MAX_READ_CHUNK))),
         tcp_handle,
         addr,
         alpn,
@@ -3421,6 +3481,7 @@ pub(crate) fn register_accepted_tls_stream(
         server_auth,
         own_cert_der,
         None,
+        true,
     )
 }
 
@@ -3568,6 +3629,7 @@ pub(crate) async fn op_node_tls_connect(
         None,
         None,
         Some(session_store),
+        true,
     )
 }
 
@@ -3595,7 +3657,7 @@ pub(crate) async fn op_node_tls_upgrade(
     let mut config = (*base_config).clone();
     config.resumption = rustls::client::Resumption::store(session_store.clone());
     let config = Arc::new(config);
-    let (r, w, server_name) = {
+    let (r, w, server_name, nodelay) = {
         // Clone the entry out of the table first: the transfer wait below
         // must not hold the std mutex across an await.
         let entry = {
@@ -3686,7 +3748,13 @@ pub(crate) async fn op_node_tls_upgrade(
                 return Err(node_err("ERR_STREAM_DESTROYED", "Base socket is closed"));
             }
         }
-        (reader.take(), writer.take(), server_name)
+        // Preserve the transferred socket's NODELAY setting through the
+        // upgrade (e.g. an explicit `setNoDelay(false)`).
+        let nodelay = match reader.as_ref() {
+            Some(NetReadHalf::Tcp(rh)) => preserved_tcp_nodelay(&entry, rh.as_ref()),
+            _ => true,
+        };
+        (reader.take(), writer.take(), server_name, nodelay)
     };
     let tcp = match (r, w) {
         (Some(NetReadHalf::Tcp(rh)), Some(NetWriteHalf::Tcp(wh))) => rh
@@ -3710,6 +3778,7 @@ pub(crate) async fn op_node_tls_upgrade(
         None,
         None,
         Some(session_store),
+        nodelay,
     )
 }
 
@@ -4119,6 +4188,7 @@ pub(crate) async fn op_node_tls_listen(
                             server_auth_hs.clone(),
                             own_leaf_hs.clone(),
                             None,
+                            true,
                         ) {
                             Ok(tls_id) => TlsAcceptEvent::Stream(QueuedTlsSocket::new(
                                 Arc::clone(&inner_hs),
@@ -4240,7 +4310,10 @@ pub(crate) async fn op_node_tls_read(
     let Some(ref mut half) = *reader_guard else {
         return Ok(ReadBytesOutcome::Eof);
     };
-    read_with_cancel(half, &mut rx, None).await
+    let mut scratch = take_read_buf(&entry.read_buf);
+    let result = read_with_cancel(half, &mut rx, None, &mut scratch).await;
+    put_read_buf(&entry.read_buf, scratch);
+    result
 }
 
 #[op2]
@@ -4281,7 +4354,7 @@ pub(crate) async fn op_node_tls_write(
         let Some(ref mut half) = *writer_guard else {
             return Err(node_err("ERR_STREAM_DESTROYED", "TLS writer is closed"));
         };
-        write_all_stream(half, &bytes, &mut cancel_rx).await
+        write_all_stream(half, &bytes, &mut cancel_rx, true).await
     };
     if result.is_err() && *cancel_rx.borrow() {
         let _ = writer_guard.take();
@@ -5497,12 +5570,13 @@ mod tests {
                 reader: Arc::new(AsyncMutex::new(None)),
                 writer: Arc::new(AsyncMutex::new(None)),
                 tcp_ctrl: Arc::new(StdMutex::new(TcpSocketCtrl {
-                    nodelay: false,
+                    nodelay: true,
                     nodelay_pending: false,
                     keepalive: false,
                     keepalive_delay_ms: 0,
                     keepalive_pending: false,
                 })),
+                read_buf: Arc::new(StdMutex::new(Vec::with_capacity(MAX_READ_CHUNK))),
                 tcp_handle: None,
                 addr: SocketAddressInfo::default(),
                 alpn: None,
@@ -5680,8 +5754,9 @@ mod tests {
         let (mut writer, _reader) = tokio::io::duplex(8);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let data = vec![0x7au8; 1024 * 1024];
-        let task =
-            tokio::spawn(async move { write_all_stream(&mut writer, &data, &mut cancel_rx).await });
+        let task = tokio::spawn(async move {
+            write_all_stream(&mut writer, &data, &mut cancel_rx, true).await
+        });
         tokio::time::sleep(Duration::from_millis(10)).await;
         cancel_tx.send(true).unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(1), task)
@@ -5760,7 +5835,9 @@ mod tests {
         let reader = entry.reader.lock().await;
         let writer = entry.writer.lock().await;
 
-        set_tcp_socket_nodelay(&entry, true);
+        // Default is NODELAY on; requesting `false` while both halves are
+        // locked must stay pending (socket still true) until replayed.
+        set_tcp_socket_nodelay(&entry, false);
         {
             let ctrl = entry.tcp_ctrl.as_ref().unwrap().lock().unwrap();
             assert!(ctrl.nodelay_pending);
@@ -5768,11 +5845,11 @@ mod tests {
         let Some(NetReadHalf::Tcp(r)) = reader.as_ref() else {
             panic!("expected TCP reader");
         };
-        assert!(!r.as_ref().nodelay().unwrap());
+        assert!(r.as_ref().nodelay().unwrap());
 
         drop(writer);
         apply_pending_nodelay(&entry, r.as_ref());
-        assert!(r.as_ref().nodelay().unwrap());
+        assert!(!r.as_ref().nodelay().unwrap());
         {
             let ctrl = entry.tcp_ctrl.as_ref().unwrap().lock().unwrap();
             assert!(!ctrl.nodelay_pending);
@@ -5781,6 +5858,121 @@ mod tests {
         drop(reader);
         drop(peer);
     }
+
+    /// Regression: TLS upgrade of a plain TCP socket must preserve an
+    /// explicit `setNoDelay(false)` instead of forcing NODELAY back on
+    /// when the TLS entry is inserted.
+    #[tokio::test]
+    async fn tls_upgrade_preserves_disabled_nodelay() {
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("test cert");
+        let (server_cfg, _, _) = build_tls_server_config_inner(TlsListenOpts {
+            cert: Some(PemOrArray::Single(cert.cert.pem())),
+            key: Some(cert.signing_key.serialize_pem()),
+            ca: None,
+            passphrase: None,
+            request_cert: None,
+            reject_unauthorized: None,
+            ciphers: None,
+            ipv6_only: None,
+            ticket_keys: None,
+            sni_contexts: None,
+            alpn_protocols: None,
+            min_version: None,
+            max_version: None,
+        })
+        .expect("server config");
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.unwrap()
+        });
+
+        let mut client_opts = TlsConnectOpts::default();
+        client_opts.reject_unauthorized = Some(false);
+        let (client_cfg, client_auth) =
+            build_tls_client_config_with_outcome(&client_opts, None).expect("client config");
+
+        // Plain entry with NODELAY explicitly disabled, as `setNoDelay(false)`
+        // through the JS facade leaves it.
+        let plain = TcpStream::connect(addr).await.unwrap();
+        let plain_inner = Arc::new(NetInner::default());
+        let plain_id = insert_tcp_socket(&plain_inner, plain, false, Vec::new()).unwrap();
+        let entry = plain_inner
+            .sockets
+            .lock()
+            .unwrap()
+            .get(&plain_id)
+            .unwrap()
+            .clone();
+        set_tcp_socket_nodelay(&entry, false);
+        {
+            let reader = entry.reader.lock().await;
+            let Some(NetReadHalf::Tcp(reader_tcp)) = reader.as_ref() else {
+                panic!("expected TCP reader");
+            };
+            assert!(!reader_tcp.as_ref().nodelay().unwrap());
+        }
+
+        // Manual upgrade, mirroring `op_node_tls_upgrade`: capture the
+        // preserved setting from the live entry, withdraw the halves,
+        // reunite, handshake, and insert the TLS entry with it.
+        let mut reader = entry.reader.lock().await;
+        let mut writer = entry.writer.try_lock().unwrap();
+        let preserved = match reader.as_ref() {
+            Some(NetReadHalf::Tcp(rh)) => preserved_tcp_nodelay(&entry, rh.as_ref()),
+            _ => panic!("expected TCP reader"),
+        };
+        assert!(!preserved);
+        plain_inner.sockets.lock().unwrap().remove(&plain_id);
+        let tcp = match (reader.take(), writer.take()) {
+            (Some(NetReadHalf::Tcp(rh)), Some(NetWriteHalf::Tcp(wh))) => rh.reunite(wh).unwrap(),
+            _ => panic!("expected live TCP halves"),
+        };
+        drop((reader, writer));
+
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(client_cfg)
+            .connect(server_name.clone(), tcp)
+            .await
+            .expect("client handshake");
+        let _server_tls = server_task.await.expect("server handshake task");
+
+        let mut auth = (*client_auth).clone();
+        auth.server_name = Some(server_name);
+        let tls_inner = Arc::new(NetInner::default());
+        let tls_id = insert_tls_stream(
+            &tls_inner,
+            TlsStream::Client(tls),
+            None,
+            Some(auth),
+            None,
+            None,
+            None,
+            preserved,
+        )
+        .expect("insert TLS entry");
+        let tls_entry = tls_inner
+            .tls_sockets
+            .lock()
+            .unwrap()
+            .get(&tls_id)
+            .unwrap()
+            .clone();
+        assert!(!tls_entry.tcp_ctrl.lock().unwrap().nodelay);
+        assert!(
+            !tls_entry
+                .tcp_handle
+                .as_ref()
+                .expect("dup'd TCP handle")
+                .nodelay()
+                .unwrap(),
+            "setNoDelay(false) must survive the TLS upgrade"
+        );
+    }
+
     #[test]
     fn cipher_selection_maps_openssl_names_and_rejects_unknown() {
         let provider = provider_with_ciphers(Some(
@@ -5814,7 +6006,14 @@ mod tests {
         let (_cancel_tx, mut cancel_rx) = watch::channel(false);
         let (transfer_tx, mut transfer_rx) = watch::channel(0u64);
         let task = tokio::spawn(async move {
-            read_with_cancel(&mut writer, &mut cancel_rx, Some(&mut transfer_rx)).await
+            let mut scratch = Vec::with_capacity(MAX_READ_CHUNK);
+            read_with_cancel(
+                &mut writer,
+                &mut cancel_rx,
+                Some(&mut transfer_rx),
+                &mut scratch,
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
         transfer_tx.send_modify(|generation| *generation += 1);

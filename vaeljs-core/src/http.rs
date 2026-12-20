@@ -698,7 +698,6 @@ struct IncomingRequest {
 
 struct HttpResponseData {
     status: u16,
-    is_head: bool,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     guard: Option<HttpBudgetGuard>,
@@ -1071,7 +1070,6 @@ fn respond_budget_exhausted<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &mut OpState,
     req_rid: ResourceId,
-    is_head: bool,
 ) -> v8::Local<'s, v8::Value> {
     let Ok(res) = state
         .resource_table
@@ -1089,7 +1087,6 @@ fn respond_budget_exhausted<'s>(
     if let Some(resp_tx) = res.resp_tx.borrow_mut().take() {
         let _ = resp_tx.send(HttpResponseData {
             status: 503,
-            is_head,
             headers: vec![(
                 "content-type".to_owned(),
                 "text/plain; charset=utf-8".to_owned(),
@@ -3389,6 +3386,9 @@ async fn handle_hyper_request(
     let path = req.uri().path().to_owned();
 
     let mut total_header_bytes: usize = 0;
+    // First parseable Content-Length, captured during the scan below so
+    // the body reader does not need a second iteration over `headers`.
+    let mut declared_len: Option<u64> = None;
     let mut headers = Vec::with_capacity(req.headers().len());
     for (name, value) in req.headers() {
         // Raw-byte validation: accept HTAB / VCHAR / obs-text
@@ -3408,8 +3408,17 @@ async fn handle_hyper_request(
                 "invalid header control bytes",
             ));
         }
-        let value_str: String = raw_bytes.iter().map(|&b| b as char).collect();
-        let value_str = value_str.as_str();
+        // Fast path: pure-ASCII values (the overwhelmingly common case)
+        // ARE their Latin-1 decoding, so one memcpy replaces the
+        // per-byte `b as char` collect. Obs-text keeps the exact
+        // byte-to-char Latin-1 mapping.
+        let value_owned: String = if raw_bytes.is_ascii() {
+            // ASCII is always valid UTF-8.
+            String::from_utf8(raw_bytes.to_vec()).unwrap_or_default()
+        } else {
+            raw_bytes.iter().map(|&b| b as char).collect()
+        };
+        let value_str = value_owned.as_str();
         let name_str = name.as_str().to_ascii_lowercase();
         // Account by WIRE bytes: `value_str` is Latin-1 decoded, so each
         // obs-text byte (>= 0x80) inflates to 2 UTF-8 bytes and would
@@ -3423,17 +3432,20 @@ async fn handle_hyper_request(
             ));
         }
         if name_str == "content-length"
-            && let Ok(declared_len) = value_str
+            && let Ok(parsed_len) = value_str
                 .trim_matches(|c| c == ' ' || c == '\t')
                 .parse::<u64>()
         {
-            if declared_len > max_body_bytes as u64 {
+            if declared_len.is_none() {
+                declared_len = Some(parsed_len);
+            }
+            if parsed_len > max_body_bytes as u64 {
                 return Ok(plain_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Payload Too Large",
                 ));
             }
-            if request_budget.try_acquire(declared_len as usize).is_none() {
+            if request_budget.try_acquire(parsed_len as usize).is_none() {
                 return Ok(plain_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Service Unavailable",
@@ -3443,16 +3455,6 @@ async fn handle_hyper_request(
         headers.push((name_str, value_str.to_owned()));
     }
 
-    let declared_len = headers.iter().find_map(|(name, value)| {
-        if name == "content-length" {
-            value
-                .trim_matches(|c| c == ' ' || c == '\t')
-                .parse::<u64>()
-                .ok()
-        } else {
-            None
-        }
-    });
     // The header scan above only probes whether the declared length fits. The
     // reservation that is retained lives in `read_request_body`.
     let collected = match tokio::time::timeout(
@@ -3580,14 +3582,14 @@ fn build_hyper_response(data: HttpResponseData) -> HttpLibResponse<BudgetedBody>
     let Ok(status) = StatusCode::from_u16(data.status) else {
         return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    let headers =
-        sanitize_response_headers(data.headers, data.status, data.body.len(), data.is_head);
+    // User headers were already sanitized once in `op_vael_http_respond`
+    // (and the internal fallbacks carry only static safe headers), so
+    // do not re-sanitize/re-validate here: `HeaderName::from_bytes` /
+    // `HeaderValue::from_str` are themselves the final validation, and
+    // any failure still degrades to the same plain 500.
     let mut resp = HttpLibResponse::new(BudgetedBody::from_bytes(data.body, data.guard));
     *resp.status_mut() = status;
-    for (name, value) in headers {
-        if validate_header_name(&name).is_err() || validate_header_value(&value).is_err() {
-            return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
-        }
+    for (name, value) in data.headers {
         let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
             return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
         };
@@ -3599,19 +3601,15 @@ fn build_hyper_response(data: HttpResponseData) -> HttpLibResponse<BudgetedBody>
     resp
 }
 
-#[op2]
-async fn op_vael_http_next_request(
-    state: Rc<RefCell<OpState>>,
-    #[smi] server_rid: ResourceId,
-) -> f64 {
-    let inner = {
-        let state = state.borrow();
-        let Ok(res) = state.resource_table.get::<HttpServerResource>(server_rid) else {
-            return -1.0;
-        };
-        Arc::clone(&res.inner)
-    };
-
+/// Claims the next incoming request, registers its resource (response
+/// channel + guards only), and returns `(rid, data)`. The merged
+/// `op_vael_http_next_request_data` hands the payload straight to JS;
+/// the legacy rid-only op puts it back into the resource for
+/// `op_vael_http_take_request`.
+async fn claim_next_request(
+    state: &Rc<RefCell<OpState>>,
+    inner: &Arc<ServerInner>,
+) -> Option<(f64, IncomingRequestData)> {
     let mut shutdown_rx = inner.shutdown_rx.clone();
     loop {
         let incoming = {
@@ -3623,9 +3621,7 @@ async fn op_vael_http_next_request(
             }
         };
 
-        let Some(req) = incoming else {
-            return -1.0;
-        };
+        let req = incoming?;
 
         let prev = inner
             .counts
@@ -3638,7 +3634,6 @@ async fn op_vael_http_next_request(
                 .fetch_sub(1, Ordering::Relaxed);
             let _ = req.resp_tx.send(HttpResponseData {
                 status: 503,
-                is_head: req.is_head,
                 headers: vec![(
                     "content-type".to_owned(),
                     "text/plain; charset=utf-8".to_owned(),
@@ -3649,16 +3644,17 @@ async fn op_vael_http_next_request(
             continue;
         }
 
+        let data = IncomingRequestData {
+            method: req.method,
+            url: req.url,
+            path: req.path,
+            remote_addr: req.remote_addr,
+            headers: req.headers,
+            body: req.body,
+        };
         let res = IncomingRequestResource {
             is_head: req.is_head,
-            data: RefCell::new(Some(IncomingRequestData {
-                method: req.method,
-                url: req.url,
-                path: req.path,
-                remote_addr: req.remote_addr,
-                headers: req.headers,
-                body: req.body,
-            })),
+            data: RefCell::new(None),
             resp_tx: RefCell::new(Some(req.resp_tx)),
             counts: Arc::clone(&inner.counts),
             _request_guard: RefCell::new(req.request_guard),
@@ -3669,7 +3665,151 @@ async fn op_vael_http_next_request(
         };
         let mut state = state.borrow_mut();
         let rid = state.resource_table.add(res);
-        return f64::from(rid);
+        return Some((f64::from(rid), data));
+    }
+}
+
+fn server_inner(state: &Rc<RefCell<OpState>>, server_rid: ResourceId) -> Option<Arc<ServerInner>> {
+    let state = state.borrow();
+    let res = state
+        .resource_table
+        .get::<HttpServerResource>(server_rid)
+        .ok()?;
+    Some(Arc::clone(&res.inner))
+}
+
+#[op2]
+async fn op_vael_http_next_request(
+    state: Rc<RefCell<OpState>>,
+    #[smi] server_rid: ResourceId,
+) -> f64 {
+    let Some(inner) = server_inner(&state, server_rid) else {
+        return -1.0;
+    };
+    match claim_next_request(&state, &inner).await {
+        Some((rid, data)) => {
+            // Legacy split path: stash the payload back into the
+            // resource so `op_vael_http_take_request` can hand it out.
+            let state = state.borrow();
+            if let Ok(res) = state
+                .resource_table
+                .get::<IncomingRequestResource>(rid as ResourceId)
+            {
+                *res.data.borrow_mut() = Some(data);
+            }
+            rid
+        }
+        None => -1.0,
+    }
+}
+
+/// RAII cleanup for a claimed request RID: `claim_next_request` has
+/// already registered the resource (pending count + request budget
+/// guard held, response channel open) by the time the merged op's
+/// payload is converted to V8. If that conversion fails, the RID must
+/// not leak — `cleanup` takes the resource out of the table, whose
+/// drop releases the pending count and budget guard. The guard is
+/// disarmed only once conversion has fully succeeded.
+struct NextRequestRidGuard {
+    state: Rc<RefCell<OpState>>,
+    rid: Option<ResourceId>,
+}
+
+impl NextRequestRidGuard {
+    fn new(state: Rc<RefCell<OpState>>, rid: ResourceId) -> Self {
+        Self {
+            state,
+            rid: Some(rid),
+        }
+    }
+
+    fn rid(&self) -> ResourceId {
+        self.rid.expect("guard rid present until disarm/cleanup")
+    }
+
+    /// Hands the RID to JS: stop cleaning up on drop.
+    fn disarm(&mut self) {
+        self.rid = None;
+    }
+
+    /// Removes the claimed request resource (if still registered),
+    /// releasing its pending-request slot and budget guard.
+    fn cleanup(&mut self) {
+        if let Some(rid) = self.rid.take() {
+            let _ = self
+                .state
+                .borrow_mut()
+                .resource_table
+                .take::<IncomingRequestResource>(rid);
+        }
+    }
+}
+
+impl Drop for NextRequestRidGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Outcome of the merged next+take op: the request resource id plus the
+/// full request payload, so JS needs one Rust crossing instead of two.
+enum NextRequestOutcome {
+    Closed,
+    Request {
+        guard: NextRequestRidGuard,
+        data: IncomingRequestData,
+    },
+}
+
+impl<'a> ToV8<'a> for NextRequestOutcome {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        match self {
+            Self::Closed => Ok(v8::null(scope).into()),
+            Self::Request { mut guard, data } => {
+                let Some(body_v8) = bytes_to_v8(scope, data.body) else {
+                    // Conversion failed after the RID was registered:
+                    // remove the resource instead of leaking it (and
+                    // its budget guard / pending slot) to JS-less limbo.
+                    guard.cleanup();
+                    return Err(JsErrorBox::type_error("failed to allocate body"));
+                };
+                let rid = f64::from(guard.rid());
+                let headers_v8 = pairs_to_v8_array(scope, &data.headers);
+                let obj = response_obj(scope);
+                set_bool(scope, obj, "ok", true);
+                set(scope, obj, "rid", v8::Number::new(scope, rid).into());
+                set_string(scope, obj, "method", &data.method);
+                set_string(scope, obj, "url", &data.url);
+                set_string(scope, obj, "path", &data.path);
+                set_string(scope, obj, "remoteAddr", &data.remote_addr);
+                set(scope, obj, "headers", headers_v8.into());
+                set(scope, obj, "body", body_v8);
+                guard.disarm();
+                Ok(obj.into())
+            }
+        }
+    }
+}
+
+#[op2]
+async fn op_vael_http_next_request_data(
+    state: Rc<RefCell<OpState>>,
+    #[smi] server_rid: ResourceId,
+) -> NextRequestOutcome {
+    let Some(inner) = server_inner(&state, server_rid) else {
+        return NextRequestOutcome::Closed;
+    };
+    match claim_next_request(&state, &inner).await {
+        Some((rid, data)) => NextRequestOutcome::Request {
+            guard: NextRequestRidGuard::new(Rc::clone(&state), rid as ResourceId),
+            data,
+        },
+        None => NextRequestOutcome::Closed,
     }
 }
 
@@ -3785,57 +3925,12 @@ fn op_vael_http_respond<'s>(
             "response header count exceeds limit",
         );
     }
-    // First pass: enforce the total header byte cap from V8 string lengths
-    // BEFORE copying any name/value out of V8 into Rust allocations.
-    {
-        let mut total_header_bytes: usize = 0;
-        for idx in 0..header_len {
-            let Some(entry_val) = headers_arr.get_index(scope, idx as u32) else {
-                return failure(scope, "TypeError", None, "invalid header entry");
-            };
-            let Ok(pair) = v8::Local::<v8::Array>::try_from(entry_val) else {
-                return failure(
-                    scope,
-                    "TypeError",
-                    None,
-                    "header entry must be a [name, value] pair",
-                );
-            };
-            if pair.length() != 2 {
-                return failure(
-                    scope,
-                    "TypeError",
-                    None,
-                    "header entry must be a [name, value] pair",
-                );
-            }
-            let Some(k_val) = pair.get_index(scope, 0) else {
-                return failure(scope, "TypeError", None, "header name missing");
-            };
-            let Some(v_val) = pair.get_index(scope, 1) else {
-                return failure(scope, "TypeError", None, "header value missing");
-            };
-            let Ok(k_str) = v8::Local::<v8::String>::try_from(k_val) else {
-                return failure(scope, "TypeError", None, "header name must be a string");
-            };
-            let Ok(v_str) = v8::Local::<v8::String>::try_from(v_val) else {
-                return failure(scope, "TypeError", None, "header value must be a string");
-            };
-            total_header_bytes = total_header_bytes
-                .saturating_add(k_str.utf8_length(scope))
-                .saturating_add(v_str.utf8_length(scope));
-            if total_header_bytes > MAX_RESPONSE_HEADER_BYTES {
-                return failure(
-                    scope,
-                    "RangeError",
-                    Some("VAEL_HTTP_LIMIT"),
-                    "response header bytes exceed limit",
-                );
-            }
-        }
-    }
-
+    // Single pass over the header pairs: enforce the total header byte
+    // cap from V8 string lengths BEFORE copying each name/value out of
+    // V8, then copy + validate it in the same iteration. (Previously
+    // this walked `headers_arr` twice.)
     let mut parsed_headers = Vec::with_capacity(header_len);
+    let mut total_header_bytes: usize = 0;
     for idx in 0..header_len {
         let Some(entry_val) = headers_arr.get_index(scope, idx as u32) else {
             return failure(scope, "TypeError", None, "invalid header entry");
@@ -3862,6 +3957,23 @@ fn op_vael_http_respond<'s>(
         let Some(v_val) = pair.get_index(scope, 1) else {
             return failure(scope, "TypeError", None, "header value missing");
         };
+        let Ok(k_str) = v8::Local::<v8::String>::try_from(k_val) else {
+            return failure(scope, "TypeError", None, "header name must be a string");
+        };
+        let Ok(v_str) = v8::Local::<v8::String>::try_from(v_val) else {
+            return failure(scope, "TypeError", None, "header value must be a string");
+        };
+        total_header_bytes = total_header_bytes
+            .saturating_add(k_str.utf8_length(scope))
+            .saturating_add(v_str.utf8_length(scope));
+        if total_header_bytes > MAX_RESPONSE_HEADER_BYTES {
+            return failure(
+                scope,
+                "RangeError",
+                Some("VAEL_HTTP_LIMIT"),
+                "response header bytes exceed limit",
+            );
+        }
         let k = match copy_strict_string(scope, k_val, "header name must be a string") {
             Ok(s) => s,
             Err((err_name, msg)) => return failure(scope, err_name, None, msg),
@@ -3949,7 +4061,7 @@ fn op_vael_http_respond<'s>(
         }
         match response_budget.try_acquire(byte_len) {
             Some(guard) => pre_guard = Some(guard),
-            None => return respond_budget_exhausted(scope, state, req_rid, is_head),
+            None => return respond_budget_exhausted(scope, state, req_rid),
         }
     }
 
@@ -4003,7 +4115,7 @@ fn op_vael_http_respond<'s>(
         if body_bytes.len() > guard.bytes()
             && !guard.try_reserve_additional(body_bytes.len() - guard.bytes())
         {
-            return respond_budget_exhausted(scope, state, req_rid, is_head);
+            return respond_budget_exhausted(scope, state, req_rid);
         }
         guard.shrink_to(body_bytes.len());
         Some(guard)
@@ -4033,7 +4145,6 @@ fn op_vael_http_respond<'s>(
     if let Some(resp_tx) = res.resp_tx.borrow_mut().take() {
         let _ = resp_tx.send(HttpResponseData {
             status: status_u16,
-            is_head,
             headers: sanitized_headers,
             body: body_bytes,
             guard: response_guard,
@@ -4119,7 +4230,6 @@ async fn op_vael_http_stop_accept(
     while let Ok(req) = rx.try_recv() {
         let _ = req.resp_tx.send(HttpResponseData {
             status: 503,
-            is_head: req.is_head,
             headers: vec![(
                 "content-type".to_owned(),
                 "text/plain; charset=utf-8".to_owned(),
@@ -4164,7 +4274,6 @@ async fn op_vael_http_drain(
         while let Ok(req) = rx.try_recv() {
             let _ = req.resp_tx.send(HttpResponseData {
                 status: 503,
-                is_head: req.is_head,
                 headers: vec![(
                     "content-type".to_owned(),
                     "text/plain; charset=utf-8".to_owned(),
@@ -4197,13 +4306,11 @@ fn op_vael_http_abort_request(state: &mut OpState, #[smi] req_rid: ResourceId) -
     else {
         return false;
     };
-    let is_head = res.is_head;
     drop(res._request_guard.borrow_mut().take());
     drop(res.preset_response_guard.borrow_mut().take());
     if let Some(resp_tx) = res.resp_tx.borrow_mut().take() {
         let _ = resp_tx.send(HttpResponseData {
             status: 503,
-            is_head,
             headers: vec![(
                 "content-type".to_owned(),
                 "text/plain; charset=utf-8".to_owned(),
@@ -4303,7 +4410,6 @@ async fn op_vael_http_close(state: Rc<RefCell<OpState>>, #[smi] server_rid: Reso
         while let Ok(req) = rx.try_recv() {
             let _ = req.resp_tx.send(HttpResponseData {
                 status: 503,
-                is_head: req.is_head,
                 headers: vec![(
                     "content-type".to_owned(),
                     "text/plain; charset=utf-8".to_owned(),
@@ -4350,6 +4456,7 @@ deno_core::extension!(
         op_vael_http_parse_query,
         op_vael_http_listen,
         op_vael_http_next_request,
+        op_vael_http_next_request_data,
         op_vael_http_take_request,
         op_vael_http_respond,
         op_vael_http_close,
@@ -4478,10 +4585,10 @@ pub(crate) fn configure_js() -> &'static str {
 mod tests {
     use super::{
         BudgetedBytes, Bytes, ClientDisconnect, DEFAULT_MAX_HEADER_BYTES,
-        DEFAULT_RESPONSE_BUDGET_BYTES, HttpBodyBudget, ParsedRange, StaticResolveResult,
-        StaticRoot, WriteDeadlineIo, accumulate_header_bytes, entity_tag_list_matches,
-        format_http_date, if_range_matches, parse_single_range, resolve_static_blocking,
-        sha256_etag,
+        DEFAULT_RESPONSE_BUDGET_BYTES, HttpBodyBudget, IncomingRequestResource,
+        NextRequestRidGuard, ParsedRange, ResourceCounts, StaticResolveResult, StaticRoot,
+        WriteDeadlineIo, accumulate_header_bytes, entity_tag_list_matches, format_http_date,
+        if_range_matches, parse_single_range, resolve_static_blocking, sha256_etag,
     };
     use std::io::IoSlice;
     use std::pin::Pin;
@@ -5035,5 +5142,130 @@ mod tests {
                 .expect_err("symlink must be rejected");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    /// Regression: when converting a claimed request to V8 fails, its
+    /// registered RID (pending-request slot + request budget guard)
+    /// must be removed instead of leaking. Both the explicit cleanup
+    /// path and the drop path (early-return unwind) must release it;
+    /// a disarmed guard (successful conversion) must leave it alone.
+    #[test]
+    fn next_request_rid_guard_cleans_up_on_conversion_failure() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        fn register_claimed_request(
+            state: &Rc<RefCell<deno_core::OpState>>,
+            counts: &Arc<ResourceCounts>,
+            budget: &Arc<HttpBodyBudget>,
+        ) -> (
+            deno_core::ResourceId,
+            tokio::sync::oneshot::Receiver<super::HttpResponseData>,
+        ) {
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+            counts
+                .pending_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let rid = state
+                .borrow_mut()
+                .resource_table
+                .add(IncomingRequestResource {
+                    is_head: false,
+                    data: RefCell::new(None),
+                    resp_tx: RefCell::new(Some(resp_tx)),
+                    counts: Arc::clone(counts),
+                    _request_guard: RefCell::new(budget.try_acquire(10)),
+                    response_budget: Arc::clone(budget),
+                    preset_response_guard: RefCell::new(None),
+                    disconnect: ClientDisconnect::new(),
+                    peer_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                });
+            (rid, resp_rx)
+        }
+
+        let state = Rc::new(RefCell::new(deno_core::OpState::new(None)));
+        let counts = Arc::new(ResourceCounts {
+            routers: std::sync::atomic::AtomicUsize::new(0),
+            servers: std::sync::atomic::AtomicUsize::new(0),
+            pending_requests: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let budget = HttpBodyBudget::new(1024);
+
+        // Explicit cleanup (the `bytes_to_v8` failure branch).
+        let (rid, mut resp_rx) = register_claimed_request(&state, &counts, &budget);
+        assert_eq!(budget.used.load(std::sync::atomic::Ordering::SeqCst), 10);
+        let mut guard = NextRequestRidGuard::new(Rc::clone(&state), rid);
+        guard.cleanup();
+        assert!(
+            state
+                .borrow()
+                .resource_table
+                .get::<IncomingRequestResource>(rid)
+                .is_err(),
+            "cleanup must remove the claimed request resource"
+        );
+        assert_eq!(
+            counts
+                .pending_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cleanup must release the pending-request slot"
+        );
+        assert_eq!(
+            budget.used.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cleanup must release the request budget guard"
+        );
+        assert!(
+            matches!(
+                resp_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "cleanup must drop the response channel"
+        );
+
+        // Drop without disarm (any other early error return) cleans up too.
+        let (rid, _resp_rx) = register_claimed_request(&state, &counts, &budget);
+        drop(NextRequestRidGuard::new(Rc::clone(&state), rid));
+        assert!(
+            state
+                .borrow()
+                .resource_table
+                .get::<IncomingRequestResource>(rid)
+                .is_err(),
+            "dropping an armed guard must remove the resource"
+        );
+        assert_eq!(
+            counts
+                .pending_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(budget.used.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Disarmed (successful conversion): the resource stays for JS.
+        let (rid, _resp_rx) = register_claimed_request(&state, &counts, &budget);
+        let mut guard = NextRequestRidGuard::new(Rc::clone(&state), rid);
+        guard.disarm();
+        drop(guard);
+        assert!(
+            state
+                .borrow()
+                .resource_table
+                .get::<IncomingRequestResource>(rid)
+                .is_ok(),
+            "disarmed guard must leave the resource registered"
+        );
+        let _ = state
+            .borrow_mut()
+            .resource_table
+            .take::<IncomingRequestResource>(rid);
+        assert_eq!(
+            counts
+                .pending_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

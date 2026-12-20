@@ -348,7 +348,20 @@
         }
 
         function latin1HeadBytes(text) {
-            return host.bufferDecode(text, "latin1");
+            // HTTP heads are virtually always pure ASCII: encode those
+            // directly in JS (byte == char code) and skip the Rust
+            // `bufferDecode` crossing + its intermediate allocation on
+            // every request/response. Non-ASCII falls back unchanged.
+            let ascii = true;
+            for (let i = 0; i < text.length; i++) {
+                if (bootStringCharCodeAt(text, i) >= 128) { ascii = false; break; }
+            }
+            if (!ascii) return host.bufferDecode(text, "latin1");
+            const out = new makeUint8Array(text.length);
+            for (let i = 0; i < text.length; i++) {
+                out[i] = bootStringCharCodeAt(text, i);
+            }
+            return out;
         }
 
         // Strict RFC 9112 chunk-size line parser over raw bytes (the
@@ -854,12 +867,45 @@
         function coalesceLatin1Write(headText, bodyBytes, tailText) {
             const bodyLen = bodyBytes === null ? 0 : bodyBytes.length;
             const tailLen = tailText ? tailText.length : 0;
-            if (headText.length + bodyLen + tailLen > HTTP_COALESCE_MAX_BYTES) return null;
+            const total = headText.length + bodyLen + tailLen;
+            if (total > HTTP_COALESCE_MAX_BYTES) return null;
+            // Fast path (virtually every HTTP head + CRLF tail): when both
+            // texts are pure ASCII, encode them straight into the single
+            // output buffer — no `bufferDecode` Rust crossings and no
+            // intermediate head/tail Uint8Array copies.
+            let ascii = true;
+            for (let i = 0; i < headText.length && ascii; i++) {
+                if (bootStringCharCodeAt(headText, i) >= 128) ascii = false;
+            }
+            if (ascii && tailText) {
+                for (let i = 0; i < tailText.length && ascii; i++) {
+                    if (bootStringCharCodeAt(tailText, i) >= 128) ascii = false;
+                }
+            }
+            if (ascii) {
+                const out = new makeUint8Array(total);
+                let off = 0;
+                for (let i = 0; i < headText.length; i++) {
+                    out[off] = bootStringCharCodeAt(headText, i);
+                    off++;
+                }
+                if (bodyLen > 0) {
+                    typedArraySet(out, bodyBytes, off);
+                    off += bodyLen;
+                }
+                if (tailText) {
+                    for (let i = 0; i < tailText.length; i++) {
+                        out[off] = bootStringCharCodeAt(tailText, i);
+                        off++;
+                    }
+                }
+                return out;
+            }
             const headBytes = host.bufferDecode(headText, "latin1");
             const tailBytes = tailText ? host.bufferDecode(tailText, "latin1") : null;
-            const total = headBytes.length + bodyLen + (tailBytes === null ? 0 : tailBytes.length);
-            if (total > HTTP_COALESCE_MAX_BYTES) return null;
-            const out = new makeUint8Array(total);
+            const fallbackTotal = headBytes.length + bodyLen + (tailBytes === null ? 0 : tailBytes.length);
+            if (fallbackTotal > HTTP_COALESCE_MAX_BYTES) return null;
+            const out = new makeUint8Array(fallbackTotal);
             let off = 0;
             typedArraySet(out, headBytes, off);
             off += headBytes.length;
@@ -1641,7 +1687,15 @@
                 } else if (httpContains(stringToLowerCase(stringCoerce(this.getHeader("transfer-encoding") || "")), "chunked")) {
                     this.chunkedEncoding = true;
                 }
-                return `HTTP/1.1 ${statusNum} ${reason}\r\n${httpJoin(this._formatHeadersLines(), "\r\n")}\r\n\r\n`;
+                {
+                    const lines = this._formatHeadersLines();
+                    let head = `HTTP/1.1 ${statusNum} ${reason}\r\n`;
+                    for (let i = 0; i < lines.length; i++) {
+                        if (i > 0) head += "\r\n";
+                        head += lines[i];
+                    }
+                    return head + "\r\n\r\n";
+                }
             }
 
             _sendHead(bodyLenHint) {
@@ -2853,7 +2907,15 @@
                 } else if (httpContains(stringToLowerCase(stringCoerce(this.getHeader("transfer-encoding") || "")), "chunked")) {
                     this.chunkedEncoding = true;
                 }
-                const head = `${this.method} ${this.path} HTTP/1.1\r\n${httpJoin(this._formatHeadersLines(), "\r\n")}\r\n\r\n`;
+                let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
+                {
+                    const lines = this._formatHeadersLines();
+                    for (let i = 0; i < lines.length; i++) {
+                        if (i > 0) head += "\r\n";
+                        head += lines[i];
+                    }
+                }
+                head += "\r\n\r\n";
                 this.headersSent = true;
                 return head;
             }

@@ -288,6 +288,19 @@ pub(crate) struct TlsClientCache {
 pub(crate) struct Control {
     state: Mutex<State>,
     wake: Condvar,
+    /// Self-pipe (socketpair) ends: `notify` writes one byte to `wake_tx`
+    /// so a driver parked in `poll(2)` wakes immediately on command
+    /// enqueue, exactly like the condvar wakes a condvar-parked driver.
+    /// `None` when the pair could not be created (or off Unix, where the
+    /// driver keeps the condvar wait).
+    #[cfg(unix)]
+    wake_tx: Option<Mutex<std::os::unix::net::UnixStream>>,
+    #[cfg(not(unix))]
+    wake_tx: Option<()>,
+    #[cfg(unix)]
+    wake_rx: Option<Mutex<std::os::unix::net::UnixStream>>,
+    #[cfg(not(unix))]
+    wake_rx: Option<()>,
     workers: Condvar,
     ids: Arc<AtomicU32>,
     queue: Arc<CompletionQueue>,
@@ -307,11 +320,28 @@ impl Control {
     fn notify(&self, state: &mut State) {
         state.notified = true;
         self.wake.notify_one();
+        self.wake_by_pipe();
     }
+
+    /// Non-blocking self-pipe byte for a driver parked in `poll(2)`. A
+    /// full pipe already holds an unread wake byte, so `WouldBlock`
+    /// (ignored) is the correct outcome there.
+    #[cfg(unix)]
+    fn wake_by_pipe(&self) {
+        if let Some(tx) = &self.wake_tx
+            && let Ok(mut stream) = tx.lock()
+        {
+            let _ = stream.write_all(&[1_u8]);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wake_by_pipe(&self) {}
 
     fn stop(&self) {
         self.lock().stopped = true;
         self.wake.notify_one();
+        self.wake_by_pipe();
         self.workers.notify_all();
     }
 
@@ -332,6 +362,28 @@ impl Control {
     }
 }
 
+/// Creates the driver's non-blocking wake socketpair (Unix), or dummy
+/// placeholders off Unix where the condvar wake path is used unchanged.
+#[cfg(unix)]
+fn wake_pair() -> (
+    Option<Mutex<std::os::unix::net::UnixStream>>,
+    Option<Mutex<std::os::unix::net::UnixStream>>,
+) {
+    match std::os::unix::net::UnixStream::pair() {
+        Ok((tx, rx)) => {
+            let _ = tx.set_nonblocking(true);
+            let _ = rx.set_nonblocking(true);
+            (Some(Mutex::new(tx)), Some(Mutex::new(rx)))
+        }
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(not(unix))]
+fn wake_pair() -> (Option<()>, Option<()>) {
+    (None, None)
+}
+
 pub(super) struct NetRuntime {
     shared: Arc<Control>,
     joins: RefCell<Vec<JoinHandle<()>>>,
@@ -340,9 +392,12 @@ pub(super) struct NetRuntime {
 
 impl NetRuntime {
     fn start(queue: Arc<CompletionQueue>, ids: Arc<AtomicU32>, cap: usize) -> NetResult<Rc<Self>> {
+        let (wake_tx, wake_rx) = wake_pair();
         let shared = Arc::new(Control {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
+            wake_tx,
+            wake_rx,
             workers: Condvar::new(),
             ids,
             queue,
@@ -1125,6 +1180,14 @@ impl PlainStream {
             Self::Unix(_) => None,
         }
     }
+    #[cfg(unix)]
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd as _;
+        match self {
+            Self::Tcp(stream) => stream.as_fd(),
+            Self::Unix(stream) => stream.as_fd(),
+        }
+    }
     fn read_into(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(stream) => (&*stream).read(buf),
@@ -1153,6 +1216,14 @@ impl ListenerStream {
             Self::Tcp(stream) => stream.set_nonblocking(true).map_err(NetError::io),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_nonblocking(true).map_err(NetError::io),
+        }
+    }
+    #[cfg(unix)]
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd as _;
+        match self {
+            Self::Tcp(stream) => stream.as_fd(),
+            Self::Unix(stream) => stream.as_fd(),
         }
     }
     fn accept(&self) -> io::Result<PlainStream> {
@@ -1216,6 +1287,14 @@ struct Socket {
     _tls_bytes: Option<ByteReservation>,
     _tls_config_bytes: Option<Arc<Vec<ByteReservation>>>,
     read: Option<OpId>,
+    /// True while the parked read could not reserve its delivery byte
+    /// budget. Such sockets are excluded from the driver's level-triggered
+    /// `POLLIN` set (their data is already ready, so polling them would
+    /// busy-spin); the driver retries on its poll tick once budget frees.
+    budget_blocked: bool,
+    /// Reused 64 KiB read scratch (zeroed once at creation) instead of a
+    /// fresh `[0_u8; QUANTUM]` stack array on every poll attempt.
+    read_buf: Vec<u8>,
     received_eof: bool,
     writes: VecDeque<Write>,
     handshake: Option<Handshake>,
@@ -1236,6 +1315,10 @@ impl Socket {
 
     fn from_plain(stream: PlainStream) -> NetResult<Self> {
         stream.set_nonblocking()?;
+        // TCP_NODELAY by default (Node/Bun HTTP behaviour); an explicit
+        // `setNoDelay(false)` from JS is applied on the next poll via
+        // `Slot.no_delay`.
+        let _ = stream.set_nodelay(true);
         Ok(Self {
             stream,
             tls: None,
@@ -1247,6 +1330,8 @@ impl Socket {
             _tls_bytes: None,
             _tls_config_bytes: None,
             read: None,
+            budget_blocked: false,
+            read_buf: vec![0_u8; QUANTUM],
             received_eof: false,
             writes: VecDeque::new(),
             handshake: None,
@@ -1570,7 +1655,8 @@ impl Socket {
             return Ok(false);
         }
         if no_delay != self.no_delay {
-            self.stream.set_nodelay(no_delay.unwrap_or(false))?;
+            // Unset means "not explicitly disabled": NODELAY on by default.
+            self.stream.set_nodelay(no_delay.unwrap_or(true))?;
             self.no_delay = no_delay;
         }
         if keep_alive != self.keep_alive_applied {
@@ -1602,29 +1688,41 @@ impl Socket {
             }
         }
         let read_limit = control.cap.min(QUANTUM);
-        if let Some(op) = self.read
-            && let Ok(permit) = control.reserve(read_limit)
-        {
+        if let Some(op) = self.read {
             // Under pressure leave the read parked without blocking writes.
             // The driver retries on its idle tick; only allocate for delivery
-            // after reserving its full byte budget.
-            let mut buf = [0_u8; QUANTUM];
-            let buf = &mut buf[..read_limit];
-            let n = match &mut self.tls {
-                _ if self.received_eof => Some(0),
-                Some(conn) => ready(|| conn.reader().read(buf))?,
-                None => ready(|| self.stream.read_into(buf))?,
+            // after reserving its full byte budget. `budget_blocked` keeps
+            // the socket out of the level-triggered POLLIN set meanwhile:
+            // its data is already readable, so polling it would spin.
+            let permit = match control.reserve(read_limit) {
+                Ok(permit) => {
+                    self.budget_blocked = false;
+                    Some(permit)
+                }
+                Err(_) => {
+                    self.budget_blocked = true;
+                    None
+                }
             };
-            if let Some(n) = n {
-                self.read = None;
-                clear_parked(control, id, false);
-                let out = if n == 0 {
-                    self.received_eof = true;
-                    Output::Null
-                } else {
-                    Output::Bytes(buf[..n].to_vec(), permit)
+            if let Some(permit) = permit {
+                let buf = &mut self.read_buf[..read_limit];
+                let n = match &mut self.tls {
+                    _ if self.received_eof => Some(0),
+                    Some(conn) => ready(|| conn.reader().read(buf))?,
+                    None => ready(|| self.stream.read_into(buf))?,
                 };
-                control.finish(op, Ok(out));
+                if let Some(n) = n {
+                    self.read = None;
+                    self.budget_blocked = false;
+                    clear_parked(control, id, false);
+                    let out = if n == 0 {
+                        self.received_eof = true;
+                        Output::Null
+                    } else {
+                        Output::Bytes(buf[..n].to_vec(), permit)
+                    };
+                    control.finish(op, Ok(out));
+                }
             }
         }
         let mut complete = None;
@@ -2052,6 +2150,9 @@ impl Tables {
             Cmd::Read(id, _) => {
                 if let Some(socket) = self.sockets.get_mut(&id) {
                     socket.read = Some(op);
+                    // A fresh parked read re-enters POLLIN until its first
+                    // budget check proves it blocked.
+                    socket.budget_blocked = false;
                     return;
                 }
                 Err(CLOSED)
@@ -2504,6 +2605,110 @@ fn rotated<T: Copy, V>(table: &HashMap<T, V>, scan: usize) -> Vec<T> {
     ids
 }
 
+/// Poll-interest set for the driver: listeners awaiting accept, sockets
+/// with a parked read/handshake (readable) or queued writes (writable),
+/// plus the wake socketpair. A socket whose parked read is blocked on
+/// delivery-budget exhaustion (`budget_blocked`) is excluded from
+/// `POLLIN`: its data is already ready, so level-triggered polling it
+/// would return instantly and busy-spin the driver. It re-enters the set
+/// once a later driver tick reserves budget successfully (the `POLL`
+/// timeout tick, or a wake from [`Control::notify`] for other work).
+#[cfg(unix)]
+fn readiness_items<'a>(
+    tables: &'a Tables,
+    wake_rx: Option<&'a std::os::unix::net::UnixStream>,
+) -> Vec<(std::os::fd::BorrowedFd<'a>, bool, bool)> {
+    use std::os::fd::AsFd as _;
+    let mut items: Vec<(std::os::fd::BorrowedFd<'_>, bool, bool)> = Vec::new();
+    if let Some(rx) = wake_rx {
+        items.push((rx.as_fd(), true, false));
+    }
+    for listener in tables.listeners.values() {
+        if listener.accept.is_some() {
+            items.push((listener.stream.as_fd(), true, false));
+        }
+    }
+    for socket in tables.sockets.values() {
+        let want_read =
+            socket.handshake.is_some() || (socket.read.is_some() && !socket.budget_blocked);
+        let want_write =
+            !socket.writes.is_empty() || socket.tls.as_ref().is_some_and(|conn| conn.wants_write());
+        if want_read || want_write {
+            items.push((socket.stream.as_fd(), want_read, want_write));
+        }
+    }
+    items
+}
+
+/// True when new work arrived (or shutdown began) that the driver loop
+/// top must consume before it may block again.
+#[cfg(unix)]
+fn has_pending_work(control: &Control) -> bool {
+    let state = control.lock();
+    state.stopped
+        || state.notified
+        || !state.commands.is_empty()
+        || !state.adoptions.is_empty()
+        || !state.results.is_empty()
+}
+
+/// Blocks in `poll(2)` (Unix) until a pending socket/listener is ready,
+/// the wake socketpair signals a new command, or `POLL` elapses for
+/// deadline checks. Falls back to a plain sleep on any poll error other
+/// than `EINTR` so a bad fd can never spin the driver thread. Returns
+/// `true` when pending work was detected after draining the wake pipe,
+/// in which case the caller must not block: the loop top consumes it.
+#[cfg(unix)]
+fn wait_readiness(control: &Control, tables: &Tables) -> bool {
+    let wake_guard = control.wake_rx.as_ref().and_then(|rx| rx.lock().ok());
+    // Drain stale wake bytes (e.g. signalled while the driver was busy
+    // or condvar-parked) so the poll below blocks rather than spinning.
+    if let Some(rx) = &wake_guard {
+        drain_wake(rx);
+    }
+    // Lost-wakeup recheck: `notify` sets `notified` (and pushes its
+    // command) *before* writing the wake byte, so a notification that
+    // landed between the driver's unlock and the drain above has its
+    // byte consumed here but its flag still set. Rechecking after the
+    // drain — before entering `poll(2)` — catches it; a notification
+    // after this point leaves a byte in the pipe and the wake fd in
+    // the poll set wakes us immediately.
+    if has_pending_work(control) {
+        return true;
+    }
+    let mut items = readiness_items(tables, wake_guard.as_deref());
+    if items.is_empty() {
+        // No wake fd and every interest excluded (e.g. all reads
+        // budget-blocked): wait out the tick instead of spinning on
+        // an empty poll.
+        thread::sleep(POLL);
+        if let Some(rx) = &wake_guard {
+            drain_wake(rx);
+        }
+        return has_pending_work(control);
+    }
+    match vaeljs_node_core::net::poll_wait(&mut items, POLL) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+        Err(_) => thread::sleep(POLL),
+    }
+    if let Some(rx) = &wake_guard {
+        drain_wake(rx);
+    }
+    false
+}
+
+#[cfg(unix)]
+fn drain_wake(stream: &std::os::unix::net::UnixStream) {
+    let mut buf = [0_u8; 64];
+    loop {
+        match (&*stream).read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 fn drive(control: Arc<Control>) {
     let mut tables = Tables {
         sockets: HashMap::new(),
@@ -2512,7 +2717,6 @@ fn drive(control: Arc<Control>) {
         jobs: HashMap::new(),
     };
     let mut scan = 0usize;
-    let mut backoff = POLL;
     'driver: loop {
         let (commands, results, adopted) = {
             let mut state = control.lock();
@@ -2529,10 +2733,6 @@ fn drive(control: Arc<Control>) {
         // Publish adopted HTTP/1.1 fallback sockets before running commands:
         // the JS TLS socket attaches immediately after `adopt_http1()` and its
         // first command must find the descriptor, not a closed handle.
-        let had_work = !commands.is_empty() || !results.is_empty() || !adopted.is_empty();
-        if had_work {
-            backoff = POLL;
-        }
         for (id, socket) in adopted {
             tables.sockets.insert(id, socket);
         }
@@ -2596,14 +2796,23 @@ fn drive(control: Arc<Control>) {
         let state = control.lock();
         if !state.stopped && !state.notified {
             if active {
-                // Adaptive backoff (NNET-08/NTLS-10): parked reads keep the
-                // driver "active" forever, so grow the idle wait 2ms -> 25ms
-                // and reset it whenever commands/results arrive.
-                let wait_for = backoff;
-                drop(control.wake.wait_timeout(state, wait_for));
-                backoff = Duration::min(backoff * 2, Duration::from_millis(25));
+                // Parked reads/writes keep the driver "active" forever.
+                // On Unix, block in `poll(2)` over every pending socket /
+                // listener plus the wake socketpair: readiness (or a new
+                // command via the self-pipe) wakes us in microseconds
+                // instead of after a 2ms -> 25ms backoff tick. POLL is
+                // only the deadline granularity (handshakes, jobs, DNS).
+                // Off Unix, keep a fixed short condvar wait (no growth).
+                #[cfg(unix)]
+                {
+                    drop(state);
+                    wait_readiness(&control, &tables);
+                }
+                #[cfg(not(unix))]
+                {
+                    drop(control.wake.wait_timeout(state, POLL));
+                }
             } else {
-                backoff = POLL;
                 drop(control.wake.wait(state));
             }
         }
@@ -3693,6 +3902,8 @@ mod tests {
         let control = Control {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
+            wake_tx: None,
+            wake_rx: None,
             workers: Condvar::new(),
             ids: Arc::new(AtomicU32::new(1)),
             queue: Arc::new(CompletionQueue::new()),
@@ -3750,6 +3961,134 @@ mod tests {
         assert_eq!(control.queue.accounted_bytes(), QUANTUM);
     }
 
+    /// Regression: a read parked on delivery-budget exhaustion must not
+    /// stay in the level-triggered `POLLIN` set — its data is already
+    /// readable, so the driver would spin on `poll(2)` instead of
+    /// blocking. It re-enters normal delivery once budget frees.
+    #[cfg(unix)]
+    #[test]
+    fn budget_blocked_read_excluded_from_pollin_until_budget_frees() {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let socket_fd = accepted.as_raw_fd();
+        let mut socket = Socket::new(accepted).unwrap();
+        let control = Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            wake_tx: None,
+            wake_rx: None,
+            workers: Condvar::new(),
+            ids: Arc::new(AtomicU32::new(1)),
+            queue: Arc::new(CompletionQueue::new()),
+            cap: QUANTUM + 16,
+            tls_clients: Mutex::new(TlsClientCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+            tls_sessions: Mutex::new(HashMap::new()),
+            dial_threads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+        let id = control.id().unwrap();
+        control.lock().sockets.insert(
+            id,
+            Meta {
+                kind: Kind::Tcp,
+                slot: Slot {
+                    parked: Some(1),
+                    ..Slot::default()
+                },
+            },
+        );
+        socket.read = Some(1);
+        let pressure = control.reserve(32).unwrap();
+        assert!(control.reserve(QUANTUM).is_err());
+        peer.write_all(b"pong").unwrap();
+
+        // First poll attempt: budget exhausted, read stays parked.
+        socket.poll(id, &control).unwrap();
+        assert_eq!(socket.read, Some(1));
+        assert!(socket.budget_blocked);
+
+        let mut tables = Tables {
+            sockets: HashMap::from([(id, socket)]),
+            listeners: HashMap::new(),
+            dns: HashMap::new(),
+            jobs: HashMap::new(),
+        };
+        // No POLLIN interest for the blocked socket (and no other items):
+        // `poll(2)` must block out its tick instead of returning a
+        // perpetually-ready descriptor.
+        let items = readiness_items(&tables, None);
+        assert!(
+            items
+                .iter()
+                .all(|(fd, want_read, _)| { fd.as_raw_fd() != socket_fd || !*want_read }),
+            "budget-blocked socket must not request POLLIN: {items:?}"
+        );
+        let started = Instant::now();
+        assert!(!wait_readiness(&control, &tables));
+        assert!(
+            started.elapsed() >= Duration::from_millis(1),
+            "driver must block on its tick, not busy-spin: {:?}",
+            started.elapsed()
+        );
+
+        // Budget frees: the next poll clears the block and delivers.
+        drop(pressure);
+        let socket = tables.sockets.get_mut(&id).unwrap();
+        socket.poll(id, &control).unwrap();
+        assert_eq!(socket.read, None);
+        assert!(!socket.budget_blocked);
+    }
+
+    /// Regression (lost wakeup): a `notify` landing between the driver
+    /// unlocking and draining the wake pipe must not be delayed by a
+    /// full poll tick — the drained byte is gone, so only the
+    /// post-drain `notified` recheck can catch it.
+    #[cfg(unix)]
+    #[test]
+    fn wait_readiness_rechecks_notified_after_draining_wake_pipe() {
+        let (wake_tx, wake_rx) = wake_pair();
+        assert!(wake_rx.is_some(), "unix wake socketpair unavailable");
+        let control = Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            wake_tx,
+            wake_rx,
+            workers: Condvar::new(),
+            ids: Arc::new(AtomicU32::new(1)),
+            queue: Arc::new(CompletionQueue::new()),
+            cap: QUANTUM,
+            tls_clients: Mutex::new(TlsClientCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+            tls_sessions: Mutex::new(HashMap::new()),
+            dial_threads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+        let tables = Tables {
+            sockets: HashMap::new(),
+            listeners: HashMap::new(),
+            dns: HashMap::new(),
+            jobs: HashMap::new(),
+        };
+        {
+            let mut state = control.lock();
+            control.notify(&mut state);
+        }
+        assert!(
+            wait_readiness(&control, &tables),
+            "notified work drained from the pipe must short-circuit poll"
+        );
+        control.lock().notified = false;
+        assert!(
+            !wait_readiness(&control, &tables),
+            "with no pending work the driver must actually poll"
+        );
+    }
+
     #[test]
     fn denied_network_host_does_not_start_threads_or_read_resolver_config() {
         let runtime_context = rquickjs::Runtime::new().unwrap();
@@ -3791,6 +4130,8 @@ mod tests {
         let control = Control {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
+            wake_tx: None,
+            wake_rx: None,
             workers: Condvar::new(),
             ids: Arc::new(AtomicU32::new(1)),
             queue: Arc::new(CompletionQueue::new()),
@@ -4013,6 +4354,8 @@ pub(crate) mod http2_bridge {
         Control {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
+            wake_tx: None,
+            wake_rx: None,
             workers: Condvar::new(),
             ids: Arc::new(AtomicU32::new(1)),
             queue,
@@ -4113,6 +4456,8 @@ pub(crate) mod http2_bridge {
             _tls_bytes: Some(tls_bytes),
             _tls_config_bytes: Some(config_bytes),
             read: None,
+            budget_blocked: false,
+            read_buf: vec![0_u8; QUANTUM],
             received_eof: false,
             writes: VecDeque::new(),
             handshake: None,

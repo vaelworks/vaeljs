@@ -302,6 +302,41 @@ pub fn tcp_connect_error(stream: &TcpStream) -> io::Result<Option<io::Error>> {
     }
 }
 
+/// Waits until any of `items` is readable/writable or `timeout` elapses,
+/// via `poll(2)` (Unix only; safe `rustix` API, no raw fd handling).
+///
+/// Each item is a borrowed fd plus its read/write interest. Returns the
+/// number of ready descriptors (0 on timeout). The Lite net driver uses
+/// this — with a wake socketpair as one item — instead of sleep/backoff
+/// polling, so socket readiness wakes the driver in microseconds while
+/// non-Unix targets keep their previous condvar wait.
+#[cfg(unix)]
+pub fn poll_wait(
+    items: &mut [(std::os::fd::BorrowedFd<'_>, bool, bool)],
+    timeout: Duration,
+) -> io::Result<usize> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(items.len());
+    for (fd, want_read, want_write) in items.iter() {
+        let mut flags = PollFlags::empty();
+        if *want_read {
+            flags |= PollFlags::IN;
+        }
+        if *want_write {
+            flags |= PollFlags::OUT;
+        }
+        if flags.is_empty() {
+            flags = PollFlags::IN;
+        }
+        fds.push(PollFd::from_borrowed_fd(*fd, flags));
+    }
+    let deadline = Timespec {
+        tv_sec: timeout.as_secs() as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    Ok(poll(&mut fds, Some(&deadline))?)
+}
+
 /// SHA-256 digest helper shared with the Lite TLS config-cache fingerprint
 /// (Lite has no direct `sha2` dependency; this crate does).
 pub fn sha256_digest(data: &[u8]) -> [u8; 32] {

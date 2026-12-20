@@ -21,6 +21,7 @@ function createVaelHttp(deps) {
     const opParseQuery = ops.op_vael_http_parse_query;
     const opListen = ops.op_vael_http_listen;
     const opNextRequest = ops.op_vael_http_next_request;
+    const opNextRequestData = ops.op_vael_http_next_request_data;
     const opTakeRequest = ops.op_vael_http_take_request;
     const opRespond = ops.op_vael_http_respond;
     const opClose = ops.op_vael_http_close;
@@ -4076,7 +4077,7 @@ function createVaelHttp(deps) {
             return beginShutdown();
         }
 
-        async function dispatchOne(reqRid) {
+        async function dispatchOne(reqRid, preTakenRaw) {
             let responded = false;
             // Set once this dispatch's `finally` cleanup has run
             // (normal completion, or the `settleWithin` bound on the
@@ -4103,7 +4104,11 @@ function createVaelHttp(deps) {
             let req;
             let ctx;
             try {
-                const raw = unwrap(opTakeRequest(reqRid));
+                // Merged next+take fast path supplies the payload; the
+                // legacy split op remains only as a fallback.
+                const raw = preTakenRaw !== undefined
+                    ? preTakenRaw
+                    : unwrap(opTakeRequest(reqRid));
                 req = buildHttpRequest(raw, [], reqRid);
                 ctx = {
                     params: req.params,
@@ -4305,14 +4310,19 @@ function createVaelHttp(deps) {
         const finished = (async () => {
             try {
                 while (!closed) {
-                    const reqRid = await opNextRequest(serverRid);
-                    if (reqRid < 0) {
+                    // One merged crossing returns the rid + full payload
+                    // (was: next_request, then a separate take_request).
+                    const next = await opNextRequestData(serverRid);
+                    if (!next) {
                         break;
                     }
-                    const task = (async () => {
-                        await promiseResolve();
-                        await dispatchOne(reqRid);
-                    })();
+                    const reqRid = next.rid;
+                    // Defer dispatch by exactly one microtask so the task
+                    // is registered in `inFlight` below before any handler
+                    // code runs (shutdown snapshots must see it) — without
+                    // the old extra `await promiseResolve()` hop inside a
+                    // wrapping async IIFE (two hops total).
+                    const task = promiseThen(promiseResolve(), () => dispatchOne(reqRid, next));
                     weakMapSet(taskReqIds, task, reqRid);
                     setAdd(inFlight, task);
                     const cleanup = () => {
