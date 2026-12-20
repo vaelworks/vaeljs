@@ -127,7 +127,27 @@ globals. The native text codecs, WHATWG `URL`/`URLSearchParams`, and WebCrypto s
 provides random values, UUIDs, SHA-2 digests, and raw HMAC import, sign, and
 verify. HMAC accepts SHA-1 for legacy interoperability only, not for plain
 digests or HMAC JWK keys. Native Lite needs either the `vael-crypto` or
-`node-compat` Cargo feature for WebCrypto.
+`node-compat` Cargo feature for WebCrypto. The full tier-by-tier global list
+(always-present codecs/URL/WebCrypto subset; default-profile `fetch`, Web
+Streams, timers, `performance`, `structuredClone`, `navigator`, extended
+WebCrypto, and more; `--node-globals`-only `global`/`process`/`Buffer`/
+`setImmediate`/`clearImmediate`) and the remaining `vjs` vs `vjs-lite`
+differences are in [`docs/wintertc-globals.md`](docs/wintertc-globals.md).
+
+**Import attributes.** Both engines accept
+`import cfg from "./config.json" with { type: "json" }`,
+`import txt from "./README.md" with { type: "text" }`,
+`import raw from "./icon.png" with { type: "bytes" }`, and the dynamic
+`await import("./data.txt", { with: { type: "text" } })` form, each with a
+single `default` export (parsed JSON value, UTF-8 string, or `Uint8Array`).
+`.json` files require `with { type: "json" }`, unknown types such as `css`
+fail closed, and attributes on `vael:`/`node:` specifiers are rejected; see
+[`docs/import-attributes.md`](docs/import-attributes.md). Startup flags
+`--env-file <path>?` (single trailing `?` = optional file, like
+`--env-file-if-exists`), `--use-bundled-ca` / `--use-system-ca` /
+`--use-openssl-ca`, and the `VAEL_EXTRA_CA_CERTS` / `NODE_EXTRA_CA_CERTS` /
+`SSL_CERT_FILE` variables are documented alongside the globals in
+[`docs/wintertc-globals.md`](docs/wintertc-globals.md#cli-startup-flags---env-file-and-ca-stores).
 
 For local ESM scripts that need `createRequire()`, opt in with
 `vjs --local-cjs-root <dir> script.mjs` (or `vjs-lite`). The flag comes before
