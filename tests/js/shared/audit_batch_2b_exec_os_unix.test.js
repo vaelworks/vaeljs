@@ -44,7 +44,10 @@ function withCatCmd(fn) {
     try {
         const script = join(dir, "cat.mjs");
         writeFileSync(script, 'import { stdin, stdout } from "vael:stdio"; stdout.writeSync(stdin.readAll());\n');
-        return fn([BIN, script]);
+        // The child does not inherit this process's `--allow-all`;
+        // under its default deny baseline `vael:stdio` stdin reads
+        // return empty instead of echoing the piped `{ data }`.
+        return fn([BIN, "--allow-all", script]);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

@@ -349,6 +349,11 @@ if (LINUX) {
       const probe = spawn(
         [
           execPath,
+          // The child does not inherit this process's `--allow-all`:
+          // without the flag its default deny baseline refuses the
+          // gated `sys:control` notify calls before the (unset)
+          // NOTIFY_SOCKET no-op can return `false`.
+          "--allow-all",
           "-e",
           [
             'import * as s from "vael:linux/systemd";',
@@ -447,6 +452,7 @@ if (LINUX) {
         const notifyChild = spawn(
           [
             execPath,
+            "--allow-all",
             "-e",
             'import * as s from "vael:linux/systemd"; if (!(await s.ready())) throw new Error("ready"); if (!s.notifyStatusSync("serving")) throw new Error("status"); if (!(await s.stopping())) throw new Error("stopping");',
           ],

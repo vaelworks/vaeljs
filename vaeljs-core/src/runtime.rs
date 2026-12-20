@@ -2877,7 +2877,13 @@ impl Runtime {
     ///
     /// This exists only with the off-by-default `test-support` feature, so a
     /// test can drive remote loading without a network or a real host. It is not
-    /// part of the stable embedding API.
+    /// part of the stable embedding API. The baseline is
+    /// [`RuntimeOptions::allow_all`]: injecting a transport is the
+    /// explicit opt-in to remote loading, and the deny-baseline
+    /// defaults would refuse every entry/import at the `net:connect`
+    /// check before the scripted transport is consulted. Tests that
+    /// exercise denial configure permissions explicitly via
+    /// [`Self::with_options_and_transport`].
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn with_remote_transport<F>(options: RemoteOptions, fetch: F) -> Result<Self, Error>
@@ -2892,7 +2898,7 @@ impl Runtime {
             + Sync
             + 'static,
     {
-        Self::with_options_and_transport(RuntimeOptions::new().with_remote(options), fetch)
+        Self::with_options_and_transport(RuntimeOptions::allow_all().with_remote(options), fetch)
     }
 
     /// Creates a runtime over an injected remote transport and an
@@ -2919,7 +2925,7 @@ impl Runtime {
             + 'static,
     {
         Self::with_options_and_transport(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_remote(options)
                 .with_import_resolver(resolver),
             fetch,

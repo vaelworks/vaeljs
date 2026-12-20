@@ -443,13 +443,14 @@ fn platform_gate_run(ctx: &Ctx<'_>, specifier: &str, name: &str, args: &[Value<'
                         &snap, verb, &path, false, specifier, name,
                     )
                     .map_err(|d| denied(d.verb.name()))?;
-                } else if specifier == "vael:win32/shortcut" && name.starts_with("create") {
-                    // Fail closed: creation without a string `lnkPath`
-                    // never reaches the backend.
-                    return Err(denied(
-                        vaeljs_module_policy::permissions::Verb::Fs(verb).name(),
-                    ));
                 }
+                // No string path to authorize (missing/non-string
+                // `lnkPath`, or a non-object options argument): the
+                // wrapped function validates its arguments itself and
+                // throws `TypeError` before any backend call, matching
+                // the V8 gate, which also skips the fs check when no
+                // string path is present. Denying here would mask that
+                // `TypeError` with a permission error.
             }
         }
     }
@@ -496,10 +497,24 @@ pub(crate) fn wrap_gated_platform_obj<'js>(
     for entry in obj.props::<String, Value<'js>>() {
         let (key, val) = entry?;
         if let Some(func) = val.clone().into_function() {
+            // The rest-args wrapper would report `length` 0 and an
+            // anonymous name; preserve the original function's
+            // declared arity and name (Node parity, and callers
+            // dispatching on `fn.length`).
+            let orig_obj = Object::from_value(val.clone()).ok();
+            let orig_len: usize = orig_obj
+                .as_ref()
+                .and_then(|o| o.get::<_, usize>("length").ok())
+                .unwrap_or(0);
+            let orig_name: String = orig_obj
+                .as_ref()
+                .and_then(|o| o.get::<_, String>("name").ok())
+                .unwrap_or_else(|| key.clone());
             let wrapped_val: Value<'js> = maker.call((func, specifier, key.clone()))?;
             let wrapped = wrapped_val
                 .into_function()
                 .ok_or(rquickjs::Error::Unknown)?;
+            let wrapped = wrapped.with_name(orig_name)?.with_length(orig_len)?;
             define_prop(&out, &key, wrapped)?;
         } else {
             define_prop(&out, &key, val)?;

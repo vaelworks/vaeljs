@@ -5881,10 +5881,12 @@ fn op_node_fs_stat_sync_flat<'s, 'i>(
 /// Async flat stat (FS-4): the 15-slot layout over the promise
 /// boundary as a plain `Vec<f64>` (the scratch-buffer form cannot
 /// outlive the await). Still one crossing with no serde DTO object,
-/// no `*Ns` strings, and no per-field JS property reads.
+/// no `*Ns` strings, and no per-field JS property reads. Deliberately
+/// no `#[serde]`: the `AsyncFsResult` `ToV8` shield (own
+/// `then: undefined`) must apply, or promise fulfillment assimilates
+/// a guest `Object.prototype.then`.
 #[op2]
 #[scoped]
-#[serde]
 async fn op_node_fs_stat_async_flat(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,

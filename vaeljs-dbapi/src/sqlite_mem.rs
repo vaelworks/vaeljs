@@ -2129,6 +2129,7 @@ fn memory_allowed_pragma(name: &str, has_argument: bool) -> bool {
     ]) || (!has_argument
         && in_list(&[
             "busy_timeout",
+            "cache_size",
             "cell_size_check",
             "collation_list",
             "compile_options",
@@ -2142,6 +2143,7 @@ fn memory_allowed_pragma(name: &str, has_argument: bool) -> bool {
             "page_size",
             "pragma_list",
             "schema_version",
+            "synchronous",
             "temp_store",
             "trusted_schema",
         ]))

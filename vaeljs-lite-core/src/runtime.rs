@@ -2393,7 +2393,11 @@ impl Runtime {
             + Sync
             + 'static,
     {
-        Self::with_options_and_transport(RuntimeOptions::new().with_remote(options), fetch)
+        // `allow_all` baseline (mirrors vaeljs-core): injecting a
+        // scripted transport is the explicit opt-in to remote loading;
+        // the deny-baseline defaults would refuse every load at the
+        // `net:connect` check before the transport is consulted.
+        Self::with_options_and_transport(RuntimeOptions::allow_all().with_remote(options), fetch)
     }
 
     /// Creates a QuickJS runtime over an injected remote transport and an
@@ -2417,7 +2421,7 @@ impl Runtime {
             + 'static,
     {
         Self::with_options_and_transport(
-            RuntimeOptions::new()
+            RuntimeOptions::allow_all()
                 .with_remote(options)
                 .with_import_resolver(resolver),
             fetch,

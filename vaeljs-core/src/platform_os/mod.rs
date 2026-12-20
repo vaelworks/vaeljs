@@ -65,6 +65,9 @@ pub(crate) struct PlatformOsState {
 }
 
 impl PlatformOsState {
+    // Unused when no platform submodule is compiled (e.g. a solo
+    // `vael-win32-pe` build): the submodules capture state at init.
+    #[allow(dead_code)]
     pub(crate) fn capture() -> Self {
         Self {
             driver: tokio::runtime::Handle::try_current().ok(),
@@ -73,6 +76,9 @@ impl PlatformOsState {
 }
 
 #[derive(Debug)]
+// `Type`/`Range` are constructed by the shared helpers below, which
+// are themselves unused in solo builds with no platform submodule.
+#[allow(dead_code)]
 pub(crate) enum BindingError {
     Type(&'static str),
     Range(&'static str),
@@ -779,6 +785,8 @@ impl ToV8Payload for Option<zeroize::Zeroizing<String>> {
     }
 }
 
+// Unused when no platform submodule is compiled (solo-feature builds).
+#[allow(dead_code)]
 pub(crate) trait ParseV8Input: Sized {
     fn parse_v8<'s>(
         scope: &mut v8::PinScope<'s, '_>,
@@ -786,8 +794,10 @@ pub(crate) trait ParseV8Input: Sized {
     ) -> Result<Self, BindingError>;
 }
 
+#[allow(dead_code)] // unused when no platform submodule is compiled
 pub(crate) struct JsInput<T>(pub(crate) Result<T, BindingError>);
 
+#[allow(dead_code)] // unused when no platform submodule is compiled
 impl<T> JsInput<T> {
     pub(crate) fn into_result(self) -> Result<T, BindingError> {
         self.0
@@ -1284,6 +1294,7 @@ pub(crate) fn zeroizing_bytes_to_v8<'s>(
     feature = "vael-win32",
     feature = "vael-win32-pe"
 ))]
+#[allow(dead_code)] // only caller is `parse_options_v8_inner` (unused in solo builds)
 pub(crate) fn own_descriptor_bool(
     scope: &v8::PinScope<'_, '_>,
     desc: v8::Local<'_, v8::Object>,
@@ -1311,6 +1322,7 @@ pub(crate) fn own_descriptor_bool(
     feature = "vael-win32",
     feature = "vael-win32-pe"
 ))]
+#[allow(dead_code)] // only caller is `parse_options_v8_inner` (unused in solo builds)
 pub(crate) fn own_descriptor_field<'s>(
     scope: &v8::PinScope<'s, '_>,
     desc: v8::Local<'s, v8::Object>,
@@ -1416,6 +1428,7 @@ pub(crate) fn parse_options_v8_with_key_limit<'s>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // unused when no platform submodule is compiled (solo builds)
 fn parse_options_v8_inner<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -1561,6 +1574,7 @@ fn parse_options_v8_inner<'s>(
     Ok(())
 }
 
+#[allow(dead_code)] // unused when no `read_str` consumer is compiled (solo builds)
 pub(crate) fn read_str_with_code(
     scope: &v8::PinScope<'_, '_>,
     val: v8::Local<'_, v8::Value>,

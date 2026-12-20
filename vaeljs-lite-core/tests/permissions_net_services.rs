@@ -147,6 +147,7 @@ impl CountingEcho {
         self.addr.port()
     }
 
+    #[allow(dead_code)]
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.addr.port())
     }

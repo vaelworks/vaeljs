@@ -812,7 +812,7 @@ assert(code !== "VAEL_PERMISSION_DENIED", "control grant passes gate (backend co
 /// Rev #5: `vael:unix/user.umask()` is a read (`sys:read@resource:user`)
 /// while `umask(mask)` mutates process state (`sys:control@resource:umask`).
 /// Runs isolated: umask is process-wide.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "vael-unix"))]
 #[test]
 fn unix_user_umask_read_vs_control_isolated() {
     if !run_isolated_child("unix_user_umask_read_vs_control_isolated", &[]) {
@@ -872,6 +872,7 @@ assert(umask() === orig, "umask restored");
 /// passes the gate (backend errors are distinguishable), a
 /// control-only grant does not authorize them, and mutations
 /// (`startSync`) still need control.
+#[cfg(feature = "vael-os-facades")]
 #[test]
 fn service_is_active_enabled_are_sys_read() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -924,6 +925,7 @@ assert(code === "VAEL_PERMISSION_DENIED", "startSync needs control, got " + code
 /// Rev #5: `wipeSecret(bytes)` is in-memory cleanup and stays
 /// allowed with no keyring grant at all (and after revocation), so
 /// secrets can always be scrubbed.
+#[cfg(feature = "vael-os-facades")]
 #[test]
 fn wipe_secret_allowed_after_keyring_revocation() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1005,6 +1007,7 @@ assert(code === "VAEL_PERMISSION_DENIED", "exotic wrapper import denied, got " +
 /// NEW-1: the Lite platform gate invokes raw functions through the
 /// bootstrap-captured `Reflect.apply`, so a guest replacement of
 /// `Reflect.apply` cannot steal the raw (ungated) function handle.
+#[cfg(feature = "vael-os-facades")]
 #[test]
 fn lite_platform_gate_uses_captured_reflect_apply() {
     let dir = tempfile::tempdir().expect("temp dir");

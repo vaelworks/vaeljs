@@ -60,7 +60,7 @@
 //! use vaeljs_lite_core::worker_threads::{
 //!     spawn_runtime, WorkerBudget, WorkerEntry, WorkerEvent, WorkerGroupState, WorkerValue,
 //! };
-//! use vaeljs_lite_core::Runtime;
+//! use vaeljs_lite_core::{Runtime, RuntimeOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let group = Arc::new(WorkerGroupState::new());
@@ -71,7 +71,7 @@
 //!     1,
 //!     Some(WorkerValue::Number(6.0)),
 //!     WorkerEntry::Eval("globalThis.probe = 6 * 7;".to_owned()),
-//!     |_thread| Runtime::new(),
+//!     |_thread| Runtime::with_options(RuntimeOptions::allow_all()),
 //! )?;
 //! assert!(matches!(worker.recv_event_timeout(std::time::Duration::from_secs(5)),
 //!     Some(WorkerEvent::Online { .. })));

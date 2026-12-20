@@ -3804,11 +3804,15 @@
         // A Win32 root-relative path (`\foo`, leading `\` or `/`
         // WITHOUT a drive prefix) still needs the cwd to supply its
         // drive letter: only a full drive-rooted path
-        // (`^[A-Za-z]:[\\/]`) or a UNC path (`^\\\\`) is self-contained
-        // and can skip the cwd (`sys:read`) entirely. POSIX paths
+        // (`^[A-Za-z]:[\\/]`) or a UNC path with both a server and a
+        // share segment (`^\\\\[^\\/]+[\\/][^\\/]+`) is self-contained
+        // and can skip the cwd (`sys:read`) entirely. A bare `\\`
+        // (two separators, no server) is device-less: `resolve`
+        // takes the cwd drive (`D:\` under a `D:` cwd, `\` under a
+        // POSIX cwd), so it must still consult the cwd. POSIX paths
         // keep the plain absolute test.
         const win32FullyRooted = (p) =>
-            typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\/.test(p));
+            typeof p === "string" && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(p));
         const selfContainedRoot = (p) =>
             isWin ? win32FullyRooted(p) : host.pathIsAbsolute(isWin, p);
 

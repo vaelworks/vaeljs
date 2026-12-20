@@ -4991,6 +4991,16 @@
                     return ReflectApply(val, this, args);
                 };
             }
+            // A rest-args wrapper reports `length` 0 and the literal
+            // name `gated`/`gatedAsync`; platform exports must keep
+            // the wrapped function's declared arity and name (Node
+            // parity, and callers dispatching on `fn.length`).
+            defineProperty(wrapped, "length", {
+                __proto__: null, value: val.length, configurable: true,
+            });
+            defineProperty(wrapped, "name", {
+                __proto__: null, value: val.name, configurable: true,
+            });
             defineProperty(out, key, { __proto__: null, value: wrapped, writable: true, enumerable: true, configurable: true });
         }
         return freeze(out);

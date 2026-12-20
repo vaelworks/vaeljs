@@ -8415,9 +8415,14 @@ fn host_fs_stat_async_flat<'js>(
             }
         },
         |ctx, res| match res {
-            Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
-                TypedArray::<f64>::new_copy(ctx.clone(), stat_flat_slots(&info))?.into_value(),
-            )),
+            Ok(info) => {
+                let flat = TypedArray::<f64>::new_copy(ctx.clone(), stat_flat_slots(&info))?;
+                // A host promise must not assimilate an inherited
+                // guest `then` (mirrors `resolve_dir_entries`).
+                flat.as_object()
+                    .prop("then", Property::from(Value::new_undefined(ctx.clone())))?;
+                Ok(crate::reactor::JsOutcome::Resolve(flat.into_value()))
+            }
             Err(err) => fs_error_outcome(ctx, err),
         },
     )

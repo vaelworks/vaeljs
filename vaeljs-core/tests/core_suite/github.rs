@@ -102,8 +102,14 @@ impl Server {
 }
 
 fn runtime(server: &Arc<Server>) -> Runtime {
-    Runtime::with_remote_transport(RemoteOptions::new().without_cache(), server.transport())
-        .expect("runtime")
+    // Every permission granted: entry and nested remote/import loads
+    // are `net:connect` checks, which the default (deny-baseline)
+    // runtime refuses before the transport is ever consulted.
+    Runtime::with_options_and_transport(
+        RuntimeOptions::allow_all().with_remote(RemoteOptions::new().without_cache()),
+        server.transport(),
+    )
+    .expect("runtime")
 }
 
 struct WakeSignal(mpsc::Sender<()>);
@@ -230,7 +236,11 @@ fn the_request_budget_applies_through_github_loading() {
         ),
     ]);
     let options = RemoteOptions::new().with_max_requests(1).without_cache();
-    let mut runtime = Runtime::with_remote_transport(options, server.transport()).expect("runtime");
+    let mut runtime = Runtime::with_options_and_transport(
+        RuntimeOptions::allow_all().with_remote(options),
+        server.transport(),
+    )
+    .expect("runtime");
 
     let error = runtime
         .run_url("gh:acme/widgets@v1/main.js")
@@ -276,14 +286,20 @@ fn both_schemes_share_one_cache_entry_by_raw_url() {
     let server = Server::new(&[(raw, Reply::cacheable("export const value = 1;\n"))]);
     let options = RemoteOptions::new().with_cache_dir(cache.path());
 
-    Runtime::with_remote_transport(options.clone(), server.transport())
-        .expect("runtime")
-        .run_url("gh:acme/widgets@v1/src/main.js")
-        .expect("gh entry");
-    Runtime::with_remote_transport(options, server.transport())
-        .expect("runtime")
-        .run_url("github:acme/widgets@v1/src/main.js")
-        .expect("github alias uses the cached raw URL");
+    Runtime::with_options_and_transport(
+        RuntimeOptions::allow_all().with_remote(options.clone()),
+        server.transport(),
+    )
+    .expect("runtime")
+    .run_url("gh:acme/widgets@v1/src/main.js")
+    .expect("gh entry");
+    Runtime::with_options_and_transport(
+        RuntimeOptions::allow_all().with_remote(options),
+        server.transport(),
+    )
+    .expect("runtime")
+    .run_url("github:acme/widgets@v1/src/main.js")
+    .expect("github alias uses the cached raw URL");
 
     assert_eq!(server.seen(), [raw]);
 }
