@@ -109,8 +109,28 @@ impl CountingServer {
                     Ok((mut stream, _)) => {
                         hits_c.fetch_add(1, Ordering::Relaxed);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // Read until the full header block arrives:
+                        // a single read may return partial headers,
+                        // and closing with unread data still queued
+                        // makes Windows send a TCP RST that the
+                        // client sees as a network I/O error.
+                        let mut request = Vec::new();
                         let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    request.extend_from_slice(&buf[..n]);
+                                    if request.windows(4).any(|w| w == b"\r\n\r\n".as_slice())
+                                        || request.windows(2).any(|w| w == b"\n\n".as_slice())
+                                        || request.len() > 64 * 1024
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let response = match &mode {
                             Mode::Status(status) => format!(
                                 "HTTP/1.1 {status} OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
@@ -121,6 +141,20 @@ impl CountingServer {
                             ),
                         };
                         let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        // Drain until peer EOF (bounded) so the
+                        // close cannot RST away the response on
+                        // Windows when the client sent trailing
+                        // bytes we have not consumed.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => continue,
+                                Err(_) => break,
+                            }
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -327,6 +361,11 @@ fn fetch_download_destination_check() {
     let secret = root.join("secret");
     fs::create_dir_all(&out).expect("out dir");
     fs::create_dir_all(&secret).expect("secret dir");
+    // Re-canonicalize the leaf dirs (macOS TMPDIR may sit behind
+    // /var -> /private/var) so grant selectors and the guest
+    // destination path spell the same canonical tree.
+    let out = canonical_temp_root(&out);
+    let secret = canonical_temp_root(&secret);
     let server = CountingServer::start(Some(200));
     let url = server.url("/file");
     let dest_ok = out.join("file.txt");

@@ -694,6 +694,37 @@ throwsCode(() => writeXmlFileSync({plist}, {{ a: "b" }}), "VAEL_PERMISSION_DENIE
         "denied write must not create the file"
     );
 
+    // Windows checked-mode host paths fail closed by design
+    // (`resolve_checked_host_path` denies provider fs paths), so
+    // even a granted tree is denied there; mirror the windows
+    // branches in the net suite instead of a round-trip. The
+    // plist path itself is serde_json-escaped above, so the
+    // backslashes in a Windows temp path reach JS intact.
+    if cfg!(windows) {
+        let windows_fail_closed = format!(
+            r#"
+import {{ writeXmlFileSync }} from "vael:darwin/plist";
+{ASSERT_HELPERS}
+throwsCode(() => writeXmlFileSync({plist}, {{ greeting: "hello" }}), "VAEL_PERMISSION_DENIED", "plist write fail-closed on windows");
+"#,
+            ASSERT_HELPERS = ASSERT_HELPERS,
+            plist = plist_json
+        );
+        run_scoped(
+            &windows_fail_closed,
+            &[
+                format!("--allow-fs=read@tree:{}", root.display()),
+                format!("--allow-fs=write@tree:{}", root.display()),
+            ],
+            &root,
+        );
+        assert!(
+            !plist_path.exists(),
+            "windows fail-closed write must not create the file"
+        );
+        return;
+    }
+
     let allow = format!(
         r#"
 import {{ readFileSync, writeXmlFileSync }} from "vael:darwin/plist";

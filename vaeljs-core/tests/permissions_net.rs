@@ -104,8 +104,28 @@ impl CountingServer {
                     Ok((mut stream, _)) => {
                         hits_c.fetch_add(1, Ordering::Relaxed);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // Read until the full header block arrives:
+                        // a single read may return partial headers,
+                        // and closing with unread data still queued
+                        // makes Windows send a TCP RST that the
+                        // client sees as a network I/O error.
+                        let mut request = Vec::new();
                         let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    request.extend_from_slice(&buf[..n]);
+                                    if request.windows(4).any(|w| w == b"\r\n\r\n".as_slice())
+                                        || request.windows(2).any(|w| w == b"\n\n".as_slice())
+                                        || request.len() > 64 * 1024
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let response = match &mode {
                             Mode::Status(status) => format!(
                                 "HTTP/1.1 {status} OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
@@ -116,6 +136,20 @@ impl CountingServer {
                             ),
                         };
                         let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        // Drain until peer EOF (bounded) so the
+                        // close cannot RST away the response on
+                        // Windows when the client sent trailing
+                        // bytes we have not consumed.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => continue,
+                                Err(_) => break,
+                            }
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -334,6 +368,11 @@ fn fetch_download_destination_check() {
     let secret = root.join("secret");
     fs::create_dir_all(&out).expect("out dir");
     fs::create_dir_all(&secret).expect("secret dir");
+    // Re-canonicalize the leaf dirs (macOS TMPDIR may sit behind
+    // /var -> /private/var) so grant selectors and the guest
+    // destination path spell the same canonical tree.
+    let out = canonical_temp_root(&out);
+    let secret = canonical_temp_root(&secret);
     let server = CountingServer::start(Some(200));
     let url = server.url("/file");
     let dest_ok = out.join("file.txt");
@@ -1084,17 +1123,24 @@ assert(code === "VAEL_PERMISSION_DENIED", "static registration denied, got " + c
         &flags(&[]),
     );
 
-    // Live serve(): allowed end-to-end over a real socket.
-    let ready = root.join("server.addr");
-    let entry = root.join("server.js");
-    let allowed_flags = vec![
-        "--allow-net=listen,accept@host:127.0.0.1".to_string(),
-        format!("--allow-fs=read,write@tree:{}", root.display()),
-    ];
-    fs::write(
-        &entry,
-        format!(
-            r#"
+    // Live serve(): allowed end-to-end over a real socket. On
+    // Windows checked-mode host fs fails closed (ready-file
+    // write/entry read included), so the ready file would never
+    // appear and the wait below times out; the live socket
+    // round-trip is Unix-shaped here, like the static-index test.
+    if cfg!(windows) {
+        // Skip live serve on Windows; denied-listen below still runs.
+    } else {
+        let ready = root.join("server.addr");
+        let entry = root.join("server.js");
+        let allowed_flags = vec![
+            "--allow-net=listen,accept@host:127.0.0.1".to_string(),
+            format!("--allow-fs=read,write@tree:{}", root.display()),
+        ];
+        fs::write(
+            &entry,
+            format!(
+                r#"
 import {{ writeTextFileSync }} from "vael:fs";
 import {{ createRouter, text, serve }} from "vael:http";
 let server;
@@ -1108,48 +1154,49 @@ server = serve({{ host: "127.0.0.1", port: 0 }}, mux);
 writeTextFileSync({ready:?}, server.addr);
 await server.finished;
 "#,
-            ready = ready.to_string_lossy()
-        ),
-    )
-    .expect("write server entry");
-    let entry_c = entry.clone();
-    let serve_flags = allowed_flags.clone();
-    let handle = std::thread::spawn(move || {
-        let engine = scoped_engine(&serve_flags);
-        let mut runtime =
-            Runtime::with_options(RuntimeOptions::new().with_permissions(engine)).expect("runtime");
-        runtime.run_file(&entry_c).expect("vael:http live server");
-    });
-    wait_until(Duration::from_secs(10), || {
-        fs::read_to_string(&ready)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-    });
-    let addr = fs::read_to_string(&ready).expect("ready file");
-    let mut stream = std::net::TcpStream::connect(addr.trim()).expect("connect to vael:http");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("read timeout");
-    stream
-        .write_all(b"GET /hi HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .expect("write request");
-    let mut body = String::new();
-    stream.read_to_string(&mut body).expect("read response");
-    assert!(body.contains("200"), "status line: {body}");
-    assert!(body.contains("vael-http-ok"), "handler body: {body}");
-    drop(stream);
-    // Shut the live server down through its route and join the thread.
-    let mut stream = std::net::TcpStream::connect(addr.trim()).expect("shutdown connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("read timeout");
-    stream
-        .write_all(b"GET /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .expect("write shutdown request");
-    let mut ignored = String::new();
-    let _ = stream.read_to_string(&mut ignored);
-    drop(stream);
-    handle.join().expect("server thread finishes");
+                ready = ready.to_string_lossy()
+            ),
+        )
+        .expect("write server entry");
+        let entry_c = entry.clone();
+        let serve_flags = allowed_flags.clone();
+        let handle = std::thread::spawn(move || {
+            let engine = scoped_engine(&serve_flags);
+            let mut runtime = Runtime::with_options(RuntimeOptions::new().with_permissions(engine))
+                .expect("runtime");
+            runtime.run_file(&entry_c).expect("vael:http live server");
+        });
+        wait_until(Duration::from_secs(10), || {
+            fs::read_to_string(&ready)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        });
+        let addr = fs::read_to_string(&ready).expect("ready file");
+        let mut stream = std::net::TcpStream::connect(addr.trim()).expect("connect to vael:http");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        stream
+            .write_all(b"GET /hi HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("write request");
+        let mut body = String::new();
+        stream.read_to_string(&mut body).expect("read response");
+        assert!(body.contains("200"), "status line: {body}");
+        assert!(body.contains("vael-http-ok"), "handler body: {body}");
+        drop(stream);
+        // Shut the live server down through its route and join the thread.
+        let mut stream = std::net::TcpStream::connect(addr.trim()).expect("shutdown connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        stream
+            .write_all(b"GET /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("write shutdown request");
+        let mut ignored = String::new();
+        let _ = stream.read_to_string(&mut ignored);
+        drop(stream);
+        handle.join().expect("server thread finishes");
+    }
 
     // Denied listen: serve() throws VAEL_PERMISSION_DENIED synchronously.
     run_scoped(

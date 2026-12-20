@@ -400,6 +400,7 @@ if ({expect_ok}) {{
         let mut all = vec![
             "--allow-net=connect@host:127.0.0.1",
             "--allow-env=read@glob:S3_*",
+            "--allow-run=worker@entry:eval",
         ];
         all.extend_from_slice(extra_flags);
         let engine = scoped_engine(&flags(&all));

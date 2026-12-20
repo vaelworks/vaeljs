@@ -82,16 +82,28 @@ fn bin_flag(verb: &str, name: &str) -> String {
 /// `/usr`, the temp root tree, and the ambient env probes.
 #[cfg(unix)]
 fn base_flags(root: &Path) -> Vec<String> {
-    vec![
+    let mut flags = vec![
         "--allow-fs=read,list@tree:/usr".to_owned(),
         format!("--allow-fs=read,list,write,remove@tree:{}", root.display()),
         "--allow-env=read,list@key:VAEL_PERM5_PUBLIC".to_owned(),
         "--allow-env=read,list@key:VAEL_PERM5_KEEP".to_owned(),
         "--deny-env=read,list@key:VAEL_PERM5_SECRET".to_owned(),
-    ]
+    ];
+    // Spawn also checks `fs:read` on the canonical executable.
+    // macOS keeps `sh` at /bin/sh (outside the /usr tree above)
+    // while Linux resolves /bin -> /usr/bin, so grant the
+    // canonicalized path explicitly (`canonical_bin` does the
+    // same canonicalization for the run:spawn bin grant).
+    for candidate in ["/bin/sh", "/usr/bin/sh"] {
+        if let Ok(exe) = std::fs::canonicalize(candidate) {
+            flags.push(format!("--allow-fs=read@path:{}", exe.display()));
+            break;
+        }
+    }
+    flags
 }
 
-#[cfg(unix)]
+#[allow(dead_code)]
 fn set_ambient_env() {
     // SAFETY: disjoint VAEL_PERM5_* keys set before runtime creation.
     unsafe {
@@ -125,7 +137,6 @@ throwsCode(
 // Allowed temporarily via grant below is impossible in one runtime;
 // this runtime has the spawn grant. Denied spawn above used a
 // separate runtime — see the Rust harness for the split.
-console.log("vael exec deny phase passed");
 "#;
     // Phase 1: no run:spawn grant at all.
     let source = script
