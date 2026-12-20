@@ -837,9 +837,10 @@
                     makeTypeError,
                 );
             }
-            for (let i = 0; i < out.length; i++) {
-                Object.freeze(out[i]);
-            }
+            // Per-tuple `Object.freeze` dropped (W3-6): the tuples and the
+            // sensitive list live only in private WeakMap state and are
+            // handed straight to the host op — guest code never receives a
+            // reference, and every name/value was fully validated above.
             Object.freeze(out);
             Object.freeze(sensitive);
             return { pairs: out, sensitive };
@@ -2000,7 +2001,12 @@
                 this.rstCode = undefined;
                 this.aborted = false;
                 this.headers = undefined;
-                this.sentHeaders = undefined;
+                // `defineDataProp` (not assignment) so a subclass prototype
+                // accessor for `sentHeaders` is not invoked before the
+                // private state below exists; it simply installs the own
+                // `undefined` data property (deleted again by
+                // `ServerHttp2Stream` to expose its lazy accessor).
+                defineDataProp(this, "sentHeaders", undefined);
                 this.rawTrailers = [];
                 this._timeoutTimer = null;
                 wmSet(h2StreamStates, this, {
@@ -2025,6 +2031,9 @@
                     pumping: false,
                     paused: false,
                     restart: false,
+                    pendingEvents: [],
+                    pendingEventsPrepaid: false,
+                    sentHeadersPending: null,
                 });
                 // Credit raw bytes only when Readable delivers or discards them,
                 // before decoding can change the chunk's byte length.
@@ -2079,8 +2088,8 @@
                 let count = bytes >>> 0;
                 if (count === 0) return;
                 // The native side already released credit for a final chunk
-                // delivered with its END_STREAM folded in; do not spend a
-                // second `stream_consume` op acknowledging the same bytes.
+                // delivered as a single-event batch with END_STREAM folded
+                // in; do not spend a second `stream_consume` op for it.
                 if (state.prepaidConsume > 0) {
                     const skip = Math.min(state.prepaidConsume, count);
                     state.prepaidConsume -= skip;
@@ -2350,22 +2359,42 @@
                         if (!this.readableEnded) this.push(null);
                         return;
                     }
-                    let event;
-                    try {
-                        event = await awaitIntrinsic(trackSessionOp(session,
-                            host.http2StreamNext(h2SessionStateOf(session).id, state.sid),
-                        ));
-                    } catch (error) {
+                    let batch;
+                    // The native side only prepays flow-control credit for a
+                    // coalesced final DATA chunk when it was the sole event
+                    // in its drained batch; multi-event batches are credited
+                    // by JS on delivery/discard of each chunk instead.
+                    let batchPrepaid = false;
+                    if (state.pendingEvents.length > 0) {
+                        // Remainder of an earlier drained batch that
+                        // backpressure (or a pause from a listener)
+                        // interrupted: deliver it before any new op call.
+                        batch = state.pendingEvents;
+                        state.pendingEvents = [];
+                        batchPrepaid = state.pendingEventsPrepaid === true;
+                        state.pendingEventsPrepaid = false;
+                    } else {
+                        let result;
+                        try {
+                            result = await awaitIntrinsic(trackSessionOp(session,
+                                host.http2StreamNext(h2SessionStateOf(session).id, state.sid),
+                            ));
+                        } catch (error) {
+                            if (this.destroyed) return;
+                            if (state.server && error?.code === "ERR_HTTP2_STREAM_CANCEL") return;
+                            this.destroy(error);
+                            return;
+                        }
+                        // The stream may have been destroyed locally while the
+                        // native wait was parked; its pump must not emit
+                        // secondary events or errors after teardown.
                         if (this.destroyed) return;
-                        if (state.server && error?.code === "ERR_HTTP2_STREAM_CANCEL") return;
-                        this.destroy(error);
-                        return;
+                        if (result !== null && !(arrayIsArray(result) && result.length === 0)) {
+                            batch = arrayIsArray(result) ? result : [result];
+                            batchPrepaid = batch.length === 1;
+                        }
                     }
-                    // The stream may have been destroyed locally while the
-                    // native wait was parked; its pump must not emit
-                    // secondary events or errors after teardown.
-                    if (this.destroyed) return;
-                    if (event === null) {
+                    if (batch === undefined) {
                         // A retired server stream ends cleanly here,
                         // mirroring the ERR_HTTP2_STREAM_CANCEL exemption
                         // above: slot retirement is how teardown settles a
@@ -2384,52 +2413,79 @@
                         if (!this.readableEnded) this.push(null);
                         return;
                     }
-                    this._touch();
-                    session._touch();
-                    if (event.type === "headers") {
-                        const headers = headersFromPairs(event.headers);
-                        defineDataProp(headers, ":status", event.status);
-                        this.emit("headers", headers, event.flags ?? 0);
-                    } else if (event.type === "response") {
-                        const headers = headersFromPairs(event.headers);
-                        defineDataProp(headers, ":status", event.status);
-                        this.headers = headers;
-                        this.emit("response", headers);
-                    } else if (event.type === "data") {
-                        const chunk = Buffer.from(event.data);
-                        if (event.end) state.prepaidConsume = chunk.byteLength;
-                        if (!this.push(chunk)) {
-                            state.paused = true;
-                            if (event.end) state.pendingEnd = true;
+                    // One op crossing now carries every event the native
+                    // side had already queued (W3-6 batch drain), cutting
+                    // response+data+end from separate ops to a single one.
+                    for (let i = 0; i < batch.length; i++) {
+                        if (this.destroyed) return;
+                        if (state.paused) {
+                            stashPendingEvents(state, batch, i, batchPrepaid);
                             return;
                         }
+                        const event = batch[i];
+                        this._touch();
+                        session._touch();
+                        if (event.type === "headers") {
+                            const headers = headersFromPairs(event.headers);
+                            defineDataProp(headers, ":status", event.status);
+                            this.emit("headers", headers, event.flags ?? 0);
+                        } else if (event.type === "response") {
+                            const headers = headersFromPairs(event.headers);
+                            defineDataProp(headers, ":status", event.status);
+                            this.headers = headers;
+                            this.emit("response", headers);
+                        } else if (event.type === "data") {
+                            const chunk = Buffer.from(event.data);
+                            if (event.end && batchPrepaid) state.prepaidConsume = chunk.byteLength;
+                            if (!this.push(chunk)) {
+                                state.paused = true;
+                                if (event.end) {
+                                    state.pendingEnd = true;
+                                } else {
+                                    stashPendingEvents(state, batch, i + 1, batchPrepaid);
+                                }
+                                return;
+                            }
+                            if (event.end) {
+                                state.recvEnded = true;
+                                if (!this.readableEnded) this.push(null);
+                                return;
+                            }
+                        } else if (event.type === "trailers") {
+                            this.rawTrailers = flattenHeaderPairs(event.headers);
+                            this.emit("trailers", headersFromPairs(event.headers));
+                        } else if (event.type === "end") {
+                            state.recvEnded = true;
+                            if (!this.readableEnded) this.push(null);
+                            return;
+                        } else if (event.type === "reset" || event.type === "error") {
+                            destroyFromPeer(this, state, event);
+                            return;
+                        } else {
+                            throw new Error("unknown HTTP/2 stream event type: " + String(event.type));
+                        }
+                        // Headers/response/trailers events may carry the final
+                        // END_STREAM folded in by the native side.
                         if (event.end) {
                             state.recvEnded = true;
                             if (!this.readableEnded) this.push(null);
                             return;
                         }
-                    } else if (event.type === "trailers") {
-                        this.rawTrailers = flattenHeaderPairs(event.headers);
-                        this.emit("trailers", headersFromPairs(event.headers));
-                    } else if (event.type === "end") {
-                        state.recvEnded = true;
-                        if (!this.readableEnded) this.push(null);
-                        return;
-                    } else if (event.type === "reset" || event.type === "error") {
-                        destroyFromPeer(this, state, event);
-                        return;
-                    } else {
-                        throw new Error("unknown HTTP/2 stream event type: " + String(event.type));
-                    }
-                    // Headers/response/trailers events may carry the final
-                    // END_STREAM folded in by the native side.
-                    if (event.end) {
-                        state.recvEnded = true;
-                        if (!this.readableEnded) this.push(null);
-                        return;
                     }
                 }
             }
+        }
+
+        // Keeps the undelivered remainder of a drained batch alive across a
+        // pump restart (backpressure or a listener pause) so no already-
+        // dequeued native event is ever dropped.
+        function stashPendingEvents(state, batch, from, prepaid) {
+            const rest = [];
+            for (let j = from; j < batch.length; j++) {
+                defineDataProp(rest, rest.length, batch[j]);
+            }
+            state.pendingEvents = rest;
+            state.pendingEventsPrepaid = prepaid === true;
         }
 
         function destroyFromPeer(stream, state, event) {
@@ -2684,6 +2740,10 @@
             constructor() {
                 super({ autoDestroy: true, allowHalfOpen: true, decodeStrings: false });
                 h2StreamStateOf(this).server = true;
+                // `sentHeaders` is a lazy prototype accessor on this class;
+                // drop the base constructor's own `undefined` data property
+                // so reads route through it until first materialization.
+                delete this.sentHeaders;
                 this.once("finish", () => {
                     // Respect explicit pause and pull-mode readers.
                     if (this.readableFlowing === null && !h2StreamStateOf(this).readRequested) this.resume();
@@ -2692,6 +2752,25 @@
 
             get headersSent() {
                 return h2StreamStateOf(this).responded === true;
+            }
+
+            // Lazy (W3-6): `respond()` only records the pairs + status in
+            // private state; the null-proto headers object is materialized
+            // on first read and then cached as an own data property.
+            get sentHeaders() {
+                const state = h2StreamStateOf(this);
+                const pending = state.sentHeadersPending;
+                if (pending === null) return undefined;
+                state.sentHeadersPending = null;
+                const headers = headersFromPairs(pending.pairs);
+                headers[":status"] = pending.status;
+                defineDataProp(this, "sentHeaders", headers);
+                return headers;
+            }
+
+            set sentHeaders(value) {
+                h2StreamStateOf(this).sentHeadersPending = null;
+                defineDataProp(this, "sentHeaders", value);
             }
 
             respond(headers = {}, options = {}) {
@@ -2751,8 +2830,8 @@
                 state.endStream = endStream;
                 state.bodyless = bodyless;
                 state.waitForTrailers = !endStream && ownOpt(options, "waitForTrailers") === true;
-                this.sentHeaders = headersFromPairs(pairs);
-                this.sentHeaders[":status"] = status;
+                delete this.sentHeaders;
+                state.sentHeadersPending = { pairs, status };
                 if (endStream && !this.writableEnded) this.end();
             }
 
@@ -3333,25 +3412,37 @@
             stream.id = event.id;
             stream.headers = headers;
             setAdd(sessionState.streams, stream);
-            continueNative(trackSessionOp(session,
-                host.http2ServerStreamTerminal(sessionState.id, state.sid),
-            ), (event) => {
-                if (event !== null) destroyFromPeer(stream, state, event);
-            }, (error) => {
-                if (stream.destroyed) return;
-                // Driver-exit cancellation of the terminal waiter is session
-                // teardown, not a stream failure: destroy silently (as
-                // `finishServerSession` does) instead of emitting an
-                // `"error"` the server handler may not be listening for.
-                const code = error && error.code;
-                if (session.destroyed || code === "ERR_HTTP2_STREAM_CANCEL"
-                    || code === "ERR_HTTP2_INVALID_SESSION") {
-                    if (!stream.readableEnded) stream.aborted = true;
-                    stream.destroy();
-                } else {
-                    stream.destroy(error);
-                }
-            });
+            // W3-6: a stream whose HEADERS already carried END_STREAM
+            // (every bodyless GET) can never deliver DATA or trailers, so
+            // the readable pump is a redundant parked op. The terminal
+            // waiter is still needed when the handler is async: a peer
+            // RST_STREAM arriving before it responds must deliver
+            // aborted/close and retire the stream. Run the handler first
+            // so a synchronous handler (`respond(...); end(...)`, which
+            // sets `sendFinished`) can skip parking the waiter entirely.
+            const arrivedEnded = (event.flags & 1) !== 0;
+            const parkTerminal = () => {
+                continueNative(trackSessionOp(session,
+                    host.http2ServerStreamTerminal(sessionState.id, state.sid),
+                ), (event) => {
+                    if (event !== null) destroyFromPeer(stream, state, event);
+                }, (error) => {
+                    if (stream.destroyed) return;
+                    // Driver-exit cancellation of the terminal waiter is session
+                    // teardown, not a stream failure: destroy silently (as
+                    // `finishServerSession` does) instead of emitting an
+                    // `"error"` the server handler may not be listening for.
+                    const code = error && error.code;
+                    if (session.destroyed || code === "ERR_HTTP2_STREAM_CANCEL"
+                        || code === "ERR_HTTP2_INVALID_SESSION") {
+                        if (!stream.readableEnded) stream.aborted = true;
+                        stream.destroy();
+                    } else {
+                        stream.destroy(error);
+                    }
+                });
+            };
+            if (!arrivedEnded) parkTerminal();
             try {
                 session.emit("stream", stream, headers, event.flags);
                 server.emit("stream", stream, headers, event.flags);
@@ -3360,7 +3451,13 @@
                         new Http2ServerResponse(stream));
                 }
             } finally {
-                stream._startPump();
+                if (!arrivedEnded) {
+                    stream._startPump();
+                } else {
+                    state.recvEnded = true;
+                    if (!stream.destroyed && !stream.readableEnded) stream.push(null);
+                    if (!stream.destroyed && !state.sendFinished) parkTerminal();
+                }
             }
         }
 

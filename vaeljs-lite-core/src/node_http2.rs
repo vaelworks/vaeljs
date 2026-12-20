@@ -31,6 +31,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rquickjs::function::Rest;
+use rquickjs::object::Property;
 use rquickjs::{Array, Ctx, FromJs, Function, Object, Promise, TypedArray, Value};
 use serde_json::{Value as Json, json};
 use simoom_h2::{Config, Connection, ErrorCode, Event};
@@ -217,6 +218,9 @@ enum Out {
     Null,
     Number(u64),
     Json(Json),
+    /// Every already-queued event for one stream, drained by a single
+    /// `http2StreamNext` crossing (W3-6 batch drain).
+    StreamEvents(Vec<Queued>),
 }
 
 fn out_value<'js>(ctx: &Ctx<'js>, out: Out) -> rquickjs::Result<Value<'js>> {
@@ -225,6 +229,31 @@ fn out_value<'js>(ctx: &Ctx<'js>, out: Out) -> rquickjs::Result<Value<'js>> {
         Out::Null => Value::new_null(ctx.clone()),
         Out::Number(number) => rquickjs::IntoJs::into_js(number, ctx)?,
         Out::Json(value) => ctx.json_parse(value.to_string())?,
+        Out::StreamEvents(events) => {
+            let array = Array::new(ctx.clone())?;
+            // Byte reservations stay alive until every DATA payload has
+            // been copied into its typed array, mirroring
+            // `settle_stream_data`.
+            let mut permits = Vec::new();
+            for (index, event) in events.into_iter().enumerate() {
+                let value = match event {
+                    Queued::Json(json) => ctx.json_parse(json.to_string())?,
+                    Queued::Data(bytes, permit) => {
+                        permits.push(permit);
+                        let data = TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value();
+                        let object = Object::new(ctx.clone())?;
+                        object.set("type", "data")?;
+                        object.set("data", data)?;
+                        object.into_value()
+                    }
+                };
+                array.as_object().prop(
+                    index as u32,
+                    Property::from(value).writable().enumerable().configurable(),
+                )?;
+            }
+            array.into_value()
+        }
     })
 }
 
@@ -3069,23 +3098,30 @@ impl Driver {
         // consumed while its command is still queued. Rechecking here —
         // before entering `poll(2)` — catches it; a command enqueued
         // after this point leaves a byte in the pipe and wakes poll.
-        if self.session.stopped.load(Ordering::SeqCst)
-            || self.state.stopped.load(Ordering::SeqCst)
+        if self.session.stopped.load(Ordering::Relaxed)
+            || self.state.stopped.load(Ordering::Relaxed)
             || !self.session.lock().commands.is_empty()
         {
             return;
         }
-        let mut items: Vec<(std::os::fd::BorrowedFd<'_>, bool, bool)> = Vec::with_capacity(2);
-        if let Some(rx) = &wake_guard {
-            items.push((rx.as_fd(), true, false));
-        }
-        items.push((self.transport.tcp().as_fd(), true, want_write));
         let effective = if wake_guard.is_some() {
             timeout
         } else {
             timeout.min(IO_TIMEOUT)
         };
-        match vaeljs_node_core::net::poll_wait(&mut items, effective) {
+        // Stack slices instead of a heap `Vec` per poll wait (W3-6 hot-loop
+        // hygiene); at most the wake fd plus the transport fd are polled.
+        let result = if let Some(rx) = &wake_guard {
+            let mut items = [
+                (rx.as_fd(), true, false),
+                (self.transport.tcp().as_fd(), true, want_write),
+            ];
+            vaeljs_node_core::net::poll_wait(&mut items, effective)
+        } else {
+            let mut items = [(self.transport.tcp().as_fd(), true, want_write)];
+            vaeljs_node_core::net::poll_wait(&mut items, effective)
+        };
+        match result {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => thread::sleep(IO_TIMEOUT),
@@ -3104,8 +3140,8 @@ impl Driver {
         let _ = self.transport.tcp().set_nonblocking(true);
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
-            if self.session.stopped.load(Ordering::SeqCst)
-                || self.state.stopped.load(Ordering::SeqCst)
+            if self.session.stopped.load(Ordering::Relaxed)
+                || self.state.stopped.load(Ordering::Relaxed)
             {
                 self.destroyed = true;
                 break;
@@ -4977,13 +5013,15 @@ fn host_stream_next<'js>(
             settle(&runtime.state.queue, op, Ok(Out::Null));
             return Ok(promise);
         };
-        let queued = slot.events.pop_front();
+        // Batch drain (W3-6): take every already-queued event in this one
+        // crossing instead of popping a single event per async op.
+        let queued: Vec<Queued> = slot.events.drain(..).collect();
         // Never park a waiter once the driver has exited (or is stopping):
         // no driver remains to settle it. Queued events above still drain
         // first; with nothing queued the pump sees a clean end.
         let finished = slot.finished || session_finished || session.stopped.load(Ordering::SeqCst);
         let mut displaced = None;
-        if queued.is_none() && !finished {
+        if queued.is_empty() && !finished {
             displaced = slot.next_op.replace(op);
         }
         (queued, finished, displaced)
@@ -4991,13 +5029,10 @@ fn host_stream_next<'js>(
     if let Some(old) = displaced {
         settle(&runtime.state.queue, old, Ok(Out::Null));
     }
-    match queued {
-        Some(Queued::Json(event)) => settle(&runtime.state.queue, op, Ok(Out::Json(event))),
-        Some(Queued::Data(bytes, permit)) => {
-            settle_stream_data(&runtime.state.queue, op, bytes, permit)
-        }
-        None if finished => settle(&runtime.state.queue, op, Ok(Out::Null)),
-        None => {}
+    if !queued.is_empty() {
+        settle(&runtime.state.queue, op, Ok(Out::StreamEvents(queued)));
+    } else if finished {
+        settle(&runtime.state.queue, op, Ok(Out::Null));
     }
     Ok(promise)
 }

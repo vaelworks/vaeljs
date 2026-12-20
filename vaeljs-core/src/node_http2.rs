@@ -113,9 +113,9 @@ const CLOSE_READ_GRACE: Duration = Duration::from_secs(1);
 
 struct StreamEvents {
     data: AsyncMutex<mpsc::Receiver<Http2StreamEvent>>,
-    /// One event peeked past while coalescing a trailing `End` into the
-    /// event ahead of it (see `stream_next_impl`). Only touched while the
-    /// `data` lock is held, so a plain mutex is sufficient.
+    /// One event buffered ahead of the channel (see `stream_next_impl`).
+    /// Only touched while the `data` lock is held, so a plain mutex is
+    /// sufficient.
     pending: std::sync::Mutex<Option<Http2StreamEvent>>,
     terminal: watch::Receiver<Option<Http2StreamEvent>>,
 }
@@ -2679,9 +2679,11 @@ fn stream_events(
 }
 
 /// Releases receive credit for `bytes` already handed to JS. Used when a
-/// `Data` event is delivered with its trailing `End` folded in: the bytes
-/// are in JS hands now, so the follow-up `stream_consume` op is redundant
-/// (the JS pump skips its acknowledgement for such a prepaid final chunk).
+/// single-event batch delivers a `Data` event with its trailing `End`
+/// folded in: the bytes are in JS hands now, so the follow-up
+/// `stream_consume` op is redundant (the JS pump skips its acknowledgement
+/// for such a prepaid final chunk). Multi-event batches must not use this:
+/// their final chunk may still be queued in JS under backpressure.
 fn release_delivered_bytes(inner: &Arc<Http2Inner>, session_id: u32, stream_id: u32, bytes: u64) {
     if bytes == 0 {
         return;
@@ -2704,14 +2706,20 @@ fn release_delivered_bytes(inner: &Arc<Http2Inner>, session_id: u32, stream_id: 
     }
 }
 
+/// Upper bound on events drained into one `stream_next` reply (W3-6).
+/// The native channel itself is far shallower, so this only bounds the
+/// batch when a fast producer keeps the queue non-empty while we drain;
+/// anything past the cap stays queued for the next call.
+const MAX_STREAM_NEXT_BATCH: usize = 64;
+
 async fn stream_next_impl(
     inner: &Arc<Http2Inner>,
     session_id: u32,
     stream_id: u32,
-) -> Result<Http2StreamEvent, Http2OpError> {
+) -> Result<Vec<Http2StreamEvent>, Http2OpError> {
     let (events, server) = stream_events(inner, session_id, stream_id)?;
     let mut receiver = events.data.lock().await;
-    let mut event = match events.pending.lock().ok().and_then(|mut slot| slot.take()) {
+    let first = match events.pending.lock().ok().and_then(|mut slot| slot.take()) {
         Some(event) => event,
         None => receiver.recv().await.ok_or_else(|| {
             http2_err(
@@ -2720,53 +2728,73 @@ async fn stream_next_impl(
             )
         })?,
     };
-    // Coalesce a trailing `End` sitting directly behind this event: small
-    // responses are `Response, Data, End`, and folding the `End` saves a
-    // whole `stream_next` op round trip per request. A non-`End` successor
-    // is stashed in the one-slot pending box for the next call.
+    // Batch drain (W3-6): return every event already queued behind the
+    // awaited one in this single op crossing, so a JS pump that would
+    // otherwise issue one async op per event (`Response`, `Data`, ...)
+    // settles them all from one reply. A trailing `End` sitting directly
+    // behind the last drained data/head event is folded into it (its
+    // `end` flag set), exactly as the old single-event coalescing did;
+    // a standalone `End` is delivered as-is. Flow credit for a folded
+    // final DATA chunk is only released here for a single-event batch:
+    // in a multi-event batch the chunk may sit undelivered in JS
+    // `pendingEvents` under backpressure, so credit must follow its
+    // actual delivery/discard there instead of this batch dequeue.
+    let mut batch = vec![first];
     let mut coalesced_end = false;
     if matches!(
-        event,
+        batch[0],
         Http2StreamEvent::Headers { .. }
             | Http2StreamEvent::Response { .. }
             | Http2StreamEvent::Data { .. }
             | Http2StreamEvent::Trailers { .. }
     ) {
-        match receiver.try_recv() {
-            Ok(Http2StreamEvent::End) => coalesced_end = true,
-            Ok(next) => {
-                if let Ok(mut slot) = events.pending.lock() {
-                    *slot = Some(next);
+        while batch.len() < MAX_STREAM_NEXT_BATCH {
+            match receiver.try_recv() {
+                Ok(Http2StreamEvent::End) => {
+                    coalesced_end = true;
+                    break;
                 }
+                Ok(next) => batch.push(next),
+                Err(_) => break,
             }
-            Err(_) => {}
         }
     }
     if coalesced_end {
-        let data_len = match &mut event {
-            Http2StreamEvent::Headers { end, .. }
-            | Http2StreamEvent::Response { end, .. }
-            | Http2StreamEvent::Trailers { end, .. } => {
+        let data_len = match batch.last_mut() {
+            Some(
+                Http2StreamEvent::Headers { end, .. }
+                | Http2StreamEvent::Response { end, .. }
+                | Http2StreamEvent::Trailers { end, .. },
+            ) => {
                 *end = true;
                 0
             }
-            Http2StreamEvent::Data { data, end } => {
+            Some(Http2StreamEvent::Data { data, end }) => {
                 *end = true;
                 data.0.len() as u64
             }
             _ => 0,
         };
-        release_delivered_bytes(inner, session_id, stream_id, data_len);
+        if batch.len() == 1 {
+            release_delivered_bytes(inner, session_id, stream_id, data_len);
+        }
     }
-    if (matches!(
-        event,
-        Http2StreamEvent::Reset { .. } | Http2StreamEvent::Error { .. }
-    ) || (!server && (coalesced_end || matches!(event, Http2StreamEvent::End))))
+    let saw_terminal = batch.iter().any(|event| {
+        matches!(
+            event,
+            Http2StreamEvent::Reset { .. } | Http2StreamEvent::Error { .. }
+        )
+    });
+    let saw_end = coalesced_end
+        || batch
+            .iter()
+            .any(|event| matches!(event, Http2StreamEvent::End));
+    if (saw_terminal || (!server && saw_end))
         && let Ok(mut finished) = inner.finished_streams.lock()
     {
         finished.remove(&(session_id, stream_id));
     }
-    Ok(event)
+    Ok(batch)
 }
 
 #[op2]
@@ -2794,7 +2822,7 @@ pub(crate) async fn op_node_http2_stream_next(
     state: Rc<RefCell<OpState>>,
     session_id: u32,
     stream_id: u32,
-) -> Result<Option<Http2StreamEvent>, Http2OpError> {
+) -> Result<Option<Vec<Http2StreamEvent>>, Http2OpError> {
     let inner = http2_state(&state);
     Ok(Some(stream_next_impl(&inner, session_id, stream_id).await?))
 }
