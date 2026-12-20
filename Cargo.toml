@@ -160,8 +160,8 @@ http = "1"
 http-body-util = "0.1"
 # HTTP date parsing for cache freshness and `Age` handling. Small, MIT/Apache-2.0.
 httpdate = "1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
 # SHA-2 and HMAC are the RustCrypto crates already linked transitively by the
 # neotales age and SSH backends. The `vael:crypto` hash surface uses the same
 # reviewed versions directly.

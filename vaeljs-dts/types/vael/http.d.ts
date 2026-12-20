@@ -1500,6 +1500,24 @@ declare module "vael:http" {
     /** Response write stall deadline in milliseconds. Default 30000. Maximum 600000. @since 0.0.0-alpha.20 */
     writeTimeoutMs?: number;
     /**
+     * Enable cleartext HTTP/2 prior-knowledge (`h2c`) alongside
+     * HTTP/1.1 on the same port. Default `false`: the server stays
+     * HTTP/1.1-only, so an h2c preface on the port is rejected rather
+     * than sniffed (safe behind naive reverse proxies). When `true`,
+     * both HTTP/1.1 and multiplexed HTTP/2 requests are served on the
+     * one port with bounded HTTP/2 limits (at most 128 concurrent
+     * streams per connection, Rapid-Reset reset-stream budgets,
+     * flow-control windows, header-list and frame-size caps, and
+     * keep-alive ping interval/timeout). No TLS/ALPN and no HTTP/1.1
+     * `Upgrade: h2c` — cleartext prior-knowledge only. When enabled,
+     * each connection's in-flight responses are additionally capped
+     * at half the server response budget (32 MiB by default; excess
+     * responses degrade to `503`), and a connection whose writes make
+     * no progress for a full `writeTimeoutMs` is aborted as stalled.
+     * @since 0.0.0-alpha.26
+     */
+    http2?: boolean;
+    /**
      * Bound for `close()` / `finished` handler drain. Default 5000.
      * @since 0.0.0-alpha.20
      */
@@ -1521,7 +1539,8 @@ declare module "vael:http" {
   }
 
   /**
-   * Running HTTP/1.1 server handle returned by `serve()`.
+   * Running HTTP server handle returned by `serve()` (HTTP/1.1, plus
+   * cleartext HTTP/2 prior-knowledge when `ServeOptions.http2` is true).
    *
    * @since 0.0.0-alpha.0
    */
@@ -1568,7 +1587,7 @@ declare module "vael:http" {
   }
 
   /**
-   * Start a live HTTP/1.1 server backed by `hyper` and `tokio::net::TcpListener`.
+   * Start a live HTTP server backed by `hyper` and `tokio::net::TcpListener`.
    *
    * @param handlerOrMux Request handler function or `ServeMux` router instance.
    * @returns Running `Server` handle.
@@ -1598,7 +1617,7 @@ declare module "vael:http" {
   export function serve(handlerOrMux: Handler | ServeMux): Server;
 
   /**
-   * Start a live HTTP/1.1 server backed by `hyper` and `tokio::net::TcpListener` with explicit options.
+   * Start a live HTTP server backed by `hyper` and `tokio::net::TcpListener` with explicit options.
    *
    * @param options Server bind host, port, body limit, and optional abort signal.
    * @param handlerOrMux Request handler function or `ServeMux` router instance.

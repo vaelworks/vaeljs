@@ -3592,4 +3592,694 @@ assert.strictEquals(ok.text(), "ok");
 "#,
         );
     }
+
+    #[test]
+    fn serve_http2_option_rejects_non_boolean_values() {
+        run_js(
+            r#"
+import assert from "node:assert/strict";
+import { serve, text } from "vael:http";
+
+for (const bad of ["true", "yes", 1, 0, {}, [], null]) {
+    assert.throws(
+        () => serve({ host: "127.0.0.1", port: 0, http2: bad }, () => text("ok")),
+        TypeError,
+        `http2=${String(bad)} must throw TypeError`,
+    );
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn live_server_http2_false_rejects_h2c_preface_and_serves_http1() {
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text } from "vael:http";
+
+let server;
+const mux = createRouter()
+    .get("/hello", () => text("hello-http1"))
+    .post("/shutdown", () => {
+        Promise.resolve().then(() => server.close());
+        return text("bye");
+    });
+
+server = serve({ host: "127.0.0.1", port: 0 }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+await server.finished;
+"#,
+        );
+
+        // HTTP/1.1 works cleanly by default.
+        let resp = send_raw_http(
+            &addr,
+            "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("hello-http1"), "{resp}");
+
+        // An h2c prior-knowledge preface must NOT be sniffed/served:
+        // no handler body and no 200 response may come back.
+        let mut stream = TcpStream::connect(&addr).expect("connect h2c preface probe");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .expect("write h2c preface");
+        let mut probe = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    probe.extend_from_slice(&chunk[..n]);
+                    if probe.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let probe_text = String::from_utf8_lossy(&probe);
+        assert!(
+            !probe_text.contains("hello-http1"),
+            "h2c preface must not reach the handler when http2 is false: {probe_text:?}"
+        );
+        assert!(
+            !probe_text.starts_with("HTTP/1.1 200"),
+            "h2c preface must not produce a 200 when http2 is false: {probe_text:?}"
+        );
+        drop(stream);
+
+        // The server is still healthy for HTTP/1.1 afterwards.
+        let resp2 = send_raw_http(
+            &addr,
+            "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp2}");
+        assert!(resp2.ends_with("hello-http1"), "{resp2}");
+
+        let shut = send_raw_http(
+            &addr,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(shut.starts_with("HTTP/1.1 200 OK\r\n"), "{shut}");
+        handle.join().expect("http1-only server exited cleanly");
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[test]
+    fn live_server_http2_true_serves_http1_and_multiplexed_h2c() {
+        run_js(
+            r##"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import { Buffer } from "node:buffer";
+import { createRouter, json, serve, text } from "vael:http";
+
+const mux = createRouter()
+    .get("/hello", () => text("hello-dual"))
+    .get("/item/{id}", (req) => json({ id: req.param("id"), host: req.header("host") ?? null }))
+    .post("/echo", async (req) => text(`echo:${await req.text()}`));
+
+const server = serve({ host: "127.0.0.1", port: 0, http2: true }, mux);
+const base = `http://${server.addr}`;
+
+function withTimeout(promise, label) {
+    return Promise.race([
+        promise,
+        new Promise((_resolve, reject) =>
+            setTimeout(() => reject(new Error(`timed out: ${label}`)), 10000),
+        ),
+    ]);
+}
+
+// HTTP/1.1 on the same port still works.
+const http1Res = await withTimeout(fetch(`${base}/hello`), "http1 fetch");
+assert.equal(http1Res.status, 200);
+assert.equal(await http1Res.text(), "hello-dual");
+
+// HTTP/2 prior-knowledge (h2c) over a single multiplexed session.
+const session = http2.connect(base);
+await withTimeout(
+    new Promise((resolve, reject) => {
+        session.on("connect", resolve);
+        session.on("error", reject);
+    }),
+    "h2 session connect",
+);
+
+function request(path, method, body) {
+    return new Promise((resolve, reject) => {
+        const headers = { ":method": method, ":path": path };
+        if (body !== undefined) headers["content-type"] = "text/plain";
+        const stream = session.request(headers);
+        let status = 0;
+        let text = "";
+        stream.on("error", reject);
+        stream.on("response", (value) => { status = value[":status"]; });
+        stream.on("data", (chunk) => { text += Buffer.from(chunk).toString("utf8"); });
+        stream.on("end", () => resolve({ status, text }));
+        stream.end(body);
+    });
+}
+
+try {
+    const results = await withTimeout(
+        Promise.all([
+            request("/hello", "GET"),
+            request("/echo", "POST", "h2-payload"),
+            request("/item/7", "GET"),
+            request("/hello", "GET"),
+            request("/hello", "GET"),
+            request("/echo", "POST", "second-stream"),
+        ]),
+        "multiplexed h2 requests",
+    );
+    assert.deepEqual(results[0], { status: 200, text: "hello-dual" });
+    assert.deepEqual(results[1], { status: 200, text: "echo:h2-payload" });
+    assert.equal(results[2].status, 200);
+    assert.deepEqual(JSON.parse(results[2].text), { id: "7", host: server.addr });
+    assert.deepEqual(results[3], { status: 200, text: "hello-dual" });
+    assert.deepEqual(results[4], { status: 200, text: "hello-dual" });
+    assert.deepEqual(results[5], { status: 200, text: "echo:second-stream" });
+} finally {
+    session.close();
+}
+
+// Clean shutdown after dual-protocol traffic.
+await withTimeout(server.close(), "server close");
+await withTimeout(server.finished, "server finished");
+"##,
+        );
+    }
+
+    // --- Raw HTTP/2 protocol tests (h2 client) ---
+
+    #[cfg(feature = "node-http2")]
+    async fn h2_client(
+        addr: &str,
+        window_size: Option<u32>,
+    ) -> (
+        h2::client::SendRequest<bytes::Bytes>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect h2 client");
+        let mut builder = h2::client::Builder::new();
+        if let Some(window) = window_size {
+            builder.initial_window_size(window);
+        }
+        let (send, conn) = builder.handshake(stream).await.expect("h2 handshake");
+        let handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (send, handle)
+    }
+
+    #[cfg(feature = "node-http2")]
+    fn h2_request(uri: &str, headers: &[(&str, &str)]) -> http::Request<()> {
+        let mut builder = http::Request::builder()
+            .method("GET")
+            .version(http::Version::HTTP_2)
+            .uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(()).expect("build h2 request")
+    }
+
+    #[cfg(feature = "node-http2")]
+    async fn h2_status(
+        send: &mut h2::client::SendRequest<bytes::Bytes>,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> u16 {
+        let (response, _stream) = send
+            .send_request(h2_request(uri, headers), true)
+            .expect("send h2 request");
+        let response = tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .expect("h2 response timed out")
+            .expect("h2 response stream");
+        response.status().as_u16()
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[tokio::test]
+    async fn live_http2_authority_host_validation_rejects_conflicts_duplicates_and_userinfo() {
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text } from "vael:http";
+
+let server;
+const mux = createRouter()
+    .get("/hello", () => text("hello"))
+    .post("/shutdown", () => {
+        Promise.resolve().then(() => server.close());
+        return text("bye");
+    });
+
+server = serve({ host: "127.0.0.1", port: 0, http2: true }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+await server.finished;
+"#,
+        );
+
+        let (mut send, conn_handle) = h2_client(&addr, None).await;
+
+        // Conflicting :authority + Host -> 400.
+        assert_eq!(
+            h2_status(
+                &mut send,
+                "http://good.example/hello",
+                &[("host", "bad.example")],
+            )
+            .await,
+            400
+        );
+        // Duplicate Host -> 400.
+        assert_eq!(
+            h2_status(
+                &mut send,
+                "http://dup.example/hello",
+                &[("host", "dup.example"), ("host", "other.example")],
+            )
+            .await,
+            400
+        );
+        // :authority with userinfo '@' -> 400.
+        assert_eq!(
+            h2_status(&mut send, "http://user@userinfo.example/hello", &[]).await,
+            400
+        );
+        // Host with invalid authority syntax (space) -> 400.
+        assert_eq!(
+            h2_status(
+                &mut send,
+                "http://syntax.example/hello",
+                &[("host", "bad host.example")],
+            )
+            .await,
+            400
+        );
+        // Matching :authority + Host (ASCII case-insensitive) -> 200.
+        assert_eq!(
+            h2_status(
+                &mut send,
+                "http://GOOD.example/hello",
+                &[("host", "good.EXAMPLE")],
+            )
+            .await,
+            200
+        );
+        // :authority alone -> 200 (host synthesized server-side).
+        assert_eq!(
+            h2_status(&mut send, "http://alone.example/hello", &[]).await,
+            200
+        );
+
+        drop(send);
+        conn_handle.abort();
+
+        let shut = send_raw_http(
+            &addr,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(shut.starts_with("HTTP/1.1 200 OK\r\n"), "{shut}");
+        handle.join().expect("authority server exited cleanly");
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[tokio::test]
+    async fn live_http2_stream_reset_cancels_only_that_stream() {
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text } from "vael:http";
+
+let server;
+const mux = createRouter()
+    .get("/slow", async () => {
+        // Never released: only the client's RST_STREAM ends this stream.
+        await new Promise(() => {});
+        return text("slow-done");
+    })
+    .get("/fast", () => text("fast-done"))
+    .post("/shutdown", () => {
+        Promise.resolve().then(() => server.close());
+        return text("bye");
+    });
+
+server = serve({ host: "127.0.0.1", port: 0, http2: true, shutdownTimeoutMs: 1000 }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+await server.finished;
+"#,
+        );
+
+        let (mut send, conn_handle) = h2_client(&addr, None).await;
+
+        let (slow_response, mut slow_stream) = send
+            .send_request(h2_request("http://reset.example/slow", &[]), true)
+            .expect("send slow request");
+
+        // Sibling stream on the same connection completes while /slow pends.
+        assert_eq!(
+            h2_status(&mut send, "http://reset.example/fast", &[]).await,
+            200
+        );
+
+        // RST_STREAM on the slow stream only.
+        slow_stream.send_reset(h2::Reason::CANCEL);
+        let reset = tokio::time::timeout(Duration::from_secs(5), slow_response)
+            .await
+            .expect("reset response timed out");
+        assert!(reset.is_err(), "reset stream must error, got {reset:?}");
+
+        // The connection and sibling streams stay usable after the reset.
+        assert_eq!(
+            h2_status(&mut send, "http://reset.example/fast", &[]).await,
+            200
+        );
+
+        drop(send);
+        conn_handle.abort();
+
+        let shut = send_raw_http(
+            &addr,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(shut.starts_with("HTTP/1.1 200 OK\r\n"), "{shut}");
+        handle.join().expect("reset server exited cleanly");
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[tokio::test]
+    async fn live_http2_connection_loss_signals_all_pending_streams() {
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text, json } from "vael:http";
+
+const cancelled = [];
+function stallStream(name) {
+    let enqueued = false;
+    return new Response(new ReadableStream({
+        pull(controller) {
+            if (enqueued) return; // next read stalls until disconnect
+            enqueued = true;
+            controller.enqueue(new TextEncoder().encode("partial"));
+        },
+        cancel() { cancelled.push(name); },
+    }));
+}
+
+let server;
+const mux = createRouter()
+    .get("/stall-a", () => stallStream("stall-a"))
+    .get("/stall-b", () => stallStream("stall-b"))
+    .get("/events", () => json({ cancelled }))
+    .get("/ok", () => text("ok"))
+    .post("/shutdown", () => {
+        Promise.resolve().then(() => server.close());
+        return text("bye");
+    });
+
+server = serve({ host: "127.0.0.1", port: 0, http2: true }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+await server.finished;
+"#,
+        );
+
+        let (mut send, conn_handle) = h2_client(&addr, None).await;
+        let (_resp_a, _stream_a) = send
+            .send_request(h2_request("http://loss.example/stall-a", &[]), true)
+            .expect("send stall-a");
+        let (_resp_b, _stream_b) = send
+            .send_request(h2_request("http://loss.example/stall-b", &[]), true)
+            .expect("send stall-b");
+
+        // Let both handlers enter their stalled body reads, then lose
+        // the whole connection.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(send);
+        conn_handle.abort();
+
+        // Both pending streams must observe the disconnect (their
+        // ReadableStream cancels fire) — one of them is not enough.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = send_raw_http(
+                &addr,
+                "GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            if events.contains("stall-a") && events.contains("stall-b") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pending streams were not both signalled after connection loss: {events}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let ok = send_raw_http(
+            &addr,
+            "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        assert!(ok.ends_with("ok"), "{ok}");
+
+        let shut = send_raw_http(
+            &addr,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(shut.starts_with("HTTP/1.1 200 OK\r\n"), "{shut}");
+        handle
+            .join()
+            .expect("connection-loss server exited cleanly");
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[tokio::test]
+    async fn live_http2_graceful_shutdown_with_active_streams() {
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text } from "vael:http";
+
+const mux = createRouter().get("/slow", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    return text("slow-done");
+});
+const server = serve({ host: "127.0.0.1", port: 0, http2: true, shutdownTimeoutMs: 3000 }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+setTimeout(() => { void server.close(); }, 120);
+await server.finished;
+"#,
+        );
+
+        let (mut send, conn_handle) = h2_client(&addr, None).await;
+        assert_eq!(
+            h2_status(&mut send, "http://graceful.example/slow", &[]).await,
+            200
+        );
+        drop(send);
+        conn_handle.abort();
+        join_with_timeout(handle, 5, "http2 graceful-shutdown server");
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[tokio::test]
+    async fn live_http2_flow_control_stall_bounded_by_budget_and_write_timeout() {
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text } from "vael:http";
+
+let server;
+const mux = createRouter()
+    .get("/big", () => text("x".repeat(1024 * 1024)))
+    .get("/huge", () => text("x".repeat(33 * 1024 * 1024)))
+    .get("/ok", () => text("ok"))
+    .post("/shutdown", () => {
+        Promise.resolve().then(() => server.close());
+        return text("bye");
+    });
+
+server = serve({ host: "127.0.0.1", port: 0, http2: true, writeTimeoutMs: 3000 }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+await server.finished;
+"#,
+        );
+
+        // A single oversized response (33 MiB > the strict 32 MiB
+        // per-connection cap = half the 64 MiB server budget) degrades to
+        // 503 immediately — there is no bypass letting one connection
+        // reserve the whole server budget.
+        {
+            let (mut huge_send, huge_handle) = h2_client(&addr, None).await;
+            assert_eq!(
+                h2_status(&mut huge_send, "http://stall.example/huge", &[]).await,
+                503,
+                "oversized single response must be rejected by the per-connection cap"
+            );
+            drop(huge_send);
+            huge_handle.abort();
+        }
+
+        // Peer advertises a zero stream window and never reads bodies:
+        // response bytes stall in h2 flow control. 40 x 1 MiB exceeds the
+        // 32 MiB per-connection cap, so later responses degrade to 503
+        // while the first 32 MiB stays pinned by the stall.
+        let (mut send, conn_handle) = h2_client(&addr, Some(0)).await;
+        let mut pending = Vec::new();
+        for _ in 0..40 {
+            let (response, _stream) = send
+                .send_request(h2_request("http://stall.example/big", &[]), true)
+                .expect("send big request");
+            pending.push(response);
+        }
+
+        // Keep the Response objects (and their RecvStreams) alive until
+        // the abort assertion below: dropping them would RST_STREAM
+        // each stall and release the server bodies early.
+        let mut responses = Vec::new();
+        for response in pending {
+            let response = tokio::time::timeout(Duration::from_secs(10), response)
+                .await
+                .expect("stalled response headers timed out")
+                .expect("stalled response stream");
+            responses.push(response);
+        }
+        let statuses: Vec<u16> = responses.iter().map(|r| r.status().as_u16()).collect();
+        assert!(
+            statuses.contains(&200),
+            "first responses within the per-connection cap must be 200: {statuses:?}"
+        );
+        assert!(
+            statuses.contains(&503),
+            "responses past the per-connection cap must degrade to 503: {statuses:?}"
+        );
+
+        // Another client is not starved by the stalled connection.
+        let (mut other, other_handle) = h2_client(&addr, None).await;
+        assert_eq!(
+            h2_status(&mut other, "http://other.example/ok", &[]).await,
+            200
+        );
+        drop(other);
+        other_handle.abort();
+
+        // The stalled connection is aborted once a full writeTimeoutMs
+        // (3s) passes with no write progress, plus the flush grace.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !conn_handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "stalled h2 connection was not aborted within writeTimeoutMs bound"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let shut = send_raw_http(
+            &addr,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(shut.starts_with("HTTP/1.1 200 OK\r\n"), "{shut}");
+        handle.join().expect("flow-control server exited cleanly");
+    }
+
+    #[cfg(feature = "node-http2")]
+    #[tokio::test]
+    async fn live_http2_slow_but_progressing_response_outlives_write_timeout() {
+        // The stall watchdog is an inactivity deadline, not an absolute
+        // body-lifetime cap: a response that keeps making write progress
+        // (client drains one frame every 40ms, well inside the 400ms
+        // writeTimeoutMs) must complete even though its total transfer
+        // time (~64 frames x 40ms) far exceeds writeTimeoutMs.
+        const BODY_LEN: usize = 1024 * 1024;
+        let (_dir, addr, handle) = spawn_test_server(
+            r#"
+import { writeTextFileSync as writeTextFile } from "vael:fs";
+import { createRouter, serve, text } from "vael:http";
+
+let server;
+const mux = createRouter()
+    .get("/big", () => text("x".repeat(1024 * 1024)))
+    .post("/shutdown", () => {
+        Promise.resolve().then(() => server.close());
+        return text("bye");
+    });
+
+server = serve({ host: "127.0.0.1", port: 0, http2: true, writeTimeoutMs: 400 }, mux);
+writeTextFile(__READY_PATH__, server.addr);
+await server.finished;
+"#,
+        );
+
+        let (mut send, conn_handle) = h2_client(&addr, None).await;
+        let (response, _send_stream) = send
+            .send_request(h2_request("http://slow.example/big", &[]), true)
+            .expect("send big request");
+        let response = tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .expect("response headers timed out")
+            .expect("response stream");
+        assert_eq!(response.status().as_u16(), 200);
+        let mut stream = response.into_body();
+
+        let started = Instant::now();
+        let mut received = 0_usize;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), stream.data()).await {
+                Ok(Some(Ok(chunk))) => {
+                    received += chunk.len();
+                    let consumed = chunk.len();
+                    drop(chunk);
+                    // h2 clients release flow-control capacity manually:
+                    // grant the next frame's window, then drain slowly but
+                    // steadily (progress every 40ms, far inside the 400ms
+                    // inactivity deadline; total transfer > writeTimeoutMs).
+                    stream
+                        .flow_control()
+                        .release_capacity(consumed)
+                        .expect("release consumed flow-control capacity");
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                Ok(Some(Err(err))) => {
+                    panic!(
+                        "progressing response aborted mid-body after {received} bytes in {:?}: {err}",
+                        started.elapsed()
+                    )
+                }
+                Ok(None) => break,
+                Err(_) => panic!(
+                    "body chunk timed out after {received} bytes in {:?}",
+                    started.elapsed()
+                ),
+            }
+        }
+        assert_eq!(received, BODY_LEN, "full body must arrive intact");
+        assert!(
+            started.elapsed() > Duration::from_millis(400),
+            "transfer must actually outlive writeTimeoutMs, took {:?}",
+            started.elapsed()
+        );
+
+        drop(send);
+        conn_handle.abort();
+
+        let shut = send_raw_http(
+            &addr,
+            "POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(shut.starts_with("HTTP/1.1 200 OK\r\n"), "{shut}");
+        handle.join().expect("slow-progress server exited cleanly");
+    }
 }

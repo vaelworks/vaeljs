@@ -16,9 +16,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpListener;
@@ -55,6 +55,20 @@ const MAX_SERVERS: usize = 64;
 
 /// Maximum concurrent TCP connections accepted per server.
 const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
+
+/// Bounded HTTP/2 (h2c) limits enabled only when `ServeOptions.http2` is
+/// `true`: at most 128 multiplexed streams per connection, with explicit
+/// Rapid-Reset (CVE-2023-44487) reset-stream budgets and flow-control /
+/// header / frame caps. See `serve_connection`.
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 128;
+const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 64;
+const HTTP2_MAX_FRAME_SIZE: u32 = 16_384;
+const HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 65_535;
+const HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 1024 * 1024;
+const HTTP2_MAX_SEND_BUF_SIZE: usize = 64 * 1024;
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent live `IncomingRequestResource` slots across an isolate.
 const MAX_PENDING_REQUESTS: usize = 1024;
@@ -88,6 +102,33 @@ const MAX_AGGREGATE_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Per-server response-byte budget charged while Hyper still holds a body (64 MiB).
 const DEFAULT_RESPONSE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Per-connection share of the server response budget (enforced only
+/// when HTTP/2 is enabled): strictly at most half of the server-wide
+/// limit, enforced with no oversized bypass. One peer that stalls its
+/// HTTP/2 flow-control windows can therefore pin at most half of the
+/// server-wide `response_budget` in `BudgetedBytes` — a single
+/// response larger than the cap degrades to 503 instead of reserving
+/// the whole budget — leaving the other half for independent clients.
+/// On the default 64 MiB server budget the cap is 32 MiB, so every
+/// single HTTP/2 response up to 32 MiB still works; HTTP/1.1-only
+/// servers never apply this cap.
+fn per_connection_response_budget_limit(server_limit: usize) -> usize {
+    (server_limit / 2).max(1)
+}
+
+/// Monotonic millisecond clock (process-lifetime epoch) stamping the
+/// last connection write progress for the stall watchdog.
+fn write_progress_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Record fresh write progress on a connection at the current instant.
+fn bump_write_progress(progress: &AtomicU64) {
+    progress.store(write_progress_now_ms(), Ordering::Release);
+}
 
 /// Default stall deadline for a response write that makes no progress.
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -261,11 +302,124 @@ fn static_io_semaphore() -> Arc<Semaphore> {
     )
 }
 
+/// Liveness marker for one budgeted response body: alive while the
+/// `BudgetedBytes` owner lives (including while h2 has already popped
+/// the frame into its buffered data), dropped — and waiters woken —
+/// when the last `Bytes` clone goes away. The stall watchdog races this
+/// against a true inactivity deadline (see `OutgoingResponseLimiter`).
+struct ResponseStallState {
+    done: AtomicBool,
+    notify: Notify,
+}
+
+/// Per-connection outgoing-response limiter: a capped share of the
+/// server response budget plus a stall watchdog. The watchdog is armed
+/// only for HTTP/2, where a stalled flow-control window can pin bytes
+/// in h2's send buffer indefinitely (`WriteDeadlineIo` never sees a
+/// socket write to time out on); HTTP/1.1 writes go straight to the
+/// socket, where `WriteDeadlineIo` enforces the same `write_timeout`
+/// as an inactivity deadline on the write itself.
+///
+/// The deadline is an *inactivity* deadline, not an absolute
+/// body-lifetime cap: `progress` stamps the last connection write
+/// progress (bumped by `WriteDeadlineIo::poll_write` /
+/// `poll_write_vectored` whenever >0 bytes reach the socket and by
+/// `BudgetedBody::poll_frame` whenever a frame is yielded), and the
+/// watchdog fires disconnect/abort only when the body's bytes are
+/// still held AND no write progress has occurred for a full
+/// `write_timeout`. A slow-but-steadily-progressing transfer therefore
+/// never trips it, however long it runs in total. The watchdog exits
+/// as soon as the bytes are released, so completed responses cost one
+/// short-lived task each.
+struct OutgoingResponseLimiter {
+    budget: Arc<HttpBodyBudget>,
+    write_timeout: Duration,
+    stall_abort_tx: watch::Sender<bool>,
+    connection: Arc<ConnectionDisconnect>,
+    /// Last connection write progress, in `write_progress_now_ms` units.
+    progress: Arc<AtomicU64>,
+    /// Only HTTP/2 arms the watchdog (see struct docs).
+    watchdog_enabled: bool,
+}
+
+impl OutgoingResponseLimiter {
+    fn arm(&self, state: Arc<ResponseStallState>) {
+        if !self.watchdog_enabled {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let stall_abort_tx = self.stall_abort_tx.clone();
+        let connection = Arc::clone(&self.connection);
+        let progress = Arc::clone(&self.progress);
+        let timeout = self.write_timeout;
+        handle.spawn(async move {
+            let mut deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                if state.done.load(Ordering::Acquire) {
+                    return;
+                }
+                let notified = state.notify.notified();
+                tokio::pin!(notified);
+                if notified.as_mut().enable() {
+                    continue;
+                }
+                if state.done.load(Ordering::Acquire) {
+                    return;
+                }
+                match tokio::time::timeout_at(deadline, notified).await {
+                    Ok(()) => continue,
+                    Err(_) => {
+                        if state.done.load(Ordering::Acquire) {
+                            return;
+                        }
+                        // Fire only on a full `write_timeout` with NO
+                        // write progress. If progress is recent, push
+                        // the deadline to `last_progress + timeout`.
+                        let idle = Duration::from_millis(
+                            write_progress_now_ms()
+                                .saturating_sub(progress.load(Ordering::Acquire)),
+                        );
+                        if idle < timeout {
+                            deadline = tokio::time::Instant::now() + (timeout - idle);
+                            continue;
+                        }
+                        connection.signal_all();
+                        let _ = stall_abort_tx.send(true);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Resolves once the stall watchdog aborts this connection.
+async fn wait_for_stall(stall_rx: &mut watch::Receiver<bool>) {
+    while !*stall_rx.borrow() {
+        if stall_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Response body bytes whose budget reservation lives inside the `Bytes`
 /// backing owner, so Hyper keeping a frame alive also keeps the charge alive.
 struct BudgetedBytes {
     data: Vec<u8>,
-    _guard: HttpBudgetGuard,
+    _guard: Option<HttpBudgetGuard>,
+    _connection_guard: Option<HttpBudgetGuard>,
+    stall: Option<Arc<ResponseStallState>>,
+}
+
+impl Drop for BudgetedBytes {
+    fn drop(&mut self) {
+        if let Some(state) = &self.stall {
+            state.done.store(true, Ordering::Release);
+            state.notify.notify_waiters();
+        }
+    }
 }
 
 impl AsRef<[u8]> for BudgetedBytes {
@@ -277,25 +431,51 @@ impl AsRef<[u8]> for BudgetedBytes {
 /// Response body that releases a byte-budget reservation when Hyper drops it.
 struct BudgetedBody {
     inner: Full<Bytes>,
+    /// Connection write-progress stamp (`write_progress_now_ms` units),
+    /// bumped on every yielded frame so the stall watchdog sees the
+    /// transfer advancing even while h2 buffers the frame internally.
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl BudgetedBody {
     fn plain(text: &'static str) -> Self {
         Self {
             inner: Full::new(Bytes::from_static(text.as_bytes())),
+            progress: None,
         }
     }
 
-    fn from_bytes(body: Vec<u8>, guard: Option<HttpBudgetGuard>) -> Self {
-        let bytes = match guard {
-            Some(guard) => Bytes::from_owner(BudgetedBytes {
+    fn from_bytes(
+        body: Vec<u8>,
+        guard: Option<HttpBudgetGuard>,
+        connection_guard: Option<HttpBudgetGuard>,
+        limiter: Option<Arc<OutgoingResponseLimiter>>,
+    ) -> Self {
+        let has_guard = guard.is_some() || connection_guard.is_some();
+        let stall = match (has_guard, &limiter) {
+            (true, Some(limiter)) if !body.is_empty() => {
+                let state = Arc::new(ResponseStallState {
+                    done: AtomicBool::new(false),
+                    notify: Notify::new(),
+                });
+                limiter.arm(Arc::clone(&state));
+                Some(state)
+            }
+            _ => None,
+        };
+        let bytes = if has_guard {
+            Bytes::from_owner(BudgetedBytes {
                 data: body,
                 _guard: guard,
-            }),
-            None => Bytes::from(body),
+                _connection_guard: connection_guard,
+                stall,
+            })
+        } else {
+            Bytes::from(body)
         };
         Self {
             inner: Full::new(bytes),
+            progress: limiter.map(|limiter| Arc::clone(&limiter.progress)),
         }
     }
 }
@@ -308,7 +488,14 @@ impl Body for BudgetedBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(_frame))) = &poll
+            && let Some(progress) = &this.progress
+        {
+            bump_write_progress(progress);
+        }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {
@@ -322,10 +509,13 @@ impl Body for BudgetedBody {
 
 /// Aborts a connection when one response write stalls past the deadline.
 ///
-/// The timer is armed only when a response write actually stalls (`Pending` or
-/// a partial write), and is disarmed as soon as the response flush completes.
-/// It never runs during keep-alive idle reads and never bleeds across
-/// pipelined requests. The sleep is boxed so this wrapper stays [`Unpin`].
+/// The timer is an inactivity deadline: it is armed when a response write
+/// stalls (`Pending` or a partial write), reset whenever a write makes
+/// progress (>0 bytes), and disarmed as soon as the response flush completes.
+/// A slow-but-steadily-progressing transfer therefore never trips it, however
+/// long it runs in total. It never runs during keep-alive idle reads and
+/// never bleeds across pipelined requests. The sleep is boxed so this wrapper
+/// stays [`Unpin`].
 ///
 /// Generic over the inner stream (production: `TcpStream`) so tests can
 /// substitute a deterministic stalled sink — a real loopback socket's
@@ -335,31 +525,39 @@ struct WriteDeadlineIo<T = tokio::net::TcpStream> {
     inner: T,
     timeout: Duration,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    // Connection-level peer-closed flag + current request's
-    // disconnect slot (the same pair the peek watcher drives):
-    // ANY transport error Hyper encounters on ANY OS through this
-    // wrapper (BrokenPipe / ConnectionReset / ConnectionAborted
-    // from the inner socket, and this wrapper's own write-deadline
-    // `ConnectionAborted`) sets `peer_closed` and signals the
-    // current disconnect immediately, instead of waiting for a
+    // Connection-level disconnect state (the same broadcast the peek
+    // watcher drives): ANY transport error Hyper encounters on ANY OS
+    // through this wrapper (BrokenPipe / ConnectionReset /
+    // ConnectionAborted from the inner socket, and this wrapper's own
+    // write-deadline `ConnectionAborted`) signals the whole connection
+    // immediately, so every multiplexed HTTP/2 stream — not just the
+    // most recently installed request — wakes instead of waiting for a
     // separate watcher observation.
-    peer_closed: Arc<AtomicBool>,
-    current_disconnect: Arc<StdMutex<Option<Arc<ClientDisconnect>>>>,
+    connection: Arc<ConnectionDisconnect>,
+    // Connection write-progress stamp shared with the HTTP/2 stall
+    // watchdog, bumped whenever a write here moves >0 bytes.
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl<T> WriteDeadlineIo<T> {
     fn new(
         inner: T,
         timeout: Duration,
-        peer_closed: Arc<AtomicBool>,
-        current_disconnect: Arc<StdMutex<Option<Arc<ClientDisconnect>>>>,
+        connection: Arc<ConnectionDisconnect>,
+        progress: Option<Arc<AtomicU64>>,
     ) -> Self {
         Self {
             inner,
             timeout,
             sleep: None,
-            peer_closed,
-            current_disconnect,
+            connection,
+            progress,
+        }
+    }
+
+    fn note_progress(&self) {
+        if let Some(progress) = &self.progress {
+            bump_write_progress(progress);
         }
     }
 
@@ -370,12 +568,7 @@ impl<T> WriteDeadlineIo<T> {
                 | std::io::ErrorKind::ConnectionReset
                 | std::io::ErrorKind::ConnectionAborted
         ) {
-            self.peer_closed.store(true, Ordering::Release);
-            if let Ok(guard) = self.current_disconnect.lock()
-                && let Some(disconnect) = guard.as_ref()
-            {
-                disconnect.signal();
-            }
+            self.connection.signal_all();
         }
     }
 
@@ -459,8 +652,17 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadlineIo<T> {
                 }
                 Poll::Pending
             }
-            Poll::Ready(Ok(written)) if written < want => {
-                if let Err(err) = this.arm_deadline(cx) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    // Progress: stamp the connection clock and reset the
+                    // inactivity deadline, so a steadily-progressing
+                    // transfer is never aborted for its total duration.
+                    this.note_progress();
+                    this.clear_deadline();
+                }
+                if written < want
+                    && let Err(err) = this.arm_deadline(cx)
+                {
                     return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(written))
@@ -469,7 +671,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadlineIo<T> {
                 this.note_transport_error(&err);
                 Poll::Ready(Err(err))
             }
-            other => other,
         }
     }
 
@@ -498,8 +699,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadlineIo<T> {
                 }
                 Poll::Pending
             }
-            Poll::Ready(Ok(written)) if written < want => {
-                if let Err(err) = this.arm_deadline(cx) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    this.note_progress();
+                    this.clear_deadline();
+                }
+                if written < want
+                    && let Err(err) = this.arm_deadline(cx)
+                {
                     return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(written))
@@ -508,7 +715,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteDeadlineIo<T> {
                 this.note_transport_error(&err);
                 Poll::Ready(Err(err))
             }
-            other => other,
         }
     }
 
@@ -565,6 +771,97 @@ impl Drop for RouterResource {
 impl Resource for RouterResource {
     fn name(&self) -> std::borrow::Cow<'_, str> {
         "vael::http::Router".into()
+    }
+}
+
+/// Connection-level client-disconnect broadcast shared by every
+/// request/stream on one TCP connection.
+///
+/// HTTP/1.1 keep-alive serves requests serially, so a single
+/// "current request" disconnect slot sufficed there. Multiplexed
+/// HTTP/2 (h2c) streams must not share that slot: installing stream
+/// #2 would overwrite stream #1's signal and a peer hangup would
+/// only wake the latest stream. Instead each request registers a
+/// [`Weak`] handle to its per-request [`ClientDisconnect`] here, and
+/// [`ConnectionDisconnect::signal_all`] both sets the sticky
+/// peer-closed flag, broadcasts on the connection-level [`Notify`],
+/// and signals every still-live registered request. Dead weak
+/// handles are pruned on registration/signal, so the registry stays
+/// bounded by the live stream count (itself capped by
+/// `HTTP2_MAX_CONCURRENT_STREAMS`).
+struct ConnectionDisconnect {
+    peer_closed: AtomicBool,
+    notify: Notify,
+    active: StdMutex<Vec<Weak<ClientDisconnect>>>,
+}
+
+impl ConnectionDisconnect {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            peer_closed: AtomicBool::new(false),
+            notify: Notify::new(),
+            active: StdMutex::new(Vec::new()),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.peer_closed.load(Ordering::Acquire)
+    }
+
+    /// Register one request's disconnect handle for broadcast.
+    /// Registration and the closed check are atomic under the lock
+    /// (paired with `signal_all` storing the flag before taking the
+    /// lock), so a hangup racing registration is never missed: either
+    /// `signal_all` sees the pushed handle, or registration observes
+    /// the stored flag and signals the new request itself.
+    fn register(&self, disconnect: &Arc<ClientDisconnect>) {
+        let closed = {
+            let Ok(mut active) = self.active.lock() else {
+                return;
+            };
+            let closed = self.is_closed();
+            if !closed {
+                active.retain(|weak| weak.strong_count() > 0);
+                active.push(Arc::downgrade(disconnect));
+            }
+            closed
+        };
+        if closed {
+            disconnect.signal();
+        }
+    }
+
+    /// Signal peer hangup to every in-flight stream on this connection.
+    fn signal_all(&self) {
+        self.peer_closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        if let Ok(mut active) = self.active.lock() {
+            active.retain(|weak| match weak.upgrade() {
+                Some(disconnect) => {
+                    disconnect.signal();
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+
+    /// Resolves once the peer has hung up on this connection.
+    async fn wait_closed(&self) {
+        loop {
+            if self.is_closed() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                continue;
+            }
+            if self.is_closed() {
+                continue;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -689,11 +986,12 @@ struct IncomingRequest {
     request_guard: Option<HttpBudgetGuard>,
     resp_tx: oneshot::Sender<HttpResponseData>,
     disconnect: Arc<ClientDisconnect>,
-    // Connection-level peer-closed state (see `serve_connection`):
+    // Connection-level disconnect broadcast (see `serve_connection`):
     // set once the peek watcher observes EOF/error on this
     // connection, so a request installed after that moment still
-    // sees the disconnect instead of losing the event.
-    peer_closed: Arc<AtomicBool>,
+    // sees the disconnect instead of losing the event, and every
+    // multiplexed HTTP/2 stream on the connection wakes together.
+    connection: Arc<ConnectionDisconnect>,
 }
 
 struct HttpResponseData {
@@ -715,7 +1013,7 @@ struct IncomingRequestResource {
     // Response-budget reservation made before a static file was read.
     preset_response_guard: RefCell<Option<HttpBudgetGuard>>,
     disconnect: Arc<ClientDisconnect>,
-    peer_closed: Arc<AtomicBool>,
+    connection: Arc<ConnectionDisconnect>,
 }
 
 impl Drop for IncomingRequestResource {
@@ -2466,6 +2764,7 @@ fn op_vael_http_listen<'s>(
     max_body_bytes: v8::Local<'s, v8::Value>,
     max_aggregate_body_bytes: v8::Local<'s, v8::Value>,
     write_timeout_ms: v8::Local<'s, v8::Value>,
+    http2: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let host = match copy_strict_string(scope, host, "options.host must be a string") {
         Ok(h) => h,
@@ -2556,6 +2855,11 @@ fn op_vael_http_listen<'s>(
         );
     }
     let write_timeout = Duration::from_millis(write_val as u64);
+
+    let Ok(http2_bool) = v8::Local::<v8::Boolean>::try_from(http2) else {
+        return failure(scope, "TypeError", None, "options.http2 must be a boolean");
+    };
+    let enable_http2 = http2_bool.value();
 
     let (driver_opt, counts, header_read_timeout, body_read_timeout) = {
         let Some(http_state) = state.try_borrow::<HttpState>() else {
@@ -2773,6 +3077,8 @@ fn op_vael_http_listen<'s>(
         accept_conns_drained,
         Arc::clone(&drain_deadline),
         snap,
+        enable_http2,
+        Arc::clone(&response_budget),
     ));
 
     let inner = Arc::new(ServerInner {
@@ -2820,6 +3126,8 @@ async fn run_accept_loop(
     conns_drained: Arc<Notify>,
     drain_deadline: Arc<StdMutex<Option<tokio::time::Instant>>>,
     perm: crate::perm_state::NetPermSnapshot,
+    http2: bool,
+    response_budget: Arc<HttpBodyBudget>,
 ) {
     let local_addr = listener.local_addr().ok();
     loop {
@@ -2893,6 +3201,7 @@ async fn run_accept_loop(
         let conn_shutdown = shutdown_rx.clone();
         let conn_budget = Arc::clone(&request_budget);
         let conn_drain_deadline = Arc::clone(&drain_deadline);
+        let conn_response_budget = Arc::clone(&response_budget);
         driver.spawn(async move {
             let _conn_guard = conn_guard;
             let _permit = permit;
@@ -2907,6 +3216,8 @@ async fn run_accept_loop(
                 write_timeout,
                 conn_budget,
                 conn_drain_deadline,
+                http2,
+                conn_response_budget,
             )
             .await;
         });
@@ -2951,34 +3262,32 @@ async fn serve_connection(
     write_timeout: Duration,
     request_budget: Arc<HttpBodyBudget>,
     drain_deadline: Arc<StdMutex<Option<tokio::time::Instant>>>,
+    http2: bool,
+    server_response_budget: Arc<HttpBodyBudget>,
 ) {
     let _ = stream.set_nodelay(true);
     // Client-disconnect watcher: Hyper does not poll the socket for
     // EOF while the JS handler future is pending on the response
     // oneshot, so a stalled streaming body needs an independent
     // signal. A cloned socket handle awaits hangup readiness (never
-    // consumed): EOF/error means the peer went away and signals the
-    // CURRENT request's disconnect state, which JS races its stream
-    // reads against.
-    let current_disconnect: Arc<StdMutex<Option<Arc<ClientDisconnect>>>> =
-        Arc::new(StdMutex::new(None));
-    // Connection-level peer-closed flag: set the moment the peek
-    // watcher observes a socket error/RST or full hangup (never a
-    // mere read-half FIN — see the watcher below), BEFORE
-    // signalling the currently installed request. A hangup that
-    // arrives before the next request's disconnect ID is installed
-    // in the slot above (or while the slot still holds the previous
-    // keep-alive request) is therefore never lost:
+    // consumed): EOF/error means the peer went away and broadcasts
+    // on the connection-level disconnect state, waking every
+    // in-flight request/stream on this connection (HTTP/1.1 serial
+    // keep-alive has one; multiplexed HTTP/2 may have many).
+    //
+    // The connection-level flag is set the moment the peek watcher
+    // observes a socket error/RST or full hangup (never a mere
+    // read-half FIN — see the watcher below). A hangup that arrives
+    // before the next request registers is therefore never lost:
     // `op_vael_http_is_disconnected` and
-    // `op_vael_http_wait_disconnect` consult this flag directly,
-    // and request installation re-checks it after taking the slot.
+    // `op_vael_http_wait_disconnect` consult the connection state
+    // directly, and registration re-checks the flag under the lock.
     // It is never cleared for the life of the connection — once
     // the peer fully hangs up, every later request on this
     // connection is on a dead peer.
-    let peer_closed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let connection = ConnectionDisconnect::new();
     let disconnect_watcher = clone_tcp_stream(&stream).map(|peek_stream| {
-        let slot = Arc::clone(&current_disconnect);
-        let watcher_peer_closed = Arc::clone(&peer_closed);
+        let watcher_connection = Arc::clone(&connection);
         tokio::spawn(async move {
             // Safe readiness wait (this module forbids `unsafe`).
             // In Tokio 1.54, `Ready::from_interest(Interest::ERROR)`
@@ -3012,15 +3321,7 @@ async fn serve_connection(
             // indistinguishable from a half-close at the receiver
             // and is detected via the RST Hyper elicits on its
             // next write attempt instead.
-            let signal_peer_closed = |slot: &Arc<StdMutex<Option<Arc<ClientDisconnect>>>>,
-                                      flag: &AtomicBool| {
-                flag.store(true, Ordering::Release);
-                if let Ok(guard) = slot.lock()
-                    && let Some(disconnect) = guard.as_ref()
-                {
-                    disconnect.signal();
-                }
-            };
+            let signal_peer_closed = |conn: &Arc<ConnectionDisconnect>| conn.signal_all();
             #[cfg(windows)]
             {
                 loop {
@@ -3031,18 +3332,18 @@ async fn serve_connection(
                     .await
                     {
                         Ok(Ok(ready)) if ready.is_error() => {
-                            signal_peer_closed(&slot, &watcher_peer_closed);
+                            signal_peer_closed(&watcher_connection);
                             break;
                         }
                         Ok(Ok(_)) => {
                             if matches!(peek_stream.take_error(), Ok(Some(_))) {
-                                signal_peer_closed(&slot, &watcher_peer_closed);
+                                signal_peer_closed(&watcher_connection);
                                 break;
                             }
                             continue;
                         }
                         Ok(Err(_)) => {
-                            signal_peer_closed(&slot, &watcher_peer_closed);
+                            signal_peer_closed(&watcher_connection);
                             break;
                         }
                         Err(_) => {
@@ -3053,18 +3354,18 @@ async fn serve_connection(
                             .await
                             {
                                 Ok(Ok(ready)) if ready.is_write_closed() => {
-                                    signal_peer_closed(&slot, &watcher_peer_closed);
+                                    signal_peer_closed(&watcher_connection);
                                     break;
                                 }
                                 Ok(Ok(_)) => {
                                     if matches!(peek_stream.take_error(), Ok(Some(_))) {
-                                        signal_peer_closed(&slot, &watcher_peer_closed);
+                                        signal_peer_closed(&watcher_connection);
                                         break;
                                     }
                                     continue;
                                 }
                                 Ok(Err(_)) => {
-                                    signal_peer_closed(&slot, &watcher_peer_closed);
+                                    signal_peer_closed(&watcher_connection);
                                     break;
                                 }
                                 Err(_) => continue,
@@ -3078,7 +3379,7 @@ async fn serve_connection(
                 loop {
                     match peek_stream.ready(tokio::io::Interest::ERROR).await {
                         Ok(ready) if ready.is_error() => {
-                            signal_peer_closed(&slot, &watcher_peer_closed);
+                            signal_peer_closed(&watcher_connection);
                             break;
                         }
                         Ok(_) => {
@@ -3089,7 +3390,7 @@ async fn serve_connection(
                             continue;
                         }
                         Err(_) => {
-                            signal_peer_closed(&slot, &watcher_peer_closed);
+                            signal_peer_closed(&watcher_connection);
                             break;
                         }
                     }
@@ -3097,32 +3398,49 @@ async fn serve_connection(
             }
         })
     });
-    let watcher_disconnect_slot = Arc::clone(&current_disconnect);
-    let service_peer_closed = Arc::clone(&peer_closed);
+    let service_connection = Arc::clone(&connection);
+    // Per-connection share of the server response budget + stall
+    // watchdog (see `OutgoingResponseLimiter`): a peer stalling HTTP/2
+    // flow control pins at most this share, and only until a full
+    // `write_timeout` passes with no write progress, which fires the
+    // abort watch below. Both the budget cap (enforced in
+    // `build_hyper_response` via `watchdog_enabled`) and the watchdog
+    // arm only when HTTP/2 is enabled; HTTP/1.1-only servers keep
+    // pre-HTTP/2 behaviour (server-wide budget only, up to its full
+    // 64 MiB), and their socket writes are bounded directly by
+    // `WriteDeadlineIo`.
+    let (stall_abort_tx, mut stall_abort_rx) = watch::channel(false);
+    let write_progress = Arc::new(AtomicU64::new(write_progress_now_ms()));
+    let limiter = Arc::new(OutgoingResponseLimiter {
+        budget: HttpBodyBudget::new(per_connection_response_budget_limit(
+            server_response_budget.limit,
+        )),
+        write_timeout,
+        stall_abort_tx,
+        connection: Arc::clone(&connection),
+        progress: Arc::clone(&write_progress),
+        watchdog_enabled: http2,
+    });
     let io = TokioIo::new(WriteDeadlineIo::new(
         stream,
         write_timeout,
-        Arc::clone(&peer_closed),
-        Arc::clone(&current_disconnect),
+        Arc::clone(&connection),
+        Some(write_progress),
     ));
     let service = service_fn(move |req: hyper::Request<Incoming>| {
         let tx = req_tx.clone();
         let budget = Arc::clone(&request_budget);
         let disconnect = ClientDisconnect::new();
-        let conn_peer_closed = Arc::clone(&service_peer_closed);
-        if let Ok(mut slot) = watcher_disconnect_slot.lock() {
-            *slot = Some(Arc::clone(&disconnect));
-        }
-        // Re-check AFTER installing in the slot (the watcher stores
-        // `peer_closed` before taking the slot, so either the
-        // watcher signals this request through the slot, or this
-        // check observes the store): a hangup that raced
-        // installation on this keep-alive connection can never be
-        // missed. (A read-half FIN alone never sets the flag, so a
-        // half-closed client awaiting its response is unaffected.)
-        if conn_peer_closed.load(Ordering::Acquire) {
-            disconnect.signal();
-        }
+        let conn_connection = Arc::clone(&service_connection);
+        let conn_limiter = Arc::clone(&limiter);
+        // Register (never overwrite a previous stream's slot): on
+        // HTTP/2 multiplexed streams each stream keeps its own
+        // handle in the connection registry, and `register` itself
+        // re-checks the closed flag under the registry lock, so a
+        // hangup racing installation can never be missed. (A
+        // read-half FIN alone never sets the flag, so a half-closed
+        // client awaiting its response is unaffected.)
+        conn_connection.register(&disconnect);
         Box::pin(handle_hyper_request(
             req,
             remote_addr,
@@ -3131,9 +3449,73 @@ async fn serve_connection(
             body_read_timeout,
             budget,
             disconnect,
-            conn_peer_closed,
+            conn_connection,
+            conn_limiter,
         ))
     });
+
+    if http2 {
+        // Opt-in cleartext HTTP/2 prior-knowledge (h2c) plus HTTP/1.1
+        // auto-detection on the same port. `http2: false` (the
+        // default) never reaches here and keeps the HTTP/1-only
+        // builder below with zero sniffing / h2c exposure.
+        let mut auto_builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        auto_builder
+            .http1()
+            .timer(TokioTimer::new())
+            .half_close(true)
+            .writev(true)
+            .header_read_timeout(header_read_timeout)
+            .max_buf_size(DEFAULT_MAX_HEADER_BYTES.max(16 * 1024));
+        auto_builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
+            .max_pending_accept_reset_streams(Some(HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS))
+            .max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS))
+            .max_header_list_size(
+                u32::try_from(DEFAULT_MAX_HEADER_BYTES.max(64 * 1024)).unwrap_or(u32::MAX),
+            )
+            .max_frame_size(HTTP2_MAX_FRAME_SIZE)
+            .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_SIZE)
+            .initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
+            .max_send_buf_size(HTTP2_MAX_SEND_BUF_SIZE)
+            .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+            .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
+        // `auto::Connection` is `!Unpin`; box-pin it so the select /
+        // timeout / graceful-shutdown polling below works through
+        // `Pin<&mut _>`.
+        let mut conn = Box::pin(auto_builder.serve_connection(io, service));
+        let _res = tokio::select! {
+            res = conn.as_mut() => Some(res),
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                conn.as_mut().graceful_shutdown();
+                let deadline = drain_deadline
+                    .lock()
+                    .ok()
+                    .and_then(|slot| *slot)
+                    .unwrap_or_else(|| tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT);
+                let flush_deadline = deadline + SHUTDOWN_FLUSH_GRACE;
+                let _ = tokio::time::timeout_at(flush_deadline, conn.as_mut()).await;
+                None
+            }
+            _ = wait_for_stall(&mut stall_abort_rx) => {
+                // A budgeted response stayed held with no write progress
+                // for a full `write_timeout` (e.g. peer flow-control window
+                // stuck at zero): stop gracefully, then drop the connection
+                // so the pinned response bytes — and their budget — are
+                // released.
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, conn.as_mut()).await;
+                None
+            }
+        };
+        if let Some(watcher) = disconnect_watcher {
+            watcher.abort();
+        }
+        connection.signal_all();
+        return;
+    }
 
     let mut builder = http1::Builder::new();
     builder
@@ -3173,11 +3555,17 @@ async fn serve_connection(
             let _ = tokio::time::timeout_at(flush_deadline, &mut conn).await;
             None
         }
+        _ = wait_for_stall(&mut stall_abort_rx) => {
+            Pin::new(&mut conn).graceful_shutdown();
+            let _ = tokio::time::timeout(SHUTDOWN_FLUSH_GRACE, &mut conn).await;
+            None
+        }
     };
 
     if let Some(watcher) = disconnect_watcher {
         watcher.abort();
     }
+    connection.signal_all();
 
     if let Some(Err(err)) = res
         && err.is_timeout()
@@ -3222,6 +3610,7 @@ async fn serve_connection(
             }
         }
     }
+    connection.signal_all();
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
@@ -3363,6 +3752,73 @@ fn accumulate_header_bytes(total: usize, name_len: usize, raw_value_len: usize) 
     total.saturating_add(name_len).saturating_add(raw_value_len)
 }
 
+/// RFC 9113 §8.3.1 authority syntax for `Host` / `:authority` values:
+/// non-empty ASCII `host [":" port]` (reg-name or bracketed IP literal)
+/// with a digit-only port. Rejects SP / HTAB, controls, DEL, obs-text
+/// (any non-ASCII byte — callers pass the Latin-1-decoded header string,
+/// whose chars map 1:1 from wire bytes), userinfo (`@`), and every
+/// other character outside the reg-name / IP-literal allowlist.
+fn is_valid_authority_syntax(value: &str) -> bool {
+    if value.is_empty() || !value.is_ascii() {
+        return false;
+    }
+    if value.bytes().any(|b| b <= 0x20 || b == 0x7f || b >= 0x80) {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let inside = &rest[..end];
+        if inside.is_empty()
+            || !inside
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
+        {
+            return false;
+        }
+        let after = &rest[end + 1..];
+        return after.is_empty()
+            || (after.len() > 1
+                && after.as_bytes()[0] == b':'
+                && after[1..].bytes().all(|b| b.is_ascii_digit()));
+    }
+    if value.contains(['[', ']']) {
+        return false;
+    }
+    let mut parts = value.split(':');
+    let Some(host) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some_and(|port| {
+        port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some()
+    }) {
+        return false;
+    }
+    !host.is_empty()
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'%'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_hyper_request(
     req: hyper::Request<Incoming>,
@@ -3372,13 +3828,24 @@ async fn handle_hyper_request(
     body_read_timeout: Duration,
     request_budget: Arc<HttpBodyBudget>,
     disconnect: Arc<ClientDisconnect>,
-    peer_closed: Arc<AtomicBool>,
+    connection: Arc<ConnectionDisconnect>,
+    limiter: Arc<OutgoingResponseLimiter>,
 ) -> Result<HttpLibResponse<BudgetedBody>, Infallible> {
     // Dropping this future (Hyper cancels it once the client is
     // gone) signals disconnect to any JS stream read still racing it.
     let _disconnect_guard = DisconnectGuard(Arc::clone(&disconnect));
+    let is_http2 = req.version() == http::Version::HTTP_2;
     let method = req.method().as_str().to_owned();
     let is_head = *req.method() == hyper::Method::HEAD;
+    // HTTP/2 carries authority in the `:authority` pseudo-header,
+    // which Hyper surfaces as the URI authority rather than a
+    // `host` header; captured here and materialized below when no
+    // explicit `Host` header is present so handlers see the same
+    // header shape on both protocols.
+    let authority = req
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str().to_owned());
     let url = req
         .uri()
         .path_and_query()
@@ -3454,6 +3921,43 @@ async fn handle_hyper_request(
         }
         headers.push((name_str, value_str.to_owned()));
     }
+    // RFC 9113 §8.3.1 (HTTP/2) / RFC 9110 §7.2: a server MUST reject a
+    // request whose `:authority` and `Host` disagree, carrying more
+    // than one `Host`, or with an invalid authority/host value
+    // (userinfo, whitespace/HTAB, obs-text, other invalid authority
+    // characters). Only synthesize `host` from `:authority` on HTTP/2.
+    if is_http2 {
+        if authority.as_deref().is_some_and(|a| a.contains('@')) {
+            return Ok(plain_response(StatusCode::BAD_REQUEST, "Bad Request"));
+        }
+        let mut hosts = headers.iter().filter(|(name, _)| name == "host");
+        let host = hosts.next().map(|(_, value)| value.as_str());
+        if hosts.next().is_some() {
+            return Ok(plain_response(StatusCode::BAD_REQUEST, "Bad Request"));
+        }
+        if let Some(host) = host
+            && !is_valid_authority_syntax(host)
+        {
+            return Ok(plain_response(StatusCode::BAD_REQUEST, "Bad Request"));
+        }
+        if let Some(authority) = authority.as_deref().filter(|a| !a.is_empty()) {
+            if !is_valid_authority_syntax(authority) {
+                return Ok(plain_response(StatusCode::BAD_REQUEST, "Bad Request"));
+            }
+            if let Some(host) = host
+                && !host.eq_ignore_ascii_case(authority)
+            {
+                return Ok(plain_response(StatusCode::BAD_REQUEST, "Bad Request"));
+            }
+        }
+    }
+    if is_http2
+        && !headers.iter().any(|(name, _)| name == "host")
+        && let Some(authority) = authority
+        && !authority.is_empty()
+    {
+        headers.push(("host".to_owned(), authority));
+    }
 
     // The header scan above only probes whether the declared length fits. The
     // reservation that is retained lives in `read_request_body`.
@@ -3505,7 +4009,7 @@ async fn handle_hyper_request(
         request_guard: Some(request_guard),
         resp_tx,
         disconnect,
-        peer_closed,
+        connection,
     };
 
     if req_tx.send(incoming).await.is_err() {
@@ -3516,7 +4020,7 @@ async fn handle_hyper_request(
     }
 
     match resp_rx.await {
-        Ok(data) => Ok(build_hyper_response(data)),
+        Ok(data) => Ok(build_hyper_response(data, &limiter)),
         Err(_) => Ok(plain_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal Server Error",
@@ -3578,16 +4082,44 @@ fn sanitize_response_headers(
     out
 }
 
-fn build_hyper_response(data: HttpResponseData) -> HttpLibResponse<BudgetedBody> {
+fn build_hyper_response(
+    data: HttpResponseData,
+    limiter: &Arc<OutgoingResponseLimiter>,
+) -> HttpLibResponse<BudgetedBody> {
     let Ok(status) = StatusCode::from_u16(data.status) else {
         return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+    };
+    // Per-connection response-budget share (HTTP/2 only, gated on
+    // `watchdog_enabled` which mirrors `enable_http2`): once this
+    // connection holds its capped share of in-flight response bytes,
+    // further responses degrade to a small unbudgeted 503 instead of
+    // stacking in h2 behind a stalled flow-control window and pinning
+    // the server-wide budget. Dropping `data` releases its
+    // server-budget guard. Skipping the guard when HTTP/2 is disabled
+    // keeps HTTP/1.1-only servers unchanged for 32-64 MiB responses.
+    let connection_guard = if data.body.is_empty() || !limiter.watchdog_enabled {
+        None
+    } else {
+        match limiter.budget.try_acquire(data.body.len()) {
+            Some(guard) => Some(guard),
+            None => {
+                return plain_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
+            }
+        }
     };
     // User headers were already sanitized once in `op_vael_http_respond`
     // (and the internal fallbacks carry only static safe headers), so
     // do not re-sanitize/re-validate here: `HeaderName::from_bytes` /
     // `HeaderValue::from_str` are themselves the final validation, and
     // any failure still degrades to the same plain 500.
-    let mut resp = HttpLibResponse::new(BudgetedBody::from_bytes(data.body, data.guard));
+    let mut resp = HttpLibResponse::new(BudgetedBody::from_bytes(
+        data.body,
+        data.guard,
+        connection_guard,
+        // No limiter when HTTP/2 is disabled: no per-connection cap
+        // and no stall watchdog to arm or feed write progress into.
+        limiter.watchdog_enabled.then(|| Arc::clone(limiter)),
+    ));
     *resp.status_mut() = status;
     for (name, value) in data.headers {
         let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
@@ -3661,7 +4193,7 @@ async fn claim_next_request(
             response_budget: Arc::clone(&inner.response_budget),
             preset_response_guard: RefCell::new(None),
             disconnect: req.disconnect,
-            peer_closed: req.peer_closed,
+            connection: req.connection,
         };
         let mut state = state.borrow_mut();
         let rid = state.resource_table.add(res);
@@ -4325,10 +4857,10 @@ fn op_vael_http_abort_request(state: &mut OpState, #[smi] req_rid: ResourceId) -
 #[op2(fast)]
 fn op_vael_http_is_disconnected(state: &mut OpState, #[smi] req_rid: ResourceId) -> bool {
     match state.resource_table.get::<IncomingRequestResource>(req_rid) {
-        // The connection-level `peer_closed` flag is authoritative
+        // The connection-level peer-closed flag is authoritative
         // even when this request's own disconnect signal raced its
-        // installation (EOF before the slot was installed).
-        Ok(res) => res.disconnect.is_disconnected() || res.peer_closed.load(Ordering::Acquire),
+        // registration (EOF before the stream was installed).
+        Ok(res) => res.disconnect.is_disconnected() || res.connection.is_closed(),
         // Missing/taken resource: the request is over either way.
         Err(_) => true,
     }
@@ -4340,24 +4872,40 @@ async fn op_vael_http_wait_disconnect(
     #[smi] req_rid: ResourceId,
     #[smi] waiter_id: u32,
 ) -> bool {
-    let (disconnect, peer_closed) = {
+    let (disconnect, connection) = {
         let state = state.borrow();
         match state.resource_table.get::<IncomingRequestResource>(req_rid) {
             Ok(res) => (
                 Some(Arc::clone(&res.disconnect)),
-                Arc::clone(&res.peer_closed),
+                Arc::clone(&res.connection),
             ),
-            Err(_) => (None, Arc::new(AtomicBool::new(true))),
+            Err(_) => {
+                let connection = ConnectionDisconnect::new();
+                connection.signal_all();
+                (None, connection)
+            }
         }
     };
     match disconnect {
         Some(disconnect) => {
             // Already-closed peer: resolve immediately without
             // registering a waiter that would linger.
-            if peer_closed.load(Ordering::Acquire) {
+            if connection.is_closed() {
                 return true;
             }
-            disconnect.wait_cancellable(u64::from(waiter_id)).await
+            // Race the per-request signal (stream dropped / JS
+            // cancel) against the connection-level broadcast, so a
+            // peer hangup wakes every multiplexed HTTP/2 stream on
+            // the connection — not only the latest installed one.
+            let waiter_id = u64::from(waiter_id);
+            tokio::select! {
+                biased;
+                result = disconnect.wait_cancellable(waiter_id) => result,
+                _ = connection.wait_closed() => {
+                    disconnect.finish_wait(waiter_id);
+                    true
+                }
+            }
         }
         None => true,
     }
@@ -4584,17 +5132,22 @@ pub(crate) fn configure_js() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetedBytes, Bytes, ClientDisconnect, DEFAULT_MAX_HEADER_BYTES,
+        BudgetedBytes, Bytes, ClientDisconnect, ConnectionDisconnect, DEFAULT_MAX_HEADER_BYTES,
         DEFAULT_RESPONSE_BUDGET_BYTES, HttpBodyBudget, IncomingRequestResource,
-        NextRequestRidGuard, ParsedRange, ResourceCounts, StaticResolveResult, StaticRoot,
-        WriteDeadlineIo, accumulate_header_bytes, entity_tag_list_matches, format_http_date,
-        if_range_matches, parse_single_range, resolve_static_blocking, sha256_etag,
+        NextRequestRidGuard, OutgoingResponseLimiter, ParsedRange, ResourceCounts,
+        ResponseStallState, StaticResolveResult, StaticRoot, WriteDeadlineIo,
+        accumulate_header_bytes, bump_write_progress, entity_tag_list_matches, format_http_date,
+        if_range_matches, parse_single_range, per_connection_response_budget_limit,
+        resolve_static_blocking, sha256_etag, wait_for_stall, write_progress_now_ms,
     };
     use std::io::IoSlice;
     use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, UNIX_EPOCH};
     use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
+    use tokio::sync::{Notify, watch};
 
     /// Deterministic vectored-write sink for the budget-under-stall
     /// test: accepts exactly `allowance` bytes in total, then returns
@@ -4686,7 +5239,9 @@ mod tests {
         );
         let bytes = Bytes::from_owner(BudgetedBytes {
             data: vec![b'x'; payload_len],
-            _guard: guard,
+            _guard: Some(guard),
+            _connection_guard: None,
+            stall: None,
         });
 
         // The sink accepts 64 KiB, then stalls deterministically —
@@ -4698,8 +5253,8 @@ mod tests {
         let mut io = WriteDeadlineIo::new(
             sink,
             Duration::from_secs(30),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ConnectionDisconnect::new(),
+            None,
         );
         assert!(
             tokio::io::AsyncWrite::is_write_vectored(&io),
@@ -4765,16 +5320,14 @@ mod tests {
         // request's disconnect.
         let allowance = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = StallAfterSink { allowance };
-        let peer_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connection = ConnectionDisconnect::new();
         let disconnect = ClientDisconnect::new();
-        let current_disconnect = std::sync::Arc::new(std::sync::Mutex::new(Some(
-            std::sync::Arc::clone(&disconnect),
-        )));
+        connection.register(&disconnect);
         let mut io = WriteDeadlineIo::new(
             sink,
             Duration::from_millis(25),
-            std::sync::Arc::clone(&peer_closed),
-            current_disconnect,
+            std::sync::Arc::clone(&connection),
+            None,
         );
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(5), io.write(&[b'x'; 1024]))
@@ -4792,13 +5345,136 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            peer_closed.load(std::sync::atomic::Ordering::Acquire),
+            connection.is_closed(),
             "deadline abort must set the peer-closed flag"
         );
         assert!(
             disconnect.is_disconnected(),
             "deadline abort must signal the current request disconnect"
         );
+    }
+
+    #[test]
+    fn per_connection_budget_strictly_caps_at_half_the_server_limit() {
+        // No oversized bypass: a single response over the cap is rejected
+        // even on an otherwise idle connection, so one stalled client can
+        // never reserve the whole server budget and starve the others.
+        assert_eq!(
+            per_connection_response_budget_limit(DEFAULT_RESPONSE_BUDGET_BYTES),
+            DEFAULT_RESPONSE_BUDGET_BYTES / 2
+        );
+        let budget = HttpBodyBudget::new(per_connection_response_budget_limit(
+            DEFAULT_RESPONSE_BUDGET_BYTES,
+        ));
+        let cap = DEFAULT_RESPONSE_BUDGET_BYTES / 2;
+        assert!(
+            budget.try_acquire(cap + 1).is_none(),
+            "oversized single acquire must be rejected even when empty"
+        );
+        let guard = budget.try_acquire(cap).expect("acquire exactly at the cap");
+        assert!(
+            budget.try_acquire(1).is_none(),
+            "cap reached: nothing more fits"
+        );
+        drop(guard);
+        assert!(
+            budget.try_acquire(cap).is_some(),
+            "cap-sized acquire fits again after release"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stall_watchdog_is_an_inactivity_deadline_not_a_lifetime_cap() {
+        // Progressing steadily for several `write_timeout`s must NOT abort;
+        // only a full timeout with no progress may fire.
+        let (stall_abort_tx, mut stall_abort_rx) = watch::channel(false);
+        let progress = Arc::new(AtomicU64::new(write_progress_now_ms()));
+        let limiter = Arc::new(OutgoingResponseLimiter {
+            budget: HttpBodyBudget::new(1024),
+            write_timeout: Duration::from_millis(120),
+            stall_abort_tx,
+            connection: ConnectionDisconnect::new(),
+            progress: Arc::clone(&progress),
+            watchdog_enabled: true,
+        });
+        let state = Arc::new(ResponseStallState {
+            done: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        limiter.arm(Arc::clone(&state));
+
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            bump_write_progress(&progress);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !*stall_abort_rx.borrow(),
+                "steadily-progressing transfer must not be aborted"
+            );
+            assert!(!state.done.load(Ordering::Acquire));
+        }
+
+        // Progress stops: the watchdog fires within a full timeout (plus slack).
+        tokio::time::timeout(Duration::from_secs(2), wait_for_stall(&mut stall_abort_rx))
+            .await
+            .expect("watchdog must fire after a full inactivity timeout");
+        assert!(*stall_abort_rx.borrow());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_disconnect_broadcasts_to_all_multiplexed_streams() {
+        // Regression for HTTP/2 multiplexing: registering stream #2
+        // must not clobber stream #1's disconnect signal. One peer
+        // hangup wakes every registered stream, and a stream
+        // registered after the hangup is signalled immediately.
+        let connection = ConnectionDisconnect::new();
+        let first = ClientDisconnect::new();
+        let second = ClientDisconnect::new();
+        connection.register(&first);
+        connection.register(&second);
+        assert!(!first.is_disconnected());
+        assert!(!second.is_disconnected());
+
+        let wait_first = tokio::spawn({
+            let first = std::sync::Arc::clone(&first);
+            async move { first.wait_cancellable(1).await }
+        });
+        let wait_second = tokio::spawn({
+            let second = std::sync::Arc::clone(&second);
+            async move { second.wait_cancellable(2).await }
+        });
+        // Let both waiters register before the broadcast.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        connection.signal_all();
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), wait_first)
+                .await
+                .expect("first stream wait must not hang")
+                .expect("first stream task")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), wait_second)
+                .await
+                .expect("second stream wait must not hang")
+                .expect("second stream task")
+        );
+        assert!(first.is_disconnected());
+        assert!(second.is_disconnected());
+        assert!(connection.is_closed());
+
+        let late = ClientDisconnect::new();
+        connection.register(&late);
+        assert!(
+            late.is_disconnected(),
+            "stream registered after hangup must be signalled immediately"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::sync::Arc::clone(&connection).wait_closed(),
+        )
+        .await
+        .expect("wait_closed must resolve on a closed connection");
     }
 
     #[test]
@@ -5179,7 +5855,7 @@ mod tests {
                     response_budget: Arc::clone(budget),
                     preset_response_guard: RefCell::new(None),
                     disconnect: ClientDisconnect::new(),
-                    peer_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    connection: ConnectionDisconnect::new(),
                 });
             (rid, resp_rx)
         }

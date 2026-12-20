@@ -224,6 +224,9 @@ libc.workspace = true
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
 flate2.workspace = true
 vaeljs-dts.workspace = true
 vaeljs-npm = { workspace = true, features = ["test-support"] }

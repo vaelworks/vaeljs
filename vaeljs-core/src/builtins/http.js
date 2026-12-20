@@ -3832,11 +3832,16 @@ function createVaelHttp(deps) {
         const writeTimeoutOpt = ownField(options, "writeTimeoutMs");
         const signal = ownField(options, "signal");
         const onError = ownField(options, "onError");
+        const http2Opt = ownField(options, "http2");
         const shutdownOpt = ownField(options, "shutdownTimeoutMs");
         const shutdownTimeoutMs =
             shutdownOpt === undefined ? 5000 : shutdownOpt;
         if (onError !== undefined && typeof onError !== "function") {
             throw new makeTypeError("options.onError must be a function");
+        }
+        const http2 = http2Opt === undefined ? false : http2Opt;
+        if (typeof http2 !== "boolean") {
+            throw new makeTypeError("options.http2 must be a boolean");
         }
         // Reject timer delays past the signed 32-bit ceiling
         // (`node:timers` semantics): `setTimeout` would clamp an
@@ -3887,7 +3892,7 @@ function createVaelHttp(deps) {
         }
 
         const bound = unwrap(
-            opListen(host, port, maxBodyBytes, maxAggregateBodyBytes, writeTimeoutMs),
+            opListen(host, port, maxBodyBytes, maxAggregateBodyBytes, writeTimeoutMs, http2),
         );
         const serverRid = bound.serverRid;
         let closed = false;
