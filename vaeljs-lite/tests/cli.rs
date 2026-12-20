@@ -5559,6 +5559,7 @@ fn non_utf8_permission_env_fails_closed() {
     );
 }
 
+#[cfg(feature = "npm")]
 #[test]
 fn link_and_unlink_local_package_end_to_end() {
     let data_dir = tempfile::tempdir().expect("temp data dir");
