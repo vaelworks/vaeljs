@@ -443,12 +443,62 @@ enum Role {
     Server,
 }
 
+/// One end of a per-session Unix wake socketpair (mirrors the Lite net
+/// driver in `node_net_tls_dns.rs`): producers write one byte to `wake_tx`
+/// so a driver parked in `poll(2)` on `wake_rx` wakes immediately on a new
+/// command or stop signal, instead of waiting out the old 2 ms read
+/// timeout. Off Unix the driver keeps the timed blocking-read fallback.
+#[cfg(unix)]
+type WakePipeEnd = Mutex<std::os::unix::net::UnixStream>;
+#[cfg(not(unix))]
+type WakePipeEnd = ();
+
+/// Creates the session driver's non-blocking wake socketpair (Unix), or
+/// dummy placeholders off Unix where the timed-read fallback is used.
+#[cfg(unix)]
+fn wake_pair() -> (Option<WakePipeEnd>, Option<WakePipeEnd>) {
+    match std::os::unix::net::UnixStream::pair() {
+        Ok((tx, rx)) => {
+            // A blocking end would stall `drain_wake`/`wake_driver` instead
+            // of returning `WouldBlock`; fall back to the timed-read path.
+            if tx.set_nonblocking(true).is_err() || rx.set_nonblocking(true).is_err() {
+                (None, None)
+            } else {
+                (Some(Mutex::new(tx)), Some(Mutex::new(rx)))
+            }
+        }
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(not(unix))]
+fn wake_pair() -> (Option<WakePipeEnd>, Option<WakePipeEnd>) {
+    (None, None)
+}
+
+/// Drains pending wake bytes from the non-blocking wake socketpair end so
+/// a later `poll(2)` blocks instead of returning instantly on a stale byte.
+#[cfg(unix)]
+fn drain_wake(stream: &std::os::unix::net::UnixStream) {
+    let mut buf = [0_u8; 64];
+    loop {
+        match (&*stream).read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 struct Session {
     id: u32,
     role: Role,
     server_id: Option<u32>,
     state: Mutex<SessionState>,
     wake: Condvar,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    wake_tx: Option<WakePipeEnd>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    wake_rx: Option<WakePipeEnd>,
     stopped: AtomicBool,
     refed: AtomicBool,
     authority: String,
@@ -456,8 +506,46 @@ struct Session {
 }
 
 impl Session {
+    fn new(
+        id: u32,
+        role: Role,
+        server_id: Option<u32>,
+        state: Mutex<SessionState>,
+        authority: String,
+        scheme: String,
+    ) -> Self {
+        let (wake_tx, wake_rx) = wake_pair();
+        Self {
+            id,
+            role,
+            server_id,
+            state,
+            wake: Condvar::new(),
+            wake_tx,
+            wake_rx,
+            stopped: AtomicBool::new(false),
+            refed: AtomicBool::new(true),
+            authority,
+            scheme,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, SessionState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Wakes a driver parked in `poll(2)` (and any condvar waiter): enqueue
+    /// sites call this after pushing a command, stop sites after setting
+    /// `stopped`. A full pipe already holds an unread wake byte, so a
+    /// `WouldBlock` write (ignored) is the correct outcome there.
+    fn wake_driver(&self) {
+        self.wake.notify_one();
+        #[cfg(unix)]
+        if let Some(tx) = &self.wake_tx
+            && let Ok(mut stream) = tx.lock()
+        {
+            let _ = stream.write_all(&[1_u8]);
+        }
     }
 }
 
@@ -788,7 +876,7 @@ impl Runtime {
                     .values()
                 {
                     session.stopped.store(true, Ordering::SeqCst);
-                    session.wake.notify_all();
+                    session.wake_driver();
                 }
                 for server in state
                     .servers
@@ -831,7 +919,7 @@ impl Runtime {
             .values()
         {
             session.stopped.store(true, Ordering::SeqCst);
-            session.wake.notify_all();
+            session.wake_driver();
         }
         for server in self
             .state
@@ -1540,6 +1628,17 @@ impl Transport {
             Self::Plain(_) => false,
             Self::TlsClient(stream) => stream.conn.wants_write(),
             Self::TlsServer(stream) => stream.conn.wants_write(),
+        }
+    }
+
+    /// One `write_tls` pass over ciphertext already queued in rustls,
+    /// returning the number of ciphertext bytes written to the socket.
+    /// Plain transports queue nothing in rustls, so this is a no-op.
+    fn write_pending_tls_once(&mut self) -> io::Result<usize> {
+        match self {
+            Self::Plain(_) => Ok(0),
+            Self::TlsClient(stream) => stream.conn.write_tls(&mut stream.sock),
+            Self::TlsServer(stream) => stream.conn.write_tls(&mut stream.sock),
         }
     }
 }
@@ -2715,7 +2814,92 @@ impl Driver {
         }));
     }
 
+    /// Nearest driver deadline, capped at the idle cadence: the preface
+    /// timeout while no bytes have arrived, the deferred-request timeout,
+    /// and an armed graceful-close deadline. `poll(2)` waits at most this
+    /// long (Unix), so every deadline above is still honoured on time.
+    #[cfg(unix)]
+    fn poll_timeout(&self) -> Duration {
+        let now = Instant::now();
+        let mut timeout = IDLE_IO_TIMEOUT;
+        if !self.received_any {
+            timeout = timeout.min((self.started + PREFACE_TIMEOUT).saturating_duration_since(now));
+        }
+        if let Some(since) = self.deferred_since {
+            timeout = timeout.min((since + DEFERRED_TIMEOUT).saturating_duration_since(now));
+        }
+        if let Some(deadline) = self.close_deadline {
+            timeout = timeout.min(deadline.saturating_duration_since(now));
+        }
+        timeout
+    }
+
+    /// Whether the socket also needs write readiness: unsent protocol
+    /// output (already flushed once this turn, so a remainder means the
+    /// socket blocked), or TLS ciphertext queued inside rustls.
+    #[cfg(unix)]
+    fn wants_poll_write(&self) -> bool {
+        self.out_offset < self.out_buffer.len()
+            || !self.connection.output().is_empty()
+            || self.transport.wants_write()
+    }
+
+    /// Blocks in `poll(2)` (Unix) until the transport socket is readable
+    /// (or writable when output is pending), the wake socketpair signals
+    /// a new command/stop, or the nearest deadline elapses. The caller
+    /// has just attempted a non-blocking read and got `WouldBlock`, so
+    /// rustls-buffered plaintext was already drained first (poll would
+    /// never fire for bytes already decrypted into userspace); after
+    /// polling, the caller retries the read. Without a wake pipe the
+    /// wait is capped at the old 2 ms cadence so command latency cannot
+    /// regress, and any poll error other than `EINTR` sleeps briefly so
+    /// a bad fd can never spin the driver thread.
+    #[cfg(unix)]
+    fn poll_for_io(&self, timeout: Duration, want_write: bool) {
+        use std::os::fd::AsFd as _;
+        let wake_guard = self.session.wake_rx.as_ref().and_then(|rx| rx.lock().ok());
+        if let Some(rx) = &wake_guard {
+            drain_wake(rx);
+        }
+        // Lost-wakeup recheck: producers push the command *before*
+        // writing the wake byte, so a command enqueued between the
+        // driver's drain and the wake drain above may have had its byte
+        // consumed while its command is still queued. Rechecking here —
+        // before entering `poll(2)` — catches it; a command enqueued
+        // after this point leaves a byte in the pipe and wakes poll.
+        if self.session.stopped.load(Ordering::SeqCst)
+            || self.state.stopped.load(Ordering::SeqCst)
+            || !self.session.lock().commands.is_empty()
+        {
+            return;
+        }
+        let mut items: Vec<(std::os::fd::BorrowedFd<'_>, bool, bool)> = Vec::with_capacity(2);
+        if let Some(rx) = &wake_guard {
+            items.push((rx.as_fd(), true, false));
+        }
+        items.push((self.transport.tcp().as_fd(), true, want_write));
+        let effective = if wake_guard.is_some() {
+            timeout
+        } else {
+            timeout.min(IO_TIMEOUT)
+        };
+        match vaeljs_node_core::net::poll_wait(&mut items, effective) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => thread::sleep(IO_TIMEOUT),
+        }
+        if let Some(rx) = &wake_guard {
+            drain_wake(rx);
+        }
+    }
+
     fn run(mut self) {
+        // Unix: the session loop polls instead of blocking (see the read
+        // section below), so the transport must be non-blocking here —
+        // after any TLS handshake, which keeps its timed blocking reads.
+        // Off Unix the timed blocking-read fallback below is unchanged.
+        #[cfg(unix)]
+        let _ = self.transport.tcp().set_nonblocking(true);
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             if self.session.stopped.load(Ordering::SeqCst)
@@ -2767,11 +2951,37 @@ impl Driver {
             if self.connection.wants_close() {
                 break;
             }
-            // NH2-05: lengthen the blocking-read timeout only when the
-            // session is completely idle, so idle threads wake ~20x/s
-            // instead of ~500x/s. Any queued command, stream, output, or
-            // deferred/ping state restores the prompt 2 ms cadence.
-            {
+            // Unix: try a non-blocking read first — this drains any
+            // plaintext rustls already buffered (poll would never fire
+            // for bytes already in userspace) and any already-arrived
+            // socket data without a syscall-heavy wait. Only on
+            // `WouldBlock` park in `poll(2)` on the transport socket
+            // plus the session wake socketpair, so inbound frames and
+            // JS commands (`submit_inner`/`Respond`/stop) wake the
+            // driver in microseconds instead of after the old 2 ms
+            // `set_read_timeout` poll (NH2-05/W2-1). The post-poll
+            // retry below is the read the match consumes; a spurious
+            // `WouldBlock` there (e.g. a write-only wake) just loops.
+            #[cfg(unix)]
+            let read_result = match self.transport.read(&mut buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    self.poll_for_io(self.poll_timeout(), self.wants_poll_write());
+                    self.transport.read(&mut buffer)
+                }
+                result => result,
+            };
+            // Non-Unix fallback (unchanged): NH2-05 lengthens the
+            // blocking-read timeout only when the session is completely
+            // idle, so idle threads wake ~20x/s instead of ~500x/s. Any
+            // queued command, stream, output, or deferred/ping state
+            // restores the prompt 2 ms cadence.
+            #[cfg(not(unix))]
+            let read_result = {
                 let idle = {
                     let state = self.session.lock();
                     state.streams.is_empty()
@@ -2785,8 +2995,9 @@ impl Driver {
                 };
                 let timeout = if idle { IDLE_IO_TIMEOUT } else { IO_TIMEOUT };
                 let _ = self.transport.tcp().set_read_timeout(Some(timeout));
-            }
-            match self.transport.read(&mut buffer) {
+                self.transport.read(&mut buffer)
+            };
+            match read_result {
                 Ok(0) => {
                     if !self.connection.wants_close() {
                         self.fail_session(H2Err::new(
@@ -3107,25 +3318,73 @@ impl Driver {
         drained
     }
 
+    /// Waits briefly (at most `IO_TIMEOUT`, capped at `deadline`) for the
+    /// transport socket to become writable before a close-flush retry:
+    /// `poll(2)` on Unix, a short sleep elsewhere / on poll error.
+    fn wait_for_close_flush(&self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let timeout = remaining.min(IO_TIMEOUT);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let mut items = vec![(self.transport.tcp().as_fd(), false, true)];
+            if let Err(error) = vaeljs_node_core::net::poll_wait(&mut items, timeout)
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                thread::sleep(timeout);
+            }
+        }
+        #[cfg(not(unix))]
+        thread::sleep(timeout);
+    }
+
     /// Best-effort drain of the remaining output (GOAWAY/RST frames) within
     /// a bounded budget before the socket is shut down. A single
     /// `flush_output` pass can stop at the first WouldBlock with a partial
     /// frame still buffered, silently discarding the close sequence.
+    /// Drained HTTP/2 output is not enough on TLS: `flush_output` can hand
+    /// plaintext to rustls (which accepts it into its internal buffer)
+    /// while ciphertext is still queued (`transport.wants_write()`), and
+    /// the now non-blocking socket surfaces that remainder as WouldBlock.
+    /// Drain that ciphertext too — waiting briefly for writability on
+    /// WouldBlock — so the final frames/GOAWAY are not discarded.
     fn flush_on_close(&mut self) {
         const CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(100);
         let deadline = Instant::now() + CLOSE_FLUSH_BUDGET;
         loop {
             match self.flush_output() {
                 Ok(()) => {
-                    if self.out_offset >= self.out_buffer.len()
-                        && self.connection.output().is_empty()
+                    if self.out_offset < self.out_buffer.len()
+                        || !self.connection.output().is_empty()
                     {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        self.wait_for_close_flush(deadline);
+                        continue;
+                    }
+                    if !self.transport.wants_write() {
                         return;
                     }
                     if Instant::now() >= deadline {
                         return;
                     }
-                    thread::sleep(IO_TIMEOUT);
+                    match self.transport.write_pending_tls_once() {
+                        Ok(0) => self.wait_for_close_flush(deadline),
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            self.wait_for_close_flush(deadline);
+                        }
+                        Err(_) => return,
+                    }
                 }
                 Err(_) => return,
             }
@@ -3416,7 +3675,7 @@ fn submit_inner<'js>(
     let (op, promise) = reactor.borrow_mut().create_promise(ctx, unref, None)?;
     state.commands.push_back(command.with_op(op));
     drop(state);
-    session.wake.notify_one();
+    session.wake_driver();
     Ok(SubmitOutcome::Promise(promise))
 }
 
@@ -3478,17 +3737,14 @@ fn spawn_server_session(
     let id = state.alloc_id();
     let authority = String::new();
     let scheme = if encrypted { "https" } else { "http" }.to_owned();
-    let session = Arc::new(Session {
+    let session = Arc::new(Session::new(
         id,
-        role: Role::Server,
-        server_id: Some(server.id),
-        state: Mutex::new(SessionState::default()),
-        wake: Condvar::new(),
-        stopped: AtomicBool::new(false),
-        refed: AtomicBool::new(true),
+        Role::Server,
+        Some(server.id),
+        Mutex::new(SessionState::default()),
         authority,
-        scheme: scheme.clone(),
-    });
+        scheme.clone(),
+    ));
     {
         let mut sessions = state
             .sessions
@@ -3563,7 +3819,7 @@ fn spawn_server_session(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&id);
-        session.wake.notify_all();
+        session.wake_driver();
         let _ = server.emit(json!({
             "type": "error",
             "code": "ENHANCE_YOUR_CALM",
@@ -3636,6 +3892,22 @@ fn run_listener(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Unix: park in `poll(2)` until the listener is readable
+                // (a pending connection wakes us immediately instead of
+                // after the sleep), bounded by the same 10 ms cadence so
+                // the stop flags above are still checked. Any poll error
+                // other than `EINTR` falls back to the sleep.
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsFd as _;
+                    let mut items = [(listener.as_fd(), true, false)];
+                    match vaeljs_node_core::net::poll_wait(&mut items, ACCEPT_POLL_TIMEOUT) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => thread::sleep(ACCEPT_POLL_TIMEOUT),
+                    }
+                }
+                #[cfg(not(unix))]
                 thread::sleep(ACCEPT_POLL_TIMEOUT);
             }
             Err(error) => {
@@ -3930,17 +4202,14 @@ fn host_connect<'js>(
         }
         sessions.insert(
             id,
-            Arc::new(Session {
+            Arc::new(Session::new(
                 id,
-                role: Role::Client,
-                server_id: None,
-                state: Mutex::new(SessionState::default()),
-                wake: Condvar::new(),
-                stopped: AtomicBool::new(false),
-                refed: AtomicBool::new(true),
-                authority: parsed.authority.clone(),
-                scheme: parsed.scheme.clone(),
-            }),
+                Role::Client,
+                None,
+                Mutex::new(SessionState::default()),
+                parsed.authority.clone(),
+                parsed.scheme.clone(),
+            )),
         );
     }
     let (op, promise) = runtime
@@ -5111,7 +5380,7 @@ fn host_server_close<'js>(
     {
         if session.server_id == Some(id) {
             session.stopped.store(true, Ordering::SeqCst);
-            session.wake.notify_all();
+            session.wake_driver();
         }
     }
     let (op, promise) = runtime
@@ -5232,7 +5501,7 @@ fn host_server_respond<'js>(
             end_stream,
         });
     }
-    session.wake.notify_one();
+    session.wake_driver();
     Ok(Value::new_undefined(ctx.clone()))
 }
 
@@ -5621,11 +5890,11 @@ mod tests {
         let context = rquickjs::Context::full(&runtime_context).unwrap();
         let reactor = Rc::new(RefCell::new(HostReactor::new(false)));
         context.with(|ctx| {
-            let session = Arc::new(Session {
-                id: 7,
-                role: Role::Client,
-                server_id: None,
-                state: Mutex::new(SessionState {
+            let session = Arc::new(Session::new(
+                7,
+                Role::Client,
+                None,
+                Mutex::new(SessionState {
                     finished: true,
                     streams: [(
                         3u32,
@@ -5639,12 +5908,9 @@ mod tests {
                     .collect(),
                     ..SessionState::default()
                 }),
-                wake: Condvar::new(),
-                stopped: AtomicBool::new(false),
-                refed: AtomicBool::new(true),
-                authority: String::new(),
-                scheme: "http".to_owned(),
-            });
+                String::new(),
+                "http".to_owned(),
+            ));
             assert!(
                 submit(
                     &ctx,
@@ -5692,17 +5958,14 @@ mod tests {
     }
 
     fn test_session(id: u32) -> Arc<Session> {
-        Arc::new(Session {
+        Arc::new(Session::new(
             id,
-            role: Role::Client,
-            server_id: None,
-            state: Mutex::new(SessionState::default()),
-            wake: Condvar::new(),
-            stopped: AtomicBool::new(false),
-            refed: AtomicBool::new(true),
-            authority: String::new(),
-            scheme: "http".to_owned(),
-        })
+            Role::Client,
+            None,
+            Mutex::new(SessionState::default()),
+            String::new(),
+            "http".to_owned(),
+        ))
     }
 
     fn test_driver(session: Arc<Session>, transport: Transport) -> Driver {
