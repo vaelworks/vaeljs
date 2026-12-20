@@ -5990,6 +5990,135 @@ https.get(process.argv[2], (res) => {
         );
     }
 
+    #[cfg(feature = "vael-env")]
+    #[test]
+    fn env_file_trailing_question_mark_optional() {
+        let project = Project::new();
+        let script = project.write("show.mjs", SHOW_ENV_SCRIPT);
+        let script = script.to_str().expect("utf8 script path");
+        let existing = project.write("existing.env", "AAA=fromfile\nBBB=fileb\nPROC=fileval\n");
+        let existing = existing.to_str().expect("utf8 env path");
+        let two = project.write("two.env", "BBB=second\n");
+        let two = two.to_str().expect("utf8 env path");
+        let missing = project.path("missing.env");
+        let missing = missing.to_str().expect("utf8 missing path");
+        let missing_q = format!("{missing}?");
+        let existing_q = format!("{existing}?");
+        let two_q = format!("{two}?");
+
+        // Missing optional (`?`) file is skipped silently.
+        let output = ca_test_run(&[], &["--env-file", &missing_q, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "unset|unset|unset|unset\n");
+
+        // Existing optional (`?`) file loads its variables.
+        let output = ca_test_run(&[], &["--env-file", &existing_q, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "fromfile|fileb|fileval|unset\n");
+
+        // The `--env-file=<path>?` form behaves identically.
+        let missing_eq = format!("--env-file={missing_q}");
+        let output = ca_test_run(&[], &[&missing_eq, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "unset|unset|unset|unset\n");
+        let existing_eq = format!("--env-file={existing_q}");
+        let output = ca_test_run(&[], &[&existing_eq, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "fromfile|fileb|fileval|unset\n");
+
+        // Precedence is preserved mixing required, optional, process env,
+        // and inline assignments (inline > process > later file > earlier).
+        let output = ca_test_run(
+            &[("PROC", "processval")],
+            &[
+                "--env-file",
+                existing,
+                "--env-file",
+                &two_q,
+                "--env-file",
+                &missing_q,
+                "BBB=inlineval",
+                "INLINE_ONLY=x",
+                "--allow-all",
+                script,
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "fromfile|inlineval|processval|x\n");
+    }
+
+    #[test]
+    fn env_file_trailing_question_mark_still_fails_closed() {
+        let project = Project::new();
+        let script = project.write("show.mjs", SHOW_ENV_SCRIPT);
+        let script = script.to_str().expect("utf8 script path");
+
+        // Malformed existing file still fails with the `?` marker.
+        let bad = project.write("bad.env", "A=\"unterminated\n");
+        let bad = bad.to_str().expect("utf8 bad path");
+        let bad_q = format!("{bad}?");
+        let output = ca_test_run(&[], &["--env-file", &bad_q, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(
+            stderr(&output).contains("parse error"),
+            "{}",
+            stderr(&output)
+        );
+
+        // Privileged keys still fail with the `?` marker.
+        let privileged = project.write("priv.env", "VAELJS_ALLOW_ALL=1\n");
+        let privileged = privileged.to_str().expect("utf8 env path");
+        let privileged_q = format!("{privileged}?");
+        let output = ca_test_run(
+            &[],
+            &[&format!("--env-file={privileged_q}"), "--allow-all", script],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(
+            stderr(&output).contains("not allowed in --env-file"),
+            "{}",
+            stderr(&output)
+        );
+
+        // A directory still fails with the `?` marker. On Windows opening
+        // a directory fails with Access Denied before any regular-file
+        // check, so accept either that OS error or the plain-file error
+        // there; elsewhere the `is not a file` message is expected.
+        let dir = project.path("dir.env");
+        fs::create_dir_all(&dir).expect("create env dir");
+        let dir = dir.to_str().expect("utf8 dir path");
+        let dir_q = format!("{dir}?");
+        let output = ca_test_run(&[], &["--env-file", &dir_q, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        let message = stderr(&output);
+        assert!(!message.trim().is_empty(), "{message}");
+        assert!(message.contains(dir), "{message}");
+        #[cfg(windows)]
+        assert!(
+            message.contains("is not a file")
+                || message.contains("not a regular file")
+                || message.contains("cannot read env file")
+                || message.to_ascii_lowercase().contains("access"),
+            "{message}"
+        );
+        #[cfg(not(windows))]
+        assert!(message.contains("is not a file"), "{message}");
+
+        // Degenerate `?` (empty path after stripping) is a usage error.
+        for args in [
+            vec!["--env-file", "?", "--allow-all", script],
+            vec!["--env-file=?", "--allow-all", script],
+        ] {
+            let output = ca_test_run(&[], &args);
+            assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+            assert!(
+                stderr(&output).contains("requires a non-empty path"),
+                "{}",
+                stderr(&output)
+            );
+        }
+    }
+
     #[test]
     fn env_file_rejects_privileged_keys() {
         let project = Project::new();

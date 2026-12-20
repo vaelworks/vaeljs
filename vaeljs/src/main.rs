@@ -1411,53 +1411,53 @@ impl StartupFlags {
 /// `--use-bundled-ca` / `--use-system-ca` / `--use-openssl-ca` flags out of
 /// `args`, returning the remaining arguments in order.
 fn extract_startup_flags(args: &[OsString]) -> Result<(Vec<OsString>, StartupFlags), String> {
-    use vaeljs_std::env_file::EnvFileSpec;
     use vaeljs_std::tls_roots::CaStoreMode;
     let mut out: Vec<OsString> = Vec::with_capacity(args.len());
     let mut flags = StartupFlags::default();
     let mut index = 0usize;
     while index < args.len() {
         let argument = &args[index];
+        // `=` forms are matched on the raw `OsStr` so a non-UTF-8 path
+        // after the ASCII prefix is preserved instead of aborting prefix
+        // scanning at the first non-UTF-8 argument.
+        if let Some(path) = os_str_strip_ascii_prefix(argument, "--env-file-if-exists=") {
+            flags
+                .env_files
+                .push(vaeljs_std::env_file::env_file_spec_from_arg(
+                    "--env-file-if-exists",
+                    &path,
+                )?);
+            index += 1;
+            continue;
+        }
+        if let Some(path) = os_str_strip_ascii_prefix(argument, "--env-file=") {
+            flags
+                .env_files
+                .push(vaeljs_std::env_file::env_file_spec_from_arg(
+                    "--env-file",
+                    &path,
+                )?);
+            index += 1;
+            continue;
+        }
         let Some(text) = argument.to_str() else {
             out.extend_from_slice(&args[index..]);
             break;
         };
-        // `--env-file` / `--env-file-if-exists`, separate-value form.
+        // `--env-file` / `--env-file-if-exists`, separate-value form. A
+        // trailing `?` on `--env-file` (e.g. `./.env.secret?`) makes it
+        // optional; see `env_file_spec_from_arg`.
         if matches!(text, "--env-file" | "--env-file-if-exists") {
-            let required = text == "--env-file";
             let value = args
                 .get(index + 1)
                 .ok_or_else(|| format!("`{text}` requires a path"))?;
-            if value.is_empty() {
-                return Err(format!("`{text}` requires a non-empty path"));
-            }
-            flags.env_files.push(EnvFileSpec {
-                path: PathBuf::from(value),
-                required,
-            });
+            flags
+                .env_files
+                .push(vaeljs_std::env_file::env_file_spec_from_arg(
+                    text,
+                    value.as_os_str(),
+                )?);
             index += 2;
-            continue;
-        }
-        if let Some(path) = text.strip_prefix("--env-file-if-exists=") {
-            if path.is_empty() {
-                return Err("`--env-file-if-exists` requires a non-empty path".to_string());
-            }
-            flags.env_files.push(EnvFileSpec {
-                path: PathBuf::from(path),
-                required: false,
-            });
-            index += 1;
-            continue;
-        }
-        if let Some(path) = text.strip_prefix("--env-file=") {
-            if path.is_empty() {
-                return Err("`--env-file` requires a non-empty path".to_string());
-            }
-            flags.env_files.push(EnvFileSpec {
-                path: PathBuf::from(path),
-                required: true,
-            });
-            index += 1;
             continue;
         }
         match text {
@@ -1658,6 +1658,31 @@ fn os_arg_has_env_key_prefix(arg: &OsStr) -> bool {
 
 fn os_arg_starts_with(arg: &OsStr, prefix: &str) -> bool {
     os_arg_bytes(arg).starts_with(prefix.as_bytes())
+}
+
+/// Strips an ASCII `prefix` from `arg` without requiring `arg` to be
+/// valid UTF-8, returning the remainder as an owned `OsString`.
+fn os_str_strip_ascii_prefix(arg: &OsStr, prefix: &str) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let rest = arg.as_bytes().strip_prefix(prefix.as_bytes())?;
+        Some(OsString::from_vec(rest.to_vec()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let prefix_wide: Vec<u16> = prefix.encode_utf16().collect();
+        let rest = wide.strip_prefix(prefix_wide.as_slice())?;
+        Some(OsString::from_wide(rest))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        arg.to_str()
+            .and_then(|text| text.strip_prefix(prefix))
+            .map(OsString::from)
+    }
 }
 
 fn set_eval(slot: &mut Option<String>, code: String) -> Result<(), String> {
@@ -3730,7 +3755,7 @@ Options:
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
-  --env-file <path>    load dotenv vars (repeatable; precedence: inline KEY=VALUE > existing process env > --env-file (later file overrides earlier); missing exits 2, --env-file-if-exists skips)
+  --env-file <path>    load dotenv vars (repeatable; precedence: inline KEY=VALUE > existing process env > --env-file (later file overrides earlier); missing exits 2, trailing ? or --env-file-if-exists skips)
   --use-bundled-ca/--use-system-ca/--use-openssl-ca  CA root store (bundled Mozilla by default; openssl honors SSL_CERT_FILE/SSL_CERT_DIR in pure Rust; VAEL_EXTRA_CA_CERTS/NODE_EXTRA_CA_CERTS/SSL_CERT_FILE appended)
   -h, --help           show this help
   -V, --version        show the version (-- ends option parsing)
@@ -4861,6 +4886,84 @@ mod tests {
                 b"/tmp/\xff"
             );
         }
+    }
+
+    #[test]
+    fn env_file_trailing_question_mark_is_optional() {
+        use vaeljs_std::env_file::EnvFileSpec;
+        let spec = |path: &str, required: bool| EnvFileSpec {
+            path: PathBuf::from(path),
+            required,
+        };
+        // Separate-value and `=` forms: `.env.secret?` is the optional
+        // file `.env.secret`.
+        for argv in [
+            vec!["--env-file", "./.env.secret?", "run.mjs"],
+            vec!["--env-file=./.env.secret?", "run.mjs"],
+        ] {
+            let (_, flags) = super::extract_startup_flags(&args(&argv)).expect("extract");
+            assert_eq!(
+                flags.env_files,
+                vec![spec("./.env.secret", false)],
+                "{argv:?}"
+            );
+        }
+        // Plain `--env-file` stays required; only one trailing `?` strips.
+        let (_, flags) = super::extract_startup_flags(&args(&["--env-file", "a.env??", "run.mjs"]))
+            .expect("extract");
+        assert_eq!(flags.env_files, vec![spec("a.env?", false)]);
+        let (_, flags) = super::extract_startup_flags(&args(&["--env-file", "a.env", "run.mjs"]))
+            .expect("extract");
+        assert_eq!(flags.env_files, vec![spec("a.env", true)]);
+        // `--env-file-if-exists` keeps a trailing `?` literally.
+        for argv in [
+            vec!["--env-file-if-exists", "./.env.secret?", "run.mjs"],
+            vec!["--env-file-if-exists=./.env.secret?", "run.mjs"],
+        ] {
+            let (_, flags) = super::extract_startup_flags(&args(&argv)).expect("extract");
+            assert_eq!(
+                flags.env_files,
+                vec![spec("./.env.secret?", false)],
+                "{argv:?}"
+            );
+        }
+        // Degenerate `"?"` (like an empty path) is a usage error in both forms.
+        for argv in [
+            vec!["--env-file", "?"],
+            vec!["--env-file=?"],
+            vec!["--env-file", ""],
+            vec!["--env-file="],
+        ] {
+            let error = super::extract_startup_flags(&args(&argv)).unwrap_err();
+            assert!(
+                error.contains("requires a non-empty path"),
+                "{argv:?}: {error}"
+            );
+        }
+        // CLI order is preserved alongside required files and inline env.
+        let (rest, flags) = super::extract_startup_flags(&args(&[
+            "--env-file",
+            "one.env",
+            "BBB=inline",
+            "--env-file=two.env?",
+            "--env-file-if-exists",
+            "three.env",
+            "script.mjs",
+        ]))
+        .expect("extract");
+        assert_eq!(
+            flags.env_files,
+            vec![
+                spec("one.env", true),
+                spec("two.env", false),
+                spec("three.env", false),
+            ]
+        );
+        assert_eq!(rest, args(&["BBB=inline", "script.mjs"]));
+        assert_eq!(
+            flags.inline_env,
+            vec![("BBB".to_owned(), "inline".to_owned())]
+        );
     }
 
     #[test]

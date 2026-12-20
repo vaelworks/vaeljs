@@ -19,6 +19,13 @@
 //! `VAEL_EXTRA_CA_CERTS`, `NODE_EXTRA_CA_CERTS`, and `SSL_CERT_FILE` may be
 //! set from an env file (they only *add* trust anchors and are strictly
 //! validated by `tls_roots`), as may any other non-privileged key.
+//!
+//! A `--env-file` path with a single trailing `?` (for example
+//! `./.env.secret?`) is optional, exactly like `--env-file-if-exists`:
+//! a missing file is skipped, while an existing file that is unreadable,
+//! malformed, a directory, or contains a privileged key still fails.
+//! The marker is interpreted only for `--env-file`; on
+//! `--env-file-if-exists` a trailing `?` is part of the literal path.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -34,9 +41,75 @@ pub struct EnvFileSpec {
     /// the process working directory).
     pub path: PathBuf,
     /// `true` for `--env-file` (a missing file is a startup error),
-    /// `false` for `--env-file-if-exists` (a missing file is skipped;
-    /// permission, size, UTF-8, and parse errors still fail).
+    /// `false` for `--env-file-if-exists` or a `--env-file` path with a
+    /// trailing `?` marker (a missing file is skipped; permission, size,
+    /// UTF-8, and parse errors still fail).
     pub required: bool,
+}
+
+/// Builds an [`EnvFileSpec`] from a `--env-file` / `--env-file-if-exists`
+/// argument value.
+///
+/// For `--env-file`, a single trailing `?` marks the file optional: it is
+/// stripped to give the real path and `required` becomes `false` (the same
+/// semantics as `--env-file-if-exists`). A bare `"?"` leaves an empty path
+/// and is rejected like an empty value. For `--env-file-if-exists`, a
+/// trailing `?` is kept literally in the path.
+pub fn env_file_spec_from_arg(
+    flag: &str,
+    raw_path: &std::ffi::OsStr,
+) -> Result<EnvFileSpec, String> {
+    if flag == "--env-file" {
+        if let Some(text) = raw_path.to_str() {
+            if let Some(stripped) = text.strip_suffix('?') {
+                if stripped.is_empty() {
+                    return Err("`--env-file` requires a non-empty path".to_string());
+                }
+                return Ok(EnvFileSpec {
+                    path: PathBuf::from(stripped),
+                    required: false,
+                });
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::{OsStrExt, OsStringExt};
+                let bytes = raw_path.as_bytes();
+                if bytes.last() == Some(&b'?') {
+                    if bytes.len() == 1 {
+                        return Err("`--env-file` requires a non-empty path".to_string());
+                    }
+                    return Ok(EnvFileSpec {
+                        path: PathBuf::from(std::ffi::OsString::from_vec(
+                            bytes[..bytes.len() - 1].to_vec(),
+                        )),
+                        required: false,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::{OsStrExt, OsStringExt};
+                let wide: Vec<u16> = raw_path.encode_wide().collect();
+                if wide.last() == Some(&(b'?' as u16)) {
+                    if wide.len() == 1 {
+                        return Err("`--env-file` requires a non-empty path".to_string());
+                    }
+                    return Ok(EnvFileSpec {
+                        path: PathBuf::from(std::ffi::OsString::from_wide(&wide[..wide.len() - 1])),
+                        required: false,
+                    });
+                }
+            }
+        }
+    }
+    if raw_path.is_empty() {
+        return Err(format!("`{flag}` requires a non-empty path"));
+    }
+    Ok(EnvFileSpec {
+        path: PathBuf::from(raw_path),
+        required: flag == "--env-file",
+    })
 }
 
 /// Loads every file in `specs` and returns the `(key, value)` pairs to set,
@@ -206,7 +279,7 @@ fn read_env_file(spec: &EnvFileSpec) -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnvFileSpec, load_env_files, record_env_value};
+    use super::{EnvFileSpec, env_file_spec_from_arg, load_env_files, record_env_value};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
@@ -218,6 +291,35 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, content).expect("write env fixture");
         path
+    }
+
+    #[test]
+    fn spec_from_arg_trailing_question_mark_makes_env_file_optional() {
+        use std::ffi::OsStr;
+        let optional = env_file_spec_from_arg("--env-file", OsStr::new("./.env.secret?"))
+            .expect("optional spec");
+        assert_eq!(optional.path, PathBuf::from("./.env.secret"));
+        assert!(!optional.required);
+        // Only a single trailing `?` is stripped.
+        let double = env_file_spec_from_arg("--env-file", OsStr::new("a.env??")).expect("spec");
+        assert_eq!(double.path, PathBuf::from("a.env?"));
+        assert!(!double.required);
+        // Without the marker, `--env-file` stays required.
+        let required = env_file_spec_from_arg("--env-file", OsStr::new("a.env")).expect("spec");
+        assert_eq!(required.path, PathBuf::from("a.env"));
+        assert!(required.required);
+        // `--env-file-if-exists` keeps a trailing `?` literally.
+        let literal =
+            env_file_spec_from_arg("--env-file-if-exists", OsStr::new("a.env?")).expect("spec");
+        assert_eq!(literal.path, PathBuf::from("a.env?"));
+        assert!(!literal.required);
+        // Degenerate and empty values are usage errors.
+        for flag in ["--env-file", "--env-file-if-exists"] {
+            let error = env_file_spec_from_arg(flag, OsStr::new("")).unwrap_err();
+            assert!(error.contains("requires a non-empty path"), "{error}");
+        }
+        let error = env_file_spec_from_arg("--env-file", OsStr::new("?")).unwrap_err();
+        assert!(error.contains("requires a non-empty path"), "{error}");
     }
 
     #[test]
