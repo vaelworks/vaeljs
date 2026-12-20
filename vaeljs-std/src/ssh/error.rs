@@ -55,6 +55,10 @@ pub enum SshErrorCode {
     InvalidUtf8,
     /// An unexpected host-side failure occurred.
     Internal,
+    /// A runtime permission authorizer vetoed a network, agent, or
+    /// local-filesystem effect before it started. Carries the stable
+    /// `VAEL_PERMISSION_DENIED` code (never a target value).
+    PermissionDenied,
 }
 
 impl SshErrorCode {
@@ -81,6 +85,7 @@ impl SshErrorCode {
             Self::Sftp => "VAEL_SSH_SFTP",
             Self::InvalidUtf8 => "VAEL_SSH_INVALID_UTF8",
             Self::Internal => "VAEL_SSH_INTERNAL",
+            Self::PermissionDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 
@@ -109,6 +114,7 @@ impl SshErrorCode {
             Self::Sftp => "the SFTP operation failed",
             Self::InvalidUtf8 => "remote file contents are not valid UTF-8",
             Self::Internal => "the SSH module encountered an internal error",
+            Self::PermissionDenied => "Permission denied",
         }
     }
 }
@@ -218,6 +224,13 @@ pub enum SshError {
     /// An unexpected host-side failure occurred.
     #[error("the SSH module encountered an internal error")]
     Internal,
+    /// A runtime permission authorizer vetoed the effect; the field
+    /// carries only the canonical denied permission (`domain:verb`).
+    #[error("Permission denied: {permission}")]
+    PermissionDenied {
+        /// Canonical denied permission, e.g. `"net:connect"`.
+        permission: String,
+    },
 }
 
 impl SshError {
@@ -244,6 +257,16 @@ impl SshError {
             Self::Sftp { .. } => SshErrorCode::Sftp,
             Self::InvalidUtf8 => SshErrorCode::InvalidUtf8,
             Self::Internal => SshErrorCode::Internal,
+            Self::PermissionDenied { .. } => SshErrorCode::PermissionDenied,
+        }
+    }
+
+    /// Constructs a runtime-permission denial for the canonical
+    /// denied permission (`domain:verb`, never a target value).
+    #[must_use]
+    pub fn permission_denied(permission: impl Into<String>) -> Self {
+        Self::PermissionDenied {
+            permission: permission.into(),
         }
     }
 

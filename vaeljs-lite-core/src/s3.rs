@@ -18,8 +18,8 @@ use rquickjs::{
 };
 use vaeljs_std::fetch::FetchCancelToken;
 use vaeljs_std::s3::{
-    S3Error, S3ErrorCode, S3GetStream, base64_encode, dispatch_s3_json_with_cancel,
-    open_stream_from_json,
+    S3Error, S3ErrorCode, S3GetStream, base64_encode, dispatch_s3_json_with_cancel_and_authorizer,
+    open_stream_from_json_with_authorizer,
 };
 
 use crate::native::{define_own_method, freeze_native, new_null_proto_object};
@@ -215,11 +215,19 @@ fn parse_json(text: &str, label: &str) -> std::result::Result<serde_json::Value,
     })
 }
 
+/// Captures the runtime's fetch authorizer for `vael:s3`:
+/// `None` on the sealed fast path (zero added work).
+fn s3_authorizer<'js>(ctx: &Ctx<'js>) -> Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>> {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::net_authorizer_from_snapshot(&snap, "vael:s3", "s3")
+}
+
 fn run_dispatch_with_cancels(
     op: &str,
     config_json: &str,
     args_json: &str,
     cancels: &CancelRegistry,
+    authorizer: Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>>,
 ) -> String {
     let outcome = (|| -> std::result::Result<serde_json::Value, S3Error> {
         let config = parse_json(config_json, "s3 client config")?;
@@ -229,7 +237,13 @@ fn run_dispatch_with_cancels(
             Some((id, token)) => (Some(id), Some(token)),
             None => (None, None),
         };
-        let value = dispatch_s3_json_with_cancel(op, &config, &args, token.as_ref());
+        let value = dispatch_s3_json_with_cancel_and_authorizer(
+            op,
+            &config,
+            &args,
+            token.as_ref(),
+            authorizer,
+        );
         if let Some(id) = cancel_id {
             drop_cancel_token(cancels, &id);
         }
@@ -301,7 +315,8 @@ fn host_call_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
     let config = read_strict_string(&ctx, &args.0[1], "config must be a string")?;
     let call_args = read_strict_string(&ctx, &args.0[2], "args must be a string")?;
     let cancels = cancels_of(&ctx);
-    let text = run_dispatch_with_cancels(&op, &config, &call_args, &cancels);
+    let authorizer = s3_authorizer(&ctx);
+    let text = run_dispatch_with_cancels(&op, &config, &call_args, &cancels, authorizer);
     Ok(JsString::from_str(ctx, &text)?.into_value())
 }
 
@@ -316,9 +331,10 @@ fn host_call_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
     let config = read_strict_string(&ctx, &args.0[1], "config must be a string")?;
     let call_args = read_strict_string(&ctx, &args.0[2], "args must be a string")?;
     let cancels = cancels_of(&ctx);
+    let authorizer = s3_authorizer(&ctx);
     reactor_text_promise(
         &ctx,
-        Box::new(move || run_dispatch_with_cancels(&op, &config, &call_args, &cancels)),
+        Box::new(move || run_dispatch_with_cancels(&op, &config, &call_args, &cancels, authorizer)),
     )
 }
 
@@ -353,6 +369,7 @@ fn host_stream_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
     let cancels = cancels_of(&ctx);
     let streams = streams_of(&ctx);
     let next_handle = next_handle_of(&ctx);
+    let authorizer = s3_authorizer(&ctx);
     reactor_text_promise(
         &ctx,
         Box::new(move || {
@@ -370,7 +387,7 @@ fn host_stream_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
                     Some((id, token)) => (Some(id), token),
                     None => (None, FetchCancelToken::new()),
                 };
-                match open_stream_from_json(&config_v, &args_v, token) {
+                match open_stream_from_json_with_authorizer(&config_v, &args_v, token, authorizer) {
                     Ok(stream) => {
                         let handle = next_handle.fetch_add(1, Ordering::Relaxed);
                         let etag = stream.etag.clone();

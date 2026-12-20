@@ -11,7 +11,6 @@
 //! cached flag short-circuits every check here with no event construction,
 //! so default-open runtimes pay no permission dispatch cost.
 
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +18,6 @@ use std::sync::Arc;
 use deno_core::OpState;
 #[cfg(feature = "node-compat")]
 use vaeljs_module_policy::permissions::CanonicalVfsPath;
-#[cfg(feature = "node-compat")]
 use vaeljs_module_policy::permissions::SysVerb;
 use vaeljs_module_policy::permissions::{
     CanonicalPath, FileRole, FsVerb, Mode, Namespace, PermissionDenied, PermissionDetail,
@@ -38,7 +36,6 @@ use vaeljs_module_policy::permissions::{
     all(feature = "vael-otel", not(target_arch = "wasm32"))
 ))]
 use vaeljs_module_policy::permissions::{EnvPurpose, EnvStore, EnvVerb};
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 use vaeljs_module_policy::permissions::{NetVerb, Transport};
 #[cfg(any(feature = "vael-env", feature = "node-compat"))]
 use vaeljs_module_policy::permissions::{PermissionDomain, PermissionError, PermissionState};
@@ -298,7 +295,7 @@ pub(crate) fn check_fs_host_checked(
 
 /// Checks one system-resource effect (for example `chdir` as
 /// `SysVerb::Control` on resource `cwd`, action `chdir`).
-#[cfg(feature = "node-compat")]
+#[allow(dead_code)]
 pub(crate) fn check_sys(
     engine: &PermissionEngine,
     verb: SysVerb,
@@ -459,7 +456,6 @@ fn check_fs_resolved(
 // address without an explicit IP/CIDR/unscoped grant, per spec 5.2.3).
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 fn event_at(
     origin: &str,
     operation: &str,
@@ -481,8 +477,8 @@ fn event_at(
 /// A cloned network-permission snapshot for checks that run off the
 /// isolate thread (accept loops, dial workers): the tree-shared engine
 /// plus the sealed fast-path flag captured at listener/dial creation.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct NetPermSnapshot {
     /// Tree-shared permission engine.
     pub(crate) engine: Arc<PermissionEngine>,
@@ -493,7 +489,7 @@ pub(crate) struct NetPermSnapshot {
     pub(crate) fast_path: bool,
 }
 
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
 impl NetPermSnapshot {
     /// Captures the snapshot from an `OpState`, falling back to the
     /// closed `deny_all` engine when no permission state is installed
@@ -527,7 +523,6 @@ impl NetPermSnapshot {
 /// Whether `ip` is a special-use address (loopback, private, link-local,
 /// unspecified, multicast, documentation, benchmarking, CGNAT, or
 /// otherwise non-public) that a DNS name grant alone must not reach.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn ip_requires_explicit_grant(ip: IpAddr) -> bool {
     match ip {
@@ -581,7 +576,6 @@ pub(crate) fn ip_requires_explicit_grant(ip: IpAddr) -> bool {
     }
 }
 
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn net_event(
@@ -625,7 +619,6 @@ fn net_event(
 /// Checks a DNS question (`net:dns` on the normalized name). Used for
 /// explicit `node:dns` operations and for the implicit resolution a
 /// dial performs before connecting. Literal-IP dials skip this check.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn check_net_dns(
     engine: &PermissionEngine,
@@ -657,7 +650,6 @@ pub(crate) fn check_net_dns(
 /// Checks one resolved DNS answer IP (`net:dns` with a concrete
 /// IP): explicit IP/CIDR denies on the `dns` verb apply to returned
 /// A/AAAA records even when the name itself is granted (M5).
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn check_net_dns_resolved(
     engine: &PermissionEngine,
@@ -690,7 +682,6 @@ pub(crate) fn check_net_dns_resolved(
 /// Checks one logical connect endpoint (`net:connect`) at request
 /// phase: `host` is the logical hostname or literal IP as dialed and
 /// `ip` is `None` until resolution pins a concrete address.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub(crate) fn check_net_connect(
@@ -735,7 +726,6 @@ pub(crate) fn check_net_connect(
 /// guard): the logical hostname check (name grants + IP/CIDR denies)
 /// plus, for special-use addresses, a bare-IP check so a name grant
 /// alone never reaches loopback/private space.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub(crate) fn check_net_connect_resolved(
@@ -785,7 +775,6 @@ pub(crate) fn check_net_connect_resolved(
 /// Checks a bind/listen endpoint (`net:listen`) before binding. Port
 /// `0` (ephemeral) is allowed at request phase only with an explicit
 /// ephemeral listen grant; see [`check_net_listen_assigned_denied`].
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn check_net_listen(
     engine: &PermissionEngine,
@@ -818,7 +807,6 @@ pub(crate) fn check_net_listen(
 
 /// After binding an ephemeral (port `0`) listener, refuses to publish
 /// or accept on the assigned port when an exact deny covers it.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn check_net_listen_assigned_denied(
     engine: &PermissionEngine,
@@ -845,7 +833,6 @@ pub(crate) fn check_net_listen_assigned_denied(
 /// assigned local IP, failing closed on any `query` error, and
 /// running hook evaluation (a concrete `net:listen` event) when the
 /// query state is `Conditional`.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_net_listen_assigned_denied_for_host(
@@ -907,7 +894,6 @@ pub(crate) fn check_net_listen_assigned_denied_for_host(
 /// Checks admission of one accepted peer (`net:accept`) with the local
 /// endpoint and the remote peer address. Denied peers are closed by
 /// the caller before any byte reaches JS.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_net_accept(
@@ -941,7 +927,6 @@ pub(crate) fn check_net_accept(
 }
 
 /// Checks one datagram endpoint (`net:send` / `net:receive`).
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_net_datagram(
@@ -983,7 +968,6 @@ pub(crate) fn check_net_datagram(
 /// `..` components and symlink/reparse ancestors are rejected
 /// outright, and Windows named pipes are normalized
 /// case-insensitively to `\\.\pipe\...`.
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn canonical_ipc_path(base: &Path, raw: &str) -> Result<String, PermissionDenied> {
     let ipc_denied = || PermissionDenied {
@@ -1062,7 +1046,6 @@ pub(crate) fn canonical_ipc_path(base: &Path, raw: &str) -> Result<String, Permi
 /// Checks one local IPC endpoint (`net:ipc`) before connecting to or
 /// binding a Unix-domain socket / named pipe. `ipc_path` must already
 /// be canonical (see [`canonical_ipc_path`]).
-#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
 #[allow(dead_code)]
 pub(crate) fn check_net_ipc(
     engine: &PermissionEngine,
@@ -1094,16 +1077,25 @@ pub(crate) fn check_net_ipc(
 /// permission engine. Installed on fetch/download options whenever
 /// the runtime is not on the sealed fast path. Denials return the
 /// canonical `domain:verb` name only — never target values.
-#[cfg(feature = "vael-fetch")]
+#[cfg(any(
+    feature = "vael-fetch",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
 pub(crate) struct EngineFetchAuthorizer {
     engine: Arc<PermissionEngine>,
     origin: &'static str,
+    operation: &'static str,
 }
 
-#[cfg(feature = "vael-fetch")]
+#[cfg(any(
+    feature = "vael-fetch",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
 impl vaeljs_std::fetch::FetchNetAuthorizer for EngineFetchAuthorizer {
     fn authorize_dns(&self, host: &str, rrtype: Option<&str>) -> Result<(), String> {
-        check_net_dns(&self.engine, host, rrtype, self.origin, "fetch")
+        check_net_dns(&self.engine, host, rrtype, self.origin, self.operation)
             .map_err(|denied| denied.verb.name().to_owned())
     }
 
@@ -1133,7 +1125,7 @@ impl vaeljs_std::fetch::FetchNetAuthorizer for EngineFetchAuthorizer {
                 hop,
                 0,
                 self.origin,
-                "fetch",
+                self.operation,
             ),
             None => check_net_connect(
                 &self.engine,
@@ -1146,7 +1138,7 @@ impl vaeljs_std::fetch::FetchNetAuthorizer for EngineFetchAuthorizer {
                 hop,
                 0,
                 self.origin,
-                "fetch",
+                self.operation,
             ),
         };
         result.map_err(|denied| denied.verb.name().to_owned())
@@ -1157,22 +1149,419 @@ impl vaeljs_std::fetch::FetchNetAuthorizer for EngineFetchAuthorizer {
 /// an `OpState`: `None` on the sealed fast path, otherwise an
 /// engine-backed authorizer (the closed fallback engine when no
 /// permission state is installed).
-#[cfg(feature = "vael-fetch")]
+#[cfg(any(
+    feature = "vael-fetch",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
 pub(crate) fn fetch_authorizer_from_state(
     state: &OpState,
     origin: &'static str,
+) -> Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>> {
+    net_authorizer_from_state(state, origin, "fetch")
+}
+
+/// Builds a fetch authorizer for any net service that speaks HTTP
+/// (`vael:s3`, `vael:otel`, …) from an `OpState`: `None` on the
+/// sealed fast path, otherwise engine-backed (closed fallback when
+/// no permission state is installed).
+#[cfg(any(
+    feature = "vael-fetch",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
+pub(crate) fn net_authorizer_from_state(
+    state: &OpState,
+    origin: &'static str,
+    operation: &'static str,
 ) -> Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>> {
     match state.try_borrow::<PermissionRuntimeState>() {
         Some(perm) if perm.is_unrestricted_fast_path() => None,
         Some(perm) => Some(Arc::new(EngineFetchAuthorizer {
             engine: Arc::clone(&perm.engine),
             origin,
+            operation,
         })),
         None => Some(Arc::new(EngineFetchAuthorizer {
             engine: fallback_engine(),
             origin,
+            operation,
         })),
     }
+}
+
+/// Builds a fetch authorizer directly from a permission engine (for
+/// services constructed before any `OpState` exists, such as the
+/// OTLP exporter table): `None` on the sealed fast path.
+#[cfg(any(
+    feature = "vael-fetch",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
+#[allow(dead_code)]
+pub(crate) fn net_authorizer_from_engine(
+    engine: &Arc<PermissionEngine>,
+    origin: &'static str,
+    operation: &'static str,
+) -> Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>> {
+    if engine.is_unrestricted_fast_path() {
+        return None;
+    }
+    Some(Arc::new(EngineFetchAuthorizer {
+        engine: Arc::clone(engine),
+        origin,
+        operation,
+    }))
+}
+
+/// [`vaeljs_std::ssh::SshPermissionAuthorizer`] backed by one
+/// runtime's permission engine (plus its anchored cwd for IPC
+/// canonicalization and its isolated env store for the agent
+/// socket lookup). Agent authorization covers, in order,
+/// `sys:control@resource:agent`, `env:read@key:SSH_AUTH_SOCK` when
+/// the socket path came from the environment, and `net:ipc` on the
+/// canonical socket/pipe path. The `SSH_AUTH_SOCK` value is only
+/// ever read through [`Self::agent_env_value`], which the SSH core
+/// calls strictly after the sys/env access check succeeds.
+pub(crate) struct EngineSshAuthorizer {
+    engine: Arc<PermissionEngine>,
+    cwd: PathBuf,
+    /// The runtime's isolated env store, when one is installed
+    /// (feature-dependent); the agent socket is read from it, never
+    /// from the live host process environment.
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
+    env_store: Option<crate::runtime::WorkerEnvStore>,
+}
+
+impl EngineSshAuthorizer {
+    /// `sys:control@resource:agent` plus, when `from_env`,
+    /// `env:read@key:SSH_AUTH_SOCK` — the access half of agent
+    /// authorization, evaluated before any env value is read.
+    fn check_agent_access(&self, from_env: bool) -> Result<(), String> {
+        check_sys(
+            &self.engine,
+            SysVerb::Control,
+            "agent",
+            "agent",
+            "vael:ssh",
+            "agent",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())?;
+        if from_env {
+            let event = event(
+                "vael:ssh",
+                "agent",
+                PermissionDetail::Env {
+                    verb: vaeljs_module_policy::permissions::EnvVerb::Read,
+                    key: "SSH_AUTH_SOCK".to_owned(),
+                    store: vaeljs_module_policy::permissions::EnvStore::Process,
+                    purpose: vaeljs_module_policy::permissions::EnvPurpose::Direct,
+                },
+            );
+            self.engine
+                .evaluate(&event)
+                .map_err(|denied| denied.verb.name().to_owned())?;
+        }
+        Ok(())
+    }
+
+    /// `net:ipc` on the canonical form of `socket_path` — the path
+    /// half of agent authorization.
+    fn check_agent_path(&self, socket_path: &str) -> Result<(), String> {
+        let canonical = canonical_ipc_path(&self.cwd, socket_path)
+            .map_err(|denied| denied.verb.name().to_owned())?;
+        check_net_ipc(&self.engine, &canonical, "vael:ssh", "agent")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+impl vaeljs_std::ssh::SshPermissionAuthorizer for EngineSshAuthorizer {
+    fn authorize_dns(&self, host: &str) -> Result<(), String> {
+        check_net_dns(&self.engine, host, None, "vael:ssh", "connect")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<IpAddr>,
+    ) -> Result<(), String> {
+        let result = match ip {
+            Some(ip) => check_net_connect_resolved(
+                &self.engine,
+                Transport::Tcp,
+                host,
+                port,
+                ip,
+                None,
+                None,
+                0,
+                0,
+                "vael:ssh",
+                "connect",
+            ),
+            None => check_net_connect(
+                &self.engine,
+                Transport::Tcp,
+                host,
+                Some(port),
+                None,
+                None,
+                None,
+                0,
+                0,
+                "vael:ssh",
+                "connect",
+            ),
+        };
+        result.map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_agent(&self, socket_path: &str, from_env: bool) -> Result<(), String> {
+        self.check_agent_access(from_env)?;
+        self.check_agent_path(socket_path)
+    }
+
+    fn authorize_agent_access(&self, from_env: bool) -> Result<(), String> {
+        self.check_agent_access(from_env)
+    }
+
+    fn authorize_agent_path(&self, socket_path: &str) -> Result<(), String> {
+        self.check_agent_path(socket_path)
+    }
+
+    fn agent_env_value(&self, key: &str) -> Option<String> {
+        // Reached only after `authorize_agent_access` succeeded in
+        // the checked flow: read the runtime's isolated env store,
+        // never the live host process environment.
+        #[cfg(any(
+            feature = "vael-env",
+            feature = "node-compat",
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        ))]
+        if let Some(store) = &self.env_store {
+            return store.ssh_auth_sock(key);
+        }
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+}
+
+/// Builds the SSH authorizer from an `OpState`: `None` on the sealed
+/// fast path, otherwise engine-backed (closed fallback when no
+/// permission state is installed).
+pub(crate) fn ssh_authorizer_from_state(
+    state: &OpState,
+) -> Option<Arc<dyn vaeljs_std::ssh::SshPermissionAuthorizer>> {
+    // Clone the isolated env-store handle (an `Arc` inside) so the
+    // authorizer can read `SSH_AUTH_SOCK` from the runtime store
+    // after authorization instead of the live process environment.
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
+    let env_store = state
+        .try_borrow::<crate::runtime::WorkerEnvStore>()
+        .cloned();
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => Some(Arc::new(EngineSshAuthorizer {
+            engine: Arc::clone(&perm.engine),
+            cwd: perm.startup_cwd_owned(),
+            #[cfg(any(
+                feature = "vael-env",
+                feature = "node-compat",
+                feature = "vael-ansi",
+                feature = "vael-fmt",
+                feature = "vael-log",
+                feature = "vael-metrics",
+                feature = "vael-trace"
+            ))]
+            env_store,
+        })),
+        None => Some(Arc::new(EngineSshAuthorizer {
+            engine: fallback_engine(),
+            cwd: startup_cwd(),
+            #[cfg(any(
+                feature = "vael-env",
+                feature = "node-compat",
+                feature = "vael-ansi",
+                feature = "vael-fmt",
+                feature = "vael-log",
+                feature = "vael-metrics",
+                feature = "vael-trace"
+            ))]
+            env_store,
+        })),
+    }
+}
+
+/// [`vaeljs_messaging_core::MessagingNetAuthorizer`] backed by one
+/// runtime's permission engine.
+#[cfg(any(feature = "vael-redis", feature = "vael-nats", feature = "vael-amqp"))]
+pub(crate) struct EngineMessagingAuthorizer {
+    engine: Arc<PermissionEngine>,
+    origin: &'static str,
+}
+
+#[cfg(any(feature = "vael-redis", feature = "vael-nats", feature = "vael-amqp"))]
+impl vaeljs_messaging_core::MessagingNetAuthorizer for EngineMessagingAuthorizer {
+    fn authorize_dns(&self, host: &str, tls: bool) -> Result<(), String> {
+        let _ = tls;
+        check_net_dns(&self.engine, host, None, self.origin, "connect")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<IpAddr>,
+        tls: bool,
+    ) -> Result<(), String> {
+        let transport = if tls { Transport::Tls } else { Transport::Tcp };
+        let result = match ip {
+            Some(ip) => check_net_connect_resolved(
+                &self.engine,
+                transport,
+                host,
+                port,
+                ip,
+                None,
+                None,
+                0,
+                0,
+                self.origin,
+                "connect",
+            ),
+            None => check_net_connect(
+                &self.engine,
+                transport,
+                host,
+                Some(port),
+                None,
+                None,
+                None,
+                0,
+                0,
+                self.origin,
+                "connect",
+            ),
+        };
+        result.map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+/// Builds the messaging authorizer for one origin from an
+/// `OpState`: `None` on the sealed fast path, otherwise
+/// engine-backed (closed fallback when missing).
+#[cfg(any(feature = "vael-redis", feature = "vael-nats", feature = "vael-amqp"))]
+pub(crate) fn messaging_authorizer_from_state(
+    state: &OpState,
+    origin: &'static str,
+) -> Option<Arc<dyn vaeljs_messaging_core::MessagingNetAuthorizer>> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => Some(Arc::new(EngineMessagingAuthorizer {
+            engine: Arc::clone(&perm.engine),
+            origin,
+        })),
+        None => Some(Arc::new(EngineMessagingAuthorizer {
+            engine: fallback_engine(),
+            origin,
+        })),
+    }
+}
+
+/// [`vaeljs_remote::RemoteNetAuthorizer`] backed by one runtime's
+/// permission engine. Installed on the guest runtime's remote
+/// module client in checked mode only; host CLI package-management
+/// clients (`vjs add`/`install`) never install one.
+pub(crate) struct EngineRemoteAuthorizer {
+    engine: Arc<PermissionEngine>,
+}
+
+impl vaeljs_remote::RemoteNetAuthorizer for EngineRemoteAuthorizer {
+    fn authorize_dns(&self, host: &str) -> Result<(), String> {
+        check_net_dns(&self.engine, host, None, "loader", "remoteImport")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<IpAddr>,
+        scheme: Option<&str>,
+    ) -> Result<(), String> {
+        let transport = if scheme == Some("https") {
+            Transport::Tls
+        } else {
+            Transport::Tcp
+        };
+        let result = match ip {
+            Some(ip) => check_net_connect_resolved(
+                &self.engine,
+                transport,
+                host,
+                port,
+                ip,
+                scheme,
+                Some("GET"),
+                0,
+                0,
+                "loader",
+                "remoteImport",
+            ),
+            None => check_net_connect(
+                &self.engine,
+                transport,
+                host,
+                Some(port),
+                None,
+                scheme,
+                Some("GET"),
+                0,
+                0,
+                "loader",
+                "remoteImport",
+            ),
+        };
+        result.map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+/// Builds the remote-loader authorizer directly from a permission
+/// engine: `None` on the sealed fast path (zero added work for
+/// unrestricted runtimes).
+pub(crate) fn remote_authorizer_from_engine(
+    engine: &Arc<PermissionEngine>,
+) -> Option<Arc<dyn vaeljs_remote::RemoteNetAuthorizer>> {
+    if engine.is_unrestricted_fast_path() {
+        return None;
+    }
+    Some(Arc::new(EngineRemoteAuthorizer {
+        engine: Arc::clone(engine),
+    }))
 }
 
 /// Resolves and policy-checks a `vael:fetch` download destination

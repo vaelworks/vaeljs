@@ -734,7 +734,12 @@ impl FileResolver {
     }
 
     #[cfg(feature = "manifest")]
-    fn resolve_with_import_resolver(&self, base: &str, name: &str) -> Result<Option<String>> {
+    fn resolve_with_import_resolver<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
         let Some(resolver) = &self.import_resolver else {
             return Ok(None);
         };
@@ -767,9 +772,9 @@ impl FileResolver {
                     })?;
                     canonicalize_module_path(base, name, &path).map(Some)
                 }
-                NormalizedSpecifier::Https(https_url) => {
-                    self.resolve_https_target(base, name, &https_url).map(Some)
-                }
+                NormalizedSpecifier::Https(https_url) => self
+                    .resolve_https_target(ctx, base, name, &https_url)
+                    .map(Some),
                 NormalizedSpecifier::GithubPackage(package) => {
                     #[cfg(feature = "npm")]
                     {
@@ -786,7 +791,7 @@ impl FileResolver {
                     }
                 }
                 NormalizedSpecifier::Gh(gh) => self
-                    .resolve_https_target(base, name, &gh.canonical())
+                    .resolve_https_target(ctx, base, name, &gh.canonical())
                     .map(Some),
                 NormalizedSpecifier::Jsr(jsr) => self
                     .resolve_jsr_target(base, name, &jsr.canonical())
@@ -818,10 +823,16 @@ impl FileResolver {
         }
     }
 
-    fn resolve_https_target(&self, base: &str, name: &str, url_str: &str) -> Result<String> {
+    fn resolve_https_target<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        url_str: &str,
+    ) -> Result<String> {
         #[cfg(not(feature = "remote"))]
         {
-            let _ = url_str;
+            let _ = (url_str, ctx);
             Err(Error::new_resolving_message(
                 display_referrer(base),
                 display_specifier(name),
@@ -837,12 +848,18 @@ impl FileResolver {
                     error.to_string(),
                 )
             })?;
-            self.resolve_https_url(base, name, &url)
+            self.resolve_https_url(ctx, base, name, &url)
         }
     }
 
     #[cfg(feature = "remote")]
-    fn resolve_https_url(&self, base: &str, name: &str, url: &Url) -> Result<String> {
+    fn resolve_https_url<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        url: &Url,
+    ) -> Result<String> {
         let Some(remote) = &self.remote else {
             return Err(Error::new_resolving_message(
                 display_referrer(base),
@@ -850,8 +867,21 @@ impl FileResolver {
                 "remote module loading is disabled; create the Runtime with Runtime::with_remote to enable it",
             ));
         };
-        remote.resolve_https(url).map_err(|reason| {
-            Error::new_resolving_message(display_referrer(base), display_specifier(name), reason)
+        remote.resolve_https(url).map_err(|error| match error {
+            crate::remote_loader::RemoteLoadError::PermissionDenied { permission } => {
+                permission_denied_exception(
+                    ctx,
+                    format!(
+                        "cannot load `{}`: Permission denied: {permission}",
+                        display_specifier(name)
+                    ),
+                )
+            }
+            crate::remote_loader::RemoteLoadError::Message(reason) => Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                reason,
+            ),
         })
     }
 
@@ -1154,7 +1184,13 @@ impl FileResolver {
     }
 
     #[cfg(feature = "remote")]
-    fn resolve_from_remote(&self, base: &str, name: &str, base_url: &Url) -> Result<String> {
+    fn resolve_from_remote<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        base_url: &Url,
+    ) -> Result<String> {
         if self.remote.is_none() {
             return Err(Error::new_resolving_message(
                 display_referrer(base),
@@ -1170,7 +1206,7 @@ impl FileResolver {
                     error.to_string(),
                 )
             })?;
-            return self.resolve_https_url(base, name, &joined);
+            return self.resolve_https_url(ctx, base, name, &joined);
         }
         let Ok(url) = Url::parse(name) else {
             return Err(Error::new_resolving_message(
@@ -1180,7 +1216,7 @@ impl FileResolver {
             ));
         };
         match url.scheme() {
-            "https" => self.resolve_https_url(base, name, &url),
+            "https" => self.resolve_https_url(ctx, base, name, &url),
             "http" => Err(Error::new_resolving_message(
                 display_referrer(base),
                 display_specifier(name),
@@ -1622,7 +1658,7 @@ impl Resolver for FileResolver {
         let local_referrer = !referrer_is_jsr && is_local_referrer(base);
         if local_referrer {
             #[cfg(feature = "manifest")]
-            if let Some(resolved) = self.resolve_with_import_resolver(base, name)? {
+            if let Some(resolved) = self.resolve_with_import_resolver(ctx, base, name)? {
                 return Ok(resolved);
             }
 
@@ -1671,7 +1707,7 @@ impl Resolver for FileResolver {
         #[cfg(feature = "remote")]
         if let Some(github) = github_url(name) {
             return match github {
-                Ok(url) => self.resolve_https_url(base, name, &url),
+                Ok(url) => self.resolve_https_url(ctx, base, name, &url),
                 Err(reason) => Err(Error::new_resolving_message(
                     display_referrer(base),
                     "<invalid GitHub specifier>",
@@ -1709,7 +1745,7 @@ impl Resolver for FileResolver {
                     "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading",
                 ));
             }
-            return self.resolve_from_remote(base, name, &base_url);
+            return self.resolve_from_remote(ctx, base, name, &base_url);
         }
 
         // 7. Explicit `https:` / `http:` from local referrers.
@@ -1717,7 +1753,7 @@ impl Resolver for FileResolver {
             && let Ok(url) = Url::parse(name)
         {
             match url.scheme() {
-                "https" => return self.resolve_https_target(base, name, name),
+                "https" => return self.resolve_https_target(ctx, base, name, name),
                 "http" => {
                     return Err(Error::new_resolving_message(
                         display_referrer(base),
@@ -1942,6 +1978,21 @@ pub(crate) fn display_specifier(specifier: &str) -> String {
             .next()
             .unwrap_or_default()
             .to_owned(),
+    }
+}
+
+/// Builds a JS exception carrying the canonical
+/// `VAEL_PERMISSION_DENIED` code for a typed remote permission
+/// denial, so guest `catch` handlers can match on `error.code`
+/// rather than message text.
+#[cfg(feature = "remote")]
+fn permission_denied_exception(ctx: &Ctx<'_>, message: String) -> Error {
+    match rquickjs::Exception::from_message(ctx.clone(), &message) {
+        Ok(exception) => {
+            let _ = exception.as_object().set("code", "VAEL_PERMISSION_DENIED");
+            exception.throw()
+        }
+        Err(error) => error,
     }
 }
 
@@ -2342,7 +2393,7 @@ impl FileLoader {
         canonical: &str,
         kind: vaeljs_module_policy::import_attr::ImportAttrKind,
     ) -> Result<Module<'js, Declared>> {
-        let (bytes, content_type, policy_path) = self.read_attribute_bytes(canonical)?;
+        let (bytes, content_type, policy_path) = self.read_attribute_bytes(ctx, canonical)?;
         let module = match kind {
             vaeljs_module_policy::import_attr::ImportAttrKind::Text => {
                 let source = synthesize_text_module(&bytes).map_err(|error| {
@@ -2375,7 +2426,12 @@ impl FileLoader {
         Ok(module)
     }
 
-    fn read_attribute_bytes(&self, canonical: &str) -> Result<(Vec<u8>, Option<String>, String)> {
+    fn read_attribute_bytes<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        canonical: &str,
+    ) -> Result<(Vec<u8>, Option<String>, String)> {
+        let _ = ctx;
         #[cfg(feature = "npm")]
         if canonical.starts_with("npm://") {
             let mut url = Url::parse(canonical).map_err(|error| {
@@ -2434,8 +2490,19 @@ impl FileLoader {
             vaeljs_remote::validate_url(&url).map_err(|error| {
                 Error::new_loading_message(display_specifier(canonical), error.to_string())
             })?;
-            let fetched = remote.client().fetch(&url).map_err(|error| {
-                Error::new_loading_message(display_specifier(canonical), error.to_string())
+            let fetched = remote.client().fetch(&url).map_err(|error| match error {
+                vaeljs_remote::RemoteError::PermissionDenied { permission } => {
+                    permission_denied_exception(
+                        ctx,
+                        format!(
+                            "cannot load `{}`: Permission denied: {permission}",
+                            display_specifier(canonical)
+                        ),
+                    )
+                }
+                other => {
+                    Error::new_loading_message(display_specifier(canonical), other.to_string())
+                }
             })?;
             let path = fetched.final_url.path().to_owned();
             return Ok((fetched.body, fetched.content_type, path));
@@ -3188,7 +3255,20 @@ impl Loader for FileLoader {
             } else {
                 remote
                     .load_https_direct(&url)
-                    .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?
+                    .map_err(|error| match error {
+                        crate::remote_loader::RemoteLoadError::PermissionDenied { permission } => {
+                            permission_denied_exception(
+                                ctx,
+                                format!(
+                                    "cannot load `{}`: Permission denied: {permission}",
+                                    display_specifier(name)
+                                ),
+                            )
+                        }
+                        crate::remote_loader::RemoteLoadError::Message(reason) => {
+                            Error::new_loading_message(display_specifier(name), reason)
+                        }
+                    })?
             };
             let module = Module::declare(ctx.clone(), name, source)?;
             set_import_meta_url(&module, name)?;

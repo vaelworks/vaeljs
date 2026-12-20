@@ -733,6 +733,31 @@ fn validate_remote_path(raw: RawPath) -> Result<String, BindingError> {
     }
 }
 
+/// Checked-mode local SFTP transfer gate. The fast path returns
+/// the caller's path by move with zero allocation. In checked
+/// mode every local-path transfer (`sftp.upload` source,
+/// `sftp.download` destination, `followSymlinks` or not) fails
+/// closed with `VAEL_PERMISSION_DENIED`: the std SFTP core opens
+/// local paths itself, and until it accepts held verified
+/// `vaeljs-std::fs::checked` handles there is no race-free adapter,
+/// so per spec §7.4 there is no operation. In-memory SFTP
+/// (`readFile`/`writeFile`) and `exec` are unaffected. Missing
+/// permission state also fails closed.
+fn ssh_checked_local_path(
+    op_state: &OpState,
+    raw: String,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    follow_symlinks: bool,
+) -> Result<String, BindingError> {
+    let _ = follow_symlinks;
+    match op_state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(raw),
+        _ => Err(BindingError::Ssh(SshError::permission_denied(
+            vaeljs_module_policy::permissions::Verb::Fs(verb).name(),
+        ))),
+    }
+}
+
 fn validate_local_path(raw: RawPath) -> Result<String, BindingError> {
     match raw {
         RawPath::TooLong => Err(limit_error()),
@@ -1773,8 +1798,16 @@ async fn op_vael_ssh_connect(
         Err(err) => return SshOpOutcome::from_conn_err(err, false),
     };
     let cancelled_for_worker = Arc::clone(&cancelled);
+    let authorizer = {
+        let borrowed = state.borrow();
+        crate::perm_state::ssh_authorizer_from_state(&borrowed)
+    };
     let join = match spawn_blocking_work(&state, move || {
-        vaeljs_std::ssh::connect_with_cancel(options, &cancelled_for_worker)
+        vaeljs_std::ssh::connect_with_cancel_and_authorizer(
+            options,
+            &cancelled_for_worker,
+            authorizer,
+        )
     }) {
         Ok(h) => h,
         Err(err) => return SshOpOutcome::err(err, false),
@@ -1815,7 +1848,8 @@ fn op_vael_ssh_connect_sync<'s, 'i>(
         Ok(res) => res,
         Err(error) => return failure(scope, error.into()),
     };
-    let conn = match vaeljs_std::ssh::connect(options) {
+    let authorizer = crate::perm_state::ssh_authorizer_from_state(op_state);
+    let conn = match vaeljs_std::ssh::connect_with_authorizer(options, authorizer) {
         Ok(conn) => conn,
         Err(error) => return failure(scope, error.into()),
     };
@@ -2184,12 +2218,23 @@ async fn op_vael_ssh_sftp_upload(
         Ok(o) => o,
         Err(err) => return SshOpOutcome::err(err, false),
     };
+    let checked_local = match validate_local_path(raw_local).and_then(|local| {
+        ssh_checked_local_path(
+            &state.borrow(),
+            local,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            opts.follow_symlinks,
+        )
+    }) {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
     run_async_conn_op(
         state,
         rid,
         vaeljs_std::ssh::QueuedOp::SftpTransfer,
         move || {
-            let local = validate_local_path(raw_local)?;
+            let local = validate_local_path(RawPath::Value(checked_local))?;
             let remote = validate_remote_path(raw_remote)?;
             Ok(move |conn: &mut Connection| conn.sftp_upload(Path::new(&local), &remote, &opts))
         },
@@ -2217,12 +2262,23 @@ fn op_vael_ssh_sftp_upload_sync<'s, 'i>(
         Ok(tuple) => tuple,
         Err(err) => return failure(scope, err),
     };
+    let checked_local = match validate_local_path(raw_local).and_then(|local| {
+        ssh_checked_local_path(
+            op_state,
+            local,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            opts.follow_symlinks,
+        )
+    }) {
+        Ok(p) => p,
+        Err(err) => return failure(scope, err),
+    };
     run_sync_conn_op(
         scope,
         op_state,
         rid,
         || {
-            let local = validate_local_path(raw_local)?;
+            let local = validate_local_path(RawPath::Value(checked_local.clone()))?;
             let remote = validate_remote_path(raw_remote)?;
             Ok((local, remote))
         },
@@ -2254,13 +2310,24 @@ async fn op_vael_ssh_sftp_download(
         Ok(o) => o,
         Err(err) => return SshOpOutcome::err(err, false),
     };
+    let checked_local = match validate_local_path(raw_local).and_then(|local| {
+        ssh_checked_local_path(
+            &state.borrow(),
+            local,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            opts.follow_symlinks,
+        )
+    }) {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
     run_async_conn_op(
         state,
         rid,
         vaeljs_std::ssh::QueuedOp::SftpTransfer,
         move || {
             let remote = validate_remote_path(raw_remote)?;
-            let local = validate_local_path(raw_local)?;
+            let local = validate_local_path(RawPath::Value(checked_local))?;
             Ok(move |conn: &mut Connection| conn.sftp_download(&remote, Path::new(&local), &opts))
         },
         |res, _| SshOpOutcome::Transfer(res),
@@ -2287,13 +2354,24 @@ fn op_vael_ssh_sftp_download_sync<'s, 'i>(
         Ok(tuple) => tuple,
         Err(err) => return failure(scope, err),
     };
+    let checked_local = match validate_local_path(raw_local).and_then(|local| {
+        ssh_checked_local_path(
+            op_state,
+            local,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            opts.follow_symlinks,
+        )
+    }) {
+        Ok(p) => p,
+        Err(err) => return failure(scope, err),
+    };
     run_sync_conn_op(
         scope,
         op_state,
         rid,
         || {
             let remote = validate_remote_path(raw_remote)?;
-            let local = validate_local_path(raw_local)?;
+            let local = validate_local_path(RawPath::Value(checked_local.clone()))?;
             Ok((remote, local))
         },
         |conn, (remote, local)| conn.sftp_download(&remote, Path::new(&local), &opts),

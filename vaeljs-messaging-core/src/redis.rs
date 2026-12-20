@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::error::MessagingError;
 use crate::tls::{
-    MAX_FRAME_BYTES, TlsClientOptions, TransportStream, connect_stream_with, validate_host,
+    MAX_FRAME_BYTES, TlsClientOptions, TransportStream, connect_stream_with_authorizer,
+    validate_host,
 };
 
 /// Default Redis TCP port.
@@ -847,6 +848,9 @@ struct RedisConn {
     writer: WriteHalf<TransportStream>,
     write_buf: Zeroizing<Vec<u8>>,
     idle_since: Instant,
+    /// Connected peer IP pinned at dial time, for re-authorizing
+    /// idle pooled checkouts against the vetted peer.
+    peer_ip: Option<std::net::IpAddr>,
 }
 
 impl RedisConn {
@@ -978,13 +982,15 @@ impl RedisConn {
 async fn open_and_handshake(
     config: &RedisConfig,
     deadline: Instant,
+    authorizer: Option<&Arc<dyn crate::MessagingNetAuthorizer>>,
 ) -> Result<RedisConn, MessagingError> {
-    let stream = connect_stream_with(
+    let (stream, peer_ip) = connect_stream_with_authorizer(
         &config.host,
         config.port,
         config.tls,
         deadline,
         &config.tls_options,
+        authorizer,
     )
     .await?;
     let (read_half, write_half) = tokio::io::split(stream);
@@ -993,6 +999,7 @@ async fn open_and_handshake(
         writer: write_half,
         write_buf: Zeroizing::new(Vec::new()),
         idle_since: Instant::now(),
+        peer_ip,
     };
 
     let mut need_resp2_auth = false;
@@ -1098,6 +1105,9 @@ pub struct RedisClient {
 
 struct RedisPoolInner {
     config: RedisConfig,
+    /// Authorizer re-consulted on every pool-growth, replacement,
+    /// subscription, and blocking-command dial.
+    authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
     semaphore: Arc<Semaphore>,
     idle: Mutex<Vec<RedisConn>>,
     closed: AtomicBool,
@@ -1145,12 +1155,25 @@ fn is_stateful_command(cmd: &[u8]) -> bool {
 impl RedisClient {
     /// Connects to Redis, validates handshake/authentication, and initializes the pool.
     pub async fn connect(config: RedisConfig) -> Result<Self, MessagingError> {
+        Self::connect_with_authorizer(config, None).await
+    }
+
+    /// Like [`Self::connect`] with a runtime-permission authorizer
+    /// consulted before DNS and on every resolved IP of the initial
+    /// dial and every later pool dial. Cluster `MOVED`/`ASK`
+    /// redirects are never followed (they surface as sanitized
+    /// server errors), so no unmediated redirect dial exists.
+    pub async fn connect_with_authorizer(
+        config: RedisConfig,
+        authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    ) -> Result<Self, MessagingError> {
         config.validate()?;
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
-        let initial = open_and_handshake(&config, deadline).await?;
+        let initial = open_and_handshake(&config, deadline, authorizer.as_ref()).await?;
         let max_conns = config.max_connections;
         let inner = Arc::new(RedisPoolInner {
             config,
+            authorizer,
             semaphore: Arc::new(Semaphore::new(max_conns)),
             idle: Mutex::new(vec![initial]),
             closed: AtomicBool::new(false),
@@ -1239,7 +1262,12 @@ impl RedisClient {
         let connect_deadline =
             Instant::now() + Duration::from_millis(self.inner.config.connect_timeout_ms);
         let _permit = self.acquire_dedicated(connect_deadline).await?;
-        let mut conn = open_and_handshake(&self.inner.config, connect_deadline).await?;
+        let mut conn = open_and_handshake(
+            &self.inner.config,
+            connect_deadline,
+            self.inner.authorizer.as_ref(),
+        )
+        .await?;
         let deadline = Instant::now() + Duration::from_millis(self.inner.config.command_timeout_ms);
         let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
         let res = conn.send_and_recv(&slices, deadline).await;
@@ -1479,7 +1507,9 @@ impl RedisClient {
         let deadline = Instant::now() + Duration::from_millis(self.inner.config.connect_timeout_ms);
         // Charge the dedicated socket against the pool budget, evicting idle.
         let permit = self.acquire_dedicated(deadline).await?;
-        let mut conn = open_and_handshake(&self.inner.config, deadline).await?;
+        let mut conn =
+            open_and_handshake(&self.inner.config, deadline, self.inner.authorizer.as_ref())
+                .await?;
 
         let verb: &[u8] = if pattern { b"PSUBSCRIBE" } else { b"SUBSCRIBE" };
         let mut cmd = Vec::with_capacity(channels.len() + 1);
@@ -1572,6 +1602,7 @@ impl RedisClient {
         let RedisConn {
             mut reader,
             mut writer,
+            peer_ip,
             ..
         } = conn;
 
@@ -1735,7 +1766,13 @@ impl RedisClient {
             writer_abort,
             queued_bytes,
             reason,
+            permission_denied: std::sync::Mutex::new(None),
             _pool_permit: None,
+            authorizer: self.inner.authorizer.clone(),
+            peer_host: self.inner.config.host.clone(),
+            peer_port: self.inner.config.port,
+            peer_ip,
+            peer_tls: self.inner.config.tls,
         })
     }
 
@@ -1804,13 +1841,33 @@ impl RedisClient {
             };
             match existing {
                 None => {
-                    let conn = open_and_handshake(&self.inner.config, deadline).await?;
+                    let conn = open_and_handshake(
+                        &self.inner.config,
+                        deadline,
+                        self.inner.authorizer.as_ref(),
+                    )
+                    .await?;
                     return Ok((conn, permit));
                 }
                 Some(mut conn) => {
                     if conn.idle_since.elapsed() > MAX_IDLE_CONN_AGE {
                         drop(conn);
                         continue;
+                    }
+                    // Re-authorize the pinned peer before handing an
+                    // idle pooled connection to a new command: a
+                    // post-connect revoke must drop (close) the
+                    // pooled socket instead of reusing it.
+                    if let Some(authorizer) = &self.inner.authorizer
+                        && let Err(permission) = authorizer.authorize_connect(
+                            Some(&self.inner.config.host),
+                            self.inner.config.port,
+                            conn.peer_ip,
+                            self.inner.config.tls,
+                        )
+                    {
+                        drop(conn);
+                        return Err(MessagingError::permission_denied(permission));
                     }
                     if !conn.looks_alive().await {
                         drop(conn);
@@ -1921,22 +1978,112 @@ pub struct RedisSubscription {
     writer_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     queued_bytes: Arc<AtomicUsize>,
     reason: Arc<std::sync::Mutex<Option<MessagingError>>>,
+    /// Dedicated sticky permission denial (the denied permission
+    /// string), kept separate from the first-error-wins `reason`
+    /// slot so an earlier terminal error can never mask it.
+    permission_denied: std::sync::Mutex<Option<String>>,
     _pool_permit: Option<OwnedSemaphorePermit>,
+    /// Authorizer + pinned peer retained so every `next()` read
+    /// re-authorizes the vetted subscription peer (mirrors the pooled
+    /// idle-checkout re-authorization in `acquire`).
+    authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    peer_host: String,
+    peer_port: u16,
+    peer_ip: Option<std::net::IpAddr>,
+    peer_tls: bool,
 }
 
 impl RedisSubscription {
+    /// Re-authorizes the pinned subscription peer for one message
+    /// read. On denial, record the sticky reason and close this
+    /// subscription (reader/writer tasks stopped, socket dropped)
+    /// before surfacing the permission denial, so buffered messages
+    /// already queued in the channel are never delivered afterwards.
+    async fn reauthorize_for_read(&self) -> Result<(), MessagingError> {
+        if let Some(err) = self.sticky_denied_reason() {
+            return Err(err);
+        }
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(());
+        };
+        match authorizer.authorize_connect(
+            Some(&self.peer_host),
+            self.peer_port,
+            self.peer_ip,
+            self.peer_tls,
+        ) {
+            Ok(()) => Ok(()),
+            Err(permission) => {
+                let err = self.record_permission_denied(permission);
+                self.close().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Records a permission denial in the dedicated
+    /// `permission_denied` field — always, regardless of whether an
+    /// earlier terminal error already occupies the first-error-wins
+    /// `reason` slot — and returns the denial error to surface.
+    fn record_permission_denied(&self, permission: String) -> MessagingError {
+        if let Ok(mut g) = self.permission_denied.lock()
+            && g.is_none()
+        {
+            *g = Some(permission.clone());
+        }
+        MessagingError::permission_denied(permission)
+    }
+
+    /// Recorded terminal permission denial, if any, from the
+    /// dedicated `permission_denied` field (never the
+    /// first-error-wins `reason` slot). A denial is sticky: once
+    /// recorded, every later `next()` returns it even if the
+    /// permission is subsequently re-granted.
+    fn sticky_denied_reason(&self) -> Option<MessagingError> {
+        if let Ok(g) = self.permission_denied.lock()
+            && let Some(ref permission) = *g
+        {
+            return Some(MessagingError::permission_denied(permission.clone()));
+        }
+        None
+    }
+
     /// Awaits the next published message.
     ///
     /// Returns `Ok(None)` on a clean end (explicit unsubscribe/close).
-    /// Abnormal termination (slow-consumer overflow, protocol/IO failure)
-    /// returns the recorded termination error instead of silently ending.
+    /// Abnormal termination (slow-consumer overflow, protocol/IO
+    /// failure, post-subscribe `net:connect` revocation of the pinned
+    /// peer) returns the recorded termination error instead of
+    /// silently ending; queued messages are not delivered after a
+    /// revocation.
     pub async fn next(&self) -> Result<Option<PubSubMessage>, MessagingError> {
+        // Sticky denial first: a previously denied subscription stays
+        // denied (no re-authorize, no draining queued messages) even
+        // if the permission was later re-granted.
+        if let Some(err) = self.sticky_denied_reason() {
+            return Err(err);
+        }
+        // Re-authorize the pinned peer before awaiting/delivering: a
+        // `net:connect` revocation after subscribe must close this
+        // subscription instead of releasing queued messages.
+        self.reauthorize_for_read().await?;
         let msg = {
             let mut rx = self.rx.lock().await;
             rx.recv().await
         };
         match msg {
             Some(m) => {
+                // Re-check at the delivery point: revocation may have
+                // landed while this call was awaiting a message. On
+                // denial the message is discarded, never delivered.
+                if let Err(err) = self.reauthorize_for_read().await {
+                    let size = m.channel.len() + m.message.len();
+                    self.queued_bytes.fetch_sub(
+                        size.min(self.queued_bytes.load(Ordering::Acquire)),
+                        Ordering::AcqRel,
+                    );
+                    return Err(err);
+                }
                 let size = m.channel.len() + m.message.len();
                 self.queued_bytes.fetch_sub(
                     size.min(self.queued_bytes.load(Ordering::Acquire)),
@@ -2039,5 +2186,190 @@ impl Drop for RedisSubscription {
         {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MessagingNetAuthorizer;
+    use crate::error::MessagingErrorKind;
+
+    /// Toggleable authorizer: allowed until the test revokes it.
+    struct ToggleAuthorizer {
+        allowed: Arc<AtomicBool>,
+    }
+
+    impl MessagingNetAuthorizer for ToggleAuthorizer {
+        fn authorize_dns(&self, _host: &str, _tls: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn authorize_connect(
+            &self,
+            _host: Option<&str>,
+            _port: u16,
+            _ip: Option<std::net::IpAddr>,
+            _tls: bool,
+        ) -> Result<(), String> {
+            if self.allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("net:connect".to_owned())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_next_denied_after_net_connect_revoked() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let first = PubSubMessage {
+            channel: b"events".to_vec(),
+            message: b"before-revoke".to_vec(),
+        };
+        let second = PubSubMessage {
+            channel: b"events".to_vec(),
+            message: b"after-revoke".to_vec(),
+        };
+        let queued_bytes = Arc::new(AtomicUsize::new(
+            first.channel.len() + first.message.len() + second.channel.len() + second.message.len(),
+        ));
+        let (msg_tx, msg_rx) = mpsc::channel::<PubSubMessage>(4);
+        msg_tx.send(first).await.unwrap();
+        msg_tx.send(second).await.unwrap();
+        drop(msg_tx);
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<SubWriteCmd>(4);
+        let (close_watch, _close_rx) = watch::channel(false);
+        let closed = Arc::new(AtomicBool::new(false));
+        let sub = RedisSubscription {
+            rx: Mutex::new(msg_rx),
+            cmd_tx,
+            closed: closed.clone(),
+            close_watch,
+            task: Mutex::new(None),
+            writer_task: Mutex::new(None),
+            reader_abort: Arc::new(std::sync::Mutex::new(None)),
+            writer_abort: Arc::new(std::sync::Mutex::new(None)),
+            queued_bytes,
+            reason: Arc::new(std::sync::Mutex::new(None)),
+            permission_denied: std::sync::Mutex::new(None),
+            _pool_permit: None,
+            authorizer: Some(Arc::new(ToggleAuthorizer {
+                allowed: allowed.clone(),
+            })),
+            peer_host: "127.0.0.1".to_owned(),
+            peer_port: DEFAULT_REDIS_PORT,
+            peer_ip: Some("127.0.0.1".parse().unwrap()),
+            peer_tls: false,
+        };
+        // Pre-revoke read re-authorizes successfully and delivers.
+        let got = sub
+            .next()
+            .await
+            .expect("pre-revoke next must succeed")
+            .expect("pre-revoke message must be delivered");
+        assert_eq!(got.message, b"before-revoke");
+        // Revoke net:connect: the still-queued second message must NOT
+        // be delivered; the read surfaces PermissionDenied and closes
+        // the subscription.
+        allowed.store(false, Ordering::Release);
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+        assert!(
+            closed.load(Ordering::Acquire),
+            "denied read must close the subscription"
+        );
+        assert_eq!(
+            sub.permission_denied.lock().unwrap().as_deref(),
+            Some("net:connect"),
+            "denial must be recorded in the dedicated permission_denied field"
+        );
+        // Sticky denial: re-granting net:connect must NOT resurrect
+        // the subscription or release the still-queued message.
+        allowed.store(true, Ordering::Release);
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "denied subscription must stay denied after re-grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_permission_denied_not_masked_by_earlier_terminal_error() {
+        let allowed = Arc::new(AtomicBool::new(false));
+        // (1) An earlier non-permission terminal error is already
+        // recorded in the first-error-wins `reason` slot while a
+        // message remains queued.
+        let queued = PubSubMessage {
+            channel: b"events".to_vec(),
+            message: b"still-queued".to_vec(),
+        };
+        let charge = queued.channel.len() + queued.message.len();
+        let queued_bytes = Arc::new(AtomicUsize::new(charge));
+        let (msg_tx, msg_rx) = mpsc::channel::<PubSubMessage>(4);
+        msg_tx.send(queued).await.unwrap();
+        drop(msg_tx);
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<SubWriteCmd>(4);
+        let (close_watch, _close_rx) = watch::channel(false);
+        let sub = RedisSubscription {
+            rx: Mutex::new(msg_rx),
+            cmd_tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            close_watch,
+            task: Mutex::new(None),
+            writer_task: Mutex::new(None),
+            reader_abort: Arc::new(std::sync::Mutex::new(None)),
+            writer_abort: Arc::new(std::sync::Mutex::new(None)),
+            queued_bytes: queued_bytes.clone(),
+            reason: Arc::new(std::sync::Mutex::new(Some(MessagingError::closed(
+                "Redis connection closed by peer",
+            )))),
+            permission_denied: std::sync::Mutex::new(None),
+            _pool_permit: None,
+            authorizer: Some(Arc::new(ToggleAuthorizer {
+                allowed: allowed.clone(),
+            })),
+            peer_host: "127.0.0.1".to_owned(),
+            peer_port: DEFAULT_REDIS_PORT,
+            peer_ip: Some("127.0.0.1".parse().unwrap()),
+            peer_tls: false,
+        };
+        // (2) `net:connect` is revoked: `next()` must return
+        // PermissionDenied (not the earlier terminal error, not the
+        // queued message), recorded in the dedicated field.
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+        assert_eq!(
+            sub.permission_denied.lock().unwrap().as_deref(),
+            Some("net:connect"),
+            "denial must always land in permission_denied, even with an earlier terminal error"
+        );
+        assert_eq!(
+            sub.reason.lock().unwrap().as_ref().map(|e| e.kind()),
+            Some(MessagingErrorKind::Closed),
+            "earlier terminal error must remain untouched in the reason slot"
+        );
+        // (3) `net:connect` re-granted: `next()` must STILL return
+        // PermissionDenied and never drain the queued message.
+        allowed.store(true, Ordering::Release);
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "denied subscription must stay denied after re-grant"
+        );
+        assert_eq!(
+            queued_bytes.load(Ordering::Acquire),
+            charge,
+            "queued message must never be drained after denial"
+        );
+        let still_queued = sub
+            .rx
+            .lock()
+            .await
+            .try_recv()
+            .expect("queued message must remain undelivered");
+        assert_eq!(still_queued.message, b"still-queued");
     }
 }

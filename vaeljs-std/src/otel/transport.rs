@@ -220,11 +220,20 @@ fn http_error(status: u16, signal: Signal) -> OtelError {
         .with_status(status)
 }
 
+fn permission_error(permission: &str, signal: Signal) -> OtelError {
+    // The authorizer returns only the canonical `domain:verb` name;
+    // keep it out of the fixed message surface by mapping to the
+    // closed permission code with a fixed description.
+    let _ = permission;
+    signal_error(ErrorCode::PermissionDenied, "Permission denied", signal)
+}
+
 fn resolve_attempt(
     config: &SignalConfig,
     budget: &Budget,
     cancel: &FetchCancelToken,
     signal: Signal,
+    authorizer: Option<&dyn crate::fetch::FetchNetAuthorizer>,
 ) -> Result<Vec<SocketAddr>, OtelError> {
     if cancel.is_cancelled() || budget.remaining().is_none() {
         return Err(signal_error(
@@ -234,6 +243,45 @@ fn resolve_attempt(
         ));
     }
     let endpoint = &config.endpoint;
+    let scheme = if endpoint.scheme_http {
+        "http"
+    } else {
+        "https"
+    };
+    // Runtime-permission pre-checks run before resolution: literal
+    // IPs authorize once with their IP; hostnames authorize DNS and
+    // the logical connect endpoint. The OTLP public-IP/loopback
+    // rules below stay independent and always apply.
+    if let Some(authorizer) = authorizer {
+        if let Some(literals) = &endpoint.literal_ips {
+            for ip in literals {
+                authorizer
+                    .authorize_connect(
+                        Some(&endpoint.host),
+                        endpoint.port,
+                        Some(*ip),
+                        Some(scheme),
+                        Some("POST"),
+                        0,
+                    )
+                    .map_err(|permission| permission_error(&permission, signal))?;
+            }
+        } else {
+            authorizer
+                .authorize_dns(&endpoint.host, None)
+                .map_err(|permission| permission_error(&permission, signal))?;
+            authorizer
+                .authorize_connect(
+                    Some(&endpoint.host),
+                    endpoint.port,
+                    None,
+                    Some(scheme),
+                    Some("POST"),
+                    0,
+                )
+                .map_err(|permission| permission_error(&permission, signal))?;
+        }
+    }
     let addrs = if let Some(literals) = &endpoint.literal_ips {
         literals
             .iter()
@@ -302,6 +350,25 @@ fn resolve_attempt(
             "loopback collector resolved outside loopback",
             signal,
         ));
+    }
+    // Rebinding guard: every resolved candidate must be an
+    // authorized connect target before the dialer sees it. Literal
+    // endpoints were already checked with their IPs above.
+    if let Some(authorizer) = authorizer
+        && endpoint.literal_ips.is_none()
+    {
+        for addr in &addrs {
+            authorizer
+                .authorize_connect(
+                    Some(&endpoint.host),
+                    endpoint.port,
+                    Some(addr.ip()),
+                    Some(scheme),
+                    Some("POST"),
+                    0,
+                )
+                .map_err(|permission| permission_error(&permission, signal))?;
+        }
     }
     Ok(addrs)
 }
@@ -1388,6 +1455,7 @@ fn attempt_once(
     budget: &Budget,
     cancel: &FetchCancelToken,
     attempt_index: u32,
+    authorizer: Option<&dyn crate::fetch::FetchNetAuthorizer>,
 ) -> Result<AttemptReply, OtelError> {
     let signal = body.signal;
     if cancel.is_cancelled() || budget.remaining().is_none() {
@@ -1397,7 +1465,7 @@ fn attempt_once(
             signal,
         ));
     }
-    let addrs = resolve_attempt(config, budget, cancel, signal)?;
+    let addrs = resolve_attempt(config, budget, cancel, signal, authorizer)?;
     if cancel.is_cancelled() || budget.remaining().is_none() {
         return Err(signal_error(
             ErrorCode::Timeout,
@@ -1484,9 +1552,10 @@ pub(crate) fn send(
     body: &EncodedBody,
     budget: &Budget,
     cancel: &FetchCancelToken,
+    authorizer: Option<&dyn crate::fetch::FetchNetAuthorizer>,
 ) -> SendReport {
     let mut retries = 0u32;
-    let result = send_inner(config, body, budget, cancel, &mut retries);
+    let result = send_inner(config, body, budget, cancel, &mut retries, authorizer);
     SendReport { result, retries }
 }
 
@@ -1496,6 +1565,7 @@ fn send_inner(
     budget: &Budget,
     cancel: &FetchCancelToken,
     retries: &mut u32,
+    authorizer: Option<&dyn crate::fetch::FetchNetAuthorizer>,
 ) -> Result<SendOutcome, OtelError> {
     let signal = body.signal;
     let mut attempt = 0u32;
@@ -1545,7 +1615,7 @@ fn send_inner(
                 }
             }
         }
-        let reply = attempt_once(config, body, budget, cancel, attempt)?;
+        let reply = attempt_once(config, body, budget, cancel, attempt, authorizer)?;
         match reply {
             AttemptReply::Success { warnings } => {
                 return Ok(SendOutcome::Accepted { warnings });

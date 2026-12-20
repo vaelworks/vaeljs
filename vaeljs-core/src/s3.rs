@@ -29,8 +29,8 @@ use deno_error::JsErrorBox;
 use serde_json::Value as JsonValue;
 use vaeljs_std::fetch::FetchCancelToken;
 use vaeljs_std::s3::{
-    S3Error, S3ErrorCode, S3GetStream, base64_encode, dispatch_s3_json_with_cancel,
-    open_stream_from_json,
+    S3Error, S3ErrorCode, S3GetStream, base64_encode, dispatch_s3_json_with_cancel_and_authorizer,
+    open_stream_from_json_with_authorizer,
 };
 
 type CancelRegistry = Arc<Mutex<HashMap<String, FetchCancelToken>>>;
@@ -126,12 +126,22 @@ fn drop_cancel_token(cancels: &CancelRegistry, id: &str) {
     }
 }
 
+/// Captures the runtime's fetch authorizer for `vael:s3` from an
+/// `OpState`: `None` on the sealed fast path (zero added work),
+/// engine-backed otherwise (closed fallback when missing).
+fn s3_authorizer(
+    state: &OpState,
+) -> Option<std::sync::Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>> {
+    crate::perm_state::net_authorizer_from_state(state, "vael:s3", "s3")
+}
+
 fn run_dispatch_with_cancel(
     op: &str,
     config_json: &str,
     args_json: &str,
     cancel: Option<&FetchCancelToken>,
     cancels: &CancelRegistry,
+    authorizer: Option<std::sync::Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>>,
 ) -> String {
     let config = match parse_json_arg(config_json, "s3 client config") {
         Ok(v) => v,
@@ -150,7 +160,9 @@ fn run_dispatch_with_cancel(
         None => (None, None),
     };
     let effective = cancel.or(owned_token.as_ref());
-    let outcome = dispatch_s3_json_with_cancel(op, &config, &args, effective).to_string();
+    let outcome =
+        dispatch_s3_json_with_cancel_and_authorizer(op, &config, &args, effective, authorizer)
+            .to_string();
     if let Some(id) = cancel_id {
         drop_cancel_token(cancels, &id);
     }
@@ -214,7 +226,8 @@ fn op_vael_s3_call(
         || Arc::new(Mutex::new(HashMap::new())),
         |s| Arc::clone(&s.cancels),
     );
-    run_dispatch_with_cancel(&op, &config_json, &args_json, None, &cancels)
+    let authorizer = s3_authorizer(&state.borrow());
+    run_dispatch_with_cancel(&op, &config_json, &args_json, None, &cancels, authorizer)
 }
 
 #[op2]
@@ -229,6 +242,7 @@ async fn op_vael_s3_call_async(
         |s| Arc::clone(&s.cancels),
     );
     let work_cancels = Arc::clone(&cancels);
+    let authorizer = s3_authorizer(&state.borrow());
     let Some(join) = spawn_blocking_text(&state, move || {
         Ok(run_dispatch_with_cancel(
             &op,
@@ -236,6 +250,7 @@ async fn op_vael_s3_call_async(
             &args_json,
             None,
             &work_cancels,
+            authorizer,
         ))
     }) else {
         return no_runtime_outcome();
@@ -293,6 +308,7 @@ async fn op_vael_s3_stream_open(
             ),
         }
     };
+    let authorizer = s3_authorizer(&state.borrow());
     let Some(join) = spawn_blocking_text(&state, move || {
         let config =
             parse_json_arg(&config_json, "s3 client config").map_err(|e| error_outcome(&e))?;
@@ -312,7 +328,7 @@ async fn op_vael_s3_stream_open(
             Some((id, token)) => (Some(id), token),
             None => (None, FetchCancelToken::new()),
         };
-        let stream = open_stream_from_json(&config, &args, token);
+        let stream = open_stream_from_json_with_authorizer(&config, &args, token, authorizer);
         match stream {
             Ok(stream) => {
                 let handle = next_handle.fetch_add(1, Ordering::Relaxed);

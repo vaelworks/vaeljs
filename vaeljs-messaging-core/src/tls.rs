@@ -444,22 +444,124 @@ pub(crate) fn build_tls_connector_with(
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+/// Authorizes a guest-supplied TLS `serverName` that differs from
+/// the dial host: SNI/certificate-verification against a distinct
+/// name is a distinct connect effect, so checked mode requires
+/// `net:connect` for `serverName:port` as well. No-op without TLS,
+/// without an authorizer, or when the name matches the dial host.
+pub(crate) fn authorize_tls_server_name(
+    authorizer: Option<&Arc<dyn crate::MessagingNetAuthorizer>>,
+    host: &str,
+    port: u16,
+    tls: bool,
+    opts: &TlsClientOptions,
+) -> Result<(), MessagingError> {
+    if !tls {
+        return Ok(());
+    }
+    let Some(authorizer) = authorizer else {
+        return Ok(());
+    };
+    if let Some(name) = opts.server_name.as_deref()
+        && !name.eq_ignore_ascii_case(host)
+    {
+        authorizer
+            .authorize_connect(Some(name), port, None, true)
+            .map_err(MessagingError::permission_denied)?;
+    }
+    Ok(())
+}
+
 /// Connects a TCP stream bounded by a shared `Instant` deadline.
+#[allow(dead_code)]
 pub(crate) async fn connect_tcp(
     host: &str,
     port: u16,
     deadline: Instant,
 ) -> Result<TcpStream, MessagingError> {
+    connect_tcp_with_authorizer(host, port, deadline, None, false)
+        .await
+        .map(|(stream, _peer_ip)| stream)
+}
+
+/// Like [`connect_tcp`] with a runtime-permission authorizer:
+/// `net:dns` and the logical `net:connect` are authorized before
+/// resolving (literal IPs authorize once with their IP), then every
+/// resolved concrete IP is authorized before dialing, and only
+/// those vetted `SocketAddr`s are dialed — no second resolution.
+/// Returns the stream plus the connected peer IP so established
+/// sessions can re-authorize against the pinned peer.
+pub(crate) async fn connect_tcp_with_authorizer(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    authorizer: Option<&Arc<dyn crate::MessagingNetAuthorizer>>,
+    tls: bool,
+) -> Result<(TcpStream, Option<std::net::IpAddr>), MessagingError> {
     validate_host(host)?;
     if port == 0 {
         return Err(MessagingError::config("port must be between 1 and 65535"));
     }
-    let stream = tokio::time::timeout_at(deadline, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| MessagingError::timeout("connection timed out"))?
-        .map_err(|_| MessagingError::connect("failed to establish TCP connection"))?;
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+    let Some(authorizer) = authorizer else {
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| MessagingError::timeout("connection timed out"))?
+            .map_err(|_| MessagingError::connect("failed to establish TCP connection"))?;
+        let _ = stream.set_nodelay(true);
+        let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
+        return Ok((stream, peer_ip));
+    };
+    let literal = host.parse::<std::net::IpAddr>().ok();
+    let addresses: Vec<std::net::SocketAddr> = if let Some(ip) = literal {
+        authorizer
+            .authorize_connect(Some(host), port, Some(ip), tls)
+            .map_err(MessagingError::permission_denied)?;
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        authorizer
+            .authorize_dns(host, tls)
+            .map_err(MessagingError::permission_denied)?;
+        authorizer
+            .authorize_connect(Some(host), port, None, tls)
+            .map_err(MessagingError::permission_denied)?;
+        let resolved = tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| MessagingError::timeout("connection timed out"))?
+            .map_err(|_| MessagingError::connect("failed to establish TCP connection"))?;
+        let mut addrs = Vec::new();
+        for addr in resolved {
+            addrs.push(addr);
+        }
+        if addrs.is_empty() {
+            return Err(MessagingError::connect(
+                "failed to establish TCP connection",
+            ));
+        }
+        // Reject the whole answer set if any candidate is forbidden
+        // before dialing any of them.
+        for addr in &addrs {
+            authorizer
+                .authorize_connect(Some(host), port, Some(addr.ip()), tls)
+                .map_err(MessagingError::permission_denied)?;
+        }
+        addrs
+    };
+    let mut last_err: Option<MessagingError> = None;
+    for addr in addresses {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, Some(addr.ip())));
+            }
+            Ok(Err(_)) => {
+                last_err = Some(MessagingError::connect(
+                    "failed to establish TCP connection",
+                ));
+            }
+            Err(_) => return Err(MessagingError::timeout("connection timed out")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| MessagingError::connect("failed to establish TCP connection")))
 }
 
 /// Upgrades a connected TCP stream to verified TLS bounded by `deadline`.
@@ -510,12 +612,32 @@ pub(crate) async fn connect_stream_with(
     deadline: Instant,
     opts: &TlsClientOptions,
 ) -> Result<TransportStream, MessagingError> {
-    let tcp = connect_tcp(host, port, deadline).await?;
-    if tls {
-        upgrade_tls_with(tcp, host, deadline, opts).await
+    connect_stream_with_authorizer(host, port, tls, deadline, opts, None)
+        .await
+        .map(|(stream, _peer_ip)| stream)
+}
+
+/// Like [`connect_stream_with`] with a runtime-permission
+/// authorizer consulted by the vetted dial (see
+/// [`connect_tcp_with_authorizer`]), plus a distinct guest TLS
+/// `serverName` connect authorization. Returns the stream plus
+/// the connected peer IP.
+pub(crate) async fn connect_stream_with_authorizer(
+    host: &str,
+    port: u16,
+    tls: bool,
+    deadline: Instant,
+    opts: &TlsClientOptions,
+    authorizer: Option<&Arc<dyn crate::MessagingNetAuthorizer>>,
+) -> Result<(TransportStream, Option<std::net::IpAddr>), MessagingError> {
+    authorize_tls_server_name(authorizer, host, port, tls, opts)?;
+    let (tcp, peer_ip) = connect_tcp_with_authorizer(host, port, deadline, authorizer, tls).await?;
+    let stream = if tls {
+        upgrade_tls_with(tcp, host, deadline, opts).await?
     } else {
-        Ok(TransportStream::Plain(tcp))
-    }
+        TransportStream::Plain(tcp)
+    };
+    Ok((stream, peer_ip))
 }
 
 #[cfg(test)]

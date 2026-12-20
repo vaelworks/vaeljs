@@ -430,6 +430,7 @@ pub(crate) fn start(
     config: ResolvedConfig,
     slot_id: u64,
     generation: u64,
+    authorizer: Option<Arc<dyn crate::fetch::FetchNetAuthorizer>>,
 ) -> Result<(Arc<Shared>, Owner), OtelError> {
     let permit = WorkerPermit::try_acquire()
         .ok_or_else(|| OtelError::new(ErrorCode::Unavailable, "OTLP worker limit reached"))?;
@@ -457,6 +458,7 @@ pub(crate) fn start(
     let worker = Worker {
         shared: Arc::clone(&shared),
         config,
+        authorizer,
         rx,
         queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
         scrubber,
@@ -1029,6 +1031,9 @@ struct WorkItem {
 struct Worker {
     shared: Arc<Shared>,
     config: ResolvedConfig,
+    /// Runtime-permission authorizer consulted by the transport on
+    /// every export attempt, flush, and retry.
+    authorizer: Option<Arc<dyn crate::fetch::FetchNetAuthorizer>>,
     rx: Receiver<Ingress>,
     queues: [VecDeque<Ingress>; 3],
     scrubber: Scrubber,
@@ -1719,7 +1724,13 @@ impl Worker {
             protocol: signal_config.protocol,
             item_count: item_total,
         };
-        let report = send(signal_config, &body, &budget, &self.shared.cancel);
+        let report = send(
+            signal_config,
+            &body,
+            &budget,
+            &self.shared.cancel,
+            self.authorizer.as_deref(),
+        );
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.stats[idx].in_flight = state.stats[idx].in_flight.saturating_sub(item_total);
         state.stats[idx].retries = state.stats[idx]

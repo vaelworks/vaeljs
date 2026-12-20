@@ -13,7 +13,9 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::error::MessagingError;
-use crate::tls::{MAX_FRAME_BYTES, TlsClientOptions, connect_stream_with, validate_host};
+use crate::tls::{
+    MAX_FRAME_BYTES, TlsClientOptions, connect_stream_with_authorizer, validate_host,
+};
 
 /// Default plaintext AMQP 0-9-1 port.
 pub const DEFAULT_AMQP_PORT: u16 = 5672;
@@ -1513,6 +1515,48 @@ struct AmqpConnInner {
     close_notify: Arc<Notify>,
     write_budget: Arc<Semaphore>,
     tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+    /// Authorizer retained for the life of this connection so every
+    /// new channel operation re-authorizes the pinned peer.
+    authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    /// Pinned logical peer host from the vetted dial.
+    peer_host: String,
+    /// Pinned peer port from the vetted dial.
+    peer_port: u16,
+    /// Pinned connected peer IP from the vetted dial.
+    peer_ip: Option<std::net::IpAddr>,
+    /// Pinned TLS flag from the vetted dial.
+    peer_tls: bool,
+}
+
+impl AmqpConnInner {
+    /// Re-authorizes the pinned peer for one new channel operation.
+    /// No-op without an authorizer; on veto the connection is torn
+    /// down and the denial is returned.
+    async fn reauthorize(&self) -> Result<(), MessagingError> {
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(());
+        };
+        match authorizer.authorize_connect(
+            Some(&self.peer_host),
+            self.peer_port,
+            self.peer_ip,
+            self.peer_tls,
+        ) {
+            Ok(()) => Ok(()),
+            Err(permission) => {
+                let err = MessagingError::permission_denied(permission);
+                self.shared.fail_all(&err).await;
+                self.close_notify.notify_waiters();
+                if let Ok(mut guard) = self.tasks.try_lock()
+                    && let Some((writer, reader)) = guard.take()
+                {
+                    writer.abort();
+                    reader.abort();
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl Drop for AmqpConnInner {
@@ -1569,15 +1613,28 @@ where
 impl AmqpConnection {
     /// Connects to an AMQP 0-9-1 broker, performs the full handshake, and starts I/O loops.
     pub async fn connect(config: AmqpConfig) -> Result<Self, MessagingError> {
+        Self::connect_with_authorizer(config, None).await
+    }
+
+    /// Like [`Self::connect`] with a runtime-permission authorizer
+    /// consulted before DNS and on every resolved IP of the single
+    /// dial. AMQP connection recovery/reconnect is not implemented
+    /// by this client, so the initial vetted dial is the only
+    /// network dial it ever makes.
+    pub async fn connect_with_authorizer(
+        config: AmqpConfig,
+        authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    ) -> Result<Self, MessagingError> {
         config.validate()?;
         let runtime_handle = tokio::runtime::Handle::current();
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
-        let stream = connect_stream_with(
+        let (stream, peer_ip) = connect_stream_with_authorizer(
             &config.host,
             config.port,
             config.tls,
             deadline,
             &config.tls_options,
+            authorizer.as_ref(),
         )
         .await?;
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -2035,12 +2092,19 @@ impl AmqpConnection {
                 close_notify,
                 write_budget: Arc::new(Semaphore::new(MAX_WRITER_QUEUE_BYTES)),
                 tasks: Mutex::new(Some((writer_task, reader_task))),
+                peer_host: config.host.clone(),
+                peer_port: config.port,
+                peer_ip,
+                peer_tls: config.tls,
+                authorizer,
             }),
         })
     }
 
     /// Opens a new multiplexed AMQP channel (`Channel.Open` -> `Channel.OpenOk`).
     pub async fn create_channel(&self) -> Result<AmqpChannel, MessagingError> {
+        // Every new channel is a fresh use of the pinned peer.
+        self.inner.reauthorize().await?;
         if self.inner.shared.closed.load(Ordering::Acquire) {
             return Err(MessagingError::closed("AMQP connection is closed"));
         }
@@ -3069,18 +3133,125 @@ pub struct AmqpConsumer {
     rx: Mutex<mpsc::Receiver<(AmqpDelivery, usize)>>,
     queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     reason: ConsumerReason,
+    /// Dedicated sticky permission denial (the denied permission
+    /// string), kept separate from the first-error-wins `reason`
+    /// slot so an earlier terminal error can never mask it.
+    permission_denied: std::sync::Mutex<Option<String>>,
+    /// Weak ref to the connection inner so `next()` can re-authorize
+    /// the pinned peer per delivery without keeping the connection
+    /// alive past its last channel/connection handle.
+    inner: std::sync::Weak<AmqpConnInner>,
+    /// Authorizer + pinned peer retained directly (mirrors
+    /// `RedisSubscription`) so `next()` still re-authorizes — and
+    /// fails closed on revocation — after the connection inner is
+    /// dropped and the `Weak` can no longer be upgraded.
+    authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    peer_host: String,
+    peer_port: u16,
+    peer_ip: Option<std::net::IpAddr>,
+    peer_tls: bool,
 }
 
 impl AmqpConsumer {
+    /// Re-authorizes the pinned peer for one delivery read. On denial
+    /// (`AmqpConnInner::reauthorize` has already torn the connection
+    /// down and failed every channel/consumer), record the sticky
+    /// reason so later reads surface the same denial instead of
+    /// draining buffered deliveries.
+    async fn reauthorize_for_read(&self) -> Result<(), MessagingError> {
+        if let Some(err) = self.sticky_denied_reason() {
+            return Err(err);
+        }
+        if let Some(inner) = self.inner.upgrade() {
+            return match inner.reauthorize().await {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    // `inner.reauthorize` built this error via
+                    // `permission_denied(permission)`, whose message is
+                    // `Permission denied: <permission>`; recover the
+                    // permission string for the dedicated field.
+                    let permission = err
+                        .message()
+                        .strip_prefix("Permission denied: ")
+                        .map_or_else(|| err.message().to_owned(), str::to_owned);
+                    Err(self.record_permission_denied(permission))
+                }
+            };
+        }
+        // Connection dropped: the `Weak` is gone, but the retained
+        // authorizer + pinned peer still vet this read. A denial
+        // fails closed (recorded sticky) instead of draining queued
+        // deliveries past a revocation.
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(());
+        };
+        match authorizer.authorize_connect(
+            Some(&self.peer_host),
+            self.peer_port,
+            self.peer_ip,
+            self.peer_tls,
+        ) {
+            Ok(()) => Ok(()),
+            Err(permission) => Err(self.record_permission_denied(permission)),
+        }
+    }
+
+    /// Records a permission denial in the dedicated
+    /// `permission_denied` field — always, regardless of whether an
+    /// earlier terminal error already occupies the first-error-wins
+    /// `reason` slot — and returns the denial error to surface.
+    fn record_permission_denied(&self, permission: String) -> MessagingError {
+        if let Ok(mut g) = self.permission_denied.lock()
+            && g.is_none()
+        {
+            *g = Some(permission.clone());
+        }
+        MessagingError::permission_denied(permission)
+    }
+
+    /// Recorded terminal permission denial, if any, from the
+    /// dedicated `permission_denied` field (never the
+    /// first-error-wins `reason` slot). A denial is sticky: once
+    /// recorded, every later `next()` returns it even if the
+    /// permission is subsequently re-granted.
+    fn sticky_denied_reason(&self) -> Option<MessagingError> {
+        if let Ok(g) = self.permission_denied.lock()
+            && let Some(ref permission) = *g
+        {
+            return Some(MessagingError::permission_denied(permission.clone()));
+        }
+        None
+    }
+
     /// Awaits the next delivered message.
     ///
     /// `Ok(None)` is a clean end (client cancel / channel close).
-    /// Broker-initiated cancel, channel failure, and slow-consumer
-    /// overflow surface as `Err` with the recorded reason.
+    /// Broker-initiated cancel, channel failure, slow-consumer
+    /// overflow, and post-consume `net:connect` revocation of the
+    /// pinned peer surface as `Err` with the recorded reason; queued
+    /// deliveries are not handed out after a revocation.
     pub async fn next(&self) -> Result<Option<AmqpDelivery>, MessagingError> {
+        // Sticky denial first: a previously denied consumer stays
+        // denied (no re-authorize, no draining queued deliveries)
+        // even if the permission was later re-granted.
+        if let Some(err) = self.sticky_denied_reason() {
+            return Err(err);
+        }
+        // Re-authorize the pinned peer before awaiting/delivering: a
+        // `net:connect` revocation after consume must close this
+        // consumer instead of releasing queued deliveries.
+        self.reauthorize_for_read().await?;
         let msg = self.rx.lock().await.recv().await;
         match msg {
             Some((d, charged)) => {
+                // Re-check at the delivery point: revocation may have
+                // landed while this call was awaiting a delivery. On
+                // denial the delivery is discarded (charge refunded),
+                // never handed to the guest.
+                if let Err(err) = self.reauthorize_for_read().await {
+                    saturating_sub_atomic(&self.queued_bytes, charged);
+                    return Err(err);
+                }
                 // Refund the exact stored charge for this instance.
                 saturating_sub_atomic(&self.queued_bytes, charged);
                 Ok(Some(d))
@@ -3641,6 +3812,8 @@ impl AmqpChannel {
         extract: impl FnOnce(RpcReply) -> Result<T, MessagingError>,
         open_sent: Option<&Arc<AtomicBool>>,
     ) -> Result<T, MessagingError> {
+        // Every new channel RPC is a fresh use of the pinned peer.
+        self.inner.reauthorize().await?;
         Self::validate_outbound_frame(&frame, self.inner.shared.frame_max as usize)?;
         let _guard = self.rpc_lock.lock().await;
         if self.closed.load(Ordering::Acquire) || self.inner.shared.closed.load(Ordering::Acquire) {
@@ -4052,6 +4225,8 @@ impl AmqpChannel {
                 "AMQP publish content exceeds 16 MiB limit",
             ));
         }
+        // Every new publish is a fresh use of the pinned peer.
+        self.inner.reauthorize().await?;
         let deadline = Instant::now() + Duration::from_millis(self.inner.shared.command_timeout_ms);
         // Serialize encoding, confirm-tag assignment, and enqueueing so
         // wire order always matches broker confirm sequence order.
@@ -4223,6 +4398,8 @@ impl AmqpChannel {
                 "AMQP publish content exceeds 16 MiB limit",
             ));
         }
+        // Every new confirmed publish is a fresh use of the pinned peer.
+        self.inner.reauthorize().await?;
         // ONE single deadline shared by permit acquisition, enqueue,
         // write ack, AND the broker confirm wait below.
         let deadline = Instant::now() + Duration::from_millis(self.inner.shared.command_timeout_ms);
@@ -4322,6 +4499,10 @@ impl AmqpChannel {
     /// subsequent call returns the sticky overflow `Err`. Overflow is
     /// terminal: no further returns are buffered afterwards.
     pub async fn take_returns(&self) -> Result<Vec<AmqpDelivery>, MessagingError> {
+        // Every read of retained deliveries is a fresh use of the
+        // pinned peer: a post-connect revocation must not release
+        // buffered `Basic.Return` messages to the guest.
+        self.inner.reauthorize().await?;
         let mut channels = self.inner.shared.channels.lock().await;
         let ch = self
             .state_mut(&mut channels)
@@ -4458,6 +4639,8 @@ impl AmqpChannel {
         queue: &str,
         opts: ConsumeOptions,
     ) -> Result<(String, AmqpConsumer), MessagingError> {
+        // Every new consume is a fresh use of the pinned peer.
+        self.inner.reauthorize().await?;
         let client_tag = if opts.consumer_tag.is_empty() {
             let n = self
                 .inner
@@ -4580,6 +4763,13 @@ impl AmqpChannel {
                 rx: Mutex::new(msg_rx),
                 queued_bytes: slot_queued_bytes,
                 reason: slot_reason,
+                permission_denied: std::sync::Mutex::new(None),
+                inner: Arc::downgrade(&self.inner),
+                authorizer: self.inner.authorizer.clone(),
+                peer_host: self.inner.peer_host.clone(),
+                peer_port: self.inner.peer_port,
+                peer_ip: self.inner.peer_ip,
+                peer_tls: self.inner.peer_tls,
             },
         ))
     }
@@ -4880,6 +5070,11 @@ mod tests {
                 close_notify: Arc::new(Notify::new()),
                 write_budget: Arc::new(Semaphore::new(1 << 20)),
                 tasks: Mutex::new(None),
+                authorizer: None,
+                peer_host: String::new(),
+                peer_port: 5672,
+                peer_ip: None,
+                peer_tls: false,
             }),
             rpc_lock: Arc::new(Mutex::new(())),
             publish_lock: Arc::new(Mutex::new(())),
@@ -4901,6 +5096,11 @@ mod tests {
                 close_notify: Arc::new(Notify::new()),
                 write_budget: Arc::new(Semaphore::new(1 << 20)),
                 tasks: Mutex::new(None),
+                authorizer: None,
+                peer_host: String::new(),
+                peer_port: 5672,
+                peer_ip: None,
+                peer_tls: false,
             }),
             rpc_lock: Arc::new(Mutex::new(())),
             publish_lock: Arc::new(Mutex::new(())),
@@ -5055,10 +5255,211 @@ mod tests {
             rx: Mutex::new(rx),
             queued_bytes: queued_bytes.clone(),
             reason: new_consumer_reason(),
+            permission_denied: std::sync::Mutex::new(None),
+            inner: std::sync::Weak::new(),
+            authorizer: None,
+            peer_host: String::new(),
+            peer_port: DEFAULT_AMQP_PORT,
+            peer_ip: None,
+            peer_tls: false,
         };
         let got = consumer.next().await.unwrap().unwrap();
         assert_eq!(got.content, b"hello");
         assert_eq!(consumer.queued_bytes(), 0, "drained queue must refund to 0");
+    }
+
+    /// Toggleable authorizer: allowed until the test revokes it.
+    struct ToggleAuthorizer {
+        allowed: Arc<AtomicBool>,
+    }
+
+    impl crate::MessagingNetAuthorizer for ToggleAuthorizer {
+        fn authorize_dns(&self, _host: &str, _tls: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn authorize_connect(
+            &self,
+            _host: Option<&str>,
+            _port: u16,
+            _ip: Option<std::net::IpAddr>,
+            _tls: bool,
+        ) -> Result<(), String> {
+            if self.allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("net:connect".to_owned())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn consumer_next_denied_after_net_connect_revoked() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let shared = test_shared();
+        let (writer_tx, _writer_rx) = mpsc::channel::<WriterReq>(512);
+        std::mem::forget(_writer_rx);
+        let inner = Arc::new(AmqpConnInner {
+            shared: shared.clone(),
+            writer_tx,
+            close_notify: Arc::new(Notify::new()),
+            write_budget: Arc::new(Semaphore::new(1 << 20)),
+            tasks: Mutex::new(None),
+            authorizer: Some(Arc::new(ToggleAuthorizer {
+                allowed: allowed.clone(),
+            })),
+            peer_host: "127.0.0.1".to_owned(),
+            peer_port: 5672,
+            peer_ip: Some("127.0.0.1".parse().unwrap()),
+            peer_tls: false,
+        });
+        let first = sample_delivery(b"before-revoke".to_vec());
+        let second = sample_delivery(b"after-revoke".to_vec());
+        let charged_first = delivery_heap_bytes(&first);
+        let charged_second = delivery_heap_bytes(&second);
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(
+            charged_first + charged_second,
+        ));
+        let (tx, rx) = mpsc::channel::<(AmqpDelivery, usize)>(4);
+        tx.send((first, charged_first)).await.unwrap();
+        tx.send((second, charged_second)).await.unwrap();
+        drop(tx);
+        let consumer = AmqpConsumer {
+            rx: Mutex::new(rx),
+            queued_bytes: queued_bytes.clone(),
+            reason: new_consumer_reason(),
+            permission_denied: std::sync::Mutex::new(None),
+            inner: Arc::downgrade(&inner),
+            authorizer: inner.authorizer.clone(),
+            peer_host: inner.peer_host.clone(),
+            peer_port: inner.peer_port,
+            peer_ip: inner.peer_ip,
+            peer_tls: inner.peer_tls,
+        };
+        // Pre-revoke read re-authorizes successfully and delivers.
+        let got = consumer.next().await.unwrap().unwrap();
+        assert_eq!(got.content, b"before-revoke");
+        // Revoke net:connect: the still-queued second delivery must
+        // NOT be handed out; the read surfaces PermissionDenied.
+        allowed.store(false, Ordering::Release);
+        let err = consumer.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+        assert_eq!(
+            consumer.permission_denied.lock().unwrap().as_deref(),
+            Some("net:connect"),
+            "denial must be recorded in the dedicated permission_denied field"
+        );
+        // Sticky denial: re-granting net:connect must NOT resurrect
+        // the consumer or release the still-queued delivery.
+        allowed.store(true, Ordering::Release);
+        let err = consumer.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "denied consumer must stay denied after re-grant"
+        );
+        // Dropped connection must not bypass revocation: a fresh
+        // consumer whose `Weak` can no longer upgrade still
+        // re-authorizes against the retained authorizer + pinned peer.
+        let third = sample_delivery(b"after-drop".to_vec());
+        let charged_third = delivery_heap_bytes(&third);
+        let queued3 = Arc::new(std::sync::atomic::AtomicUsize::new(charged_third));
+        let (tx3, rx3) = mpsc::channel::<(AmqpDelivery, usize)>(4);
+        tx3.send((third, charged_third)).await.unwrap();
+        drop(tx3);
+        let consumer2 = AmqpConsumer {
+            rx: Mutex::new(rx3),
+            queued_bytes: queued3,
+            reason: new_consumer_reason(),
+            permission_denied: std::sync::Mutex::new(None),
+            inner: Arc::downgrade(&inner),
+            authorizer: inner.authorizer.clone(),
+            peer_host: inner.peer_host.clone(),
+            peer_port: inner.peer_port,
+            peer_ip: inner.peer_ip,
+            peer_tls: inner.peer_tls,
+        };
+        drop(inner);
+        allowed.store(false, Ordering::Release);
+        let err = consumer2.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "dropping the connection must not bypass revocation"
+        );
+        // Sticky after re-grant in the dropped-connection state too.
+        allowed.store(true, Ordering::Release);
+        let err = consumer2.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn consumer_permission_denied_not_masked_by_earlier_terminal_error() {
+        let allowed = Arc::new(AtomicBool::new(false));
+        // (1) An earlier non-permission terminal error is already
+        // recorded in the first-error-wins `reason` slot while a
+        // delivery remains queued.
+        let reason = new_consumer_reason();
+        set_consumer_reason(
+            &reason,
+            MessagingError::closed("AMQP connection closed by peer"),
+        );
+        let queued = sample_delivery(b"still-queued".to_vec());
+        let charged = delivery_heap_bytes(&queued);
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(charged));
+        let (tx, rx) = mpsc::channel::<(AmqpDelivery, usize)>(4);
+        tx.send((queued, charged)).await.unwrap();
+        drop(tx);
+        let consumer = AmqpConsumer {
+            rx: Mutex::new(rx),
+            queued_bytes: queued_bytes.clone(),
+            reason,
+            permission_denied: std::sync::Mutex::new(None),
+            inner: std::sync::Weak::new(),
+            authorizer: Some(Arc::new(ToggleAuthorizer {
+                allowed: allowed.clone(),
+            })),
+            peer_host: "127.0.0.1".to_owned(),
+            peer_port: DEFAULT_AMQP_PORT,
+            peer_ip: Some("127.0.0.1".parse().unwrap()),
+            peer_tls: false,
+        };
+        // (2) `net:connect` is revoked: `next()` must return
+        // PermissionDenied (not the earlier terminal error, not the
+        // queued delivery), recorded in the dedicated field.
+        let err = consumer.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+        assert_eq!(
+            consumer.permission_denied.lock().unwrap().as_deref(),
+            Some("net:connect"),
+            "denial must always land in permission_denied, even with an earlier terminal error"
+        );
+        assert_eq!(
+            consumer.reason.lock().unwrap().as_ref().map(|e| e.kind()),
+            Some(MessagingErrorKind::Closed),
+            "earlier terminal error must remain untouched in the reason slot"
+        );
+        // (3) `net:connect` re-granted: `next()` must STILL return
+        // PermissionDenied and never drain the queued delivery.
+        allowed.store(true, Ordering::Release);
+        let err = consumer.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "denied consumer must stay denied after re-grant"
+        );
+        assert_eq!(
+            consumer.queued_bytes(),
+            charged,
+            "queued delivery must never be drained after denial"
+        );
+        let still_queued = consumer
+            .rx
+            .lock()
+            .await
+            .try_recv()
+            .expect("queued delivery must remain undelivered");
+        assert_eq!(still_queued.0.content, b"still-queued");
     }
 
     #[tokio::test]

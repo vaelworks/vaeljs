@@ -3091,6 +3091,259 @@ fn seed_hello_lock(cache_root: &std::path::Path) -> vaeljs_npm::Lockfile {
     lock
 }
 
+/// Builds the `hello-vael@1.0.0` tarball used by the live
+/// local-registry test below. Returns `(tgz_bytes, sri_integrity)`.
+#[cfg(all(feature = "remote", feature = "npm"))]
+fn hello_vael_tgz() -> (Vec<u8>, String) {
+    use sha2::Digest as _;
+    use std::io::Write as _;
+
+    let pkg_json =
+        r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs"}"#;
+    let index = "export const value = 7;\n";
+    let mut tar = Vec::new();
+    for (rel, body) in [("package.json", pkg_json), ("index.mjs", index)] {
+        let name = format!("package/{rel}");
+        let bytes = body.as_bytes();
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", bytes.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(bytes);
+        let pad = (512 - (bytes.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar).unwrap();
+    let tgz = gz.finish().unwrap();
+    let sri = format!(
+        "sha512-{}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            sha2::Sha512::digest(&tgz)
+        )
+    );
+    (tgz, sri)
+}
+
+/// Loopback HTTPS mock npm registry with an atomic hit counter
+/// (Lite twin of the `vjs` suite helper): serves the packument,
+/// the single-version document, and the tarball for
+/// `hello-vael@1.0.0` over TLS with a self-signed `127.0.0.1`
+/// cert, trusted by the CLI via the `.npmrc` `cafile`.
+#[cfg(all(feature = "remote", feature = "npm"))]
+struct LocalRegistry {
+    port: u16,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "remote", feature = "npm"))]
+impl LocalRegistry {
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(feature = "remote", feature = "npm"))]
+impl Drop for LocalRegistry {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(all(feature = "remote", feature = "npm"))]
+fn start_local_registry(tarball: Vec<u8>, integrity: &str) -> (LocalRegistry, String) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("registry cert");
+    let cert_pem = certified.cert.pem();
+    let config = {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ServerConfig::builder_with_provider(provider)
+    }
+    .with_safe_default_protocol_versions()
+    .expect("registry protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(
+            certified.cert.der().to_vec(),
+        )],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        )),
+    )
+    .expect("registry server config");
+    let config = Arc::new(config);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind registry");
+    let port = listener.local_addr().expect("registry addr").port();
+    let tarball_url = format!("https://127.0.0.1:{port}/hello-vael/-/hello-vael-1.0.0.tgz");
+    let dist = format!("{{\"tarball\":{tarball_url:?},\"integrity\":{integrity:?}}}");
+    let packument = format!(
+        "{{\"name\":\"hello-vael\",\"dist-tags\":{{\"latest\":\"1.0.0\"}},\"versions\":{{\"1.0.0\":{{\"name\":\"hello-vael\",\"version\":\"1.0.0\",\"dist\":{dist}}}}}}}"
+    )
+    .into_bytes();
+    let single =
+        format!("{{\"name\":\"hello-vael\",\"version\":\"1.0.0\",\"dist\":{dist}}}").into_bytes();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_thread = Arc::clone(&hits);
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_thread.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(tcp) = stream else { continue };
+            let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let Ok(connection) = rustls::ServerConnection::new(config.clone()) else {
+                continue;
+            };
+            let mut tls = rustls::StreamOwned::new(connection, tcp);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 65_536 {
+                match tls.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&buf);
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            hits_thread.fetch_add(1, Ordering::Relaxed);
+            let known = matches!(
+                path,
+                "/hello-vael" | "/hello-vael/1.0.0" | "/hello-vael/-/hello-vael-1.0.0.tgz"
+            );
+            let (ctype, body): (&str, &[u8]) = match path {
+                "/hello-vael" => ("application/json", &packument),
+                "/hello-vael/1.0.0" => ("application/json", &single),
+                "/hello-vael/-/hello-vael-1.0.0.tgz" => ("application/octet-stream", &tarball),
+                _ => ("application/json", b"{\"error\":\"not found\"}"),
+            };
+            let header = format!(
+                "HTTP/1.1 {}\r\ncontent-length: {}\r\ncontent-type: {ctype}\r\nconnection: close\r\n\r\n",
+                if known { "200 OK" } else { "404 Not Found" },
+                body.len()
+            );
+            let _ = tls.write_all(header.as_bytes());
+            let _ = tls.write_all(body);
+            let _ = tls.flush();
+        }
+    });
+    (
+        LocalRegistry {
+            port,
+            hits,
+            stop,
+            handle: Some(handle),
+        },
+        cert_pem,
+    )
+}
+
+/// Host CLI package management (`add`/`install`) is a trusted
+/// launcher operation, not a guest runtime session: runtime `net`
+/// permissions (`VAELJS_DENY_ALL` / `VAELJS_DENY_NET` env,
+/// `vael.jsonc` `permissions.deny`) must never block it. Only live
+/// remote imports inside a guest runtime consult the runtime
+/// `PermissionEngine`. Proven against a real loopback registry
+/// with observable hits — no `--offline`.
+#[test]
+#[cfg(all(feature = "remote", feature = "npm"))]
+fn add_and_install_ignore_runtime_net_permissions() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let cache = root.path().join("cache");
+    let cache2 = root.path().join("cache2");
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let cache_str = cache.to_str().expect("utf-8");
+    let cache2_str = cache2.to_str().expect("utf-8");
+    let home_str = home.to_str().expect("utf-8");
+
+    let (tgz, sri) = hello_vael_tgz();
+    let (registry, cert_pem) = start_local_registry(tgz, &sri);
+
+    let work = root.path().join("demo");
+    fs::create_dir_all(&work).expect("work");
+    fs::write(
+        work.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"permissions\": { \"deny\": [ { \"domain\": \"net\" } ] }\n}\n",
+    )
+    .unwrap();
+    // Registry + cafile come from trusted user config
+    // (`HOME/.npmrc`), never the project `.npmrc`: only the user
+    // config may inject trust anchors or the loopback opt-in.
+    fs::write(home.join("ca.pem"), &cert_pem).unwrap();
+    fs::write(
+        home.join(".npmrc"),
+        format!(
+            "registry=https://127.0.0.1:{}/\ncafile=ca.pem\n",
+            registry.port
+        ),
+    )
+    .unwrap();
+
+    let spawn = |cache_dir: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+            .current_dir(&work)
+            .args(args)
+            .env("XDG_CACHE_HOME", cache_dir)
+            .env("HOME", home_str)
+            .env("VAELJS_DENY_ALL", "1")
+            .env("VAELJS_DENY_NET", "1")
+            .env_remove("VAEL_NPM_REGISTRY")
+            .env_remove("VAELJS_ALLOW_REMOTE")
+            .output()
+            .expect("spawn vjs-lite")
+    };
+
+    let added = spawn(cache_str, &["add", "npm:hello-vael@1.0.0"]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    assert!(stdout(&added).contains("added hello-vael -> npm:hello-vael@1.0.0 (1.0.0)"));
+    let hits_after_add = registry.hits();
+    assert!(
+        hits_after_add > 0,
+        "live add must hit the local registry (hits={hits_after_add})"
+    );
+
+    // Install with a cold CAS cache so the tarball is fetched live.
+    let installed = spawn(cache2_str, &["install"]);
+    assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+    assert!(
+        registry.hits() > hits_after_add,
+        "live install must hit the local registry again ({} -> {})",
+        hits_after_add,
+        registry.hits()
+    );
+}
+
 #[test]
 #[cfg(all(feature = "remote", feature = "npm"))]
 fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote() {

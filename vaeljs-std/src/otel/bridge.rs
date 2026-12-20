@@ -197,6 +197,12 @@ struct Slot {
 struct TableInner {
     slots: Mutex<HashMap<u64, Slot>>,
     next_id: Mutex<u64>,
+    /// Runtime-permission authorizer handed to every worker this
+    /// table activates, consulted before DNS and on every resolved
+    /// IP of every export attempt (including retries and flushes
+    /// after a revocation). `None` preserves the legacy flow for
+    /// direct embedders without a permission engine.
+    authorizer: Option<Arc<dyn crate::fetch::FetchNetAuthorizer>>,
 }
 
 const MAX_SLOTS_PER_REALM: usize = 4;
@@ -251,10 +257,20 @@ impl ExporterTable {
     /// Creates an empty exporter table.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_authorizer(None)
+    }
+
+    /// Creates an empty exporter table whose workers consult the
+    /// given runtime-permission authorizer before DNS and on every
+    /// resolved IP of every export attempt. `None` is exactly
+    /// [`Self::new`].
+    #[must_use]
+    pub fn with_authorizer(authorizer: Option<Arc<dyn crate::fetch::FetchNetAuthorizer>>) -> Self {
         Self {
             inner: Arc::new(TableInner {
                 slots: Mutex::new(HashMap::new()),
                 next_id: Mutex::new(1),
+                authorizer,
             }),
         }
     }
@@ -371,7 +387,7 @@ impl ExporterTable {
             return Err(closed_error());
         };
         let generation = slot.generation;
-        match worker::start(config, id, generation) {
+        match worker::start(config, id, generation, self.inner.authorizer.clone()) {
             Ok((shared, owner)) => {
                 slot.shared = Some(shared);
                 slot.owner = Some(owner);

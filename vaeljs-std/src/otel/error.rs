@@ -41,6 +41,10 @@ pub enum ErrorCode {
     Partial,
     /// Broken worker invariant, panic, or internal transport failure.
     Internal,
+    /// A runtime permission authorizer vetoed a telemetry or
+    /// network effect. Carries the stable `VAEL_PERMISSION_DENIED`
+    /// code (never a target value).
+    PermissionDenied,
 }
 
 impl ErrorCode {
@@ -63,6 +67,7 @@ impl ErrorCode {
             Self::Response => "VAEL_OTEL_RESPONSE",
             Self::Partial => "VAEL_OTEL_PARTIAL",
             Self::Internal => "VAEL_OTEL_INTERNAL",
+            Self::PermissionDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 }

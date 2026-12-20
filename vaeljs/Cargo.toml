@@ -113,7 +113,7 @@ node-quic = ["vaeljs-core/node-quic"]
 node-sqlite = ["vaeljs-core/node-sqlite"]
 
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
-npm = ["vaeljs-core/npm", "dep:vaeljs-npm", "dep:vaeljs-remote"]
+npm = ["vaeljs-core/npm", "dep:vaeljs-npm", "dep:vaeljs-remote", "dep:url"]
 
 [dependencies]
 vaeljs-napi = { workspace = true, optional = true }
@@ -139,6 +139,7 @@ neotales-exec-script.workspace = true
 neotales-exec.workspace = true
 neotales-args.workspace = true
 zeroize = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
@@ -149,6 +150,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 [dev-dependencies]
 base64.workspace = true
 flate2.workspace = true
+rcgen = "0.14"
+rustls.workspace = true
 # The duplicate dependency enables the test-only fault injection for this
 # package's tests. A normal `cargo build -p vaeljs` does not include dev-deps.
 vaeljs-core = { workspace = true, default-features = false, features = ["test-support"] }

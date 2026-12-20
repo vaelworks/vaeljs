@@ -23,6 +23,40 @@ use vaeljs_remote::{
 use crate::Error;
 use crate::loader::display_specifier;
 
+/// Failure of an ordinary HTTPS module load, keeping runtime
+/// permission denials typed so the QuickJS loader can surface them
+/// with the canonical `VAEL_PERMISSION_DENIED` code instead of a
+/// bare message.
+#[derive(Debug)]
+pub(crate) enum RemoteLoadError {
+    /// A runtime permission authorizer vetoed the fetch; carries
+    /// only the canonical denied permission (`domain:verb`).
+    PermissionDenied {
+        /// Canonical denied permission, e.g. `"net:connect"`.
+        permission: String,
+    },
+    /// Any other load failure, as a human-readable message.
+    Message(String),
+}
+
+impl RemoteLoadError {
+    /// Converts a typed remote fetch error, preserving denials.
+    fn from_remote(error: vaeljs_remote::RemoteError) -> Self {
+        match error {
+            vaeljs_remote::RemoteError::PermissionDenied { permission } => {
+                Self::PermissionDenied { permission }
+            }
+            other => Self::Message(other.to_string()),
+        }
+    }
+}
+
+impl From<String> for RemoteLoadError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
 #[derive(Default)]
 struct JsrGraphState {
     loaded: BTreeSet<String>,
@@ -327,8 +361,8 @@ impl RemoteState {
 
     /// Resolves an ordinary `https:` module URL, following redirects and
     /// caching its prepared source so QuickJS registers it under its final URL.
-    pub(crate) fn resolve_https(&self, url: &Url) -> Result<String, String> {
-        validate_url(url).map_err(|error| error.to_string())?;
+    pub(crate) fn resolve_https(&self, url: &Url) -> Result<String, RemoteLoadError> {
+        validate_url(url).map_err(|error| RemoteLoadError::Message(error.to_string()))?;
         if self.is_jsr_candidate(url) {
             return Ok(url.to_string());
         }
@@ -339,11 +373,16 @@ impl RemoteState {
             return Ok(url.to_string());
         }
 
-        let fetched = self.client.fetch(url).map_err(|error| error.to_string())?;
-        refuse_json_script(&fetched.final_url, fetched.content_type.as_deref())?;
+        let fetched = self
+            .client
+            .fetch(url)
+            .map_err(RemoteLoadError::from_remote)?;
+        refuse_json_script(&fetched.final_url, fetched.content_type.as_deref())
+            .map_err(RemoteLoadError::Message)?;
         let source = prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes)
-            .map_err(|err| err.into_message())?;
-        self.observe_final_url(url, &fetched.final_url)?;
+            .map_err(|err| RemoteLoadError::Message(err.into_message()))?;
+        self.observe_final_url(url, &fetched.final_url)
+            .map_err(RemoteLoadError::Message)?;
 
         if fetched.final_url != *url {
             self.redirect_aliases
@@ -370,13 +409,18 @@ impl RemoteState {
     }
 
     /// Loads an ordinary HTTPS module directly if it was not already prefetched.
-    pub(crate) fn load_https_direct(&self, url: &Url) -> Result<Vec<u8>, String> {
-        validate_url(url).map_err(|error| error.to_string())?;
-        let fetched = self.client.fetch(url).map_err(|error| error.to_string())?;
-        refuse_json_script(&fetched.final_url, fetched.content_type.as_deref())?;
+    pub(crate) fn load_https_direct(&self, url: &Url) -> Result<Vec<u8>, RemoteLoadError> {
+        validate_url(url).map_err(|error| RemoteLoadError::Message(error.to_string()))?;
+        let fetched = self
+            .client
+            .fetch(url)
+            .map_err(RemoteLoadError::from_remote)?;
+        refuse_json_script(&fetched.final_url, fetched.content_type.as_deref())
+            .map_err(RemoteLoadError::Message)?;
         let source = prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes)
-            .map_err(|err| err.into_message())?;
-        self.observe_final_url(url, &fetched.final_url)?;
+            .map_err(|err| RemoteLoadError::Message(err.into_message()))?;
+        self.observe_final_url(url, &fetched.final_url)
+            .map_err(RemoteLoadError::Message)?;
         self.loaded_https_urls
             .borrow_mut()
             .insert(fetched.final_url.to_string());

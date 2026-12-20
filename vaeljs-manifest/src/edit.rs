@@ -14,6 +14,11 @@ use crate::manifest::MAX_MANIFEST_BYTES;
 /// Maximum bytes accepted for a `package.json` edit. Same cap as the npm parser.
 const MAX_PACKAGE_JSON_BYTES: usize = 1024 * 1024;
 
+/// Maximum container nesting depth accepted by the scanner (mirrors the
+/// `serde_json` recursion bound), so a crafted manifest cannot overflow
+/// the call stack through `parse_object` / `skip_container` recursion.
+const MAX_JSON_DEPTH: usize = 128;
+
 /// Object member names that may be inserted when absent from the top-level object.
 const INSERTABLE_TOP_LEVEL: &[&str] = &["imports", "dependencies", "devDependencies"];
 
@@ -56,6 +61,7 @@ pub fn edit_string_member(
         position: if text.starts_with('\u{feff}') { 3 } else { 0 },
         allow_comments,
         saw_trailing_comma: false,
+        depth: 0,
     };
     scanner.skip_trivia()?;
     if scanner.position >= scanner.bytes.len() {
@@ -397,9 +403,29 @@ struct Scanner<'a> {
     position: usize,
     allow_comments: bool,
     saw_trailing_comma: bool,
+    /// Current container nesting depth, bounded by [`MAX_JSON_DEPTH`].
+    depth: usize,
 }
 
 impl Scanner<'_> {
+    /// Enters one container level, failing past [`MAX_JSON_DEPTH`] so
+    /// deeply nested input is rejected instead of overflowing the stack.
+    fn enter_container(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            self.depth -= 1;
+            return Err(self.syntax(self.position, "JSON nesting exceeds the maximum depth"));
+        }
+        Ok(())
+    }
+
+    /// Leaves one container level entered through
+    /// [`Self::enter_container`]. Error exits never reach this (the whole
+    /// scan aborts), so the counter only needs balancing on success paths.
+    fn exit_container(&mut self) {
+        self.depth -= 1;
+    }
+
     fn parse_value(&mut self) -> Result<ValueSpan, Error> {
         self.skip_trivia()?;
         match self.peek() {
@@ -431,12 +457,14 @@ impl Scanner<'_> {
     }
 
     fn parse_object(&mut self) -> Result<ObjectSpan, Error> {
+        self.enter_container()?;
         let open = self.position;
         self.position += 1;
         let mut members = Vec::new();
         self.skip_trivia()?;
         if self.peek() == Some(b'}') {
             self.position += 1;
+            self.exit_container();
             return Ok(ObjectSpan {
                 open,
                 close: self.position - 1,
@@ -519,6 +547,7 @@ impl Scanner<'_> {
                 object,
             });
         }
+        self.exit_container();
         Ok(ObjectSpan {
             open,
             close: self.position - 1,
@@ -532,13 +561,30 @@ impl Scanner<'_> {
         if open != Some(if array { b'[' } else { b'{' }) {
             return Err(self.syntax(self.position, "expected a container"));
         }
+        self.enter_container()?;
         self.position += 1;
         self.skip_trivia()?;
         if self.peek() == Some(close) {
             self.position += 1;
+            self.exit_container();
             return Ok(());
         }
         loop {
+            if !array {
+                // Object member: a quoted key and `:` precede the value.
+                // (Nested objects inside arrays reach here through
+                // `skip_value`, e.g. `permissions.deny: [{...}]`.)
+                self.skip_trivia()?;
+                if self.peek() != Some(b'"') {
+                    return Err(self.syntax(self.position, "expected a quoted object key"));
+                }
+                self.parse_string()?;
+                self.skip_trivia()?;
+                if self.peek() != Some(b':') {
+                    return Err(self.syntax(self.position, "expected `:` after an object key"));
+                }
+                self.position += 1;
+            }
             self.skip_value()?;
             self.skip_trivia()?;
             match self.peek() {
@@ -560,6 +606,7 @@ impl Scanner<'_> {
                 }
             }
         }
+        self.exit_container();
         Ok(())
     }
 
@@ -887,6 +934,58 @@ mod tests {
         }
         assert!(edited.contains("\"lodash\": \"^4.17.21\""));
         assert!(edited.contains("\"name\": \"pkg\""));
+    }
+
+    #[test]
+    fn nested_objects_inside_arrays_are_skipped_and_preserved() {
+        // `permissions.deny: [{...}]` reaches `skip_container(false)`
+        // through `skip_value` inside the array skip; the quoted-key
+        // handling there must accept the nested object and leave its
+        // bytes untouched while the imports edit lands.
+        let text = "{\n  \"name\": \"@app/demo\",\n  \"permissions\": { \"deny\": [ { \"domain\": \"net\", \"verb\": \"connect\" } ] },\n  \"imports\": {}\n}\n";
+        let edited =
+            edit_string_member(text, &["imports"], "lodash", "npm:lodash@^4", true).unwrap();
+        assert!(
+            edited.contains("\"deny\": [ { \"domain\": \"net\", \"verb\": \"connect\" } ]"),
+            "{edited}"
+        );
+        assert!(edited.contains("\"lodash\": \"npm:lodash@^4\""), "{edited}");
+    }
+
+    #[test]
+    fn nesting_beyond_the_depth_cap_is_rejected_without_stack_overflow() {
+        // Arrays nested through `skip_container`.
+        let deep_arrays = format!(
+            "{{\"deep\": {}1{}, \"imports\": {{}}}}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let err = edit_string_member(&deep_arrays, &["imports"], "x", "y", true).unwrap_err();
+        assert!(matches!(err, Error::Jsonc { .. }), "{err}");
+
+        // Objects nested through `parse_object`.
+        let mut deep_objects = String::from("{\"deep\": ");
+        for _ in 0..200 {
+            deep_objects.push_str("{\"a\": ");
+        }
+        deep_objects.push('1');
+        for _ in 0..200 {
+            deep_objects.push('}');
+        }
+        deep_objects.push_str(", \"imports\": {}}");
+        let err = edit_string_member(&deep_objects, &["imports"], "x", "y", true).unwrap_err();
+        assert!(matches!(err, Error::Jsonc { .. }), "{err}");
+    }
+
+    #[test]
+    fn nesting_within_the_depth_cap_is_accepted() {
+        let text = format!(
+            "{{\"deep\": {}1{}, \"imports\": {{}}}}",
+            "[".repeat(100),
+            "]".repeat(100)
+        );
+        let edited = edit_string_member(&text, &["imports"], "x", "y", true).unwrap();
+        assert!(edited.contains("\"x\": \"y\""), "{edited}");
     }
 
     #[test]

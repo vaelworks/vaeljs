@@ -1209,8 +1209,13 @@ fn connect_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
             )?;
             drop(reactor);
 
+            let authorizer = crate::perm_state::ssh_authorizer_from_ctx(ctx);
             let dispatch_res = state.ssh_state.borrow_mut().spawn_worker(Box::new(move || {
-                let res = vaeljs_std::ssh::connect_with_cancel(options, &worker_cancelled);
+                let res = vaeljs_std::ssh::connect_with_cancel_and_authorizer(
+                    options,
+                    &worker_cancelled,
+                    authorizer,
+                );
                 completions.push_resolve(
                     op_id,
                     Box::new(move |ctx| match res {
@@ -1280,7 +1285,9 @@ fn connect_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js
         .borrow()
         .reserve_slot()
         .map_err(|e| throw_ssh_error(&ctx, e))?;
-    let conn = vaeljs_std::ssh::connect(options).map_err(|e| throw_ssh_error(&ctx, e))?;
+    let authorizer = crate::perm_state::ssh_authorizer_from_ctx(&ctx);
+    let conn = vaeljs_std::ssh::connect_with_authorizer(options, authorizer)
+        .map_err(|e| throw_ssh_error(&ctx, e))?;
     let id = state
         .ssh_state
         .borrow_mut()
@@ -2153,6 +2160,32 @@ fn sftp_rmdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
     run_sync_conn_op(ctx, id, |conn| conn.sftp_rmdir(&remote_path))
 }
 
+/// Checked-mode local SFTP transfer gate. The fast path returns
+/// the caller's path by move with zero allocation. In checked
+/// mode every local-path transfer (`sftp.upload` source,
+/// `sftp.download` destination, `followSymlinks` or not) fails
+/// closed with `VAEL_PERMISSION_DENIED`: the std SFTP core opens
+/// local paths itself, and until it accepts held verified
+/// `vaeljs-std::fs::checked` handles there is no race-free adapter,
+/// so per spec §7.4 there is no operation. In-memory SFTP
+/// (`readFile`/`writeFile`) and `exec` are unaffected.
+fn ssh_checked_local_path<'js>(
+    ctx: &Ctx<'js>,
+    raw: String,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    follow_symlinks: bool,
+) -> Result<String> {
+    let _ = follow_symlinks;
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(raw);
+    }
+    Err(throw_ssh_error(
+        ctx,
+        SshError::permission_denied(vaeljs_module_policy::permissions::Verb::Fs(verb).name()),
+    ))
+}
+
 fn sftp_upload_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
     catch_to_rejected_promise(ctx, |ctx| {
         let (local_path, remote_path, transfer_opts) = parse_upload_args(
@@ -2161,6 +2194,12 @@ fn sftp_upload_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Re
             &args,
             "sftp.upload takes two or three arguments",
             "sftp.upload options must be a plain object",
+        )?;
+        let local_path = ssh_checked_local_path(
+            ctx,
+            local_path,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            transfer_opts.follow_symlinks,
         )?;
         run_async_conn_op(
             ctx,
@@ -2180,6 +2219,12 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
         "sftp.uploadSync takes two or three arguments",
         "sftp.uploadSync options must be a plain object",
     )?;
+    let local_path = ssh_checked_local_path(
+        ctx,
+        local_path,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        transfer_opts.follow_symlinks,
+    )?;
     let result = run_sync_conn_op(ctx, id, |conn| {
         conn.sftp_upload(Path::new(&local_path), &remote_path, &transfer_opts)
     })?;
@@ -2194,6 +2239,12 @@ fn sftp_download_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> 
             &args,
             "sftp.download takes two or three arguments",
             "sftp.download options must be a plain object",
+        )?;
+        let local_path = ssh_checked_local_path(
+            ctx,
+            local_path,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            transfer_opts.follow_symlinks,
         )?;
         run_async_conn_op(
             ctx,
@@ -2212,6 +2263,12 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
         &args,
         "sftp.downloadSync takes two or three arguments",
         "sftp.downloadSync options must be a plain object",
+    )?;
+    let local_path = ssh_checked_local_path(
+        ctx,
+        local_path,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        transfer_opts.follow_symlinks,
     )?;
     let result = run_sync_conn_op(ctx, id, |conn| {
         conn.sftp_download(&remote_path, Path::new(&local_path), &transfer_opts)

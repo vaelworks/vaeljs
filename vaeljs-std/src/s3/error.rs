@@ -56,6 +56,10 @@ pub enum S3ErrorCode {
     InvalidJson,
     /// Client or writer already closed.
     Closed,
+    /// A runtime permission authorizer vetoed a network, DNS, or
+    /// local-filesystem effect before it started. Carries the stable
+    /// `VAEL_PERMISSION_DENIED` code (never a target value).
+    PermissionDenied,
 }
 
 impl S3ErrorCode {
@@ -87,6 +91,7 @@ impl S3ErrorCode {
             Self::InvalidUtf8 => "VAEL_S3_INVALID_UTF8",
             Self::InvalidJson => "VAEL_S3_INVALID_JSON",
             Self::Closed => "VAEL_S3_CLOSED",
+            Self::PermissionDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 }
@@ -242,6 +247,16 @@ impl S3Error {
     #[must_use]
     pub fn invalid_option(message: impl Into<String>) -> Self {
         Self::new(S3ErrorCode::InvalidOption, message)
+    }
+
+    /// Creates a runtime-permission denial for the canonical denied
+    /// permission (`domain:verb`, never a target value).
+    #[must_use]
+    pub fn permission_denied(permission: &str) -> Self {
+        Self::new(
+            S3ErrorCode::PermissionDenied,
+            format!("Permission denied: {permission}"),
+        )
     }
 
     /// Scrubs active credential material from every diagnostic field

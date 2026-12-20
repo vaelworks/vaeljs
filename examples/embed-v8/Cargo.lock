@@ -4666,6 +4666,7 @@ dependencies = [
  "ureq",
  "url",
  "vaeljs-manifest",
+ "webpki-root-certs",
 ]
 
 [[package]]

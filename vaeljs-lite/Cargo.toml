@@ -96,7 +96,7 @@ node-sqlite = ["vaeljs-lite-core/node-sqlite"]
 # Enables `https:`, `gh:`/`github:`, and `jsr:` remote module loading in `vaeljs-lite-core`.
 remote = ["vaeljs-lite-core/remote", "dep:vaeljs-remote"]
 # Enables `npm:`, `package.json`, and `vael.lock` resolution in `vaeljs-lite-core`.
-npm = ["vaeljs-lite-core/npm", "remote", "dep:vaeljs-npm"]
+npm = ["vaeljs-lite-core/npm", "remote", "dep:vaeljs-npm", "dep:url"]
 # Opt-in Tokio async host reactor in `vaeljs-lite-core`. Off by default.
 tokio-reactor = ["vaeljs-lite-core/tokio-reactor"]
 # Opt-in `vael:db` (SQLite) in `vaeljs-lite-core`. Off by default.
@@ -154,6 +154,7 @@ vaeljs-std = { workspace = true, features = ["env", "repl"] }
 # constrain the published requirements of `neotales-exec-script`.
 neotales-exec-script.workspace = true
 neotales-exec.workspace = true
+url = { workspace = true, optional = true }
 neotales-args.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -165,6 +166,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 [dev-dependencies]
 base64.workspace = true
 flate2.workspace = true
+rcgen = "0.14"
+rustls.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 vaeljs-lite-core = { workspace = true, default-features = false, features = ["test-support"] }

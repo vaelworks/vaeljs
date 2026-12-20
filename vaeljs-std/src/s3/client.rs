@@ -8,6 +8,8 @@
 //! transport itself is bounded by the per-request timeout).
 
 use std::io::{self, Read};
+use std::net::IpAddr;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,9 +20,13 @@ use serde_json::{Value, json};
 use ureq::http::StatusCode;
 use zeroize::Zeroizing;
 
-use crate::fetch::FetchCancelToken;
-use crate::fetch::security::SsrfGuardResolver;
+use std::sync::Arc;
+
+use crate::fetch::security::{
+    SsrfGuardResolver, permission_denied_name, permission_denied_name_in_chain,
+};
 use crate::fetch::ureq_transport::CancellableSocketConnector;
+use crate::fetch::{FetchCancelToken, FetchNetAuthorizer};
 use crate::s3::config::{
     AddressingStyle, ChecksumAlgorithm, ChecksumPolicy, DEFAULT_MAX_KEYS, MAX_PART_COUNT,
     MAX_PART_SIZE_BYTES, ResolvedEndpoint, S3Config, address, is_path_style, validate_bucket,
@@ -372,6 +378,13 @@ fn sleep_backoff(errors_retry_after_ms: Option<u64>, attempt: u32) {
 pub struct S3Client {
     config: S3Config,
     endpoint: ResolvedEndpoint,
+    /// Runtime-permission authorizer consulted (by the shared fetch
+    /// SSRF-guard resolver) before DNS and on every resolved concrete
+    /// IP of every S3 HTTP request. `None` preserves the legacy
+    /// SSRF-only flow for direct Rust embedders that install no
+    /// permission engine; engine adapters pass their runtime
+    /// authorizer through the `*_with_authorizer` entrypoints.
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
 }
 
 impl std::fmt::Debug for S3Client {
@@ -390,8 +403,37 @@ impl S3Client {
     ///
     /// Propagates [`S3Config::validate`] failures.
     pub fn new(config: S3Config) -> S3Result<Self> {
+        Self::new_with_authorizer(config, None)
+    }
+
+    /// Validates `config`, resolves the endpoint, and installs the
+    /// runtime-permission authorizer consulted before DNS and on
+    /// every resolved concrete IP of every request this client makes
+    /// (including retries, multipart parts, and stream opens).
+    /// `presign` stays pure signing and never consults it. The
+    /// existing SSRF guard runs independently and is never relaxed
+    /// by the authorizer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`S3Config::validate`] failures.
+    pub fn new_with_authorizer(
+        config: S3Config,
+        authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    ) -> S3Result<Self> {
         let endpoint = config.resolved_endpoint()?;
-        Ok(Self { config, endpoint })
+        Ok(Self {
+            config,
+            endpoint,
+            authorizer,
+        })
+    }
+
+    /// Installs (or clears) the runtime-permission authorizer.
+    #[must_use]
+    pub fn with_authorizer(mut self, authorizer: Option<Arc<dyn FetchNetAuthorizer>>) -> Self {
+        self.authorizer = authorizer;
+        self
     }
 
     /// Returns the underlying configuration (credentials redacted in `Debug`).
@@ -452,7 +494,13 @@ impl S3Client {
         address(&self.endpoint, &self.config, bucket, key)
     }
 
-    fn build_agent(&self, deadline: Instant, cancel: Option<&FetchCancelToken>) -> ureq::Agent {
+    fn build_agent(
+        &self,
+        deadline: Instant,
+        cancel: Option<&FetchCancelToken>,
+        method: &str,
+        peer_ip: Option<Arc<Mutex<Option<IpAddr>>>>,
+    ) -> ureq::Agent {
         #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let tls_config = ureq::tls::TlsConfig::builder()
@@ -479,12 +527,27 @@ impl S3Client {
         use ureq::unversioned::transport::Connector as _;
         let token = cancel.cloned().unwrap_or_default();
         let connector = ()
-            .chain(CancellableSocketConnector::s3(token))
+            .chain(CancellableSocketConnector::s3(token).with_peer_ip_slot(peer_ip))
             .chain(ureq::unversioned::transport::RustlsConnector::default());
+        // Sealed fast path (no authorizer): never allocate the scheme or
+        // method event strings the permission checks would consume.
+        let (scheme, method_name) = if self.authorizer.is_some() {
+            (
+                Some(self.endpoint.url.scheme().to_owned()),
+                Some(method.to_owned()),
+            )
+        } else {
+            (None, None)
+        };
         ureq::Agent::with_parts(
             config,
             connector,
-            SsrfGuardResolver::new(self.config.allow_private_ips, deadline),
+            SsrfGuardResolver::new(self.config.allow_private_ips, deadline).with_authorizer(
+                self.authorizer.clone(),
+                scheme,
+                method_name,
+                0,
+            ),
         )
     }
 
@@ -589,6 +652,22 @@ impl S3Client {
         body: Option<&[u8]>,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<OpenResponse> {
+        self.execute_open_with_peer_slot(method, target, query, extra_headers, body, cancel, None)
+    }
+
+    /// [`Self::execute_open`] with an optional slot receiving the
+    /// connected peer IP (stream opens use it for per-chunk rechecks).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_open_with_peer_slot(
+        &self,
+        method: &str,
+        target: &crate::s3::config::AddressedTarget,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        cancel: Option<&FetchCancelToken>,
+        peer_ip: Option<Arc<Mutex<Option<IpAddr>>>>,
+    ) -> S3Result<OpenResponse> {
         for (name, value) in extra_headers {
             validate_header_name(name)?;
             validate_header_value(value)?;
@@ -599,7 +678,7 @@ impl S3Client {
         }
         let deadline = Instant::now() + self.config.timeout;
         check_cancelled(cancel)?;
-        let agent = self.build_agent(deadline, cancel);
+        let agent = self.build_agent(deadline, cancel, method, peer_ip);
         let body_bytes: &[u8] = body.unwrap_or(&[]);
         let has_checksum_header = extra_headers
             .iter()
@@ -1229,7 +1308,21 @@ impl S3Client {
             query.push(("versionId".to_owned(), v.clone()));
         }
         check_cancelled(Some(&cancel))?;
-        let open = self.execute_open("GET", &target, &query, &headers, None, Some(&cancel))?;
+        // Checked mode only: capture the connected peer IP for the
+        // per-chunk recheck. Fast path installs no slot (no allocation).
+        let peer_slot = self
+            .authorizer
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(None::<IpAddr>)));
+        let open = self.execute_open_with_peer_slot(
+            "GET",
+            &target,
+            &query,
+            &headers,
+            None,
+            Some(&cancel),
+            peer_slot.clone(),
+        )?;
         if !(200..=299).contains(&open.status) {
             let mut raw = RawResponse {
                 status: open.status,
@@ -1259,9 +1352,38 @@ impl S3Client {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case("x-amz-version-id"))
             .map(|(_, v)| v.clone());
+        // Checked mode only: parse the target URL exactly once and only
+        // then allocate the recheck host/scheme strings. The sealed
+        // fast path keeps empty placeholders and never parses.
+        let (host, port, scheme) = if self.authorizer.is_some() {
+            let parsed = target.url.parse::<url::Url>().ok();
+            let host = parsed
+                .as_ref()
+                .and_then(|u| u.host_str())
+                .map(|h| strip_ipv6_brackets(h).to_owned())
+                .unwrap_or_else(|| {
+                    strip_ipv6_brackets(self.endpoint.url.host_str().unwrap_or_default()).to_owned()
+                });
+            let port = parsed
+                .as_ref()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or_else(|| self.endpoint.url.port_or_known_default().unwrap_or(443));
+            (host, port, self.endpoint.url.scheme().to_owned())
+        } else {
+            (String::new(), 0, String::new())
+        };
+        let peer_ip = peer_slot
+            .as_ref()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|guard| *guard);
         Ok(S3GetStream {
             reader: std::sync::Mutex::new(open.reader),
             cancel,
+            authorizer: self.authorizer.clone(),
+            host,
+            port,
+            scheme,
+            peer_ip,
             etag,
             content_type,
             version_id,
@@ -1356,6 +1478,7 @@ impl S3Client {
         S3Writer {
             client: ClientRef {
                 config: self.config.clone(),
+                authorizer: self.authorizer.clone(),
             },
             bucket: bucket.to_owned(),
             key: key.to_owned(),
@@ -1737,7 +1860,7 @@ impl S3Client {
         let mut config = self.config.clone();
         config.timeout = Duration::from_secs(10);
         config.retry = 0;
-        let client = S3Client::new(config)?;
+        let client = S3Client::new_with_authorizer(config, self.authorizer.clone())?;
         client.abort_multipart_payer(bucket, key, upload_id, request_payer, None)
     }
 
@@ -2389,11 +2512,34 @@ pub struct GetBytesResult {
 /// Maximum bytes allocated by one native [`S3GetStream::read_chunk`].
 pub const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
 
+/// Strips the surrounding `[...]` brackets `Url::host_str` keeps on
+/// IPv6 literals so the bare address parses as an [`IpAddr`] and never
+/// triggers a spurious `net:dns` check.
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// A live S3 object download: one bounded socket read per
 /// [`Self::read_chunk`], closable immediately on cancel.
 pub struct S3GetStream {
     reader: std::sync::Mutex<Option<Box<dyn Read + Send>>>,
     cancel: FetchCancelToken,
+    /// Runtime-permission authorizer re-consulted before every
+    /// chunk read, so a `revokeSync` stops delivery of further
+    /// bytes. `None` for direct embedders without an engine.
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    /// Logical endpoint host for stream rechecks.
+    host: String,
+    /// Logical endpoint port for stream rechecks.
+    port: u16,
+    /// Logical endpoint scheme (`http`/`https`) for stream rechecks.
+    scheme: String,
+    /// Connected peer IP captured at stream open, passed to every
+    /// per-chunk `net:connect` recheck so IP/CIDR-scoped revocations
+    /// match. `None` on the sealed fast path.
+    peer_ip: Option<IpAddr>,
     /// `ETag` response header.
     pub etag: String,
     /// `Content-Type` response header.
@@ -2414,6 +2560,32 @@ impl S3GetStream {
         // Cap the native allocation regardless of the requested size.
         let max_bytes = max_bytes.clamp(1, MAX_STREAM_READ_BYTES);
         check_cancelled(Some(&self.cancel))?;
+        // Each chunk delivery is a fresh use of the connected
+        // endpoint: re-consult the runtime authorizer so a revoke
+        // landing after open stops further bytes (spec §5.2.6).
+        if let Some(authorizer) = &self.authorizer {
+            // Bracketed IPv6 literals (`[::1]` from `Url::host_str`) are
+            // IP literals, never DNS names: strip brackets before the
+            // literal test so only `net:connect` is consulted for them.
+            let host = strip_ipv6_brackets(&self.host);
+            if host.parse::<IpAddr>().is_err() && !host.is_empty() {
+                authorizer
+                    .authorize_dns(host, None)
+                    .map_err(|permission| S3Error::permission_denied(&permission))?;
+            }
+            if !host.is_empty() {
+                authorizer
+                    .authorize_connect(
+                        Some(host),
+                        self.port,
+                        self.peer_ip,
+                        Some(self.scheme.as_str()),
+                        Some("GET"),
+                        0,
+                    )
+                    .map_err(|permission| S3Error::permission_denied(&permission))?;
+            }
+        }
         let mut guard = self
             .reader
             .lock()
@@ -2481,6 +2653,7 @@ impl S3GetStream {
 #[derive(Clone)]
 struct ClientRef {
     config: S3Config,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
 }
 
 /// Stateful streaming multipart writer core (bounded buffering: at most one
@@ -2500,7 +2673,7 @@ pub struct S3Writer {
 
 impl S3Writer {
     fn client(&self) -> S3Result<S3Client> {
-        S3Client::new(self.client.config.clone())
+        S3Client::new_with_authorizer(self.client.config.clone(), self.client.authorizer.clone())
     }
 
     /// Object key.
@@ -2862,6 +3035,17 @@ fn read_bounded_cancellable(
 }
 
 fn map_ureq_error(err: ureq::Error) -> S3Error {
+    // A runtime-permission veto travels as a typed payload inside the
+    // resolver's io error; surface the canonical denied permission
+    // (never a target value) ahead of the SSRF classification.
+    if let ureq::Error::Io(io_err) = &err
+        && let Some(permission) = permission_denied_name(io_err)
+    {
+        return S3Error::permission_denied(&permission);
+    }
+    if let Some(permission) = permission_denied_name_in_chain(&err) {
+        return S3Error::permission_denied(&permission);
+    }
     match err {
         ureq::Error::Timeout(_) => S3Error::new(S3ErrorCode::Timeout, "request timed out"),
         ureq::Error::HostNotFound => S3Error::new(S3ErrorCode::DnsTimeout, "DNS resolution failed"),
@@ -2950,6 +3134,20 @@ fn get_options_from(args: &Value) -> GetOptions {
 /// Propagates validation failures as `VAEL_S3_INVALID_OPTION` etc.
 #[allow(clippy::field_reassign_with_default)]
 pub fn client_from_json(config: &Value) -> S3Result<S3Client> {
+    client_from_json_with_authorizer(config, None)
+}
+
+/// Like [`client_from_json`] with a runtime-permission authorizer
+/// installed on the constructed client.
+///
+/// # Errors
+///
+/// Propagates validation failures as `VAEL_S3_INVALID_OPTION` etc.
+#[allow(clippy::field_reassign_with_default)]
+pub fn client_from_json_with_authorizer(
+    config: &Value,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> S3Result<S3Client> {
     let mut cfg = S3Config::default();
     cfg.bucket = get_str(config, "bucket").map(ToOwned::to_owned);
     cfg.endpoint = get_str(config, "endpoint").map(ToOwned::to_owned);
@@ -3007,7 +3205,7 @@ pub fn client_from_json(config: &Value) -> S3Result<S3Client> {
     if let Some(v) = get_u64(config, "retry") {
         cfg.retry = u32::try_from(v).unwrap_or(u32::MAX);
     }
-    S3Client::new(cfg)
+    S3Client::new_with_authorizer(cfg, authorizer)
 }
 
 fn error_json(err: &S3Error) -> Value {
@@ -3058,7 +3256,24 @@ pub fn open_stream_from_json(
     args: &Value,
     cancel: FetchCancelToken,
 ) -> S3Result<S3GetStream> {
-    let client = client_from_json(config)?;
+    open_stream_from_json_with_authorizer(config, args, cancel, None)
+}
+
+/// Like [`open_stream_from_json`] with a runtime-permission
+/// authorizer installed on the client (and retained by the returned
+/// stream for per-chunk rechecks).
+///
+/// # Errors
+///
+/// Propagates validation and transport errors from
+/// [`S3Client::open_get_stream`].
+pub fn open_stream_from_json_with_authorizer(
+    config: &Value,
+    args: &Value,
+    cancel: FetchCancelToken,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> S3Result<S3GetStream> {
+    let client = client_from_json_with_authorizer(config, authorizer)?;
     let bucket = get_str(args, "bucket").map(ToOwned::to_owned);
     let key = get_str(args, "key")
         .ok_or_else(|| invalid("key is required"))?
@@ -3100,7 +3315,22 @@ pub fn dispatch_s3_json_with_cancel(
     args: &Value,
     cancel: Option<&FetchCancelToken>,
 ) -> Value {
-    match dispatch_inner(op, config, args, cancel) {
+    dispatch_s3_json_with_cancel_and_authorizer(op, config, args, cancel, None)
+}
+
+/// Like [`dispatch_s3_json_with_cancel`] with a runtime-permission
+/// authorizer installed on the client: every network operation
+/// (including retries and multipart parts) authorizes DNS and
+/// connect on the final endpoint before dialing. `presign` remains
+/// pure signing of provided data and never consults it.
+pub fn dispatch_s3_json_with_cancel_and_authorizer(
+    op: &str,
+    config: &Value,
+    args: &Value,
+    cancel: Option<&FetchCancelToken>,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Value {
+    match dispatch_inner(op, config, args, cancel, authorizer) {
         Ok(value) => ok_json(value),
         Err(err) => error_json(&err),
     }
@@ -3112,8 +3342,9 @@ fn dispatch_inner(
     config: &Value,
     args: &Value,
     cancel: Option<&FetchCancelToken>,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
 ) -> S3Result<Value> {
-    let client = client_from_json(config)?;
+    let client = client_from_json_with_authorizer(config, authorizer)?;
     let bucket_arg = get_str(args, "bucket").map(ToOwned::to_owned);
     let key_arg = get_str(args, "key").map(ToOwned::to_owned);
     let bucket = bucket_arg.clone().or_else(|| {
@@ -3475,7 +3706,7 @@ mod tests {
             ..S3Config::default()
         };
         let client = S3Client::new(cfg).unwrap();
-        let agent = client.build_agent(Instant::now() + Duration::from_secs(5), None);
+        let agent = client.build_agent(Instant::now() + Duration::from_secs(5), None, "GET", None);
         let config = agent.config();
         assert_eq!(config.timeouts().connect, Some(Duration::from_millis(1234)));
         assert_eq!(

@@ -52,9 +52,12 @@ pub(crate) struct OtelState {
 }
 
 impl OtelState {
-    pub(crate) fn new(allowed: bool) -> Self {
+    pub(crate) fn new(
+        allowed: bool,
+        authorizer: Option<std::sync::Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>>,
+    ) -> Self {
         Self {
-            table: ExporterTable::new(),
+            table: ExporterTable::with_authorizer(authorizer),
             tickets: HashMap::new(),
             next_ticket: 1,
             allowed,
@@ -250,6 +253,34 @@ fn snapshot_env(state: &OpState) -> HashMap<String, String> {
     out
 }
 
+/// Checked-mode `sys:control@resource:telemetry` gate for OTLP
+/// install/configure effects: fast path skips, missing permission
+/// state fails closed. Returns the full error outcome on denial.
+fn check_telemetry(state: &OpState, action: &'static str) -> Result<(), String> {
+    let denied = |verb: &str| {
+        err_outcome(&OtelError::new(
+            ErrorCode::PermissionDenied,
+            match verb {
+                "sys:control" => "Permission denied: sys:control",
+                _ => "Permission denied",
+            },
+        ))
+    };
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(()),
+        Some(perm) => crate::perm_state::check_sys(
+            &perm.engine,
+            vaeljs_module_policy::permissions::SysVerb::Control,
+            "telemetry",
+            action,
+            "vael:otel",
+            action,
+        )
+        .map_err(|denied_err| denied(denied_err.verb.name())),
+        None => Err(denied("sys:control")),
+    }
+}
+
 #[op2]
 #[string]
 pub fn op_vael_otel_prepare(state: Rc<RefCell<OpState>>, #[string] options_json: String) -> String {
@@ -262,6 +293,9 @@ pub fn op_vael_otel_prepare(state: Rc<RefCell<OpState>>, #[string] options_json:
             return err_code(ErrorCode::Config, "telemetry provider is locked")
                 .replace("VAEL_OTEL_CONFIG", "VAEL_TELEMETRY_PROVIDER_LOCKED");
         }
+    }
+    if let Err(outcome) = check_telemetry(&state.borrow(), "prepare") {
+        return outcome;
     }
     let env = snapshot_env(&state.borrow());
     let mut borrowed = state.borrow_mut();
@@ -286,6 +320,9 @@ pub fn op_vael_otel_prepare(state: Rc<RefCell<OpState>>, #[string] options_json:
 #[op2]
 #[string]
 pub fn op_vael_otel_activate(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> String {
+    if let Err(outcome) = check_telemetry(&state.borrow(), "activate") {
+        return outcome;
+    }
     let mut borrowed = state.borrow_mut();
     let Some(otel) = borrowed.try_borrow_mut::<OtelState>() else {
         return err_code(ErrorCode::Internal, "OTLP state is unavailable");

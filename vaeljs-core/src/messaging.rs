@@ -124,10 +124,21 @@ enum BindingFailure {
     Core { code: String, message: String },
 }
 
+/// Canonical JS error code for one messaging failure: runtime
+/// permission vetoes always surface `VAEL_PERMISSION_DENIED`
+/// (spec §5.5), never a protocol-prefixed variant.
+fn messaging_error_code(prefix: &str, err: &MessagingError) -> String {
+    if err.kind() == vaeljs_messaging_core::MessagingErrorKind::PermissionDenied {
+        "VAEL_PERMISSION_DENIED".to_owned()
+    } else {
+        format!("{prefix}_{}", err.kind().as_suffix())
+    }
+}
+
 impl BindingFailure {
     fn from_core(prefix: &str, err: MessagingError) -> Self {
         Self::Core {
-            code: format!("{prefix}_{}", err.kind().as_suffix()),
+            code: messaging_error_code(prefix, &err),
             message: err.to_string(),
         }
     }
@@ -1655,7 +1666,7 @@ mod redis_ops {
         if let Some(sym) = super::redis_error_symbol(scope) {
             obj.create_data_property(scope, sym.into(), v8::Boolean::new(scope, true).into());
         }
-        let code_str = format!("VAEL_REDIS_{}", err.kind().as_suffix());
+        let code_str = messaging_error_code("VAEL_REDIS", &err);
         if let Some(c) = v8::String::new(scope, &code_str) {
             set(scope, obj, "code", c.into());
         }
@@ -1878,7 +1889,7 @@ mod redis_ops {
                             "index",
                             v8::Number::new(scope, idx as f64).into(),
                         );
-                        let code_str = format!("VAEL_REDIS_{}", err.kind().as_suffix());
+                        let code_str = messaging_error_code("VAEL_REDIS", &err);
                         if let Some(c) = v8::String::new(scope, &code_str) {
                             set(scope, eo, "code", c.into());
                         }
@@ -1967,7 +1978,11 @@ mod redis_ops {
                 "maximum open Redis clients per isolate reached",
             ));
         }
-        match RedisClient::connect(cfg).await {
+        let authorizer = {
+            let borrowed = state.borrow();
+            crate::perm_state::messaging_authorizer_from_state(&borrowed, "vael:redis")
+        };
+        match RedisClient::connect_with_authorizer(cfg, authorizer).await {
             Ok(client) => {
                 let rid = state
                     .borrow_mut()
@@ -3756,7 +3771,7 @@ mod nats_ops {
                     match opt {
                         Some(e) => {
                             let eo = response(scope);
-                            let code_str = format!("VAEL_NATS_{}", e.kind().as_suffix());
+                            let code_str = messaging_error_code("VAEL_NATS", &e);
                             if let Some(c) = v8::String::new(scope, &code_str) {
                                 set(scope, eo, "code", c.into());
                             }
@@ -3808,7 +3823,11 @@ mod nats_ops {
                 "maximum open NATS connections per isolate reached",
             ));
         }
-        match NatsClient::connect(cfg).await {
+        let authorizer = {
+            let borrowed = state.borrow();
+            crate::perm_state::messaging_authorizer_from_state(&borrowed, "vael:nats")
+        };
+        match NatsClient::connect_with_authorizer(cfg, authorizer).await {
             Ok(client) => {
                 let rid = state
                     .borrow_mut()
@@ -6383,7 +6402,11 @@ mod amqp_ops {
                 "maximum open AMQP connections per isolate reached",
             ));
         }
-        match AmqpConnection::connect(cfg).await {
+        let authorizer = {
+            let borrowed = state.borrow();
+            crate::perm_state::messaging_authorizer_from_state(&borrowed, "vael:amqp")
+        };
+        match AmqpConnection::connect_with_authorizer(cfg, authorizer).await {
             Ok(conn) => {
                 let rid = state
                     .borrow_mut()

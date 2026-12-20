@@ -49,9 +49,11 @@ pub(crate) struct OtelState {
 }
 
 impl OtelState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        authorizer: Option<std::sync::Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>>,
+    ) -> Self {
         Self {
-            table: ExporterTable::new(),
+            table: ExporterTable::with_authorizer(authorizer),
             tickets: HashMap::new(),
             next_ticket: 1,
         }
@@ -292,6 +294,33 @@ fn snapshot_env(state: &super::vael::VaelState) -> HashMap<String, String> {
     out
 }
 
+/// Checked-mode `sys:control@resource:telemetry` gate: `Some`
+/// outcome on denial, `None` when permitted (fast path skips).
+fn check_telemetry(state: &super::vael::VaelState, action: &'static str) -> Option<String> {
+    if state.permission_fast_path {
+        return None;
+    }
+    let snap = crate::perm_state::PermSnapshot {
+        engine: std::sync::Arc::clone(&state.permissions),
+        cwd: state.permission_cwd.clone(),
+        fast_path: false,
+    };
+    match crate::perm_state::check_sys_snapshot(
+        &snap,
+        vaeljs_module_policy::permissions::SysVerb::Control,
+        "telemetry",
+        action,
+        "vael:otel",
+        action,
+    ) {
+        Ok(()) => None,
+        Err(_) => Some(err_outcome(&OtelError::new(
+            ErrorCode::PermissionDenied,
+            "Permission denied: sys:control",
+        ))),
+    }
+}
+
 fn host_prepare<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
     if !args_count(&args.0, 1) {
         return Err(Exception::throw_type(&ctx, "prepare takes one argument"));
@@ -322,7 +351,7 @@ fn host_prepare<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
                 "host workers are disabled",
             ));
         }
-        None
+        check_telemetry(state, "prepare")
     })?;
     if let Some(outcome) = precheck {
         return string_value(&ctx, &outcome);
@@ -355,6 +384,9 @@ fn host_activate<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
                 ErrorCode::Policy,
                 "OTLP export is disabled by host builtin policy",
             );
+        }
+        if let Some(outcome) = check_telemetry(state, "activate") {
+            return outcome;
         }
         let mut otel = state.otel_state.borrow_mut();
         match otel.as_mut() {

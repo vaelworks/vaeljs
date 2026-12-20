@@ -88,6 +88,68 @@ use vaeljs_remote::validate_url;
 
 pub(crate) use vaeljs_module_policy::{ModuleFormat, module_format};
 
+/// Typed remote-import permission denial surfaced to guest JS with
+/// the canonical `VAEL_PERMISSION_DENIED` code (never a target
+/// value beyond the denied `domain:verb` in the message).
+#[derive(Debug, thiserror::Error, deno_error::JsError)]
+#[class(generic)]
+#[property("code" = "VAEL_PERMISSION_DENIED")]
+#[error("{0}")]
+struct RemotePermissionDeniedError(String);
+
+/// Converts a [`vaeljs_remote::RemoteError`] from a remote fetch
+/// into the loader's JS error. Permission denials keep their
+/// typed `VAEL_PERMISSION_DENIED` code; everything else stays a
+/// generic `cannot load <display>: <reason>` message.
+fn remote_fetch_js_error(display: &str, error: vaeljs_remote::RemoteError) -> JsErrorBox {
+    match error {
+        vaeljs_remote::RemoteError::PermissionDenied { permission } => {
+            JsErrorBox::from_err(RemotePermissionDeniedError(format!(
+                "cannot load {display}: Permission denied: {permission}"
+            )))
+        }
+        reason => JsErrorBox::generic(format!("cannot load {display}: {reason}")),
+    }
+}
+
+/// Quotes `text` as a double-quoted JavaScript string literal.
+fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if ch.is_control() => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Synthetic module source that throws the typed permission denial
+/// during evaluation. A loader `Err` created off the JS stack is
+/// rebuilt by deno_core's dynamic-import rejection path with its
+/// code stamped `ERR_MODULE_NOT_FOUND`, discarding host codes;
+/// an error created by module code during evaluation carries JS
+/// call-site frames, so its `VAEL_PERMISSION_DENIED` code reaches
+/// the importer's `catch` intact.
+fn remote_denied_throw_source(display: &str, permission: &str) -> String {
+    let message = format!("cannot load {display}: Permission denied: {permission}");
+    format!(
+        "throw Object.assign(new Error({}), {{ code: \"VAEL_PERMISSION_DENIED\" }});\n",
+        js_string_literal(&message)
+    )
+}
+
 /// Returns why a requested module type is unsupported, or `None` when it is
 /// absent or one of `json`, `text`, or `bytes`.
 ///
@@ -1802,10 +1864,21 @@ impl FileModuleLoader {
         }
         let fetched = match remote.fetch(module_specifier) {
             Ok(fetched) => fetched,
+            Err(vaeljs_remote::RemoteError::PermissionDenied { permission }) => {
+                // See `remote_denied_throw_source`: a synthetic
+                // throwing module preserves the typed denial code
+                // through deno_core's dynamic-import rejection.
+                let source = remote_denied_throw_source(&display, &permission);
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new_with_redirect(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(source.into()),
+                    module_specifier,
+                    module_specifier,
+                    None,
+                )));
+            }
             Err(reason) => {
-                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
-                    "cannot load {display}: {reason}"
-                ))));
+                return ModuleLoadResponse::Sync(Err(remote_fetch_js_error(&display, reason)));
             }
         };
         if let Err(reason) = crate::import_with::refuse_untyped_json(
@@ -1888,9 +1961,7 @@ impl FileModuleLoader {
         let fetched = match remote.fetch(module_specifier) {
             Ok(fetched) => fetched,
             Err(reason) => {
-                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
-                    "cannot load {display}: {reason}"
-                ))));
+                return ModuleLoadResponse::Sync(Err(remote_fetch_js_error(&display, reason)));
             }
         };
         if let Err(reason) = self.observe_final_url(module_specifier, &fetched.final_url) {

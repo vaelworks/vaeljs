@@ -102,8 +102,9 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
+use std::net::IpAddr;
 #[cfg(any(feature = "network", test))]
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -256,6 +257,13 @@ pub enum RemoteError {
         limit: usize,
         budget_label: &'static str,
     },
+
+    /// A runtime permission authorizer installed by the calling
+    /// guest runtime vetoed the DNS or connect effect for this
+    /// fetch before any request was made. Carries only the
+    /// canonical denied permission (`domain:verb`).
+    #[error("Permission denied: {permission}")]
+    PermissionDenied { permission: String },
 }
 
 /// Limits and cache settings for remote module fetches.
@@ -267,7 +275,7 @@ pub enum RemoteError {
 /// resource bounds, not permissions:
 /// enabling remote loading is the permission decision. There is no aggregate
 /// wall-clock deadline; each module fetch has its own.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RemoteOptions {
     timeout: Duration,
     max_module_bytes: usize,
@@ -277,6 +285,35 @@ pub struct RemoteOptions {
     max_redirects: u32,
     cache_dir: Option<PathBuf>,
     allow_private_ips: bool,
+    /// Normalized origins (e.g. `https://127.0.0.1:12345`) whose
+    /// loopback resolutions are permitted even when
+    /// `allow_private_ips` is false. Empty by default; see
+    /// [`Self::with_allowed_loopback_origin`].
+    allowed_loopback_origins: Vec<String>,
+    /// Extra TLS trust anchors (DER certificates) added to the
+    /// bundled WebPKI roots, for operator-configured private
+    /// registries (e.g. an npm `.npmrc` `cafile`). Empty by default.
+    ca_cert_ders: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for RemoteOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteOptions")
+            .field("timeout", &self.timeout)
+            .field("max_module_bytes", &self.max_module_bytes)
+            .field("max_total_bytes", &self.max_total_bytes)
+            .field("max_remote_modules", &self.max_remote_modules)
+            .field("max_requests", &self.max_requests)
+            .field("max_redirects", &self.max_redirects)
+            .field("cache_dir", &self.cache_dir)
+            .field("allow_private_ips", &self.allow_private_ips)
+            .field("allowed_loopback_origins", &self.allowed_loopback_origins)
+            .field(
+                "ca_cert_ders",
+                &format!("{} cert(s)", self.ca_cert_ders.len()),
+            )
+            .finish()
+    }
 }
 
 impl Default for RemoteOptions {
@@ -290,8 +327,103 @@ impl Default for RemoteOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             cache_dir: default_cache_dir(),
             allow_private_ips: false,
+            allowed_loopback_origins: Vec::new(),
+            ca_cert_ders: Vec::new(),
         }
     }
+}
+
+/// Maximum number of certificates accepted from one PEM bundle.
+const MAX_PEM_CERTIFICATES: usize = 64;
+
+/// Decodes every `CERTIFICATE` block in a PEM bundle into DER
+/// bytes. Non-certificate blocks are ignored; malformed base64 in
+/// a certificate block is an error. A bundle with zero certificates
+/// or more than `MAX_PEM_CERTIFICATES` certificates is an error
+/// (fail closed).
+pub fn pem_certificates(pem: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let text = std::str::from_utf8(pem).map_err(|_| "CA bundle is not valid UTF-8".to_owned())?;
+    let mut certs = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
+        let Some(end) = after.find("-----END CERTIFICATE-----") else {
+            return Err("unterminated PEM certificate block".to_owned());
+        };
+        let body: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        certs.push(base64_decode(&body)?);
+        if certs.len() > MAX_PEM_CERTIFICATES {
+            return Err(format!(
+                "CA bundle contains more than {MAX_PEM_CERTIFICATES} certificates"
+            ));
+        }
+        rest = &after[end + "-----END CERTIFICATE-----".len()..];
+    }
+    if certs.is_empty() {
+        return Err("CA bundle contains no certificates".to_owned());
+    }
+    Ok(certs)
+}
+
+/// Minimal standard-alphabet base64 decoder for PEM bodies.
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    fn value(byte: u8) -> Result<u32, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 in PEM certificate".to_owned()),
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 3);
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = &bytes[index..];
+        let take = chunk.len().min(4);
+        if take < 4 {
+            // Tolerate missing padding only for a final short group
+            // of 2-3 chars; anything else is malformed.
+            if take < 2 {
+                return Err("invalid base64 length in PEM certificate".to_owned());
+            }
+            let mut acc: u32 = 0;
+            for &byte in chunk {
+                acc = (acc << 6) | value(byte)?;
+            }
+            acc <<= (4 - take) * 6;
+            let nbytes = take - 1;
+            for i in 0..nbytes {
+                let shift = 16 - 8 * i;
+                out.push(((acc >> shift) & 0xff) as u8);
+            }
+            break;
+        }
+        let mut pad = 0usize;
+        if chunk[3] == b'=' {
+            pad += 1;
+            if chunk[2] == b'=' {
+                pad += 1;
+            }
+        }
+        let acc: u32 = (value(chunk[0])? << 18)
+            | (value(chunk[1])? << 12)
+            | if pad >= 2 { 0 } else { value(chunk[2])? << 6 }
+            | if pad >= 1 { 0 } else { value(chunk[3])? };
+        let triple = [
+            ((acc >> 16) & 0xff) as u8,
+            ((acc >> 8) & 0xff) as u8,
+            (acc & 0xff) as u8,
+        ];
+        out.extend_from_slice(&triple[..3 - pad]);
+        index += 4;
+    }
+    Ok(out)
 }
 
 impl RemoteOptions {
@@ -442,10 +574,94 @@ impl RemoteOptions {
         self
     }
 
+    /// Allows loopback IPs for one specific origin, even when
+    /// `allow_private_ips` is false (the default).
+    ///
+    /// `origin` is normalized to its URL origin serialization
+    /// (e.g. `https://127.0.0.1:12345`, `https://localhost:12345`,
+    /// or `https://[::1]:12345`; a bare `host:port` is treated as
+    /// HTTPS). The exception applies only when BOTH the request
+    /// URL's normalized origin matches an allowed origin AND the
+    /// resolved `IpAddr` is strictly loopback (`IpAddr::is_loopback`):
+    /// RFC1918, link-local/metadata (`169.254.0.0/16`), unspecified
+    /// (`0.0.0.0`/`::`), and every other non-public range stay
+    /// blocked. The check runs on the initial request and on every
+    /// redirect hop, so a redirect to a non-matching origin or to a
+    /// non-loopback address is still refused. Prefer this over
+    /// [`Self::with_allow_private_ips`] for a single trusted local
+    /// registry. May be called repeatedly to allow several origins.
+    pub fn with_allowed_loopback_origin(mut self, origin: impl Into<String>) -> Self {
+        let normalized = normalize_loopback_origin(&origin.into());
+        if !self.allowed_loopback_origins.contains(&normalized) {
+            self.allowed_loopback_origins.push(normalized);
+        }
+        self
+    }
+
+    /// Returns the normalized loopback origins configured with
+    /// [`Self::with_allowed_loopback_origin`].
+    pub fn allowed_loopback_origins(&self) -> &[String] {
+        &self.allowed_loopback_origins
+    }
+
+    /// Adds extra TLS trust anchors (DER certificates) on top of
+    /// the bundled WebPKI roots — for operator-configured private
+    /// registries whose CA is not public. Guest runtimes never set
+    /// this; host CLI package management wires it from the npm
+    /// `.npmrc` `cafile` setting.
+    pub fn with_ca_cert_ders(mut self, ders: Vec<Vec<u8>>) -> Self {
+        self.ca_cert_ders = ders;
+        self
+    }
+
+    /// Returns the extra TLS trust anchors configured with
+    /// [`Self::with_ca_cert_ders`].
+    pub fn ca_cert_ders(&self) -> &[Vec<u8>] {
+        &self.ca_cert_ders
+    }
+
     /// Returns whether connections to private/loopback IP addresses are allowed.
     pub fn allow_private_ips(&self) -> bool {
         self.allow_private_ips
     }
+}
+
+/// Normalizes an allowed-loopback origin to its URL origin
+/// serialization (`scheme://host[:port]`, default port omitted).
+/// A value without a scheme is retried as HTTPS. Unparseable values
+/// are kept trimmed so they simply never match a request origin
+/// (fail closed).
+fn normalize_loopback_origin(origin: &str) -> String {
+    let trimmed = origin.trim();
+    if let Ok(url) = Url::parse(trimmed) {
+        return url.origin().ascii_serialization();
+    }
+    if !trimmed.contains("://")
+        && let Ok(url) = Url::parse(&format!("https://{trimmed}"))
+    {
+        return url.origin().ascii_serialization();
+    }
+    trimmed.trim_end_matches('/').to_owned()
+}
+
+/// Whether `ip` may be contacted for `origin`. Public IPs always
+/// pass; a disallowed (private/loopback/link-local/metadata/
+/// unspecified/…) IP passes only when it is strictly loopback AND
+/// `origin` exactly matches an allowed loopback origin. The blanket
+/// `allow_private_ips` opt-in passes everything.
+#[cfg(any(feature = "network", test))]
+fn ip_allowed_for_origin(
+    ip: IpAddr,
+    origin: &str,
+    allow_private_ips: bool,
+    allowed_loopback_origins: &[String],
+) -> bool {
+    allow_private_ips
+        || !is_disallowed_ip(ip)
+        || (ip.is_loopback()
+            && allowed_loopback_origins
+                .iter()
+                .any(|allowed| allowed == origin))
 }
 
 /// Returns the default cache directory for this user profile.
@@ -765,12 +981,65 @@ impl Drop for Admission<'_> {
 /// Remote module URLs that may appear in generated engine diagnostics.
 pub type Redactions = Arc<Mutex<BTreeSet<String>>>;
 
+/// Runtime-permission authorizer consulted before every live
+/// network request this client makes (initial fetches, redirect
+/// hops, registry lookups, and GitHub archive resolution all funnel
+/// through the same fetch path).
+///
+/// Engine bindings install an implementation backed by the guest
+/// runtime's permission engine whenever that runtime is checked
+/// (not on the sealed unrestricted fast path). Returning
+/// `Err(permission)` denies the request with
+/// [`RemoteError::PermissionDenied`] before the transport is
+/// contacted; `permission` is the canonical `domain:verb` name and
+/// must never carry target values. Every request hop is
+/// authorized once for its logical URL before any cache lookup,
+/// and the disk cache is disabled entirely while an authorizer is
+/// installed, so checked-mode imports never serve unmediated
+/// cached bytes. The production `ureq` resolver additionally
+/// checks `net:dns` and consults the same authorizer on every
+/// resolved concrete IP before dialing, on top of the existing
+/// SSRF filter. Host CLI
+/// package management (`vjs add`/`install`) constructs clients
+/// without an authorizer and is therefore never affected by guest
+/// runtime `net` permissions.
+pub trait RemoteNetAuthorizer: Send + Sync {
+    /// Authorizes one DNS question for `host` before resolution.
+    /// Literal-IP hosts never reach this hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_dns(&self, host: &str) -> Result<(), String>;
+
+    /// Authorizes one connect endpoint. Called with the logical
+    /// `host` and `ip == None` before the request, and (by the
+    /// production resolver) again per resolved candidate with
+    /// `ip == Some(...)` before dialing. `scheme` is the lowercase
+    /// URL scheme (`"https"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<IpAddr>,
+        scheme: Option<&str>,
+    ) -> Result<(), String>;
+}
+
 /// A configured remote module client.
 #[derive(Clone)]
 pub struct RemoteClient {
     options: RemoteOptions,
     npm_defaults: bool,
     transport: Arc<dyn RemoteTransport>,
+    /// Runtime-permission authorizer consulted before every live
+    /// network request; `None` for host CLI package management and
+    /// other trusted host operations.
+    authorizer: Option<Arc<dyn RemoteNetAuthorizer>>,
     cache: Option<Arc<Cache>>,
     budget: Arc<RemoteBudget>,
     /// Distinct requested URLs that have consumed a module slot, including
@@ -785,19 +1054,41 @@ impl RemoteClient {
     /// Creates a client using the rustls-backed HTTPS transport.
     #[cfg(feature = "network")]
     pub fn new(options: RemoteOptions) -> Self {
+        Self::new_with_authorizer(options, None)
+    }
+
+    /// Creates a client using the rustls-backed HTTPS transport
+    /// with a runtime-permission authorizer consulted before every
+    /// live request and (by the SSRF-guard resolver) on every
+    /// resolved IP before dialing. Guest runtimes in checked mode
+    /// use this; host CLI package management uses [`Self::new`]
+    /// and is never permission-gated.
+    #[cfg(feature = "network")]
+    pub fn new_with_authorizer(
+        options: RemoteOptions,
+        authorizer: Option<Arc<dyn RemoteNetAuthorizer>>,
+    ) -> Self {
         let cache = options
             .cache_dir
             .as_ref()
             .map(|dir| Arc::new(Cache::new(dir.clone())));
         let allow_private_ips = options.allow_private_ips;
+        let allowed_loopback_origins = options.allowed_loopback_origins.clone();
         let dns_timeout = options.timeout.min(DEFAULT_DNS_TIMEOUT);
+        let ca_cert_ders = options.ca_cert_ders.clone();
         Self {
             options,
             npm_defaults: false,
-            transport: Arc::new(UreqTransport::new_with_dns_timeout(
-                allow_private_ips,
-                dns_timeout,
-            )),
+            transport: Arc::new(
+                UreqTransport::new_with_dns_timeout_and_authorizer_and_roots(
+                    allow_private_ips,
+                    dns_timeout,
+                    authorizer.clone(),
+                    &ca_cert_ders,
+                    &allowed_loopback_origins,
+                ),
+            ),
+            authorizer,
             cache,
             budget: Arc::new(RemoteBudget::default()),
             attempted: Arc::new(Mutex::new(BTreeSet::new())),
@@ -820,12 +1111,27 @@ impl RemoteClient {
             options,
             npm_defaults: false,
             transport,
+            authorizer: None,
             cache,
             budget: Arc::new(RemoteBudget::default()),
             attempted: Arc::new(Mutex::new(BTreeSet::new())),
             local_revision: Arc::new(AtomicU64::new(0)),
             redactions: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// Installs (or clears) the runtime-permission authorizer
+    /// consulted before every live network request. For clients
+    /// over an injected [`RemoteTransport`] this request-phase
+    /// check is the enforcement point (injected transports are
+    /// trusted adapters and never dial by themselves in tests);
+    /// production clients created with
+    /// [`Self::new_with_authorizer`] additionally authorize every
+    /// resolved IP in the SSRF-guard resolver.
+    #[must_use]
+    pub fn with_net_authorizer(mut self, authorizer: Option<Arc<dyn RemoteNetAuthorizer>>) -> Self {
+        self.authorizer = authorizer;
+        self
     }
 
     /// Uses the npm registry's default 128 MiB transfer budget. It accumulates
@@ -877,7 +1183,7 @@ impl RemoteClient {
         accept: Option<&str>,
         deadline: Instant,
     ) -> Option<String> {
-        if let Some(cache) = &self.cache {
+        if let Some(cache) = self.disk_cache() {
             // A failed revision means publication ordering is unknown. The
             // fetch may continue, but it must not publish over newer state.
             // The revision file is per representation, so an abbreviated
@@ -906,6 +1212,52 @@ impl RemoteClient {
             return Err(RemoteError::RedactionLimitExceeded);
         }
         redactions.insert(url);
+        Ok(())
+    }
+
+    /// The disk cache consulted by this client: `None` in checked
+    /// mode (an authorizer is installed), so guest remote imports
+    /// never read or write the on-disk module cache through an
+    /// unmediated filesystem path. Host CLI clients (no authorizer)
+    /// keep the legacy cache behavior untouched.
+    fn disk_cache(&self) -> Option<&Arc<Cache>> {
+        if self.authorizer.is_some() {
+            None
+        } else {
+            self.cache.as_ref()
+        }
+    }
+
+    /// Authorizes the logical URL of one request hop against the
+    /// installed runtime-permission authorizer, when any: the
+    /// logical `net:connect` for hostnames, or the resolved-IP
+    /// `net:connect` for literal IPs. Bracketed IPv6 literals have
+    /// their brackets stripped first, so they are treated as IP
+    /// literals and never trigger `net:dns`. DNS itself is checked
+    /// exactly once by the production transport's resolver (which
+    /// also authorizes every resolved IP), never twice for one hop.
+    /// A no-op without an authorizer (host CLI clients), preserving
+    /// their exact legacy flow.
+    fn authorize_url(&self, url: &Url) -> Result<(), RemoteError> {
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(());
+        };
+        let raw_host = url.host_str().ok_or(RemoteError::MissingHost)?;
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let port = url.port_or_known_default().unwrap_or(443);
+        let scheme = url.scheme();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            authorizer
+                .authorize_connect(Some(host), port, Some(ip), Some(scheme))
+                .map_err(|permission| RemoteError::PermissionDenied { permission })?;
+        } else {
+            authorizer
+                .authorize_connect(Some(host), port, None, Some(scheme))
+                .map_err(|permission| RemoteError::PermissionDenied { permission })?;
+        }
         Ok(())
     }
 
@@ -1012,6 +1364,7 @@ impl RemoteClient {
                 reason: "refusing an Authorization header".to_owned(),
             });
         }
+        self.authorize_url(url)?;
         self.budget.charge_request(&self.options)?;
         let response = self
             .transport
@@ -1026,10 +1379,7 @@ impl RemoteClient {
                 },
                 headers,
             )
-            .map_err(|reason| RemoteError::RequestFailed {
-                url: display_url(url),
-                reason,
-            })?;
+            .map_err(|reason| remote_error_from_reason(display_url(url), reason))?;
         let mut reader = response.body;
         let mut body = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -1146,7 +1496,7 @@ impl RemoteClient {
         if redirects == 0 || redirects > DEFAULT_MAX_REDIRECTS || initial == final_url {
             return;
         }
-        if let (Some(generation), Some(cache)) = (initial_generation, &self.cache) {
+        if let (Some(generation), Some(cache)) = (initial_generation, self.disk_cache()) {
             let _ =
                 cache.store_redirect_if_newer_for(initial, accept, final_url, generation, deadline);
         }
@@ -1179,11 +1529,23 @@ impl RemoteClient {
                 });
             }
 
+            // Authorize this exact hop before any cache lookup or
+            // request budget is spent, so even a (hypothetical)
+            // cached response is only served to an authorized
+            // caller. In checked mode the disk cache is disabled
+            // (`disk_cache()`), so this is also the only logical
+            // check before the live request below; redirect hops
+            // re-enter the loop and are authorized with their own
+            // URL. The production resolver checks DNS and every
+            // resolved IP exactly once — never a second logical
+            // `Phase::Request` pair for the same hop.
+            self.authorize_url(&current)?;
+
             let now = unix_now();
             let cached = if bypass_cache {
                 None
             } else {
-                self.cache.as_ref().and_then(|cache| {
+                self.disk_cache().and_then(|cache| {
                     cache.load_for(&current, accept, self.options.max_module_bytes)
                 })
             };
@@ -1195,7 +1557,7 @@ impl RemoteClient {
                 if redirects > 0 && current != initial {
                     if redirect_no_store {
                         if let (Some(gen0), Some(cache)) =
-                            (initial_generation.as_deref(), &self.cache)
+                            (initial_generation.as_deref(), self.disk_cache())
                         {
                             let _ = cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                         }
@@ -1252,10 +1614,7 @@ impl RemoteClient {
                     // representation and not another Vary: Accept body.
                     accept,
                 })
-                .map_err(|reason| RemoteError::RequestFailed {
-                    url: display_url(&current),
-                    reason,
-                })?;
+                .map_err(|reason| remote_error_from_reason(display_url(&current), reason))?;
             let response_content_type = response.content_type.clone();
             let received_at = unix_now();
             let response_delay = duration_secs_ceil(request_started.elapsed());
@@ -1298,7 +1657,7 @@ impl RemoteClient {
                 admission.commit_cached(cached.body.len())?;
                 let expected_representation = cached.representation.clone();
                 if let (Some(generation), Some(cache)) =
-                    (request_generation.as_deref(), &self.cache)
+                    (request_generation.as_deref(), self.disk_cache())
                 {
                     if directives.no_store {
                         let _ = cache.tombstone_revalidated_for(
@@ -1361,7 +1720,7 @@ impl RemoteClient {
                     if !bypass_cache
                         && redirects == 0
                         && let (Some(gen0), Some(cache)) =
-                            (initial_generation.as_deref(), &self.cache)
+                            (initial_generation.as_deref(), self.disk_cache())
                     {
                         let _ = cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                     }
@@ -1439,7 +1798,7 @@ impl RemoteClient {
             let representation = representation_id(&body, response.etag.as_deref());
             if !bypass_cache
                 && let (Some(generation), Some(cache)) =
-                    (request_generation.as_deref(), &self.cache)
+                    (request_generation.as_deref(), self.disk_cache())
             {
                 if directives.no_store {
                     let _ = cache.tombstone_if_newer_for(&current, accept, generation, deadline);
@@ -3207,6 +3566,8 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
 fn filter_resolved_addrs(
     addrs: Vec<SocketAddr>,
     allow_private_ips: bool,
+    origin: &str,
+    allowed_loopback_origins: &[String],
 ) -> std::io::Result<Vec<SocketAddr>> {
     if addrs.is_empty() {
         return Err(std::io::Error::new(
@@ -3214,7 +3575,14 @@ fn filter_resolved_addrs(
             "no socket addresses resolved",
         ));
     }
-    if !allow_private_ips && addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+    if addrs.iter().any(|addr| {
+        !ip_allowed_for_origin(
+            addr.ip(),
+            origin,
+            allow_private_ips,
+            allowed_loopback_origins,
+        )
+    }) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "connection to private or non-public IP address refused",
@@ -3226,11 +3594,104 @@ fn filter_resolved_addrs(
 #[cfg(feature = "network")]
 const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Typed permission-denial payload carried inside an `io::Error`
+/// crossing the `ureq` boundary; classifiers downcast to this type
+/// instead of parsing message text.
 #[cfg(feature = "network")]
 #[derive(Debug)]
+struct RemotePermissionDenied(String);
+
+#[cfg(feature = "network")]
+impl std::fmt::Display for RemotePermissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(feature = "network")]
+impl std::error::Error for RemotePermissionDenied {}
+
+/// Extracts the canonical permission name from an authorizer-denial
+/// `io::Error`, if `err` is one, by downcasting its payload (and any
+/// wrapped source) to [`RemotePermissionDenied`].
+#[cfg(feature = "network")]
+fn remote_permission_denied_name(err: &std::io::Error) -> Option<String> {
+    if err.kind() != std::io::ErrorKind::PermissionDenied {
+        return None;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(error) = current {
+        if let Some(denied) = error.downcast_ref::<RemotePermissionDenied>() {
+            return Some(denied.0.clone());
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// Marker prefix a transport error reason carries when it originated
+/// from the typed [`RemotePermissionDenied`] payload inside the
+/// resolver's `io::Error`. The [`RemoteTransport`] trait's error
+/// channel is a plain `String`, so `UreqTransport` stamps this
+/// private prefix onto the (otherwise fixed, secret-free) reason
+/// text; [`RemoteClient`] strips it and rebuilds the typed
+/// [`RemoteError::PermissionDenied`] — by downcast provenance, never
+/// by parsing human-readable messages. The prefix contains a
+/// control character no fixed reason string ever contains.
+const PERMISSION_DENIED_REASON_PREFIX: &str = "\u{1}vael-remote-permission-denied:";
+
+/// Rebuilds the typed [`RemoteError`] for a transport failure: a
+/// reason stamped with [`PERMISSION_DENIED_REASON_PREFIX`] becomes
+/// [`RemoteError::PermissionDenied`]; anything else is the usual
+/// [`RemoteError::RequestFailed`] with its fixed reason text.
+fn remote_error_from_reason(url: String, reason: String) -> RemoteError {
+    if let Some(permission) = reason.strip_prefix(PERMISSION_DENIED_REASON_PREFIX) {
+        RemoteError::PermissionDenied {
+            permission: permission.to_owned(),
+        }
+    } else {
+        RemoteError::RequestFailed { url, reason }
+    }
+}
+
+#[cfg(feature = "network")]
 struct SsrfGuardResolver {
     allow_private_ips: bool,
+    allowed_loopback_origins: Vec<String>,
     timeout: Duration,
+    /// Runtime-permission authorizer, when the calling guest
+    /// runtime is checked. `None` preserves the legacy SSRF-only flow.
+    authorizer: Option<Arc<dyn RemoteNetAuthorizer>>,
+}
+
+#[cfg(feature = "network")]
+impl std::fmt::Debug for SsrfGuardResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsrfGuardResolver")
+            .field("allow_private_ips", &self.allow_private_ips)
+            .field("allowed_loopback_origins", &self.allowed_loopback_origins)
+            .field("timeout", &self.timeout)
+            .field(
+                "authorizer",
+                &self.authorizer.as_ref().map(|_| "[CONFIGURED]"),
+            )
+            .finish()
+    }
+}
+
+/// Parses a `host:port` netloc into `(host, port)`, handling
+/// bracketed IPv6 literals.
+#[cfg(feature = "network")]
+fn parse_remote_netloc(netloc: &str) -> Option<(String, u16)> {
+    if let Some(rest) = netloc.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?.parse().ok()?;
+        return Some((host.to_owned(), port));
+    }
+    let (host, port) = netloc.rsplit_once(':')?;
+    Some((host.to_owned(), port.parse().ok()?))
 }
 
 #[cfg(feature = "network")]
@@ -3245,6 +3706,38 @@ impl SsrfGuardResolver {
                 "DNS resolution timed out",
             ));
         }
+        // Permission pre-check before resolution: `net:dns` for
+        // hostnames only. The logical `net:connect` for this hop was
+        // already emitted exactly once by `RemoteClient`'s
+        // `authorize_url`, and literal IPs were authorized there
+        // with their IP — repeating either here would double-emit
+        // `Phase::Request` events for one hop. Every resolved
+        // concrete IP is still authorized below before the dialer
+        // sees it. (The scheme is https-only here.)
+        let checked = match &self.authorizer {
+            None => None,
+            Some(authorizer) => {
+                let Some((host, _port)) = parse_remote_netloc(netloc) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        RemotePermissionDenied("net:connect".to_owned()),
+                    ));
+                };
+                if host.parse::<IpAddr>().is_ok() {
+                    // Literal IP: already authorized with its IP by
+                    // `authorize_url`; nothing to emit here.
+                    Some((host, true))
+                } else {
+                    authorizer.authorize_dns(&host).map_err(|permission| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            RemotePermissionDenied(permission),
+                        )
+                    })?;
+                    Some((host, false))
+                }
+            }
+        };
         let host = netloc.to_owned();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -3254,7 +3747,43 @@ impl SsrfGuardResolver {
                 let _ = tx.send(res);
             })?;
         match rx.recv_timeout(timeout) {
-            Ok(Ok(addrs)) => filter_resolved_addrs(addrs, self.allow_private_ips),
+            Ok(Ok(addrs)) => {
+                // This resolver only serves the HTTPS-only transport,
+                // so the request origin is `https://<netloc>`
+                // normalized (default port omitted). The per-origin
+                // loopback exception is re-evaluated here on every
+                // connection, covering the initial request and every
+                // redirect hop (each hop dials through this resolver).
+                let origin = normalize_loopback_origin(&format!("https://{netloc}"));
+                let addrs = filter_resolved_addrs(
+                    addrs,
+                    self.allow_private_ips,
+                    &origin,
+                    &self.allowed_loopback_origins,
+                )?;
+                // Rebinding guard: every resolved candidate must be
+                // authorized before the dialer sees it (literal IPs
+                // were already checked with their IP by
+                // `authorize_url`).
+                if let (Some(authorizer), Some((host, false))) = (&self.authorizer, &checked) {
+                    for addr in &addrs {
+                        authorizer
+                            .authorize_connect(
+                                Some(host),
+                                addr.port(),
+                                Some(addr.ip()),
+                                Some("https"),
+                            )
+                            .map_err(|permission| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    RemotePermissionDenied(permission),
+                                )
+                            })?;
+                    }
+                }
+                Ok(addrs)
+            }
             Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -3321,21 +3850,46 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
 struct UreqTransport {
     agent: ureq::Agent,
     allow_private_ips: bool,
+    allowed_loopback_origins: Vec<String>,
 }
 
 #[cfg(feature = "network")]
 impl UreqTransport {
     /// Returns the production `rustls` TLS configuration using the pure-Rust
     /// `ring` crypto provider and bundled `webpki-roots` store.
+    #[allow(dead_code)] // test helper (`config_with_policy` callers)
     fn default_tls_config() -> ureq::tls::TlsConfig {
+        Self::default_tls_config_with_extra_roots(&[])
+    }
+
+    /// Production TLS config with optional extra trust anchors
+    /// (operator-configured private-registry CAs) added on top of
+    /// the bundled WebPKI roots. Empty extras keep the plain
+    /// WebPKI configuration.
+    fn default_tls_config_with_extra_roots(extra: &[Vec<u8>]) -> ureq::tls::TlsConfig {
         // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        ureq::tls::TlsConfig::builder()
+        let builder = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(provider)
-            .root_certs(ureq::tls::RootCerts::WebPki)
-            .build()
+            .unversioned_rustls_crypto_provider(provider);
+        if extra.is_empty() {
+            builder.root_certs(ureq::tls::RootCerts::WebPki).build()
+        } else {
+            let mut certs: Vec<ureq::tls::Certificate<'static>> =
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                    .collect();
+            certs.extend(
+                extra
+                    .iter()
+                    .map(|der| ureq::tls::Certificate::from_der(der).to_owned()),
+            );
+            builder
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
+                .build()
+        }
     }
 
     /// Returns the production `ureq::config::Config` with explicit TLS,
@@ -3374,26 +3928,82 @@ impl UreqTransport {
             .build()
     }
 
+    #[allow(dead_code)]
     fn agent_with_config_and_policy(
         config: ureq::config::Config,
         allow_private_ips: bool,
         dns_timeout: Duration,
+    ) -> ureq::Agent {
+        Self::agent_with_config_and_policy_and_authorizer(
+            config,
+            allow_private_ips,
+            dns_timeout,
+            None,
+            &[],
+        )
+    }
+
+    fn agent_with_config_and_policy_and_authorizer(
+        config: ureq::config::Config,
+        allow_private_ips: bool,
+        dns_timeout: Duration,
+        authorizer: Option<Arc<dyn RemoteNetAuthorizer>>,
+        allowed_loopback_origins: &[String],
     ) -> ureq::Agent {
         ureq::Agent::with_parts(
             config,
             ureq::unversioned::transport::DefaultConnector::default(),
             SsrfGuardResolver {
                 allow_private_ips,
+                allowed_loopback_origins: allowed_loopback_origins.to_vec(),
                 timeout: dns_timeout,
+                authorizer,
             },
         )
     }
 
+    #[allow(dead_code)]
     fn new_with_dns_timeout(allow_private_ips: bool, dns_timeout: Duration) -> Self {
-        let config = Self::config_with_policy(DEFAULT_TIMEOUT, 0, 0, Self::default_tls_config());
-        Self {
-            agent: Self::agent_with_config_and_policy(config, allow_private_ips, dns_timeout),
+        Self::new_with_dns_timeout_and_authorizer(allow_private_ips, dns_timeout, None)
+    }
+
+    fn new_with_dns_timeout_and_authorizer(
+        allow_private_ips: bool,
+        dns_timeout: Duration,
+        authorizer: Option<Arc<dyn RemoteNetAuthorizer>>,
+    ) -> Self {
+        Self::new_with_dns_timeout_and_authorizer_and_roots(
             allow_private_ips,
+            dns_timeout,
+            authorizer,
+            &[],
+            &[],
+        )
+    }
+
+    fn new_with_dns_timeout_and_authorizer_and_roots(
+        allow_private_ips: bool,
+        dns_timeout: Duration,
+        authorizer: Option<Arc<dyn RemoteNetAuthorizer>>,
+        ca_cert_ders: &[Vec<u8>],
+        allowed_loopback_origins: &[String],
+    ) -> Self {
+        let config = Self::config_with_policy(
+            DEFAULT_TIMEOUT,
+            0,
+            0,
+            Self::default_tls_config_with_extra_roots(ca_cert_ders),
+        );
+        Self {
+            agent: Self::agent_with_config_and_policy_and_authorizer(
+                config,
+                allow_private_ips,
+                dns_timeout,
+                authorizer,
+                allowed_loopback_origins,
+            ),
+            allow_private_ips,
+            allowed_loopback_origins: allowed_loopback_origins.to_vec(),
         }
     }
 
@@ -3408,6 +4018,7 @@ impl UreqTransport {
         Self {
             agent,
             allow_private_ips,
+            allowed_loopback_origins: Vec::new(),
         }
     }
 }
@@ -3420,6 +4031,12 @@ impl UreqTransport {
 fn ureq_error_reason(error: ureq::Error) -> String {
     let reason = match error {
         ureq::Error::Io(io_err) => {
+            if let Some(permission) = remote_permission_denied_name(&io_err) {
+                // Typed denial: stamp the private marker so the
+                // caller rebuilds `RemoteError::PermissionDenied`
+                // instead of a generic request failure.
+                return format!("{PERMISSION_DENIED_REASON_PREFIX}{permission}");
+            }
             if io_err.kind() == std::io::ErrorKind::PermissionDenied {
                 "connection to private or non-public IP address refused"
             } else {
@@ -3478,9 +4095,23 @@ impl RemoteTransport for UreqTransport {
         headers: &[(&str, &str)],
     ) -> Result<RemoteResponse, String> {
         if !self.allow_private_ips {
+            // Per-hop literal-IP check: `RemoteClient` calls the
+            // transport once per redirect hop, and this re-evaluates
+            // the per-origin loopback exception for this hop's URL.
+            let origin = request.url.origin().ascii_serialization();
             let blocked_literal = match request.url.host() {
-                Some(url::Host::Ipv4(v4)) => is_disallowed_ip(IpAddr::V4(v4)),
-                Some(url::Host::Ipv6(v6)) => is_disallowed_ip(IpAddr::V6(v6)),
+                Some(url::Host::Ipv4(v4)) => !ip_allowed_for_origin(
+                    IpAddr::V4(v4),
+                    &origin,
+                    false,
+                    &self.allowed_loopback_origins,
+                ),
+                Some(url::Host::Ipv6(v6)) => !ip_allowed_for_origin(
+                    IpAddr::V6(v6),
+                    &origin,
+                    false,
+                    &self.allowed_loopback_origins,
+                ),
                 _ => false,
             };
             if blocked_literal {
@@ -7784,10 +8415,108 @@ mod tests {
             "93.184.216.34:443".parse::<SocketAddr>().unwrap(),
             "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
         ];
-        let err = super::filter_resolved_addrs(mixed.clone(), false).unwrap_err();
+        let err = super::filter_resolved_addrs(mixed.clone(), false, "https://example.test", &[])
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         // Opt-in allows private IPs when explicitly requested.
-        assert_eq!(super::filter_resolved_addrs(mixed, true).unwrap().len(), 2);
+        assert_eq!(
+            super::filter_resolved_addrs(mixed, true, "https://example.test", &[])
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn allowed_loopback_origin_allows_only_matching_loopback() {
+        use std::net::{IpAddr, SocketAddr};
+
+        let options = RemoteOptions::new().with_allowed_loopback_origin("https://127.0.0.1:12345");
+        assert_eq!(
+            options.allowed_loopback_origins(),
+            ["https://127.0.0.1:12345"]
+        );
+        let allowed = options.allowed_loopback_origins();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Matching normalized origin (as derived from a request URL)
+        // + strictly loopback IP: allowed.
+        let url = Url::parse("https://127.0.0.1:12345/mod.js").expect("url");
+        let origin = url.origin().ascii_serialization();
+        assert!(super::ip_allowed_for_origin(
+            loopback, &origin, false, allowed
+        ));
+        let addrs = vec!["127.0.0.1:12345".parse::<SocketAddr>().unwrap()];
+        assert_eq!(
+            super::filter_resolved_addrs(addrs.clone(), false, &origin, allowed)
+                .expect("matching loopback origin")
+                .len(),
+            1
+        );
+
+        // Non-matching origins are still rejected for loopback IPs.
+        for other in ["https://127.0.0.1:9999", "https://example.test"] {
+            assert!(
+                !super::ip_allowed_for_origin(loopback, other, false, allowed),
+                "non-matching origin {other} must be rejected"
+            );
+            assert_eq!(
+                super::filter_resolved_addrs(addrs.clone(), false, other, allowed)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "non-matching origin {other} must fail closed"
+            );
+        }
+
+        // A matching origin never admits non-loopback addresses:
+        // RFC1918, link-local/metadata, and unspecified stay blocked.
+        for raw in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = raw.parse().expect("valid IP");
+            assert!(
+                !super::ip_allowed_for_origin(ip, &origin, false, allowed),
+                "non-loopback {raw} must be rejected even for a matching origin"
+            );
+        }
+        let private = vec!["192.168.1.1:12345".parse::<SocketAddr>().unwrap()];
+        assert_eq!(
+            super::filter_resolved_addrs(private, false, &origin, allowed)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // `localhost` and IPv6 loopback origins normalize the same way.
+        let localhost =
+            RemoteOptions::new().with_allowed_loopback_origin("https://localhost:12345/");
+        assert_eq!(
+            localhost.allowed_loopback_origins(),
+            ["https://localhost:12345"]
+        );
+        for raw in ["127.0.0.1", "::1"] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(super::ip_allowed_for_origin(
+                ip,
+                "https://localhost:12345",
+                false,
+                localhost.allowed_loopback_origins()
+            ));
+        }
+        let v6 = RemoteOptions::new().with_allowed_loopback_origin("https://[::1]:12345");
+        assert_eq!(v6.allowed_loopback_origins(), ["https://[::1]:12345"]);
+        assert!(super::ip_allowed_for_origin(
+            "::1".parse::<IpAddr>().unwrap(),
+            "https://[::1]:12345",
+            false,
+            v6.allowed_loopback_origins()
+        ));
     }
 
     #[cfg(unix)]
@@ -7820,7 +8549,9 @@ mod tests {
 
         let zero = super::SsrfGuardResolver {
             allow_private_ips: false,
+            allowed_loopback_origins: Vec::new(),
             timeout: Duration::ZERO,
+            authorizer: None,
         };
         let err = zero
             .resolve_netloc("127.0.0.1:443", zero.timeout)
@@ -7829,7 +8560,9 @@ mod tests {
 
         let public_only = super::SsrfGuardResolver {
             allow_private_ips: false,
+            allowed_loopback_origins: Vec::new(),
             timeout: super::DEFAULT_DNS_TIMEOUT,
+            authorizer: None,
         };
         let err = public_only
             .resolve_netloc("127.0.0.1:443", public_only.timeout)
@@ -7838,7 +8571,9 @@ mod tests {
 
         let allowed = super::SsrfGuardResolver {
             allow_private_ips: true,
+            allowed_loopback_origins: Vec::new(),
             timeout: super::DEFAULT_DNS_TIMEOUT,
+            authorizer: None,
         };
         let addrs = allowed
             .resolve_netloc("127.0.0.1:443", allowed.timeout)
@@ -7864,5 +8599,46 @@ mod tests {
             .resolve(&uri, &config, timeout)
             .expect("loopback allowed via ureq::Resolver");
         assert_eq!(&resolved[..], &["127.0.0.1:443".parse().unwrap()]);
+
+        // Per-origin loopback exception: matching origin passes,
+        // a different port (e.g. a redirect hop) or a non-loopback
+        // private IP does not.
+        let loopback_only = super::SsrfGuardResolver {
+            allow_private_ips: false,
+            // Normalized via `RemoteOptions` (default HTTPS port omitted).
+            allowed_loopback_origins: RemoteOptions::new()
+                .with_allowed_loopback_origin("https://127.0.0.1:443")
+                .allowed_loopback_origins()
+                .to_vec(),
+            timeout: super::DEFAULT_DNS_TIMEOUT,
+            authorizer: None,
+        };
+        let addrs = loopback_only
+            .resolve_netloc("127.0.0.1:443", loopback_only.timeout)
+            .expect("matching loopback origin allowed");
+        assert_eq!(addrs, vec!["127.0.0.1:443".parse().unwrap()]);
+        for netloc in ["127.0.0.1:8443", "192.168.1.1:443", "169.254.169.254:443"] {
+            let err = loopback_only
+                .resolve_netloc(netloc, loopback_only.timeout)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "netloc {netloc} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pem_certificates_decodes_blocks_and_rejects_bad_base64() {
+        // "hello" in base64 is `aGVsbG8=`; a second block without
+        // padding decodes the same bytes.
+        let pem = "-----BEGIN CERTIFICATE-----\naGVs\nbG8=\n-----END CERTIFICATE-----\n\
+                   -----BEGIN PRIVATE KEY-----\naGVsbG8=\n-----END PRIVATE KEY-----\n\
+                   -----BEGIN CERTIFICATE-----\naGVsbG8\n-----END CERTIFICATE-----\n";
+        let certs = super::pem_certificates(pem.as_bytes()).expect("decode");
+        assert_eq!(certs, vec![b"hello".to_vec(), b"hello".to_vec()]);
+        let bad = "-----BEGIN CERTIFICATE-----\nnot!base64\n-----END CERTIFICATE-----\n";
+        assert!(super::pem_certificates(bad.as_bytes()).is_err());
     }
 }

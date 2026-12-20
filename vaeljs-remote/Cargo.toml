@@ -18,7 +18,7 @@ categories = ["web-programming", "network-programming"]
 # default features leaves zero HTTP/TLS dependencies while preserving offline
 # cache reads, URL/GitHub normalization, and offline JSR resolution.
 default = ["network"]
-network = ["dep:ureq", "dep:rustls"]
+network = ["dep:ureq", "dep:rustls", "dep:webpki-root-certs"]
 # Test-only scripted transport hook for callers such as `vaeljs-core` tests.
 test-support = []
 
@@ -32,6 +32,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 ureq = { workspace = true, optional = true }
+webpki-root-certs = { workspace = true, optional = true }
 url.workspace = true
 
 [dev-dependencies]

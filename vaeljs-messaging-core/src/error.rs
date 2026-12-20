@@ -33,6 +33,9 @@ pub enum MessagingErrorKind {
     Io,
     /// Requested resource or responder was not found / no responders.
     NotFound,
+    /// A runtime permission authorizer vetoed DNS, connect, or
+    /// another network effect before it started.
+    PermissionDenied,
 }
 
 impl MessagingErrorKind {
@@ -51,6 +54,7 @@ impl MessagingErrorKind {
             Self::Closed => "CLOSED",
             Self::Io => "IO",
             Self::NotFound => "NOT_FOUND",
+            Self::PermissionDenied => "PERMISSION_DENIED",
         }
     }
 }
@@ -148,6 +152,18 @@ impl MessagingError {
     #[allow(dead_code)]
     pub const fn not_found(message: &'static str) -> Self {
         Self::new(MessagingErrorKind::NotFound, message)
+    }
+
+    /// Creates a runtime-permission denial for the canonical denied
+    /// permission (`domain:verb`, never a target value). Engine
+    /// bindings surface this kind with the stable
+    /// `VAEL_PERMISSION_DENIED` code.
+    #[must_use]
+    pub fn permission_denied(permission: String) -> Self {
+        Self {
+            kind: MessagingErrorKind::PermissionDenied,
+            message: Cow::Owned(format!("Permission denied: {permission}")),
+        }
     }
 
     /// Returns the error category.

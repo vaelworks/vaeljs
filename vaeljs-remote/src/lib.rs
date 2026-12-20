@@ -45,8 +45,8 @@ pub use github::{
 pub use remote::TestRemoteResponse;
 pub use remote::{
     Cache, DEFAULT_MAX_REDIRECTS, FetchedModule, OfflineModule, RawHttpResponse, Redactions,
-    RemoteClient, RemoteError, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
-    diagnostic_url, display_url, validate_url,
+    RemoteClient, RemoteError, RemoteNetAuthorizer, RemoteOptions, RemoteRequest, RemoteResponse,
+    RemoteTransport, diagnostic_url, display_url, pem_certificates, validate_url,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

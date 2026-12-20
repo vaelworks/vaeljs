@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::error::MessagingError;
 use crate::tls::{
-    MAX_FRAME_BYTES, TlsClientOptions, TransportStream, connect_tcp, upgrade_tls_with,
-    validate_host,
+    MAX_FRAME_BYTES, TlsClientOptions, TransportStream, authorize_tls_server_name,
+    connect_tcp_with_authorizer, upgrade_tls_with, validate_host,
 };
 
 /// Default NATS TCP port.
@@ -532,6 +532,48 @@ struct NatsClientInner {
     writer_tx: mpsc::Sender<WriterCmd>,
     pong_notify: Arc<Notify>,
     tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+    /// Authorizer retained for the life of this session so every
+    /// new publish/request/subscribe re-authorizes the pinned peer.
+    authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    /// Pinned logical peer host from the vetted dial.
+    peer_host: String,
+    /// Pinned peer port from the vetted dial.
+    peer_port: u16,
+    /// Pinned connected peer IP from the vetted dial.
+    peer_ip: Option<std::net::IpAddr>,
+    /// Pinned TLS flag from the vetted dial.
+    peer_tls: bool,
+}
+
+impl NatsClientInner {
+    /// Re-authorizes the pinned peer for one new guest operation.
+    /// No-op without an authorizer; on veto the session is closed
+    /// (all pending operations fail) and the denial is returned.
+    fn reauthorize(&self) -> Result<(), MessagingError> {
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(());
+        };
+        match authorizer.authorize_connect(
+            Some(&self.peer_host),
+            self.peer_port,
+            self.peer_ip,
+            self.peer_tls,
+        ) {
+            Ok(()) => Ok(()),
+            Err(permission) => {
+                let err = MessagingError::permission_denied(permission);
+                self.shared.fail_all(&err);
+                self.pong_notify.notify_waiters();
+                if let Ok(mut guard) = self.tasks.try_lock()
+                    && let Some((writer, reader)) = guard.take()
+                {
+                    writer.abort();
+                    reader.abort();
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl Drop for NatsClientInner {
@@ -551,9 +593,35 @@ impl Drop for NatsClientInner {
 impl NatsClient {
     /// Connects to NATS, negotiates optional TLS and `CONNECT`, and starts background I/O.
     pub async fn connect(config: NatsConfig) -> Result<Self, MessagingError> {
+        Self::connect_with_authorizer(config, None).await
+    }
+
+    /// Like [`Self::connect`] with a runtime-permission authorizer
+    /// consulted before DNS and on every resolved IP of the single
+    /// dial. This client never reconnects and never follows the
+    /// INFO document's cluster URLs, so the initial vetted dial is
+    /// the only network dial it ever makes.
+    pub async fn connect_with_authorizer(
+        config: NatsConfig,
+        authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    ) -> Result<Self, MessagingError> {
         config.validate()?;
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
-        let tcp = connect_tcp(&config.host, config.port, deadline).await?;
+        authorize_tls_server_name(
+            authorizer.as_ref(),
+            &config.host,
+            config.port,
+            config.tls,
+            &config.tls_options,
+        )?;
+        let (tcp, peer_ip) = connect_tcp_with_authorizer(
+            &config.host,
+            config.port,
+            deadline,
+            authorizer.as_ref(),
+            config.tls,
+        )
+        .await?;
         let mut reader = BufReader::new(tcp);
 
         let info_line = tokio::time::timeout_at(deadline, read_nats_line(&mut reader))
@@ -868,6 +936,11 @@ impl NatsClient {
                 writer_tx,
                 pong_notify,
                 tasks: Mutex::new(Some((writer_task, reader_task))),
+                peer_host: config.host.clone(),
+                peer_port: config.port,
+                peer_ip,
+                peer_tls: config.tls,
+                authorizer,
             }),
         })
     }
@@ -880,6 +953,8 @@ impl NatsClient {
         reply: Option<&str>,
         headers: Option<&[(String, String)]>,
     ) -> Result<(), MessagingError> {
+        // Every new publish is a fresh use of the pinned peer.
+        self.inner.reauthorize()?;
         if self.inner.shared.closed.load(Ordering::Acquire)
             || self.inner.shared.closing.load(Ordering::Acquire)
         {
@@ -896,6 +971,8 @@ impl NatsClient {
 
     /// Flushes pending outgoing frames using a `PING`/`PONG` round-trip.
     pub async fn flush(&self) -> Result<(), MessagingError> {
+        // Every flush is a fresh use of the pinned peer.
+        self.inner.reauthorize()?;
         if self.inner.shared.closed.load(Ordering::Acquire) {
             return Err(MessagingError::closed("NATS connection is closed"));
         }
@@ -917,6 +994,8 @@ impl NatsClient {
         subject: &str,
         opts: NatsSubscribeOptions,
     ) -> Result<NatsSubscription, MessagingError> {
+        // Every new subscription is a fresh use of the pinned peer.
+        self.inner.reauthorize()?;
         if self.inner.shared.closed.load(Ordering::Acquire) {
             return Err(MessagingError::closed("NATS connection is closed"));
         }
@@ -987,6 +1066,12 @@ impl NatsClient {
             unsubscribed: AtomicBool::new(false),
             queued_bytes: sub_queued_bytes,
             reason: sub_reason,
+            permission_denied: StdMutex::new(None),
+            authorizer: self.inner.authorizer.clone(),
+            peer_host: self.inner.peer_host.clone(),
+            peer_port: self.inner.peer_port,
+            peer_ip: self.inner.peer_ip,
+            peer_tls: self.inner.peer_tls,
         })
     }
 
@@ -998,6 +1083,9 @@ impl NatsClient {
         headers: Option<&[(String, String)]>,
         timeout_ms: Option<u64>,
     ) -> Result<NatsMessage, MessagingError> {
+        // Every new request is a fresh use of the pinned peer
+        // (before any inbox subscription is created for it).
+        self.inner.reauthorize()?;
         if self.inner.shared.closed.load(Ordering::Acquire) {
             return Err(MessagingError::closed("NATS connection is closed"));
         }
@@ -1440,22 +1528,124 @@ pub struct NatsSubscription {
     unsubscribed: AtomicBool,
     queued_bytes: Arc<AtomicUsize>,
     reason: Arc<StdMutex<Option<MessagingError>>>,
+    /// Dedicated sticky permission denial (the denied permission
+    /// string), kept separate from the first-error-wins `reason`
+    /// slot so an earlier terminal error can never mask it.
+    permission_denied: StdMutex<Option<String>>,
+    /// Authorizer + pinned peer retained directly (mirrors
+    /// `RedisSubscription`) so `next()` still re-authorizes — and
+    /// fails closed on revocation — after the client inner is dropped
+    /// and the `Weak` can no longer be upgraded.
+    authorizer: Option<Arc<dyn crate::MessagingNetAuthorizer>>,
+    peer_host: String,
+    peer_port: u16,
+    peer_ip: Option<std::net::IpAddr>,
+    peer_tls: bool,
 }
 
 impl NatsSubscription {
+    /// Re-authorizes the pinned peer for one message read. On denial
+    /// (`NatsClientInner::reauthorize` has already failed/closed the
+    /// shared session), mark this subscription closed, record the
+    /// sticky reason, and surface the permission denial.
+    fn reauthorize_for_read(&self) -> Result<(), MessagingError> {
+        if let Some(err) = self.sticky_denied_reason() {
+            return Err(err);
+        }
+        if let Some(inner) = self.inner.upgrade() {
+            return match inner.reauthorize() {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    self.unsubscribed.store(true, Ordering::Release);
+                    // `inner.reauthorize` built this error via
+                    // `permission_denied(permission)`, whose message is
+                    // `Permission denied: <permission>`; recover the
+                    // permission string for the dedicated field.
+                    let permission = err
+                        .message()
+                        .strip_prefix("Permission denied: ")
+                        .map_or_else(|| err.message().to_owned(), str::to_owned);
+                    Err(self.record_permission_denied(permission))
+                }
+            };
+        }
+        // Client dropped: the `Weak` is gone, but the retained
+        // authorizer + pinned peer still vet this read. A denial
+        // fails closed (recorded sticky) instead of draining queued
+        // messages past a revocation.
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(());
+        };
+        match authorizer.authorize_connect(
+            Some(&self.peer_host),
+            self.peer_port,
+            self.peer_ip,
+            self.peer_tls,
+        ) {
+            Ok(()) => Ok(()),
+            Err(permission) => {
+                self.unsubscribed.store(true, Ordering::Release);
+                Err(self.record_permission_denied(permission))
+            }
+        }
+    }
+
+    /// Records a permission denial in the dedicated
+    /// `permission_denied` field — always, regardless of whether an
+    /// earlier terminal error already occupies the first-error-wins
+    /// `reason` slot — and returns the denial error to surface.
+    fn record_permission_denied(&self, permission: String) -> MessagingError {
+        if let Ok(mut g) = self.permission_denied.lock()
+            && g.is_none()
+        {
+            *g = Some(permission.clone());
+        }
+        MessagingError::permission_denied(permission)
+    }
+
+    /// Recorded terminal permission denial, if any, from the
+    /// dedicated `permission_denied` field (never the
+    /// first-error-wins `reason` slot). A denial is sticky: once
+    /// recorded, every later `next()` returns it even if the
+    /// permission is subsequently re-granted.
+    fn sticky_denied_reason(&self) -> Option<MessagingError> {
+        if let Ok(g) = self.permission_denied.lock()
+            && let Some(ref permission) = *g
+        {
+            return Some(MessagingError::permission_denied(permission.clone()));
+        }
+        None
+    }
+
     /// Awaits the next message.
     ///
     /// `Ok(None)` means a clean end (unsubscribe / `max` exhausted / clean
     /// connection close). Abnormal termination — connection loss, protocol
-    /// failure, or slow-consumer overflow — returns `Err` carrying the
-    /// terminal/limit reason instead of masquerading as end-of-stream.
+    /// failure, slow-consumer overflow, or a post-subscribe
+    /// `net:connect` revocation of the pinned peer — returns `Err`
+    /// carrying the terminal/limit/permission-denied reason instead of
+    /// masquerading as end-of-stream; queued messages are not delivered
+    /// after a revocation.
     pub async fn next(&self) -> Result<Option<NatsMessage>, MessagingError> {
+        // Sticky denial first: a previously denied subscription stays
+        // denied (no re-authorize, no draining queued messages) even
+        // if the permission was later re-granted.
+        if let Some(err) = self.sticky_denied_reason() {
+            return Err(err);
+        }
+        // Re-authorize the pinned peer before awaiting/delivering: a
+        // `net:connect` revocation after subscribe must close this
+        // subscription instead of releasing queued messages.
+        self.reauthorize_for_read()?;
         let msg = {
             let mut rx = self.rx.lock().await;
             rx.recv().await
         };
         match msg {
             Some(m) => {
+                // Re-check at the delivery point: revocation may have
+                // landed while this call was awaiting a message.
+                self.reauthorize_for_read()?;
                 let size = msg_wire_size(&m).min(self.queued_bytes.load(Ordering::Acquire));
                 self.queued_bytes.fetch_sub(size, Ordering::AcqRel);
                 Ok(Some(m))
@@ -1484,6 +1674,9 @@ impl NatsSubscription {
     /// Number of messages dropped for this subscription due to overflow.
     #[must_use]
     pub fn dropped_reason(&self) -> Option<MessagingError> {
+        if let Some(err) = self.sticky_denied_reason() {
+            return Some(err);
+        }
         self.reason.lock().ok().and_then(|g| g.clone())
     }
 
@@ -1784,5 +1977,259 @@ impl JetStreamClient {
             .request(&subj, body.as_bytes(), None, None)
             .await?;
         check_js_error(&msg.payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MessagingNetAuthorizer;
+    use crate::error::MessagingErrorKind;
+
+    /// Toggleable authorizer: allowed until the test revokes it.
+    struct ToggleAuthorizer {
+        allowed: Arc<AtomicBool>,
+    }
+
+    impl MessagingNetAuthorizer for ToggleAuthorizer {
+        fn authorize_dns(&self, _host: &str, _tls: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn authorize_connect(
+            &self,
+            _host: Option<&str>,
+            _port: u16,
+            _ip: Option<std::net::IpAddr>,
+            _tls: bool,
+        ) -> Result<(), String> {
+            if self.allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("net:connect".to_owned())
+            }
+        }
+    }
+
+    fn sample_message(payload: &[u8]) -> NatsMessage {
+        NatsMessage {
+            subject: "events.test".to_owned(),
+            reply: None,
+            payload: payload.to_vec(),
+            headers: None,
+            status: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_next_denied_after_net_connect_revoked() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let shared = Arc::new(NatsShared {
+            subs: StdMutex::new(HashMap::new()),
+            inboxes: StdMutex::new(HashMap::new()),
+            pending_pongs: StdMutex::new(VecDeque::new()),
+            inbox_prefix: Mutex::new(None),
+            next_sid: AtomicU64::new(1),
+            next_req: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            clean_closed: AtomicBool::new(false),
+            max_payload: AtomicUsize::new(1024 * 1024),
+            terminal_error: StdMutex::new(None),
+            last_error: StdMutex::new(None),
+            terminal_notify: Notify::new(),
+            request_timeout_ms: 1000,
+        });
+        let (writer_tx, _writer_rx) = mpsc::channel::<WriterCmd>(16);
+        let inner = Arc::new(NatsClientInner {
+            shared: shared.clone(),
+            writer_tx,
+            pong_notify: Arc::new(Notify::new()),
+            tasks: Mutex::new(None),
+            authorizer: Some(Arc::new(ToggleAuthorizer {
+                allowed: allowed.clone(),
+            })),
+            peer_host: "127.0.0.1".to_owned(),
+            peer_port: DEFAULT_NATS_PORT,
+            peer_ip: Some("127.0.0.1".parse().unwrap()),
+            peer_tls: false,
+        });
+        let (tx, rx) = mpsc::channel::<NatsMessage>(4);
+        let first = sample_message(b"before-revoke");
+        let second = sample_message(b"after-revoke");
+        let queued_bytes = Arc::new(AtomicUsize::new(
+            msg_wire_size(&first) + msg_wire_size(&second),
+        ));
+        let reason = new_sub_reason();
+        {
+            let mut subs = shared.subs.lock().unwrap();
+            subs.insert(
+                7,
+                SubEntry {
+                    tx: tx.clone(),
+                    remaining: None,
+                    is_inbox: false,
+                    queued_bytes: queued_bytes.clone(),
+                    reason: reason.clone(),
+                },
+            );
+        }
+        tx.send(first).await.unwrap();
+        tx.send(second).await.unwrap();
+        drop(tx);
+        let sub = NatsSubscription {
+            sid: 7,
+            rx: Mutex::new(rx),
+            inner: Arc::downgrade(&inner),
+            unsubscribed: AtomicBool::new(false),
+            queued_bytes,
+            reason,
+            permission_denied: StdMutex::new(None),
+            authorizer: inner.authorizer.clone(),
+            peer_host: inner.peer_host.clone(),
+            peer_port: inner.peer_port,
+            peer_ip: inner.peer_ip,
+            peer_tls: inner.peer_tls,
+        };
+        // Pre-revoke read re-authorizes successfully and delivers the
+        // first queued message.
+        let got = sub
+            .next()
+            .await
+            .expect("pre-revoke next must succeed")
+            .expect("pre-revoke message must be delivered");
+        assert_eq!(got.payload, b"before-revoke");
+        // Revoke net:connect: the still-queued second message must NOT
+        // be delivered; the read surfaces PermissionDenied instead.
+        allowed.store(false, Ordering::Release);
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+        assert!(
+            sub.unsubscribed.load(Ordering::Acquire),
+            "denied read must mark the subscription closed"
+        );
+        assert_eq!(
+            sub.dropped_reason().map(|e| e.kind()),
+            Some(MessagingErrorKind::PermissionDenied),
+            "denial must surface via the dedicated permission_denied field"
+        );
+        assert_eq!(
+            sub.permission_denied.lock().unwrap().as_deref(),
+            Some("net:connect"),
+            "denial must be recorded in the dedicated permission_denied field"
+        );
+        // Sticky denial: re-granting net:connect must NOT resurrect
+        // the subscription or release the still-queued message.
+        allowed.store(true, Ordering::Release);
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "denied subscription must stay denied after re-grant"
+        );
+        // Dropped client must not bypass revocation: a fresh
+        // subscription whose `Weak` can no longer upgrade still
+        // re-authorizes against the retained authorizer + pinned peer.
+        let (tx2, rx2) = mpsc::channel::<NatsMessage>(4);
+        let third = sample_message(b"after-drop");
+        let queued2 = Arc::new(AtomicUsize::new(msg_wire_size(&third)));
+        tx2.send(third).await.unwrap();
+        drop(tx2);
+        let sub2 = NatsSubscription {
+            sid: 8,
+            rx: Mutex::new(rx2),
+            inner: Arc::downgrade(&inner),
+            unsubscribed: AtomicBool::new(false),
+            queued_bytes: queued2,
+            reason: new_sub_reason(),
+            permission_denied: StdMutex::new(None),
+            authorizer: inner.authorizer.clone(),
+            peer_host: inner.peer_host.clone(),
+            peer_port: inner.peer_port,
+            peer_ip: inner.peer_ip,
+            peer_tls: inner.peer_tls,
+        };
+        drop(inner);
+        allowed.store(false, Ordering::Release);
+        let err = sub2.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "dropping the client must not bypass revocation"
+        );
+        // Sticky after re-grant in the dropped-client state too.
+        allowed.store(true, Ordering::Release);
+        let err = sub2.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn subscription_permission_denied_not_masked_by_earlier_terminal_error() {
+        let allowed = Arc::new(AtomicBool::new(false));
+        // (1) An earlier non-permission terminal error is already
+        // recorded in the first-error-wins `reason` slot while a
+        // message remains queued.
+        let reason = new_sub_reason();
+        set_sub_reason(
+            &reason,
+            MessagingError::closed("NATS connection closed by peer"),
+        );
+        let queued = sample_message(b"still-queued");
+        let queued_bytes = Arc::new(AtomicUsize::new(msg_wire_size(&queued)));
+        let (tx, rx) = mpsc::channel::<NatsMessage>(4);
+        tx.send(queued.clone()).await.unwrap();
+        drop(tx);
+        let sub = NatsSubscription {
+            sid: 9,
+            rx: Mutex::new(rx),
+            inner: std::sync::Weak::new(),
+            unsubscribed: AtomicBool::new(false),
+            queued_bytes: queued_bytes.clone(),
+            reason,
+            permission_denied: StdMutex::new(None),
+            authorizer: Some(Arc::new(ToggleAuthorizer {
+                allowed: allowed.clone(),
+            })),
+            peer_host: "127.0.0.1".to_owned(),
+            peer_port: DEFAULT_NATS_PORT,
+            peer_ip: Some("127.0.0.1".parse().unwrap()),
+            peer_tls: false,
+        };
+        // (2) `net:connect` is revoked: `next()` must return
+        // PermissionDenied (not the earlier terminal error, not the
+        // queued message), recorded in the dedicated field.
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(err.kind(), MessagingErrorKind::PermissionDenied);
+        assert_eq!(
+            sub.permission_denied.lock().unwrap().as_deref(),
+            Some("net:connect"),
+            "denial must always land in permission_denied, even with an earlier terminal error"
+        );
+        assert_eq!(
+            sub.reason.lock().unwrap().as_ref().map(|e| e.kind()),
+            Some(MessagingErrorKind::Closed),
+            "earlier terminal error must remain untouched in the reason slot"
+        );
+        // (3) `net:connect` re-granted: `next()` must STILL return
+        // PermissionDenied and never drain the queued message.
+        allowed.store(true, Ordering::Release);
+        let err = sub.next().await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            MessagingErrorKind::PermissionDenied,
+            "denied subscription must stay denied after re-grant"
+        );
+        assert_eq!(
+            queued_bytes.load(Ordering::Acquire),
+            msg_wire_size(&queued),
+            "queued message must never be drained after denial"
+        );
+        let still_queued = sub
+            .rx
+            .lock()
+            .await
+            .try_recv()
+            .expect("queued message must remain undelivered");
+        assert_eq!(still_queued.payload, b"still-queued");
     }
 }

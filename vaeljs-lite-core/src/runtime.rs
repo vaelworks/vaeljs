@@ -2152,9 +2152,15 @@ impl Runtime {
                 .remote
                 .as_ref()
                 .and_then(|r| r.cache_dir().map(Path::to_path_buf));
+            // Guest runtime remote loading only: bind the runtime's
+            // permission authorizer in checked mode (None on the
+            // sealed fast path). Host CLI `add`/`install` build
+            // their own clients without one.
+            let remote_authorizer =
+                crate::perm_state::remote_authorizer_from_engine(&options.permissions);
             let state = options.remote.map(|opts| {
                 Rc::new(RemoteState::new(
-                    RemoteClient::new(opts),
+                    RemoteClient::new_with_authorizer(opts, remote_authorizer.clone()),
                     options.max_ts_file_bytes,
                 ))
             });
@@ -2329,9 +2335,12 @@ impl Runtime {
             .remote
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
+        let remote_authorizer =
+            crate::perm_state::remote_authorizer_from_engine(&options.permissions);
         let remote_state = options.remote.map(|opts| {
             Rc::new(RemoteState::new(
-                RemoteClient::with_transport(opts, transport),
+                RemoteClient::with_transport(opts, transport)
+                    .with_net_authorizer(remote_authorizer.clone()),
                 options.max_ts_file_bytes,
             ))
         });

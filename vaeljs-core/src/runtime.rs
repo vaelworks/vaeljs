@@ -995,6 +995,29 @@ impl WorkerEnvStore {
         }
     }
 
+    /// Env-store lookup for the `vael:ssh` agent socket: reads only
+    /// this configured store, never the live host process
+    /// environment. The checked SSH flow calls it only after
+    /// `sys:control`/`env:read` authorization succeeds.
+    #[allow(dead_code)]
+    pub(crate) fn ssh_auth_sock(&self, key: &str) -> Option<String> {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "vael-env")]
+        {
+            guard
+                .memory
+                .get(key)
+                .or_else(|| process_env_map_get(&guard.extra, key))
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            process_env_map_get(&guard.vars, key)
+        }
+    }
+
     /// Exclusive env-store lookup for `vael:s3` `fromEnv()`: reads only
     /// this configured store, never the host process environment.
     #[cfg(feature = "vael-s3")]
@@ -2637,7 +2660,15 @@ impl Runtime {
         let ffi_allowed = options.allow_ffi.unwrap_or(options.remote.is_none());
         #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
         let _ = ffi_allowed;
-        let remote = options.remote.map(RemoteClient::new);
+        // Guest runtime remote loading only: bind the runtime's
+        // permission authorizer in checked mode (None on the sealed
+        // fast path). Host CLI `add`/`install` build their own
+        // clients without one and stay unaffected by net rules.
+        let remote_authorizer =
+            crate::perm_state::remote_authorizer_from_engine(&options.permissions);
+        let remote = options
+            .remote
+            .map(|opts| RemoteClient::new_with_authorizer(opts, remote_authorizer.clone()));
         let host_config = HostRuntimeConfig {
             #[cfg(feature = "native-addons")]
             allow_native: options.allow_native,
@@ -2810,9 +2841,12 @@ impl Runtime {
         let ffi_allowed = options.allow_ffi.unwrap_or(options.remote.is_none());
         #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
         let _ = ffi_allowed;
-        let remote = options
-            .remote
-            .map(|opts| RemoteClient::with_transport(opts, transport));
+        let remote_authorizer =
+            crate::perm_state::remote_authorizer_from_engine(&options.permissions);
+        let remote = options.remote.map(|opts| {
+            RemoteClient::with_transport(opts, transport)
+                .with_net_authorizer(remote_authorizer.clone())
+        });
         let host_config = HostRuntimeConfig {
             #[cfg(feature = "native-addons")]
             allow_native: options.allow_native,
@@ -3437,7 +3471,14 @@ impl Runtime {
                 log_file_allowed,
             });
             #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
-            state.put(crate::otel::OtelState::new(otel_allowed));
+            state.put(crate::otel::OtelState::new(
+                otel_allowed,
+                crate::perm_state::net_authorizer_from_engine(
+                    &host_config.permissions,
+                    "vael:otel",
+                    "otel",
+                ),
+            ));
             state.put(host_config.io_sinks);
             if let Some(stdin) = host_config.stdin {
                 state.put(stdin);

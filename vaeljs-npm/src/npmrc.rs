@@ -247,6 +247,18 @@ pub struct NpmrcConfig {
     explicit_default_registry: bool,
     scoped_registries: BTreeMap<String, RegistryTarget>,
     auth_rules: BTreeMap<AuthScope, AuthEntry>,
+    /// Operator-configured CA bundle (`cafile=`) for private
+    /// registries, resolved against the `.npmrc` file's directory
+    /// at load time. `None` unless explicitly configured.
+    cafile: Option<std::path::PathBuf>,
+    /// Whether `cafile` came from the trusted user config
+    /// (`~/.npmrc`). Project `.npmrc` files must never inject or
+    /// overwrite it.
+    cafile_from_user_config: bool,
+    /// Whether the effective default registry came from the trusted
+    /// user config (`~/.npmrc`) rather than an untrusted project
+    /// `.npmrc` (which may only route, never widen trust/ssrf policy).
+    default_registry_from_user_config: bool,
 }
 
 impl Default for NpmrcConfig {
@@ -256,6 +268,9 @@ impl Default for NpmrcConfig {
             explicit_default_registry: false,
             scoped_registries: BTreeMap::new(),
             auth_rules: BTreeMap::new(),
+            cafile: None,
+            cafile_from_user_config: false,
+            default_registry_from_user_config: false,
         }
     }
 }
@@ -272,7 +287,7 @@ impl NpmrcConfig {
         content: &str,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, NpmrcError> {
-        Self::parse_with_policy(content, env_lookup, true)
+        Self::parse_with_policy(content, env_lookup, true, None, true)
     }
 
     /// Parses a project-level `.npmrc` permitting registry routing (`registry=`,
@@ -282,13 +297,15 @@ impl NpmrcConfig {
     /// auth keys) and any `${ENV_VAR}` interpolation to prevent untrusted
     /// repositories from exfiltrating ambient environment variables.
     pub fn parse_project(content: &str) -> Result<Self, NpmrcError> {
-        Self::parse_with_policy(content, &|_| None, false)
+        Self::parse_with_policy(content, &|_| None, false, None, false)
     }
 
     fn parse_with_policy(
         content: &str,
         env_lookup: &dyn Fn(&str) -> Option<String>,
         allow_auth: bool,
+        base_dir: Option<&Path>,
+        from_user_config: bool,
     ) -> Result<Self, NpmrcError> {
         if content.len() > MAX_NPMRC_BYTES {
             return Err(NpmrcError::TooLarge {
@@ -341,6 +358,51 @@ impl NpmrcConfig {
                 let target = parse_registry_target(value.as_str())?;
                 config.default_registry = target;
                 config.explicit_default_registry = true;
+                config.default_registry_from_user_config = from_user_config;
+                continue;
+            }
+
+            if key == "cafile" {
+                // Trust boundary: `cafile=` adds TLS trust anchors, so
+                // it is honored only from trusted user config
+                // (`allow_auth && from_user_config`, i.e. `~/.npmrc` /
+                // `NpmrcConfig::parse`). Untrusted project `.npmrc`
+                // files silently ignore it and can never inject or
+                // overwrite the user's bundle.
+                if allow_auth && from_user_config {
+                    // Operator-configured CA bundle for a private
+                    // registry (npm-compatible). Relative paths resolve
+                    // against the `.npmrc` file's directory; without a
+                    // base directory only absolute paths are accepted.
+                    // `..` components are rejected on both relative
+                    // and absolute paths so the bundle cannot escape
+                    // the config directory (or any intended root).
+                    let raw = std::path::PathBuf::from(value.as_str());
+                    if raw
+                        .components()
+                        .any(|component| component == std::path::Component::ParentDir)
+                    {
+                        return Err(NpmrcError::InvalidSyntax {
+                            line: line_no,
+                            reason: "cafile must not contain `..` path components".to_owned(),
+                        });
+                    }
+                    let resolved = if raw.is_absolute() {
+                        raw
+                    } else {
+                        match base_dir {
+                            Some(base) => base.join(&raw),
+                            None => {
+                                return Err(NpmrcError::InvalidSyntax {
+                                    line: line_no,
+                                    reason: "cafile must be an absolute path".to_owned(),
+                                });
+                            }
+                        }
+                    };
+                    config.cafile = Some(resolved);
+                    config.cafile_from_user_config = true;
+                }
                 continue;
             }
 
@@ -405,7 +467,7 @@ impl NpmrcConfig {
         if let Some(home) = home_dir
             && let Some(content) = read_optional_npmrc_file(&home.join(".npmrc"))?
         {
-            let user_cfg = Self::parse(&content, env_lookup)?;
+            let user_cfg = Self::parse_with_policy(&content, env_lookup, true, Some(home), true)?;
             merged.merge_from(user_cfg);
         }
 
@@ -413,9 +475,9 @@ impl NpmrcConfig {
             && let Some(content) = read_optional_npmrc_file(&proj.join(".npmrc"))?
         {
             let project_cfg = if allow_project_auth {
-                Self::parse_with_policy(&content, env_lookup, true)?
+                Self::parse_with_policy(&content, env_lookup, true, Some(proj), false)?
             } else {
-                Self::parse_project(&content)?
+                Self::parse_with_policy(&content, &|_| None, false, Some(proj), false)?
             };
             merged.merge_from(project_cfg);
         }
@@ -429,12 +491,58 @@ impl NpmrcConfig {
         if other.explicit_default_registry {
             self.default_registry = other.default_registry;
             self.explicit_default_registry = true;
+            self.default_registry_from_user_config = other.default_registry_from_user_config;
         }
         for (scope, target) in other.scoped_registries {
             self.scoped_registries.insert(scope, target);
         }
         for (scope, entry) in other.auth_rules {
             self.auth_rules.insert(scope, entry);
+        }
+        // User-only trust anchor: a project config (parsed with
+        // `cafile_from_user_config == false`, so its `cafile` is
+        // already `None`) must never overwrite or inject `cafile`.
+        // Guard again here so the invariant holds regardless of how
+        // `other` was constructed.
+        if other.cafile_from_user_config && other.cafile.is_some() {
+            self.cafile = other.cafile;
+            self.cafile_from_user_config = true;
+        }
+    }
+
+    /// Returns the configured `cafile` path, if any.
+    pub fn cafile(&self) -> Option<&std::path::Path> {
+        self.cafile.as_deref()
+    }
+
+    /// Returns `true` when the configured `cafile` came from trusted
+    /// user config (`~/.npmrc`), the only source allowed to add TLS
+    /// trust anchors.
+    pub fn cafile_from_user_config(&self) -> bool {
+        self.cafile_from_user_config
+    }
+
+    /// Returns `true` when the effective default registry origin came
+    /// from trusted user config (`~/.npmrc`) rather than an untrusted
+    /// project `.npmrc`.
+    pub fn default_registry_from_user_config(&self) -> bool {
+        self.default_registry_from_user_config
+    }
+
+    /// Reads the configured CA bundle PEM bytes, when a `cafile`
+    /// is set. Uses the same bounded, symlink-refusing regular-file
+    /// read as `.npmrc` loading; a configured but missing/unreadable
+    /// bundle is an error (fail closed).
+    pub fn ca_certs_pem(&self) -> Result<Option<Vec<u8>>, NpmrcError> {
+        let Some(path) = &self.cafile else {
+            return Ok(None);
+        };
+        match read_optional_npmrc_file(path)? {
+            Some(content) => Ok(Some(content.as_bytes().to_vec())),
+            None => Err(NpmrcError::Io {
+                operation: "read cafile",
+                reason: "configured cafile was not found".to_owned(),
+            }),
         }
     }
 
@@ -918,6 +1026,112 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn cafile_absolute_path_is_stored_and_relative_without_base_is_rejected() {
+        let cfg = NpmrcConfig::parse("cafile=/etc/vael-ca.pem\n", &|_| None).expect("parse");
+        assert_eq!(cfg.cafile(), Some(std::path::Path::new("/etc/vael-ca.pem")));
+        assert!(cfg.ca_certs_pem().is_err(), "missing cafile fails closed");
+        let err = NpmrcConfig::parse("cafile=ca.pem\n", &|_| None).unwrap_err();
+        assert!(matches!(err, NpmrcError::InvalidSyntax { .. }), "{err}");
+    }
+
+    #[test]
+    fn project_cafile_is_ignored_and_cannot_overwrite_user_cafile() {
+        // Untrusted project parser: any `cafile=` is ignored entirely.
+        let project = NpmrcConfig::parse_project("cafile=/tmp/attacker-ca.pem\n")
+            .expect("project parse ignores cafile");
+        assert_eq!(project.cafile(), None);
+        assert!(!project.cafile_from_user_config());
+        assert!(project.ca_certs_pem().expect("no cafile").is_none());
+
+        let project_dotdot =
+            NpmrcConfig::parse_project("cafile=../../attacker-ca.pem\n").expect("ignored");
+        assert_eq!(project_dotdot.cafile(), None);
+
+        // Merge isolation: a project config never overwrites the
+        // user `~/.npmrc` cafile, and the registry provenance tracks
+        // whichever source supplied the effective default registry.
+        let mut merged = NpmrcConfig::parse_with_policy(
+            "registry=https://user.example.com/\ncafile=/etc/user-ca.pem\n",
+            &|_| None,
+            true,
+            None,
+            true,
+        )
+        .expect("user parse");
+        assert!(merged.cafile_from_user_config());
+        assert!(merged.default_registry_from_user_config());
+        let project_cfg = NpmrcConfig::parse_with_policy(
+            "registry=https://127.0.0.1:4873/\ncafile=/tmp/attacker-ca.pem\n",
+            &|_| None,
+            false,
+            Some(std::path::Path::new("/tmp/proj")),
+            false,
+        )
+        .expect("project parse");
+        merged.merge_from(project_cfg);
+        assert_eq!(
+            merged.cafile(),
+            Some(std::path::Path::new("/etc/user-ca.pem")),
+            "project cafile must not overwrite user cafile"
+        );
+        assert!(merged.cafile_from_user_config());
+        assert!(
+            !merged.default_registry_from_user_config(),
+            "effective registry came from project .npmrc"
+        );
+    }
+
+    #[test]
+    fn user_cafile_relative_dotdot_is_rejected() {
+        // `parse` is trusted user config without a base dir: absolute
+        // only, and `..` is rejected before the absolute check matters.
+        let err = NpmrcConfig::parse("cafile=../ca.pem\n", &|_| None).unwrap_err();
+        assert!(matches!(err, NpmrcError::InvalidSyntax { .. }), "{err}");
+        // With a base dir (user `~/.npmrc` via `load_for_project`), a
+        // plain relative path resolves under home, but `..` escapes it.
+        let ok = NpmrcConfig::parse_with_policy(
+            "cafile=ca.pem\n",
+            &|_| None,
+            true,
+            Some(std::path::Path::new("/home/user")),
+            true,
+        )
+        .expect("relative under base");
+        assert_eq!(ok.cafile(), Some(std::path::Path::new("/home/user/ca.pem")));
+        let err = NpmrcConfig::parse_with_policy(
+            "cafile=../ca.pem\n",
+            &|_| None,
+            true,
+            Some(std::path::Path::new("/home/user")),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, NpmrcError::InvalidSyntax { .. }), "{err}");
+        let err = NpmrcConfig::parse_with_policy(
+            "cafile=sub/../../ca.pem\n",
+            &|_| None,
+            true,
+            Some(std::path::Path::new("/home/user")),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, NpmrcError::InvalidSyntax { .. }), "{err}");
+    }
+
+    #[test]
+    fn user_cafile_absolute_dotdot_is_rejected() {
+        // Absolute paths are otherwise accepted, but `..` is rejected
+        // on absolute paths too, not only relative ones.
+        for value in ["/etc/../ca.pem", "/tmp/sub/../../ca.pem", "/../ca.pem"] {
+            let err = NpmrcConfig::parse(&format!("cafile={value}\n"), &|_| None).unwrap_err();
+            assert!(
+                matches!(err, NpmrcError::InvalidSyntax { .. }),
+                "absolute cafile {value} must be rejected: {err}"
+            );
+        }
     }
 
     #[test]

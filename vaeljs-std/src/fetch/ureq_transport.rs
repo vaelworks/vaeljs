@@ -7,8 +7,8 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::transport::{Connector, Either, NextTimeout, Transport};
@@ -275,6 +275,10 @@ enum ConnectMode {
 pub(crate) struct CancellableSocketConnector {
     cancel: FetchCancelToken,
     mode: ConnectMode,
+    /// Optional slot receiving the connected peer IP on every successful
+    /// connect (S3 stream rechecks read it after the response opens).
+    /// `None` preserves the zero-cost legacy connector.
+    peer_ip: Option<Arc<Mutex<Option<IpAddr>>>>,
 }
 
 impl fmt::Debug for CancellableSocketConnector {
@@ -292,6 +296,7 @@ impl CancellableSocketConnector {
         Self {
             cancel,
             mode: ConnectMode::S3,
+            peer_ip: None,
         }
     }
 
@@ -309,6 +314,22 @@ impl CancellableSocketConnector {
                 deadline,
                 deadline_hook,
             },
+            peer_ip: None,
+        }
+    }
+
+    /// Installs the peer-IP slot filled on every successful connect.
+    pub(crate) fn with_peer_ip_slot(mut self, peer_ip: Option<Arc<Mutex<Option<IpAddr>>>>) -> Self {
+        self.peer_ip = peer_ip;
+        self
+    }
+
+    fn record_peer(&self, stream: &TcpStream, fallback: IpAddr) {
+        if let Some(slot) = &self.peer_ip {
+            let ip = stream.peer_addr().map_or(fallback, |addr| addr.ip());
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(ip);
+            }
         }
     }
 }
@@ -343,6 +364,7 @@ impl<In: Transport> Connector<In> for CancellableSocketConnector {
                     };
                     match attempt {
                         Ok(stream) => {
+                            self.record_peer(&stream, addr.ip());
                             connected = Some(stream);
                             break;
                         }
@@ -380,6 +402,9 @@ impl<In: Transport> Connector<In> for CancellableSocketConnector {
                     hook_ref,
                 )
                 .map_err(map_connect_error)?;
+                if let Ok(peer) = stream.peer_addr() {
+                    self.record_peer(&stream, peer.ip());
+                }
                 (stream, Some(*deadline), deadline_hook.clone())
             }
         };

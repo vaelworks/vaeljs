@@ -89,8 +89,9 @@ mod sftp;
 mod types;
 
 pub use client::{
-    Connection, QueuedOp, ShutdownHandle, SshState, connect, connect_with_cancel, validate_host,
-    validate_username,
+    Connection, QueuedOp, ShutdownHandle, SshPermissionAuthorizer, SshState, connect,
+    connect_with_authorizer, connect_with_cancel, connect_with_cancel_and_authorizer,
+    validate_host, validate_username,
 };
 pub use error::{SshError, SshErrorCode};
 pub use types::{

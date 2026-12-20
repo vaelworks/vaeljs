@@ -261,6 +261,7 @@ function installOtel(ops, internals) {
         "VAEL_OTEL_OVERFLOW", "VAEL_OTEL_ENCODING", "VAEL_OTEL_TIMEOUT",
         "VAEL_OTEL_NETWORK", "VAEL_OTEL_TLS", "VAEL_OTEL_HTTP",
         "VAEL_OTEL_RESPONSE", "VAEL_OTEL_PARTIAL", "VAEL_OTEL_INTERNAL",
+        "VAEL_PERMISSION_DENIED",
     ]);
     const DEFAULT_MESSAGES = {
         VAEL_OTEL_CONFIG: "invalid OTLP configuration",
@@ -278,6 +279,7 @@ function installOtel(ops, internals) {
         VAEL_OTEL_RESPONSE: "OTLP collector acknowledgement was invalid",
         VAEL_OTEL_PARTIAL: "OTLP collector partially rejected the request",
         VAEL_OTEL_INTERNAL: "internal OTLP failure",
+        VAEL_PERMISSION_DENIED: "Permission denied",
     };
 
     class OtelError extends NativeError {

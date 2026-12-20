@@ -1495,7 +1495,19 @@ pub(super) fn install<'js>(
         #[cfg(all(feature = "vael-log", not(target_arch = "wasm32")))]
         log_file_allowed,
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
-        otel_state: RefCell::new(Some(crate::otel::OtelState::new())),
+        otel_state: RefCell::new(Some(crate::otel::OtelState::new(if permission_fast_path {
+            None
+        } else {
+            crate::perm_state::net_authorizer_from_snapshot(
+                &crate::perm_state::PermSnapshot {
+                    engine: std::sync::Arc::clone(&permissions),
+                    cwd: permission_cwd.clone(),
+                    fast_path: false,
+                },
+                "vael:otel",
+                "otel",
+            )
+        }))),
         #[cfg(any(
             feature = "vael-fetch",
             feature = "vael-log",

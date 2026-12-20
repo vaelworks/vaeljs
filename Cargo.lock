@@ -5203,6 +5203,8 @@ dependencies = [
  "neotales-exec",
  "neotales-exec-script",
  "neotales-ssh",
+ "rcgen",
+ "rustls",
  "serde_json",
  "sha2",
  "tempfile",
@@ -5328,9 +5330,12 @@ dependencies = [
  "neotales-args",
  "neotales-exec",
  "neotales-exec-script",
+ "rcgen",
+ "rustls",
  "serde_json",
  "sha2",
  "tempfile",
+ "url",
  "vaeljs-dts",
  "vaeljs-lite-core",
  "vaeljs-manifest",
@@ -5536,6 +5541,7 @@ dependencies = [
  "url",
  "vaeljs-manifest",
  "vaeljs-module-policy",
+ "webpki-root-certs",
 ]
 
 [[package]]

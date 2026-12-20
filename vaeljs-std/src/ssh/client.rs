@@ -196,6 +196,17 @@ pub(crate) struct ActiveConnection {
     pub(crate) cached_sftp: Option<sftp::CachedSftp>,
     /// Number of times the SFTP subsystem channel was opened. Test-visible.
     pub(crate) sftp_channel_opens: u32,
+    /// Runtime-permission authorizer retained for the life of this
+    /// session so every later `exec`/SFTP channel use re-authorizes
+    /// the pinned peer (a post-connect `revokeSync` closes the
+    /// session instead of being ignored). `None` on the fast path.
+    pub(crate) authorizer: Option<Arc<dyn SshPermissionAuthorizer>>,
+    /// Pinned logical peer host from the vetted dial.
+    pub(crate) peer_host: String,
+    /// Pinned peer port from the vetted dial.
+    pub(crate) peer_port: u16,
+    /// Pinned connected peer IP from the vetted dial.
+    pub(crate) peer_ip: std::net::IpAddr,
 }
 
 impl Drop for ActiveConnection {
@@ -359,6 +370,20 @@ impl Connection {
             self.active = Some(active);
             return Err(SshError::default_limit());
         }
+        // Every new channel is a fresh use of the pinned peer: in
+        // checked mode re-authorize before opening it, closing the
+        // session on veto so a post-connect revoke takes effect.
+        if let Some(authorizer) = &active.authorizer
+            && let Err(permission) = authorizer.authorize_connect(
+                Some(&active.peer_host),
+                active.peer_port,
+                Some(active.peer_ip),
+            )
+        {
+            drop(active);
+            self.shutdown_handle.shutdown();
+            return Err(SshError::permission_denied(permission));
+        }
         if let Err(err) = sftp::clear_cached_sftp(&mut active) {
             drop(active);
             self.shutdown_handle.shutdown();
@@ -400,12 +425,58 @@ impl Connection {
         result
     }
 
+    /// Re-authorizes the pinned peer for one new SFTP channel use.
+    /// No-op without an authorizer (sealed fast path); on veto the
+    /// session is closed and the denial is returned, so a
+    /// post-connect `revokeSync` stops later SFTP operations.
+    fn reauthorize_peer(&mut self) -> Result<(), SshError> {
+        let verdict = {
+            let Some(active) = &self.active else {
+                return Err(SshError::Closed);
+            };
+            let Some(authorizer) = &active.authorizer else {
+                return Ok(());
+            };
+            authorizer.authorize_connect(
+                Some(&active.peer_host),
+                active.peer_port,
+                Some(active.peer_ip),
+            )
+        };
+        match verdict {
+            Ok(()) => Ok(()),
+            Err(permission) => {
+                self.active = None;
+                self.shutdown_handle.shutdown();
+                Err(SshError::permission_denied(permission))
+            }
+        }
+    }
+
+    /// Checked-mode local-transfer guard: with an authorizer
+    /// installed there is no verified local-handle adapter, so
+    /// local-path SFTP transfers fail closed (spec §7.4) instead of
+    /// authorizing a path and then reopening it unchecked.
+    fn deny_checked_local_transfer(&mut self, permission: &'static str) -> Result<(), SshError> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.authorizer.is_some())
+        {
+            self.active = None;
+            self.shutdown_handle.shutdown();
+            return Err(SshError::permission_denied(permission));
+        }
+        Ok(())
+    }
+
     /// Queries metadata (`SSH_FXP_STAT`, following symbolic links) for `remote_path`.
     ///
     /// Pre-flight argument validation errors and SFTP protocol status errors
     /// ([`crate::ssh::SshErrorCode::Sftp`]) leave the connection open if
     /// cleanup succeeds. Fatal transport, timeout, or channel errors abort it.
     pub fn sftp_stat(&mut self, remote_path: &str) -> Result<SftpStat, SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(false);
         let res = sftp::stat(&mut self.active, budget, remote_path);
         self.finish_sftp(res)
@@ -422,6 +493,7 @@ impl Connection {
         remote_path: &str,
         max_entries: Option<usize>,
     ) -> Result<Vec<SftpDirEntry>, SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(false);
         let res = sftp::read_dir(&mut self.active, budget, remote_path, max_entries);
         self.finish_sftp(res)
@@ -429,6 +501,7 @@ impl Connection {
 
     /// Creates a remote directory at `remote_path` with optional POSIX permissions.
     pub fn sftp_mkdir(&mut self, remote_path: &str, mode: Option<u32>) -> Result<(), SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(false);
         let res = sftp::mkdir(&mut self.active, budget, remote_path, mode);
         self.finish_sftp(res)
@@ -436,6 +509,7 @@ impl Connection {
 
     /// Removes a remote file or symbolic link at `remote_path`.
     pub fn sftp_remove(&mut self, remote_path: &str) -> Result<(), SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(false);
         let res = sftp::remove(&mut self.active, budget, remote_path);
         self.finish_sftp(res)
@@ -443,6 +517,7 @@ impl Connection {
 
     /// Removes an empty remote directory at `remote_path`.
     pub fn sftp_rmdir(&mut self, remote_path: &str) -> Result<(), SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(false);
         let res = sftp::rmdir(&mut self.active, budget, remote_path);
         self.finish_sftp(res)
@@ -459,6 +534,10 @@ impl Connection {
         remote_path: &str,
         options: &SftpTransferOptions,
     ) -> Result<SftpTransferResult, SshError> {
+        // Checked mode has no verified local-handle adapter: fail
+        // closed before any local file is opened.
+        self.deny_checked_local_transfer("fs:read")?;
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(true);
         let res = sftp::upload(&mut self.active, budget, local_path, remote_path, options);
         self.finish_sftp(res)
@@ -476,6 +555,8 @@ impl Connection {
         local_path: &Path,
         options: &SftpTransferOptions,
     ) -> Result<SftpTransferResult, SshError> {
+        self.deny_checked_local_transfer("fs:write")?;
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(true);
         let res = sftp::download(&mut self.active, budget, remote_path, local_path, options);
         self.finish_sftp(res)
@@ -506,6 +587,7 @@ impl Connection {
         max_bytes: u64,
         follow_symlinks: bool,
     ) -> Result<Vec<u8>, SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(true);
         let result = sftp::read_file(&mut self.active, budget, path, max_bytes, follow_symlinks);
         self.finish_sftp(result)
@@ -533,6 +615,7 @@ impl Connection {
         bytes: &[u8],
         options: &super::SftpWriteOptions,
     ) -> Result<(), SshError> {
+        self.reauthorize_peer()?;
         let budget = self.sftp_budget(true);
         let result = sftp::write_file(&mut self.active, budget, path, bytes, options);
         self.finish_sftp(result)
@@ -619,7 +702,7 @@ impl SshState {
         if self.connections.len() >= self.max_connections {
             return Err(SshError::limit("too many open SSH connections"));
         }
-        let connection = connect_validated(validated, None)?;
+        let connection = connect_validated(validated, None, None)?;
         self.insert(connection)
     }
 
@@ -756,6 +839,98 @@ impl SshState {
     }
 }
 
+/// Runtime-permission authorizer consulted at the SSH dial and
+/// agent boundaries.
+///
+/// Engine bindings install an implementation backed by the runtime
+/// permission engine whenever the runtime is not on the sealed
+/// unrestricted fast path. Implementations return the canonical
+/// denied permission (`domain:verb`, never a target value) on veto;
+/// the veto surfaces as [`crate::ssh::SshErrorCode::PermissionDenied`]
+/// (`VAEL_PERMISSION_DENIED`) before any socket is opened. The
+/// explicit host-key trust policy is unaffected: it is verified
+/// exactly as before, after a permitted dial.
+pub trait SshPermissionAuthorizer: Send + Sync {
+    /// Authorizes one DNS question for `host` before resolution.
+    /// Literal-IP hosts never reach this hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_dns(&self, host: &str) -> Result<(), String>;
+
+    /// Authorizes one connect endpoint. Called with
+    /// `ip == None` before resolution and again for every resolved
+    /// concrete IP before `connect()`, so a DNS answer pointing at
+    /// a denied address never opens a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<std::net::IpAddr>,
+    ) -> Result<(), String>;
+
+    /// Authorizes contacting the SSH agent at `socket_path` before
+    /// any agent I/O. `from_env` is true when the path was resolved
+    /// from `SSH_AUTH_SOCK` (the env read itself is part of the
+    /// check); explicit `agentSocket` paths pass false. A checked
+    /// implementation covers `sys:control@resource:agent`, the
+    /// `env:read@key:SSH_AUTH_SOCK` lookup when `from_env`, and
+    /// `net:ipc` on the canonical socket/pipe path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_agent(&self, socket_path: &str, from_env: bool) -> Result<(), String>;
+
+    /// Authorizes agent use *before* the `SSH_AUTH_SOCK` value itself
+    /// is read: `sys:control@resource:agent` always, plus
+    /// `env:read@key:SSH_AUTH_SOCK` when `from_env`. The checked
+    /// connect flow calls this before [`Self::agent_env_value`], so
+    /// the environment is never probed (and no existence oracle is
+    /// exposed) before authorization. The default preserves legacy
+    /// implementations, whose [`Self::authorize_agent`] still runs
+    /// through [`Self::authorize_agent_path`] before any agent I/O;
+    /// checked engine implementations override this to split the
+    /// sys/env checks from the IPC path check.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_agent_access(&self, from_env: bool) -> Result<(), String> {
+        let _ = from_env;
+        Ok(())
+    }
+
+    /// Authorizes the pinned agent socket/pipe path (`net:ipc` on
+    /// its canonical form). The default delegates to
+    /// [`Self::authorize_agent`] with `from_env = false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_agent_path(&self, socket_path: &str) -> Result<(), String> {
+        self.authorize_agent(socket_path, false)
+    }
+
+    /// Returns the agent environment value for `key` from the
+    /// authorizer's own (runtime-isolated) environment store. Only
+    /// called after [`Self::authorize_agent_access`] succeeds, so a
+    /// checked implementation may read its store here without
+    /// exposing an existence oracle. The default reads the host
+    /// process environment, preserving the legacy flow for direct
+    /// embedders without an isolated store.
+    fn agent_env_value(&self, key: &str) -> Option<String> {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+}
+
 /// Validates options, connects, verifies host trust, authenticates, and
 /// returns one synchronous [`Connection`].
 ///
@@ -763,8 +938,24 @@ impl SshState {
 /// never open a TCP socket. Agent authentication is deferred until after server
 /// host-key verification succeeds.
 pub fn connect(options: ConnectOptions) -> Result<Connection, SshError> {
+    connect_with_authorizer(options, None)
+}
+
+/// Like [`connect`] with a runtime-permission authorizer consulted
+/// before DNS, on every resolved IP before dialing, and (for agent
+/// authentication) before the agent is contacted or the SSH host is
+/// dialed.
+///
+/// # Errors
+///
+/// Returns [`crate::ssh::SshErrorCode::PermissionDenied`] when the authorizer
+/// vetoes an effect, plus the same errors as [`connect`].
+pub fn connect_with_authorizer(
+    options: ConnectOptions,
+    authorizer: Option<Arc<dyn SshPermissionAuthorizer>>,
+) -> Result<Connection, SshError> {
     let validated = validate_options(options)?;
-    connect_validated(validated, None)
+    connect_validated(validated, None, authorizer)
 }
 
 /// Validates options, connects, verifies host trust, authenticates, and
@@ -778,11 +969,26 @@ pub fn connect_with_cancel(
     options: ConnectOptions,
     cancelled: &AtomicBool,
 ) -> Result<Connection, SshError> {
+    connect_with_cancel_and_authorizer(options, cancelled, None)
+}
+
+/// Like [`connect_with_cancel`] with a runtime-permission
+/// authorizer (see [`connect_with_authorizer`]).
+///
+/// # Errors
+///
+/// Returns [`crate::ssh::SshErrorCode::PermissionDenied`] when the authorizer
+/// vetoes an effect, plus the same errors as [`connect_with_cancel`].
+pub fn connect_with_cancel_and_authorizer(
+    options: ConnectOptions,
+    cancelled: &AtomicBool,
+    authorizer: Option<Arc<dyn SshPermissionAuthorizer>>,
+) -> Result<Connection, SshError> {
     if cancelled.load(Ordering::Acquire) {
         return Err(SshError::Closed);
     }
     let validated = validate_options(options)?;
-    connect_validated(validated, Some(cancelled))
+    connect_validated(validated, Some(cancelled), authorizer)
 }
 
 fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
@@ -866,9 +1072,66 @@ fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshErro
     })
 }
 
+/// Checked-mode agent path resolution, in authorization order:
+/// `sys:control@resource:agent` (plus `env:read@key:SSH_AUTH_SOCK`
+/// when the path comes from the environment) is evaluated *before*
+/// the value is read through the authorizer's runtime env store;
+/// the pinned path is then IPC-checked. An unset/empty env value
+/// after authorization fails immediately. Returns
+/// `(pinned_path, from_env)`.
+fn resolve_checked_agent_path(
+    authorizer: &dyn SshPermissionAuthorizer,
+    socket: &Option<String>,
+) -> Result<(String, bool), SshError> {
+    if let Some(explicit) = socket {
+        authorizer
+            .authorize_agent_access(false)
+            .map_err(SshError::permission_denied)?;
+        authorizer
+            .authorize_agent_path(explicit)
+            .map_err(SshError::permission_denied)?;
+        return Ok((explicit.clone(), false));
+    }
+    #[cfg(unix)]
+    {
+        authorizer
+            .authorize_agent_access(true)
+            .map_err(SshError::permission_denied)?;
+        let path = authorizer
+            .agent_env_value("SSH_AUTH_SOCK")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| SshError::agent("SSH_AUTH_SOCK is not set"))?;
+        authorizer
+            .authorize_agent_path(&path)
+            .map_err(SshError::permission_denied)?;
+        Ok((path, true))
+    }
+    #[cfg(windows)]
+    {
+        authorizer
+            .authorize_agent_access(false)
+            .map_err(SshError::permission_denied)?;
+        let path = r"\\.\pipe\openssh-ssh-agent".to_owned();
+        authorizer
+            .authorize_agent_path(&path)
+            .map_err(SshError::permission_denied)?;
+        Ok((path, false))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        authorizer
+            .authorize_agent_access(false)
+            .map_err(SshError::permission_denied)?;
+        Err(SshError::agent(
+            "the SSH agent is unsupported on this platform",
+        ))
+    }
+}
+
 fn connect_validated(
-    options: ValidatedConnect,
+    mut options: ValidatedConnect,
     cancelled: Option<&AtomicBool>,
+    authorizer: Option<Arc<dyn SshPermissionAuthorizer>>,
 ) -> Result<Connection, SshError> {
     if is_cancelled(cancelled) {
         return Err(SshError::Closed);
@@ -881,7 +1144,29 @@ fn connect_validated(
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
-    let stream = dial(&options.host, options.port, deadline, cancelled)?;
+    // Checked mode: authorize the agent *before* the socket path is
+    // read (sys/env access first, then the runtime-store value, then
+    // the IPC path check) and pin the result here, so the later
+    // agent enumeration can neither re-read `SSH_AUTH_SOCK` nor
+    // contact an unauthorized agent. An unset/empty env value fails
+    // immediately instead of lingering as an unpinned agent auth.
+    // (The agent is still only *contacted* after host-key
+    // verification, exactly as in the unchecked flow.)
+    let mut agent_recheck: Option<(String, bool)> = None;
+    if let Some(authorizer) = &authorizer
+        && let ValidatedAuth::Agent { socket } = &options.auth
+    {
+        let (path, from_env) = resolve_checked_agent_path(&**authorizer, socket)?;
+        agent_recheck = Some((path.clone(), from_env));
+        options.auth = ValidatedAuth::Agent { socket: Some(path) };
+    }
+    let (stream, peer_ip) = dial(
+        &options.host,
+        options.port,
+        deadline,
+        cancelled,
+        authorizer.as_deref(),
+    )?;
     if is_cancelled(cancelled) {
         return Err(SshError::Closed);
     }
@@ -940,6 +1225,15 @@ fn connect_validated(
     set_deadline(&deadline_cell, deadline)?;
 
     let agent_auth = matches!(options.auth, ValidatedAuth::Agent { .. });
+    // Re-verify the pinned agent (sys/env access plus `net:ipc` on
+    // the canonical path, re-canonicalized now) immediately before
+    // contacting it, so a `revokeSync` landing during dial/handshake
+    // takes effect.
+    if let (Some(authorizer), Some((path, from_env))) = (&authorizer, &agent_recheck) {
+        authorizer
+            .authorize_agent(path, *from_env)
+            .map_err(SshError::permission_denied)?;
+    }
     let methods = match options.auth {
         ValidatedAuth::Method(method) => vec![method],
         ValidatedAuth::Agent { socket } => agent_methods(socket.as_deref(), deadline)?,
@@ -969,6 +1263,16 @@ fn connect_validated(
             shutdown_handle: shutdown_handle.clone(),
             cached_sftp: None,
             sftp_channel_opens: 0,
+            authorizer: authorizer.clone(),
+            // Only retained for checked-mode rechecks; the sealed
+            // fast path keeps an empty placeholder (no clone).
+            peer_host: if authorizer.is_some() {
+                options.host.clone()
+            } else {
+                String::new()
+            },
+            peer_port: options.port,
+            peer_ip,
         }),
         shutdown_handle,
         exec_timeout: options.exec_timeout,
@@ -1442,7 +1746,10 @@ where
 /// Enumerates an explicitly opted-in Unix agent and builds its auth methods.
 ///
 /// Called only after server host-key verification succeeds. Connects to
-/// `socket` when provided, or reads `SSH_AUTH_SOCK` otherwise.
+/// `socket` when provided, or reads `SSH_AUTH_SOCK` otherwise. In
+/// checked mode `socket` is always the pinned, pre-authorized path
+/// (see `resolve_checked_agent_path`), so the env read below is
+/// unreachable there; it serves only the unchecked legacy flow.
 #[cfg(unix)]
 fn agent_methods(
     socket: Option<&str>,
@@ -1688,17 +1995,38 @@ where
 }
 
 /// Resolves and dials the host, enforcing `deadline` across both name
-/// resolution and TCP connect attempts.
+/// resolution and TCP connect attempts. With an authorizer installed,
+/// DNS and the logical connect endpoint are authorized before
+/// resolution and every resolved concrete IP is authorized before
+/// any dial; the dial itself only ever connects to those vetted
+/// `SocketAddr`s (no second resolution), so a rebinding answer can
+/// never reach the peer.
 fn dial(
     host: &str,
     port: u16,
     deadline: Instant,
     cancelled: Option<&AtomicBool>,
-) -> Result<TcpStream, SshError> {
+    authorizer: Option<&dyn SshPermissionAuthorizer>,
+) -> Result<(TcpStream, std::net::IpAddr), SshError> {
     if is_cancelled(cancelled) {
         return Err(SshError::Closed);
     }
-    let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    let literal_ip = host.parse::<std::net::IpAddr>().ok();
+    if let Some(authorizer) = authorizer {
+        if let Some(ip) = literal_ip {
+            authorizer
+                .authorize_connect(Some(host), port, Some(ip))
+                .map_err(SshError::permission_denied)?;
+        } else {
+            authorizer
+                .authorize_dns(host)
+                .map_err(SshError::permission_denied)?;
+            authorizer
+                .authorize_connect(Some(host), port, None)
+                .map_err(SshError::permission_denied)?;
+        }
+    }
+    let addresses = if let Some(ip) = literal_ip {
         vec![std::net::SocketAddr::new(ip, port)]
     } else {
         let host_owned = host.to_owned();
@@ -1708,6 +2036,17 @@ fn dial(
                 .map(|iter| iter.collect())
         })?
     };
+    if let Some(authorizer) = authorizer
+        && literal_ip.is_none()
+    {
+        // Reject the whole answer set if any candidate is forbidden
+        // (mixed public/private answers included), before dialing.
+        for address in &addresses {
+            authorizer
+                .authorize_connect(Some(host), port, Some(address.ip()))
+                .map_err(SshError::permission_denied)?;
+        }
+    }
     let mut last_error = None;
     for address in addresses {
         if is_cancelled(cancelled) {
@@ -1723,7 +2062,7 @@ fn dial(
                 if is_cancelled(cancelled) {
                     return Err(SshError::Closed);
                 }
-                return Ok(stream);
+                return Ok((stream, address.ip()));
             }
             Err(error) => {
                 if is_cancelled(cancelled) {

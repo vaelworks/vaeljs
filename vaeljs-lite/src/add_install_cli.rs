@@ -608,6 +608,26 @@ struct BuiltClients {
 }
 
 #[cfg(feature = "npm")]
+/// Whether `origin` is a strict loopback HTTPS registry: `https`
+/// scheme, no userinfo, and host `localhost`, an IPv4 loopback
+/// (`127.0.0.0/8`), or IPv6 `::1`. Private/link-local/unspecified
+/// ranges never qualify.
+fn registry_origin_is_strict_loopback(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip).is_loopback(),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip).is_loopback(),
+        None => false,
+    }
+}
+
+#[cfg(feature = "npm")]
 fn build_clients(project_dir: &std::path::Path, offline: bool) -> Result<BuiltClients, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -624,11 +644,29 @@ fn build_clients(project_dir: &std::path::Path, offline: bool) -> Result<BuiltCl
         });
     }
     let origin = npmrc.default_registry_origin().to_owned();
-    let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
-    let jsr = vaeljs_npm::RemoteJsrRegistry::with_client(&client);
-    let github = vaeljs_npm::RemoteGithubClient::with_client(&client);
+    // Shared client for jsr/github: never carries extra trust
+    // anchors or a private-IP opt-in.
+    let shared_client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
+    // Dedicated npm client: the only client that may carry the
+    // user-configured `cafile` trust anchors, and (only for a
+    // strict-loopback registry configured in trusted user
+    // `~/.npmrc`, never an untrusted project `.npmrc`) the
+    // per-origin loopback exception. Guest runtimes never take this path.
+    let mut npm_remote_options = vaeljs_remote::RemoteOptions::new();
+    if npmrc.cafile_from_user_config()
+        && let Some(pem) = npmrc.ca_certs_pem().map_err(|err| err.to_string())?
+    {
+        let ders = vaeljs_remote::pem_certificates(&pem)?;
+        npm_remote_options = npm_remote_options.with_ca_cert_ders(ders);
+    }
+    if npmrc.default_registry_from_user_config() && registry_origin_is_strict_loopback(&origin) {
+        npm_remote_options = npm_remote_options.with_allowed_loopback_origin(origin.clone());
+    }
+    let npm_client = vaeljs_remote::RemoteClient::new(npm_remote_options);
+    let jsr = vaeljs_npm::RemoteJsrRegistry::with_client(&shared_client);
+    let github = vaeljs_npm::RemoteGithubClient::with_client(&shared_client);
     let npm = Box::new(vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(
-        origin, client, npmrc, false,
+        origin, npm_client, npmrc, false,
     ));
     Ok(BuiltClients {
         npm,
