@@ -579,7 +579,9 @@ impl LiveChild {
                     ));
                     return;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                // EX-1: after SIGKILL the child dies in well under 1 ms;
+                // a 10 ms reap tick only added shutdown latency.
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
                 Err(_) => {
                     self.exit.record(wait_io_error());
                     return;
@@ -954,11 +956,14 @@ fn spawn_reader(
         let mut buf = vec![0u8; READ_CHUNK];
         loop {
             if child.kill_flag.load(Ordering::Acquire) {
+                // EX-1: EOF also wakes the waiter (pipe-bound fast exits).
+                child.cancel.notify_waiters();
                 pipe.mark_eof();
                 return;
             }
             match reader.read(&mut buf).await {
                 Ok(0) => {
+                    child.cancel.notify_waiters();
                     pipe.mark_eof();
                     return;
                 }
@@ -986,18 +991,108 @@ fn spawn_reader(
                         PushOutcome::Aborted => {
                             // Killed/dropped while backpressured: stop
                             // quietly (no overflow flag).
+                            child.cancel.notify_waiters();
                             pipe.mark_eof();
                             return;
                         }
                     }
                 }
                 Err(_) => {
+                    child.cancel.notify_waiters();
                     pipe.mark_eof();
                     return;
                 }
             }
         }
     });
+}
+
+/// EX-1: park the waiter until a wakeup event, not a fixed 20 ms tick.
+///
+/// Unix: a `SIGCHLD` stream (registered before the first `try_wait` in
+/// the loop, so an exit can never be missed) plus the `cancel`
+/// notification (kill/abort/overflow and reader-EOF paths all fire it).
+/// A 5 ms tick remains only when the signal driver could not be created
+/// (no I/O driver enabled), so the waiter can never hang. Windows: no
+/// `SIGCHLD` exists, so the `cancel` notification (pipe EOF wakes fast
+/// piped children in ~0 ms) is paired with a short 5 ms tick for
+/// inherited-stdio children. The timeout deadline arm is unchanged.
+#[cfg(unix)]
+async fn wait_for_wake<F>(
+    child: &LiveChild,
+    mut notified: std::pin::Pin<&mut F>,
+    deadline: Option<tokio::time::Instant>,
+    sigchild: &mut Option<tokio::signal::unix::Signal>,
+) where
+    F: std::future::Future<Output = ()> + ?Sized,
+{
+    let has_sigchild = sigchild.is_some();
+    let tick = async move {
+        if !has_sigchild {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(tick);
+    let sigchild_fut = async {
+        match sigchild.as_mut() {
+            Some(stream) => {
+                let _ = stream.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(sigchild_fut);
+    if let Some(at) = deadline {
+        tokio::select! {
+            _ = notified.as_mut() => {}
+            _ = &mut sigchild_fut => {}
+            _ = &mut tick => {}
+            _ = tokio::time::sleep_until(at) => {
+                child.killed.store(true, Ordering::Release);
+                child.kill_flag.store(true, Ordering::Release);
+                child.deliver_kill("SIGKILL");
+                child.close_pipes();
+            }
+        }
+    } else {
+        tokio::select! {
+            _ = notified.as_mut() => {}
+            _ = &mut sigchild_fut => {}
+            _ = &mut tick => {}
+        }
+    }
+}
+
+/// Non-Unix twin of [`wait_for_wake`]: `cancel` notifications (kill and
+/// pipe-EOF paths) wake immediately; a 5 ms tick covers inherited-stdio
+/// children on Windows where no `SIGCHLD` equivalent is available here.
+#[cfg(not(unix))]
+async fn wait_for_wake<F>(
+    child: &LiveChild,
+    mut notified: std::pin::Pin<&mut F>,
+    deadline: Option<tokio::time::Instant>,
+) where
+    F: std::future::Future<Output = ()> + ?Sized,
+{
+    if let Some(at) = deadline {
+        tokio::select! {
+            _ = notified.as_mut() => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            _ = tokio::time::sleep_until(at) => {
+                child.killed.store(true, Ordering::Release);
+                child.kill_flag.store(true, Ordering::Release);
+                child.deliver_kill("SIGKILL");
+                child.close_pipes();
+            }
+        }
+    } else {
+        tokio::select! {
+            _ = notified.as_mut() => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
 }
 
 fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
@@ -1007,6 +1102,13 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
         _ => None,
     };
     tokio::spawn(async move {
+        // EX-1: register the SIGCHLD stream before the first `try_wait`
+        // so a child exiting at any point after spawn is observed via
+        // the stream (the loop's first `try_wait` still catches a child
+        // that already exited before this task ran).
+        #[cfg(unix)]
+        let mut sigchild =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
         loop {
             if child.exit.is_done() {
                 return;
@@ -1022,6 +1124,13 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
                 // (a first successful user kill already recorded wins).
                 child.deliver_kill("SIGKILL");
             }
+            // EX-1: enable the cancel notification BEFORE `try_wait` so a
+            // kill/EOF racing the poll below can never lose its wakeup
+            // (with event wakeup there is no 20 ms tick to paper over a
+            // lost notification).
+            let notified = child.cancel.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let kill = child.kill_flag.load(Ordering::Acquire);
             if kill {
                 // R8: any kill observed here (timeout/abort/overflow)
@@ -1073,25 +1182,10 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
                 }
                 None => {}
             }
-            let notified = child.cancel.notified();
-            if let Some(at) = deadline {
-                tokio::select! {
-                    _ = notified => {}
-                    _ = tokio::time::sleep_until(at) => {
-                        child.killed.store(true, Ordering::Release);
-                        child.kill_flag.store(true, Ordering::Release);
-                        child.deliver_kill("SIGKILL");
-                        // R8: timeout teardown wakes backpressured readers.
-                        child.close_pipes();
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-            } else {
-                tokio::select! {
-                    _ = notified => {}
-                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-            }
+            #[cfg(unix)]
+            wait_for_wake(&child, notified.as_mut(), deadline, &mut sigchild).await;
+            #[cfg(not(unix))]
+            wait_for_wake(&child, notified.as_mut(), deadline).await;
         }
     });
 }

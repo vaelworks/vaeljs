@@ -7,7 +7,8 @@
 //! * Drains `stdout` and `stderr` concurrently on scoped reader threads capped at
 //!   [`SpawnOptions::max_buffer`] so noisy children cannot OOM the host or deadlock pipes.
 //! * Writes optional `stdin` concurrently on a scoped writer thread.
-//! * Enforces [`SpawnOptions::timeout_ms`] via `try_wait` polling, terminating and
+//! * Enforces [`SpawnOptions::timeout_ms`] via `try_wait` with a bounded
+//!   fast-exit spin then 1 ms sleeps, terminating and
 //!   reaping timed-out children so no zombie processes are left behind.
 
 #[cfg(any(windows, test))]
@@ -1629,7 +1630,12 @@ fn wait_with_timeout(
         ),
         None => None,
     };
-    let mut sleep_dur = Duration::from_millis(1);
+    // EX-1/EX-2: fast children (`/bin/true`, `/bin/echo hi`) exit within
+    // ~1 ms of spawn. A bounded 2 ms spin (`try_wait` + `yield_now`)
+    // catches them at exit instead of after a 1→10 ms sleep tick; longer
+    // children then park in 1 ms sleeps (still 10× finer than the old
+    // doubling backoff, at negligible wakeup cost for a blocking call).
+    let spin_until = Instant::now() + Duration::from_millis(2);
 
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1651,12 +1657,15 @@ fn wait_with_timeout(
             return Ok((status, true, killed_by_host));
         }
 
+        if now < spin_until {
+            std::thread::yield_now();
+            continue;
+        }
         let sleep = match deadline {
-            Some(at) => sleep_dur.min(at.saturating_duration_since(now)),
-            None => sleep_dur,
+            Some(at) => Duration::from_millis(1).min(at.saturating_duration_since(now)),
+            None => Duration::from_millis(1),
         };
         std::thread::sleep(sleep);
-        sleep_dur = (sleep_dur * 2).min(Duration::from_millis(10));
     }
 }
 

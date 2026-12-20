@@ -3824,7 +3824,10 @@ fn wait_with_optional_timeout(
         (Some(spawn), None) => Some(spawn),
         (None, op) => op,
     };
-    let mut sleep_dur = Duration::from_millis(1);
+    // EX-1/EX-2: bounded 2 ms spin catches fast exits (`/bin/true`) at
+    // the `poll_reap` check instead of after a 1→10 ms sleep tick; the
+    // loop still re-checks cancel/budget/disposed every spin.
+    let spin_until = Instant::now() + Duration::from_millis(2);
     let mut timed_out = false;
     let mut escalated = false;
     let mut escalate_at: Option<Instant> = None;
@@ -3937,8 +3940,11 @@ fn wait_with_optional_timeout(
                 return Ok((status, timed_out));
             }
         }
-        std::thread::sleep(sleep_dur);
-        sleep_dur = (sleep_dur * 2).min(Duration::from_millis(10));
+        if Instant::now() < spin_until {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

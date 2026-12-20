@@ -858,6 +858,15 @@ pub(crate) struct LiveChild {
     kill_signal: Mutex<Option<&'static str>>,
     overflow: AtomicBool,
     unref: AtomicBool,
+    /// EX-1: generation-counter condvar waking the waiter thread on
+    /// kill/timeout/overflow (`close_pipes`) and on stdout/stderr EOF
+    /// (reader threads), replacing the fixed 15 ms `try_wait` poll.
+    /// Std-only, so Lite stays zero-Tokio. The waiter snapshots the
+    /// generation before `try_wait` and `wait_timeout_while`s on a
+    /// change, so a notification racing the poll is never lost; a
+    /// short adaptive slice (200 µs → 5 ms) covers inherited-stdio
+    /// children whose pipes never EOF.
+    wait_wake: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// SEC-H4.3: at most one native stdin-writer thread per child.
     stdin_write_inflight: AtomicBool,
     /// R3-M3/R3-H1: fast poll mirror of `StdinSlot.closed` for a writer
@@ -963,6 +972,14 @@ impl LiveChild {
     /// `LiteChildTable::drop`'s `JoinHandle::join`). Every
     /// kill/timeout/overflow/release/detach/drop teardown path calls
     /// this (queued chunks stay poppable by JS via `arm`).
+    /// EX-1: bump the wake generation and park-wake the waiter thread.
+    fn notify_waiter(&self) {
+        let (lock, cvar) = &*self.wait_wake;
+        let mut generation = lock.lock().unwrap_or_else(|err| err.into_inner());
+        *generation = generation.wrapping_add(1);
+        cvar.notify_all();
+    }
+
     fn close_pipes(&self) {
         if let Some(pipe) = &self.stdout {
             pipe.mark_eof();
@@ -970,6 +987,9 @@ impl LiveChild {
         if let Some(pipe) = &self.stderr {
             pipe.mark_eof();
         }
+        // EX-1: every kill/timeout/overflow/drop path funnels through
+        // here, so the waiter wakes in ~0 ms instead of ≤15 ms.
+        self.notify_waiter();
     }
 
     /// SEC-H1: detach an `unref()`ed child on shutdown (NCP-19). Called
@@ -1389,6 +1409,7 @@ impl LiteChildTable {
             kill_signal: Mutex::new(None),
             overflow: AtomicBool::new(false),
             unref: AtomicBool::new(false),
+            wait_wake: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             stdin_write_inflight: AtomicBool::new(false),
             stdin_closed: AtomicBool::new(false),
             op_ids: Mutex::new(Vec::new()),
@@ -1827,11 +1848,15 @@ fn spawn_reader(
         let mut buf = [0u8; READ_CHUNK];
         loop {
             if child.kill_flag.load(Ordering::Acquire) {
+                child.notify_waiter();
                 pipe.mark_eof();
                 return;
             }
             match reader.read(&mut buf) {
                 Ok(0) => {
+                    // EX-1: pipe EOF means the child exited (or closed
+                    // stdio); wake the waiter now, it re-checks `try_wait`.
+                    child.notify_waiter();
                     pipe.mark_eof();
                     return;
                 }
@@ -1855,6 +1880,7 @@ fn spawn_reader(
                         PushOutcome::Aborted => {
                             // Killed/dropped while backpressured: stop
                             // quietly (no overflow flag).
+                            child.notify_waiter();
                             pipe.mark_eof();
                             return;
                         }
@@ -1862,6 +1888,7 @@ fn spawn_reader(
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
+                    child.notify_waiter();
                     pipe.mark_eof();
                     return;
                 }
@@ -1877,6 +1904,12 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) -> JoinHandle<()
             Some(ms) if ms > 0 => Instant::now().checked_add(Duration::from_millis(ms)),
             _ => None,
         };
+        // EX-1: adaptive fallback slice for the condvar wait. Event
+        // wakeups (kill/EOF generation bumps) return instantly; this
+        // slice only bounds detection for children that close no pipe
+        // and are never killed (e.g. inherited stdio), at 200 µs → 5 ms
+        // instead of a fixed 15 ms sleep.
+        let mut slice = Duration::from_micros(200);
         loop {
             if child.exit.is_done() {
                 return;
@@ -1892,6 +1925,14 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) -> JoinHandle<()
                 child.kill_and_reap();
                 return;
             }
+            // EX-1: snapshot the wake generation BEFORE `try_wait` so a
+            // kill/EOF notification racing the poll is detected by the
+            // condvar predicate below instead of being lost.
+            let wake_gen = *child
+                .wait_wake
+                .0
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             let status = {
                 let mut guard = child.child.lock().unwrap_or_else(|err| err.into_inner());
                 match guard.as_mut() {
@@ -1912,14 +1953,16 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) -> JoinHandle<()
                     return;
                 }
                 Ok(None) => {
-                    let slice = Duration::from_millis(15);
-                    let sleep = match deadline {
+                    let wait = match deadline {
                         Some(at) => at.saturating_duration_since(Instant::now()).min(slice),
                         None => slice,
                     };
-                    if !sleep.is_zero() {
-                        std::thread::sleep(sleep);
+                    if !wait.is_zero() {
+                        let (lock, cvar) = &*child.wait_wake;
+                        let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+                        let _ = cvar.wait_timeout_while(guard, wait, |g| *g == wake_gen);
                     }
+                    slice = (slice * 2).min(Duration::from_millis(5));
                 }
                 Err(_) => {
                     child.exit.record(wait_io_error());

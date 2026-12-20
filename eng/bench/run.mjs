@@ -604,6 +604,146 @@ main().catch((error) => {
 });
 `;
 
+export const EXEC_FAST_SCRIPT = String.raw`
+import process from "node:process";
+import { performance } from "node:perf_hooks";
+
+function emit(value) { process.stdout.write("BENCH_JSON " + JSON.stringify(value) + "\n"); }
+function mean(values) { let total = 0; for (const value of values) total += value; return total / values.length; }
+
+async function main() {
+  // /bin/true and /bin/echo are Unix-only; report unsupported cleanly on
+  // platforms without them (e.g. win32) instead of erroring in spawnSync.
+  let hasUnixBins = process.platform !== "win32";
+  if (hasUnixBins) {
+    try {
+      const fs = (await import("node:fs")).default;
+      hasUnixBins = fs.existsSync("/bin/true") && fs.existsSync("/bin/echo");
+    } catch {
+      hasUnixBins = false;
+    }
+  }
+  if (!hasUnixBins) {
+    emit({ status: "unsupported", reason: "/bin/true and /bin/echo are unavailable on this platform (" + process.platform + ")" });
+    return;
+  }
+  let cp;
+  try {
+    cp = (await import("node:child_process")).default;
+  } catch (error) {
+    emit({ status: "unsupported", reason: "node:child_process is unavailable: " + String((error && error.message) || error) });
+    return;
+  }
+  // vael:exec only exists in the VaelJS runtimes; node/bun/deno legitimately
+  // omit the whole optional metric group (see optionalMetricGroups). Under
+  // Vael itself a failed import is a real error, never silently optional.
+  const underVael = typeof globalThis.Vael !== "undefined";
+  let vael = null;
+  try {
+    vael = await import("vael:exec");
+  } catch (error) {
+    if (underVael) {
+      emit({ status: "error", error: "vael:exec is unavailable under Vael: " + String((error && error.message) || error) });
+      return;
+    }
+    vael = null;
+  }
+  const iters = Number(process.env.BENCH_ITERS) || 50;
+  const seen = { syncEcho: -1, asyncEcho: -1, vaelSyncEcho: -1, vaelAsyncEcho: -1 };
+
+  const syncTrue = [];
+  const syncEcho = [];
+  const asyncTrue = [];
+  const asyncEcho = [];
+  const vaelSyncTrue = [];
+  const vaelSyncEcho = [];
+  const vaelAsyncTrue = [];
+  const vaelAsyncEcho = [];
+
+  function spawnAsync(file, args) {
+    return new Promise((resolve, reject) => {
+      let out = 0;
+      const child = cp.spawn(file, args, { stdio: ["ignore", "pipe", "pipe"] });
+      child.stdout.on("data", (data) => { out += data.length; });
+      child.stderr.on("data", (data) => { out += data.length; });
+      child.on("error", reject);
+      child.on("close", (code) => { if (code !== 0) reject(new Error(file + " exited " + code)); else resolve(out); });
+    });
+  }
+
+  for (let i = 0; i < iters; i++) {
+    let t = performance.now();
+    let result = cp.spawnSync("/bin/true", [], { timeout: 30000 });
+    syncTrue.push(performance.now() - t);
+    if (result.error) throw new Error("spawnSync /bin/true failed: " + result.error.message);
+    if (result.status !== 0) throw new Error("spawnSync /bin/true exited " + result.status);
+
+    t = performance.now();
+    result = cp.spawnSync("/bin/echo", ["hi"], { timeout: 30000 });
+    syncEcho.push(performance.now() - t);
+    if (result.error) throw new Error("spawnSync /bin/echo failed: " + result.error.message);
+    seen.syncEcho = (result.stdout || "").length;
+
+    t = performance.now();
+    await spawnAsync("/bin/true", []);
+    asyncTrue.push(performance.now() - t);
+
+    t = performance.now();
+    seen.asyncEcho = await spawnAsync("/bin/echo", ["hi"]);
+    asyncEcho.push(performance.now() - t);
+
+    if (vael) {
+      t = performance.now();
+      const syncOut = vael.execSync("/bin/true");
+      vaelSyncTrue.push(performance.now() - t);
+      if (syncOut.code !== 0) throw new Error("vael execSync /bin/true exited " + syncOut.code);
+
+      t = performance.now();
+      const echoOut = vael.execSync("/bin/echo", ["hi"]);
+      vaelSyncEcho.push(performance.now() - t);
+      seen.vaelSyncEcho = echoOut.stdout.length;
+      if (echoOut.code !== 0) throw new Error("vael execSync /bin/echo exited " + echoOut.code);
+
+      t = performance.now();
+      const asyncOut = await vael.exec("/bin/true");
+      vaelAsyncTrue.push(performance.now() - t);
+      if (asyncOut.code !== 0) throw new Error("vael exec /bin/true exited " + asyncOut.code);
+
+      t = performance.now();
+      const asyncEchoOut = await vael.exec("/bin/echo", ["hi"]);
+      vaelAsyncEcho.push(performance.now() - t);
+      seen.vaelAsyncEcho = asyncEchoOut.stdout.length;
+      if (asyncEchoOut.code !== 0) throw new Error("vael exec /bin/echo exited " + asyncEchoOut.code);
+    }
+  }
+
+  if (seen.syncEcho !== 3 || seen.asyncEcho !== 3) throw new Error("echo output mismatch: " + seen.syncEcho + "/" + seen.asyncEcho);
+  if (vael && (seen.vaelSyncEcho !== 3 || seen.vaelAsyncEcho !== 3)) throw new Error("vael echo output mismatch: " + seen.vaelSyncEcho + "/" + seen.vaelAsyncEcho);
+
+  const metrics = {
+    spawnSyncTrueMs: mean(syncTrue),
+    spawnSyncEchoMs: mean(syncEcho),
+    spawnAsyncTrueMs: mean(asyncTrue),
+    spawnAsyncEchoMs: mean(asyncEcho),
+  };
+  if (vael) {
+    metrics.vaelExecSyncTrueMs = mean(vaelSyncTrue);
+    metrics.vaelExecSyncEchoMs = mean(vaelSyncEcho);
+    metrics.vaelExecAsyncTrueMs = mean(vaelAsyncTrue);
+    metrics.vaelExecAsyncEchoMs = mean(vaelAsyncEcho);
+  }
+  emit({
+    status: "ok",
+    metrics,
+    validation: { echoBytes: seen.syncEcho, vaelEchoBytes: vael ? seen.vaelSyncEcho : -1 },
+  });
+}
+
+main().catch((error) => {
+  emit({ status: "error", error: String((error && error.stack) || error) });
+});
+`;
+
 export const HTTP_SCRIPT = String.raw`
 import process from "node:process";
 import { performance } from "node:perf_hooks";
@@ -1241,6 +1381,19 @@ export const WORKLOADS = [
     higher: [],
     expectedMetrics: ["spawnSyncNoOutputMs", "spawnSync64KiBMs", "spawnAsyncNoOutputMs", "spawnAsync64KiBMs"],
     description: "spawnSync/spawn echo, quiet and 64 KiB",
+  },
+  {
+    id: "exec-fast-spawn",
+    family: "process",
+    kind: "script",
+    script: EXEC_FAST_SCRIPT,
+    primary: "spawnSyncTrueMs",
+    higher: [],
+    expectedMetrics: ["spawnSyncTrueMs", "spawnSyncEchoMs", "spawnAsyncTrueMs", "spawnAsyncEchoMs"],
+    optionalMetricGroups: [
+      ["vaelExecSyncTrueMs", "vaelExecSyncEchoMs", "vaelExecAsyncTrueMs", "vaelExecAsyncEchoMs"],
+    ],
+    description: "fast /bin/true + /bin/echo via node:child_process and vael:exec, sync and async",
   },
   {
     id: "http-loopback-node",
@@ -2023,7 +2176,15 @@ export function workloadEnv(workload, runtime, ctx) {
     BENCH_EXEC: runtime.path,
     BENCH_REQUESTS: String(ctx.httpRequests),
     BENCH_CONCURRENCY: String(HTTP_CONCURRENCY),
-    BENCH_ITERS: String(workload.id.startsWith("fs-large") ? 3 : workload.family === "fs" ? 40 : 5),
+    BENCH_ITERS: String(
+      workload.id.startsWith("fs-large")
+        ? 3
+        : workload.id === "exec-fast-spawn"
+          ? 50
+          : workload.family === "fs"
+            ? 40
+            : 5,
+    ),
     BENCH_MODE:
       workload.id === "fs-stat-readdir" ? "statreaddir" : workload.family === "fs" ? "io" : "none",
     BENCH_FS_FILE: workload.id.startsWith("fs-large") ? ctx.fixtures.fs16mPath : ctx.fixtures.fs4kPath,

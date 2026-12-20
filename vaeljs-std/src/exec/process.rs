@@ -1836,6 +1836,95 @@ fn resolve_program_for_spawn_fresh(spec: &CommandSpec) -> Result<PathBuf, ExecEr
     }
 }
 
+/// EX-1: event-driven child-exit wakeup for the synchronous waiter.
+///
+/// On Linux this is a pidfd (`pidfd_open(2)`) polled with `poll(2)`: the
+/// syscall returns the instant the child exits (even as a zombie), so
+/// fast children like `/bin/true` no longer wait out a `try_wait` sleep
+/// tick. The pidfd pins the child, so pid reuse cannot cause a false
+/// wakeup, and it is closed when the waiter returns (the child has been
+/// reaped by then). Everywhere else (and if `pidfd_open` fails) it
+/// degrades to the previous bounded sleep slice.
+struct ChildExitWaiter {
+    #[cfg(target_os = "linux")]
+    pidfd: Option<OwnedFd>,
+}
+
+impl ChildExitWaiter {
+    #[allow(unsafe_code)]
+    fn new(_pid: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd as _;
+            // SAFETY: `SYS_pidfd_open` with a live-or-zombie pid returns a
+            // new fd referring to that process (or -1). The fd is owned
+            // exactly once here and closed by `OwnedFd` drop. No other
+            // process state is touched.
+            let raw = if _pid == 0 {
+                -1
+            } else {
+                unsafe { libc::syscall(libc::SYS_pidfd_open, i32::try_from(_pid).unwrap_or(-1), 0) }
+            };
+            let pidfd = if raw >= 0 {
+                // SAFETY: `raw` is a fresh pidfd owned by this call.
+                Some(unsafe { OwnedFd::from_raw_fd(raw as std::os::unix::io::RawFd) })
+            } else {
+                None
+            };
+            Self { pidfd }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
+    }
+
+    /// Park for at most `max_wait`, returning early when the child exits.
+    #[allow(unsafe_code)]
+    fn wait(&mut self, max_wait: Duration) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            if let Some(pidfd) = &self.pidfd {
+                let raw_fd = pidfd.as_raw_fd();
+                {
+                    let started = Instant::now();
+                    loop {
+                        let remaining = max_wait.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return;
+                        }
+                        let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+                        let mut pfd = libc::pollfd {
+                            fd: raw_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: `pfd` is a valid stack `pollfd` for the
+                        // duration of the call; `poll` only reads/writes it.
+                        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                        if rc != -1 {
+                            return;
+                        }
+                        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                            // A non-EINTR poll error would recur on every
+                            // poll, so returning here would let an untimed
+                            // child busy-spin in the caller loop. Drop the
+                            // pidfd (closing it) and fall back to a bounded
+                            // sleep for this call; later calls take the
+                            // sleep-only path below.
+                            self.pidfd = None;
+                            std::thread::sleep(max_wait);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(max_wait);
+    }
+}
+
 fn wait_with_timeout_and_escalation(
     child: &mut Child,
     containment: &Containment,
@@ -1851,7 +1940,11 @@ fn wait_with_timeout_and_escalation(
         })?),
         None => None,
     };
-    let mut sleep_dur = Duration::from_millis(1);
+    // EX-1: pidfd-backed exit wakeup (Linux); the 5 ms slice only bounds
+    // how promptly an output-budget `exceeded` flag (set by reader
+    // threads) is noticed for a still-running child.
+    let mut exit_waiter = ChildExitWaiter::new(child.id());
+    let slice_cap = Duration::from_millis(5);
 
     loop {
         // Deadline is checked before `try_wait` so a late exit is not accepted
@@ -1875,11 +1968,10 @@ fn wait_with_timeout_and_escalation(
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            std::thread::sleep(sleep_dur.min(remaining));
+            exit_waiter.wait(slice_cap.min(remaining));
         } else {
-            std::thread::sleep(sleep_dur);
+            exit_waiter.wait(slice_cap);
         }
-        sleep_dur = (sleep_dur * 2).min(Duration::from_millis(10));
     }
 
     // Timeout reached. Do not reap during the grace window: an exited leader
