@@ -3,10 +3,31 @@
     // -------------------------------------------------------------------------
     const errorMonitor = Symbol.for("nodejs.errorMonitor");
     const captureRejectionSymbol = Symbol.for("nodejs.rejection");
-    const kEvents = Symbol("kEvents");
-    const kMaxListeners = Symbol("kMaxListeners");
-    const kCaptureRejections = Symbol("kCaptureRejections");
-    const kOnceOriginal = Symbol("kOnceOriginal");
+    // Internal emitter state lives in ES private fields on
+    // EventEmitterImpl (#events/#count/#facade/#hasFacade/#maxListeners/
+    // #captureRejections) — invisible to Object.getOwnPropertySymbols and
+    // immune to setters installed on Object.prototype /
+    // EventEmitter.prototype — with a WeakMap fallback for legacy
+    // `EventEmitter.call(plainObj)` / EventEmitter.init targets and
+    // borrowed-method receivers that were never constructed through the
+    // class (so they carry no private-field brand). The private accessors
+    // below are captured inside the class static block (closure-only, never
+    // reachable from guest code); the fallback state shape mirrors it.
+    const eeFallbackStates = new makeWeakMap();
+    const eeOnceOriginals = new makeWeakMap();
+    let eePrivHas = null;
+    let eePrivGetEvents = null;
+    let eePrivSetEvents = null;
+    let eePrivGetCount = null;
+    let eePrivSetCount = null;
+    let eePrivGetFacade = null;
+    let eePrivSetFacade = null;
+    let eePrivGetHasFacade = null;
+    let eePrivSetHasFacade = null;
+    let eePrivGetMax = null;
+    let eePrivSetMax = null;
+    let eePrivGetCapture = null;
+    let eePrivSetCapture = null;
     // Captured at bootstrap so guest prototype pollution cannot substitute the
     // error-normalization primitives used by `process.dlopen`.
     const nativeStringStartsWith = String.prototype.startsWith;
@@ -22,18 +43,19 @@
     // are built at CALL time (after guest code), so the live
     // `Symbol.dispose` global must never be read there.
     const evDisposeSymbol = bootProtos.NativeSymbol.dispose;
-    const evMapGet = bootProtos.mapGetIntrinsic;
-    const evMapSet = bootProtos.mapSetIntrinsic;
-    const evMapHas = bootProtos.mapHasIntrinsic;
-    const evMapDelete = bootProtos.mapDeleteIntrinsic;
-    const evMapForEach = bootProtos.mapForEach;
-    const evMapSize = bootProtos.mapSizeGet;
     const evWeakSetHas = bootProtos.weakSetHasBound;
     const evWeakSetAdd = bootProtos.weakSetAddBound;
     const evWeakSetDelete = bootProtos.weakSetDeleteBound;
     const bootSymbolAsyncIterator = bootProtos.symbolAsyncIterator;
     const evWarnedLists = new bootProtos.NativeWeakSet();
-    const evFacades = new makeWeakMap();
+    // Fast storage (W3-2): the events store is either null (no listeners
+    // yet) or a null-prototype object mapping event name -> a single
+    // listener function (1-listener fast path, no Array) or an Array
+    // (>=2 listeners). The count tracks distinct event keys for the lazy
+    // `_eventsCount` accessor. The facade holds the materialized `_events`
+    // snapshot only after guest code actually reads `_events` (or assigns
+    // it); mutations sync that one key when it exists and are otherwise
+    // free of facade work.
 
     function coerceEventName(name) {
         return typeof name === "symbol" ? name : stringCoerce(name);
@@ -41,76 +63,280 @@
 
     function copyListenerArray(list) {
         const out = [];
-        for (let i = 0; i < list.length; i++) defineDataProp(out, i, list[i]);
+        for (let i = 0; i < list.length; i++) evArrayPush(out, list[i]);
         return out;
     }
 
-    function getOrCreateFacade(emitter) {
-        let facade = weakMapGet(evFacades, emitter);
-        if (facade === undefined) {
-            facade = objectCreate(null);
-            weakMapSet(evFacades, emitter, facade);
-            try { emitter._events = facade; } catch { /* read-only facade target */ }
+    function eeIsObjectLike(value) {
+        return value !== null && (typeof value === "object" || typeof value === "function");
+    }
+
+    function eeFallbackState(emitter, create) {
+        if (!eeIsObjectLike(emitter)) return undefined;
+        let state = weakMapGet(eeFallbackStates, emitter);
+        if (state === undefined && create) {
+            state = {
+                events: null,
+                count: 0,
+                facade: undefined,
+                hasFacade: false,
+                maxListeners: undefined,
+                captureRejections: false,
+                hasCapture: false,
+                initialized: false,
+            };
+            weakMapSet(eeFallbackStates, emitter, state);
         }
+        return state;
+    }
+
+    function eeHasPrivate(emitter) {
+        return eePrivHas !== null && eePrivHas(emitter);
+    }
+
+    function eeHasState(emitter) {
+        return eeHasPrivate(emitter) || eeFallbackState(emitter, false) !== undefined;
+    }
+
+    function getEventsStore(emitter) {
+        if (eeHasPrivate(emitter)) return eePrivGetEvents(emitter);
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined ? state.events : undefined;
+    }
+
+    function ensureEventsStore(emitter) {
+        if (eeHasPrivate(emitter)) {
+            let store = eePrivGetEvents(emitter);
+            if (!store) {
+                store = objectCreate(null);
+                eePrivSetEvents(emitter, store);
+            }
+            return store;
+        }
+        const state = eeFallbackState(emitter, true);
+        if (!state.events) state.events = objectCreate(null);
+        return state.events;
+    }
+
+    function eeGetCount(emitter) {
+        if (eeHasPrivate(emitter)) return eePrivGetCount(emitter);
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined ? state.count : 0;
+    }
+
+    function eeSetCount(emitter, value) {
+        if (eeHasPrivate(emitter)) {
+            eePrivSetCount(emitter, value);
+            return;
+        }
+        const state = eeFallbackState(emitter, true);
+        if (state !== undefined) state.count = value;
+    }
+
+    function eeHasFacade(emitter) {
+        if (eeHasPrivate(emitter)) return eePrivGetHasFacade(emitter);
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined ? state.hasFacade : false;
+    }
+
+    function eeGetFacade(emitter) {
+        if (eeHasPrivate(emitter)) return eePrivGetFacade(emitter);
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined ? state.facade : undefined;
+    }
+
+    function eeSetFacade(emitter, value) {
+        if (eeHasPrivate(emitter)) {
+            eePrivSetFacade(emitter, value);
+            eePrivSetHasFacade(emitter, true);
+            return;
+        }
+        const state = eeFallbackState(emitter, true);
+        if (state !== undefined) {
+            state.facade = value;
+            state.hasFacade = true;
+        }
+    }
+
+    function eeSetBacking(emitter, store, count) {
+        if (eeHasPrivate(emitter)) {
+            eePrivSetEvents(emitter, store);
+            eePrivSetCount(emitter, count);
+            return;
+        }
+        const state = eeFallbackState(emitter, true);
+        if (state !== undefined) {
+            state.events = store;
+            state.count = count;
+        }
+    }
+
+    function eeGetMaxValue(emitter) {
+        if (eeHasPrivate(emitter)) return eePrivGetMax(emitter);
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined ? state.maxListeners : undefined;
+    }
+
+    function eeSetMaxValue(emitter, value) {
+        if (eeHasPrivate(emitter)) {
+            eePrivSetMax(emitter, value);
+            return;
+        }
+        const state = eeFallbackState(emitter, true);
+        if (state !== undefined) state.maxListeners = value;
+    }
+
+    function eeHasCapture(emitter) {
+        if (eeHasPrivate(emitter)) return true;
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined ? state.hasCapture : false;
+    }
+
+    function eeGetCapture(emitter) {
+        if (eeHasPrivate(emitter)) return eePrivGetCapture(emitter);
+        const state = eeFallbackState(emitter, false);
+        return state !== undefined && state.hasCapture ? state.captureRejections : false;
+    }
+
+    function eeSetCapture(emitter, value) {
+        if (eeHasPrivate(emitter)) {
+            eePrivSetCapture(emitter, value);
+            return;
+        }
+        const state = eeFallbackState(emitter, true);
+        if (state !== undefined) {
+            state.captureRejections = value;
+            state.hasCapture = true;
+        }
+    }
+
+    function eeClearCapture(emitter) {
+        if (eeHasPrivate(emitter)) return;
+        const state = eeFallbackState(emitter, false);
+        if (state !== undefined) {
+            state.captureRejections = false;
+            state.hasCapture = false;
+        }
+    }
+
+    // Node `_events` is the live backing store: assigning a replacement
+    // object must replace the listeners seen by emit/listenerCount (an
+    // empty object therefore clears them). Snapshot the assigned object's
+    // own entries into the internal store (copying listener arrays, like
+    // the materialized facade) and keep the object itself as the facade so
+    // later mutations keep syncing into it. Non-object assignments clear
+    // the backing store.
+    function assignEventsFacade(emitter, value) {
+        let store = null;
+        let count = 0;
+        if (value !== null && (typeof value === "object" || typeof value === "function")) {
+            try {
+                const derived = objectCreate(null);
+                const keys = reflectOwnKeys(value);
+                for (let i = 0; i < keys.length; i++) {
+                    const entry = value[keys[i]];
+                    if (entry === undefined) continue;
+                    defineDataProp(derived, keys[i], arrayIsArray(entry) ? copyListenerArray(entry) : entry);
+                    count += 1;
+                }
+                store = derived;
+            } catch { /* throwing getter on the assigned object: empty backing */ }
+        }
+        eeSetBacking(emitter, store, count);
+        eeSetFacade(emitter, value);
+    }
+
+    // Build (once) and cache the guest-visible `_events` snapshot: a
+    // null-prototype object whose values are the single listener function
+    // or a *copy* of the internal list, so guest mutation of the facade
+    // (e.g. pushing onto `_events.x`) never alters internal state.
+    function materializeFacade(emitter) {
+        const facade = objectCreate(null);
+        const store = getEventsStore(emitter);
+        if (store) {
+            const keys = reflectOwnKeys(store);
+            for (let i = 0; i < keys.length; i++) {
+                const value = store[keys[i]];
+                facade[keys[i]] = arrayIsArray(value) ? copyListenerArray(value) : value;
+            }
+        }
+        try { eeSetFacade(emitter, facade); } catch { /* frozen emitter: return uncached snapshot */ }
         return facade;
     }
 
-    // Incremental facade update for a single modified key only (O(list))
-    // instead of rebuilding the whole _events object on every mutation.
+    function setFacadeValue(facade, key, value) {
+        // Null-prototype facades (ours) take plain assignment safely,
+        // including "__proto__". A user-assigned facade goes through
+        // defineDataProp so an event named "__proto__" becomes an own
+        // data property instead of invoking the Object.prototype setter.
+        if (getPrototypeOf(facade) === null) facade[key] = value;
+        else defineDataProp(facade, key, value);
+    }
+
+    // Incremental facade update for a single modified key only. No-op
+    // until `_events` has been materialized (or assigned) by guest code.
     function syncEventsFacadeFor(emitter, eventName) {
-        const events = getEventsMap(emitter);
-        if (!events) return;
-        const facade = getOrCreateFacade(emitter);
-        const list = evMapGet(events, eventName);
-        if (list && list.length > 0) {
-            facade[eventName] = list.length === 1 ? list[0] : copyListenerArray(list);
-        } else {
-            delete facade[eventName];
-        }
-        try { emitter._eventsCount = evMapSize(events); } catch { /* ignore */ }
+        if (!eeHasFacade(emitter)) return;
+        const facade = eeGetFacade(emitter);
+        if (facade === null || (typeof facade !== "object" && typeof facade !== "function")) return;
         try {
-            emitter._maxListeners = hasOwn(emitter, kMaxListeners) ? emitter[kMaxListeners] : undefined;
-        } catch { /* ignore */ }
+            const store = getEventsStore(emitter);
+            const value = store ? store[eventName] : undefined;
+            if (value !== undefined) {
+                setFacadeValue(facade, eventName, arrayIsArray(value) ? copyListenerArray(value) : value);
+            } else {
+                delete facade[eventName];
+            }
+        } catch { /* read-only/user facade: internal state stays authoritative */ }
     }
 
     function syncEventsFacade(emitter) {
-        const events = getEventsMap(emitter);
-        if (!events) return;
-        const facade = getOrCreateFacade(emitter);
-        // Clear/rebuild stale keys first so removed events never leak.
-        {
+        if (!eeHasFacade(emitter)) return;
+        const facade = eeGetFacade(emitter);
+        if (facade === null || (typeof facade !== "object" && typeof facade !== "function")) return;
+        try {
+            const store = getEventsStore(emitter);
             const existingKeys = reflectOwnKeys(facade);
             for (let i = 0; i < existingKeys.length; i++) {
-                if (!evMapHas(events, existingKeys[i])) delete facade[existingKeys[i]];
+                if (!store || !hasOwn(store, existingKeys[i])) delete facade[existingKeys[i]];
             }
-        }
-        // Full rebuild is only used on init/removeAll paths.
-        evMapForEach(events, (list, key) => {
-            facade[key] = list.length === 1 ? list[0] : copyListenerArray(list);
-        });
-        try { emitter._eventsCount = evMapSize(events); } catch { /* ignore */ }
-        try {
-            emitter._maxListeners = hasOwn(emitter, kMaxListeners) ? emitter[kMaxListeners] : undefined;
-        } catch { /* ignore */ }
+            if (store) {
+                const keys = reflectOwnKeys(store);
+                for (let i = 0; i < keys.length; i++) {
+                    const value = store[keys[i]];
+                    setFacadeValue(facade, keys[i], arrayIsArray(value) ? copyListenerArray(value) : value);
+                }
+            }
+        } catch { /* ignore: internal state stays authoritative */ }
     }
 
-    function warnMaxListenersExceeded(emitter, eventName, list) {
+    function warnMaxListenersExceeded(emitter, eventName, count, list) {
+        if (count < 2) return;
         try {
-            const max = typeof emitter.getMaxListeners === "function"
-                ? emitter.getMaxListeners()
-                : defaultMaxListenersValue;
-            if (!(max > 0) || list.length <= max) return;
-            if (hasOwn(list, "warned") && list.warned) return;
-            if (evWeakSetHas(evWarnedLists, list)) return;
-            evWeakSetAdd(evWarnedLists, list);
-            try { list.warned = true; } catch { /* frozen lists stay WeakSet-tracked */ }
+            let max;
+            const getMax = emitter.getMaxListeners;
+            if (getMax === eeGetMaxListenersImpl) {
+                const own = eeGetMaxValue(emitter);
+                max = own === undefined ? defaultMaxListenersValue : own;
+            } else if (typeof getMax === "function") {
+                max = evFnCall(getMax, emitter);
+            } else {
+                max = defaultMaxListenersValue;
+            }
+            if (!(max > 0) || count <= max) return;
+            if (list) {
+                if (hasOwn(list, "warned") && list.warned) return;
+                if (evWeakSetHas(evWarnedLists, list)) return;
+                evWeakSetAdd(evWarnedLists, list);
+                try { list.warned = true; } catch { /* frozen lists stay WeakSet-tracked */ }
+            }
             let ctorName = "EventEmitter";
             try {
                 const ctor = emitter.constructor;
                 if (ctor && typeof ctor.name === "string" && ctor.name.length > 0) ctorName = ctor.name;
             } catch { /* keep default */ }
             const warnErr = new makeError(
-                `Possible EventEmitter memory leak detected. ${list.length} ${stringCoerce(eventName)} listeners added to [${ctorName}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
+                `Possible EventEmitter memory leak detected. ${count} ${stringCoerce(eventName)} listeners added to [${ctorName}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
             );
             warnErr.name = "MaxListenersExceededWarning";
             defineDataProp(warnErr, "code", "ERR_MAX_LISTENERS_EXCEEDED");
@@ -171,14 +397,20 @@
         objectDefineProperty(target, key, desc);
     }
 
+    // Legacy alias for the internal store (null until first listener).
     function getEventsMap(emitter) {
-        return emitter && (typeof emitter === "object" || typeof emitter === "function") && hasOwn(emitter, kEvents)
-            ? emitter[kEvents]
-            : undefined;
+        return getEventsStore(emitter);
+    }
+
+    function bumpEventsCount(emitter, delta) {
+        eeSetCount(emitter, eeGetCount(emitter) + delta);
     }
 
     function unwrapOnceListener(fn) {
-        if (hasOwn(fn, kOnceOriginal)) return fn[kOnceOriginal];
+        if (eeIsObjectLike(fn)) {
+            const original = weakMapGet(eeOnceOriginals, fn);
+            if (original !== undefined) return original;
+        }
         try {
             if (typeof fn === "function") {
                 const ownListener = ownOpt(fn, "listener");
@@ -189,29 +421,40 @@
     }
 
     function ensureEventsMap(emitter) {
-        if (!hasOwn(emitter, kEvents) || !emitter[kEvents]) {
-            defineInternalProp(emitter, kEvents, new makeMap());
-        }
-        return emitter[kEvents];
+        return ensureEventsStore(emitter);
     }
 
     function addListenerInternal(emitter, eventName, listener, prepend) {
         checkListener(listener);
         eventName = coerceEventName(eventName);
-        const events = ensureEventsMap(emitter);
-        if (evMapHas(events, "newListener")) {
+        let store = ensureEventsStore(emitter);
+        if (store["newListener"] !== undefined) {
             emitter.emit("newListener", eventName, unwrapOnceListener(listener));
+            store = ensureEventsStore(emitter);
         }
-        let list = evMapGet(events, eventName);
-        if (!list) {
-            list = [listener];
-            evMapSet(events, eventName, list);
+        const existing = store[eventName];
+        let count;
+        let list = null;
+        if (existing === undefined) {
+            // 1-listener fast path: store the function directly, no Array.
+            store[eventName] = listener;
+            bumpEventsCount(emitter, 1);
+            count = 1;
+        } else if (arrayIsArray(existing)) {
+            if (prepend) evArrayUnshift(existing, listener);
+            else evArrayPush(existing, listener);
+            list = existing;
+            count = existing.length;
         } else if (prepend) {
-            evArrayUnshift(list, listener);
+            list = [listener, existing];
+            store[eventName] = list;
+            count = 2;
         } else {
-            evArrayPush(list, listener);
+            list = [existing, listener];
+            store[eventName] = list;
+            count = 2;
         }
-        warnMaxListenersExceeded(emitter, eventName, list);
+        warnMaxListenersExceeded(emitter, eventName, count, list);
         syncEventsFacadeFor(emitter, eventName);
         return emitter;
     }
@@ -224,7 +467,7 @@
             emitter.removeListener(eventName, wrapper);
             return evFnApply(listener, this, args);
         };
-        defineInternalProp(wrapper, kOnceOriginal, listener);
+        try { weakMapSet(eeOnceOriginals, wrapper, listener); } catch { /* ignore */ }
         try { wrapper.listener = listener; } catch { /* ignore */ }
         return wrapper;
     }
@@ -243,12 +486,14 @@
                 if (typeof emitter[captureRejectionSymbol] === "function") {
                     emitter[captureRejectionSymbol](err, eventName, ...args);
                 } else {
-                    const prev = hasOwn(emitter, kCaptureRejections) ? emitter[kCaptureRejections] : undefined;
-                    defineInternalProp(emitter, kCaptureRejections, false);
+                    const hadCapture = eeHasCapture(emitter);
+                    const prev = eeGetCapture(emitter);
+                    eeSetCapture(emitter, false);
                     try {
                         emitter.emit("error", err);
                     } finally {
-                        defineInternalProp(emitter, kCaptureRejections, prev);
+                        if (hadCapture) eeSetCapture(emitter, prev);
+                        else eeClearCapture(emitter);
                     }
                 }
             });
@@ -256,20 +501,76 @@
     }
 
     function initEventEmitter(self, options) {
-        defineInternalProp(self, kEvents, new makeMap());
-        defineInternalProp(self, kMaxListeners, undefined);
-        defineInternalProp(
-            self,
-            kCaptureRejections,
-            options && typeof options === "object" && ownOpt(options, "captureRejections") !== undefined
-                ? Boolean(ownOpt(options, "captureRejections"))
-                : captureRejectionsValue,
-        );
-        syncEventsFacade(self);
+        // Lean construction: private-field resets (or the WeakMap fallback
+        // for legacy plain-object receivers), no descriptor objects, and
+        // no `_events` facade until guest code actually reads it.
+        // `inheritedOpt` stops before Object.prototype so a polluted
+        // `captureRejections` there cannot take effect.
+        const captureOpt = options && typeof options === "object"
+            ? inheritedOpt(options, "captureRejections")
+            : undefined;
+        const capture = captureOpt !== undefined ? Boolean(captureOpt) : captureRejectionsValue;
+        if (eeHasPrivate(self)) {
+            eePrivSetEvents(self, null);
+            eePrivSetCount(self, 0);
+            eePrivSetFacade(self, undefined);
+            eePrivSetHasFacade(self, false);
+            eePrivSetMax(self, undefined);
+            eePrivSetCapture(self, capture);
+        } else {
+            const state = eeFallbackState(self, true);
+            if (state !== undefined) {
+                state.events = null;
+                state.count = 0;
+                state.facade = undefined;
+                state.hasFacade = false;
+                state.maxListeners = undefined;
+                state.captureRejections = capture;
+                state.hasCapture = true;
+                state.initialized = true;
+            }
+        }
         return self;
     }
 
+    function syncMaxListenersString(target, n) {
+        // Initialized emitters read `_maxListeners` through the prototype
+        // accessor (backed by the private slot). Duck-typed targets without
+        // that accessor keep the legacy own string property.
+        if (eeHasPrivate(target)) return;
+        const fbState = eeFallbackState(target, false);
+        if (fbState !== undefined && fbState.initialized) return;
+        try {
+            target._maxListeners = n;
+        } catch {
+            try { defineDataProp(target, "_maxListeners", n); } catch { /* ignore */ }
+        }
+    }
+
     class EventEmitterImpl {
+        #events = null;
+        #count = 0;
+        #facade = undefined;
+        #hasFacade = false;
+        #maxListeners = undefined;
+        #captureRejections = false;
+
+        static {
+            eePrivHas = (target) => ((typeof target === "object" && target !== null) || typeof target === "function") && #events in target;
+            eePrivGetEvents = (target) => target.#events;
+            eePrivSetEvents = (target, value) => { target.#events = value; };
+            eePrivGetCount = (target) => target.#count;
+            eePrivSetCount = (target, value) => { target.#count = value; };
+            eePrivGetFacade = (target) => target.#facade;
+            eePrivSetFacade = (target, value) => { target.#facade = value; };
+            eePrivGetHasFacade = (target) => target.#hasFacade;
+            eePrivSetHasFacade = (target, value) => { target.#hasFacade = value; };
+            eePrivGetMax = (target) => target.#maxListeners;
+            eePrivSetMax = (target, value) => { target.#maxListeners = value; };
+            eePrivGetCapture = (target) => target.#captureRejections;
+            eePrivSetCapture = (target, value) => { target.#captureRejections = value; };
+        }
+
         constructor(options) {
             initEventEmitter(this, options);
         }
@@ -281,23 +582,33 @@
             if (bootNumberIsNaN(n) || n < 0) {
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "n must be a non-negative number");
             }
-            defineInternalProp(this, kMaxListeners, n);
-            syncEventsFacade(this);
+            if (((typeof this === "object" && this !== null) || typeof this === "function") && #maxListeners in this) {
+                this.#maxListeners = n;
+            } else {
+                eeSetMaxValue(this, n);
+            }
+            syncMaxListenersString(this, n);
             return this;
         }
 
         getMaxListeners() {
-            const max = hasOwn(this, kMaxListeners) ? this[kMaxListeners] : undefined;
+            let max;
+            if (((typeof this === "object" && this !== null) || typeof this === "function") && #maxListeners in this) {
+                max = this.#maxListeners;
+            } else {
+                max = eeGetMaxValue(this);
+            }
             return max === undefined ? defaultMaxListenersValue : max;
         }
 
         emit(eventName, ...args) {
             eventName = coerceEventName(eventName);
-            const events = getEventsMap(this);
+            const branded = ((typeof this === "object" && this !== null) || typeof this === "function") && #events in this;
+            const store = branded ? this.#events : getEventsStore(this);
             if (eventName === "error") {
-                const monitors = events ? evMapGet(events, errorMonitor) : undefined;
-                if (monitors && monitors.length === 1) {
-                    evReflectApply(monitors[0], this, args);
+                const monitors = store ? store[errorMonitor] : undefined;
+                if (monitors !== undefined && !arrayIsArray(monitors)) {
+                    evReflectApply(monitors, this, args);
                 } else if (monitors && monitors.length > 1) {
                     const copy = copyListenerArray(monitors);
                     for (let i = 0; i < copy.length; i++) {
@@ -305,8 +616,8 @@
                     }
                 }
             }
-            const listeners = events ? evMapGet(events, eventName) : undefined;
-            if (!listeners || listeners.length === 0) {
+            const listeners = store ? store[eventName] : undefined;
+            if (listeners === undefined) {
                 if (eventName === "error") {
                     const err = args[0];
                     if (err instanceof makeError) throw err;
@@ -322,9 +633,9 @@
                 }
                 return false;
             }
-            const captureRejections = hasOwn(this, kCaptureRejections) && this[kCaptureRejections];
-            if (listeners.length === 1) {
-                const ret = evReflectApply(listeners[0], this, args);
+            const captureRejections = branded ? this.#captureRejections : eeGetCapture(this);
+            if (!arrayIsArray(listeners)) {
+                const ret = evReflectApply(listeners, this, args);
                 if (captureRejections) {
                     handleRejectedListenerPromise(this, eventName, args, ret);
                 }
@@ -365,27 +676,40 @@
         removeListener(eventName, listener) {
             checkListener(listener);
             eventName = coerceEventName(eventName);
-            const events = getEventsMap(this);
-            if (!events) return this;
-            const list = evMapGet(events, eventName);
-            if (!list) return this;
+            const store = getEventsStore(this);
+            if (!store) return this;
+            const existing = store[eventName];
+            if (existing === undefined) return this;
             let removed = null;
-            for (let i = list.length - 1; i >= 0; i--) {
-                const entry = list[i];
-                if (entry === listener || unwrapOnceListener(entry) === listener) {
-                    removed = entry;
-                    evArraySplice(list, i, 1);
-                    break;
+            if (!arrayIsArray(existing)) {
+                if (existing === listener || unwrapOnceListener(existing) === listener) {
+                    removed = existing;
+                    delete store[eventName];
+                    bumpEventsCount(this, -1);
+                } else {
+                    return this;
+                }
+            } else {
+                for (let i = existing.length - 1; i >= 0; i--) {
+                    const entry = existing[i];
+                    if (entry === listener || unwrapOnceListener(entry) === listener) {
+                        removed = entry;
+                        evArraySplice(existing, i, 1);
+                        break;
+                    }
+                }
+                if (removed === null) return this;
+                if (existing.length === 0) {
+                    delete store[eventName];
+                    bumpEventsCount(this, -1);
+                } else {
+                    if (existing.length === 1) store[eventName] = existing[0];
+                    const max = typeof this.getMaxListeners === "function" ? this.getMaxListeners() : 0;
+                    if (max > 0 && existing.length <= max) { evWeakSetDelete(evWarnedLists, existing); try { existing.warned = false; } catch { /* ignore */ } }
                 }
             }
-            if (list.length === 0) {
-                evMapDelete(events, eventName);
-            } else {
-                const max = typeof this.getMaxListeners === "function" ? this.getMaxListeners() : 0;
-                if (max > 0 && list.length <= max) { evWeakSetDelete(evWarnedLists, list); try { list.warned = false; } catch { /* ignore */ } }
-            }
             syncEventsFacadeFor(this, eventName);
-            if (removed !== null && evMapHas(events, "removeListener")) {
+            if (removed !== null && store["removeListener"] !== undefined) {
                 this.emit("removeListener", eventName, unwrapOnceListener(removed));
             }
             return this;
@@ -396,43 +720,48 @@
         }
 
         removeAllListeners(eventName) {
-            const events = getEventsMap(this);
-            if (!events) return this;
+            const store = getEventsStore(this);
+            if (!store) return this;
             if (eventName === undefined) {
-                const keys = [];
-                let keysIdx = 0;
-                evMapForEach(events, (_list, key) => { defineDataProp(keys, keysIdx, key); keysIdx += 1; });
+                const keys = reflectOwnKeys(store);
                 for (let i = 0; i < keys.length; i++) {
                     if (keys[i] !== "removeListener") {
                         this.removeAllListeners(keys[i]);
                     }
                 }
-                const rlList = evMapGet(events, "removeListener");
-                if (rlList) {
-                    const entries = copyListenerArray(rlList);
+                const rlValue = store["removeListener"];
+                if (rlValue !== undefined) {
+                    const entries = arrayIsArray(rlValue) ? copyListenerArray(rlValue) : [rlValue];
                     for (let i = entries.length - 1; i >= 0; i--) {
                         this.emit("removeListener", "removeListener", unwrapOnceListener(entries[i]));
                     }
-                    evMapDelete(events, "removeListener");
+                    if (store["removeListener"] !== undefined) {
+                        delete store["removeListener"];
+                        bumpEventsCount(this, -1);
+                    }
                 }
                 syncEventsFacade(this);
                 return this;
             }
             eventName = coerceEventName(eventName);
-            const list = evMapGet(events, eventName);
-            if (!list) return this;
-            const entries = copyListenerArray(list);
+            const existing = store[eventName];
+            if (existing === undefined) return this;
+            const entries = arrayIsArray(existing) ? copyListenerArray(existing) : [existing];
             if (eventName === "removeListener") {
                 for (let i = entries.length - 1; i >= 0; i--) {
                     this.emit("removeListener", "removeListener", unwrapOnceListener(entries[i]));
                 }
-                evMapDelete(events, eventName);
+                if (store["removeListener"] !== undefined) {
+                    delete store["removeListener"];
+                    bumpEventsCount(this, -1);
+                }
                 syncEventsFacadeFor(this, eventName);
                 return this;
             }
-            evMapDelete(events, eventName);
+            delete store[eventName];
+            bumpEventsCount(this, -1);
             syncEventsFacadeFor(this, eventName);
-            if (evMapHas(events, "removeListener")) {
+            if (store["removeListener"] !== undefined) {
                 for (let i = entries.length - 1; i >= 0; i--) {
                     this.emit("removeListener", eventName, unwrapOnceListener(entries[i]));
                 }
@@ -442,33 +771,42 @@
 
         listeners(eventName) {
             eventName = coerceEventName(eventName);
-            const events = getEventsMap(this);
-            if (!events) return [];
-            const list = evMapGet(events, eventName);
-            if (!list) return [];
+            const store = getEventsStore(this);
+            if (!store) return [];
+            const existing = store[eventName];
+            if (existing === undefined) return [];
             const out = [];
-            for (let i = 0; i < list.length; i++) defineDataProp(out, i, unwrapOnceListener(list[i]));
+            if (!arrayIsArray(existing)) {
+                evArrayPush(out, unwrapOnceListener(existing));
+            } else {
+                for (let i = 0; i < existing.length; i++) evArrayPush(out, unwrapOnceListener(existing[i]));
+            }
             return out;
         }
 
         rawListeners(eventName) {
             eventName = coerceEventName(eventName);
-            const events = getEventsMap(this);
-            if (!events) return [];
-            const list = evMapGet(events, eventName);
-            return list ? copyListenerArray(list) : [];
+            const store = getEventsStore(this);
+            if (!store) return [];
+            const existing = store[eventName];
+            if (existing === undefined) return [];
+            return arrayIsArray(existing) ? copyListenerArray(existing) : [existing];
         }
 
         listenerCount(eventName, listener) {
             eventName = coerceEventName(eventName);
-            const events = getEventsMap(this);
-            if (!events) return 0;
-            const list = evMapGet(events, eventName);
-            if (!list) return 0;
-            if (listener === undefined) return list.length;
+            const store = getEventsStore(this);
+            if (!store) return 0;
+            const existing = store[eventName];
+            if (existing === undefined) return 0;
+            if (!arrayIsArray(existing)) {
+                if (listener === undefined) return 1;
+                return existing === listener || unwrapOnceListener(existing) === listener ? 1 : 0;
+            }
+            if (listener === undefined) return existing.length;
             let count = 0;
-            for (let i = 0; i < list.length; i++) {
-                if (list[i] === listener || unwrapOnceListener(list[i]) === listener) {
+            for (let i = 0; i < existing.length; i++) {
+                if (existing[i] === listener || unwrapOnceListener(existing[i]) === listener) {
                     count++;
                 }
             }
@@ -476,18 +814,58 @@
         }
 
         eventNames() {
-            const events = getEventsMap(this);
-            if (!events) return [];
-            const out = [];
-            let idx = 0;
-            evMapForEach(events, (_list, key) => { defineDataProp(out, idx, key); idx += 1; });
-            return out;
+            const store = getEventsStore(this);
+            if (!store) return [];
+            return reflectOwnKeys(store);
         }
     }
 
-    EventEmitterImpl.prototype._events = undefined;
-    EventEmitterImpl.prototype._eventsCount = 0;
-    EventEmitterImpl.prototype._maxListeners = undefined;
+    const eeGetMaxListenersImpl = EventEmitterImpl.prototype.getMaxListeners;
+
+    // Lazy legacy fields: `_events` materializes its null-prototype facade
+    // only on first guest read (or assignment), `_eventsCount` and
+    // `_maxListeners` read straight from the private slots. Getters key on
+    // the receiver's own private/WeakMap state only, so data polluted onto
+    // Object.prototype (shadowed by these accessors) or assigned onto
+    // EventEmitter.prototype itself (stored in the prototype's own fallback
+    // state) never leaks into instances. `EventEmitter.prototype._events`
+    // stays undefined and `._eventsCount` stays 0 until explicitly assigned
+    // there. Assigning `_events` replaces the backing listeners (see
+    // assignEventsFacade), matching Node's live-store semantics.
+    objectDefineProperty(EventEmitterImpl.prototype, "_events", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            if (eeHasFacade(this)) return eeGetFacade(this);
+            if (eeHasPrivate(this)) return materializeFacade(this);
+            const state = eeFallbackState(this, false);
+            if (state !== undefined && (state.initialized || state.events)) return materializeFacade(this);
+            return undefined;
+        },
+        set(value) {
+            try { assignEventsFacade(this, value); } catch { /* frozen target: ignore like a data-assignment failure */ }
+        },
+    });
+    objectDefineProperty(EventEmitterImpl.prototype, "_eventsCount", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            return eeGetCount(this);
+        },
+        set(value) {
+            try { eeSetCount(this, value); } catch { /* ignore */ }
+        },
+    });
+    objectDefineProperty(EventEmitterImpl.prototype, "_maxListeners", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            return eeGetMaxValue(this);
+        },
+        set(value) {
+            try { eeSetMaxValue(this, value); } catch { /* ignore */ }
+        },
+    });
     EventEmitterImpl.prototype.on = EventEmitterImpl.prototype.addListener;
     EventEmitterImpl.prototype.off = EventEmitterImpl.prototype.removeListener;
 
@@ -897,12 +1275,16 @@
         if (emitter && typeof emitter.listeners === "function") {
             return emitter.listeners(name);
         }
-        const events = getEventsMap(emitter);
-        if (events) {
-            const list = evMapGet(events, name);
-            if (!list) return [];
+        const store = getEventsStore(emitter);
+        if (store) {
+            const existing = store[name];
+            if (existing === undefined) return [];
             const out = [];
-            for (let i = 0; i < list.length; i++) defineDataProp(out, i, unwrapOnceListener(list[i]));
+            if (!arrayIsArray(existing)) {
+                evArrayPush(out, unwrapOnceListener(existing));
+            } else {
+                for (let i = 0; i < existing.length; i++) evArrayPush(out, unwrapOnceListener(existing[i]));
+            }
             return out;
         }
         const targetListeners = getEventTargetListeners(emitter, name);
@@ -919,7 +1301,10 @@
             return target.getMaxListeners();
         }
         if (target && (typeof target === "object" || typeof target === "function")) {
-            if (hasOwn(target, kMaxListeners)) return target[kMaxListeners];
+            if (eeHasState(target)) {
+                const own = eeGetMaxValue(target);
+                return own === undefined ? defaultMaxListenersValue : own;
+            }
             if (isDomEventTarget(target)) return defaultMaxListenersValue;
         }
         throw makeNodeError(
@@ -947,10 +1332,10 @@
             } else if (
                 target
                 && (typeof target === "object" || typeof target === "function")
-                && (getEventsMap(target) !== undefined || isDomEventTarget(target) || typeof target.on === "function")
+                && (eeHasState(target) || isDomEventTarget(target) || typeof target.on === "function")
             ) {
-                defineInternalProp(target, kMaxListeners, n);
-                syncEventsFacade(target);
+                eeSetMaxValue(target, n);
+                syncMaxListenersString(target, n);
             } else {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "eventTarget must be an EventEmitter");
             }

@@ -16,30 +16,46 @@
         let state = ownOpt(stream, kStreamConstructState);
         if (!state) {
             state = { fn: null, started: false, done: true, pending: [] };
-            const desc = objectCreate(null);
-            desc.value = state;
-            desc.writable = true;
-            desc.enumerable = false;
-            desc.configurable = true;
-            objectDefineProperty(stream, kStreamConstructState, desc);
+            try {
+                stream[kStreamConstructState] = state;
+            } catch {
+                defineDataProp(stream, kStreamConstructState, state);
+            }
         }
         return state;
     }
 
+    // Assign an own string-keyed stream hook (`_read`, `_write`, ...) even
+    // when a polluted Object.prototype carries an accessor for that key:
+    // plain assignment first (fast path), defineDataProp on any failure.
+    function assignStreamOwn(stream, key, value) {
+        try {
+            stream[key] = value;
+            if (hasOwn(stream, key)) return;
+        } catch { /* fall through */ }
+        defineDataProp(stream, key, value);
+    }
+
     function registerStreamConstruct(stream, options) {
-        const opts = options && typeof options === "object" ? options : {};
-        if (typeof opts.construct === "function") {
+        // Only streams that pass a `construct` option ever allocate a
+        // construct state; the common path allocates nothing. Options are
+        // read via inheritedOpt so polluted Object.prototype entries
+        // (e.g. a fake `construct`) cannot take effect.
+        const opts = options && typeof options === "object" ? options : null;
+        if (!opts) return;
+        const constructFn = inheritedOpt(opts, "construct");
+        if (typeof constructFn === "function") {
             const state = streamConstructState(stream);
             if (!state.fn) {
-                state.fn = opts.construct;
+                state.fn = constructFn;
                 state.done = false;
             }
         }
     }
 
     function ensureStreamConstructed(stream, proceed) {
-        const state = streamConstructState(stream);
-        if (!state.fn || state.done) {
+        const state = ownOpt(stream, kStreamConstructState);
+        if (!state || !state.fn || state.done) {
             if (proceed) proceed();
             return true;
         }
@@ -355,7 +371,8 @@
             }
 
             const rs = src[kReadableState];
-            if (rs && rs.pipes) {
+            if (rs) {
+                if (!rs.pipes) rs.pipes = [];
                 streamArrayPush(rs.pipes, { dest, cleanup });
             }
             if (cleaned) return dest;
@@ -446,7 +463,7 @@
                 }
                 releaseWritableChunk(ws, entry.chunk);
             }
-            while (ws.finishCallbacks.length > 0) {
+            while (ws.finishCallbacks && ws.finishCallbacks.length > 0) {
                 const finishCallback = streamArrayShift(ws.finishCallbacks);
                 try {
                     finishCallback(flushErr);
@@ -503,17 +520,30 @@
     }
 
     function initReadableState(stream, options) {
-        const opts = options && typeof options === "object" ? options : {};
-        const objectMode = Boolean(opts.objectMode || opts.readableObjectMode);
+        // Lean construction: options are read once via inheritedOpt (which
+        // stops before Object.prototype, so polluted option entries such
+        // as `read`/`construct` cannot take effect), rarely-used fields
+        // start null/false instead of allocating (`pipes` is created by
+        // the first pipe()), and every field is predeclared in a fixed
+        // order so the state object keeps one monomorphic shape.
+        const opts = options && typeof options === "object" ? options : null;
+        const objectMode = opts
+            ? Boolean(inheritedOpt(opts, "objectMode") || inheritedOpt(opts, "readableObjectMode"))
+            : false;
+        const readableHwm = opts ? inheritedOpt(opts, "readableHighWaterMark") : undefined;
+        const highWaterMark = readableHwm
+            ?? (opts ? inheritedOpt(opts, "highWaterMark") : undefined)
+            ?? (objectMode ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes);
+        const encodingOpt = opts ? inheritedOpt(opts, "encoding") : undefined;
+        const readFn = opts ? inheritedOpt(opts, "read") : undefined;
+        const destroyFn = opts ? inheritedOpt(opts, "destroy") : undefined;
+        const signalOpt = opts ? inheritedOpt(opts, "signal") : undefined;
         stream[kReadableState] = {
             objectMode,
-            highWaterMark:
-                opts.readableHighWaterMark
-                ?? opts.highWaterMark
-                ?? (objectMode ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes),
-            encoding: opts.encoding ? normalizeEncoding(opts.encoding) : null,
-            emitClose: opts.emitClose !== false,
-            autoDestroy: opts.autoDestroy !== false,
+            highWaterMark,
+            encoding: encodingOpt ? normalizeEncoding(encodingOpt) : null,
+            emitClose: !opts || inheritedOpt(opts, "emitClose") !== false,
+            autoDestroy: !opts || inheritedOpt(opts, "autoDestroy") !== false,
             buffer: [],
             bufferHead: 0,
             bufferLength: 0,
@@ -529,18 +559,20 @@
             closed: false,
             errored: null,
             consume: null,
-            pipes: [],
+            pipes: null,
             didRead: false,
+            pullScheduled: false,
+            destroySettled: false,
         };
         registerStreamConstruct(stream, opts);
-        if (typeof opts.read === "function") {
-            stream._read = opts.read;
+        if (typeof readFn === "function") {
+            assignStreamOwn(stream, "_read", readFn);
         }
-        if (typeof opts.destroy === "function") {
-            stream._destroy = opts.destroy;
+        if (typeof destroyFn === "function") {
+            assignStreamOwn(stream, "_destroy", destroyFn);
         }
-        if (opts.signal) {
-            addAbortSignal(opts.signal, stream);
+        if (signalOpt) {
+            addAbortSignal(signalOpt, stream);
         }
     }
 
@@ -587,14 +619,18 @@
 
     function drainReadable(stream, rs) {
         if (rs.destroyed || rs.endEmitted) return;
-        while (rs.flowing === true && readableBufferCount(rs) > 0 && (stream.listenerCount("data") > 0 || rs.resumed)) {
+        while (rs.flowing === true && readableBufferCount(rs) > 0) {
+            // One listenerCount per chunk, re-checked after each emit so a
+            // listener removing itself mid-drain still stops delivery.
+            const dataCount = stream.listenerCount("data");
+            if (dataCount === 0 && !rs.resumed) break;
             const chunk = readableBufferShift(stream, rs);
             if (chunk === null) {
                 emitReadableEnd(stream, rs);
                 return;
             }
             rs.didRead = true;
-            if (stream.listenerCount("data") > 0) {
+            if (dataCount > 0) {
                 stream.emit("data", consumeReadableChunk(rs, chunk));
             } else {
                 consumeReadableChunk(rs, chunk, false);
@@ -880,23 +916,26 @@
                     item = item.toString(rs.encoding);
                 }
             }
-            if (rs.flowing === true && readableBufferCount(rs) === 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
-                if (this.listenerCount("data") > 0) {
-                    this.emit("data", consumeReadableChunk(rs, item));
-                } else {
-                    consumeReadableChunk(rs, item, false);
+            if (rs.flowing === true && readableBufferCount(rs) === 0) {
+                const dataCount = this.listenerCount("data");
+                if (dataCount > 0 || rs.resumed) {
+                    if (dataCount > 0) {
+                        this.emit("data", consumeReadableChunk(rs, item));
+                    } else {
+                        consumeReadableChunk(rs, item, false);
+                    }
+                    const canMore = rs.bufferLength < rs.highWaterMark;
+                    if (canMore && rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && !rs.pullScheduled) {
+                        rs.pullScheduled = true;
+                        scheduleMicrotask(() => {
+                            rs.pullScheduled = false;
+                            if (rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && rs.bufferLength < rs.highWaterMark) {
+                                triggerRead(this, rs);
+                            }
+                        });
+                    }
+                    return canMore;
                 }
-                const canMore = this.readableLength < rs.highWaterMark;
-                if (canMore && rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && !rs.pullScheduled) {
-                    rs.pullScheduled = true;
-                    scheduleMicrotask(() => {
-                        rs.pullScheduled = false;
-                        if (rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && this.readableLength < rs.highWaterMark) {
-                            triggerRead(this, rs);
-                        }
-                    });
-                }
-                return canMore;
             }
             readableBufferPush(rs, item);
             if (rs.flowing !== true) {
@@ -906,7 +945,7 @@
                     }
                 });
             }
-            return this.readableLength < rs.highWaterMark;
+            return rs.bufferLength < rs.highWaterMark;
         }
 
         unshift(chunk, encoding) {
@@ -1279,18 +1318,30 @@
     });
 
     function initWritableState(stream, options, skipSignal = false) {
-        const opts = options && typeof options === "object" ? options : {};
-        const objectMode = Boolean(opts.objectMode || opts.writableObjectMode);
-        stream._writableState = {
+        // Lean construction (see initReadableState): options read once via
+        // inheritedOpt, `finishCallbacks` stays null until the first
+        // queued end callback, and all fields are predeclared in fixed
+        // order for a single monomorphic shape.
+        const opts = options && typeof options === "object" ? options : null;
+        const objectMode = opts
+            ? Boolean(inheritedOpt(opts, "objectMode") || inheritedOpt(opts, "writableObjectMode"))
+            : false;
+        const writableHwm = opts ? inheritedOpt(opts, "writableHighWaterMark") : undefined;
+        const highWaterMark = writableHwm
+            ?? (opts ? inheritedOpt(opts, "highWaterMark") : undefined)
+            ?? (objectMode ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes);
+        const writeFn = opts ? inheritedOpt(opts, "write") : undefined;
+        const writevFn = opts ? inheritedOpt(opts, "writev") : undefined;
+        const finalFn = opts ? inheritedOpt(opts, "final") : undefined;
+        const destroyFn = opts ? inheritedOpt(opts, "destroy") : undefined;
+        const signalOpt = opts ? inheritedOpt(opts, "signal") : undefined;
+        const writableState = {
             objectMode,
-            highWaterMark:
-                opts.writableHighWaterMark
-                ?? opts.highWaterMark
-                ?? (objectMode ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes),
-            decodeStrings: opts.decodeStrings !== false,
-            defaultEncoding: opts.defaultEncoding || "utf8",
-            emitClose: opts.emitClose !== false,
-            autoDestroy: opts.autoDestroy !== false,
+            highWaterMark,
+            decodeStrings: !opts || inheritedOpt(opts, "decodeStrings") !== false,
+            defaultEncoding: (opts ? inheritedOpt(opts, "defaultEncoding") : undefined) || "utf8",
+            emitClose: !opts || inheritedOpt(opts, "emitClose") !== false,
+            autoDestroy: !opts || inheritedOpt(opts, "autoDestroy") !== false,
             ended: false,
             ending: false,
             finished: false,
@@ -1302,27 +1353,39 @@
             queue: [],
             queueHead: 0,
             queueLength: 0,
-            finishCallbacks: [],
+            finishCallbacks: null,
             destroyed: false,
             closed: false,
             errored: null,
+            destroySettled: false,
         };
-        if (typeof opts.write === "function") {
-            stream._write = opts.write;
+        // `_writableState` is a public string key (other modules read it),
+        // so it must be installed with CreateDataProperty semantics
+        // directly: a plain assignment would invoke (and leak the state
+        // to) any setter polluted onto Object.prototype / the prototype
+        // chain before an own property exists to shadow it.
+        defineDataProp(stream, "_writableState", writableState);
+        if (typeof writeFn === "function") {
+            assignStreamOwn(stream, "_write", writeFn);
         }
-        if (typeof opts.writev === "function") {
-            stream._writev = opts.writev;
+        if (typeof writevFn === "function") {
+            assignStreamOwn(stream, "_writev", writevFn);
         }
-        if (typeof opts.final === "function") {
-            stream._final = opts.final;
+        if (typeof finalFn === "function") {
+            assignStreamOwn(stream, "_final", finalFn);
         }
-        if (typeof opts.destroy === "function") {
-            stream._destroy = opts.destroy;
+        if (typeof destroyFn === "function") {
+            assignStreamOwn(stream, "_destroy", destroyFn);
         }
         registerStreamConstruct(stream, opts);
-        if (opts.signal && !skipSignal) {
-            addAbortSignal(opts.signal, stream);
+        if (signalOpt && !skipSignal) {
+            addAbortSignal(signalOpt, stream);
         }
+    }
+
+    function pushFinishCallback(ws, callback) {
+        if (!ws.finishCallbacks) ws.finishCallbacks = [];
+        streamArrayPush(ws.finishCallbacks, callback);
     }
 
     function processWritableQueue(stream) {
@@ -1358,7 +1421,7 @@
                                     if (ws.destroyed && ws.errored) return;
                                     stream.emit("finish");
                                     ws.finishEmitted = true;
-                                    while (ws.finishCallbacks.length > 0) {
+                                    while (ws.finishCallbacks && ws.finishCallbacks.length > 0) {
                                         streamArrayShift(ws.finishCallbacks)();
                                     }
                                     const rs = ownOpt(stream, kReadableState) || stream[kReadableState];
@@ -1500,6 +1563,97 @@
                 item = Buffer.from(item, enc);
                 enc = "buffer";
             }
+            // Direct fast path: an idle, uncorked stream with an empty
+            // queue and no pending construct invokes `_write` immediately
+            // without allocating a queue entry. Completion semantics
+            // (callback order, chunk-size release, drain scheduling,
+            // destroy-on-error, pump hand-off) mirror
+            // processWritableQueue's onWriteComplete exactly; anything
+            // queued by a re-entrant write from the callback goes through
+            // the normal queue because `processing` is re-checked there.
+            if (
+                !ws.writing
+                && !ws.processing
+                && ws.corked === 0
+                && !ws.destroyed
+                && !ws.ending
+                && writableQueueCount(ws) === 0
+                && !streamConstructPending(this)
+            ) {
+                const chunkSize = queueChunkSize(ws, item);
+                ws.queueLength += chunkSize;
+                ws.writing = true;
+                // Hold `processing` across the direct `_write` call below
+                // so ANY nested `write()` during `_write` — whether
+                // before or after `cb()` — sees `processing === true`,
+                // queues, and is pumped iteratively after `_write`
+                // returns, instead of taking this fast path recursively.
+                // Cleared in the `finally` after `_write` returns; async
+                // completions see `processing === false` there as before.
+                ws.processing = true;
+                let called = false;
+                // True only while this._write(...) is on the stack. A
+                // completion arriving in that window (guest _write
+                // re-entrantly called write() and only then invoked its
+                // callback) must not pump the next chunk from inside
+                // onWriteComplete — that would nest one _write frame per
+                // chunk and overflow on long synchronous runs. The pump
+                // is deferred to just after _write returns below, where
+                // processWritableQueue's own loop drains the queue
+                // iteratively. Async completions (syncInFlight false when
+                // the callback fires) pump here as before.
+                let syncInFlight = true;
+                let completedCleanly = false;
+                const onWriteComplete = (err) => {
+                    if (called) return;
+                    called = true;
+                    ws.writing = false;
+                    // Mark processing while the user callback runs so a
+                    // write issued re-entrantly from it takes the queue
+                    // and is pumped iteratively below, not recursively.
+                    ws.processing = true;
+                    try {
+                        if (cb) cb(err || null);
+                    } finally {
+                        // While the synchronous `_write` is still on the
+                        // stack the outer frame owns `processing` and
+                        // clears it after `_write` returns; clearing it
+                        // here would reopen the fast path to a `write()`
+                        // issued after `cb()` but before `_write` returns.
+                        if (!syncInFlight) ws.processing = false;
+                        ws.queueLength -= chunkSize;
+                        if (ws.queueLength < 0) ws.queueLength = 0;
+                    }
+                    if (err) {
+                        this.destroy(err);
+                        return;
+                    }
+                    if (writableQueueCount(ws) === 0 && !ws.ending) {
+                        ws.needDrain = false;
+                        scheduleMicrotask(() => {
+                            if (!ws.destroyed) this.emit("drain");
+                        });
+                    }
+                    completedCleanly = true;
+                    if (!syncInFlight && !ws.processing) {
+                        processWritableQueue(this);
+                    }
+                };
+                try {
+                    this._write(item, enc, onWriteComplete);
+                } catch (err) {
+                    onWriteComplete(err);
+                } finally {
+                    syncInFlight = false;
+                    ws.processing = false;
+                }
+                if (completedCleanly && !ws.processing && !ws.destroyed) {
+                    processWritableQueue(this);
+                }
+                const canWrite = ws.queueLength < ws.highWaterMark;
+                ws.needDrain = !canWrite;
+                return canWrite;
+            }
             writableQueuePush(ws, { chunk: item, encoding: enc, callback: cb });
             processWritableQueue(this);
             const canWrite = ws.queueLength < ws.highWaterMark;
@@ -1529,11 +1683,11 @@
                 }
                 ws.ended = true;
                 ws.ending = true;
-                if (cb) streamArrayPush(ws.finishCallbacks, cb);
+                if (cb) pushFinishCallback(ws, cb);
                 processWritableQueue(this);
             } else if (cb) {
                 if (ws.finished) scheduleMicrotask(cb);
-                else streamArrayPush(ws.finishCallbacks, cb);
+                else pushFinishCallback(ws, cb);
             }
             return this;
         }
@@ -1652,11 +1806,20 @@
         initWritableState(self, args[0]);
     });
 
+    // Captured at bootstrap: Duplex's writable side must keep working even
+    // if guest code later replaces methods on Writable.prototype (which
+    // is the very same object as WritableImpl.prototype).
+    const writableWriteImpl = WritableImpl.prototype.write;
+    const writableEndImpl = WritableImpl.prototype.end;
+    const writableCorkImpl = WritableImpl.prototype.cork;
+    const writableUncorkImpl = WritableImpl.prototype.uncork;
+    const writableSetDefaultEncodingImpl = WritableImpl.prototype.setDefaultEncoding;
+
     class DuplexImpl extends Readable {
         constructor(options) {
             super(options);
-            const opts = options && typeof options === "object" ? options : {};
-            this.allowHalfOpen = opts.allowHalfOpen !== false;
+            const opts = options && typeof options === "object" ? options : null;
+            this.allowHalfOpen = !opts || inheritedOpt(opts, "allowHalfOpen") !== false;
             initWritableState(this, opts, true);
         }
 
@@ -1673,11 +1836,11 @@
         }
 
         _write(chunk, encoding, callback) { callback(); }
-        setDefaultEncoding(encoding) { return Writable.prototype.setDefaultEncoding.call(this, encoding); }
-        write(chunk, encodingOrCb, maybeCb) { return Writable.prototype.write.call(this, chunk, encodingOrCb, maybeCb); }
-        end(chunkOrCb, encodingOrCb, maybeCb) { return Writable.prototype.end.call(this, chunkOrCb, encodingOrCb, maybeCb); }
-        cork() { return Writable.prototype.cork.call(this); }
-        uncork() { return Writable.prototype.uncork.call(this); }
+        setDefaultEncoding(encoding) { return writableSetDefaultEncodingImpl.call(this, encoding); }
+        write(chunk, encodingOrCb, maybeCb) { return writableWriteImpl.call(this, chunk, encodingOrCb, maybeCb); }
+        end(chunkOrCb, encodingOrCb, maybeCb) { return writableEndImpl.call(this, chunkOrCb, encodingOrCb, maybeCb); }
+        cork() { return writableCorkImpl.call(this); }
+        uncork() { return writableUncorkImpl.call(this); }
 
         static from(src, options) {
             if (src instanceof Duplex) return src;
@@ -1864,8 +2027,8 @@
     const Duplex = installLegacyCallable("Duplex", DuplexImpl, (self, args) => {
         const options = args[0];
         Readable.call(self, options);
-        const opts = options && typeof options === "object" ? options : {};
-        self.allowHalfOpen = opts.allowHalfOpen !== false;
+        const opts = options && typeof options === "object" ? options : null;
+        self.allowHalfOpen = !opts || inheritedOpt(opts, "allowHalfOpen") !== false;
         initWritableState(self, opts, true);
     });
 
