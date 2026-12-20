@@ -1,7 +1,36 @@
     // Route at the shared host boundary: callbacks, promises, streams and
     // filtered cp all use these hooks. A reserved path never reaches a disk op.
     const hasNpmFs = hasOwn(host, "fsIsNpmPath") && typeof host.fsIsNpmPath === "function";
-    const isNpmFsPath = hasNpmFs ? host.fsIsNpmPath : () => false;
+    const rawIsNpmFsPath = hasNpmFs ? host.fsIsNpmPath : null;
+    const fsPathSepIsWindows = pathMod !== null && pathMod !== undefined && pathMod.sep === "\\";
+    // Fast-reject ordinary absolute paths in pure JS: the Rust check
+    // (`npm_fs_path`) allocates and calls `std::path::absolute` on
+    // every relative spelling. An absolute path whose text contains
+    // no `__vael_npm__` segment can never resolve to the virtual
+    // root, so the crossing is skipped. Relative spellings (whose
+    // resolution depends on the cwd possibly being the virtual root)
+    // and non-strings still fall through to the Rust check.
+    function isNpmFsPath(path) {
+        if (!hasNpmFs) return false;
+        if (typeof path === "string") {
+            const first = stringSlice(path, 0, 1);
+            // Only `/` is absolute on POSIX: a leading `\` or a drive-like
+            // `C:/`/`C:\` spelling is an ordinary relative path there and
+            // must still fall through to the virtual-path check below.
+            const absolute = first === "/"
+                || (fsPathSepIsWindows && (first === "\\"
+                    || (stringSlice(path, 1, 2) === ":"
+                        && (stringSlice(path, 2, 3) === "/" || stringSlice(path, 2, 3) === "\\"))));
+            if (absolute) {
+                if (fsPathSepIsWindows) {
+                    if (stringIndexOf(stringToLowerCase(path), "__vael_npm__") === -1) return false;
+                } else if (stringIndexOf(path, "__vael_npm__") === -1) {
+                    return false;
+                }
+            }
+        }
+        return rawIsNpmFsPath(path);
+    }
     const npmFsError = (code, message) => makeNodeError(makeError, code, message);
     const npmFsReadOnly = () => {
         throw npmFsError("EROFS", "npm package filesystem is read-only");
@@ -46,6 +75,7 @@
     const arrayMapIntrinsic = bootProtos.arrayMapIntrinsic;
     const arrayJoinIntrinsic = bootProtos.arrayJoinIntrinsic;
     const dateGetTimeIntrinsic = bootProtos.dateGetTimeIntrinsic;
+    const PrimDate = Date;
     const NativeBlobCtor = bootProtos.NativeBlob !== null && bootProtos.NativeBlob !== undefined
         ? bootProtos.NativeBlob
         : (typeof Blob === "function" ? Blob : null);
@@ -303,8 +333,14 @@
     // through the wrapped host properties. On the sealed `allow_all`
     // fast path the Rust gate returns immediately.
     const fsPermissionGate = typeof host.fsPermissionGate === "function" ? host.fsPermissionGate : null;
+    // Boot-baked sealed-fast-path bit: a fast-path engine can never
+    // stop qualifying (revocation/hooks are refused once sealed), and
+    // every Rust fs op re-checks the same snapshot, so the JS gate
+    // crossing can be skipped entirely on this path. Checked mode
+    // keeps every gate call below.
+    const fsPermissionFastPath = host.fsPermissionFastPath === true;
     function gateFsPath(path, verb, namespace, followLeafAllowed) {
-        if (fsPermissionGate === null) return;
+        if (fsPermissionGate === null || fsPermissionFastPath) return;
         let gatedPath = path;
         if (typeof gatedPath !== "string") {
             // Non-string paths (URL/Buffer/Uint8Array) are converted
@@ -486,7 +522,7 @@
             return reflectApplyIntrinsic(original, undefined, args);
         };
     }
-    if (fsPermissionGateFd !== null) {
+    if (fsPermissionGateFd !== null && !fsPermissionFastPath) {
         const fdSuffixes = ["Sync", "Async"];
         for (let i = 0; i < fdSuffixes.length; i++) {
             const suffix = fdSuffixes[i];
@@ -1105,6 +1141,26 @@
         return normalizeCpOptions(validated);
     }
 
+    // One reused null-prototype descriptor for every Stats/Dirent data
+    // property: `Object.defineProperty` copies the descriptor fields
+    // synchronously and `this` here is always a fresh non-proxy
+    // instance, so sharing the (never guest-exposed) object cannot
+    // leak a forged value into a later definition. This replaces 25
+    // fresh descriptor allocations per `statSync`.
+    const statDesc = { __proto__: null, value: undefined, writable: true, enumerable: true, configurable: true };
+    function defineStatProp(obj, name, value) {
+        statDesc.value = value;
+        objectDefineProperty(obj, name, statDesc);
+    }
+    // Reused flat-stat scratch (FS-4), filled in place by the Rust
+    // `fsStatSyncFlat` op and copied into the new Stats immediately
+    // (synchronously, with no guest re-entry in between).
+    const statScratch = bootProtos.typedArrayCtors !== null
+        && bootProtos.typedArrayCtors.Float64Array !== null
+        && bootProtos.typedArrayCtors.Float64Array !== undefined
+        ? new bootProtos.typedArrayCtors.Float64Array(15)
+        : null;
+
     class Stats {
         constructor(raw, bigint = false) {
             // NFS-20: with `{ bigint: true }` every numeric field (and the
@@ -1116,36 +1172,36 @@
             };
             // Node's property order: dev, mode, nlink, uid, gid, rdev,
             // blksize, ino, size, blocks, then the time fields.
-            defineDataProp(this, "dev", num("dev"));
-            defineDataProp(this, "mode", num("mode"));
-            defineDataProp(this, "nlink", num("nlink"));
-            defineDataProp(this, "uid", num("uid"));
-            defineDataProp(this, "gid", num("gid"));
-            defineDataProp(this, "rdev", num("rdev"));
-            defineDataProp(this, "blksize", num("blksize"));
-            defineDataProp(this, "ino", num("ino"));
-            defineDataProp(this, "size", num("size"));
-            defineDataProp(this, "blocks", num("blocks"));
+            defineStatProp(this, "dev", num("dev"));
+            defineStatProp(this, "mode", num("mode"));
+            defineStatProp(this, "nlink", num("nlink"));
+            defineStatProp(this, "uid", num("uid"));
+            defineStatProp(this, "gid", num("gid"));
+            defineStatProp(this, "rdev", num("rdev"));
+            defineStatProp(this, "blksize", num("blksize"));
+            defineStatProp(this, "ino", num("ino"));
+            defineStatProp(this, "size", num("size"));
+            defineStatProp(this, "blocks", num("blocks"));
             const times = ["atime", "mtime", "ctime", "birthtime"];
             for (let i = 0; i < times.length; i++) {
                 const key = times[i];
                 const ms = ownOpt(raw, `${key}Ms`) ?? 0;
                 if (bigint) {
-                    defineDataProp(this, `${key}Ms`, BigIntCtor(mathTrunc(ms)));
+                    defineStatProp(this, `${key}Ms`, BigIntCtor(mathTrunc(ms)));
                     const nsRaw = ownOpt(raw, `${key}Ns`);
                     const ns = nsRaw !== undefined && nsRaw !== null
                         ? BigIntCtor(nsRaw)
                         : BigIntCtor(mathTrunc(ms)) * 1000000n;
-                    defineDataProp(this, `${key}Ns`, ns);
+                    defineStatProp(this, `${key}Ns`, ns);
                 } else {
-                    defineDataProp(this, `${key}Ms`, ms);
+                    defineStatProp(this, `${key}Ms`, ms);
                 }
-                defineDataProp(this, key, new Date(ms));
+                defineStatProp(this, key, new Date(ms));
             }
             const kinds = ["isFile", "isDirectory", "isSymbolicLink", "isFIFO", "isSocket", "isBlockDevice", "isCharacterDevice"];
             for (let i = 0; i < kinds.length; i++) {
                 const key = kinds[i];
-                defineDataProp(this, `_${key}`, Boolean(ownOpt(raw, key)));
+                defineStatProp(this, `_${key}`, Boolean(ownOpt(raw, key)));
             }
         }
         isFile() { return this._isFile; }
@@ -1157,17 +1213,71 @@
         isCharacterDevice() { return this._isCharacterDevice; }
     }
 
+    // Flat-buffer constructor (FS-4): `flat` is the 15-slot scratch
+    // layout the Rust ops fill (`[flags, dev, mode, nlink, uid,
+    // gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs,
+    // ctimeMs, birthtimeMs]`). Produces exactly the non-bigint
+    // own-property shape/order of the DTO constructor above. Private
+    // to this closure (never a mutable static on `Stats`); every slot
+    // is copied into a local before any `PrimDate` construction so a
+    // re-entrant `statSync` reusing `statScratch` cannot mix two
+    // files' metadata into one result.
+    function statsFromFlat(flat) {
+        const flags = flat[0];
+        const dev = flat[1];
+        const mode = flat[2];
+        const nlink = flat[3];
+        const uid = flat[4];
+        const gid = flat[5];
+        const rdev = flat[6];
+        const blksize = flat[7];
+        const ino = flat[8];
+        const size = flat[9];
+        const blocks = flat[10];
+        const atimeMs = flat[11];
+        const mtimeMs = flat[12];
+        const ctimeMs = flat[13];
+        const birthtimeMs = flat[14];
+        const self = objectCreate(Stats.prototype);
+        defineStatProp(self, "dev", dev);
+        defineStatProp(self, "mode", mode);
+        defineStatProp(self, "nlink", nlink);
+        defineStatProp(self, "uid", uid);
+        defineStatProp(self, "gid", gid);
+        defineStatProp(self, "rdev", rdev);
+        defineStatProp(self, "blksize", blksize);
+        defineStatProp(self, "ino", ino);
+        defineStatProp(self, "size", size);
+        defineStatProp(self, "blocks", blocks);
+        defineStatProp(self, "atimeMs", atimeMs);
+        defineStatProp(self, "atime", new PrimDate(atimeMs));
+        defineStatProp(self, "mtimeMs", mtimeMs);
+        defineStatProp(self, "mtime", new PrimDate(mtimeMs));
+        defineStatProp(self, "ctimeMs", ctimeMs);
+        defineStatProp(self, "ctime", new PrimDate(ctimeMs));
+        defineStatProp(self, "birthtimeMs", birthtimeMs);
+        defineStatProp(self, "birthtime", new PrimDate(birthtimeMs));
+        defineStatProp(self, "_isFile", (flags & 1) !== 0);
+        defineStatProp(self, "_isDirectory", (flags & 2) !== 0);
+        defineStatProp(self, "_isSymbolicLink", (flags & 4) !== 0);
+        defineStatProp(self, "_isFIFO", (flags & 8) !== 0);
+        defineStatProp(self, "_isSocket", (flags & 16) !== 0);
+        defineStatProp(self, "_isBlockDevice", (flags & 32) !== 0);
+        defineStatProp(self, "_isCharacterDevice", (flags & 64) !== 0);
+        return self;
+    }
+
     shieldFsResult(Stats.prototype);
 
     class Dirent {
         constructor(raw, parentPath) {
-            defineDataProp(this, "name", raw.name);
-            defineDataProp(this, "parentPath", raw.parentPath ?? parentPath);
+            defineStatProp(this, "name", raw.name);
+            defineStatProp(this, "parentPath", raw.parentPath ?? parentPath);
             // Node 22 aliases `dirent.path` to `parentPath`.
-            defineDataProp(this, "path", this.parentPath);
-            defineDataProp(this, "_isFile", Boolean(raw.isFile));
-            defineDataProp(this, "_isDirectory", Boolean(raw.isDirectory));
-            defineDataProp(this, "_isSymbolicLink", Boolean(raw.isSymbolicLink));
+            defineStatProp(this, "path", this.parentPath);
+            defineStatProp(this, "_isFile", Boolean(raw.isFile));
+            defineStatProp(this, "_isDirectory", Boolean(raw.isDirectory));
+            defineStatProp(this, "_isSymbolicLink", Boolean(raw.isSymbolicLink));
         }
         isFile() { return this._isFile; }
         isDirectory() { return this._isDirectory; }
@@ -1730,9 +1840,23 @@
     }
 
     function statSyncImpl(path, options, follow) {
-        const parsed = parseStatOptions(options);
+        // `undefined`/`null` options parse to exactly these defaults;
+        // skip the options-object allocation on the hot path.
+        const parsed = options === undefined || options === null
+            ? { bigint: false, throwIfNoEntry: true }
+            : parseStatOptions(options);
         try {
-            return new Stats(host.fsStatSync(toFsPath(path), follow), parsed.bigint);
+            const resolved = toFsPath(path);
+            // Flat fast path (FS-4): one crossing fills the reused
+            // scratch; the Rust op enforces the same permission check
+            // as the DTO op. Bigint and npm-virtual paths keep the DTO.
+            if (!parsed.bigint && statScratch !== null
+                && typeof host.fsStatSyncFlat === "function"
+                && !isNpmFsPath(resolved)) {
+                host.fsStatSyncFlat(resolved, follow, statScratch);
+                return statsFromFlat(statScratch);
+            }
+            return new Stats(host.fsStatSync(resolved, follow), parsed.bigint);
         } catch (err) {
             if (!parsed.throwIfNoEntry && isNoEntryError(err)) return undefined;
             throw err;
@@ -1765,7 +1889,7 @@
             // open time: later reads recheck it only in that case, so a
             // post-open revocation throws instead of leaking entries.
             this._readGranted = false;
-            if (fsPermissionGate !== null) {
+            if (fsPermissionGate !== null && !fsPermissionFastPath) {
                 try {
                     gateFsPath(path, "read");
                     this._readGranted = true;
@@ -1779,14 +1903,14 @@
             while (this._index < this._entries.length) {
                 // Recheck the authorized directory on every read so a
                 // revocation after open denies subsequent entries.
-                if (fsPermissionGate !== null) {
+                if (fsPermissionGate !== null && !fsPermissionFastPath) {
                     gateFsPath(this.path, "list");
                     if (this._readGranted) gateFsPath(this.path, "read");
                 }
                 const entry = this._entries[this._index++];
                 // Per-entry filter: a child denied after open is skipped,
                 // never disclosed from the materialized snapshot.
-                if (fsPermissionGate !== null) {
+                if (fsPermissionGate !== null && !fsPermissionFastPath) {
                     let visible = true;
                     try {
                         // Directory entries require `list`; file entries
@@ -2922,6 +3046,13 @@
     function readdirSyncImpl(path, options) {
         const resolved = toFsPath(path);
         const flags = readdirFlags(options);
+        // Name-only fast path (FS-4): no DirEntry DTOs or wrapper
+        // objects when the caller only wants strings.
+        if (!flags.withFileTypes && !flags.recursive && flags.encoding === "utf8"
+            && typeof host.fsReaddirNamesSync === "function"
+            && !isNpmFsPath(resolved)) {
+            return host.fsReaddirNamesSync(resolved);
+        }
         const entries = flags.recursive
             ? host.fsReaddirRecursiveSync(resolved)
             : host.fsReaddirSync(resolved);
@@ -3869,7 +4000,12 @@
         statAsyncImpl = async function statAsyncImpl(path, options, follow) {
             const parsed = parseStatOptions(options);
             try {
-                return new Stats(await host.fsStatAsync(toFsPath(path), follow), parsed.bigint);
+                const resolved = toFsPath(path);
+                if (!parsed.bigint && typeof host.fsStatAsyncFlat === "function"
+                    && !isNpmFsPath(resolved)) {
+                    return statsFromFlat(await host.fsStatAsyncFlat(resolved, follow));
+                }
+                return new Stats(await host.fsStatAsync(resolved, follow), parsed.bigint);
             } catch (err) {
                 if (!parsed.throwIfNoEntry && isNoEntryError(err)) return undefined;
                 throw err;

@@ -3463,7 +3463,7 @@ await new Promise((resolve, reject) => {{
             reject(error);
             return;
         }}
-        const request = session.request({{ ":method": "GET", ":path": "/tls" }});
+        const request = session.request({{ ":method": "GET", ":path": "/tls" }}, {{ endStream: false }});
         let body = "";
         request.on("error", reject);
         request.on("data", (chunk) => {{ body += Buffer.from(chunk).toString("utf8"); }});
@@ -3841,7 +3841,7 @@ await new Promise((resolve, reject) => {{
 }});
 
 async function abandon() {{
-    const stream = session.request({{ ":method": "GET", ":path": "/hang" }});
+    const stream = session.request({{ ":method": "GET", ":path": "/hang" }}, {{ endStream: false }});
     stream.on("error", () => {{}});
     for (let i = 0; i < 100 && stream.id === 0; i++) {{
         await new Promise((resolve) => timers.setTimeout(resolve, 1));

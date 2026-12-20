@@ -2201,7 +2201,24 @@
                 state.session = session;
                 state.pairs = normalized.pairs;
                 state.sensitive = normalized.sensitive;
-                state.endStream = ownOpt(options, "endStream") === true;
+                // Node.js defaults `endStream` to true for bodyless methods
+                // (GET/HEAD/DELETE, with GET assumed when `:method` is
+                // omitted) unless the caller explicitly passes it. Without
+                // this the request half-closes never complete and the
+                // stream stays open after the response ends.
+                const explicitEndStream = ownOpt(options, "endStream");
+                if (explicitEndStream !== undefined) {
+                    state.endStream = explicitEndStream === true;
+                } else {
+                    let method = "GET";
+                    for (let i = 0; i < normalized.pairs.length; i++) {
+                        if (normalized.pairs[i][0] === ":method") {
+                            method = String(normalized.pairs[i][1]);
+                            break;
+                        }
+                    }
+                    state.endStream = method === "GET" || method === "HEAD" || method === "DELETE";
+                }
             }
 
             _write(chunk, encoding, callback) {

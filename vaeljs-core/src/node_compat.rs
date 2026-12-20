@@ -5385,7 +5385,11 @@ fn node_fs_perm_snapshot(state: &OpState) -> NodeFsPermSnapshot {
         },
         Some(_) => NodeFsPermSnapshot {
             engine: None,
-            cwd: crate::perm_state::startup_cwd_fallback(),
+            // Sealed unrestricted fast path: `cwd` is never consulted
+            // (`checked == false` short-circuits every use), so carry an
+            // empty path instead of paying a `getcwd` + `canonicalize()`
+            // syscall walk on every fs operation.
+            cwd: std::path::PathBuf::new(),
             checked: false,
         },
         None => NodeFsPermSnapshot {
@@ -5720,12 +5724,6 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         false,
     )?;
 
-    let bytes = read_v8_bytes(
-        scope,
-        pristine_view_validators(state),
-        data,
-        "data must be a TypedArray or DataView",
-    )?;
     let opts = WriteOptions {
         create: opts.create.unwrap_or(true),
         create_new: opts.create_new.unwrap_or(false),
@@ -5733,10 +5731,23 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         truncate: opts.truncate.unwrap_or(true),
         open_flags: opts.open_flags.unwrap_or(0),
     };
+    // Zero-copy borrow (FS-2): keep the backing store alive on the stack
+    // and write straight from the guest slice — no 16 MiB alloc + page
+    // faults + memcpy for large buffers. No JavaScript runs while the
+    // slice is live (the write is pure Rust I/O on a non-shared store,
+    // with the same detached/shared/bounds validation as
+    // `read_v8_bytes` via `v8_view_store_slice`).
+    let (store, offset, end) = v8_view_store_slice(
+        scope,
+        pristine_view_validators(state),
+        data,
+        "data must be a TypedArray or DataView",
+    )?;
+    let bytes = v8_store_slice(&store, offset, end)?;
     if snap.checked {
-        write_file_checked_nofollow(&resolved, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+        write_file_checked_nofollow(&resolved, bytes, opts, mode).map_err(NodeOpError::from_fs)
     } else {
-        write_file_with_creation_mode(resolved, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+        write_file_with_creation_mode(resolved, bytes, opts, mode).map_err(NodeOpError::from_fs)
     }
 }
 
@@ -5778,6 +5789,165 @@ fn op_node_fs_stat_sync(
         lstat(resolved).map_err(NodeOpError::from_fs)?
     };
     Ok(StatDto::from(info))
+}
+
+/// Flat sync-stat scratch layout (JS `statsFromFlat` mirrors this):
+/// `[flags, dev, mode, nlink, uid, gid, rdev, blksize, ino, size,
+/// blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs]` where `flags` bits
+/// are `1=isFile 2=isDirectory 4=isSymbolicLink 8=isFIFO 16=isSocket
+/// 32=isBlockDevice 64=isCharacterDevice`. One Rust crossing fills a
+/// reused `Float64Array` scratch in place — no serde object, no
+/// per-field property sets, no `*Ns` strings (bigint callers keep the
+/// DTO op above).
+fn fill_stat_flat(info: &vaeljs_node_core::fs::FileInfo, out: &mut [f64]) {
+    let mut flags = 0.0f64;
+    if info.is_file {
+        flags += 1.0;
+    }
+    if info.is_directory {
+        flags += 2.0;
+    }
+    if info.is_symlink {
+        flags += 4.0;
+    }
+    if info.is_fifo {
+        flags += 8.0;
+    }
+    if info.is_socket {
+        flags += 16.0;
+    }
+    if info.is_block_device {
+        flags += 32.0;
+    }
+    if info.is_char_device {
+        flags += 64.0;
+    }
+    out[0] = flags;
+    out[1] = info.dev as f64;
+    out[2] = f64::from(info.mode);
+    out[3] = info.nlink as f64;
+    out[4] = f64::from(info.uid);
+    out[5] = f64::from(info.gid);
+    out[6] = info.rdev as f64;
+    out[7] = info.blksize as f64;
+    out[8] = info.ino as f64;
+    out[9] = info.size as f64;
+    out[10] = info.blocks as f64;
+    out[11] = info.atime_ms.unwrap_or(0.0);
+    out[12] = info.modified_ms.map(|ms| ms as f64).unwrap_or(0.0);
+    out[13] = info.ctime_ms.unwrap_or(0.0);
+    out[14] = info.birthtime_ms.unwrap_or(0.0);
+}
+
+#[op2(fast)]
+fn op_node_fs_stat_sync_flat<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    #[string] path: &str,
+    follow: bool,
+    scratch: v8::Local<'s, v8::Value>,
+) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let info = if snap.checked {
+        let resolved = snap.check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            path,
+            !follow,
+        )?;
+        stat_checked_nofollow(&resolved, follow).map_err(NodeOpError::from_fs)?
+    } else if follow {
+        stat(std::path::Path::new(path)).map_err(NodeOpError::from_fs)?
+    } else {
+        lstat(std::path::Path::new(path)).map_err(NodeOpError::from_fs)?
+    };
+    let (store, offset, end) = v8_view_store_slice_mut(
+        scope,
+        pristine_view_validators(state),
+        scratch,
+        "stat scratch must be a Float64Array",
+    )?;
+    let bytes = v8_store_slice_mut(&store, offset, end)?;
+    if bytes.len() < 15 * 8 {
+        return Err(NodeOpError::type_err("stat scratch must hold 15 f64 slots"));
+    }
+    let mut slots = [0.0f64; 15];
+    fill_stat_flat(&info, &mut slots);
+    for (i, slot) in slots.iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&slot.to_ne_bytes());
+    }
+    Ok(())
+}
+
+/// Async flat stat (FS-4): the 15-slot layout over the promise
+/// boundary as a plain `Vec<f64>` (the scratch-buffer form cannot
+/// outlive the await). Still one crossing with no serde DTO object,
+/// no `*Ns` strings, and no per-field JS property reads.
+#[op2]
+#[scoped]
+#[serde]
+async fn op_node_fs_stat_async_flat(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    follow: bool,
+) -> Result<AsyncFsResult<Vec<f64>>, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?;
+    let checked = snap.checked;
+    run_blocking(move || {
+        let info = if checked {
+            stat_checked_nofollow(&resolved, follow).map_err(NodeOpError::from_fs)?
+        } else if follow {
+            stat(resolved).map_err(NodeOpError::from_fs)?
+        } else {
+            lstat(resolved).map_err(NodeOpError::from_fs)?
+        };
+        let mut slots = [0.0f64; 15];
+        fill_stat_flat(&info, &mut slots);
+        Ok(AsyncFsResult(slots.to_vec()))
+    })
+    .await
+}
+
+/// Name-only `readdir` (FS-4): plain `Vec<String>` with the same
+/// checked-mode visibility filtering as the DTO op, but without
+/// cloning `parent_path` per entry or building `DirEntry` objects.
+#[op2]
+#[serde]
+fn op_node_fs_readdir_names_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<Vec<String>, NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let resolved_text = resolved.to_string_lossy();
+    let entries = if snap.checked {
+        read_dir_checked_nofollow(std::path::Path::new(resolved_text.as_ref()))
+            .map_err(NodeOpError::from_fs)?
+    } else {
+        read_dir(resolved_text.as_ref()).map_err(NodeOpError::from_fs)?
+    };
+    let mut names = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if snap.checked {
+            let child = std::path::Path::new(resolved_text.as_ref()).join(&entry.name);
+            if !snap.visible(&child.to_string_lossy(), entry.is_directory) {
+                continue;
+            }
+        }
+        names.push(entry.name);
+    }
+    Ok(names)
 }
 
 #[op2]
@@ -6216,17 +6386,19 @@ fn op_node_fs_write_sync<'s, 'i>(
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let pos = parse_opt_nonneg_u64(position, "position")?;
-    let bytes = read_v8_bytes(
+    // Zero-copy borrow (FS-2), mirroring `op_node_fs_write_file_sync`:
+    // the non-shared guest slice is written directly with no copy and
+    // no JavaScript execution while it is live.
+    let (store, offset, end) = v8_view_store_slice(
         scope,
         pristine_view_validators(state),
         data_view,
         "data must be a TypedArray or DataView",
     )?;
+    let bytes = v8_store_slice(&store, offset, end)?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
     node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "write")?;
-    fd_table
-        .write(fd, &bytes, pos)
-        .map_err(NodeOpError::from_fs)
+    fd_table.write(fd, bytes, pos).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -11676,6 +11848,9 @@ deno_core::extension!(
         op_node_fs_write_file_sync,
         op_node_fs_exists_sync,
         op_node_fs_stat_sync,
+        op_node_fs_stat_sync_flat,
+        op_node_fs_stat_async_flat,
+        op_node_fs_readdir_names_sync,
         op_node_fs_readdir_sync,
         op_node_fs_readdir_recursive_sync,
         op_node_fs_utimes_sync,
@@ -13451,8 +13626,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     const ops = Deno.core.ops;
     const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];
     const ffiEnabled = globalThis.__vaelFfiEnabled === true;
+    const __vaelFsPermissionFastPath = globalThis.__vaelFsPermissionFastPath === true;
     delete globalThis.__vaelBlockedBuiltins;
     delete globalThis.__vaelFfiEnabled;
+    delete globalThis.__vaelFsPermissionFastPath;
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
@@ -14235,6 +14412,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         urlDomainToAscii: ops.op_node_url_domain_to_ascii,
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
         fsIsNpmPath: ops.op_node_fs_is_npm_path,
+        fsPermissionFastPath: __vaelFsPermissionFastPath,
         fsPermissionGate: ops.op_node_fs_permission_gate,
         fsPermissionGateFd: ops.op_node_fs_permission_gate_fd,
         fsNpmRead: ops.op_node_fs_npm_read,
@@ -14245,6 +14423,9 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         fsWriteFileSync: ops.op_node_fs_write_file_sync,
         fsExistsSync: ops.op_node_fs_exists_sync,
         fsStatSync: ops.op_node_fs_stat_sync,
+        fsStatSyncFlat: ops.op_node_fs_stat_sync_flat,
+        fsStatAsyncFlat: ops.op_node_fs_stat_async_flat,
+        fsReaddirNamesSync: ops.op_node_fs_readdir_names_sync,
         fsReaddirSync: ops.op_node_fs_readdir_sync,
         fsReaddirRecursiveSync: ops.op_node_fs_readdir_recursive_sync,
         fsUtimesSync: ops.op_node_fs_utimes_sync,
@@ -14960,10 +15141,18 @@ pub(crate) fn install(
     );
     let blocked_json =
         serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
+    // Sealed-fast-path flag baked into the host bag at boot: the engine
+    // can never stop qualifying once sealed, so the JS fs facade may
+    // skip its (Rust-enforced anyway) gate crossing on this path.
+    let fs_perm_fast_path = js
+        .op_state()
+        .borrow()
+        .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        .is_some_and(|perm| perm.is_unrestricted_fast_path());
     js.execute_script(
         "<vaeljs:node-policy>",
         format!(
-            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = {blocked_json};"
+            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = {blocked_json}; globalThis.__vaelFsPermissionFastPath = {fs_perm_fast_path};"
         ),
     )
     .map_err(|err| err.to_string())?;

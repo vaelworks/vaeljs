@@ -455,6 +455,42 @@ test("node:http2 transport teardown settles on explicit close", async () => {
     await closeServer(server);
 });
 
+test("node:http2 GET/HEAD/DELETE requests auto-end the stream by default", async () => {
+    // Node.js defaults `endStream` to true for GET/HEAD/DELETE (GET when
+    // `:method` is omitted), so `client.request({ ":path": "/" })` must
+    // complete without an explicit `req.end()`. The server only replies
+    // after the request stream ends, so a missing default hangs here.
+    const server = http2.createServer();
+    server.on("stream", (stream, headers) => {
+        stream.on("end", () => {
+            stream.respond({ ":status": 200 });
+            stream.end(`ok:${headers[":method"] ?? "GET"}`);
+        });
+        stream.resume();
+    });
+    const port = await listen(server);
+    const session = connect(`http://127.0.0.1:${port}`);
+    await ready(session);
+    const requestNoEnd = (headers) => new Promise((resolve, reject) => {
+        const stream = session.request(headers);
+        const chunks = [];
+        const timer = setTimeout(() => reject(new Error("auto-endStream request hung")), 3000);
+        stream.on("data", (chunk) => chunks.push(chunk));
+        stream.on("error", (error) => { clearTimeout(timer); reject(error); });
+        stream.on("end", () => { clearTimeout(timer); resolve(Buffer.concat(chunks).toString()); });
+        stream.resume();
+    });
+    try {
+        assert.equal(await requestNoEnd({ ":path": "/" }), "ok:GET");
+        assert.equal(await requestNoEnd({ ":path": "/", ":method": "GET" }), "ok:GET");
+        assert.equal(await requestNoEnd({ ":path": "/", ":method": "DELETE" }), "ok:DELETE");
+        await requestNoEnd({ ":path": "/", ":method": "HEAD" });
+    } finally {
+        await destroySession(session).catch(() => {});
+        await closeServer(server).catch(() => {});
+    }
+});
+
 test("node:http2 rapid close/destroy teardown always settles", async () => {
     // Regression for the Lite close race: `http2SessionClose` used to
     // resolve before driver teardown finished, so the JS `_emitClose`

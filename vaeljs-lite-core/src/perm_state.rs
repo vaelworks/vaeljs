@@ -83,6 +83,15 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>) -> PermSnapshot {
     }
 }
 
+/// Whether the sealed unrestricted fast path applies, without cloning
+/// the engine `Arc` (or any cwd) that a full [`snapshot`] would carry.
+/// Mirrors [`snapshot`]'s `VaelState` branch exactly; a missing state
+/// reports `false` (fail closed).
+pub(crate) fn is_fast_path(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<crate::vael::VaelState>()
+        .is_some_and(|state| state.permission_fast_path)
+}
+
 /// Returns the snapshot from a `NodeCompatState`-only context, if any.
 pub(crate) fn snapshot_from_node_state(ctx: &Ctx<'_>) -> Option<PermSnapshot> {
     if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {

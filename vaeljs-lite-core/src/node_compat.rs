@@ -3240,11 +3240,26 @@ fn lite_fs_check(
     path: &str,
     follow_leaf_allowed: bool,
 ) -> Result<std::path::PathBuf> {
+    Ok(lite_fs_check_and_fast(ctx, verb, path, follow_leaf_allowed)?.0)
+}
+
+/// Like [`lite_fs_check`] but also returns the fast-path bit so hot
+/// callers branch on the unchecked vs checked backend without a
+/// second `snapshot()` (Arc clone) per operation.
+fn lite_fs_check_and_fast(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+    follow_leaf_allowed: bool,
+) -> Result<(std::path::PathBuf, bool)> {
+    if crate::perm_state::is_fast_path(ctx) {
+        return Ok((std::path::PathBuf::from(path), true));
+    }
     let snap = crate::perm_state::snapshot(ctx);
     if snap.fast_path {
-        return Ok(std::path::PathBuf::from(path));
+        return Ok((std::path::PathBuf::from(path), true));
     }
-    crate::perm_state::check_fs_host_snapshot_checked(
+    let resolved = crate::perm_state::check_fs_host_snapshot_checked(
         &snap,
         verb,
         path,
@@ -3259,7 +3274,8 @@ fn lite_fs_check(
             Some("ERR_ACCESS_DENIED"),
             &format!("Permission denied: {}", denied.verb.name()),
         )
-    })
+    })?;
+    Ok((resolved, false))
 }
 
 /// Directory `renameat` relocates a subtree atomically, beyond
@@ -5130,7 +5146,7 @@ fn npm_fs_json<'js>(
 }
 
 fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray<'js, u8>> {
-    let resolved = lite_fs_check(
+    let (resolved, fast_path) = lite_fs_check_and_fast(
         &ctx,
         vaeljs_module_policy::permissions::FsVerb::Read,
         &path,
@@ -5139,7 +5155,7 @@ fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray
     let options = ReadOptions {
         max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
     };
-    let bytes = if crate::perm_state::snapshot(&ctx).fast_path {
+    let bytes = if fast_path {
         read_file(resolved, options).map_err(|e| throw_fs_error(&ctx, e))?
     } else {
         read_file_checked_nofollow(&resolved, options).map_err(|e| throw_fs_error(&ctx, e))?
@@ -5178,17 +5194,15 @@ fn host_fs_write_file_sync<'js>(
     mode: u32,
     flags: Opt<Value<'js>>,
 ) -> Result<()> {
-    let path = lite_fs_check(
+    let (path_buf, fast_path) = lite_fs_check_and_fast(
         &ctx,
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
-    )?
-    .to_string_lossy()
-    .into_owned();
+    )?;
 
+    // Flag parsing may run JS getters, so it stays before the borrow.
     let (create, create_new, truncate, open_flags) = parse_write_file_flags(&ctx, flags)?;
-    let bytes = read_bytes(&ctx, &data, "data must be a Uint8Array")?;
     let opts = WriteOptions {
         create,
         create_new,
@@ -5196,13 +5210,18 @@ fn host_fs_write_file_sync<'js>(
         truncate,
         open_flags,
     };
-    let path_buf = std::path::PathBuf::from(&path);
-    if crate::perm_state::snapshot(&ctx).fast_path {
-        write_file_with_creation_mode(path, &bytes, opts, mode).map_err(|e| throw_fs_error(&ctx, e))
-    } else {
-        write_file_checked_nofollow(&path_buf, &bytes, opts, mode)
-            .map_err(|e| throw_fs_error(&ctx, e))
-    }
+    // Zero-copy borrow (FS-2): write straight from the guest slice
+    // inside the closure; the pure-Rust `FsError` crosses the borrow
+    // out and becomes a JS error only after it ends.
+    let outcome =
+        with_uint8_array_bytes_non_shared(&ctx, &data, "data must be a Uint8Array", |slice| {
+            Ok(if fast_path {
+                write_file_with_creation_mode(&path_buf, slice, opts, mode)
+            } else {
+                write_file_checked_nofollow(&path_buf, slice, opts, mode)
+            })
+        })?;
+    outcome.map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_exists_sync(ctx: Ctx<'_>, path: String) -> Result<bool> {
@@ -5219,25 +5238,157 @@ fn host_fs_exists_sync(ctx: Ctx<'_>, path: String) -> Result<bool> {
 }
 
 fn host_fs_stat_sync<'js>(ctx: Ctx<'js>, path: String, follow: bool) -> Result<Object<'js>> {
-    let path = lite_fs_check(
+    let (path_buf, fast_path) = lite_fs_check_and_fast(
         &ctx,
         vaeljs_module_policy::permissions::FsVerb::Read,
         &path,
         !follow,
-    )?
-    .to_string_lossy()
-    .into_owned();
-    let path_buf = std::path::PathBuf::from(&path);
-    let info = if crate::perm_state::snapshot(&ctx).fast_path {
+    )?;
+    let info = if fast_path {
         if follow {
-            stat(path).map_err(|e| throw_fs_error(&ctx, e))?
+            stat(&path_buf).map_err(|e| throw_fs_error(&ctx, e))?
         } else {
-            lstat(path).map_err(|e| throw_fs_error(&ctx, e))?
+            lstat(&path_buf).map_err(|e| throw_fs_error(&ctx, e))?
         }
     } else {
         stat_checked_nofollow(&path_buf, follow).map_err(|e| throw_fs_error(&ctx, e))?
     };
     stat_to_js(&ctx, info)
+}
+
+/// Flat sync stat (FS-4): fills a reused JS `Float64Array(15)` scratch
+/// in place. Layout mirrors the V8 op: `[flags, dev, mode, nlink, uid,
+/// gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs,
+/// birthtimeMs]`, flags bits `1=file 2=dir 4=symlink 8=fifo 16=socket
+/// 32=block 64=char`. No JS runs while the scratch bytes are live.
+fn host_fs_stat_sync_flat<'js>(
+    ctx: Ctx<'js>,
+    path: String,
+    follow: bool,
+    scratch: TypedArray<'js, f64>,
+) -> Result<()> {
+    let (path_buf, fast_path) = lite_fs_check_and_fast(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?;
+    let info = if fast_path {
+        if follow {
+            stat(&path_buf).map_err(|e| throw_fs_error(&ctx, e))?
+        } else {
+            lstat(&path_buf).map_err(|e| throw_fs_error(&ctx, e))?
+        }
+    } else {
+        stat_checked_nofollow(&path_buf, follow).map_err(|e| throw_fs_error(&ctx, e))?
+    };
+    if scratch.len() < 15 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "stat scratch must hold 15 f64 slots",
+        ));
+    }
+    // `as_raw` is a safe fn returning the byte slice pointer; validity
+    // is bounded by the live view + length check and no JS runs
+    // between here and the write below.
+    let (raw_ptr, raw_len) = scratch
+        .as_raw()
+        .ok_or(rquickjs::Error::Unknown)
+        .map(|raw| (raw.as_ptr() as *mut u8, raw.len()))?;
+    if raw_len < 15 * 8 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "stat scratch must hold 15 f64 slots",
+        ));
+    }
+    let mut flags = 0.0f64;
+    if info.is_file {
+        flags += 1.0;
+    }
+    if info.is_directory {
+        flags += 2.0;
+    }
+    if info.is_symlink {
+        flags += 4.0;
+    }
+    if info.is_fifo {
+        flags += 8.0;
+    }
+    if info.is_socket {
+        flags += 16.0;
+    }
+    if info.is_block_device {
+        flags += 32.0;
+    }
+    if info.is_char_device {
+        flags += 64.0;
+    }
+    let slots = [
+        flags,
+        info.dev as f64,
+        f64::from(info.mode),
+        info.nlink as f64,
+        f64::from(info.uid),
+        f64::from(info.gid),
+        info.rdev as f64,
+        info.blksize as f64,
+        info.ino as f64,
+        info.size as f64,
+        info.blocks as f64,
+        info.atime_ms.unwrap_or(0.0),
+        info.modified_ms.map(|ms| ms as f64).unwrap_or(0.0),
+        info.ctime_ms.unwrap_or(0.0),
+        info.birthtime_ms.unwrap_or(0.0),
+    ];
+    // SAFETY: `scratch` is the JS module's reused, non-shared
+    // Float64Array (rooted by the argument for the call duration),
+    // its byte length was just validated >= 120, and no JavaScript
+    // executes between `as_raw()` and these writes, so the backing
+    // store cannot detach or resize underneath the pointer.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(raw_ptr, 15 * 8);
+        for (i, slot) in slots.iter().enumerate() {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&slot.to_ne_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Name-only `readdir` (FS-4): plain string array with the same
+/// checked-mode visibility filtering as the DTO op, without building
+/// per-entry objects.
+fn host_fs_readdir_names_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
+    let (resolved, fast_path) = lite_fs_check_and_fast(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let snap = if fast_path {
+        None
+    } else {
+        Some(crate::perm_state::snapshot(&ctx))
+    };
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let entries = if fast_path {
+        read_dir(&resolved_text)
+    } else {
+        read_dir_checked_nofollow(&resolved)
+    }
+    .map_err(|e| throw_fs_error(&ctx, e))?;
+    let arr = Array::new(ctx.clone())?;
+    let mut idx = 0usize;
+    for entry in entries {
+        if let Some(snap) = snap.as_ref() {
+            let child = std::path::Path::new(&resolved_text).join(&entry.name);
+            if !lite_entry_visible(snap, &child.to_string_lossy(), entry.is_directory) {
+                continue;
+            }
+        }
+        arr.set(idx, entry.name)?;
+        idx += 1;
+    }
+    Ok(arr)
 }
 
 fn host_fs_readdir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
@@ -8190,6 +8341,86 @@ fn host_fs_write_file_async<'js>(
             },
         )
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The FS-4 flat-stat slot layout shared by the sync and async ops.
+fn stat_flat_slots(info: &FileInfo) -> [f64; 15] {
+    let mut flags = 0.0f64;
+    if info.is_file {
+        flags += 1.0;
+    }
+    if info.is_directory {
+        flags += 2.0;
+    }
+    if info.is_symlink {
+        flags += 4.0;
+    }
+    if info.is_fifo {
+        flags += 8.0;
+    }
+    if info.is_socket {
+        flags += 16.0;
+    }
+    if info.is_block_device {
+        flags += 32.0;
+    }
+    if info.is_char_device {
+        flags += 64.0;
+    }
+    [
+        flags,
+        info.dev as f64,
+        f64::from(info.mode),
+        info.nlink as f64,
+        f64::from(info.uid),
+        f64::from(info.gid),
+        info.rdev as f64,
+        info.blksize as f64,
+        info.ino as f64,
+        info.size as f64,
+        info.blocks as f64,
+        info.atime_ms.unwrap_or(0.0),
+        info.modified_ms.map(|ms| ms as f64).unwrap_or(0.0),
+        info.ctime_ms.unwrap_or(0.0),
+        info.birthtime_ms.unwrap_or(0.0),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_stat_async_flat<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    follow: bool,
+) -> Result<Value<'js>> {
+    let (resolved, fast_path) = lite_fs_check_and_fast(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?;
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || {
+            if fast_path {
+                if follow {
+                    stat(&resolved)
+                } else {
+                    lstat(&resolved)
+                }
+            } else {
+                stat_checked_nofollow(&resolved, follow)
+            }
+        },
+        |ctx, res| match res {
+            Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
+                TypedArray::<f64>::new_copy(ctx.clone(), stat_flat_slots(&info))?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13758,6 +13989,7 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_url_domain_to_unicode)?,
     )?;
 
+    host.set("fsPermissionFastPath", crate::perm_state::is_fast_path(ctx))?;
     host.set(
         "fsPermissionGate",
         Function::new(ctx.clone(), host_fs_permission_gate)?,
@@ -13817,6 +14049,14 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_fs_exists_sync)?,
     )?;
     host.set("fsStatSync", Function::new(ctx.clone(), host_fs_stat_sync)?)?;
+    host.set(
+        "fsStatSyncFlat",
+        Function::new(ctx.clone(), host_fs_stat_sync_flat)?,
+    )?;
+    host.set(
+        "fsReaddirNamesSync",
+        Function::new(ctx.clone(), host_fs_readdir_names_sync)?,
+    )?;
     host.set(
         "fsReaddirSync",
         Function::new(ctx.clone(), host_fs_readdir_sync)?,
@@ -14205,6 +14445,9 @@ pub(super) fn install<'js>(
         );
         bind_reactor!("fsStatAsync", |ctx, r, path: String, follow: bool| {
             host_fs_stat_async(ctx, r, path, follow)
+        });
+        bind_reactor!("fsStatAsyncFlat", |ctx, r, path: String, follow: bool| {
+            host_fs_stat_async_flat(ctx, r, path, follow)
         });
         bind_reactor!("fsReaddirAsync", |ctx, r, path: String| {
             host_fs_readdir_async(ctx, r, path)
