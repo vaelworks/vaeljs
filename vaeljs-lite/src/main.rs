@@ -226,12 +226,36 @@ fn main() -> ExitCode {
             print!("{}", add_install_cli::remove_help(&prog_name));
             ExitCode::SUCCESS
         }
+        Command::OutdatedHelp => {
+            print!("{}", add_install_cli::outdated_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        Command::AuditHelp => {
+            print!("{}", add_install_cli::audit_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        Command::DedupeHelp => {
+            print!("{}", add_install_cli::dedupe_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        Command::PruneHelp => {
+            print!("{}", add_install_cli::prune_help(&prog_name));
+            ExitCode::SUCCESS
+        }
         #[cfg(feature = "npm")]
         Command::Add(args) => add_install_cli::run_add(&prog_name, &args),
         #[cfg(feature = "npm")]
         Command::Install(args) => add_install_cli::run_install(&prog_name, &args),
         #[cfg(feature = "npm")]
         Command::Remove(args) => add_install_cli::run_remove(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Outdated(args) => add_install_cli::run_outdated(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Audit(args) => add_install_cli::run_audit(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Dedupe(args) => add_install_cli::run_dedupe(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Prune(args) => add_install_cli::run_prune(&prog_name, &args),
     }
 }
 
@@ -322,6 +346,14 @@ enum Command {
     InstallHelp,
     /// `remove -h` / `remove --help` (alias `rm`).
     RemoveHelp,
+    /// `outdated -h` / `outdated --help`.
+    OutdatedHelp,
+    /// `audit -h` / `audit --help`.
+    AuditHelp,
+    /// `dedupe -h` / `dedupe --help`.
+    DedupeHelp,
+    /// `prune -h` / `prune --help`.
+    PruneHelp,
     /// Add packages and update `vael.lock`.
     #[cfg(feature = "npm")]
     Add(add_install_cli::AddArgs),
@@ -331,6 +363,18 @@ enum Command {
     /// Remove packages and prune `vael.lock`.
     #[cfg(feature = "npm")]
     Remove(add_install_cli::RemoveArgs),
+    /// outdated maintenance command.
+    #[cfg(feature = "npm")]
+    Outdated(add_install_cli::OutdatedArgs),
+    /// audit maintenance command.
+    #[cfg(feature = "npm")]
+    Audit(add_install_cli::AuditArgs),
+    /// dedupe maintenance command.
+    #[cfg(feature = "npm")]
+    Dedupe(add_install_cli::DedupeArgs),
+    /// prune maintenance command.
+    #[cfg(feature = "npm")]
+    Prune(add_install_cli::PruneArgs),
     Repl {
         allow_remote: AllowRemote,
         config: ConfigChoice,
@@ -1707,6 +1751,89 @@ fn parse_args_with_local_root(
                         .map(Command::Remove);
                 }
             }
+            "outdated" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::OutdatedHelp);
+                }
+                permissions.reject_on("outdated")?;
+                reject_node_globals_flag("outdated", node_globals)?;
+                #[cfg(not(all(feature = "remote", feature = "npm")))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`outdated` requires vjs-lite built with the `remote` and `npm` features"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_outdated_args(&rest[1..], config, npm)
+                        .map(Command::Outdated);
+                }
+            }
+            "audit" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::AuditHelp);
+                }
+                if npm.offline {
+                    return Err("`audit` does not accept `--offline`".to_string());
+                }
+                permissions.reject_on("audit")?;
+                reject_node_globals_flag("audit", node_globals)?;
+                #[cfg(not(all(feature = "remote", feature = "npm")))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`audit` requires vjs-lite built with the `remote` and `npm` features"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_audit_args(&rest[1..], config, npm)
+                        .map(Command::Audit);
+                }
+            }
+            "dedupe" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::DedupeHelp);
+                }
+                permissions.reject_on("dedupe")?;
+                reject_node_globals_flag("dedupe", node_globals)?;
+                #[cfg(not(all(feature = "remote", feature = "npm")))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`dedupe` requires vjs-lite built with the `remote` and `npm` features"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_dedupe_args(&rest[1..], config, npm)
+                        .map(Command::Dedupe);
+                }
+            }
+            "prune" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::PruneHelp);
+                }
+                permissions.reject_on("prune")?;
+                reject_node_globals_flag("prune", node_globals)?;
+                #[cfg(not(all(feature = "remote", feature = "npm")))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`prune` requires vjs-lite built with the `remote` and `npm` features"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_prune_args(&rest[1..], config, npm)
+                        .map(Command::Prune);
+                }
+            }
             _ => {}
         }
     }
@@ -2763,6 +2890,10 @@ fn help(prog_name: &str) -> String {
         "  add <specifier>... — add a package and update vael.lock (alias: a)\n",
         "  install — cache declared dependencies (does not prune; alias: i)\n",
         "  remove <package>... — remove a package and prune vael.lock (alias: rm)\n",
+        "  outdated — show packages with newer versions available\n",
+        "  audit — check locked packages for vulnerabilities\n",
+        "  dedupe — collapse duplicate locked versions into a fresh vael.lock\n",
+        "  prune — remove orphaned entries from vael.lock\n",
     );
     #[cfg(not(all(feature = "remote", feature = "npm")))]
     let add_install_lines = "";

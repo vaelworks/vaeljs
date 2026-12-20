@@ -52,6 +52,7 @@ pub mod jsr_install;
 pub mod jsr_lock;
 mod lifecycle;
 pub mod lockfile;
+pub mod maintain;
 pub mod npmrc;
 pub mod package_json;
 pub mod resolver;
@@ -103,6 +104,13 @@ pub use lockfile::{
     LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2,
     LockedEcosystemDependencies, LockedFile, LockedGithubPackage, LockedGithubSection,
     LockedJsrPackage, LockedJsrSection, LockedPackage, Lockfile, LockfileError, MAX_LOCKFILE_BYTES,
+};
+pub use maintain::{
+    Advisory, AuditClient, AuditLevel, AuditOptions, AuditReport, AuditSource, DedupeOptions,
+    DedupeReport, MAX_ADVISORY_FIELD_CHARS, MAX_AUDIT_ADVISORIES, MAX_AUDIT_RESPONSE_BYTES,
+    MAX_OSV_PAGES, MAX_OSV_UNIQUE_IDS, NPM_BULK_AUDIT_PATH, OSV_QUERYBATCH_URL, OutdatedEntry,
+    OutdatedOptions, OutdatedReport, PruneOptions, PruneReport, RemoteAuditClient, audit_project,
+    dedupe_project, outdated_project, prune_project,
 };
 pub use npmrc::{MAX_NPMRC_BYTES, NpmrcConfig, NpmrcError, RedactedSecret, RegistryAuth};
 pub use package_json::{

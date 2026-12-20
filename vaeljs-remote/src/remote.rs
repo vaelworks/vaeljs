@@ -125,6 +125,9 @@ use url::Url;
 pub const DEFAULT_MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum number of redirects followed for one module.
 pub const DEFAULT_MAX_REDIRECTS: u32 = 5;
+/// Maximum outbound request body accepted by [`RemoteClient::post_json`]
+/// (4 MiB). Larger bodies are rejected before the transport is invoked.
+pub const MAX_POST_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// Default deadline for one module fetch, including redirects and the body.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default maximum number of distinct modules fetched by one runtime.
@@ -814,6 +817,24 @@ pub trait RemoteTransport: Send + Sync {
         let _ = headers;
         self.get(request)
     }
+
+    /// Performs one HTTPS POST without following redirects, sending
+    /// `body` and `headers`.
+    ///
+    /// `Authorization` must not be supplied in `headers`; callers that
+    /// need registry auth use [`RemoteRequest::authorization`], exactly
+    /// as for [`Self::get`]. The default implementation refuses the
+    /// request so existing transports keep compiling and fail closed;
+    /// the production `ureq` transport overrides this with the same
+    /// HTTPS-only, SSRF-guarded, no-redirect policy as GET.
+    fn post_with_headers(
+        &self,
+        _request: &RemoteRequest<'_>,
+        _headers: &[(&str, &str)],
+        _body: &[u8],
+    ) -> Result<RemoteResponse, String> {
+        Err("POST is not supported by this transport".to_owned())
+    }
 }
 
 /// The aggregate limits shared by all clones of one client.
@@ -1355,6 +1376,9 @@ impl RemoteClient {
         max_bytes: usize,
     ) -> Result<RawHttpResponse, RemoteError> {
         validate_url(url)?;
+        if self.options.timeout.is_zero() {
+            return Err(RemoteError::ZeroTimeout);
+        }
         if headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -1366,6 +1390,9 @@ impl RemoteClient {
         }
         self.authorize_url(url)?;
         self.budget.charge_request(&self.options)?;
+        let mut admission = self
+            .budget
+            .admit(&self.options, false, false, self.npm_defaults)?;
         let response = self
             .transport
             .get_with_headers(
@@ -1393,6 +1420,7 @@ impl RemoteClient {
             if n == 0 {
                 break;
             }
+            admission.commit(n)?;
             if body.len().saturating_add(n) > max_bytes {
                 return Err(RemoteError::RequestFailed {
                     url: display_url(url),
@@ -1405,6 +1433,95 @@ impl RemoteClient {
             status: response.status,
             location: response.location,
             body,
+        })
+    }
+
+    /// Performs one HTTPS POST and does not follow redirects.
+    ///
+    /// Sends `body` with a JSON content type plus the optional registry
+    /// `authorization` header (sent only on this initial request, never
+    /// persisted to the shared cache: POST responses are not cached).
+    /// `http:` URLs and URLs with credentials fail closed through
+    /// [`validate_url`], an installed runtime net authorizer is consulted
+    /// exactly as for [`Self::get_once`], and the response body is bounded
+    /// by `max_bytes` and charged against the client's aggregate byte
+    /// budget as it arrives. Outbound bodies larger than
+    /// [`MAX_POST_JSON_BYTES`] are rejected before the transport is
+    /// invoked, and a zero configured timeout fails before any request.
+    /// A redirect status is returned to the caller rather than followed,
+    /// so a body (and any authorization) is never resent to a different
+    /// origin.
+    pub fn post_json(
+        &self,
+        url: &Url,
+        body: &[u8],
+        authorization: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<RawHttpResponse, RemoteError> {
+        validate_url(url)?;
+        if self.options.timeout.is_zero() {
+            return Err(RemoteError::ZeroTimeout);
+        }
+        if body.len() > MAX_POST_JSON_BYTES {
+            return Err(RemoteError::RequestFailed {
+                url: display_url(url),
+                reason: format!("request body exceeds the {MAX_POST_JSON_BYTES}-byte limit"),
+            });
+        }
+        if authorization
+            .is_some_and(|a| a.is_empty() || a.bytes().any(|b| b != b' ' && !b.is_ascii_graphic()))
+        {
+            return Err(RemoteError::RequestFailed {
+                url: display_url(url),
+                reason: "invalid authorization header".to_owned(),
+            });
+        }
+        self.authorize_url(url)?;
+        self.budget.charge_request(&self.options)?;
+        let mut admission = self
+            .budget
+            .admit(&self.options, false, false, self.npm_defaults)?;
+        let response = self
+            .transport
+            .post_with_headers(
+                &RemoteRequest {
+                    url,
+                    timeout: self.options.timeout,
+                    if_none_match: None,
+                    if_modified_since: None,
+                    authorization,
+                    accept: None,
+                },
+                &[("Content-Type", "application/json")],
+                body,
+            )
+            .map_err(|reason| remote_error_from_reason(display_url(url), reason))?;
+        let mut reader = response.body;
+        let mut response_body = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|_| RemoteError::RequestFailed {
+                    url: display_url(url),
+                    reason: "failed to read the response body".to_owned(),
+                })?;
+            if n == 0 {
+                break;
+            }
+            admission.commit(n)?;
+            if response_body.len().saturating_add(n) > max_bytes {
+                return Err(RemoteError::RequestFailed {
+                    url: display_url(url),
+                    reason: format!("response body exceeds the {max_bytes}-byte limit"),
+                });
+            }
+            response_body.extend_from_slice(&chunk[..n]);
+        }
+        Ok(RawHttpResponse {
+            status: response.status,
+            location: response.location,
+            body: response_body,
         })
     }
 
@@ -4084,6 +4201,41 @@ fn header_str(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option
 }
 
 #[cfg(feature = "network")]
+impl UreqTransport {
+    /// Refuses a literal private/non-public IP host unless private IPs
+    /// are allowed or the URL origin holds the loopback exception.
+    /// `RemoteClient` calls the transport once per redirect hop, and
+    /// this re-evaluates the per-origin exception for this hop's URL.
+    /// Hostname resolution is additionally guarded by
+    /// [`SsrfGuardResolver`] inside the agent.
+    fn refuse_blocked_literal_ip(&self, url: &Url) -> Result<(), String> {
+        if self.allow_private_ips {
+            return Ok(());
+        }
+        let origin = url.origin().ascii_serialization();
+        let blocked_literal = match url.host() {
+            Some(url::Host::Ipv4(v4)) => !ip_allowed_for_origin(
+                IpAddr::V4(v4),
+                &origin,
+                false,
+                &self.allowed_loopback_origins,
+            ),
+            Some(url::Host::Ipv6(v6)) => !ip_allowed_for_origin(
+                IpAddr::V6(v6),
+                &origin,
+                false,
+                &self.allowed_loopback_origins,
+            ),
+            _ => false,
+        };
+        if blocked_literal {
+            return Err("connection to private or non-public IP address refused".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "network")]
 impl RemoteTransport for UreqTransport {
     fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
         self.get_with_headers(request, &[])
@@ -4094,30 +4246,7 @@ impl RemoteTransport for UreqTransport {
         request: &RemoteRequest<'_>,
         headers: &[(&str, &str)],
     ) -> Result<RemoteResponse, String> {
-        if !self.allow_private_ips {
-            // Per-hop literal-IP check: `RemoteClient` calls the
-            // transport once per redirect hop, and this re-evaluates
-            // the per-origin loopback exception for this hop's URL.
-            let origin = request.url.origin().ascii_serialization();
-            let blocked_literal = match request.url.host() {
-                Some(url::Host::Ipv4(v4)) => !ip_allowed_for_origin(
-                    IpAddr::V4(v4),
-                    &origin,
-                    false,
-                    &self.allowed_loopback_origins,
-                ),
-                Some(url::Host::Ipv6(v6)) => !ip_allowed_for_origin(
-                    IpAddr::V6(v6),
-                    &origin,
-                    false,
-                    &self.allowed_loopback_origins,
-                ),
-                _ => false,
-            };
-            if blocked_literal {
-                return Err("connection to private or non-public IP address refused".to_owned());
-            }
-        }
+        self.refuse_blocked_literal_ip(request.url)?;
         let mut call = self
             .agent
             .get(request.url.as_str())
@@ -4146,28 +4275,68 @@ impl RemoteTransport for UreqTransport {
         // `http_status_as_error(false)` returns 4xx and 5xx responses directly
         // so the policy reports them uniformly.
         let response = call.call().map_err(ureq_error_reason)?;
-        let status = response.status().as_u16();
-        let location = header_str(&response, "location");
-        let declared_length =
-            header_str(&response, "content-length").and_then(|value| value.parse().ok());
-        let etag = header_str(&response, "etag");
-        let last_modified = header_str(&response, "last-modified");
-        let cache_control = header_str(&response, "cache-control");
-        let date = header_str(&response, "date");
-        let age = header_str(&response, "age");
-        let content_type = header_str(&response, "content-type");
-        Ok(RemoteResponse {
-            status,
-            location,
-            declared_length,
-            etag,
-            last_modified,
-            cache_control,
-            date,
-            age,
-            content_type,
-            body: Box::new(response.into_body().into_reader()),
-        })
+        Ok(remote_response_from(response))
+    }
+
+    fn post_with_headers(
+        &self,
+        request: &RemoteRequest<'_>,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<RemoteResponse, String> {
+        self.refuse_blocked_literal_ip(request.url)?;
+        let mut call = self
+            .agent
+            .post(request.url.as_str())
+            .config()
+            .timeout_global(Some(request.timeout))
+            .build();
+        // Registry auth stays on RemoteRequest. Extra headers cannot inject it.
+        if let Some(authorization) = request.authorization {
+            call = call.header("Authorization", authorization);
+        }
+        if let Some(accept) = request.accept {
+            call = call.header("Accept", accept);
+        }
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("authorization") {
+                return Err("refusing an Authorization header on this request".to_owned());
+            }
+            call = call.header(*name, *value);
+        }
+        // The agent never follows redirects and returns 4xx/5xx responses
+        // directly, so the caller reports them uniformly (and a redirect
+        // status is never silently followed with the POST body).
+        let response = call.send(body).map_err(ureq_error_reason)?;
+        Ok(remote_response_from(response))
+    }
+}
+
+/// Converts one `ureq` response into the transport-neutral
+/// [`RemoteResponse`], preserving headers and the unread body.
+#[cfg(feature = "network")]
+fn remote_response_from(response: ureq::http::Response<ureq::Body>) -> RemoteResponse {
+    let status = response.status().as_u16();
+    let location = header_str(&response, "location");
+    let declared_length =
+        header_str(&response, "content-length").and_then(|value| value.parse().ok());
+    let etag = header_str(&response, "etag");
+    let last_modified = header_str(&response, "last-modified");
+    let cache_control = header_str(&response, "cache-control");
+    let date = header_str(&response, "date");
+    let age = header_str(&response, "age");
+    let content_type = header_str(&response, "content-type");
+    RemoteResponse {
+        status,
+        location,
+        declared_length,
+        etag,
+        last_modified,
+        cache_control,
+        date,
+        age,
+        content_type,
+        body: Box::new(response.into_body().into_reader()),
     }
 }
 
@@ -4329,11 +4498,13 @@ mod tests {
     use super::hex_encode;
 
     type SeenRequest = (String, Option<String>, Option<String>, Option<String>);
+    type SeenPost = (String, Vec<u8>, Option<String>);
 
     /// Records requested URLs and replies from a queue of responses.
     struct ScriptedTransport {
         responses: Mutex<Vec<RemoteResponse>>,
         seen: Mutex<Vec<SeenRequest>>,
+        posts: Mutex<Vec<SeenPost>>,
     }
 
     impl ScriptedTransport {
@@ -4341,6 +4512,7 @@ mod tests {
             Arc::new(Self {
                 responses: Mutex::new(responses),
                 seen: Mutex::new(Vec::new()),
+                posts: Mutex::new(Vec::new()),
             })
         }
     }
@@ -4352,6 +4524,23 @@ mod tests {
                 request.if_none_match.map(str::to_owned),
                 request.if_modified_since.map(str::to_owned),
                 request.accept.map(str::to_owned),
+            ));
+            if self.responses.lock().expect("responses lock").is_empty() {
+                return Err("no scripted response".to_string());
+            }
+            Ok(self.responses.lock().expect("responses lock").remove(0))
+        }
+
+        fn post_with_headers(
+            &self,
+            request: &RemoteRequest<'_>,
+            _headers: &[(&str, &str)],
+            body: &[u8],
+        ) -> Result<RemoteResponse, String> {
+            self.posts.lock().expect("posts lock").push((
+                request.url.to_string(),
+                body.to_vec(),
+                request.authorization.map(str::to_owned),
             ));
             if self.responses.lock().expect("responses lock").is_empty() {
                 return Err("no scripted response".to_string());
@@ -4687,6 +4876,118 @@ mod tests {
             .to_string();
         assert!(error.contains("timeout"), "{error}");
         assert!(saw.seen.lock().expect("seen").is_empty());
+    }
+
+    #[test]
+    fn post_json_rejects_http_and_credential_urls_before_transport() {
+        let transport = ScriptedTransport::new(Vec::new());
+        let saw = Arc::clone(&transport);
+        let client = client(options(), transport);
+        let http = Url::parse("http://example.test/audit").expect("url");
+        let error = client
+            .post_json(&http, b"{}", None, 1024)
+            .expect_err("http must fail closed");
+        assert!(
+            matches!(error, RemoteError::UnsupportedScheme { .. }),
+            "{error}"
+        );
+        let credentialed = Url::parse("https://user:secret@example.test/audit").expect("url");
+        let error = client
+            .post_json(&credentialed, b"{}", None, 1024)
+            .expect_err("credentials in URL must fail closed");
+        assert!(
+            matches!(error, RemoteError::CredentialsNotSupported),
+            "{error}"
+        );
+        assert!(saw.posts.lock().expect("posts").is_empty());
+    }
+
+    #[test]
+    fn post_json_rejects_oversized_request_and_zero_timeout_before_transport() {
+        let transport = ScriptedTransport::new(Vec::new());
+        let saw = Arc::clone(&transport);
+        let first = client(options(), Arc::clone(&transport));
+        let url = Url::parse("https://example.test/audit").expect("url");
+        let oversized = vec![b'x'; super::MAX_POST_JSON_BYTES + 1];
+        let error = first
+            .post_json(&url, &oversized, None, 1024)
+            .expect_err("oversized request body must fail");
+        assert!(
+            error.to_string().contains("request body exceeds"),
+            "{error}"
+        );
+        let zero = client(
+            options().with_timeout(Duration::ZERO),
+            Arc::clone(&transport),
+        );
+        let error = zero
+            .post_json(&url, b"{}", None, 1024)
+            .expect_err("zero timeout must fail");
+        assert!(matches!(error, RemoteError::ZeroTimeout), "{error}");
+        assert!(saw.posts.lock().expect("posts").is_empty());
+    }
+
+    #[test]
+    fn post_json_rejects_oversized_response_body() {
+        let transport = ScriptedTransport::new(vec![response(200, None, "0123456789abcdef")]);
+        let client = client(options(), transport);
+        let url = Url::parse("https://example.test/audit").expect("url");
+        let error = client
+            .post_json(&url, b"{}", None, 4)
+            .expect_err("oversized response must fail");
+        assert!(
+            error.to_string().contains("response body exceeds"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn post_json_charges_response_bytes_against_aggregate_budget() {
+        let transport = ScriptedTransport::new(vec![
+            response(200, None, "0123456789"),
+            response(200, None, "0123456789"),
+        ]);
+        let client = client(options().with_max_total_bytes(12), Arc::clone(&transport));
+        let url = Url::parse("https://example.test/audit").expect("url");
+        assert_eq!(
+            client
+                .post_json(&url, b"{}", None, 1024)
+                .expect("first post")
+                .body,
+            b"0123456789"
+        );
+        let error = client
+            .post_json(&url, b"{}", None, 1024)
+            .expect_err("second post exceeds aggregate budget");
+        assert!(
+            matches!(error, RemoteError::TotalByteLimitExceeded { limit: 12 }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn post_json_returns_redirect_without_following_and_sends_body_and_auth() {
+        let transport = ScriptedTransport::new(vec![response(
+            302,
+            Some("https://elsewhere.test/audit"),
+            "",
+        )]);
+        let saw = Arc::clone(&transport);
+        let client = client(options(), transport);
+        let url = Url::parse("https://example.test/audit").expect("url");
+        let result = client
+            .post_json(&url, br#"{"pkg":["1.0.0"]}"#, Some("Bearer token"), 1024)
+            .expect("redirect is returned, not followed");
+        assert_eq!(result.status, 302);
+        assert_eq!(
+            result.location.as_deref(),
+            Some("https://elsewhere.test/audit")
+        );
+        let posts = saw.posts.lock().expect("posts");
+        assert_eq!(posts.len(), 1, "exactly one POST, no redirect follow");
+        assert_eq!(posts[0].0, "https://example.test/audit");
+        assert_eq!(posts[0].1, br#"{"pkg":["1.0.0"]}"#);
+        assert_eq!(posts[0].2.as_deref(), Some("Bearer token"));
     }
 
     #[test]

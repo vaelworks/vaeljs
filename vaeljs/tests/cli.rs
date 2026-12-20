@@ -1858,7 +1858,7 @@ fn help_describes_the_exit_codes_the_cli_uses() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
     assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
-    assert!(text.lines().count() < 50, "{}", text.lines().count());
+    assert!(text.lines().count() < 55, "{}", text.lines().count());
 }
 
 #[test]
@@ -1961,6 +1961,10 @@ fn expected_help() -> String {
         "  add <specifier>... — add a package and update vael.lock (alias: a)\n",
         "  install — cache declared dependencies (does not prune; alias: i)\n",
         "  remove <package>... — remove a package and prune vael.lock (alias: rm)\n",
+        "  outdated — show packages with newer versions available\n",
+        "  audit — check locked packages for vulnerabilities\n",
+        "  dedupe — collapse duplicate locked versions into a fresh vael.lock\n",
+        "  prune — remove orphaned entries from vael.lock\n",
     );
     #[cfg(not(feature = "npm"))]
     let add_install_lines = "";
@@ -5901,8 +5905,17 @@ test("ancestor vael.jsonc all four external schemes", () => {
         let port = listener.local_addr().expect("registry addr").port();
         let tarball_url = format!("https://127.0.0.1:{port}/hello-vael/-/hello-vael-1.0.0.tgz");
         let dist = format!("{{\"tarball\":{tarball_url:?},\"integrity\":{integrity:?}}}");
+        let tarball_url_1_2_0 =
+            format!("https://127.0.0.1:{port}/hello-vael/-/hello-vael-1.2.0.tgz");
+        let dist_1_2_0 =
+            format!("{{\"tarball\":{tarball_url_1_2_0:?},\"integrity\":{integrity:?}}}");
+        let audit_bulk: Vec<u8> = br#"{"hello-vael":[{"id":1001,"url":"https://example.test/adv/1001","title":"Bad thing","severity":"high","vulnerable_versions":"<1.0.1"}]}"#.to_vec();
+        let osv_response: Vec<u8> =
+            br#"{"results":[{"vulns":[{"id":"GHSA-test-1","modified":"2024-01-01T00:00:00Z"}]}]}"#
+                .to_vec();
+        let osv_detail: Vec<u8> = br#"{"id":"GHSA-test-1","summary":"test vuln","database_specific":{"severity":"HIGH"}}"#.to_vec();
         let packument = format!(
-            "{{\"name\":\"hello-vael\",\"dist-tags\":{{\"latest\":\"1.0.0\"}},\"versions\":{{\"1.0.0\":{{\"name\":\"hello-vael\",\"version\":\"1.0.0\",\"dist\":{dist}}}}}}}"
+            "{{\"name\":\"hello-vael\",\"dist-tags\":{{\"latest\":\"1.2.0\"}},\"versions\":{{\"1.0.0\":{{\"name\":\"hello-vael\",\"version\":\"1.0.0\",\"dist\":{dist}}},\"1.2.0\":{{\"name\":\"hello-vael\",\"version\":\"1.2.0\",\"dist\":{dist_1_2_0}}}}}}}"
         )
         .into_bytes();
         let single = format!("{{\"name\":\"hello-vael\",\"version\":\"1.0.0\",\"dist\":{dist}}}")
@@ -5930,6 +5943,26 @@ test("ancestor vael.jsonc all four external schemes", () => {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
+                // Drain the request body (POSTs such as audit) before
+                // responding, or unread TLS records can reset the reply.
+                let header_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(buf.len());
+                let content_length: usize = String::from_utf8_lossy(&buf[..header_end])
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end.saturating_add(content_length) && buf.len() < 1_048_576
+                {
+                    match tls.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
                 let request = String::from_utf8_lossy(&buf);
                 let path = request
                     .split_whitespace()
@@ -5941,12 +5974,22 @@ test("ancestor vael.jsonc all four external schemes", () => {
                 hits_thread.fetch_add(1, Ordering::Relaxed);
                 let known = matches!(
                     path,
-                    "/hello-vael" | "/hello-vael/1.0.0" | "/hello-vael/-/hello-vael-1.0.0.tgz"
+                    "/hello-vael"
+                        | "/hello-vael/1.0.0"
+                        | "/hello-vael/1.2.0"
+                        | "/hello-vael/-/hello-vael-1.0.0.tgz"
+                        | "/-/npm/v1/security/advisories/bulk"
+                        | "/v1/querybatch"
+                        | "/v1/vulns/GHSA-test-1"
                 );
                 let (ctype, body): (&str, &[u8]) = match path {
                     "/hello-vael" => ("application/json", &packument),
                     "/hello-vael/1.0.0" => ("application/json", &single),
                     "/hello-vael/-/hello-vael-1.0.0.tgz" => ("application/octet-stream", &tarball),
+                    "/hello-vael/1.2.0" => ("application/json", &single),
+                    "/-/npm/v1/security/advisories/bulk" => ("application/json", &audit_bulk),
+                    "/v1/querybatch" => ("application/json", &osv_response),
+                    "/v1/vulns/GHSA-test-1" => ("application/json", &osv_detail),
                     _ => ("application/json", b"{\"error\":\"not found\"}"),
                 };
                 let header = format!(
@@ -6405,6 +6448,277 @@ test("ancestor vael.jsonc all four external schemes", () => {
             "{}",
             stdout(&alias_help)
         );
+    }
+
+    #[test]
+    fn outdated_audit_dedupe_and_prune_commands() {
+        let (tgz, sri) = build_tgz(&[
+            (
+                "package.json",
+                r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            ),
+            ("index.mjs", "export const value = 7;\n"),
+        ]);
+        let (registry, cert_pem) = start_local_registry(tgz, &sri);
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        fs::write(home.path().join("ca.pem"), &cert_pem).unwrap();
+        fs::write(
+            home.path().join(".npmrc"),
+            format!(
+                "registry=https://127.0.0.1:{}/\ncafile=ca.pem\n",
+                registry.port
+            ),
+        )
+        .unwrap();
+
+        let locked_pkg = |version: &str| LockedPackage {
+            version: version.to_owned(),
+            integrity: sri.clone(),
+            tree_sha256: None,
+            tarball_url: format!(
+                "https://registry.npmjs.org/hello-vael/-/hello-vael-{version}.tgz"
+            ),
+            dependencies: BTreeMap::new(),
+        };
+        let mut lock = Lockfile::new();
+        lock.specifiers.insert(
+            "hello-vael@^1.0.0".to_owned(),
+            "hello-vael@1.0.0".to_owned(),
+        );
+        lock.packages
+            .insert("hello-vael@1.0.0".to_owned(), locked_pkg("1.0.0"));
+
+        let project = Project::new();
+        let work = project.path("demo");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            work.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/demo\",\n  \"permissions\": { \"deny\": [ { \"domain\": \"net\" } ] },\n  \"imports\": {\n    \"hello-vael\": \"npm:hello-vael@^1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&work.join("vael.lock")).unwrap();
+
+        let run = |args: &[&str]| {
+            npm_cmd(&work, cache_str, home_str)
+                .env("VAELJS_DENY_ALL", "1")
+                .env("VAELJS_DENY_NET", "1")
+                .args(args)
+                .output()
+                .expect("spawn vjs")
+        };
+
+        // outdated (live registry, runtime net permissions ignored):
+        // exit 1 with a table, then --json.
+        let outdated = run(&["outdated"]);
+        assert_eq!(outdated.status.code(), Some(1), "{}", stderr(&outdated));
+        for needle in [
+            "hello-vael",
+            "1.0.0",
+            "1.2.0",
+            "Current",
+            "Wanted",
+            "Latest",
+        ] {
+            assert!(
+                stdout(&outdated).contains(needle),
+                "{needle}: {}",
+                stdout(&outdated)
+            );
+        }
+        let outdated_json = run(&["outdated", "--json"]);
+        assert_eq!(
+            outdated_json.status.code(),
+            Some(1),
+            "{}",
+            stderr(&outdated_json)
+        );
+        assert!(
+            stdout(&outdated_json).contains("\"wanted\": \"1.2.0\""),
+            "{}",
+            stdout(&outdated_json)
+        );
+
+        // Up-to-date project exits 0.
+        let current = project.path("current");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(
+            current.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/current\",\n  \"imports\": { \"hello-vael\": \"npm:hello-vael@1.2.0\" }\n}\n",
+        )
+        .unwrap();
+        let mut current_lock = Lockfile::new();
+        current_lock
+            .specifiers
+            .insert("hello-vael@1.2.0".to_owned(), "hello-vael@1.2.0".to_owned());
+        current_lock
+            .packages
+            .insert("hello-vael@1.2.0".to_owned(), locked_pkg("1.2.0"));
+        current_lock
+            .write_atomic(&current.join("vael.lock"))
+            .unwrap();
+        let up_to_date = npm_cmd(&current, cache_str, home_str)
+            .args(["outdated"])
+            .output()
+            .expect("spawn outdated up-to-date");
+        assert_eq!(up_to_date.status.code(), Some(0), "{}", stderr(&up_to_date));
+        assert!(
+            stdout(&up_to_date).contains("up to date"),
+            "{}",
+            stdout(&up_to_date)
+        );
+
+        // audit (registry bulk): high advisory fails at the default low
+        // level, passes at critical; --json carries the advisory.
+        let audit = run(&["audit"]);
+        assert_eq!(audit.status.code(), Some(1), "{}", stderr(&audit));
+        assert!(stdout(&audit).contains("hello-vael"), "{}", stdout(&audit));
+        assert!(stdout(&audit).contains("high"), "{}", stdout(&audit));
+        let audit_critical = run(&["audit", "--audit-level=critical", "--json"]);
+        assert_eq!(
+            audit_critical.status.code(),
+            Some(0),
+            "{}",
+            stderr(&audit_critical)
+        );
+        assert!(
+            stdout(&audit_critical).contains("\"severity\": \"high\""),
+            "{}",
+            stdout(&audit_critical)
+        );
+
+        // audit (OSV mock on the same loopback registry).
+        let osv_url = format!("https://127.0.0.1:{}/v1/querybatch", registry.port);
+        let audit_osv = npm_cmd(&work, cache_str, home_str)
+            .env("VAELJS_DENY_NET", "1")
+            .env("VAELJS_OSV_API_URL", &osv_url)
+            .args(["audit", "--source=osv"])
+            .output()
+            .expect("spawn audit osv");
+        assert_eq!(audit_osv.status.code(), Some(1), "{}", stderr(&audit_osv));
+        assert!(
+            stdout(&audit_osv).contains("GHSA-test-1"),
+            "{}",
+            stdout(&audit_osv)
+        );
+        let audit_osv_ok = npm_cmd(&work, cache_str, home_str)
+            .env("VAELJS_OSV_API_URL", &osv_url)
+            .args(["audit", "--source=osv", "--audit-level", "critical"])
+            .output()
+            .expect("spawn audit osv critical");
+        assert_eq!(
+            audit_osv_ok.status.code(),
+            Some(0),
+            "{}",
+            stderr(&audit_osv_ok)
+        );
+
+        // prune: orphaned other-vael entry dropped, manifest untouched.
+        let mut prune_lock = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        prune_lock
+            .specifiers
+            .insert("other-vael@2.0.0".to_owned(), "other-vael@2.0.0".to_owned());
+        prune_lock
+            .packages
+            .insert("other-vael@2.0.0".to_owned(), locked_pkg("2.0.0"));
+        prune_lock.write_atomic(&work.join("vael.lock")).unwrap();
+        let dispatched_lock = fs::read(work.join("vael.lock")).unwrap();
+        let manifest_before = fs::read(work.join("vael.jsonc")).unwrap();
+        let prune_dry = run(&["prune", "--dry-run"]);
+        assert_eq!(prune_dry.status.code(), Some(0), "{}", stderr(&prune_dry));
+        assert!(
+            stdout(&prune_dry).contains("pruned 1 lockfile entries"),
+            "{}",
+            stdout(&prune_dry)
+        );
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), dispatched_lock);
+        let pruned = run(&["prune"]);
+        assert_eq!(pruned.status.code(), Some(0), "{}", stderr(&pruned));
+        let after_prune = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        assert!(
+            !after_prune.packages.contains_key("other-vael@2.0.0"),
+            "{after_prune:?}"
+        );
+        assert_eq!(fs::read(work.join("vael.jsonc")).unwrap(), manifest_before);
+
+        // dedupe --offline: hello@1.0.0 and hello@1.1.0 collapse to 1.1.0.
+        let mut dup_lock = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        dup_lock
+            .specifiers
+            .insert("hello-vael@1.1.0".to_owned(), "hello-vael@1.1.0".to_owned());
+        dup_lock
+            .packages
+            .insert("hello-vael@1.1.0".to_owned(), locked_pkg("1.1.0"));
+        dup_lock.write_atomic(&work.join("vael.lock")).unwrap();
+        let dup_before = fs::read(work.join("vael.lock")).unwrap();
+        let dedupe_dry = run(&["dedupe", "--offline", "--dry-run"]);
+        assert_eq!(dedupe_dry.status.code(), Some(0), "{}", stderr(&dedupe_dry));
+        assert!(
+            stdout(&dedupe_dry).contains("removed 1 duplicate"),
+            "{}",
+            stdout(&dedupe_dry)
+        );
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), dup_before);
+        let deduped = run(&["dedupe", "--offline"]);
+        assert_eq!(deduped.status.code(), Some(0), "{}", stderr(&deduped));
+        let after_dedupe = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        assert!(
+            !after_dedupe.packages.contains_key("hello-vael@1.0.0"),
+            "{after_dedupe:?}"
+        );
+        assert!(
+            after_dedupe.packages.contains_key("hello-vael@1.1.0"),
+            "{after_dedupe:?}"
+        );
+        assert_eq!(fs::read(work.join("vael.jsonc")).unwrap(), manifest_before);
+
+        // Flag rejection parity: runtime flags, --node-globals, --no-config,
+        // --no-npm and --allow-native are refused on every command.
+        for cmd in ["outdated", "audit", "dedupe", "prune"] {
+            for args in [
+                vec![cmd, "--deny-net"],
+                vec![cmd, "--no-config"],
+                vec![cmd, "--allow-native"],
+                vec!["--node-globals", cmd],
+                vec!["--no-npm", cmd],
+                vec!["--allow-all", cmd],
+            ] {
+                let out = run(&args);
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+            }
+            let help = run_args(&[cmd, "--help"]);
+            assert_eq!(help.status.code(), Some(0), "{cmd}: {}", stderr(&help));
+            assert!(stdout(&help).contains(cmd), "{}", stdout(&help));
+        }
+        // `audit` rejects --offline both before and after the subcommand.
+        for args in [vec!["--offline", "audit"], vec!["audit", "--offline"]] {
+            let out = run(&args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        }
+        // `outdated --offline` fails loudly instead of claiming up to date.
+        let outdated_offline = run(&["outdated", "--offline"]);
+        assert_eq!(
+            outdated_offline.status.code(),
+            Some(1),
+            "{}",
+            stderr(&outdated_offline)
+        );
+        assert!(
+            !stdout(&outdated_offline).contains("up to date"),
+            "{}",
+            stdout(&outdated_offline)
+        );
+        let top_help = run_args(&["--help"]);
+        assert_eq!(top_help.status.code(), Some(0));
+        for needle in ["outdated", "audit", "dedupe", "prune"] {
+            assert!(
+                stdout(&top_help).contains(needle),
+                "{needle}: {}",
+                stdout(&top_help)
+            );
+        }
     }
 
     #[test]
@@ -8150,7 +8464,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run_args(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(text.lines().count() < 50, "{}", text.lines().count());
+    assert!(text.lines().count() < 55, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",

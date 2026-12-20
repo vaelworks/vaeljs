@@ -1275,7 +1275,7 @@ fn removed_lines(removed: &[RemovedEntry]) -> String {
     out
 }
 
-fn paths_match(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_match(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
@@ -1285,11 +1285,73 @@ fn paths_match(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Locked JSR package keys a JSR request resolves to in `lockfile`.
+///
+/// An explicit token looks up `package@token` exactly. An unversioned
+/// request (empty explicit token) matches the generated lockfile pin: the
+/// specifier the resolver recorded for that package, whose token is
+/// `caret_or_exact` of the pinned version (`^<version>` for major >= 1
+/// without a prerelease, otherwise the exact version). When no specifier
+/// carries that generated token, every specifier recorded for the package
+/// is returned so a hand-written pin is never skipped.
+pub(crate) fn jsr_lock_keys_for_request(lockfile: &Lockfile, request: &JsrRequest) -> Vec<String> {
+    let package = request.package.to_string();
+    if let Some(token) = request.explicit.as_deref() {
+        let spec_key = format!("{package}@{token}");
+        return lockfile
+            .jsr
+            .specifiers
+            .get(&spec_key)
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    let mut generated: Vec<String> = Vec::new();
+    let mut all_for_package: Vec<String> = Vec::new();
+    for (spec_key, pkg_key) in &lockfile.jsr.specifiers {
+        let Some(at) = spec_key.rfind('@') else {
+            continue;
+        };
+        if at == 0 || &spec_key[..at] != package.as_str() {
+            continue;
+        }
+        let token = &spec_key[at + 1..];
+        all_for_package.push(pkg_key.clone());
+        if let Some(pkg) = lockfile.jsr.packages.get(pkg_key)
+            && token == jsr_generated_token(&pkg.version)
+        {
+            generated.push(pkg_key.clone());
+        }
+    }
+    if generated.is_empty() {
+        all_for_package
+    } else {
+        generated
+    }
+}
+
+/// The specifier token the JSR resolver generates for an unversioned
+/// request pinned at `version` (`^<version>` for major >= 1 stable,
+/// otherwise the exact version), mirroring `jsr_install`.
+fn jsr_generated_token(version: &str) -> String {
+    let stable = !version.contains('-');
+    let major: u64 = version
+        .split('.')
+        .next()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
+    if stable && major >= 1 {
+        format!("^{version}")
+    } else {
+        version.to_owned()
+    }
+}
+
 /// Prunes every lockfile section to the packages reachable from the remaining
 /// declarations, walking `dependencies` edges (which include bound
 /// `peerDependencies` and resolved optional edges) plus the npm edges of
 /// JSR/GitHub packages.
-fn prune_lockfile(
+pub(crate) fn prune_lockfile(
     lockfile: &mut Lockfile,
     requests: &[NpmRootRequest],
     jsr_requests: &[JsrRequest],
@@ -1310,13 +1372,11 @@ fn prune_lockfile(
     for request in jsr_requests {
         // Seed only from this request's resolved specifier (`package@token`,
         // the key the JSR resolver records), never from every locked version
-        // of the package — otherwise obsolete locked versions survive.
-        if let Some(token) = request.explicit.as_deref() {
-            let spec_key = format!("{}@{token}", request.package);
-            if let Some(pkg_key) = lockfile.jsr.specifiers.get(&spec_key) {
-                jsr_stack.push(pkg_key.clone());
-            }
-        }
+        // of the package — otherwise obsolete locked versions survive. An
+        // unversioned request (`jsr:@scope/pkg`, no explicit token) resolves
+        // through the generated lockfile pin (`caret_or_exact` of the pinned
+        // version) instead of looking up the empty token.
+        jsr_stack.extend(jsr_lock_keys_for_request(lockfile, request));
     }
     for spec in github_specs {
         if let Some(pkg_key) = lockfile.github.specifiers.get(&spec.lock_key()) {
@@ -1435,24 +1495,24 @@ fn signed_lock_change() -> InstallFailure {
     )
 }
 
-struct InstallInputs {
-    layout: InstallLayout,
-    requests: Vec<NpmRootRequest>,
-    jsr: Vec<JsrRequest>,
-    github: Vec<GithubPackageSpecifier>,
-    has_other_sources: bool,
+pub(crate) struct InstallInputs {
+    pub(crate) layout: InstallLayout,
+    pub(crate) requests: Vec<NpmRootRequest>,
+    pub(crate) jsr: Vec<JsrRequest>,
+    pub(crate) github: Vec<GithubPackageSpecifier>,
+    pub(crate) has_other_sources: bool,
     /// `vael.jsonc` bytes read before fetch. A workspace includes the root and
     /// every member.
-    vael_files: Vec<(PathBuf, String)>,
+    pub(crate) vael_files: Vec<(PathBuf, String)>,
     /// Original `package.json` bytes, or a snapshot of its absence.
-    package_file: Option<String>,
+    pub(crate) package_file: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
-struct InstallLayout {
-    lock_dir: PathBuf,
-    vael_paths: Vec<PathBuf>,
-    package_json: PathBuf,
+pub(crate) struct InstallLayout {
+    pub(crate) lock_dir: PathBuf,
+    pub(crate) vael_paths: Vec<PathBuf>,
+    pub(crate) package_json: PathBuf,
 }
 
 /// In-memory text overrides for manifest files, keyed by path. `remove`
@@ -1473,7 +1533,9 @@ fn override_text(overrides: &TextOverrides, path: &Path) -> Option<String> {
     })
 }
 
-fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, InstallFailure> {
+pub(crate) fn load_install_inputs(
+    options: &InstallOptions,
+) -> Result<InstallInputs, InstallFailure> {
     load_install_inputs_with_overrides(options, &TextOverrides::new())
 }
 
@@ -2700,7 +2762,7 @@ fn audit_warnings(graph: &ResolvedNpmGraph, github: &[GithubAdd]) -> String {
     out
 }
 
-fn registry_origin_of<R: NpmRegistry + ?Sized>(registry: Option<&R>) -> &str {
+pub(crate) fn registry_origin_of<R: NpmRegistry + ?Sized>(registry: Option<&R>) -> &str {
     registry
         .map(NpmRegistry::registry_origin)
         .unwrap_or(crate::resolver::DEFAULT_REGISTRY_ORIGIN)
@@ -2752,7 +2814,7 @@ fn resolve_add_jsr<R: NpmRegistry + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_install_jsr<R: NpmRegistry + ?Sized>(
+pub(crate) fn resolve_install_jsr<R: NpmRegistry + ?Sized>(
     requests: &[JsrRequest],
     jsr: Option<&dyn JsrRegistry>,
     cas: &CasStore,
@@ -2875,7 +2937,7 @@ fn reject_existing_jsr_keys(
     Ok(())
 }
 
-fn map_jsr_error(err: JsrInstallError, frozen: bool) -> InstallFailure {
+pub(crate) fn map_jsr_error(err: JsrInstallError, frozen: bool) -> InstallFailure {
     let message = err.to_string();
     if frozen && !message.starts_with("frozen lockfile violation:") {
         InstallFailure::Runtime(format!("frozen lockfile violation: {message}"))
@@ -2884,14 +2946,14 @@ fn map_jsr_error(err: JsrInstallError, frozen: bool) -> InstallFailure {
     }
 }
 
-fn map_resolve_error(err: ResolverError, frozen: bool) -> InstallFailure {
+pub(crate) fn map_resolve_error(err: ResolverError, frozen: bool) -> InstallFailure {
     if frozen && matches!(err, ResolverError::Offline { .. }) {
         return InstallFailure::Runtime(format!("frozen lockfile violation: {err}"));
     }
     InstallFailure::Runtime(err.to_string())
 }
 
-struct ProjectLock {
+pub(crate) struct ProjectLock {
     _file: File,
 }
 
@@ -2899,7 +2961,7 @@ struct ProjectLock {
 ///
 /// Unix uses `O_NOFOLLOW`, the same flag CAS reads use. A symlink planted at
 /// the lock path fails closed and is never locked or written.
-fn acquire_project_lock(
+pub(crate) fn acquire_project_lock(
     cache_root: &Path,
     project_dir: &Path,
 ) -> Result<ProjectLock, InstallFailure> {
@@ -2998,7 +3060,9 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-fn read_lock_snapshot(path: &Path) -> Result<(Lockfile, Option<Vec<u8>>), InstallFailure> {
+pub(crate) fn read_lock_snapshot(
+    path: &Path,
+) -> Result<(Lockfile, Option<Vec<u8>>), InstallFailure> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(InstallFailure::Runtime(
             "vael.lock is not a regular file".to_owned(),
@@ -3019,7 +3083,7 @@ fn read_lock_snapshot(path: &Path) -> Result<(Lockfile, Option<Vec<u8>>), Instal
     }
 }
 
-fn write_if_unchanged(
+pub(crate) fn write_if_unchanged(
     path: &Path,
     expected: Option<&[u8]>,
     content: &str,
@@ -3084,7 +3148,7 @@ fn write_if_unchanged(
     write_res
 }
 
-fn ensure_unchanged(path: &Path, expected: Option<&[u8]>) -> Result<(), InstallFailure> {
+pub(crate) fn ensure_unchanged(path: &Path, expected: Option<&[u8]>) -> Result<(), InstallFailure> {
     let current = read_destination(path)?;
     if current.as_deref() != expected {
         return Err(InstallFailure::Runtime(
@@ -3147,22 +3211,22 @@ fn validate_import_key(key: &str) -> Result<(), InstallFailure> {
     Ok(())
 }
 
-fn usage(message: impl Into<String>) -> InstallFailure {
+pub(crate) fn usage(message: impl Into<String>) -> InstallFailure {
     InstallFailure::Usage(message.into())
 }
 
-struct GithubAdd {
-    import_key: String,
-    stored_value: String,
-    commit: String,
-    previous_commit: Option<String>,
-    prepared_files: BTreeMap<String, LockedFile>,
-    prepared_exports: BTreeMap<String, String>,
-    archive_sha256: String,
-    requested_ref: Option<String>,
-    npm_dependencies: Vec<(String, String)>,
-    lock_key: String,
-    ignored_scripts: Vec<String>,
+pub(crate) struct GithubAdd {
+    pub(crate) import_key: String,
+    pub(crate) stored_value: String,
+    pub(crate) commit: String,
+    pub(crate) previous_commit: Option<String>,
+    pub(crate) prepared_files: BTreeMap<String, LockedFile>,
+    pub(crate) prepared_exports: BTreeMap<String, String>,
+    pub(crate) archive_sha256: String,
+    pub(crate) requested_ref: Option<String>,
+    pub(crate) npm_dependencies: Vec<(String, String)>,
+    pub(crate) lock_key: String,
+    pub(crate) ignored_scripts: Vec<String>,
 }
 
 fn resolve_github_adds<G: GithubPackageClient + ?Sized>(
@@ -3302,7 +3366,7 @@ fn locked_github_scripts(
         .unwrap_or_default())
 }
 
-fn install_github_imports<G: GithubPackageClient + ?Sized>(
+pub(crate) fn install_github_imports<G: GithubPackageClient + ?Sized>(
     specs: &[GithubPackageSpecifier],
     lockfile: &mut Lockfile,
     cas: &CasStore,
@@ -3420,7 +3484,10 @@ fn github_script_label(add: &GithubAdd) -> String {
     format!("{owner_repo}@{}", add.commit)
 }
 
-fn fill_github_npm_keys(adds: &mut [GithubAdd], lockfile: &Lockfile) -> Result<(), InstallFailure> {
+pub(crate) fn fill_github_npm_keys(
+    adds: &mut [GithubAdd],
+    lockfile: &Lockfile,
+) -> Result<(), InstallFailure> {
     for add in adds {
         let mut npm = BTreeMap::new();
         for (name, range) in &add.npm_dependencies {
@@ -3458,7 +3525,10 @@ fn github_npm_pin(name: &str, range: &str, lockfile: &Lockfile) -> Option<(Strin
     None
 }
 
-fn record_github_adds(lockfile: &mut Lockfile, adds: &[GithubAdd]) -> Result<(), InstallFailure> {
+pub(crate) fn record_github_adds(
+    lockfile: &mut Lockfile,
+    adds: &[GithubAdd],
+) -> Result<(), InstallFailure> {
     for add in adds {
         let owner_repo = add
             .lock_key
@@ -3576,5 +3646,61 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].key, "foo");
         assert!(!edited.contains("\"foo\""), "{edited}");
+    }
+}
+
+#[cfg(test)]
+mod unversioned_jsr_tests {
+    use std::collections::BTreeMap;
+
+    use vaeljs_remote::jsr::PackageId;
+
+    use super::{jsr_lock_keys_for_request, prune_lockfile};
+    use crate::jsr_install::JsrRequest;
+    use crate::lockfile::{LockedJsrPackage, Lockfile};
+
+    fn jsr_pkg(version: &str) -> LockedJsrPackage {
+        LockedJsrPackage {
+            version: version.to_owned(),
+            meta_sha256: "a".repeat(64),
+            version_meta_sha256: "b".repeat(64),
+            exports: BTreeMap::new(),
+            files: BTreeMap::new(),
+            dependencies: Default::default(),
+        }
+    }
+
+    #[test]
+    fn unversioned_jsr_request_matches_generated_lockfile_pin() {
+        let mut lockfile = Lockfile::new();
+        lockfile.jsr.specifiers.insert(
+            "@scope/pkg@^1.0.0".to_owned(),
+            "@scope/pkg@1.0.0".to_owned(),
+        );
+        lockfile.jsr.specifiers.insert(
+            "@scope/pkg@^0.9.0".to_owned(),
+            "@scope/pkg@0.9.0".to_owned(),
+        );
+        lockfile
+            .jsr
+            .packages
+            .insert("@scope/pkg@1.0.0".to_owned(), jsr_pkg("1.0.0"));
+        lockfile
+            .jsr
+            .packages
+            .insert("@scope/pkg@0.9.0".to_owned(), jsr_pkg("0.9.0"));
+
+        let request = JsrRequest {
+            package: PackageId::new("scope", "pkg").expect("package id"),
+            explicit: None,
+        };
+        assert_eq!(
+            jsr_lock_keys_for_request(&lockfile, &request),
+            vec!["@scope/pkg@1.0.0".to_owned()]
+        );
+
+        prune_lockfile(&mut lockfile, &[], &[request], &[]);
+        assert!(lockfile.jsr.packages.contains_key("@scope/pkg@1.0.0"));
+        assert!(!lockfile.jsr.packages.contains_key("@scope/pkg@0.9.0"));
     }
 }
