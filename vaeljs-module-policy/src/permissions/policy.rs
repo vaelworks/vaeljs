@@ -1988,7 +1988,7 @@ impl PermissionEngine {
 
     /// Returns the revision that committing `staged` deny revocations
     /// would produce, using the exact same
-    /// [`Self::revocation_additions`] logic as the atomic commit in
+    /// `revocation_additions` logic as the atomic commit in
     /// [`Self::try_attach_trusted_hook_and_observer_once_with_guard`]:
     /// rules already present in `state.revocations` (or repeated within
     /// `staged`) contribute no additions, so an all-already-revoked batch

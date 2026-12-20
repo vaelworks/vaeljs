@@ -178,7 +178,12 @@ pub fn build_credentials(input: &CredentialInput) -> Result<KdbxCredentials, Kee
         None => None,
     };
     let mut providers: Vec<Box<dyn neotales_keepass::CredentialProvider + Send>> = Vec::new();
-    let path_bytes = if let Some(path) = &input.key_file_path {
+    // Bytes resolved once at parse time win: a retained `key_file_path`
+    // (kept only so hosts can re-authorize `fs:read` on every use,
+    // P6-05) must never trigger a re-read here.
+    let path_bytes = if input.key_file.is_none()
+        && let Some(path) = &input.key_file_path
+    {
         Some(zeroize::Zeroizing::new(super::file::read_key_file(path)?))
     } else {
         None

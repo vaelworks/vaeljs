@@ -232,6 +232,9 @@ pub struct UnpackedEntry {
     pub data: Vec<u8>,
     /// Uncompressed entry size in bytes.
     pub size: u64,
+    /// Compressed entry size in bytes (available for ZIP entries,
+    /// mirroring [`ArchiveEntryInfo::compressed_size`]).
+    pub compressed_size: Option<u64>,
     /// Unix mode bits reported by the archive header, if present.
     pub mode: Option<u32>,
     /// Modification time in Unix epoch seconds, if present.

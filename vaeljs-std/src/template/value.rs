@@ -156,6 +156,7 @@ pub fn sprig_call(name: &str, arguments: &[GotmplValue]) -> Result<GotmplValue, 
         name,
         arguments,
         SprigLimits::from_options(&TemplateOptions::default()),
+        None,
     )
 }
 
@@ -1189,6 +1190,7 @@ fn sprig_call_bounded(
     name: &str,
     arguments: &[GotmplValue],
     limits: SprigLimits,
+    env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<GotmplValue, GotmplError> {
     check_argument_budgets(name, arguments, limits)?;
     if name == "replace" && arguments.len() == 3 {
@@ -1242,7 +1244,18 @@ fn sprig_call_bounded(
         sprig_args[2] = SprigValue::Int(i64::try_from(clamp).unwrap_or(i64::MAX));
     }
 
-    let raw_result = neotales_sprig::call(name, &sprig_args).map_err(|err| match err {
+    // `env`/`expandenv` dispatch through the caller-supplied checked
+    // snapshot context (never the process environment); with no
+    // snapshot they stay unregistered/unknown (see `build_func_map`).
+    let sprig_result = match env {
+        Some(map) if matches!(name, "env" | "expandenv") => neotales_sprig::call_with(
+            name,
+            &sprig_args,
+            &neotales_sprig::Context::with_environment(map),
+        ),
+        _ => neotales_sprig::call(name, &sprig_args),
+    };
+    let raw_result = sprig_result.map_err(|err| match err {
         // neotales-sprig 0.1 enforces its own per-call ceilings (e.g. regex
         // work) as a typed `ResourceLimit` error; surface those as the
         // gotmpl resource-limit error so callers see `LimitExceeded`.
@@ -1259,17 +1272,28 @@ fn sprig_call_bounded(
 pub(crate) fn build_func_map(options: &TemplateOptions) -> FuncMap {
     let mut functions = FuncMap::new();
     let limits = SprigLimits::from_options(options);
-    let bounded_call =
-        move |name: &str, arguments: &[GotmplValue]| sprig_call_bounded(name, arguments, limits);
+    let env_snapshot = options.env.clone();
+    let bounded_call = move |name: &str, arguments: &[GotmplValue]| {
+        sprig_call_bounded(name, arguments, limits, env_snapshot.as_deref())
+    };
     if options.sprig {
         // TMPL-18: `env`/`expandenv` dispatch through a context with no
         // environment, so they would silently return "". Do not register
-        // them; templates fail loudly with an unknown-function error.
+        // them (templates fail loudly with an unknown-function error)
+        // unless the caller supplied a checked env snapshot
+        // (`TemplateOptions::env`, Phase 6): then they read only that
+        // already-authorized map through the Sprig context. Hermetic
+        // mode never registers them.
         let not_env = |names: Vec<&'static str>| -> Vec<&'static str> {
-            names
+            let mut names: Vec<&'static str> = names
                 .into_iter()
                 .filter(|n| !matches!(*n, "env" | "expandenv"))
-                .collect()
+                .collect();
+            if options.env.is_some() && !options.hermetic {
+                names.push("env");
+                names.push("expandenv");
+            }
+            names
         };
         if options.hermetic {
             let names = not_env(neotales_sprig::hermetic_names());

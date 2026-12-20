@@ -22,10 +22,12 @@ use deno_core::v8;
 use deno_error::JsErrorBox;
 use vaeljs_std::archive::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveError, ArchiveErrorCode, ArchiveFormat,
-    ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
-    DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
-    UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path, extract_file,
-    list_file, pack_bytes_with_limits, read_entry_file, unpack_bytes,
+    ArchiveLimits, CheckedArchiveError, CreateOptions, CreateResult, CreateSource,
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult,
+    HARD_MAX_ENTRIES, PackEntry, UnpackedEntry, create_file, create_file_checked,
+    detect_format_from_bytes, detect_format_from_path, extract_file, extract_file_checked,
+    list_file, list_file_checked, pack_bytes_with_limits, read_entry_file, read_entry_file_checked,
+    unpack_bytes,
 };
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -38,14 +40,91 @@ enum ArchiveBindingError {
     Archive(ArchiveError),
 }
 
-/// Host-file archive backends are not yet permission-mediated: in checked
-/// mode they fail closed. Byte-oriented ops over already-read buffers
-/// remain available. Missing permission state also fails closed.
-fn check_archive_host_file(state: &OpState, verb: &'static str) -> Result<(), ArchiveBindingError> {
-    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
-        Some(perm) if perm.is_unrestricted_fast_path() => Ok(()),
-        _ => Err(ArchiveBindingError::PermissionDenied { verb }),
+/// Permission snapshot for host-file archive ops (Phase 6): every
+/// input archive, source file/directory listing, extracted output,
+/// and staging destination is checked in Rust at the boundary before
+/// the backend runs. Byte-oriented ops over already-read buffers stay
+/// exempt. Missing permission state yields the closed fallback
+/// engine (fail closed).
+fn archive_perm(state: &OpState) -> crate::perm_state::PermCheck {
+    crate::perm_state::PermCheck::from_state(state)
+}
+
+fn check_archive_path(
+    perm: &crate::perm_state::PermCheck,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+) -> Result<PathBuf, ArchiveBindingError> {
+    perm.check_fs(verb, path, "vael:archive", "archive")
+        .map_err(|denied| ArchiveBindingError::PermissionDenied {
+            verb: denied.verb.name(),
+        })
+}
+
+/// Maps a checked-archive verb name to the policy verb.
+fn archive_fs_verb(verb: &str) -> vaeljs_module_policy::permissions::FsVerb {
+    use vaeljs_module_policy::permissions::FsVerb;
+    match verb {
+        "fs:list" => FsVerb::List,
+        "fs:write" => FsVerb::Write,
+        "fs:remove" => FsVerb::Remove,
+        _ => FsVerb::Read,
     }
+}
+
+/// Builds the authorize callback for the std checked archive ops:
+/// every (verb, path) the backend is about to touch is checked
+/// against the live permission engine at that moment, and the
+/// denied verb name is returned as the error payload.
+fn checked_archive_authorize(
+    perm: &crate::perm_state::PermCheck,
+) -> impl FnMut(&str, &std::path::Path) -> Result<(), &'static str> + '_ {
+    move |verb, path| {
+        let text = path.to_string_lossy().into_owned();
+        perm.check_fs(archive_fs_verb(verb), &text, "vael:archive", "archive")
+            .map(|_| ())
+            .map_err(|denied| denied.verb.name())
+    }
+}
+
+/// Maps a checked-archive result into the binding error type:
+/// denials become `VAEL_PERMISSION_DENIED` (never an archive I/O
+/// error), backend failures stay archive errors.
+fn map_checked_archive<T>(
+    res: Result<T, CheckedArchiveError<&'static str>>,
+) -> Result<T, ArchiveBindingError> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(CheckedArchiveError::Denied(verb)) => {
+            Err(ArchiveBindingError::PermissionDenied { verb })
+        }
+        Err(CheckedArchiveError::Archive(err)) => Err(ArchiveBindingError::Archive(err)),
+    }
+}
+
+/// Resolves only the top-level create source paths (`fs:read`
+/// each) to anchored forms for the checked backend; the recursive
+/// walk authorization happens inside `create_file_checked` at the
+/// moment each entry is read. On the fast path the sources pass
+/// through untouched (no prewalk — Rev #5).
+fn resolve_create_sources_top(
+    perm: &crate::perm_state::PermCheck,
+    sources: &[CreateSource],
+) -> Result<Vec<CreateSource>, ArchiveBindingError> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    if perm.fast {
+        return Ok(sources.to_vec());
+    }
+    let mut resolved = Vec::with_capacity(sources.len());
+    for source in sources {
+        let text = source.source_path.to_string_lossy().into_owned();
+        let checked = check_archive_path(perm, FsVerb::Read, &text)?;
+        resolved.push(CreateSource {
+            source_path: checked,
+            archive_path: source.archive_path.clone(),
+        });
+    }
+    Ok(resolved)
 }
 
 impl From<ArchiveError> for ArchiveBindingError {
@@ -1355,8 +1434,12 @@ fn op_vael_archive_detect_format<'s, 'i>(
     let result = (|| {
         let detected = if input.is_string() {
             let path = copy_strict_string(scope, input, "input must be a string or Uint8Array")?;
-            check_archive_host_file(state, "fs:read")?;
-            detect_format_from_path(std::path::Path::new(&path))
+            let resolved = check_archive_path(
+                &archive_perm(state),
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+            )?;
+            detect_format_from_path(&resolved)
         } else {
             let bytes = read_uint8_array(
                 scope,
@@ -1430,9 +1513,23 @@ fn op_vael_archive_list_sync<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = copy_strict_string(scope, path, "path must be a string")?;
-        check_archive_host_file(state, "fs:read")?;
+        let perm = archive_perm(state);
+        let resolved = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+        )?;
         let opts = parse_unpack_options(scope, options)?;
-        let entries = list_file(std::path::Path::new(&path), opts.format, &opts.limits)?;
+        let entries = if perm.fast {
+            list_file(&resolved, opts.format, &opts.limits)?
+        } else {
+            map_checked_archive(list_file_checked(
+                &resolved,
+                opts.format,
+                &opts.limits,
+                &mut checked_archive_authorize(&perm),
+            ))?
+        };
         entry_info_list_to_v8(scope, entries)
     })();
     outcome_value(scope, result)
@@ -1444,28 +1541,45 @@ async fn op_vael_archive_list(
     #[scoped] path: ArchivePathArg,
     #[scoped] options: UnpackOptsArg,
 ) -> ArchiveAsyncOutcome {
-    {
-        let borrowed = state.borrow();
-        if let Err(err) = check_archive_host_file(&borrowed, "fs:read") {
-            return ArchiveAsyncOutcome::List(Err(err));
-        }
-    }
     let path = match path.0 {
         Ok(p) => p,
         Err(err) => return ArchiveAsyncOutcome::List(Err(err)),
+    };
+    let (perm, resolved) = {
+        let borrowed = state.borrow();
+        let perm = archive_perm(&borrowed);
+        match check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+        ) {
+            Ok(resolved) => (perm, resolved),
+            Err(err) => return ArchiveAsyncOutcome::List(Err(err)),
+        }
     };
     let opts = match options.0 {
         Ok(o) => o,
         Err(err) => return ArchiveAsyncOutcome::List(Err(err)),
     };
     let join = match spawn_blocking_work(&state, move || {
-        list_file(std::path::Path::new(&path), opts.format, &opts.limits)
+        if perm.fast {
+            list_file(&resolved, opts.format, &opts.limits).map_err(ArchiveBindingError::Archive)
+        } else {
+            // Live-engine re-authorization on the worker thread:
+            // the checked reader re-checks `fs:read` there.
+            map_checked_archive(list_file_checked(
+                &resolved,
+                opts.format,
+                &opts.limits,
+                &mut checked_archive_authorize(&perm),
+            ))
+        }
     }) {
         Ok(h) => h,
         Err(err) => return ArchiveAsyncOutcome::List(Err(err)),
     };
     match join.await {
-        Ok(res) => ArchiveAsyncOutcome::List(res.map_err(ArchiveBindingError::Archive)),
+        Ok(res) => ArchiveAsyncOutcome::List(res),
         Err(_) => ArchiveAsyncOutcome::List(Err(ArchiveBindingError::Archive(ArchiveError::Io {
             reason: "archive worker task panicked or was cancelled".to_owned(),
             source: None,
@@ -1484,14 +1598,24 @@ fn op_vael_archive_read_entry_sync<'s, 'i>(
     let result = (|| {
         let path = copy_strict_string(scope, path, "path must be a string")?;
         let entry_path = copy_strict_string(scope, entry_path, "entryPath must be a string")?;
-        check_archive_host_file(state, "fs:read")?;
-        let opts = parse_unpack_options(scope, options)?;
-        let bytes = read_entry_file(
-            std::path::Path::new(&path),
-            &entry_path,
-            opts.format,
-            &opts.limits,
+        let perm = archive_perm(state);
+        let resolved = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
         )?;
+        let opts = parse_unpack_options(scope, options)?;
+        let bytes = if perm.fast {
+            read_entry_file(&resolved, &entry_path, opts.format, &opts.limits)?
+        } else {
+            map_checked_archive(read_entry_file_checked(
+                &resolved,
+                &entry_path,
+                opts.format,
+                &opts.limits,
+                &mut checked_archive_authorize(&perm),
+            ))?
+        };
         bytes_to_v8(scope, bytes)
     })();
     outcome_value(scope, result)
@@ -1504,12 +1628,7 @@ async fn op_vael_archive_read_entry(
     #[scoped] entry_path: ArchivePathArg,
     #[scoped] options: UnpackOptsArg,
 ) -> ArchiveAsyncOutcome {
-    {
-        let borrowed = state.borrow();
-        if let Err(err) = check_archive_host_file(&borrowed, "fs:read") {
-            return ArchiveAsyncOutcome::Bytes(Err(err));
-        }
-    }
+    let perm = archive_perm(&state.borrow());
     let path = match path.0 {
         Ok(p) => p,
         Err(err) => return ArchiveAsyncOutcome::Bytes(Err(err)),
@@ -1527,19 +1646,33 @@ async fn op_vael_archive_read_entry(
         Ok(o) => o,
         Err(err) => return ArchiveAsyncOutcome::Bytes(Err(err)),
     };
+    let resolved = match check_archive_path(
+        &perm,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => return ArchiveAsyncOutcome::Bytes(Err(err)),
+    };
     let join = match spawn_blocking_work(&state, move || {
-        read_entry_file(
-            std::path::Path::new(&path),
-            &entry_path,
-            opts.format,
-            &opts.limits,
-        )
+        if perm.fast {
+            read_entry_file(&resolved, &entry_path, opts.format, &opts.limits)
+                .map_err(ArchiveBindingError::Archive)
+        } else {
+            map_checked_archive(read_entry_file_checked(
+                &resolved,
+                &entry_path,
+                opts.format,
+                &opts.limits,
+                &mut checked_archive_authorize(&perm),
+            ))
+        }
     }) {
         Ok(h) => h,
         Err(err) => return ArchiveAsyncOutcome::Bytes(Err(err)),
     };
     match join.await {
-        Ok(res) => ArchiveAsyncOutcome::Bytes(res.map_err(ArchiveBindingError::Archive)),
+        Ok(res) => ArchiveAsyncOutcome::Bytes(res),
         Err(_) => ArchiveAsyncOutcome::Bytes(Err(ArchiveBindingError::Archive(ArchiveError::Io {
             reason: "archive worker task panicked or was cancelled".to_owned(),
             source: None,
@@ -1558,13 +1691,38 @@ fn op_vael_archive_extract_sync<'s, 'i>(
     let result = (|| {
         let archive_path = copy_strict_string(scope, archive_path, "archivePath must be a string")?;
         let dest_dir = copy_strict_string(scope, dest_dir, "destDir must be a string")?;
-        check_archive_host_file(state, "fs:write")?;
-        let opts = parse_extract_options(scope, options)?;
-        let res = extract_file(
-            std::path::Path::new(&archive_path),
-            std::path::Path::new(&dest_dir),
-            &opts,
+        let perm = archive_perm(state);
+        let resolved_archive = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &archive_path,
         )?;
+        let resolved_dest = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &dest_dir,
+        )?;
+        let opts = parse_extract_options(scope, options)?;
+        let res = if perm.fast {
+            if opts.overwrite {
+                check_archive_path(
+                    &perm,
+                    vaeljs_module_policy::permissions::FsVerb::Remove,
+                    &dest_dir,
+                )?;
+            }
+            extract_file(&resolved_archive, &resolved_dest, &opts)?
+        } else {
+            // Checked mode: single authorized snapshot read +
+            // per-entry authorization + pinned writes (no
+            // check-then-reopen TOCTOU).
+            map_checked_archive(extract_file_checked(
+                &resolved_archive,
+                &resolved_dest,
+                &opts,
+                &mut checked_archive_authorize(&perm),
+            ))?
+        };
         extract_result_to_v8(scope, &res)
     })();
     outcome_value(scope, result)
@@ -1577,12 +1735,7 @@ async fn op_vael_archive_extract(
     #[scoped] dest_dir: ArchivePathArg,
     #[scoped] options: ExtractOptsArg,
 ) -> ArchiveAsyncOutcome {
-    {
-        let borrowed = state.borrow();
-        if let Err(err) = check_archive_host_file(&borrowed, "fs:write") {
-            return ArchiveAsyncOutcome::Extract(Err(err));
-        }
-    }
+    let perm = archive_perm(&state.borrow());
     let archive_path = match archive_path.0 {
         Ok(p) => p,
         Err(ArchiveBindingError::Type(_)) => {
@@ -1605,18 +1758,53 @@ async fn op_vael_archive_extract(
         Ok(o) => o,
         Err(err) => return ArchiveAsyncOutcome::Extract(Err(err)),
     };
-    let join = match spawn_blocking_work(&state, move || {
-        extract_file(
-            std::path::Path::new(&archive_path),
-            std::path::Path::new(&dest_dir),
-            &opts,
+    let resolved_archive = match check_archive_path(
+        &perm,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &archive_path,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => return ArchiveAsyncOutcome::Extract(Err(err)),
+    };
+    let resolved_dest = match check_archive_path(
+        &perm,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest_dir,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => return ArchiveAsyncOutcome::Extract(Err(err)),
+    };
+    if perm.fast
+        && opts.overwrite
+        && let Err(err) = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest_dir,
         )
+    {
+        return ArchiveAsyncOutcome::Extract(Err(err));
+    }
+    let join = match spawn_blocking_work(&state, move || {
+        if perm.fast {
+            extract_file(&resolved_archive, &resolved_dest, &opts)
+                .map_err(ArchiveBindingError::Archive)
+        } else {
+            // Live-engine re-authorization on the worker thread
+            // (archive read, dest write/remove, every entry)
+            // bound to the single checked snapshot read.
+            map_checked_archive(extract_file_checked(
+                &resolved_archive,
+                &resolved_dest,
+                &opts,
+                &mut checked_archive_authorize(&perm),
+            ))
+        }
     }) {
         Ok(h) => h,
         Err(err) => return ArchiveAsyncOutcome::Extract(Err(err)),
     };
     match join.await {
-        Ok(res) => ArchiveAsyncOutcome::Extract(res.map_err(ArchiveBindingError::Archive)),
+        Ok(res) => ArchiveAsyncOutcome::Extract(res),
         Err(_) => {
             ArchiveAsyncOutcome::Extract(Err(ArchiveBindingError::Archive(ArchiveError::Io {
                 reason: "archive worker task panicked or was cancelled".to_owned(),
@@ -1650,10 +1838,37 @@ fn op_vael_archive_create_sync<'s, 'i>(
     let result = (|| {
         let dest_path = copy_strict_string(scope, dest_path, "destPath must be a string")?;
         let sources = parse_create_sources(scope, sources)?;
-        check_archive_host_file(state, "fs:write")?;
+        let perm = archive_perm(state);
+        let resolved_dest = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &dest_path,
+        )?;
         let opts = parse_create_options(scope, options)?;
+        if !perm.fast && opts.follow_symlinks {
+            return Err(ArchiveBindingError::PermissionDenied { verb: "fs:read" });
+        }
         validate_create_opts_for_dest(&dest_path, &opts)?;
-        let res = create_file(std::path::Path::new(&dest_path), &sources, &opts)?;
+        let res = if perm.fast {
+            // Fast path: no permission prewalk at all (Rev #5) —
+            // the backend walks with its own semantics.
+            if opts.overwrite || resolved_dest.symlink_metadata().is_ok() {
+                check_archive_path(
+                    &perm,
+                    vaeljs_module_policy::permissions::FsVerb::Remove,
+                    &dest_path,
+                )?;
+            }
+            create_file(&resolved_dest, &sources, &opts)?
+        } else {
+            let resolved_sources = resolve_create_sources_top(&perm, &sources)?;
+            map_checked_archive(create_file_checked(
+                &resolved_dest,
+                &resolved_sources,
+                &opts,
+                &mut checked_archive_authorize(&perm),
+            ))?
+        };
         create_result_to_v8(scope, &dest_path, &res)
     })();
     outcome_value(scope, result)
@@ -1666,12 +1881,7 @@ async fn op_vael_archive_create(
     #[scoped] sources: CreateSourcesArg,
     #[scoped] options: CreateOptsArg,
 ) -> ArchiveAsyncOutcome {
-    {
-        let borrowed = state.borrow();
-        if let Err(err) = check_archive_host_file(&borrowed, "fs:write") {
-            return ArchiveAsyncOutcome::Create(Err(err));
-        }
-    }
+    let perm = archive_perm(&state.borrow());
     let dest_path = match dest_path.0 {
         Ok(p) => p,
         Err(ArchiveBindingError::Type(_)) => {
@@ -1692,16 +1902,57 @@ async fn op_vael_archive_create(
     if let Err(err) = validate_create_opts_for_dest(&dest_path, &opts) {
         return ArchiveAsyncOutcome::Create(Err(err));
     }
-    let dest_clone = dest_path.clone();
+    if !perm.fast && opts.follow_symlinks {
+        return ArchiveAsyncOutcome::Create(Err(ArchiveBindingError::PermissionDenied {
+            verb: "fs:read",
+        }));
+    }
+    let resolved_dest = match check_archive_path(
+        &perm,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest_path,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => return ArchiveAsyncOutcome::Create(Err(err)),
+    };
+    if perm.fast
+        && (opts.overwrite || resolved_dest.symlink_metadata().is_ok())
+        && let Err(err) = check_archive_path(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest_path,
+        )
+    {
+        return ArchiveAsyncOutcome::Create(Err(err));
+    }
+    let sources = match resolve_create_sources_top(&perm, &sources) {
+        Ok(resolved) => resolved,
+        Err(err) => return ArchiveAsyncOutcome::Create(Err(err)),
+    };
+    let worker_perm = perm.clone();
     let join = match spawn_blocking_work(&state, move || {
-        create_file(std::path::Path::new(&dest_clone), &sources, &opts)
+        // Re-authorize on the worker thread against the live engine
+        // before committing the create (P6-07 revocation recheck).
+        if !worker_perm.fast && opts.follow_symlinks {
+            return Err(ArchiveBindingError::PermissionDenied { verb: "fs:read" });
+        }
+        if worker_perm.fast {
+            create_file(&resolved_dest, &sources, &opts).map_err(ArchiveBindingError::Archive)
+        } else {
+            map_checked_archive(create_file_checked(
+                &resolved_dest,
+                &sources,
+                &opts,
+                &mut checked_archive_authorize(&worker_perm),
+            ))
+        }
     }) {
         Ok(h) => h,
         Err(err) => return ArchiveAsyncOutcome::Create(Err(err)),
     };
     match join.await {
         Ok(Ok(res)) => ArchiveAsyncOutcome::Create(Ok((dest_path, res))),
-        Ok(Err(err)) => ArchiveAsyncOutcome::Create(Err(ArchiveBindingError::Archive(err))),
+        Ok(Err(err)) => ArchiveAsyncOutcome::Create(Err(err)),
         Err(_) => {
             ArchiveAsyncOutcome::Create(Err(ArchiveBindingError::Archive(ArchiveError::Io {
                 reason: "archive worker task panicked or was cancelled".to_owned(),

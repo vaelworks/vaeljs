@@ -20,10 +20,12 @@ use rquickjs::{
 };
 use vaeljs_std::archive::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveError, ArchiveErrorCode, ArchiveFormat,
-    ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
-    DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
-    UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path, extract_file,
-    list_file, pack_bytes_with_limits, read_entry_file, unpack_bytes,
+    ArchiveLimits, CheckedArchiveError, CreateOptions, CreateResult, CreateSource,
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult,
+    HARD_MAX_ENTRIES, PackEntry, UnpackedEntry, create_file, create_file_checked,
+    detect_format_from_bytes, detect_format_from_path, extract_file, extract_file_checked,
+    list_file, list_file_checked, pack_bytes_with_limits, read_entry_file, read_entry_file_checked,
+    unpack_bytes,
 };
 
 use crate::native::{
@@ -88,15 +90,108 @@ fn err_permission<'js>(ctx: &Ctx<'js>, verb: &str) -> Result<Object<'js>> {
     Ok(obj)
 }
 
-/// Host-file archive backends fail closed in checked mode (bytes ops over
-/// already-read buffers remain available). Missing state also fails closed
-/// via the snapshot fallback.
-fn archive_host_file_denied<'js>(ctx: &Ctx<'js>, verb: &str) -> Result<Option<Object<'js>>> {
+/// Permission checks for host-file archive ops (Phase 6): every input
+/// archive, source file/directory listing, extracted output, and
+/// staging destination is checked against the runtime snapshot before
+/// the backend runs. Byte-oriented ops over already-read buffers stay
+/// exempt; missing state fails closed via the deny-all fallback.
+fn perm_check_path<'js>(
+    ctx: &Ctx<'js>,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+) -> Result<std::result::Result<std::path::PathBuf, Object<'js>>> {
     let snap = crate::perm_state::snapshot(ctx);
-    if snap.fast_path {
-        return Ok(None);
+    match crate::perm_state::check_fs_host_snapshot_checked(
+        &snap,
+        verb,
+        path,
+        false,
+        "vael:archive",
+        "archive",
+    ) {
+        Ok(resolved) => Ok(Ok(resolved)),
+        Err(denied) => Ok(Err(err_permission(ctx, denied.verb.name())?)),
     }
-    err_permission(ctx, verb).map(Some)
+}
+
+/// Maps a checked-archive verb name to the policy verb.
+fn archive_fs_verb(verb: &str) -> vaeljs_module_policy::permissions::FsVerb {
+    use vaeljs_module_policy::permissions::FsVerb;
+    match verb {
+        "fs:list" => FsVerb::List,
+        "fs:write" => FsVerb::Write,
+        "fs:remove" => FsVerb::Remove,
+        _ => FsVerb::Read,
+    }
+}
+
+/// Builds the authorize callback for the std checked archive ops
+/// from a permission snapshot (usable on worker threads against
+/// the live engine): every (verb, path) the backend touches is
+/// checked at that moment; the denied verb name is the payload.
+fn snap_checked_authorize(
+    snap: &crate::perm_state::PermSnapshot,
+) -> impl FnMut(&str, &std::path::Path) -> std::result::Result<(), String> + '_ {
+    move |verb, path| {
+        let text = path.to_string_lossy().into_owned();
+        crate::perm_state::check_fs_host_snapshot_checked(
+            snap,
+            archive_fs_verb(verb),
+            &text,
+            false,
+            "vael:archive",
+            "archive",
+        )
+        .map(|_| ())
+        .map_err(|d| d.verb.name().to_owned())
+    }
+}
+
+/// Worker-thread archive error: permission denials stay distinct
+/// from archive I/O failures so they encode as
+/// `VAEL_PERMISSION_DENIED`, not `VAEL_ARCHIVE_IO` (P6-12).
+enum ArchiveWorkerError {
+    Archive(ArchiveError),
+    Permission(String),
+}
+
+impl From<CheckedArchiveError<String>> for ArchiveWorkerError {
+    fn from(err: CheckedArchiveError<String>) -> Self {
+        match err {
+            CheckedArchiveError::Archive(e) => Self::Archive(e),
+            CheckedArchiveError::Denied(verb) => Self::Permission(verb),
+        }
+    }
+}
+
+impl From<ArchiveError> for ArchiveWorkerError {
+    fn from(err: ArchiveError) -> Self {
+        Self::Archive(err)
+    }
+}
+
+/// Resolves only the top-level create source paths (`fs:read`
+/// each) to anchored forms; recursive authorization happens
+/// inside `create_file_checked` at read time.
+fn resolve_create_sources_top<'js>(
+    ctx: &Ctx<'js>,
+    sources: &[CreateSource],
+) -> Result<std::result::Result<Vec<CreateSource>, Object<'js>>> {
+    if crate::perm_state::snapshot(ctx).fast_path {
+        return Ok(Ok(sources.to_vec()));
+    }
+    let mut resolved = Vec::with_capacity(sources.len());
+    for source in sources {
+        let text = source.source_path.to_string_lossy().into_owned();
+        match perm_check_path(ctx, vaeljs_module_policy::permissions::FsVerb::Read, &text)? {
+            Ok(checked) => resolved.push(CreateSource {
+                source_path: checked,
+                archive_path: source.archive_path.clone(),
+            }),
+            Err(obj) => return Ok(Err(obj)),
+        }
+    }
+    Ok(Ok(resolved))
 }
 
 fn err_result<'js>(ctx: &Ctx<'js>, err: &ArchiveError) -> Result<Object<'js>> {
@@ -776,16 +871,22 @@ fn host_detect_format<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Valu
     let val = &args.0[0];
     let detected = if val.is_string() {
         let path_str = read_strict_string(&ctx, val, "input must be a string or Uint8Array")?;
-        if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
-            let _ = obj;
-            return Err(crate::native::throw_coded_error(
-                &ctx,
-                None,
-                "VAEL_PERMISSION_DENIED",
-                "Permission denied: fs:read",
-            ));
-        }
-        detect_format_from_path(Path::new(&path_str))
+        let resolved = match perm_check_path(
+            &ctx,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path_str,
+        )? {
+            Ok(resolved) => resolved,
+            Err(_obj) => {
+                return Err(crate::native::throw_coded_error(
+                    &ctx,
+                    None,
+                    "VAEL_PERMISSION_DENIED",
+                    "Permission denied: fs:read",
+                ));
+            }
+        };
+        detect_format_from_path(&resolved)
     } else {
         with_uint8_array_bytes(&ctx, val, "input must be a string or Uint8Array", |bytes| {
             Ok(detect_format_from_bytes(bytes))
@@ -945,7 +1046,7 @@ fn resolved_outcome_promise<'js>(ctx: &Ctx<'js>, outcome: Object<'js>) -> Result
 
 fn spawn_archive_op<'js, T: Send + 'static>(
     ctx: &Ctx<'js>,
-    work: impl FnOnce() -> std::result::Result<T, ArchiveError> + Send + 'static,
+    work: impl FnOnce() -> std::result::Result<T, ArchiveWorkerError> + Send + 'static,
     to_js: impl for<'a> FnOnce(&Ctx<'a>, T) -> Result<Object<'a>> + Send + 'static,
 ) -> Result<Value<'js>> {
     #[cfg(target_arch = "wasm32")]
@@ -995,7 +1096,10 @@ fn spawn_archive_op<'js, T: Send + 'static>(
                 Box::new(move |ctx| {
                     let obj = match res {
                         Ok(val) => to_js(ctx, val)?,
-                        Err(err) => err_result(ctx, &err)?,
+                        // Worker revocation denials keep their
+                        // `VAEL_PERMISSION_DENIED` code (P6-12).
+                        Err(ArchiveWorkerError::Permission(verb)) => err_permission(ctx, &verb)?,
+                        Err(ArchiveWorkerError::Archive(err)) => err_result(ctx, &err)?,
                     };
                     Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
                 }),
@@ -1042,18 +1146,32 @@ fn host_list_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'
             "listSync takes one or two arguments",
         ));
     }
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
-        return Ok(obj);
-    }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
+    let resolved =
+        match perm_check_path(&ctx, vaeljs_module_policy::permissions::FsVerb::Read, &path)? {
+            Ok(resolved) => resolved,
+            Err(obj) => return Ok(obj),
+        };
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(1))? {
         Ok(v) => v,
         Err(err) => return err_result(&ctx, &err),
     };
-
-    match list_file(Path::new(&path), format, &limits) {
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        return match list_file(&resolved, format, &limits) {
+            Ok(entries) => list_entries_to_js(&ctx, entries),
+            Err(err) => err_result(&ctx, &err),
+        };
+    }
+    let snap = crate::perm_state::snapshot(&ctx);
+    match list_file_checked(
+        &resolved,
+        format,
+        &limits,
+        &mut snap_checked_authorize(&snap),
+    ) {
         Ok(entries) => list_entries_to_js(&ctx, entries),
-        Err(err) => err_result(&ctx, &err),
+        Err(CheckedArchiveError::Denied(verb)) => err_permission(&ctx, &verb),
+        Err(CheckedArchiveError::Archive(err)) => err_result(&ctx, &err),
     }
 }
 
@@ -1064,10 +1182,12 @@ fn host_list<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             "list takes one or two arguments",
         ));
     }
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
-        return resolved_outcome_promise(&ctx, obj);
-    }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
+    let resolved =
+        match perm_check_path(&ctx, vaeljs_module_policy::permissions::FsVerb::Read, &path)? {
+            Ok(resolved) => resolved,
+            Err(obj) => return resolved_outcome_promise(&ctx, obj),
+        };
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(1))? {
         Ok(v) => v,
         Err(err) => {
@@ -1075,9 +1195,22 @@ fn host_list<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             return resolved_outcome_promise(&ctx, obj);
         }
     };
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_archive_op(
         &ctx,
-        move || list_file(Path::new(&path), format, &limits),
+        move || {
+            if worker_snap.fast_path {
+                list_file(&resolved, format, &limits).map_err(ArchiveWorkerError::from)
+            } else {
+                list_file_checked(
+                    &resolved,
+                    format,
+                    &limits,
+                    &mut snap_checked_authorize(&worker_snap),
+                )
+                .map_err(ArchiveWorkerError::from)
+            }
+        },
         list_entries_to_js,
     )
 }
@@ -1090,21 +1223,36 @@ fn host_read_entry_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
         ));
     }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
-        return Ok(obj);
-    }
+    let resolved =
+        match perm_check_path(&ctx, vaeljs_module_policy::permissions::FsVerb::Read, &path)? {
+            Ok(resolved) => resolved,
+            Err(obj) => return Ok(obj),
+        };
     let entry_path = read_strict_string(&ctx, &args.0[1], "entryPath must be a string")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(2))? {
         Ok(v) => v,
         Err(err) => return err_result(&ctx, &err),
     };
-
-    match read_entry_file(Path::new(&path), &entry_path, format, &limits) {
+    let snap = crate::perm_state::snapshot(&ctx);
+    let entry_res = if snap.fast_path {
+        read_entry_file(&resolved, &entry_path, format, &limits)
+            .map_err(CheckedArchiveError::Archive)
+    } else {
+        read_entry_file_checked(
+            &resolved,
+            &entry_path,
+            format,
+            &limits,
+            &mut snap_checked_authorize(&snap),
+        )
+    };
+    match entry_res {
         Ok(bytes) => {
             let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
             ok_result(&ctx, ta)
         }
-        Err(err) => err_result(&ctx, &err),
+        Err(CheckedArchiveError::Denied(verb)) => err_permission(&ctx, &verb),
+        Err(CheckedArchiveError::Archive(err)) => err_result(&ctx, &err),
     }
 }
 
@@ -1116,9 +1264,11 @@ fn host_read_entry<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         ));
     }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
-        return resolved_outcome_promise(&ctx, obj);
-    }
+    let resolved =
+        match perm_check_path(&ctx, vaeljs_module_policy::permissions::FsVerb::Read, &path)? {
+            Ok(resolved) => resolved,
+            Err(obj) => return resolved_outcome_promise(&ctx, obj),
+        };
     let entry_path = read_strict_string(&ctx, &args.0[1], "entryPath must be a string")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(2))? {
         Ok(v) => v,
@@ -1127,9 +1277,24 @@ fn host_read_entry<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
             return resolved_outcome_promise(&ctx, obj);
         }
     };
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_archive_op(
         &ctx,
-        move || read_entry_file(Path::new(&path), &entry_path, format, &limits),
+        move || {
+            if worker_snap.fast_path {
+                read_entry_file(&resolved, &entry_path, format, &limits)
+                    .map_err(ArchiveWorkerError::from)
+            } else {
+                read_entry_file_checked(
+                    &resolved,
+                    &entry_path,
+                    format,
+                    &limits,
+                    &mut snap_checked_authorize(&worker_snap),
+                )
+                .map_err(ArchiveWorkerError::from)
+            }
+        },
         |ctx, bytes| {
             let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
             ok_result(ctx, ta)
@@ -1151,15 +1316,54 @@ fn host_extract_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
         Err(err) => return err_result(&ctx, &err),
     };
 
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
-        return Ok(obj);
+    let resolved_archive = match perm_check_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &archive_path,
+    )? {
+        Ok(resolved) => resolved,
+        Err(obj) => return Ok(obj),
+    };
+    let resolved_dest = match perm_check_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest_dir,
+    )? {
+        Ok(resolved) => resolved,
+        Err(obj) => return Ok(obj),
+    };
+    let snap = crate::perm_state::snapshot(&ctx);
+    if snap.fast_path {
+        if options.overwrite
+            && let Err(obj) = perm_check_path(
+                &ctx,
+                vaeljs_module_policy::permissions::FsVerb::Remove,
+                &dest_dir,
+            )?
+        {
+            return Ok(obj);
+        }
+        return match extract_file(&resolved_archive, &resolved_dest, &options) {
+            Ok(res) => {
+                let js_res = extract_result_to_js(&ctx, res)?;
+                ok_result(&ctx, js_res)
+            }
+            Err(err) => err_result(&ctx, &err),
+        };
     }
-    match extract_file(Path::new(&archive_path), Path::new(&dest_dir), &options) {
+    // Checked mode: single authorized snapshot + pinned writes.
+    match extract_file_checked(
+        &resolved_archive,
+        &resolved_dest,
+        &options,
+        &mut snap_checked_authorize(&snap),
+    ) {
         Ok(res) => {
             let js_res = extract_result_to_js(&ctx, res)?;
             ok_result(&ctx, js_res)
         }
-        Err(err) => err_result(&ctx, &err),
+        Err(CheckedArchiveError::Denied(verb)) => err_permission(&ctx, &verb),
+        Err(CheckedArchiveError::Archive(err)) => err_result(&ctx, &err),
     }
 }
 
@@ -1179,12 +1383,53 @@ fn host_extract<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
             return resolved_outcome_promise(&ctx, obj);
         }
     };
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
+    let resolved_archive = match perm_check_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &archive_path,
+    )? {
+        Ok(resolved) => resolved,
+        Err(obj) => return resolved_outcome_promise(&ctx, obj),
+    };
+    let resolved_dest = match perm_check_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest_dir,
+    )? {
+        Ok(resolved) => resolved,
+        Err(obj) => return resolved_outcome_promise(&ctx, obj),
+    };
+    let main_snap = crate::perm_state::snapshot(&ctx);
+    if main_snap.fast_path
+        && options.overwrite
+        && let Err(obj) = perm_check_path(
+            &ctx,
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest_dir,
+        )?
+    {
         return resolved_outcome_promise(&ctx, obj);
     }
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_archive_op(
         &ctx,
-        move || extract_file(Path::new(&archive_path), Path::new(&dest_dir), &options),
+        move || {
+            if worker_snap.fast_path {
+                extract_file(&resolved_archive, &resolved_dest, &options)
+                    .map_err(ArchiveWorkerError::from)
+            } else {
+                // Live-engine re-authorization on the worker
+                // thread bound to the single checked snapshot;
+                // denials keep `VAEL_PERMISSION_DENIED` (P6-12).
+                extract_file_checked(
+                    &resolved_archive,
+                    &resolved_dest,
+                    &options,
+                    &mut snap_checked_authorize(&worker_snap),
+                )
+                .map_err(ArchiveWorkerError::from)
+            }
+        },
         |ctx, res| {
             let js_res = extract_result_to_js(ctx, res)?;
             ok_result(ctx, js_res)
@@ -1350,16 +1595,53 @@ fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         Ok(v) => v,
         Err(err) => return err_result(&ctx, &err),
     };
-
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
-        return Ok(obj);
+    if opts.follow_symlinks && !crate::perm_state::snapshot(&ctx).fast_path {
+        return err_permission(&ctx, "fs:read");
     }
-    match create_file(Path::new(&dest_path), &sources, &opts) {
+
+    let resolved_dest = match perm_check_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest_path,
+    )? {
+        Ok(resolved) => resolved,
+        Err(obj) => return Ok(obj),
+    };
+    let snap = crate::perm_state::snapshot(&ctx);
+    if snap.fast_path {
+        if (opts.overwrite || resolved_dest.symlink_metadata().is_ok())
+            && let Err(obj) = perm_check_path(
+                &ctx,
+                vaeljs_module_policy::permissions::FsVerb::Remove,
+                &dest_path,
+            )?
+        {
+            return Ok(obj);
+        }
+        return match create_file(&resolved_dest, &sources, &opts) {
+            Ok(res) => {
+                let js_res = create_result_to_js(&ctx, &dest_path, res)?;
+                ok_result(&ctx, js_res)
+            }
+            Err(err) => err_result(&ctx, &err),
+        };
+    }
+    let sources = match resolve_create_sources_top(&ctx, &sources)? {
+        Ok(resolved) => resolved,
+        Err(obj) => return Ok(obj),
+    };
+    match create_file_checked(
+        &resolved_dest,
+        &sources,
+        &opts,
+        &mut snap_checked_authorize(&snap),
+    ) {
         Ok(res) => {
             let js_res = create_result_to_js(&ctx, &dest_path, res)?;
             ok_result(&ctx, js_res)
         }
-        Err(err) => err_result(&ctx, &err),
+        Err(CheckedArchiveError::Denied(verb)) => err_permission(&ctx, &verb),
+        Err(CheckedArchiveError::Archive(err)) => err_result(&ctx, &err),
     }
 }
 
@@ -1371,13 +1653,56 @@ fn host_create<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
             return resolved_outcome_promise(&ctx, obj);
         }
     };
-    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
+    if opts.follow_symlinks && !crate::perm_state::snapshot(&ctx).fast_path {
+        let obj = err_permission(&ctx, "fs:read")?;
         return resolved_outcome_promise(&ctx, obj);
     }
-    let dest_for_worker = dest_path.clone();
+    let resolved_dest = match perm_check_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest_path,
+    )? {
+        Ok(resolved) => resolved,
+        Err(obj) => return resolved_outcome_promise(&ctx, obj),
+    };
+    let main_snap = crate::perm_state::snapshot(&ctx);
+    if main_snap.fast_path
+        && (opts.overwrite || resolved_dest.symlink_metadata().is_ok())
+        && let Err(obj) = perm_check_path(
+            &ctx,
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest_path,
+        )?
+    {
+        return resolved_outcome_promise(&ctx, obj);
+    }
+    let sources = match resolve_create_sources_top(&ctx, &sources)? {
+        Ok(resolved) => resolved,
+        Err(obj) => return resolved_outcome_promise(&ctx, obj),
+    };
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_archive_op(
         &ctx,
-        move || create_file(Path::new(&dest_for_worker), &sources, &opts),
+        move || {
+            // Live-engine re-authorization on the worker thread
+            // (P6-07/P6-12): the checked backend authorizes dest,
+            // staging parent, and every source at read time;
+            // denials keep `VAEL_PERMISSION_DENIED`.
+            if worker_snap.fast_path {
+                create_file(&resolved_dest, &sources, &opts).map_err(ArchiveWorkerError::from)
+            } else {
+                if opts.follow_symlinks {
+                    return Err(ArchiveWorkerError::Permission("fs:read".to_owned()));
+                }
+                create_file_checked(
+                    &resolved_dest,
+                    &sources,
+                    &opts,
+                    &mut snap_checked_authorize(&worker_snap),
+                )
+                .map_err(ArchiveWorkerError::from)
+            }
+        },
         move |ctx, res| {
             let js_res = create_result_to_js(ctx, &dest_path, res)?;
             ok_result(ctx, js_res)

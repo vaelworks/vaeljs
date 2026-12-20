@@ -128,6 +128,12 @@ pub struct ConfigRuntime {
     pub env: Option<Vec<(String, String)>>,
     /// Virtual filesystem contents (`/normalized/path` -> bytes), when active.
     pub files: Option<Arc<BTreeMap<String, Vec<u8>>>>,
+    /// Checked (permission-gated) host mode: local config/key files
+    /// are read through the identity-bound no-follow checked reader
+    /// instead of pathname opens (P6-07). Set by engine bindings
+    /// whenever the permission fast path is not sealed; the
+    /// process (unrestricted) runtime leaves this `false`.
+    pub checked_host_files: bool,
 }
 
 impl ConfigRuntime {
@@ -142,6 +148,7 @@ impl ConfigRuntime {
         Self {
             env: Some(env),
             files: None,
+            checked_host_files: false,
         }
     }
     /// A runtime with a virtual filesystem. The environment is isolated
@@ -152,6 +159,7 @@ impl ConfigRuntime {
         Self {
             env: Some(Vec::new()),
             files: Some(Arc::new(files)),
+            checked_host_files: false,
         }
     }
 }
@@ -970,6 +978,7 @@ pub fn load_from_json_with_runtime(
         isolated_runtime = ConfigRuntime {
             env: Some(Vec::new()),
             files: runtime.files.clone(),
+            checked_host_files: runtime.checked_host_files,
         };
         &isolated_runtime
     } else {
@@ -1199,6 +1208,37 @@ fn read_bytes_limited(
         }
         return Ok(Some(bytes.clone()));
     }
+    if runtime.checked_host_files {
+        // Checked mode (P6-07): identity-bound no-follow read, never
+        // a pathname reopen that a swapped symlink could redirect.
+        #[cfg(all(unix, feature = "fs"))]
+        {
+            return match crate::fs::read_file_checked_nofollow(
+                path,
+                crate::fs::ReadOptions {
+                    max_bytes: Some(cap as u64),
+                },
+            ) {
+                Ok(bytes) => {
+                    if bytes.len() > cap {
+                        Err(SourceError::invalid())
+                    } else {
+                        Ok(Some(bytes))
+                    }
+                }
+                Err(e) if optional && e.code() == crate::fs::FsErrorCode::NotFound => Ok(None),
+                Err(e) if e.code() == crate::fs::FsErrorCode::TooLarge => {
+                    Err(SourceError::invalid())
+                }
+                Err(_) => Err(SourceError::unavailable()),
+            };
+        }
+        #[cfg(not(all(unix, feature = "fs")))]
+        {
+            let _ = optional;
+            return Err(SourceError::unavailable());
+        }
+    }
     let path_buf = PathBuf::from(path);
     match std::fs::metadata(&path_buf) {
         Ok(meta) if meta.file_type().is_file() => {
@@ -1249,6 +1289,32 @@ fn read_key_file_zeroizing(
         let mut bytes = zeroize::Zeroizing::new(vec![0u8; raw.len()]);
         bytes.copy_from_slice(raw);
         return Ok(bytes);
+    }
+    if runtime.checked_host_files {
+        // Checked mode (P6-07): identity-bound no-follow read.
+        #[cfg(all(unix, feature = "fs"))]
+        {
+            return match crate::fs::read_file_checked_nofollow(
+                path,
+                crate::fs::ReadOptions {
+                    max_bytes: Some(cap as u64),
+                },
+            ) {
+                Ok(raw) => {
+                    let mut bytes = zeroize::Zeroizing::new(vec![0u8; raw.len()]);
+                    bytes.copy_from_slice(&raw);
+                    Ok(bytes)
+                }
+                Err(e) if e.code() == crate::fs::FsErrorCode::TooLarge => {
+                    Err(SourceError::invalid())
+                }
+                Err(_) => Err(SourceError::unavailable()),
+            };
+        }
+        #[cfg(not(all(unix, feature = "fs")))]
+        {
+            return Err(SourceError::unavailable());
+        }
     }
     let path_buf = PathBuf::from(path);
     let meta = std::fs::metadata(&path_buf).map_err(|_| SourceError::unavailable())?;

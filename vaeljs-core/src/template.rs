@@ -52,11 +52,366 @@ fn reserve_template_slot(state: &mut OpState) -> Result<TemplateSlot, BindingErr
     Ok(TemplateSlot(slots))
 }
 
+/// Scans a template source for `env`/`expandenv` helper uses and
+/// returns every env name they would read: the string argument of a
+/// direct call (`{{ env "KEY" }}`, `{{ expandenv "$KEY" }}`), the
+/// `$NAME`/`${NAME}` references inside an `expandenv` argument, and
+/// the piped form (`{{ "KEY" | env }}`). The second return value is
+/// `true` when an executable `env`/`expandenv` invocation carries a
+/// dynamic (non-literal) argument that cannot be statically
+/// attributed to a literal key name (`{{ env .key }}`,
+/// `{{ env $var }}`, `{{ .field | env }}`) — checked renders must
+/// fail closed for those instead of silently returning `""`
+/// (Rev #6). Only executable template actions (`{{ ... }}`) are
+/// scanned — literal text and `{{/* ... */}}` comments never count
+/// as env accesses — in a single linear pass.
+fn template_env_scan(source: &str) -> (Vec<String>, bool) {
+    fn parse_literal(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+        let quote = *bytes.get(start)?;
+        if quote == b'`' {
+            let rest = &bytes[start + 1..];
+            let end = rest.iter().position(|b| *b == b'`')?;
+            let text = String::from_utf8_lossy(&rest[..end]).into_owned();
+            return Some((text, start + 1 + end + 1));
+        }
+        if quote != b'"' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => return Some((out, i + 1)),
+                b'\\' => {
+                    let next = *bytes.get(i + 1)?;
+                    match next {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        other => out.push(other as char),
+                    }
+                    i += 2;
+                }
+                byte => {
+                    let ch_len = utf8_len(byte);
+                    let end = (i + ch_len).min(bytes.len());
+                    out.push_str(&String::from_utf8_lossy(&bytes[i..end]));
+                    i = end;
+                }
+            }
+        }
+        None
+    }
+    fn utf8_len(first: u8) -> usize {
+        if first < 0x80 {
+            1
+        } else if first >= 0xF0 {
+            4
+        } else if first >= 0xE0 {
+            3
+        } else {
+            2
+        }
+    }
+    fn collect_expand_refs(text: &str, keys: &mut Vec<String>) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'$' {
+                i += 1;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'{') {
+                let Some(close) = text[i + 2..].find('}') else {
+                    return;
+                };
+                let name = &text[i + 2..i + 2 + close];
+                if !name.is_empty() {
+                    keys.push(name.to_owned());
+                }
+                i += 2 + close + 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 1 {
+                keys.push(text[i + 1..j].to_owned());
+            }
+            i = if j == i + 1 { i + 1 } else { j };
+        }
+    }
+    fn is_ident_start(byte: u8) -> bool {
+        byte.is_ascii_alphabetic() || byte == b'_'
+    }
+    fn is_ident_char(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+    fn push_key(word: &str, literal: String, keys: &mut Vec<String>) {
+        if word == "env" {
+            if !literal.is_empty() {
+                keys.push(literal);
+            }
+        } else {
+            collect_expand_refs(&literal, keys);
+        }
+    }
+
+    let bytes = source.as_bytes();
+    let mut keys: Vec<String> = Vec::new();
+    let mut dynamic = false;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] != b'{' || bytes[i + 1] != b'{' {
+            i += 1;
+            continue;
+        }
+        // Action start, skipping an optional trim marker and space.
+        let mut j = i + 2;
+        if j < bytes.len() && bytes[j] == b'-' {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // Comment action `{{/* ... */}}` (trim markers tolerated).
+        if j + 1 < bytes.len() && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+            let mut k = j + 2;
+            let mut after = None;
+            while k + 1 < bytes.len() {
+                if bytes[k] == b'*' && bytes[k + 1] == b'/' {
+                    after = Some(k + 2);
+                    break;
+                }
+                k += 1;
+            }
+            let Some(mut after) = after else { break };
+            while after + 1 < bytes.len() && !(bytes[after] == b'}' && bytes[after + 1] == b'}') {
+                after += 1;
+            }
+            i = after + 2;
+            continue;
+        }
+        // Executable action: single linear token scan to `}}`.
+        // `candidate` is the last string literal seen with only
+        // whitespace/`|` since it ended (the piped form).
+        let mut candidate: Option<String> = None;
+        let mut k = j;
+        while k < bytes.len() {
+            if k + 1 < bytes.len() && bytes[k] == b'}' && bytes[k + 1] == b'}' {
+                k += 2;
+                break;
+            }
+            match bytes[k] {
+                b'"' | b'`' => {
+                    if let Some((literal, end)) = parse_literal(bytes, k) {
+                        candidate = Some(literal);
+                        k = end;
+                    } else {
+                        k += 1;
+                    }
+                }
+                byte if is_ident_start(byte) => {
+                    let start = k;
+                    while k < bytes.len() && is_ident_char(bytes[k]) {
+                        k += 1;
+                    }
+                    let word = &source[start..k];
+                    // Field access (`.env`) and variables (`$env`)
+                    // are not helper calls.
+                    let mut p = start;
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    let prev = if p > 0 { Some(bytes[p - 1]) } else { None };
+                    if matches!(prev, Some(b'.') | Some(b'$')) {
+                        candidate = None;
+                    } else if word == "env" || word == "expandenv" {
+                        let mut m = k;
+                        while m < bytes.len() && bytes[m].is_ascii_whitespace() {
+                            m += 1;
+                        }
+                        let mut attributed = false;
+                        if m < bytes.len()
+                            && (bytes[m] == b'"' || bytes[m] == b'`')
+                            && let Some((literal, end)) = parse_literal(bytes, m)
+                        {
+                            push_key(word, literal, &mut keys);
+                            k = end;
+                            attributed = true;
+                        }
+                        if !attributed && let Some(literal) = candidate.take() {
+                            push_key(word, literal, &mut keys);
+                            attributed = true;
+                        }
+                        if !attributed {
+                            // Dynamic argument: cannot be attributed
+                            // to a literal key name. Checked renders
+                            // fail closed on this (Rev #6).
+                            dynamic = true;
+                        }
+                        candidate = None;
+                    } else {
+                        candidate = None;
+                    }
+                }
+                b'|' => {
+                    k += 1;
+                }
+                byte if byte.is_ascii_whitespace() => {
+                    k += 1;
+                }
+                _ => {
+                    candidate = None;
+                    k += 1;
+                }
+            }
+        }
+        i = k;
+    }
+    (keys, dynamic)
+}
+
+/// Authorizes template `env`/`expandenv` uses against `env:read`
+/// (Phase 6) and installs the filtered snapshot on `options`.
+/// Fast-path and hermetic/no-Sprig renders keep the historical
+/// behavior (helpers unregistered). A denied referenced name fails
+/// the render before any helper runs; pure rendering is exempt.
+fn apply_template_env(
+    state: &OpState,
+    options: &mut TemplateOptions,
+    source: &str,
+) -> Result<(), BindingError> {
+    let perm = crate::perm_state::PermCheck::from_state(state);
+    if perm.fast || options.hermetic || !options.sprig {
+        return Ok(());
+    }
+    let (keys, dynamic) = template_env_scan(source);
+    if dynamic {
+        // `env`/`expandenv` with a non-literal argument cannot be
+        // attributed to an authorized key: fail closed (Rev #6).
+        return Err(BindingError::PermissionDenied);
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    // Reuse the shared authorizer so the runtime's actual env
+    // store (Worker vs Process) is used consistently (Rev #7).
+    let allowed = authorize_template_env_keys(state, &keys)?;
+    options.env = Some(std::sync::Arc::new(allowed));
+    Ok(())
+}
+
+/// Authorizes `keys` against `env:read` and returns the filtered
+/// candidate entries for exactly those keys. Used at compile/add time
+/// and re-run on every checked render so a post-compile revocation
+/// takes effect immediately (never a stale snapshot).
+fn authorize_template_env_keys(
+    state: &OpState,
+    keys: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, BindingError> {
+    let perm = crate::perm_state::PermCheck::from_state(state);
+    #[allow(unused_mut)]
+    let mut store = vaeljs_module_policy::permissions::EnvStore::Process;
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    ))]
+    {
+        if state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .is_some()
+        {
+            store = vaeljs_module_policy::permissions::EnvStore::Worker;
+        }
+    }
+    for key in keys {
+        let event = vaeljs_module_policy::permissions::PermissionEvent {
+            id: 0,
+            step: 0,
+            runtime_id: 0,
+            origin: "vael:template".to_owned(),
+            operation: "render".to_owned(),
+            mode: vaeljs_module_policy::permissions::Mode::Sync,
+            phase: vaeljs_module_policy::permissions::Phase::Request,
+            detail: vaeljs_module_policy::permissions::PermissionDetail::Env {
+                verb: vaeljs_module_policy::permissions::EnvVerb::Read,
+                key: key.clone(),
+                store,
+                purpose: vaeljs_module_policy::permissions::EnvPurpose::Direct,
+            },
+        };
+        perm.engine
+            .evaluate(&event)
+            .map_err(|_| BindingError::PermissionDenied)?;
+    }
+    let entries = template_env_entries(state);
+    Ok(entries
+        .into_iter()
+        .filter(|(key, _)| keys.iter().any(|k| k == key))
+        .collect())
+}
+
+/// Fresh authorized env snapshot for the union of `sources` (set
+/// renders re-authorize every tracked source on each render).
+fn fresh_template_env(
+    state: &OpState,
+    sources: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, BindingError> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut dynamic = false;
+    for source in sources {
+        let (source_keys, source_dynamic) = template_env_scan(source);
+        keys.extend(source_keys);
+        dynamic |= source_dynamic;
+    }
+    if dynamic {
+        return Err(BindingError::PermissionDenied);
+    }
+    if keys.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    authorize_template_env_keys(state, &keys)
+}
+
+/// The runtime's candidate env entries for template helpers: the
+/// worker store snapshot when installed, else the process entries
+/// (callers filter through `env:read` first).
+#[allow(unused_mut)]
+#[allow(clippy::needless_return, reason = "cfg-gated tail variants")]
+fn template_env_entries(state: &OpState) -> Vec<(String, String)> {
+    let _ = state;
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    ))]
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return store.entries_snapshot();
+    }
+    // The process-env fallback needs the std `env` module, which only
+    // the `vael-env` feature enables; a template-only build falls back
+    // to an empty candidate set in checked mode (never ambient env).
+    #[cfg(all(not(target_arch = "wasm32"), feature = "vael-env"))]
+    {
+        return vaeljs_std::env::process::to_object().into_iter().collect();
+    }
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "vael-env")))]
+    {
+        Vec::new()
+    }
+}
+
 #[derive(Debug)]
 enum BindingError {
     Type(&'static str, &'static str),
     Range(&'static str, &'static str),
     Template(TemplateError),
+    PermissionDenied,
 }
 
 impl From<TemplateError> for BindingError {
@@ -83,6 +438,7 @@ struct DisallowedPrototypes {
 
 struct CompiledTemplateResource {
     template: CompiledTemplate,
+    source: String,
     _slot: TemplateSlot,
 }
 
@@ -94,6 +450,7 @@ impl Resource for CompiledTemplateResource {
 
 struct TemplateSetResource {
     set: RefCell<TemplateSet>,
+    sources: RefCell<std::collections::BTreeMap<String, String>>,
     _slot: TemplateSlot,
 }
 
@@ -153,6 +510,11 @@ fn set_failure<'s>(
             set_string(scope, object, "name", "TemplateError");
             set_string(scope, object, "code", template_error_code(&err));
             set_string(scope, object, "message", &err.to_string());
+        }
+        BindingError::PermissionDenied => {
+            set_string(scope, object, "name", "Error");
+            set_string(scope, object, "code", "VAEL_PERMISSION_DENIED");
+            set_string(scope, object, "message", "Permission denied: env:read");
         }
     }
 }
@@ -958,7 +1320,8 @@ fn op_vael_template_render<'s, 'i>(
             "source must be a string",
             TemplateError::InvalidData,
         )?;
-        let options = parse_options(scope, options)?;
+        let mut options = parse_options(scope, options)?;
+        apply_template_env(state, &mut options, &source)?;
         let data = js_data_to_json(scope, state, data)?;
         let rendered = vaeljs_std::template::render(&source, &data, &options)?;
         v8_string(scope, &rendered)
@@ -981,7 +1344,8 @@ fn op_vael_template_compile<'s, 'i>(
             "source must be a string",
             TemplateError::InvalidData,
         )?;
-        let options = parse_options(scope, options)?;
+        let mut options = parse_options(scope, options)?;
+        apply_template_env(state, &mut options, &source)?;
         let slot = reserve_template_slot(state)?;
         let compiled = match CompiledTemplate::compile(&source, &options) {
             Ok(compiled) => compiled,
@@ -989,6 +1353,7 @@ fn op_vael_template_compile<'s, 'i>(
         };
         let rid = state.resource_table.add(CompiledTemplateResource {
             template: compiled,
+            source,
             _slot: slot,
         });
         Ok(v8::Integer::new_from_unsigned(scope, rid).into())
@@ -1013,7 +1378,19 @@ fn op_vael_template_compiled_render<'s, 'i>(
                 ))
             })?;
         let data = js_data_to_json(scope, state, data)?;
-        let rendered = resource.template.render(&data)?;
+        // Re-authorize and refresh the env snapshot on EVERY render
+        // in checked mode: recompile with a fresh authorized snapshot
+        // so a post-compile revocation denies instead of serving the
+        // stale pre-revocation snapshot.
+        let perm = crate::perm_state::PermCheck::from_state(state);
+        let rendered = if perm.fast {
+            resource.template.render(&data)?
+        } else {
+            let mut options = resource.template.options().clone();
+            options.env = None;
+            apply_template_env(state, &mut options, &resource.source)?;
+            CompiledTemplate::compile(&resource.source, &options)?.render(&data)?
+        };
         v8_string(scope, &rendered)
     })();
     outcome_value(scope, result)
@@ -1031,6 +1408,7 @@ fn op_vael_template_set_create<'s, 'i>(
         let set = TemplateSet::new(options);
         let rid = state.resource_table.add(TemplateSetResource {
             set: RefCell::new(set),
+            sources: RefCell::new(std::collections::BTreeMap::new()),
             _slot: slot,
         });
         Ok(v8::Integer::new_from_unsigned(scope, rid).into())
@@ -1069,7 +1447,20 @@ fn op_vael_template_set_add<'s, 'i>(
             "template source must be a string",
             TemplateError::InvalidData,
         )?;
+        {
+            let perm = crate::perm_state::PermCheck::from_state(state);
+            if !perm.fast {
+                let mut probe = resource.set.borrow().options().clone();
+                apply_template_env(state, &mut probe, &source)?;
+                if let Some(env) = probe.env.take() {
+                    let entries: std::collections::BTreeMap<String, String> =
+                        (*env).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    resource.set.borrow_mut().merge_env(entries);
+                }
+            }
+        }
         resource.set.borrow_mut().add(&name, &source)?;
+        resource.sources.borrow_mut().insert(name, source);
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -1100,6 +1491,28 @@ fn op_vael_template_set_render<'s, 'i>(
             TemplateError::InvalidName,
         )?;
         let data = js_data_to_json(scope, state, data)?;
+        // Re-authorize (and replace, never merge) the env snapshot on
+        // every checked render from the tracked sources.
+        {
+            let perm = crate::perm_state::PermCheck::from_state(state);
+            if !perm.fast {
+                // Hermetic / no-Sprig sets never consult env
+                // helpers: skip the fresh-env authorization
+                // entirely instead of denying their renders
+                // (Rev #6).
+                let (hermetic, sprig) = {
+                    let set_ref = resource.set.borrow();
+                    let opts = set_ref.options();
+                    (opts.hermetic, opts.sprig)
+                };
+                if !hermetic && sprig {
+                    let sources: Vec<String> =
+                        resource.sources.borrow().values().cloned().collect();
+                    let fresh = fresh_template_env(state, &sources)?;
+                    resource.set.borrow_mut().replace_env(fresh);
+                }
+            }
+        }
         let rendered = resource.set.borrow().render(&name, &data)?;
         v8_string(scope, &rendered)
     })();

@@ -8808,7 +8808,7 @@ fn only_explicit_ignores_env_and_manifest_permissions() {
     );
     let output = run_in_project(
         &project,
-        &["--only-explicit", "main.js"],
+        &["--only-explicit", "--allow-sys=stdout,stderr", "main.js"],
         &[
             ("APP_X", "xval"),
             ("APP_PRIVATE", "secretval"),
@@ -8852,7 +8852,7 @@ fn manifest_permissions_apply_without_cli_flags() {
     let project = permission_project();
     project.write(
         "vael.jsonc",
-        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\", \"write\"], \"target\": \"tree:./in\" }, { \"domain\": \"fs\", \"verbs\": [\"write\"], \"target\": \"tree:./out\" } ] } }\n",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\", \"write\"], \"target\": \"tree:./in\" }, { \"domain\": \"fs\", \"verbs\": [\"write\"], \"target\": \"tree:./out\" }, { \"domain\": \"sys\", \"verbs\": [\"stdout\", \"stderr\"] } ] } }\n",
     );
     let output = run_in_project(
         &project,
@@ -8918,7 +8918,7 @@ fn permission_env_var_scopes_run() {
             ("APP_PRIVATE", "secretval"),
             (
                 "VAELJS_PERMISSIONS",
-                "--allow-env=read@glob:APP_* --deny-env=read@key:APP_PRIVATE",
+                "--allow-env=read@glob:APP_* --deny-env=read@key:APP_PRIVATE --allow-sys=stdout,stderr",
             ),
         ],
     );
@@ -8984,11 +8984,11 @@ fn workspace_member_cannot_widen_root_permissions() {
     let project = permission_project();
     project.write(
         "vael.jsonc",
-        "{ \"name\": \"@scope/wsroot\", \"workspaces\": [\"packages/*\"], \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+        "{ \"name\": \"@scope/wsroot\", \"workspaces\": [\"packages/*\"], \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"sys\", \"verbs\": [\"stdout\", \"stderr\"] } ] } }\n",
     );
     project.write(
         "packages/a/vael.jsonc",
-        "{ \"name\": \"@scope/a\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" } ] } }\n",
+        "{ \"name\": \"@scope/a\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" }, { \"domain\": \"sys\", \"verbs\": [\"stdout\", \"stderr\"] } ] } }\n",
     );
     project.write("packages/a/in/a.txt", "hello\n");
     project.write("packages/a/secret/b.txt", "top\n");
@@ -9017,7 +9017,7 @@ fn only_explicit_ignores_malformed_manifest_permissions() {
     );
     let output = run_in_project(
         &project,
-        &["--only-explicit", "main.js"],
+        &["--only-explicit", "--allow-sys=stdout,stderr", "main.js"],
         &[("APP_X", "xval")],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));

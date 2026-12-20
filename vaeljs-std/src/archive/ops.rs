@@ -305,6 +305,7 @@ pub fn unpack_bytes(
                     path: entry.path.clone(),
                     kind: entry.kind,
                     size: entry.uncompressed_size,
+                    compressed_size: Some(entry.compressed_size),
                     data,
                     mode: entry.mode,
                     mtime: entry.mtime,
@@ -645,6 +646,657 @@ pub fn extract_file(
         dirs_created,
         bytes_written,
     })
+}
+
+/// Error type for the checked archive operations below: either a
+/// plain [`ArchiveError`] from the backend, or the caller's own
+/// denial value produced by its authorize callback (for example a
+/// denied permission verb name). Keeping the denial type separate
+/// lets engine bindings map it to their native
+/// `VAEL_PERMISSION_DENIED` shape instead of an archive I/O error.
+#[derive(Debug)]
+pub enum CheckedArchiveError<E> {
+    /// Backend archive failure.
+    Archive(ArchiveError),
+    /// The caller's authorize callback denied the operation.
+    Denied(E),
+}
+
+impl<E> From<ArchiveError> for CheckedArchiveError<E> {
+    fn from(err: ArchiveError) -> Self {
+        Self::Archive(err)
+    }
+}
+
+impl<E> CheckedArchiveError<E> {
+    /// Maps the denial payload, leaving archive errors untouched.
+    #[must_use]
+    pub fn map_denied<F: FnOnce(E) -> E2, E2>(self, f: F) -> CheckedArchiveError<E2> {
+        match self {
+            Self::Archive(err) => CheckedArchiveError::Archive(err),
+            Self::Denied(e) => CheckedArchiveError::Denied(f(e)),
+        }
+    }
+}
+
+/// Maps a checked-fs failure to the closest archive error without
+/// echoing host paths.
+fn checked_fs_to_archive(err: &crate::fs::FsError) -> ArchiveError {
+    use crate::fs::FsErrorCode;
+    match err.code() {
+        FsErrorCode::AlreadyExists => ArchiveError::AlreadyExists,
+        FsErrorCode::TooLarge => ArchiveError::LimitExceeded {
+            reason: "checked file size exceeds archive limits".to_owned(),
+        },
+        FsErrorCode::NotFound => ArchiveError::Io {
+            reason: "archive/input file not found".to_owned(),
+            source: None,
+        },
+        _ => ArchiveError::Io {
+            reason: "checked file access failed".to_owned(),
+            source: None,
+        },
+    }
+}
+
+/// Upper bound for the compressed archive bytes read into memory in
+/// checked mode: the uncompressed payload cap plus per-entry header
+/// slack, so a plain tar of at-limit payload still fits.
+fn checked_archive_byte_cap(limits: &ArchiveLimits) -> u64 {
+    limits
+        .max_total_bytes
+        .saturating_add((limits.max_entries as u64).saturating_mul(1024))
+        .saturating_add(1024 * 1024)
+}
+
+/// Reads an archive file exactly once through the no-follow checked
+/// reader and resolves its format from those bytes (falling back to
+/// the path extension), so downstream listing/extraction acts on
+/// the same snapshot that was authorized.
+fn read_archive_bytes_checked<E>(
+    path: &Path,
+    format: Option<ArchiveFormat>,
+    limits: &ArchiveLimits,
+) -> Result<(Vec<u8>, ArchiveFormat), CheckedArchiveError<E>> {
+    validate_host_path(path)?;
+    let bytes = crate::fs::read_file_checked_nofollow(
+        path,
+        crate::fs::ReadOptions {
+            max_bytes: Some(checked_archive_byte_cap(limits)),
+        },
+    )
+    .map_err(|e| CheckedArchiveError::Archive(checked_fs_to_archive(&e)))?;
+    let resolved = format
+        .or_else(|| detect_format_from_bytes(&bytes))
+        .or_else(|| detect_format_from_path(path))
+        .ok_or_else(|| ArchiveError::InvalidFormat {
+            reason: "unable to detect archive format from contents or path".to_owned(),
+        })?;
+    Ok((bytes, resolved))
+}
+
+/// Checked-mode [`list_file`]: authorizes `fs:read` on the archive
+/// (via `authorize`), reads the bytes once through the no-follow
+/// checked reader, and lists the validated in-memory entries.
+pub fn list_file_checked<E>(
+    path: &Path,
+    format: Option<ArchiveFormat>,
+    limits: &ArchiveLimits,
+    authorize: &mut dyn FnMut(&str, &Path) -> Result<(), E>,
+) -> Result<Vec<ArchiveEntryInfo>, CheckedArchiveError<E>> {
+    limits.validate()?;
+    authorize("fs:read", path).map_err(CheckedArchiveError::Denied)?;
+    let (bytes, resolved) = read_archive_bytes_checked::<E>(path, format, limits)?;
+    let entries = unpack_bytes(&bytes, Some(resolved), limits)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| ArchiveEntryInfo {
+            path: e.path,
+            kind: e.kind,
+            size: e.size,
+            compressed_size: e.compressed_size,
+            mode: e.mode,
+            mtime: e.mtime,
+        })
+        .collect())
+}
+
+/// Checked-mode [`read_entry_file`]: like [`list_file_checked`],
+/// but returns the named regular-file entry's bytes from the single
+/// authorized snapshot.
+pub fn read_entry_file_checked<E>(
+    path: &Path,
+    entry_path: &str,
+    format: Option<ArchiveFormat>,
+    limits: &ArchiveLimits,
+    authorize: &mut dyn FnMut(&str, &Path) -> Result<(), E>,
+) -> Result<Vec<u8>, CheckedArchiveError<E>> {
+    limits.validate()?;
+    let Some(target) = validate_and_normalize_archive_path(
+        entry_path,
+        false,
+        limits.max_path_len,
+        limits.max_depth,
+    )?
+    else {
+        return Err(ArchiveError::EntryNotFound.into());
+    };
+    authorize("fs:read", path).map_err(CheckedArchiveError::Denied)?;
+    let (bytes, resolved) = read_archive_bytes_checked::<E>(path, format, limits)?;
+    let entries = unpack_bytes(&bytes, Some(resolved), limits)?;
+    let mut found: Option<Vec<u8>> = None;
+    let mut is_dir_match = false;
+    for entry in entries {
+        if entry.path == target {
+            if entry.kind == ArchiveEntryKind::Directory {
+                is_dir_match = true;
+            } else if found.is_none() {
+                found = Some(entry.data);
+            }
+            if found.is_some() && !limits.allow_duplicate_entries {
+                break;
+            }
+        }
+    }
+    if is_dir_match && found.is_none() {
+        return Err(ArchiveError::UnsupportedEntryType {
+            reason: "requested archive entry is a directory, not a regular file".to_owned(),
+        }
+        .into());
+    }
+    found.ok_or_else(|| CheckedArchiveError::Archive(ArchiveError::EntryNotFound))
+}
+
+/// Checked-mode [`extract_file`]: reads the archive once through
+/// the no-follow checked reader, authorizes every effective
+/// (stripped) output path from that same in-memory entry list
+/// before writing anything, then writes through the pinned
+/// extraction backend. No pathname is ever reopened after its
+/// authorization, so there is no check-then-reopen TOCTOU window.
+pub fn extract_file_checked<E>(
+    archive_path: &Path,
+    dest_dir: &Path,
+    options: &ExtractOptions,
+    authorize: &mut dyn FnMut(&str, &Path) -> Result<(), E>,
+) -> Result<ExtractResult, CheckedArchiveError<E>> {
+    options.limits.validate()?;
+    authorize("fs:read", archive_path).map_err(CheckedArchiveError::Denied)?;
+    authorize("fs:write", dest_dir).map_err(CheckedArchiveError::Denied)?;
+    if options.overwrite {
+        authorize("fs:remove", dest_dir).map_err(CheckedArchiveError::Denied)?;
+    }
+    let (bytes, resolved) =
+        read_archive_bytes_checked::<E>(archive_path, options.format, &options.limits)?;
+    let entries = unpack_bytes(&bytes, Some(resolved), &options.limits)?;
+
+    // Authorize every effective output (each intermediate segment
+    // plus the leaf) from the in-memory snapshot *before* any
+    // write happens.
+    for entry in &entries {
+        let Some(rel_path) = apply_strip_components(&entry.path, options.strip_components) else {
+            continue;
+        };
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        if rel_path.starts_with('/') || segments.contains(&"..") {
+            continue;
+        }
+        let mut joined = dest_dir.to_path_buf();
+        for segment in &segments {
+            if !segment.is_empty() && *segment != "." {
+                joined.push(segment);
+                authorize("fs:write", &joined).map_err(CheckedArchiveError::Denied)?;
+                if options.overwrite {
+                    authorize("fs:remove", &joined).map_err(CheckedArchiveError::Denied)?;
+                }
+            }
+        }
+    }
+
+    let meta_budget = MetaBudget::new();
+    let mut pins = ExtractPins::open(dest_dir, &meta_budget)?;
+    let mut seen_stripped = BTreeSet::new();
+    let mut entries_extracted: usize = 0;
+    let mut files_extracted: usize = 0;
+    let mut dirs_created: usize = 0;
+    let mut bytes_written: u64 = 0;
+    let mut dir_meta: Vec<(usize, Option<u32>, Option<u64>)> = Vec::new();
+    let total = pins.total_bytes();
+
+    for entry in &entries {
+        let Some(rel_path) = apply_strip_components(&entry.path, options.strip_components) else {
+            continue;
+        };
+        if !options.limits.allow_duplicate_entries {
+            let key = duplicate_key(&rel_path);
+            let key_len = key.len();
+            if !seen_stripped.insert(key) {
+                return Err(ArchiveError::DuplicateEntry.into());
+            }
+            meta_budget.charge(key_len, &options.limits, Some(&total))?;
+        }
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        match entry.kind {
+            ArchiveEntryKind::Directory => {
+                let dir_id =
+                    pins.ensure_dir(&segments, &options.limits, entries_extracted + 1, true)?;
+                dir_meta.push((dir_id, entry.mode, entry.mtime));
+                entries_extracted += 1;
+                dirs_created += 1;
+            }
+            ArchiveEntryKind::File => {
+                let (dir_segs, file_name) = (
+                    &segments[..segments.len() - 1],
+                    segments[segments.len() - 1],
+                );
+                let parent_dir =
+                    pins.ensure_dir(dir_segs, &options.limits, entries_extracted + 1, false)?;
+                let (mut guard, mut out_file) = pins.create_temp(parent_dir)?;
+                let written = entry.data.len() as u64;
+                out_file.write_all(&entry.data).map_err(map_io_error)?;
+                out_file.flush().map_err(map_io_error)?;
+                out_file.sync_all().map_err(map_io_error)?;
+                apply_extract_file_metadata(&out_file, entry.mode, entry.mtime)?;
+                pins.publish(&mut guard, parent_dir, file_name, options.overwrite)?;
+                entries_extracted += 1;
+                files_extracted += 1;
+                bytes_written = bytes_written.saturating_add(written);
+            }
+        }
+    }
+    for (dir_id, mode, mtime) in dir_meta.iter().rev() {
+        pins.apply_dir(*dir_id, *mode, *mtime)?;
+    }
+
+    Ok(ExtractResult {
+        format: resolved,
+        entries_extracted,
+        files_extracted,
+        dirs_created,
+        bytes_written,
+    })
+}
+
+/// Checked-mode [`create_file`]: walks the sources authorizing
+/// each path immediately before its checked read (`fs:read` per
+/// file, `fs:list` per directory, `symlink_metadata` probes — never
+/// following symlinks), packs the in-memory entries, authorizes
+/// the destination *and its parent* (the sibling staging temp
+/// lives there) for `fs:write` (plus `fs:remove` when overwriting
+/// an existing destination), and publishes through the checked
+/// atomic writer. Authorization is bound to the bytes packed and
+/// written: no pathname is reopened after its check.
+pub fn create_file_checked<E>(
+    dest_path: &Path,
+    sources: &[CreateSource],
+    options: &CreateOptions,
+    authorize: &mut dyn FnMut(&str, &Path) -> Result<(), E>,
+) -> Result<CreateResult, CheckedArchiveError<E>> {
+    options.limits.validate()?;
+    validate_host_path(dest_path)?;
+    if dest_path.file_name().is_none() {
+        return Err(ArchiveError::UnsafePath {
+            reason: "archive destination path has no file name".to_owned(),
+        }
+        .into());
+    }
+    let resolved = options
+        .format
+        .or_else(|| detect_format_from_path(dest_path))
+        .ok_or_else(|| ArchiveError::InvalidFormat {
+            reason: "unable to infer archive format from destination path".to_owned(),
+        })?;
+    validate_compression_level(resolved, options.level)?;
+
+    authorize("fs:write", dest_path).map_err(CheckedArchiveError::Denied)?;
+    // The atomic writer stages a sibling temp file in the
+    // destination's parent: that parent needs its own `fs:write`
+    // grant (Rev #4) — a grant on the destination file alone does
+    // not cover the staging write.
+    let parent = match dest_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    authorize("fs:write", &parent).map_err(CheckedArchiveError::Denied)?;
+    let dest_exists = fs::symlink_metadata(dest_path).is_ok();
+    if options.overwrite || dest_exists {
+        authorize("fs:remove", dest_path).map_err(CheckedArchiveError::Denied)?;
+    }
+    if dest_exists
+        && let Ok(meta) = fs::symlink_metadata(dest_path)
+        && (is_symlink_or_reparse(&meta) || meta.is_dir())
+    {
+        return Err(ArchiveError::UnsafePath {
+            reason: "refusing to overwrite directory or symbolic link at archive destination"
+                .to_owned(),
+        }
+        .into());
+    }
+    if !options.overwrite && dest_exists {
+        return Err(ArchiveError::AlreadyExists.into());
+    }
+
+    let mut entries: Vec<PackEntry> = Vec::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut total_payload: u64 = 0;
+    for source in sources {
+        collect_checked_source(
+            source,
+            options,
+            authorize,
+            &mut entries,
+            &mut seen_paths,
+            &mut visited_dirs,
+            &mut total_payload,
+        )?;
+    }
+
+    let files_written = entries
+        .iter()
+        .filter(|e| e.kind == ArchiveEntryKind::File)
+        .count();
+    let dirs_created = entries
+        .iter()
+        .filter(|e| e.kind == ArchiveEntryKind::Directory)
+        .count();
+    let entries_written = entries.len();
+    let packed = pack_bytes_with_limits(&entries, resolved, options.level, &options.limits)?;
+
+    crate::fs::write_file_atomic_checked_nofollow(
+        dest_path,
+        &packed,
+        crate::fs::AtomicFileOptions {
+            sync: false,
+            overwrite: options.overwrite,
+            mode: None,
+        },
+    )
+    .map_err(|e| CheckedArchiveError::Archive(checked_fs_to_archive(&e)))?;
+
+    Ok(CreateResult {
+        format: resolved,
+        entries_written,
+        files_written,
+        dirs_created,
+        bytes_written: packed.len() as u64,
+    })
+}
+
+/// Recursive checked source collection for [`create_file_checked`]:
+/// mirrors `collect_source_tree` semantics (archive-path mapping,
+/// sorted children, cycle detection, symlink skipping) but reads
+/// each file through the no-follow checked reader right after
+/// authorizing it.
+#[allow(clippy::too_many_arguments)]
+fn collect_checked_source<E>(
+    source: &CreateSource,
+    options: &CreateOptions,
+    authorize: &mut dyn FnMut(&str, &Path) -> Result<(), E>,
+    entries: &mut Vec<PackEntry>,
+    seen_paths: &mut BTreeSet<String>,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    total_payload: &mut u64,
+) -> Result<(), CheckedArchiveError<E>> {
+    validate_host_path(&source.source_path)?;
+    authorize("fs:read", &source.source_path).map_err(CheckedArchiveError::Denied)?;
+    let meta = fs::symlink_metadata(&source.source_path).map_err(map_io_error)?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(ArchiveError::UnsafePath {
+            reason: "source path is a symbolic link and follow_symlinks is false".to_owned(),
+        }
+        .into());
+    }
+
+    let base_prefix = match &source.archive_path {
+        Some(custom) => {
+            if meta.is_dir()
+                && custom.ends_with('/')
+                && !custom.starts_with('/')
+                && !custom.starts_with('\\')
+            {
+                let trimmed = custom.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    return Err(ArchiveError::UnsafePath {
+                        reason: "archive directory prefix must not be empty".to_owned(),
+                    }
+                    .into());
+                }
+                trimmed.to_owned()
+            } else {
+                custom.clone()
+            }
+        }
+        None => match source.source_path.file_name().and_then(|s| s.to_str()) {
+            Some(name) => name.to_owned(),
+            None => {
+                if meta.is_dir() {
+                    String::new()
+                } else {
+                    return Err(ArchiveError::UnsafePath {
+                        reason: "source file has no valid UTF-8 file name".to_owned(),
+                    }
+                    .into());
+                }
+            }
+        },
+    };
+
+    if meta.is_file() {
+        record_checked_file(
+            &source.source_path,
+            &base_prefix,
+            &meta,
+            options,
+            entries,
+            seen_paths,
+            total_payload,
+        )?;
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Err(ArchiveError::UnsupportedEntryType {
+            reason: "source path is neither a regular file nor a directory".to_owned(),
+        }
+        .into());
+    }
+    walk_checked_dir(
+        &source.source_path,
+        &base_prefix,
+        &meta,
+        options,
+        authorize,
+        entries,
+        seen_paths,
+        visited_dirs,
+        total_payload,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_checked_dir<E>(
+    dir_path: &Path,
+    archive_prefix: &str,
+    dir_meta: &fs::Metadata,
+    options: &CreateOptions,
+    authorize: &mut dyn FnMut(&str, &Path) -> Result<(), E>,
+    entries: &mut Vec<PackEntry>,
+    seen_paths: &mut BTreeSet<String>,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    total_payload: &mut u64,
+) -> Result<(), CheckedArchiveError<E>> {
+    let canon_dir = fs::canonicalize(dir_path).map_err(map_io_error)?;
+    if !visited_dirs.insert(canon_dir.clone()) {
+        return Err(ArchiveError::UnsafePath {
+            reason: "directory cycle detected while walking archive sources".to_owned(),
+        }
+        .into());
+    }
+    let result = (|| -> Result<(), CheckedArchiveError<E>> {
+        authorize("fs:list", dir_path).map_err(CheckedArchiveError::Denied)?;
+        if !archive_prefix.is_empty()
+            && let Some(norm_dir) = validate_and_normalize_archive_path(
+                archive_prefix,
+                true,
+                options.limits.max_path_len,
+                options.limits.max_depth,
+            )?
+        {
+            if entries.len() >= options.limits.max_entries {
+                return Err(ArchiveError::LimitExceeded {
+                    reason: format!(
+                        "source entry count exceeds max_entries limit of {}",
+                        options.limits.max_entries
+                    ),
+                }
+                .into());
+            }
+            if !options.limits.allow_duplicate_entries
+                && !seen_paths.insert(duplicate_key(&norm_dir))
+            {
+                return Err(ArchiveError::DuplicateEntry.into());
+            }
+            entries.push(PackEntry {
+                path: norm_dir,
+                kind: ArchiveEntryKind::Directory,
+                data: Vec::new(),
+                mode: extract_unix_mode(dir_meta),
+                mtime: extract_mtime_secs(dir_meta),
+            });
+        }
+
+        let mut children = crate::fs::read_dir_checked_nofollow(dir_path)
+            .map_err(|e| CheckedArchiveError::Archive(checked_fs_to_archive(&e)))?;
+        children.sort_by(|a, b| a.name.cmp(&b.name));
+        if children.len() > options.limits.max_entries {
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "inspected directory children exceed max_entries limit of {}",
+                    options.limits.max_entries
+                ),
+            }
+            .into());
+        }
+        for child in children {
+            let child_path = dir_path.join(&child.name);
+            authorize("fs:read", &child_path).map_err(CheckedArchiveError::Denied)?;
+            let child_meta = fs::symlink_metadata(&child_path).map_err(map_io_error)?;
+            if is_symlink_or_reparse(&child_meta) || child.is_symlink {
+                // Backend semantics with `follow_symlinks == false`:
+                // symlink children are skipped, never followed.
+                continue;
+            }
+            let child_archive_path = if archive_prefix.is_empty() {
+                child.name
+            } else {
+                format!("{archive_prefix}/{}", child.name)
+            };
+            if child_meta.is_dir() {
+                walk_checked_dir(
+                    &child_path,
+                    &child_archive_path,
+                    &child_meta,
+                    options,
+                    authorize,
+                    entries,
+                    seen_paths,
+                    visited_dirs,
+                    total_payload,
+                )?;
+            } else if child_meta.is_file() {
+                record_checked_file(
+                    &child_path,
+                    &child_archive_path,
+                    &child_meta,
+                    options,
+                    entries,
+                    seen_paths,
+                    total_payload,
+                )?;
+            } else {
+                return Err(ArchiveError::UnsupportedEntryType {
+                    reason: "encountered unsupported special file while walking directory"
+                        .to_owned(),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    })();
+    visited_dirs.remove(&canon_dir);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_checked_file<E>(
+    host_path: &Path,
+    raw_archive_path: &str,
+    meta: &fs::Metadata,
+    options: &CreateOptions,
+    entries: &mut Vec<PackEntry>,
+    seen_paths: &mut BTreeSet<String>,
+    total_payload: &mut u64,
+) -> Result<(), CheckedArchiveError<E>> {
+    let Some(norm_path) = validate_and_normalize_archive_path(
+        raw_archive_path,
+        false,
+        options.limits.max_path_len,
+        options.limits.max_depth,
+    )?
+    else {
+        return Err(ArchiveError::UnsafePath {
+            reason: "invalid archive path for source file".to_owned(),
+        }
+        .into());
+    };
+    if entries.len() >= options.limits.max_entries {
+        return Err(ArchiveError::LimitExceeded {
+            reason: format!(
+                "source entry count exceeds max_entries limit of {}",
+                options.limits.max_entries
+            ),
+        }
+        .into());
+    }
+    if !options.limits.allow_duplicate_entries && !seen_paths.insert(duplicate_key(&norm_path)) {
+        return Err(ArchiveError::DuplicateEntry.into());
+    }
+    let size = meta.len();
+    if size > options.limits.max_file_bytes {
+        return Err(ArchiveError::LimitExceeded {
+            reason: format!(
+                "source file size {size} exceeds max_file_bytes limit of {}",
+                options.limits.max_file_bytes
+            ),
+        }
+        .into());
+    }
+    *total_payload = total_payload
+        .checked_add(size)
+        .filter(|&tot| tot <= options.limits.max_total_bytes)
+        .ok_or_else(|| ArchiveError::LimitExceeded {
+            reason: format!(
+                "total source bytes exceed max_total_bytes limit of {}",
+                options.limits.max_total_bytes
+            ),
+        })?;
+    // Read the bytes through the no-follow checked reader right
+    // after authorization — the packed bytes are exactly the bytes
+    // that were authorized.
+    let data = crate::fs::read_file_checked_nofollow(
+        host_path,
+        crate::fs::ReadOptions {
+            max_bytes: Some(options.limits.max_file_bytes),
+        },
+    )
+    .map_err(|e| CheckedArchiveError::Archive(checked_fs_to_archive(&e)))?;
+    entries.push(PackEntry {
+        path: norm_path,
+        kind: ArchiveEntryKind::File,
+        data,
+        mode: extract_unix_mode(meta),
+        mtime: extract_mtime_secs(meta),
+    });
+    Ok(())
 }
 
 struct CollectedSource {
@@ -1912,6 +2564,7 @@ fn unpack_tar_stream<R: Read>(
             kind: meta.kind,
             data,
             size: meta.size,
+            compressed_size: None,
             mode: meta.mode,
             mtime: meta.mtime,
         });

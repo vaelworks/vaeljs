@@ -66,7 +66,9 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
         return if crate::perm_state::snapshot(ctx).fast_path {
             runtime
         } else {
-            vaeljs_std::config::ConfigRuntime::with_env(Vec::new())
+            let mut closed = vaeljs_std::config::ConfigRuntime::with_env(Vec::new());
+            closed.checked_host_files = true;
+            closed
         };
     };
     #[allow(unused_mut, reason = "virtual-fs detection is feature-gated")]
@@ -139,49 +141,192 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
                 })
                 .collect(),
         );
+        // Not the sealed fast path: host-file fallbacks inside the
+        // loader must use identity-bound checked reads (P6-07).
+        runtime.checked_host_files = true;
     }
     runtime
 }
 
-/// Whether the JSON load descriptor references any host-file source.
-fn config_input_has_host_file_source(input: &str) -> bool {
-    // Fail closed: an unparseable descriptor is treated as a host-file
-    // source so checked mode denies it instead of loading blind.
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
-        return true;
-    };
-    let Some(sources) = parsed.get("sources").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    sources.iter().any(|source| {
-        let Some(obj) = source.as_object() else {
-            return false;
+/// Checked-mode descriptor rewrite (Phase 6, P6-02/P6-06/P6-07):
+/// every host file source `path` and KeePass
+/// `keyFile`/`keyFilePath` must be a string passing `fs:read`; each
+/// field is rewritten to the anchored `PathBuf` returned by the
+/// check (rejecting symlink leaves on Unix), so a later `chdir`
+/// cannot divert the load. On Unix the checked bytes are read once
+/// through the no-follow checked reader and installed into the
+/// runtime's in-memory file map, binding authorization to the
+/// bytes parsed (zero check-then-reopen TOCTOU, Rev #3); on
+/// non-Unix targets file-backed sources fail closed. Non-string
+/// fields fail closed with the invalid-option envelope; real
+/// missing-file/I/O read failures keep their loader codes
+/// (Rev #6). Virtual-fs mode keeps the previous fail-closed
+/// posture for any file source. `Err` carries a complete envelope.
+fn config_rewritten_input(
+    ctx: &Ctx<'_>,
+    input: &str,
+    runtime: &mut vaeljs_std::config::ConfigRuntime,
+) -> std::result::Result<(String, Vec<String>), String> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok((input.to_owned(), Vec::new()));
+    }
+    let virtual_files = runtime.files.is_some();
+    let mut parsed: serde_json::Value =
+        serde_json::from_str(input).map_err(|_| config_invalid_envelope())?;
+    let sources = parsed
+        .get_mut("sources")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(config_invalid_envelope)?;
+    let mut has_file_path = false;
+    let mut checked_paths: Vec<String> = Vec::new();
+    let mut checked_files: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for source in sources.iter_mut() {
+        let Some(obj) = source.as_object_mut() else {
+            continue;
         };
-        if obj.contains_key("path") {
-            return true;
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let is_file_kind = matches!(
+            kind.as_str(),
+            "json" | "jsonc" | "yaml" | "toml" | "dotenv" | "keepass" | "file"
+        );
+        let mut keys: Vec<&str> = Vec::new();
+        if is_file_kind || (obj.contains_key("path") && kind != "map" && kind != "env") {
+            keys.push("path");
         }
-        matches!(
-            obj.get("kind").and_then(|v| v.as_str()),
-            Some("json" | "jsonc" | "yaml" | "toml" | "dotenv" | "keepass" | "file")
-        )
+        for key in ["keyFile", "keyFilePath"] {
+            if obj.contains_key(key) {
+                keys.push(key);
+            }
+        }
+        if !keys.is_empty() {
+            has_file_path = true;
+        }
+        if virtual_files {
+            continue;
+        }
+        let optional = obj
+            .get("optional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let cap = obj
+            .get("maxBytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| {
+                usize::try_from(
+                    n.min(u64::try_from(vaeljs_std::config::MAX_BYTES_CEILING).unwrap_or(u64::MAX)),
+                )
+                .unwrap_or(vaeljs_std::config::MAX_BYTES_CEILING)
+            })
+            .unwrap_or(vaeljs_std::config::DEFAULT_MAX_BYTES);
+        for key in keys {
+            let raw = obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .ok_or_else(config_invalid_envelope)?
+                .to_owned();
+            let resolved = crate::perm_state::check_fs_host_snapshot_checked(
+                &snap,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &raw,
+                false,
+                "vael:config",
+                "load",
+            )
+            .map_err(|_| CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned())?;
+            let resolved_text = resolved.to_string_lossy().into_owned();
+            checked_paths.push(resolved_text.clone());
+            #[cfg(unix)]
+            {
+                use vaeljs_std::fs::FsErrorCode;
+                match vaeljs_std::fs::read_file_checked_nofollow(
+                    &resolved,
+                    vaeljs_std::fs::ReadOptions {
+                        max_bytes: Some(cap as u64),
+                    },
+                ) {
+                    Ok(bytes) => {
+                        checked_files.insert(resolved_text.clone(), bytes);
+                    }
+                    Err(err) if optional && err.code() == FsErrorCode::NotFound => {}
+                    // Real missing-file / I/O / limit failures keep
+                    // their own codes (Rev #6).
+                    Err(err) => return Err(config_read_error_envelope(&err)),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (&resolved_text, cap, optional, &checked_files);
+                return Err(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
+            }
+            obj.insert(key.to_owned(), serde_json::Value::String(resolved_text));
+        }
+    }
+    if virtual_files && has_file_path {
+        return Err(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
+    }
+    if has_file_path && !virtual_files {
+        #[cfg(unix)]
+        {
+            runtime.files = Some(std::sync::Arc::new(checked_files));
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
+        }
+    }
+    let text = serde_json::to_string(&parsed).map_err(|_| config_invalid_envelope())?;
+    Ok((text, checked_paths))
+}
+
+/// Invalid-descriptor envelope (loader family, Rev #6); see the V8 twin.
+fn config_invalid_envelope() -> String {
+    config_error_envelope(
+        "VAEL_CONFIG_INVALID_OPTION",
+        "config load input must be a valid descriptor",
+    )
+}
+
+/// Maps a checked-read failure to its loader-family envelope (Rev #6).
+fn config_read_error_envelope(err: &vaeljs_std::fs::FsError) -> String {
+    use vaeljs_std::fs::FsErrorCode;
+    match err.code() {
+        FsErrorCode::PolicyDenied => CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned(),
+        FsErrorCode::TooLarge => {
+            config_error_envelope("VAEL_CONFIG_PARSE_ERROR", "config source is invalid")
+        }
+        _ => config_error_envelope("VAEL_CONFIG_NOT_FOUND", "config source is unavailable"),
+    }
+}
+
+fn config_error_envelope(code: &str, message: &str) -> String {
+    serde_json::json!({
+        "ok": false,
+        "name": "ConfigError",
+        "code": code,
+        "message": message,
     })
+    .to_string()
 }
 
-const CONFIG_PERMISSION_DENIED_ENVELOPE: &str = "{\"ok\":false,\"code\":\"VAEL_PERMISSION_DENIED\",\"message\":\"Permission denied: vael:config host-file sources are not mediated in checked mode\"}";
-
-fn config_checked_host_file_denied(ctx: &Ctx<'_>, input: &str) -> bool {
-    !crate::perm_state::snapshot(ctx).fast_path && config_input_has_host_file_source(input)
-}
+const CONFIG_PERMISSION_DENIED_ENVELOPE: &str =
+    "{\"ok\":false,\"code\":\"VAEL_PERMISSION_DENIED\",\"message\":\"Permission denied: fs:read\"}";
 
 fn host_load<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     let Some(input) = args.0.first().and_then(|v| v.as_string()) else {
         return Ok("{\"ok\":false,\"code\":\"VAEL_CONFIG_INVALID_OPTION\",\"message\":\"config load input must be a string\"}".to_owned());
     };
     let text = input.to_string()?;
-    if config_checked_host_file_denied(&ctx, &text) {
-        return Ok(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
-    }
-    let runtime = capture_runtime(&ctx);
+    let mut runtime = capture_runtime(&ctx);
+    let (text, _checked_paths) = match config_rewritten_input(&ctx, &text, &mut runtime) {
+        Ok(parts) => parts,
+        Err(envelope) => return Ok(envelope),
+    };
     Ok(vaeljs_std::config::load_envelope_with_runtime(
         &text, &runtime,
     ))
@@ -199,13 +344,16 @@ fn host_load_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         return Ok(promise.into_value());
     };
     let text = input.to_string()?;
-    if config_checked_host_file_denied(&ctx, &text) {
-        let (promise, resolve, _reject) = Promise::new(&ctx)?;
-        let msg = JsString::from_str(ctx.clone(), CONFIG_PERMISSION_DENIED_ENVELOPE)?.into_value();
-        resolve.call::<_, ()>((msg,))?;
-        return Ok(promise.into_value());
-    }
-    let runtime = capture_runtime(&ctx);
+    let mut runtime = capture_runtime(&ctx);
+    let (text, checked_paths) = match config_rewritten_input(&ctx, &text, &mut runtime) {
+        Ok(parts) => parts,
+        Err(envelope) => {
+            let (promise, resolve, _reject) = Promise::new(&ctx)?;
+            let msg = JsString::from_str(ctx.clone(), &envelope)?.into_value();
+            resolve.call::<_, ()>((msg,))?;
+            return Ok(promise.into_value());
+        }
+    };
     #[cfg(target_arch = "wasm32")]
     {
         let out = vaeljs_std::config::load_envelope_with_runtime(&text, &runtime);
@@ -223,9 +371,36 @@ fn host_load_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         let (op_id, promise) = reactor.create_promise(&ctx, false, None)?;
         let job_text = text.clone();
         let job_runtime = runtime.clone();
+        // Live-engine snapshot for the worker revocation recheck
+        // (P6-07): tree-shared, so revocations committed after the
+        // JS-thread pre-read are visible before the bytes are used.
+        let worker_snap = crate::perm_state::snapshot(&ctx);
         let job = Box::new(move || {
-            let serialized =
-                vaeljs_std::config::load_envelope_with_runtime(&job_text, &job_runtime);
+            // Worker revocation recheck before reading/using any
+            // checked config file bytes (P6-07).
+            let mut denied = false;
+            if !worker_snap.fast_path {
+                for path in &checked_paths {
+                    if crate::perm_state::check_fs_host_snapshot_checked(
+                        &worker_snap,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        path,
+                        false,
+                        "vael:config",
+                        "load",
+                    )
+                    .is_err()
+                    {
+                        denied = true;
+                        break;
+                    }
+                }
+            }
+            let serialized = if denied {
+                CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned()
+            } else {
+                vaeljs_std::config::load_envelope_with_runtime(&job_text, &job_runtime)
+            };
             completions.push_resolve(
                 op_id,
                 Box::new(move |ctx| {

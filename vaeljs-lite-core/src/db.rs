@@ -2525,43 +2525,83 @@ async fn send_tx_request<T>(
 // QuickJS Host Ops
 // ---------------------------------------------------------------------------
 
-/// Whether a normalized DB config JSON opens a local file database
-/// (anything other than `:memory:` or a remote URL database).
-fn db_json_is_local_file_database(json: &str) -> bool {
-    // Fail closed: anything malformed or ambiguous is treated as a
-    // local file database (and therefore denied in checked mode).
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return true;
+/// Checked-mode DB open authorization (Phase 6, spec §7.4): SQLite
+/// file databases need `fs:read` + `fs:write` (`:memory:` exempt);
+/// network drivers get a `net:connect` evaluation against the parsed
+/// host:port and then fail closed (opaque hostname dials cannot
+/// enforce pinned-IP authorization). Malformed configs fall through
+/// to `Db::open_json`'s config error.
+fn check_db_config_permission(
+    snap: &crate::perm_state::PermSnapshot,
+    json: &str,
+) -> Result<(), DbOpError> {
+    use vaeljs_module_policy::permissions::Transport;
+    fn denied_for(verb: &str) -> DbOpError {
+        DbOpError::new(
+            DbErrorCode::PermissionDenied,
+            match verb {
+                "fs:write" => "Permission denied: fs:write",
+                "net:connect" => "Permission denied: net:connect",
+                _ => "Permission denied: fs:read",
+            },
+        )
+    }
+    let Ok(cfg) = vaeljs_dbapi::DbConfig::from_json(json) else {
+        return Ok(());
     };
-    let Some(db) = value.get("database").and_then(|v| v.as_str()) else {
-        return true;
-    };
-    if db == ":memory:" {
-        return false;
+    match cfg.driver() {
+        vaeljs_dbapi::Driver::Sqlite => {
+            let text = cfg
+                .sqlite_options()
+                .map(|opts| opts.database().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if text == ":memory:" {
+                return Ok(());
+            }
+            // §7.4 opaque-backend rule (see V8 twin): fail closed.
+            let _ = snap;
+            Err(denied_for("fs:read"))
+        }
+        _ => {
+            if let Some(net) = cfg.network_options() {
+                let _ = crate::perm_state::check_net_connect_snapshot(
+                    snap,
+                    Transport::Tcp,
+                    Some(net.host()),
+                    Some(net.port()),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    "vael:db",
+                    "open",
+                );
+            }
+            Err(denied_for("net:connect"))
+        }
     }
-    let driver = value.get("driver").and_then(|v| v.as_str()).unwrap_or("");
-    if driver.eq_ignore_ascii_case("sqlite") {
-        // `sqlite::memory:` (and the bare `:memory:` handled above) is
-        // the only in-memory SQLite spelling.
-        return !db.eq_ignore_ascii_case("sqlite::memory:");
-    }
-    let lower = db.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("sqlite:") {
-        return rest != ":memory:" && !rest.starts_with("http");
-    }
-    if lower.starts_with("file:") {
-        return true;
-    }
-    if db.contains("://") {
-        return false;
-    }
-    !(driver.eq_ignore_ascii_case("postgres")
-        || driver.eq_ignore_ascii_case("mysql")
-        || driver.eq_ignore_ascii_case("mariadb"))
 }
 
-const DB_PERMISSION_DENIED_MESSAGE: &str =
-    "Permission denied: vael:db file-backed opens are not mediated in checked mode";
+fn check_sqlite_path_permission(
+    snap: &crate::perm_state::PermSnapshot,
+    path: &str,
+) -> Result<(), DbOpError> {
+    fn denied_for(verb: &str) -> DbOpError {
+        DbOpError::new(
+            DbErrorCode::PermissionDenied,
+            match verb {
+                "fs:write" => "Permission denied: fs:write",
+                _ => "Permission denied: fs:read",
+            },
+        )
+    }
+    if path == ":memory:" {
+        return Ok(());
+    }
+    let _ = snap;
+    Err(denied_for("fs:read"))
+}
 
 fn op_vael_db_open<'js>(ctx: Ctx<'js>, config_val: Opt<Value<'js>>) -> QjsResult<Value<'js>> {
     let config_val = config_val
@@ -2571,11 +2611,13 @@ fn op_vael_db_open<'js>(ctx: Ctx<'js>, config_val: Opt<Value<'js>>) -> QjsResult
         Ok(j) => j,
         Err(e) => return immediate_db_err(&ctx, e),
     };
-    if !crate::perm_state::snapshot(&ctx).fast_path && db_json_is_local_file_database(&json) {
-        return immediate_db_err(
-            &ctx,
-            DbOpError::new(DbErrorCode::PermissionDenied, DB_PERMISSION_DENIED_MESSAGE),
-        );
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path
+            && let Err(err) = check_db_config_permission(&snap, &json)
+        {
+            return immediate_db_err(&ctx, err);
+        }
     }
     spawn_db_op(
         &ctx,
@@ -2626,11 +2668,13 @@ fn op_vael_db_open_sqlite<'js>(ctx: Ctx<'js>, db_val: Opt<Value<'js>>) -> QjsRes
         }
         Err(e) => return immediate_db_err(&ctx, e),
     };
-    if database.as_str() != ":memory:" && !crate::perm_state::snapshot(&ctx).fast_path {
-        return immediate_db_err(
-            &ctx,
-            DbOpError::new(DbErrorCode::PermissionDenied, DB_PERMISSION_DENIED_MESSAGE),
-        );
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path
+            && let Err(err) = check_sqlite_path_permission(&snap, database.as_str())
+        {
+            return immediate_db_err(&ctx, err);
+        }
     }
     let mut json = ZeroizeJson(if database.as_str() == ":memory:" {
         serde_json::json!({

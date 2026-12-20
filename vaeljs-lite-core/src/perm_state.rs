@@ -209,10 +209,14 @@ pub(crate) fn resolve_checked_host_path(
     follow_leaf_allowed: bool,
     operation: &str,
 ) -> Result<PathBuf, PermissionDenied> {
-    // Windows checked mode fails closed until Phase 6 handle-relative
-    // opens land (matching `vaeljs-std::fs::checked`): a path-based
-    // check here followed by an unchecked open would race reparse
-    // swaps, so refuse every checked host path on Windows.
+    // Windows checked host-path resolution remains fail-closed: this
+    // resolver feeds path-based provider backends (`std::fs` opens in
+    // `vaeljs-std` archive/config/keepass/SQLite), where a
+    // check-then-open sequence would race reparse swaps. The
+    // handle-verified Windows primitives live in
+    // `vaeljs-std::fs::checked` for the `vael:fs`/`node:fs` dispatch;
+    // provider paths stay denied in checked mode on Windows rather
+    // than following a swapped junction.
     if cfg!(windows) {
         return Err(denied(verb, operation));
     }

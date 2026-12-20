@@ -48,15 +48,171 @@ pub(super) const EXPORTS: &[&str] = &[
     "Database",
 ];
 
-/// Host-file vault backends are not permission-mediated: in checked
-/// mode (including missing permission state) they fail closed with
-/// `VAEL_PERMISSION_DENIED`. In-memory byte operations remain allowed.
-fn host_file_denied(ctx: &Ctx<'_>) -> bool {
-    !crate::perm_state::snapshot(ctx).fast_path
+/// Per-path permission check for host-file vault backends (Phase 6):
+/// file opens/key files need `fs:read`, saves need `fs:write` (see
+/// callers). In-memory byte operations remain exempt; missing state
+/// fails closed via the snapshot fallback.
+fn kp_check(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+) -> KResult<std::path::PathBuf> {
+    let snap = crate::perm_state::snapshot(ctx);
+    crate::perm_state::check_fs_host_snapshot_checked(
+        &snap,
+        verb,
+        path,
+        false,
+        "vael:keepass",
+        "file",
+    )
+    .map_err(|_| permission_denied())
 }
 
 fn permission_denied() -> Boundary {
     Boundary::Keepass(KeePassError::permission_denied())
+}
+
+/// Re-authorizes a retained `keyFilePath` on the JS thread (P6-05);
+/// see the V8 twin. Fast path / path-less credentials are exempt.
+fn kp_recheck_key_path(ctx: &Ctx<'_>, input: &CredentialInput) -> KResult<()> {
+    if let Some(path) = &input.key_file_path {
+        kp_check(ctx, vaeljs_module_policy::permissions::FsVerb::Read, path)?;
+    }
+    Ok(())
+}
+
+/// Snapshot form of [`kp_recheck_key_path`] for async worker threads,
+/// evaluated against the live (tree-shared) engine before commit.
+fn kp_recheck_key_path_snap(
+    snap: &crate::perm_state::PermSnapshot,
+    input: &CredentialInput,
+) -> KResult<()> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    if let Some(path) = &input.key_file_path {
+        crate::perm_state::check_fs_host_snapshot_checked(
+            snap,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            path,
+            false,
+            "vael:keepass",
+            "file",
+        )
+        .map_err(|_| permission_denied())?;
+    }
+    Ok(())
+}
+
+/// Snapshot re-authorization of one vault/write path on a worker
+/// thread (P6-05 residual): evaluated against the live engine
+/// immediately before the worker reads or commits.
+fn kp_recheck_path_snap(
+    snap: &crate::perm_state::PermSnapshot,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+) -> KResult<()> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    crate::perm_state::check_fs_host_snapshot_checked(
+        snap,
+        verb,
+        path,
+        false,
+        "vael:keepass",
+        "file",
+    )
+    .map_err(|_| permission_denied())?;
+    Ok(())
+}
+
+/// Reads a vault bound to its permission decision (P6-07): fast
+/// path uses the pathname `O_NOFOLLOW` reader; checked mode on
+/// Unix uses the identity-bound checked reader, other checked
+/// targets fail closed. See the V8 twin.
+fn kp_read_vault(fast: bool, path: &str, max_bytes: u64) -> KResult<Vec<u8>> {
+    if fast {
+        return keepass::file::read_vault(path, max_bytes).map_err(Boundary::from);
+    }
+    #[cfg(unix)]
+    {
+        keepass::file::read_vault_checked(path, max_bytes).map_err(Boundary::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, max_bytes);
+        Err(permission_denied())
+    }
+}
+
+/// Resolves a key-file path into retained bytes (P6-07); see the
+/// V8 twin. Fast path keeps the once-only pathname resolution.
+fn kp_resolve_key_file(ctx: &Ctx<'_>, input: &mut CredentialInput) -> KResult<()> {
+    if crate::perm_state::snapshot(ctx).fast_path {
+        return keepass::resolve_key_file_once(input).map_err(Boundary::from);
+    }
+    #[cfg(unix)]
+    {
+        if input.key_file.is_none()
+            && let Some(path) = input.key_file_path.clone()
+        {
+            let bytes = keepass::file::read_key_file_checked(&path)?;
+            if bytes.is_empty() {
+                return Err(Boundary::Keepass(KeePassError::new(
+                    keepass::KeePassErrorCode::Invalid,
+                    "key file must not be empty",
+                )));
+            }
+            input.key_file = Some(zeroize::Zeroizing::new(bytes));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = input;
+        Err(permission_denied())
+    }
+}
+
+/// Writes a vault bound to its permission decision (P6-07); see
+/// the V8 twin. Checked mode re-authorizes the target and publishes
+/// through the pinned atomic no-follow writer on Unix.
+fn kp_write_vault(ctx: &Ctx<'_>, path: &str, bytes: &[u8]) -> KResult<()> {
+    let snap = crate::perm_state::snapshot(ctx);
+    kp_write_vault_snap(&snap, path, bytes)
+}
+
+/// Snapshot form of [`kp_write_vault`] for async worker threads:
+/// re-authorizes against the live engine immediately before commit.
+fn kp_write_vault_snap(
+    snap: &crate::perm_state::PermSnapshot,
+    path: &str,
+    bytes: &[u8],
+) -> KResult<()> {
+    if snap.fast_path {
+        return keepass::file::write_vault(path, bytes).map_err(Boundary::from);
+    }
+    let resolved = crate::perm_state::check_fs_host_snapshot_checked(
+        snap,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        path,
+        false,
+        "vael:keepass",
+        "file",
+    )
+    .map_err(|_| permission_denied())?;
+    #[cfg(unix)]
+    {
+        keepass::file::write_vault_checked(resolved.to_string_lossy().as_ref(), bytes)
+            .map_err(Boundary::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (resolved, bytes);
+        Err(permission_denied())
+    }
 }
 
 fn factory_source() -> String {
@@ -575,7 +731,6 @@ fn parse_credentials<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     allow_key_path: bool,
-    host_denied: bool,
 ) -> KResult<CredentialInput> {
     let mut input = CredentialInput::default();
     let mut key_path: Option<String> = None;
@@ -602,21 +757,17 @@ fn parse_credentials<'js>(
                         keepass::MAX_KEY_FILE_BYTES,
                     )?));
                 }
-                "keyFilePath" if host_denied => {
-                    return Err(Boundary::Keepass(KeePassError::permission_denied()));
-                }
-                "keyFilePath" if allow_key_path => {
-                    key_path = Some(read_string(
-                        ctx,
-                        field,
-                        "credentials.keyFilePath must be a string",
-                    )?);
-                }
                 "keyFilePath" => {
-                    return Err(type_error(
-                        ctx,
-                        "credentials.keyFilePath is accepted only by the file helpers",
-                    ));
+                    let raw = read_string(ctx, field, "credentials.keyFilePath must be a string")?;
+                    let resolved =
+                        kp_check(ctx, vaeljs_module_policy::permissions::FsVerb::Read, &raw)?;
+                    if !allow_key_path {
+                        return Err(type_error(
+                            ctx,
+                            "credentials.keyFilePath is accepted only by the file helpers",
+                        ));
+                    }
+                    key_path = Some(resolved.to_string_lossy().into_owned());
                 }
                 _ => return Err(type_error(ctx, "unknown credentials key")),
             }
@@ -643,7 +794,9 @@ fn parse_credentials<'js>(
     // Resolve a key-file path into owned bytes exactly once, before the
     // input can be retained by a handle: later file changes cannot
     // substitute the key between open() and save().
-    keepass::resolve_key_file_once(&mut input)?;
+    let retained_key_path = input.key_file_path.clone();
+    kp_resolve_key_file(ctx, &mut input)?;
+    input.key_file_path = retained_key_path;
     Ok(input)
 }
 
@@ -657,12 +810,7 @@ fn parse_optional_credentials<'js>(
     if value.is_undefined() {
         Ok(None)
     } else {
-        Ok(Some(parse_credentials(
-            ctx,
-            value,
-            allow_key_path,
-            host_file_denied(ctx),
-        )?))
+        Ok(Some(parse_credentials(ctx, value, allow_key_path)?))
     }
 }
 
@@ -1315,9 +1463,6 @@ fn subtract_pending_source(ctx: &Ctx<'_>, bytes: usize) -> KResult<()> {
 /// aggregate-cap accounting by the caller.
 fn open_pending_sync(ctx: &Ctx<'_>, entry: &mut HandleEntry) -> KResult<usize> {
     let _open_guard = entry.try_begin_open()?;
-    if entry.pending_is_file() && host_file_denied(ctx) {
-        return Err(permission_denied());
-    }
     if entry.pending_is_file() && virtual_fs_refusal(ctx).is_some() {
         return Err(Boundary::Keepass(KeePassError::new(
             keepass::KeePassErrorCode::Unsupported,
@@ -1325,10 +1470,18 @@ fn open_pending_sync(ctx: &Ctx<'_>, entry: &mut HandleEntry) -> KResult<usize> {
         )));
     }
     let (source, limits, input) = entry.pending_open_inputs()?;
+    if let PendingSource::File(path) = &source {
+        kp_check(ctx, vaeljs_module_policy::permissions::FsVerb::Read, path)?;
+    }
+    kp_recheck_key_path(ctx, &input)?;
     let mut credentials = keepass::build_credentials(&input)?;
     let vault = match &source {
         PendingSource::File(path) => {
-            let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+            let bytes = kp_read_vault(
+                crate::perm_state::snapshot(ctx).fast_path,
+                path,
+                limits.read.max_input_bytes,
+            )?;
             Vault::open(&bytes, &mut credentials, limits)?
         }
         PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits)?,
@@ -1347,9 +1500,6 @@ fn save_sync_to_file(
     options: &SaveOptions,
     target: Option<String>,
 ) -> KResult<()> {
-    if host_file_denied(ctx) {
-        return Err(permission_denied());
-    }
     if virtual_fs_refusal(ctx).is_some() {
         return Err(Boundary::Keepass(KeePassError::new(
             keepass::KeePassErrorCode::Unsupported,
@@ -1367,7 +1517,11 @@ fn save_sync_to_file(
             ))
         })?,
     };
+    let path = kp_check(ctx, vaeljs_module_policy::permissions::FsVerb::Write, &path)?
+        .to_string_lossy()
+        .into_owned();
     let effective = entry.effective_credentials(explicit.as_ref())?;
+    kp_recheck_key_path(ctx, &effective)?;
     let mut credentials = keepass::build_credentials(&effective)?;
     // Serialize without mutating the live vault's format state: only a
     // successful write below may re-stamp it (e.g. a failed kdbx3 saveAs
@@ -1376,7 +1530,7 @@ fn save_sync_to_file(
         .vault_mut()?
         .save_with_result(&mut credentials, options)?;
     let (bytes, write_options, version, rounds, compression) = outcome.into_saved();
-    keepass::file::write_vault(&path, &bytes)?;
+    kp_write_vault(ctx, &path, &bytes)?;
     if let Some(input) = explicit {
         entry.set_credentials(input);
     }
@@ -1438,6 +1592,7 @@ fn prepare_async_save<'js>(
         let vault = entry.vault_mut()?;
         Ok((effective, vault.snapshot()))
     })?;
+    kp_recheck_key_path(ctx, &effective)?;
     Ok((effective, snapshot, permit, job, closed))
 }
 
@@ -1587,9 +1742,6 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             let limits = parse_limits(ctx, &options_value)?;
             let entry = match kind.as_str() {
                 "file" => {
-                    if host_file_denied(ctx) {
-                        return Err(permission_denied());
-                    }
                     if virtual_fs_refusal(ctx).is_some() {
                         return Err(Boundary::Keepass(KeePassError::new(
                             keepass::KeePassErrorCode::Unsupported,
@@ -1603,8 +1755,11 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
                             "invalid KDBX path",
                         )));
                     }
-                    let input =
-                        parse_credentials(ctx, &credentials_value, true, host_file_denied(ctx))?;
+                    let path =
+                        kp_check(ctx, vaeljs_module_policy::permissions::FsVerb::Read, &path)?
+                            .to_string_lossy()
+                            .into_owned();
+                    let input = parse_credentials(ctx, &credentials_value, true)?;
                     drop(keepass::build_credentials(&input)?);
                     HandleEntry::pending(
                         PendingSource::File(path.clone()),
@@ -1622,8 +1777,7 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
                         "bytes must be a Uint8Array",
                         vault_limit,
                     )?;
-                    let input =
-                        parse_credentials(ctx, &credentials_value, false, host_file_denied(ctx))?;
+                    let input = parse_credentials(ctx, &credentials_value, false)?;
                     drop(keepass::build_credentials(&input)?);
                     HandleEntry::pending(
                         PendingSource::Bytes(zeroize::Zeroizing::new(bytes)),
@@ -1638,9 +1792,6 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             Ok(json::ok(&id.to_string()))
         }
         "open" | "openFile" => {
-            if method == "openFile" && host_file_denied(ctx) {
-                return Err(permission_denied());
-            }
             if method == "openFile" && virtual_fs_refusal(ctx).is_some() {
                 return Err(Boundary::Keepass(KeePassError::new(
                     keepass::KeePassErrorCode::Unsupported,
@@ -1657,20 +1808,24 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             } else {
                 Value::new_undefined(ctx.clone())
             };
-            let input = parse_credentials(
-                ctx,
-                &credentials_value,
-                method == "openFile",
-                host_file_denied(ctx),
-            )?;
+            let input = parse_credentials(ctx, &credentials_value, method == "openFile")?;
             let limits = parse_limits(ctx, &options_value)?;
             let bound_path = if method == "openFile" {
-                Some(read_string(ctx, &first, "path must be a string")?)
+                let raw = read_string(ctx, &first, "path must be a string")?;
+                Some(
+                    kp_check(ctx, vaeljs_module_policy::permissions::FsVerb::Read, &raw)?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
             } else {
                 None
             };
             let bytes = if let Some(path) = &bound_path {
-                keepass::file::read_vault(path, limits.read.max_input_bytes)?
+                kp_read_vault(
+                    crate::perm_state::snapshot(ctx).fast_path,
+                    path,
+                    limits.read.max_input_bytes,
+                )?
             } else {
                 let vault_limit =
                     usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
@@ -2424,6 +2579,7 @@ fn host_to_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Valu
         let _save_permit = acquire_save_permit(&ctx, handle)?;
         with_entry_mut(&ctx, handle, |entry| {
             let effective = entry.effective_credentials(explicit.as_ref())?;
+            kp_recheck_key_path(&ctx, &effective)?;
             let mut built = keepass::build_credentials(&effective)?;
             let bytes = entry.vault_mut()?.save(&mut built, &options)?;
             if let Some(input) = &explicit {
@@ -2560,7 +2716,6 @@ fn host_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             .get(1)
             .ok_or_else(|| Exception::throw_type(&ctx, "credentials are required"))?,
         false,
-        host_file_denied(&ctx),
     ) {
         Ok(input) => input,
         Err(Boundary::Js(error)) => return Err(error),
@@ -2593,10 +2748,12 @@ fn host_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
         Err(other) => return finish(&ctx, Err(other)),
     };
     let retained = input.clone();
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_keepass_op(
         &ctx,
         move || {
             let _job_guard = job;
+            kp_recheck_key_path_snap(&worker_snap, &input)?;
             let mut credentials = keepass::build_credentials(&input)?;
             Ok(Vault::open(&bytes, &mut credentials, limits)?)
         },
@@ -2636,16 +2793,17 @@ fn host_open_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
-    if host_file_denied(&ctx) {
-        return finish(&ctx, Err(permission_denied()));
-    }
+    let path = match kp_check(&ctx, vaeljs_module_policy::permissions::FsVerb::Read, &path) {
+        Ok(resolved) => resolved.to_string_lossy().into_owned(),
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
     let input = match parse_credentials(
         &ctx,
         args.0
             .get(1)
             .ok_or_else(|| Exception::throw_type(&ctx, "credentials are required"))?,
         true,
-        host_file_denied(&ctx),
     ) {
         Ok(input) => input,
         Err(Boundary::Js(error)) => return Err(error),
@@ -2676,11 +2834,20 @@ fn host_open_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
     };
     let retained = input.clone();
     let bound = path.clone();
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_keepass_op(
         &ctx,
         move || {
             let _job_guard = job;
-            let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
+            kp_recheck_key_path_snap(&worker_snap, &input)?;
+            // Worker revocation recheck on the vault path itself
+            // before reading it (P6-05 residual).
+            kp_recheck_path_snap(
+                &worker_snap,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+            )?;
+            let bytes = kp_read_vault(worker_snap.fast_path, &path, limits.read.max_input_bytes)?;
             let mut credentials = keepass::build_credentials(&input)?;
             Ok(Vault::open(&bytes, &mut credentials, limits)?)
         },
@@ -2722,9 +2889,6 @@ fn host_open_handle<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
     // before cloning the source or credentials.
     let (open_guard, pending) = match with_entry_mut(&ctx, handle, |entry| {
         let guard = entry.try_begin_open()?;
-        if entry.pending_is_file() && host_file_denied(&ctx) {
-            return Err(permission_denied());
-        }
         if entry.pending_is_file() && virtual_fs_refusal(&ctx).is_some() {
             return Err(Boundary::Keepass(KeePassError::new(
                 keepass::KeePassErrorCode::Unsupported,
@@ -2753,15 +2917,41 @@ fn host_open_handle<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
             Err(Boundary::Js(error)) => return Err(error),
             Err(other) => return finish(&ctx, Err(other)),
         };
+    if let PendingSource::File(path) = &source
+        && let Err(error) = kp_check(&ctx, vaeljs_module_policy::permissions::FsVerb::Read, path)
+    {
+        match error {
+            Boundary::Js(error) => return Err(error),
+            other => return finish(&ctx, Err(other)),
+        }
+    }
+    if let Err(error) = kp_recheck_key_path(&ctx, &input) {
+        match error {
+            Boundary::Js(error) => return Err(error),
+            other => return finish(&ctx, Err(other)),
+        }
+    }
     let closed_worker = Arc::clone(&closed);
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_keepass_op(
         &ctx,
         move || {
             let _job_guard = job;
+            kp_recheck_key_path_snap(&worker_snap, &input)?;
+            // Worker revocation recheck on the vault path itself
+            // before reading it (P6-05 residual).
+            if let PendingSource::File(path) = &source {
+                kp_recheck_path_snap(
+                    &worker_snap,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    path,
+                )?;
+            }
             let mut credentials = keepass::build_credentials(&input)?;
             let vault = match &source {
                 PendingSource::File(path) => {
-                    let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+                    let bytes =
+                        kp_read_vault(worker_snap.fast_path, path, limits.read.max_input_bytes)?;
                     Vault::open(&bytes, &mut credentials, limits)?
                 }
                 PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits)?,
@@ -2837,10 +3027,12 @@ fn host_to_bytes<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
     };
     let (input, snapshot, permit, job, closed) = prepared;
     let closed_worker = Arc::clone(&closed);
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_keepass_op(
         &ctx,
         move || {
             let _job_guard = job;
+            kp_recheck_key_path_snap(&worker_snap, &input)?;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
@@ -2883,9 +3075,6 @@ fn host_to_bytes<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
 }
 
 fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
-    if host_file_denied(&ctx) {
-        return finish(&ctx, Err(permission_denied()));
-    }
     if let Some(result) = virtual_fs_refusal(&ctx) {
         return result;
     }
@@ -2917,6 +3106,15 @@ fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let path = match kp_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+    ) {
+        Ok(resolved) => resolved.to_string_lossy().into_owned(),
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
     let permit = match acquire_save_permit(&ctx, handle) {
         Ok(permit) => permit,
         Err(Boundary::Js(error)) => return Err(error),
@@ -2935,10 +3133,12 @@ fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
     };
     let write_path = path.clone();
     let closed_worker = Arc::clone(&closed);
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_keepass_op(
         &ctx,
         move || {
             let _job_guard = job;
+            kp_recheck_key_path_snap(&worker_snap, &input)?;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
@@ -2949,7 +3149,10 @@ fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
             if closed_worker.load(Ordering::Acquire) {
                 return Err(Boundary::Keepass(KeePassError::closed()));
             }
-            keepass::file::write_vault(&write_path, &saved.0)?;
+            // Worker revocation recheck on the write path
+            // immediately before commit (P6-05 residual), then the
+            // checked atomic publish.
+            kp_write_vault_snap(&worker_snap, &write_path, &saved.0)?;
             Ok((saved.1, saved.2, saved.3, saved.4))
         },
         move |ctx, (write_options, version, rounds, compression)| {
@@ -2973,9 +3176,6 @@ fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
 }
 
 fn host_save_bound<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
-    if host_file_denied(&ctx) {
-        return finish(&ctx, Err(permission_denied()));
-    }
     if let Some(result) = virtual_fs_refusal(&ctx) {
         return result;
     }
@@ -3014,6 +3214,15 @@ fn host_save_bound<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    let bound = match kp_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &bound,
+    ) {
+        Ok(resolved) => resolved.to_string_lossy().into_owned(),
+        Err(Boundary::Js(error)) => return Err(error),
+        Err(other) => return finish(&ctx, Err(other)),
+    };
     let prepared = match prepare_async_save(&ctx, handle, &explicit, permit) {
         Ok(prepared) => prepared,
         Err(Boundary::Js(error)) => return Err(error),
@@ -3026,10 +3235,12 @@ fn host_save_bound<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         Err(other) => return finish(&ctx, Err(other)),
     };
     let closed_worker = Arc::clone(&closed);
+    let worker_snap = crate::perm_state::snapshot(&ctx);
     spawn_keepass_op(
         &ctx,
         move || {
             let _job_guard = job;
+            kp_recheck_key_path_snap(&worker_snap, &input)?;
             let mut snapshot = snapshot;
             let mut credentials = keepass::build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
@@ -3040,7 +3251,10 @@ fn host_save_bound<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
             if closed_worker.load(Ordering::Acquire) {
                 return Err(Boundary::Keepass(KeePassError::closed()));
             }
-            keepass::file::write_vault(&bound, &saved.0)?;
+            // Worker revocation recheck on the bound path
+            // immediately before commit (P6-05 residual), then the
+            // checked atomic publish.
+            kp_write_vault_snap(&worker_snap, &bound, &saved.0)?;
             Ok((saved.1, saved.2, saved.3, saved.4))
         },
         move |ctx, (write_options, version, rounds, compression)| {

@@ -698,7 +698,11 @@ pub(super) fn op_node_sqlite_open(
     #[serde] options: Options,
     _dispatch: v8::Local<v8::Function>,
 ) -> Result<Database, NodeOpError> {
-    // File-backed opens fail closed in checked mode (`:memory:` allowed).
+    // §7.4 fail-closed in checked mode: rusqlite/libsqlite3-sys opens
+    // by pathname without an `O_NOFOLLOW` custom SQLite VFS, so no
+    // adapter means no operation for file-backed opens — even when
+    // granted. Exact `:memory:` stays exempt (mandatory authorizer
+    // blocks ATTACH/extension loading); the fast path is unchanged.
     if path != ":memory:" {
         let fast = state
             .try_borrow::<crate::perm_state::PermissionRuntimeState>()
@@ -1029,6 +1033,10 @@ pub(super) fn op_node_sqlite_backup(
     #[smi] progress_id: i32,
     dispatch: v8::Local<v8::Function>,
 ) -> Result<u32, NodeOpError> {
+    // §7.4 fail-closed in checked mode: a file-backed backup
+    // destination opens by pathname without an `O_NOFOLLOW` custom
+    // SQLite VFS, so it is denied even when granted. Exact
+    // `:memory:` stays exempt; the fast path is unchanged.
     if path != ":memory:" {
         let fast = state
             .try_borrow::<crate::perm_state::PermissionRuntimeState>()

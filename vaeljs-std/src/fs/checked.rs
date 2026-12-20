@@ -8,12 +8,16 @@
 //! ancestor or leaf — therefore fails the open itself instead of racing
 //! a prior path-based check (no check-then-open TOCTOU window). The
 //! implementation is entirely safe Rust: it uses only `rustix` safe
-//! wrappers on Unix. On Windows every checked operation currently
-//! fails closed with `FsError::PolicyDenied`: there is no safe
-//! handle-relative primitive (`NtCreateFile` arrives in Phase 6), and a
-//! path-based `std::fs` fallback would verify the pathname rather than
-//! the opened handle, leaving an ancestor-swap race (spec §8.1 #5). The
-//! unrestricted (unchecked) Windows fast path is unaffected.
+//! wrappers on Unix. On Windows every checked operation opens via
+//! `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT |
+//! FILE_FLAG_BACKUP_SEMANTICS` (share modes deny delete/rename while a
+//! handle is held), rejects any handle whose
+//! `BY_HANDLE_FILE_INFORMATION` attributes carry
+//! `FILE_ATTRIBUTE_REPARSE_POINT`, and verifies the handle's
+//! `GetFinalPathNameByHandleW` DOS-volume final path against the
+//! canonical expected path — at the leaf and at every ancestor (Phase
+//! 6, spec §5.1). The unrestricted (unchecked) Windows fast path is
+//! unaffected.
 //!
 //! [`stat_checked_nofollow`] exposes the same anchored-walk discipline
 //! for metadata reads via `statat` relative to the pinned parent
@@ -113,20 +117,349 @@ pub struct CheckedOpenOptions {
     pub extra_flags: u32,
 }
 
-/// Windows fail-closed denial for checked operations with no safe
-/// handle-relative enforcement primitive: a path-based `std::fs` call
-/// could race a reparse-point swap between verification and effect, so
-/// checked mode refuses the operation outright until Phase 6 implements
-/// NT handle-relative opens (`NtCreateFile`) (spec §8.1 #5). Verifying
-/// the pathname instead of the opened handle would leave an
-/// ancestor-swap / pre-verification creation race, so there is no
-/// Windows fallback for any checked operation. `verb` must be the
+/// Windows fail-closed denial for the checked operations that have no
+/// safe Windows enforcement primitive (currently `chown`: NT has no
+/// uid/gid change). `verb` must be the
 /// canonical denied verb (for example `fs:read`) documented on
 /// [`FsError::PolicyDenied`]; the fail-closed explanation above belongs
 /// in this doc comment, never inside `.verb`.
 #[cfg(windows)]
 fn windows_checked_denied(verb: &'static str) -> FsError {
     FsError::PolicyDenied { verb }
+}
+
+/// Windows checked-open primitives (Phase 6).
+///
+/// Every checked open goes through `CreateFileW` (via `OpenOptionsExt`)
+/// with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` and
+/// share modes `FILE_SHARE_READ | FILE_SHARE_WRITE` (never share-delete,
+/// so a held handle pins its name against rename/delete swaps). The
+/// opened handle — never the pathname alone — is then verified:
+/// `GetFileInformationByHandle` attributes must not carry
+/// `FILE_ATTRIBUTE_REPARSE_POINT` (rejecting symlinks, junctions, and
+/// mount points at the leaf and at every ancestor), and
+/// `GetFinalPathNameByHandleW(VOLUME_NAME_DOS | FILE_NAME_NORMALIZED)`
+/// must equal the canonical expected path. A leaf that exists as a
+/// reparse point is probed (attribute-only pin) *before* any
+/// write-mode open, so create/truncate can never follow it.
+#[cfg(windows)]
+const WIN_SHARE: u32 = 0x0000_0001 | 0x0000_0002; // FILE_SHARE_READ | FILE_SHARE_WRITE
+
+/// `GetFinalPathNameByHandleW` DOS-volume flag (`VOLUME_NAME_DOS`).
+#[cfg(windows)]
+const WIN_VOLUME_NAME_DOS: u32 = 0; // VOLUME_NAME_DOS
+
+/// Opens `path` with the reparse-point-safe checked flags.
+#[cfg(windows)]
+fn win_open_with(
+    path: &Path,
+    configure: impl FnOnce(&mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions,
+) -> Result<File, FsError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let mut cmd = std::fs::OpenOptions::new();
+    cmd.share_mode(WIN_SHARE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    configure(&mut cmd).open(path).map_err(map_io_error)
+}
+
+/// Attribute-only pin of `path` (opens the reparse point itself when the
+/// leaf is a link; callers inspect its attributes).
+#[cfg(windows)]
+fn win_pin(path: &Path) -> Result<File, FsError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    win_open_with(path, |cmd| cmd.access_mode(FILE_READ_ATTRIBUTES))
+}
+
+/// DOS-volume final path of an open handle (`\\?\C:\...` spelling).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win_final_path_dos(file: &File) -> Result<String, FsError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
+    };
+    let flags = FILE_NAME_NORMALIZED | WIN_VOLUME_NAME_DOS;
+    let mut cap = 512u32;
+    loop {
+        if cap == 0 || cap > 32 * 1024 {
+            return Err(FsError::TooLarge {
+                limit: 32 * 1024,
+                actual: None,
+            });
+        }
+        let mut buf = vec![0u16; cap as usize];
+        // SAFETY: `file` is a live handle; `buf` is writable for `cap`
+        // code units; the call does not retain the pointer.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle().cast(), buf.as_mut_ptr(), cap, flags)
+        };
+        if n == 0 {
+            return Err(map_io_error(io::Error::last_os_error()));
+        }
+        if n >= cap {
+            cap = n;
+            continue;
+        }
+        return String::from_utf16(&buf[..n as usize]).map_err(|_| FsError::InvalidUtf8 {
+            reason: "final path is not Unicode",
+        });
+    }
+}
+
+/// Verifies an opened handle is not a reparse point and its final DOS
+/// path equals the canonical spelling of `expected`.
+#[cfg(windows)]
+pub(crate) fn win_verify_opened(
+    file: &File,
+    expected: &Path,
+    verb: &'static str,
+) -> Result<(), FsError> {
+    let meta = file.metadata().map_err(map_io_error)?;
+    if super::ops::is_symlink_or_reparse(&meta) {
+        return Err(FsError::PolicyDenied { verb });
+    }
+    let Ok(canonical) = std::fs::canonicalize(expected) else {
+        return Err(FsError::PolicyDenied { verb });
+    };
+    let expected_text = strip_windows_verbatim_prefix(&canonical)
+        .to_string_lossy()
+        .into_owned();
+    let actual = strip_windows_verbatim_prefix_str(&win_final_path_dos(file)?);
+    fn trim_slashes(text: &str) -> &str {
+        text.trim_end_matches(['\\', '/'])
+    }
+    if trim_slashes(&actual) == trim_slashes(&expected_text)
+        || trim_slashes(&actual).eq_ignore_ascii_case(trim_slashes(&expected_text))
+    {
+        Ok(())
+    } else {
+        Err(FsError::PolicyDenied { verb })
+    }
+}
+
+/// Verifies every existing ancestor of `absolute` (root through parent)
+/// with a held attribute pin, rejecting reparse points; stops at the
+/// first missing ancestor (deeper components cannot exist). The pins
+/// stay alive in the returned vec for the caller's operation.
+#[cfg(windows)]
+fn win_verify_ancestors(absolute: &Path, verb: &'static str) -> Result<Vec<File>, FsError> {
+    let mut ancestors: Vec<&Path> = absolute.ancestors().skip(1).collect();
+    ancestors.reverse();
+    let mut pins = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors {
+        match win_pin(ancestor) {
+            Ok(file) => {
+                win_verify_opened(&file, ancestor, verb)?;
+                let meta = file.metadata().map_err(map_io_error)?;
+                if !meta.is_dir() {
+                    // Ancestor is a regular file: the checked open below
+                    // surfaces the precise OS error; the pin only proved
+                    // the spelling is not a reparse escape.
+                    break;
+                }
+                pins.push(file);
+            }
+            Err(error) if error.code() == crate::fs::FsErrorCode::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(pins)
+}
+
+/// Verifies `path` itself (when it exists) is not a reparse point using
+/// an attribute-only pin; a missing leaf is `Ok(None)`.
+#[cfg(windows)]
+fn win_probe_leaf(path: &Path, verb: &'static str) -> Result<Option<std::fs::Metadata>, FsError> {
+    match win_pin(path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(map_io_error)?;
+            if super::ops::is_symlink_or_reparse(&meta) {
+                return Err(FsError::PolicyDenied { verb });
+            }
+            win_verify_opened(&file, path, verb)?;
+            Ok(Some(meta))
+        }
+        Err(error) if error.code() == crate::fs::FsErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `nNumberOfLinks` of an open handle (`GetFileInformationByHandle`).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win_nlink(file: &File) -> Result<u32, FsError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a live handle; `info` is writable and outlives the call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &raw mut info) };
+    if ok == 0 {
+        return Err(map_io_error(io::Error::last_os_error()));
+    }
+    Ok(info.nNumberOfLinks)
+}
+
+/// Rejects a checked write/remove on a multi-link regular file
+/// (spec §5.1 #4): hardlinks are indistinguishable by path identity.
+#[cfg(windows)]
+fn win_reject_multi_link(file: &File, verb: &'static str) -> Result<(), FsError> {
+    let meta = file.metadata().map_err(map_io_error)?;
+    if meta.is_file() && win_nlink(file)? > 1 {
+        return Err(FsError::PolicyDenied { verb });
+    }
+    Ok(())
+}
+
+/// Sets or clears the readonly attribute on an already-verified open
+/// handle via `SetFileInformationByHandle(FileBasicInfo)` — never a
+/// path-based `set_permissions` on a possibly swapped leaf.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win_set_readonly(file: &File, readonly: bool) -> Result<(), FsError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FileBasicInfo,
+        GetFileInformationByHandleEx, SetFileInformationByHandle,
+    };
+    let handle = file.as_raw_handle().cast();
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: live handle; `info` writable for the struct size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(map_io_error(io::Error::last_os_error()));
+    }
+    if readonly {
+        info.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+    } else {
+        info.FileAttributes &= !FILE_ATTRIBUTE_READONLY;
+    }
+    if info.FileAttributes == 0 {
+        info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    }
+    // SAFETY: same live handle; `info` remains valid for the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(map_io_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Marks the object behind a verified held handle for deletion on
+/// last-handle-close (`FileDispositionInfo`). The deletion acts on
+/// the handle itself, so no pathname re-resolution can redirect it.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win_delete_handle(file: &File) -> Result<(), FsError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: live handle; `info` remains valid for the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(map_io_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// True when two paths resolve (through verified attribute pins) to
+/// the same file identity (`FILE_ID_INFO` volume + 128-bit file id).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
+        let file = win_pin(path).ok()?;
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: live handle; `info` writable for the struct size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        (ok != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+    matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Case-insensitive component-wise path equality (Windows semantics
+/// for the common case; case-sensitive volumes remain a documented
+/// residual in spec §5.1 #3 mitigation via final-path verification).
+#[cfg(windows)]
+fn win_path_eq_ci(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        // Normalize `\\?\`/`//?/` verbatim prefixes first so a plain
+        // `C:\foo` compares equal to (and a descendant of) `\\?\C:\foo`.
+        let stripped = strip_windows_verbatim_prefix(p);
+        stripped
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+                Component::Prefix(_) | Component::RootDir => {
+                    Some(c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
+/// Case-insensitive `path == prefix || path` starts with `prefix`.
+#[cfg(windows)]
+fn win_path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        // Normalize `\\?\`/`//?/` verbatim prefixes first so mixed
+        // plain/verbatim spellings still match (copy-into-descendant
+        // and ancestor guards).
+        let stripped = strip_windows_verbatim_prefix(p);
+        stripped
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+                Component::Prefix(_) | Component::RootDir => {
+                    Some(c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let (path_parts, prefix_parts) = (norm(path), norm(prefix));
+    path_parts.len() >= prefix_parts.len() && path_parts[..prefix_parts.len()] == prefix_parts[..]
 }
 
 /// Policy denial for a symlink swapped in at a checked leaf (Unix).
@@ -172,8 +505,118 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     PathBuf::from(strip_windows_verbatim_prefix_str(&path.to_string_lossy()))
 }
 
+/// Strict Windows checked-path pre-validator (spec §5.1 #3, P6-04b):
+/// rejects drive-relative paths (`C:foo`, bare `C:`), root-relative
+/// paths without a drive (`\foo`), device/UNC (and verbatim
+/// non-drive) prefixes — standard verbatim drive paths
+/// (`\\?\C:\...`) are stripped and validated as drive paths,
+/// ADS (`:` anywhere outside the `X:\` drive prefix), reserved DOS
+/// device stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
+/// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`), and trailing dots/spaces in
+/// any component. Runs before any `CreateFileW` so device names are
+/// never opened.
+#[cfg(windows)]
+fn validate_checked_windows_path(path: &Path) -> Result<(), FsError> {
+    let owned = path.to_string_lossy().into_owned();
+    let invalid = |reason: &'static str| FsError::InvalidPath {
+        reason,
+        source: None,
+    };
+    // Standard verbatim drive paths (`\\?\C:\...`, as produced by
+    // `std::fs::canonicalize` on Windows) are allowed (Rev #8):
+    // strip the `\\?\` prefix and validate the remaining drive path
+    // exactly like an ordinary absolute drive path. Verbatim UNC
+    // (`\\?\UNC\...`), device (`\\.\...`), and plain UNC prefixes
+    // stay rejected.
+    let text: &str = match owned
+        .strip_prefix(r"\\?\")
+        .or_else(|| owned.strip_prefix("//?/"))
+    {
+        Some(rest) => {
+            let rest_bytes = rest.as_bytes();
+            let is_drive = rest_bytes.len() >= 3
+                && rest_bytes[0].is_ascii_alphabetic()
+                && rest_bytes[1] == b':'
+                && (rest_bytes[2] == b'\\' || rest_bytes[2] == b'/');
+            if !is_drive {
+                return Err(invalid(
+                    "windows device and UNC prefixes are not allowed in checked paths",
+                ));
+            }
+            rest
+        }
+        None => {
+            for prefix in [r"\\.\", "//./", r"\\", "//"] {
+                if owned.starts_with(prefix) {
+                    return Err(invalid(
+                        "windows device and UNC prefixes are not allowed in checked paths",
+                    ));
+                }
+            }
+            owned.as_str()
+        }
+    };
+    let bytes = text.as_bytes();
+    // Root-relative without a drive (`\foo`, `/foo` as whole path is
+    // handled by anchoring before this runs for relative inputs;
+    // a leading separator here means no drive prefix was present).
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive {
+        // Drive-relative: `C:foo` or bare `C:` (hidden current-dir state).
+        if bytes.len() == 2 || !(bytes[2] == b'\\' || bytes[2] == b'/') {
+            return Err(invalid(
+                "drive-relative windows paths are not allowed in checked paths",
+            ));
+        }
+        // ADS: any colon past the drive prefix (`C:\dir\file.txt:stream`).
+        if text[3..].contains(':') {
+            return Err(invalid(
+                "alternate data streams are not allowed in checked paths",
+            ));
+        }
+    } else if text.starts_with(['\\', '/']) {
+        return Err(invalid(
+            "root-relative windows paths without a drive are not allowed in checked paths",
+        ));
+    } else if text.contains(':') {
+        return Err(invalid(
+            "alternate data streams are not allowed in checked paths",
+        ));
+    }
+    for component in text.split(['\\', '/']) {
+        if component.is_empty() || component == "." || component == ".." {
+            continue;
+        }
+        if component.ends_with([' ', '.']) {
+            return Err(invalid(
+                "windows path components must not end with a dot or space in checked paths",
+            ));
+        }
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or(component)
+            .trim_end_matches([' ', '.']);
+        let upper = stem.to_ascii_uppercase();
+        let reserved = matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'));
+        if reserved {
+            return Err(invalid(
+                "reserved DOS device names are not allowed in checked paths",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Absolute spelling of `path` anchored at the current directory.
 fn absolute_path(path: &Path) -> Result<PathBuf, FsError> {
+    #[cfg(windows)]
+    validate_checked_windows_path(path)?;
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
@@ -190,6 +633,8 @@ fn absolute_path(path: &Path) -> Result<PathBuf, FsError> {
 /// leaf as "the pinned root descriptor itself" instead of rejecting it.
 fn anchored_components(path: &Path) -> Result<Vec<OsString>, FsError> {
     validate_path(path)?;
+    #[cfg(windows)]
+    validate_checked_windows_path(path)?;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -225,7 +670,7 @@ fn is_root_leaf(leaf: &std::ffi::OsStr) -> bool {
 
 /// Joins a display parent and a child name with the platform separator
 /// without doubling it at a root parent (`/` or `C:\`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_display(parent: &str, name: &str) -> String {
     if parent.is_empty() {
         return name.to_owned();
@@ -256,7 +701,16 @@ pub fn open_parent_dir_nofollow(path: &Path) -> Result<(File, OsString), FsError
         }
         #[cfg(windows)]
         {
-            return Err(windows_checked_denied("fs:read"));
+            // Filesystem (drive) root: pin it directly.
+            let absolute = absolute_path(path)?;
+            let root = absolute
+                .ancestors()
+                .last()
+                .unwrap_or(Path::new("\\"))
+                .to_path_buf();
+            let file = win_pin(&root)?;
+            win_verify_opened(&file, &root, "fs:read")?;
+            return Ok((file, OsString::new()));
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -274,8 +728,19 @@ pub fn open_parent_dir_nofollow(path: &Path) -> Result<(File, OsString), FsError
     }
     #[cfg(windows)]
     {
-        let _ = (parents, leaf);
-        Err(windows_checked_denied("fs:read"))
+        let _ = parents;
+        let absolute = absolute_path(path)?;
+        let parent = absolute
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("\\"));
+        // Verify the full ancestor chain, then return a readable
+        // directory pin for the parent (held by callers for the
+        // operation's duration; share mode denies delete/rename).
+        let _pins = win_verify_ancestors(&absolute, "fs:read")?;
+        let file = win_open_with(&parent, |cmd| cmd.read(true))?;
+        win_verify_opened(&file, &parent, "fs:read")?;
+        Ok((file, leaf))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -342,10 +807,10 @@ fn extra_oflags(extra_flags: u32) -> rustix::fs::OFlags {
 /// Unix: opens `/`, then each parent directory with
 /// `RDONLY | DIRECTORY | NOFOLLOW | CLOEXEC`, then the leaf relative to
 /// the pinned parent descriptor with the caller's access/creation
-/// flags plus `NOFOLLOW | CLOEXEC`. Windows: fails closed with
-/// `PolicyDenied` until Phase 6 implements handle-relative
-/// `NtCreateFile` opens; a path-based open would verify the pathname
-/// rather than the opened handle and race an ancestor swap.
+/// flags plus `NOFOLLOW | CLOEXEC`. Windows: `CreateFileW` with
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, a
+/// pre-open reparse probe for write modes, and handle attribute +
+/// final-path verification (see the module docs).
 pub fn open_checked_nofollow(path: &Path, options: &CheckedOpenOptions) -> Result<File, FsError> {
     let components = anchored_components(path)?;
     if components.is_empty() {
@@ -368,7 +833,15 @@ pub fn open_checked_nofollow(path: &Path, options: &CheckedOpenOptions) -> Resul
         }
         #[cfg(windows)]
         {
-            return Err(windows_checked_denied("fs:read"));
+            let absolute = absolute_path(path)?;
+            let root = absolute
+                .ancestors()
+                .last()
+                .unwrap_or(Path::new("\\"))
+                .to_path_buf();
+            let file = win_open_with(&root, |cmd| cmd.read(true))?;
+            win_verify_opened(&file, &root, "fs:read")?;
+            return Ok(file);
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -429,8 +902,63 @@ pub fn open_checked_nofollow(path: &Path, options: &CheckedOpenOptions) -> Resul
         } else {
             "fs:read"
         };
-        let _ = (parents, leaf, options);
-        Err(windows_checked_denied(verb))
+        let _ = parents;
+        let _ = leaf;
+        let absolute = absolute_path(path)?;
+        // Ancestor pins are held across the leaf open (share modes deny
+        // delete/rename of each pinned directory name meanwhile).
+        let _pins = win_verify_ancestors(&absolute, verb)?;
+        // An existing reparse leaf is rejected by probe *before* any
+        // write-mode open, so create/truncate can never follow it.
+        let existing = win_probe_leaf(&absolute, verb)?;
+        if options.create_new && existing.is_some() {
+            return Err(FsError::AlreadyExists {
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            });
+        }
+        let read = options.read;
+        let write = options.write || options.append;
+        let append = options.append;
+        let create = options.create || options.create_new;
+        let create_new = options.create_new;
+        let truncate = options.truncate;
+        let sync_flag = options.extra_flags & super::O_SYNC != 0;
+        let file = win_open_with(&absolute, |cmd| {
+            // Never truncate at open: a hardlink/reparse leaf swapped
+            // in after the probe must be rejected on the *opened*
+            // handle before any modification (P6-04a/Rev #1). The
+            // truncate below runs via `set_len` only after
+            // `win_verify_opened` + `win_reject_multi_link` pass.
+            cmd.read(read)
+                .write(write)
+                .append(append)
+                .create_new(create_new)
+                .create(create && !create_new);
+            if sync_flag {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+                cmd.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT
+                        | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
+                        | FILE_FLAG_WRITE_THROUGH,
+                );
+            }
+            cmd
+        })?;
+        win_verify_opened(&file, &absolute, verb)?;
+        if options.write || options.append || options.truncate {
+            win_reject_multi_link(&file, verb)?;
+        }
+        if truncate && write {
+            file.set_len(0).map_err(map_io_error)?;
+        }
+        let meta = file.metadata().map_err(map_io_error)?;
+        if options.directory && !meta.is_dir() {
+            return Err(FsError::NotADirectory {
+                source: io::Error::from(io::ErrorKind::NotADirectory),
+            });
+        }
+        Ok(file)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -534,14 +1062,30 @@ pub fn stat_checked_nofollow(path: &Path, follow: bool) -> Result<FileInfo, FsEr
     }
     #[cfg(not(unix))]
     {
-        let _ = (parent, leaf);
-        // Windows: no handle-relative stat exists yet, and a path-based
-        // metadata call would race an ancestor reparse swap. Fail
-        // closed until Phase 6 (spec §8.1 #5).
         #[cfg(windows)]
         {
             let _ = follow;
-            return Err(windows_checked_denied("fs:read"));
+            // The parent pin already verified every ancestor. The leaf
+            // is pinned with OPEN_REPARSE_POINT and reported as itself
+            // (a reparse leaf stats as a link, never its target).
+            if is_root_leaf(&leaf) {
+                let meta = parent.metadata().map_err(map_io_error)?;
+                return Ok(super::ops::file_info_from_metadata(&meta));
+            }
+            let absolute = absolute_path(path)?;
+            let file = win_pin(&absolute)?;
+            let meta = file.metadata().map_err(map_io_error)?;
+            // Verify every opened non-link handle against its final
+            // path; a reparse leaf is reported as itself from this
+            // OPEN_REPARSE_POINT pin, never followed.
+            if !super::ops::is_symlink_or_reparse(&meta) {
+                win_verify_opened(&file, &absolute, "fs:read")?;
+            }
+            return Ok(super::ops::file_info_from_metadata(&meta));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (parent, leaf);
         }
         #[cfg(not(windows))]
         {
@@ -627,10 +1171,35 @@ pub fn unlink_checked_nofollow(path: &Path) -> Result<(), FsError> {
     }
     #[cfg(windows)]
     {
-        let _ = (parent, leaf);
-        // No handle-relative unlink exists on Windows; a path-based
-        // removal could race a reparse swap after verification.
-        Err(windows_checked_denied("fs:remove"))
+        let _ = parent;
+        let _ = leaf;
+        // The parent pin verified every ancestor. The leaf pin is
+        // inspected, then dropped (releasing share locks) before the
+        // removal syscall: a reparse leaf is removed as itself
+        // (`RemoveDirectoryW` on a junction removes the junction, not
+        // its target), never followed.
+        let absolute = absolute_path(path)?;
+        // Ancestor pins are held across the removal, and the leaf is
+        // deleted through its own verified DELETE-access handle
+        // (`FileDispositionInfo`), never a pathname re-open.
+        let _pins = win_verify_ancestors(&absolute, "fs:remove")?;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = win_open_with(&absolute, |cmd| {
+            cmd.access_mode(0x0001_0000 | 0x0000_0080) // DELETE | FILE_READ_ATTRIBUTES
+        })?;
+        let meta = file.metadata().map_err(map_io_error)?;
+        let is_reparse = super::ops::is_symlink_or_reparse(&meta);
+        if meta.is_dir() && !is_reparse {
+            Err(FsError::IsADirectory {
+                source: io::Error::from(io::ErrorKind::IsADirectory),
+            })
+        } else {
+            if !is_reparse {
+                win_verify_opened(&file, &absolute, "fs:remove")?;
+            }
+            win_reject_multi_link(&file, "fs:remove")?;
+            win_delete_handle(&file)
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -643,6 +1212,7 @@ pub fn unlink_checked_nofollow(path: &Path) -> Result<(), FsError> {
 
 /// Renames `old_path` to `new_path` with both parents pinned no-follow
 /// (`renameat` on Unix between the two pinned parent descriptors).
+#[allow(unsafe_code)]
 pub fn rename_checked_nofollow(old_path: &Path, new_path: &Path) -> Result<(), FsError> {
     let (old_parent, old_leaf) = open_parent_dir_nofollow(old_path)?;
     let (new_parent, new_leaf) = open_parent_dir_nofollow(new_path)?;
@@ -660,10 +1230,113 @@ pub fn rename_checked_nofollow(old_path: &Path, new_path: &Path) -> Result<(), F
     }
     #[cfg(windows)]
     {
-        let _ = (old_parent, old_leaf, new_parent, new_leaf);
-        // No handle-relative rename exists on Windows; a path-based
-        // rename could race a reparse swap after verification.
-        Err(windows_checked_denied("fs:write"))
+        let _ = &old_parent;
+        let _ = &old_leaf;
+        let _ = &new_parent;
+        // Handle-based rename (P6-04a/Rev #1): the verified source
+        // handle stays OPEN across the move and `FileRenameInfo`
+        // acts on that handle — no leaf handle is dropped before a
+        // pathname-based `MoveFileExW` could be redirected by a
+        // swapped leaf. The destination parent is likewise held
+        // (pin-verified ancestors plus an explicit write-attributes
+        // parent handle) and passed as `RootDirectory`, so the new
+        // leaf name resolves relative to the pinned directory, not
+        // a re-resolvable path. A reparse source moves as a link,
+        // never followed.
+        let old_abs = absolute_path(old_path)?;
+        let new_abs = absolute_path(new_path)?;
+        let _old_pins = win_verify_ancestors(&old_abs, "fs:write")?;
+        let _new_pins = win_verify_ancestors(&new_abs, "fs:write")?;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+        };
+        let src_file = win_open_with(&old_abs, |cmd| {
+            cmd.access_mode(0x0001_0000 | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES)
+            // DELETE | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES
+        })?;
+        let src_meta = src_file.metadata().map_err(map_io_error)?;
+        let src_is_reparse = super::ops::is_symlink_or_reparse(&src_meta);
+        if !src_is_reparse {
+            win_verify_opened(&src_file, &old_abs, "fs:write")?;
+            // A multi-link source is indistinguishable by path
+            // identity from its other names: refuse to move it
+            // (P6-04a).
+            win_reject_multi_link(&src_file, "fs:write")?;
+        }
+        if win_path_eq_ci(&old_abs, &new_abs) {
+            // Self-rename is a no-op only when the source actually
+            // exists (the held handle above already proved it does);
+            // a missing source must not silently succeed.
+            return Ok(());
+        }
+        if src_meta.is_dir() && !src_is_reparse && win_path_starts_with_ci(&new_abs, &old_abs) {
+            return Err(FsError::SubdirectoryMove);
+        }
+        // Destination parent handle (write-attributes access for the
+        // rename-info call), verified and held across the move.
+        let dest_parent_abs = new_abs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("\\"));
+        let dest_parent_file = win_open_with(&dest_parent_abs, |cmd| {
+            cmd.access_mode(FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES)
+        })?;
+        win_verify_opened(&dest_parent_file, &dest_parent_abs, "fs:write")?;
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+        };
+        let wide_name: Vec<u16> = new_leaf.encode_wide().collect();
+        if wide_name.is_empty() || wide_name.contains(&0) {
+            return Err(FsError::InvalidArgument {
+                reason: "path contains NUL",
+            });
+        }
+        let header = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let name_bytes = wide_name.len().saturating_mul(2);
+        if name_bytes > u32::MAX as usize {
+            return Err(FsError::TooLarge {
+                limit: u64::from(u32::MAX),
+                actual: Some(name_bytes as u64),
+            });
+        }
+        let total = header.saturating_add(name_bytes);
+        // `BufferSize` must cover the whole `FILE_RENAME_INFO`:
+        // for a 1-char name on 64-bit Windows `header + name_bytes`
+        // is smaller than `size_of::<FILE_RENAME_INFO>()`.
+        let buffer_size = total.max(std::mem::size_of::<FILE_RENAME_INFO>());
+        let buffer_size_u32 = u32::try_from(buffer_size).map_err(|_| FsError::TooLarge {
+            limit: u64::from(u32::MAX),
+            actual: Some(buffer_size as u64),
+        })?;
+        // 8-byte-aligned zeroed buffer sized for header + leaf name.
+        let mut buf = vec![0u64; buffer_size.div_ceil(8).max(1)];
+        // SAFETY: `buf` outlives the call, is writable for
+        // `buffer_size` bytes, and both handles are live;
+        // `RootDirectory` is the held verified destination-parent
+        // handle and `FileName` (length-prefixed, not
+        // NUL-terminated) is the leaf name.
+        let rename_ok = unsafe {
+            let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            (*info).Anonymous.ReplaceIfExists = true;
+            (*info).RootDirectory = dest_parent_file.as_raw_handle().cast();
+            (*info).FileNameLength = name_bytes as u32;
+            let name_ptr = (info as *mut u8).add(header).cast::<u16>();
+            std::ptr::copy_nonoverlapping(wide_name.as_ptr(), name_ptr, wide_name.len());
+            SetFileInformationByHandle(
+                src_file.as_raw_handle().cast(),
+                FileRenameInfo,
+                info.cast(),
+                buffer_size_u32,
+            ) != 0
+        };
+        if rename_ok {
+            Ok(())
+        } else {
+            Err(map_io_error(io::Error::last_os_error()))
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -716,8 +1389,22 @@ pub fn chmod_checked_nofollow(path: &Path, mode: u32, follow: bool) -> Result<()
     }
     #[cfg(windows)]
     {
-        let _ = (parent, leaf, follow, mode);
-        Err(windows_checked_denied("fs:metadata"))
+        let _ = (parent, leaf, follow);
+        // Windows has no mode bits: only the readonly attribute maps.
+        // A reparse leaf is denied (never chmod its target through the
+        // link); the attribute change goes through the pinned handle's
+        // verified path while the parent pin denies rename sharing.
+        let absolute = absolute_path(path)?;
+        let _pins = win_verify_ancestors(&absolute, "fs:metadata")?;
+        // Open the leaf once with write-attributes access, verify the
+        // handle, and mutate through it (`FileBasicInfo`) while the
+        // ancestor pins are held — never a path-based set_permissions
+        // after dropping a probe pin.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+        let file = win_open_with(&absolute, |cmd| cmd.access_mode(FILE_WRITE_ATTRIBUTES))?;
+        win_verify_opened(&file, &absolute, "fs:metadata")?;
+        win_set_readonly(&file, mode & 0o222 == 0)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -784,6 +1471,7 @@ pub fn chown_checked_nofollow(
 
 /// Sets access/modification times relative to the pinned parent
 /// (`utimensat` on Unix; `AT_SYMLINK_NOFOLLOW` when `follow` is false).
+#[allow(unsafe_code)]
 pub fn utimes_checked_nofollow(
     path: &Path,
     atime_secs: f64,
@@ -836,8 +1524,56 @@ pub fn utimes_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = (parent, leaf, atime, mtime, atime_secs, mtime_secs, follow);
-        Err(windows_checked_denied("fs:metadata"))
+        let _ = (parent, leaf, atime_secs, mtime_secs, follow);
+        // `SetFileTime` on the pinned leaf handle: a reparse leaf is
+        // denied by probe before the call, so times never land on a
+        // link target.
+        #[allow(unsafe_code)]
+        fn to_filetime(t: std::time::SystemTime) -> windows_sys::Win32::Foundation::FILETIME {
+            use windows_sys::Win32::Foundation::FILETIME;
+            const EPOCH_OFFSET_SECS: i128 = 11_644_473_600;
+            let ticks: i128 = match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => {
+                    (i128::try_from(d.as_secs()).unwrap_or(i128::MAX) + EPOCH_OFFSET_SECS)
+                        * 10_000_000
+                        + i128::from(d.subsec_nanos()) / 100
+                }
+                Err(e) => {
+                    let nanos = i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX);
+                    EPOCH_OFFSET_SECS * 10_000_000 - (nanos / 100)
+                }
+            };
+            let ticks = ticks.max(0) as u64;
+            FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            }
+        }
+        let absolute = absolute_path(path)?;
+        let _pins = win_verify_ancestors(&absolute, "fs:metadata")?;
+        let _ = win_probe_leaf(&absolute, "fs:metadata")?;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_WRITE_ATTRIBUTES, SetFileTime};
+        let file = win_open_with(&absolute, |cmd| cmd.access_mode(FILE_WRITE_ATTRIBUTES))?;
+        win_verify_opened(&file, &absolute, "fs:metadata")?;
+        let atime_ft = to_filetime(atime);
+        let mtime_ft = to_filetime(mtime);
+        // SAFETY: `file` is a live handle opened with write-attributes
+        // rights; both FILETIME values outlive the call.
+        let ok = unsafe {
+            SetFileTime(
+                file.as_raw_handle().cast(),
+                std::ptr::null(),
+                &raw const atime_ft,
+                &raw const mtime_ft,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(map_io_error(io::Error::last_os_error()))
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -862,8 +1598,8 @@ pub fn open_dir_checked_nofollow(path: &Path) -> Result<File, FsError> {
 }
 
 /// Lists one directory from its pinned descriptor (`Dir::read_from`
-/// on Unix; fails closed with `PolicyDenied` on Windows until Phase 6
-/// implements handle-relative opens), sorted by name. No path-based
+/// on Unix; the verified no-follow handle listing on Windows), sorted
+/// by name. No path-based
 /// re-open of the directory or its children happens after the pinned
 /// open.
 pub fn read_dir_checked_nofollow(path: &Path) -> Result<Vec<DirEntry>, FsError> {
@@ -874,8 +1610,49 @@ pub fn read_dir_checked_nofollow(path: &Path) -> Result<Vec<DirEntry>, FsError> 
     }
     #[cfg(windows)]
     {
-        let _ = path;
-        Err(windows_checked_denied("fs:list"))
+        // Ancestor pins verified first; `readdir_nofollow_handle` then
+        // opens the directory itself with
+        // OPEN_REPARSE_POINT|BACKUP_SEMANTICS, rejects reparse/non-dir
+        // handles, and classifies children from the handle's own
+        // `FILE_FULL_DIR_INFO` attributes (no per-child path re-open).
+        let absolute = absolute_path(path)?;
+        let _pins = win_verify_ancestors(&absolute, "fs:list")?;
+        match win_probe_leaf(&absolute, "fs:list")? {
+            Some(meta) if meta.is_dir() => {}
+            Some(_) => {
+                return Err(FsError::InvalidPath {
+                    reason: "refusing to enumerate a non-directory or reparse point",
+                    source: None,
+                });
+            }
+            None => {
+                return Err(FsError::NotFound {
+                    source: io::Error::from(io::ErrorKind::NotFound),
+                });
+            }
+        }
+        // Hold a verified leaf pin across the listing so the
+        // directory name cannot be swapped mid-enumeration; the
+        // listing handle itself opens with WIN_SHARE (see ops).
+        let _leaf_pin = win_pin(&absolute)?;
+        win_verify_opened(&_leaf_pin, &absolute, "fs:list")?;
+        let listing = super::ops::readdir_nofollow_handle(
+            &absolute,
+            None,
+            None,
+            super::MAX_READDIR_ENTRIES,
+            usize::MAX,
+        )?;
+        Ok(listing
+            .children
+            .into_iter()
+            .map(|child| DirEntry {
+                name: child.name,
+                is_file: child.is_file,
+                is_directory: child.is_dir,
+                is_symlink: child.is_reparse,
+            })
+            .collect())
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -959,7 +1736,21 @@ pub fn read_dir_recursive_checked_nofollow(path: &Path) -> Result<Vec<RecursiveD
     }
     #[cfg(windows)]
     {
-        Err(windows_checked_denied("fs:list"))
+        // Each level re-verifies its ancestor chain and lists from a
+        // no-follow handle; symlink/reparse children are recorded but
+        // never descended into.
+        let root_display = absolute_path(path)?.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        let mut remaining = super::MAX_READDIR_ENTRIES;
+        walk_recursive_windows(
+            &absolute_path(path)?,
+            &root_display,
+            "",
+            0,
+            &mut remaining,
+            &mut out,
+        )?;
+        Ok(out)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -968,6 +1759,53 @@ pub fn read_dir_recursive_checked_nofollow(path: &Path) -> Result<Vec<RecursiveD
             reason: "checked recursive directory read is not supported on this platform",
         })
     }
+}
+
+/// Windows recursive walk (see [`read_dir_recursive_checked_nofollow`]).
+#[cfg(windows)]
+fn walk_recursive_windows(
+    dir: &Path,
+    parent_display: &str,
+    rel_parent: &str,
+    depth: usize,
+    remaining: &mut usize,
+    out: &mut Vec<RecursiveDirEntry>,
+) -> Result<(), FsError> {
+    if depth > super::MAX_READDIR_DEPTH {
+        return Err(FsError::InvalidArgument {
+            reason: "readdir recursive exceeded maximum directory depth",
+        });
+    }
+    for entry in read_dir_checked_nofollow(dir)? {
+        if *remaining == 0 {
+            return Err(FsError::InvalidArgument {
+                reason: "readdir recursive exceeded maximum entry count",
+            });
+        }
+        *remaining -= 1;
+        let relative_path = join_display(rel_parent, &entry.name);
+        out.push(RecursiveDirEntry {
+            name: entry.name.clone(),
+            relative_path: relative_path.clone(),
+            parent_path: parent_display.to_owned(),
+            is_file: entry.is_file,
+            is_directory: entry.is_directory,
+            is_symlink: entry.is_symlink,
+        });
+        if entry.is_directory && !entry.is_symlink {
+            let child = dir.join(&entry.name);
+            let child_parent = join_display(parent_display, &entry.name);
+            walk_recursive_windows(
+                &child,
+                &child_parent,
+                &relative_path,
+                depth + 1,
+                remaining,
+                out,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Unix recursive walk over pinned descriptors (see
@@ -1082,10 +1920,64 @@ pub fn mkdir_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = (mode_bits, recursive);
-        // No handle-relative mkdir exists on Windows; a path-based
-        // creation could race a reparse swap after verification.
-        Err(windows_checked_denied("fs:write"))
+        let _ = mode_bits;
+        // Each existing component is pin-verified (never a reparse
+        // point) level by level; a missing component is created only
+        // after its parent chain verified, then itself pin-verified.
+        let absolute = absolute_path(path)?;
+        let mut prefixes: Vec<&Path> = absolute.ancestors().collect();
+        prefixes.reverse();
+        if !recursive {
+            // Only the full path may be missing; every ancestor must
+            // already exist as a verified directory.
+            let _pins = win_verify_ancestors(&absolute, "fs:write")?;
+            match win_probe_leaf(&absolute, "fs:write")? {
+                Some(_) => {
+                    return Err(FsError::AlreadyExists {
+                        source: io::Error::from(io::ErrorKind::AlreadyExists),
+                    });
+                }
+                None => {
+                    let _gate = super::creation_gate();
+                    std::fs::create_dir(&absolute).map_err(map_io_error)?;
+                    let _ = win_probe_leaf(&absolute, "fs:write")?;
+                    Ok(())
+                }
+            }
+        } else {
+            // Verified pins for every level are RETAINED in `pins`
+            // for the whole walk, so an ancestor-to-junction swap
+            // mid-walk cannot redirect a later `create_dir`.
+            let mut pins: Vec<File> = Vec::new();
+            for prefix in prefixes {
+                match win_pin(prefix) {
+                    Ok(file) => {
+                        win_verify_opened(&file, prefix, "fs:write")?;
+                        let meta = file.metadata().map_err(map_io_error)?;
+                        if !meta.is_dir() {
+                            return Err(FsError::NotADirectory {
+                                source: io::Error::from(io::ErrorKind::NotADirectory),
+                            });
+                        }
+                        pins.push(file);
+                    }
+                    Err(error) if error.code() == crate::fs::FsErrorCode::NotFound => {
+                        let _gate = super::creation_gate();
+                        match std::fs::create_dir(prefix) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(map_io_error(e)),
+                        }
+                        let file = win_pin(prefix)?;
+                        win_verify_opened(&file, prefix, "fs:write")?;
+                        pins.push(file);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let _ = &pins;
+            Ok(())
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1133,8 +2025,19 @@ pub fn remove_checked_nofollow_authorized(
     }
     #[cfg(windows)]
     {
-        let _ = (options, authorize);
-        Err(windows_checked_denied("fs:remove"))
+        let absolute = absolute_path(path)?;
+        if absolute
+            .ancestors()
+            .last()
+            .is_some_and(|root| absolute == root)
+        {
+            return Err(FsError::InvalidPath {
+                reason: "the filesystem root cannot be removed",
+                source: None,
+            });
+        }
+        let _pins = win_verify_ancestors(&absolute, "fs:remove")?;
+        win_remove_at(&absolute, options.recursive, 0, authorize)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1143,6 +2046,100 @@ pub fn remove_checked_nofollow_authorized(
             reason: "checked remove is not supported on this platform",
         })
     }
+}
+
+/// Windows recursive removal: each entry is pin-probed (reparse
+/// leaves are removed as themselves, never followed), authorized
+/// during the traversal before removal, and children are listed only
+/// from verified no-follow directory handles.
+#[cfg(windows)]
+fn win_remove_at(
+    path: &Path,
+    recursive: bool,
+    depth: usize,
+    authorize: CheckedAuthorize<'_>,
+) -> Result<(), FsError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let absolute = absolute_path(path)?;
+    // Ancestor pins are verified (and held) by this call itself:
+    // deletion must never act through a swapped ancestor chain
+    // (P6-04a/Rev #2).
+    let _pins = win_verify_ancestors(&absolute, "fs:remove")?;
+    // Probe the leaf with an attribute-only pin first — no
+    // delete-access handle is held while children are listed and
+    // removed (a DELETE handle without delete-sharing conflicts
+    // with the listing/child handles).
+    let (is_reparse, is_directory, probe_identity) = {
+        let file = win_pin(&absolute)?;
+        let meta = file.metadata().map_err(map_io_error)?;
+        let is_reparse = super::ops::is_symlink_or_reparse(&meta);
+        if !is_reparse {
+            win_verify_opened(&file, &absolute, "fs:remove")?;
+        }
+        (
+            is_reparse,
+            meta.is_dir() && !is_reparse,
+            super::ops::windows_file_identity(&file),
+        )
+    };
+    authorize(path, CheckedFsVerb::Remove, is_directory)?;
+    // Fail closed before recursively deleting any children when the
+    // probed identity is missing or carries no file index: without a
+    // verified identity the later reopen check cannot prove the leaf
+    // being deleted is the probed/authorized one, so no child may be
+    // removed on the strength of an unverifiable probe.
+    if probe_identity.is_none_or(|identity| identity.1 == 0) {
+        return Err(FsError::PolicyDenied { verb: "fs:remove" });
+    }
+    if is_directory && recursive {
+        if depth >= super::MAX_CP_DEPTH {
+            return Err(FsError::InvalidArgument {
+                reason: "directory removal exceeded maximum depth",
+            });
+        }
+        // List through the verified no-follow handle listing (which
+        // verifies the final path of its own handle), remove the
+        // children, and let that listing handle drop before the
+        // leaf itself is opened for deletion below.
+        let children = read_dir_checked_nofollow(&absolute)?;
+        for entry in children {
+            win_remove_at(&absolute.join(&entry.name), true, depth + 1, authorize)?;
+        }
+    }
+    // Only now open the leaf with DELETE access, verify the opened
+    // handle, and delete through the handle itself
+    // (`FileDispositionInfo`) — never by pathname re-resolution.
+    let file = win_open_with(&absolute, |cmd| {
+        cmd.access_mode(0x0001_0000 | 0x0000_0080) // DELETE | FILE_READ_ATTRIBUTES
+    })?;
+    // Re-inspect the reopened DELETE handle itself (P6-04a): the
+    // probe verdict is stale by now (children were listed/removed in
+    // between), so a reparse→hardlink swap must not skip the
+    // multi-link rejection, and an identity change must not delete a
+    // different file than the one probed/authorized.
+    let fresh_meta = file.metadata().map_err(map_io_error)?;
+    let fresh_is_reparse = super::ops::is_symlink_or_reparse(&fresh_meta);
+    // Fail closed when either identity query fails or the
+    // filesystem supplies no file index (zero): without a verified
+    // identity match the reopened handle may be a different file
+    // than the probed/authorized one.
+    let (Some(probe), Some(fresh)) = (probe_identity, super::ops::windows_file_identity(&file))
+    else {
+        return Err(FsError::PolicyDenied { verb: "fs:remove" });
+    };
+    if probe.1 == 0 || fresh.1 == 0 || probe != fresh {
+        return Err(FsError::PolicyDenied { verb: "fs:remove" });
+    }
+    if !fresh_is_reparse {
+        win_verify_opened(&file, &absolute, "fs:remove")?;
+        win_reject_multi_link(&file, "fs:remove")?;
+    } else if !is_reparse {
+        // Regular file swapped for a reparse point after the probe:
+        // refuse rather than deleting whichever object now sits at
+        // the path.
+        return Err(FsError::PolicyDenied { verb: "fs:remove" });
+    }
+    win_delete_handle(&file)
 }
 
 /// Recursive pinned removal under `parent` (Unix), authorizing every
@@ -1230,8 +2227,7 @@ pub fn truncate_checked_nofollow(path: &Path, len: u64) -> Result<(), FsError> {
 }
 
 /// Reads a symlink target relative to its pinned parent (`readlinkat`
-/// on Unix). On Windows this fails closed with `PolicyDenied` until
-/// Phase 6 implements handle-relative operations.
+/// on Unix; the pin-verified link on Windows).
 pub fn readlink_checked_nofollow(path: &Path) -> Result<PathBuf, FsError> {
     validate_path(path)?;
     #[cfg(unix)]
@@ -1253,8 +2249,22 @@ pub fn readlink_checked_nofollow(path: &Path) -> Result<PathBuf, FsError> {
     }
     #[cfg(windows)]
     {
-        let _ = path;
-        Err(windows_checked_denied("fs:read"))
+        // Ancestors pin-verified; the leaf pin must itself be a reparse
+        // point, and `read_link` reads the link's own stored target
+        // (it never dereferences to the target's contents).
+        let absolute = absolute_path(path)?;
+        let _pins = win_verify_ancestors(&absolute, "fs:read")?;
+        let meta = {
+            let file = win_pin(&absolute)?;
+            file.metadata().map_err(map_io_error)?
+        };
+        if !super::ops::is_symlink_or_reparse(&meta) {
+            return Err(FsError::InvalidPath {
+                reason: "path is not a symbolic link",
+                source: None,
+            });
+        }
+        std::fs::read_link(&absolute).map_err(map_io_error)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1368,8 +2378,38 @@ pub fn copy_file_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = (src, options);
-        Err(windows_checked_denied("fs:write"))
+        // Both ends go through the checked open (reparse-proof): the
+        // destination is opened without truncation first, identity
+        // (volume+file index) is compared against the source handle,
+        // and only then truncated and written.
+        let mut dst_file = open_checked_nofollow(
+            destination,
+            &CheckedOpenOptions {
+                write: true,
+                create: true,
+                create_new: !options.overwrite,
+                ..CheckedOpenOptions::default()
+            },
+        )?;
+        let dst_meta = dst_file.metadata().map_err(map_io_error)?;
+        if !dst_meta.file_type().is_file() {
+            return Err(FsError::InvalidArgument {
+                reason: "copy_file destination must be a regular file",
+            });
+        }
+        if super::ops::windows_file_identity(&dst_file).is_some_and(|identity| {
+            identity.1 != 0 && Some(identity) == super::ops::windows_file_identity(&src)
+        }) {
+            return Err(FsError::InvalidArgument {
+                reason: "copy onto same file",
+            });
+        }
+        if options.overwrite {
+            dst_file.set_len(0).map_err(map_io_error)?;
+        }
+        let mut src = src;
+        std::io::copy(&mut src, &mut dst_file).map_err(map_io_error)?;
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1437,8 +2477,16 @@ pub fn copy_entry_checked_nofollow_authorized(
     }
     #[cfg(windows)]
     {
-        let _ = (options, authorize);
-        Err(windows_checked_denied("fs:write"))
+        let src_info = stat_checked_nofollow(source, false)?;
+        if src_info.is_directory {
+            let src_abs = absolute_path(source)?;
+            let dst_abs = absolute_path(destination)?;
+            if win_path_starts_with_ci(&dst_abs, &src_abs) {
+                return Err(FsError::SubdirectoryMove);
+            }
+        }
+        let mut remaining = super::MAX_CP_ENTRIES;
+        win_copy_entry_at(source, destination, &options, 0, &mut remaining, authorize)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1447,6 +2495,134 @@ pub fn copy_entry_checked_nofollow_authorized(
             reason: "checked tree copy is not supported on this platform",
         })
     }
+}
+
+/// Captures access/modification timestamps from `src` through a
+/// verified attribute pin (Rev #7). Callers capture BEFORE reading
+/// the source contents (or enumerating a source directory), so the
+/// stamps describe the verified source handle rather than whatever
+/// sits at the path after the read.
+#[cfg(windows)]
+fn win_capture_timestamps(src: &Path) -> Result<std::fs::FileTimes, FsError> {
+    let src_file = win_pin(src)?;
+    let src_meta = src_file.metadata().map_err(map_io_error)?;
+    if !super::ops::is_symlink_or_reparse(&src_meta) {
+        win_verify_opened(&src_file, src, "fs:read")?;
+    }
+    Ok(std::fs::FileTimes::new()
+        .set_accessed(src_meta.accessed().map_err(map_io_error)?)
+        .set_modified(src_meta.modified().map_err(map_io_error)?))
+}
+
+/// Applies previously captured timestamps onto the already-copied
+/// `dst` on its opened destination handle (Rev #7): the destination
+/// handle is opened with write-attributes access, verified against
+/// its final path, and stamped via `File::set_times` (`SetFileTime`)
+/// while ancestor pins are held.
+#[cfg(windows)]
+fn win_apply_timestamps(dst: &Path, times: std::fs::FileTimes) -> Result<(), FsError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+    let dst_abs = absolute_path(dst)?;
+    let _pins = win_verify_ancestors(&dst_abs, "fs:write")?;
+    let dst_file = win_open_with(&dst_abs, |cmd| {
+        cmd.access_mode(FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES)
+    })?;
+    win_verify_opened(&dst_file, &dst_abs, "fs:write")?;
+    dst_file.set_times(times).map_err(map_io_error)
+}
+
+/// Windows tree-copy step: every entry is stat-probed through its
+/// verified ancestor chain and authorized (source `Read`, destination
+/// `Write`) during the traversal before it is acted on; directories
+/// merge level by level, files copy through checked opens, and
+/// reparse sources fail closed in the checked open.
+#[cfg(windows)]
+fn win_copy_entry_at(
+    source: &Path,
+    destination: &Path,
+    options: &super::parity::CopyTreeOptions,
+    depth: usize,
+    remaining: &mut usize,
+    authorize: CheckedAuthorize<'_>,
+) -> Result<(), FsError> {
+    if depth > super::MAX_CP_DEPTH || *remaining == 0 {
+        return Err(FsError::TooLarge {
+            limit: super::MAX_CP_ENTRIES as u64,
+            actual: None,
+        });
+    }
+    *remaining -= 1;
+    let src_info = stat_checked_nofollow(source, false)?;
+    authorize(source, CheckedFsVerb::Read, src_info.is_directory)?;
+    if src_info.is_directory && !src_info.is_symlink {
+        authorize(destination, CheckedFsVerb::Write, true)?;
+        match stat_checked_nofollow(destination, false) {
+            Ok(dst_info) if dst_info.is_directory && !dst_info.is_symlink => {}
+            Ok(_) if options.overwrite => {
+                return Err(FsError::InvalidArgument {
+                    reason: "copy destination exists and is not a directory",
+                });
+            }
+            Ok(_) => {
+                return Err(FsError::AlreadyExists {
+                    source: io::Error::from(io::ErrorKind::AlreadyExists),
+                });
+            }
+            Err(error) if error.code() == crate::fs::FsErrorCode::NotFound => {
+                mkdir_checked_nofollow(destination, false, None)?;
+            }
+            Err(error) => return Err(error),
+        }
+        // Enumeration needs `fs:list` on the source directory —
+        // `fs:read` alone does not authorize listing (Rev #2,
+        // matching the Unix tree-copy step).
+        authorize(source, CheckedFsVerb::List, true)?;
+        // Capture dir stamps before enumerating/reading contents.
+        let src_times = if options.preserve_timestamps {
+            Some(win_capture_timestamps(source)?)
+        } else {
+            None
+        };
+        for entry in read_dir_checked_nofollow(source)? {
+            win_copy_entry_at(
+                &source.join(&entry.name),
+                &destination.join(&entry.name),
+                options,
+                depth + 1,
+                remaining,
+                authorize,
+            )?;
+        }
+        if let Some(times) = src_times {
+            win_apply_timestamps(destination, times)?;
+        }
+        return Ok(());
+    }
+    if !src_info.is_file {
+        return Err(FsError::InvalidArgument {
+            reason: "copy_entry only supports regular files and directories",
+        });
+    }
+    authorize(destination, CheckedFsVerb::Write, false)?;
+    // Capture stamps from the verified source handle BEFORE reading
+    // its contents via `copy_file_checked_nofollow`.
+    let src_times = if options.preserve_timestamps {
+        Some(win_capture_timestamps(source)?)
+    } else {
+        None
+    };
+    copy_file_checked_nofollow(
+        source,
+        destination,
+        super::types::CopyOptions {
+            overwrite: options.overwrite,
+        },
+    )?;
+    if let Some(times) = src_times {
+        win_apply_timestamps(destination, times)?;
+    }
+    Ok(())
 }
 
 /// One pinned tree-copy step (Unix): `lstat` the source leaf under
@@ -1799,8 +2975,61 @@ pub fn move_checked_nofollow_authorized(
     }
     #[cfg(windows)]
     {
-        let _ = (options, authorize);
-        Err(windows_checked_denied("fs:write"))
+        let src_info = stat_checked_nofollow(source, false)?;
+        if src_info.is_directory {
+            let src_abs = absolute_path(source)?;
+            let dst_abs = absolute_path(destination)?;
+            if win_path_starts_with_ci(&dst_abs, &src_abs) && !win_path_eq_ci(&dst_abs, &src_abs) {
+                return Err(FsError::SubdirectoryMove);
+            }
+        }
+        if !options.overwrite && stat_checked_nofollow(destination, false).is_ok() {
+            return Err(FsError::AlreadyExists {
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            });
+        }
+        if options.overwrite
+            && let Ok(dst_info) = stat_checked_nofollow(destination, false)
+        {
+            // Self-identity (case-insensitive path equality or the
+            // same FILE_ID_INFO identity) and ancestor-destination
+            // checks run BEFORE any destination removal, matching
+            // the Unix branch: moving onto itself is a no-op, and
+            // replacing an ancestor of the source is refused.
+            let src_abs = absolute_path(source)?;
+            let dst_abs = absolute_path(destination)?;
+            if win_path_eq_ci(&src_abs, &dst_abs) || win_same_file(source, destination) {
+                return Ok(());
+            }
+            if dst_info.is_directory && win_path_starts_with_ci(&src_abs, &dst_abs) {
+                return Err(FsError::SubdirectoryMove);
+            }
+            remove_checked_nofollow_authorized(
+                destination,
+                RemoveOptions { recursive: true },
+                authorize,
+            )?;
+        }
+        match rename_checked_nofollow(source, destination) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == crate::fs::FsErrorCode::CrossDevice => {
+                copy_entry_checked_nofollow_authorized(
+                    source,
+                    destination,
+                    super::parity::CopyTreeOptions {
+                        overwrite: options.overwrite,
+                        preserve_timestamps: true,
+                    },
+                    authorize,
+                )?;
+                remove_checked_nofollow_authorized(
+                    source,
+                    RemoveOptions { recursive: true },
+                    authorize,
+                )
+            }
+            Err(error) => Err(error),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1910,8 +3139,15 @@ pub fn empty_dir_checked_nofollow_authorized(
     }
     #[cfg(windows)]
     {
-        let _ = authorize;
-        Err(windows_checked_denied("fs:remove"))
+        let absolute = absolute_path(path)?;
+        for entry in read_dir_checked_nofollow(&absolute)? {
+            remove_checked_nofollow_authorized(
+                &absolute.join(&entry.name),
+                RemoveOptions { recursive: true },
+                authorize,
+            )?;
+        }
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2036,8 +3272,71 @@ pub fn write_file_atomic_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = (data, options);
-        Err(windows_checked_denied("fs:write"))
+        use std::io::Write as _;
+        let absolute = absolute_path(path)?;
+        let parent_path =
+            absolute
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or(FsError::IsADirectory {
+                    source: io::Error::from(io::ErrorKind::IsADirectory),
+                })?;
+        // Parent chain pin-verified and held for the whole operation.
+        let _pins = win_verify_ancestors(&absolute, "fs:write")?;
+        let _dir = open_dir_checked_nofollow(&parent_path)?;
+        if !options.overwrite && stat_checked_nofollow(path, false).is_ok() {
+            return Err(FsError::AlreadyExists {
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            });
+        }
+        let mut temp_path: Option<PathBuf> = None;
+        let mut temp_file: Option<File> = None;
+        for _attempt in 0..16 {
+            let name = make_temp_leaf(".vael-tmp-", "")?;
+            let candidate = parent_path.join(&name);
+            match open_checked_nofollow(
+                &candidate,
+                &CheckedOpenOptions {
+                    write: true,
+                    create: true,
+                    create_new: true,
+                    ..CheckedOpenOptions::default()
+                },
+            ) {
+                Ok(file) => {
+                    temp_path = Some(candidate);
+                    temp_file = Some(file);
+                    break;
+                }
+                Err(error) if error.code() == crate::fs::FsErrorCode::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let (Some(temp_path), Some(mut temp_file)) = (temp_path, temp_file) else {
+            return Err(FsError::Io {
+                reason: "could not create a unique temporary file".into(),
+                source: None,
+            });
+        };
+        let publish = (|| -> Result<(), FsError> {
+            temp_file.write_all(data).map_err(map_io_error)?;
+            if options.sync {
+                temp_file.sync_all().map_err(map_io_error)?;
+            }
+            drop(temp_file);
+            if options.overwrite {
+                // Probe the destination leaf first: a reparse leaf is
+                // rejected instead of silently replaced by the rename.
+                let _ = win_probe_leaf(&absolute, "fs:write")?;
+                rename_checked_nofollow(&temp_path, &absolute)
+            } else {
+                super::ops::rename_noreplace_windows(&temp_path, &absolute).map_err(map_io_error)
+            }
+        })();
+        if publish.is_err() {
+            let _ = unlink_checked_nofollow(&temp_path);
+        }
+        publish
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2120,8 +3419,25 @@ pub fn symlink_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = kind;
-        Err(windows_checked_denied("fs:link"))
+        // Destination parent chain pin-verified; the link itself is
+        // created at the destination name (never through a target).
+        let absolute = absolute_path(destination)?;
+        let _pins = win_verify_ancestors(&absolute, "fs:link")?;
+        let _gate = super::creation_gate();
+        // No ambient probing: with no explicit `kind`, default to a
+        // file symlink instead of stat-ing the (unverified) target
+        // path, which would disclose its type/existence (P6-04c).
+        let is_dir_target = match kind {
+            Some(super::types::SymlinkKind::Dir | super::types::SymlinkKind::Junction) => true,
+            Some(super::types::SymlinkKind::File) => false,
+            None => false,
+        };
+        if is_dir_target {
+            std::os::windows::fs::symlink_dir(target, &absolute)
+        } else {
+            std::os::windows::fs::symlink_file(target, &absolute)
+        }
+        .map_err(map_io_error)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2216,7 +3532,7 @@ pub fn ensure_symlink_checked_nofollow(target: &Path, destination: &Path) -> Res
 }
 
 /// Validates that a generated temporary leaf is one normal component.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn validate_temp_leaf(name: &std::ffi::OsStr) -> Result<(), FsError> {
     let path = Path::new(name);
     let mut components = path.components();
@@ -2231,7 +3547,7 @@ fn validate_temp_leaf(name: &std::ffi::OsStr) -> Result<(), FsError> {
 
 /// Builds a random temporary leaf name from prefix + 16 hex bytes +
 /// suffix (Unix checked temp creation).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn make_temp_leaf(prefix: &str, suffix: &str) -> Result<OsString, FsError> {
     for part in [prefix, suffix] {
         if part.contains(['/', '\\', '\0']) {
@@ -2304,8 +3620,28 @@ pub fn mktemp_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = (dir, options);
-        Err(windows_checked_denied("fs:write"))
+        let _parent = open_dir_checked_nofollow(&dir)?;
+        for _attempt in 0..16 {
+            let name = make_temp_leaf(&options.prefix, &options.suffix)?;
+            let candidate = dir.join(&name);
+            match open_checked_nofollow(
+                &candidate,
+                &CheckedOpenOptions {
+                    write: true,
+                    create: true,
+                    create_new: true,
+                    ..CheckedOpenOptions::default()
+                },
+            ) {
+                Ok(_file) => return Ok(candidate),
+                Err(error) if error.code() == crate::fs::FsErrorCode::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(FsError::Io {
+            reason: "could not create a unique temporary file".into(),
+            source: None,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2347,8 +3683,20 @@ pub fn mkdtemp_checked_nofollow(
     }
     #[cfg(windows)]
     {
-        let _ = (dir, options);
-        Err(windows_checked_denied("fs:write"))
+        let _parent = open_dir_checked_nofollow(&dir)?;
+        for _attempt in 0..16 {
+            let name = make_temp_leaf(&options.prefix, &options.suffix)?;
+            let candidate = dir.join(&name);
+            match mkdir_checked_nofollow(&candidate, false, None) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.code() == crate::fs::FsErrorCode::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(FsError::Io {
+            reason: "could not create a unique temporary directory".into(),
+            source: None,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2360,18 +3708,41 @@ pub fn mkdtemp_checked_nofollow(
 }
 
 /// Splits a `node:fs` temp prefix path into its parent directory path
-/// and literal leaf prefix at the last `/` (Unix).
-#[cfg(unix)]
+/// and literal leaf prefix at the last separator. Platform-aware
+/// (Rev #8): `\` is a separator only on Windows (on Unix it is an
+/// ordinary filename byte), and a Windows drive-root parent keeps
+/// its root separator (`C:\foo` splits to parent `C:\`, never the
+/// drive-relative `C:`).
+#[cfg(any(unix, windows))]
 fn split_temp_prefix(prefix: &Path) -> Result<(PathBuf, String), FsError> {
     validate_path(prefix)?;
     let text = prefix.to_string_lossy().into_owned();
-    match text.rfind('/') {
+    #[cfg(windows)]
+    let separators = ['/', '\\'];
+    #[cfg(not(windows))]
+    let separators = ['/'];
+    match text.rfind(separators) {
         Some(index) => {
-            let parent = if index == 0 {
-                "/".to_owned()
+            #[allow(unused_mut)]
+            let mut parent = if index == 0 {
+                text[..=0].to_owned()
             } else {
                 text[..index].to_owned()
             };
+            #[cfg(windows)]
+            {
+                // `C:\foo` / `C:/foo`: the parent slice `C:` is
+                // drive-relative and loses the root; restore it. The
+                // verbatim spelling `\\?\C:\foo` slices to `\\?\C:`
+                // instead — detect the drive through the stripped
+                // prefix and restore the separator there too.
+                let stripped = strip_windows_verbatim_prefix_str(&parent);
+                let bytes = stripped.as_bytes();
+                if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    let separator = text[index..].chars().next().unwrap_or('\\');
+                    parent.push(separator);
+                }
+            }
             Ok((PathBuf::from(parent), text[index + 1..].to_owned()))
         }
         None => Ok((PathBuf::from("."), text)),
@@ -2380,7 +3751,7 @@ fn split_temp_prefix(prefix: &Path) -> Result<(PathBuf, String), FsError> {
 
 /// Builds a `node:fs`-style temporary leaf: literal prefix plus six
 /// random alphanumeric characters (Unix).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn temp_prefix_leaf(leaf_prefix: &str) -> Result<OsString, FsError> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut bytes = [0u8; 6];
@@ -2425,8 +3796,21 @@ pub fn mkdtemp_prefix_checked_nofollow(prefix: &Path) -> Result<PathBuf, FsError
     }
     #[cfg(windows)]
     {
-        let _ = prefix;
-        Err(windows_checked_denied("fs:write"))
+        let (parent_path, leaf_prefix) = split_temp_prefix(prefix)?;
+        let _parent = open_dir_checked_nofollow(&parent_path)?;
+        for _attempt in 0..32 {
+            let name = temp_prefix_leaf(&leaf_prefix)?;
+            let candidate = parent_path.join(&name);
+            match mkdir_checked_nofollow(&candidate, false, None) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.code() == crate::fs::FsErrorCode::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(FsError::Io {
+            reason: "could not create a unique temporary directory".into(),
+            source: None,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2477,8 +3861,30 @@ pub fn mkstemp_prefix_checked_nofollow(prefix: &Path) -> Result<(File, PathBuf),
     }
     #[cfg(windows)]
     {
-        let _ = prefix;
-        Err(windows_checked_denied("fs:write"))
+        let (parent_path, leaf_prefix) = split_temp_prefix(prefix)?;
+        let _parent = open_dir_checked_nofollow(&parent_path)?;
+        for _attempt in 0..32 {
+            let name = temp_prefix_leaf(&leaf_prefix)?;
+            let candidate = parent_path.join(&name);
+            match open_checked_nofollow(
+                &candidate,
+                &CheckedOpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    create_new: true,
+                    ..CheckedOpenOptions::default()
+                },
+            ) {
+                Ok(file) => return Ok((file, candidate)),
+                Err(error) if error.code() == crate::fs::FsErrorCode::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(FsError::Io {
+            reason: "could not create a unique temporary file".into(),
+            source: None,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2495,8 +3901,8 @@ pub fn mkstemp_prefix_checked_nofollow(prefix: &Path) -> Result<(File, PathBuf),
 /// lazy path-based `NativeWalk`. Symlinks are listed, never followed;
 /// `follow_symlinks`/`canonicalize` are ignored in checked mode.
 /// Callers recheck permission per yielded entry at disclosure time.
-/// On Windows this fails closed (via the recursive listing) until
-/// Phase 6 implements handle-relative opens.
+/// On Windows it materializes from the verified no-follow recursive
+/// listing.
 pub fn walk_checked_nofollow(
     path: &Path,
     options: &super::walk::NativeWalkOptions,
@@ -2613,26 +4019,32 @@ mod tests {
             read: true,
             ..Default::default()
         };
-        // Windows checked mode fails closed for every entry, regular
-        // or not, until Phase 6 handle-relative opens land.
+        // Windows checked opens are reparse-safe (Phase 6): a regular
+        // file opens and reads back, a missing leaf reports NotFound,
+        // and a symlink leaf (when creation was permitted) is denied
+        // by the handle attribute probe.
         #[cfg(windows)]
         {
-            for candidate in ["real.txt", "link.txt", "missing.txt"] {
-                let err = open_checked_nofollow(&root.join(candidate), &read_opts)
-                    .expect_err("windows checked open must fail closed");
+            let mut file =
+                open_checked_nofollow(&root.join("real.txt"), &read_opts).expect("regular open");
+            use std::io::Read as _;
+            let mut text = String::new();
+            file.read_to_string(&mut text).expect("read");
+            assert_eq!(text, "data");
+            if root.join("link.txt").exists() {
+                let err = open_checked_nofollow(&root.join("link.txt"), &read_opts)
+                    .expect_err("symlink leaf must be rejected");
                 assert_eq!(err.code(), crate::fs::FsErrorCode::PolicyDenied);
                 match &err {
                     FsError::PolicyDenied { verb } => assert_eq!(*verb, "fs:read"),
                     other => panic!("expected PolicyDenied, got {other:?}"),
                 }
             }
-            let err = stat_checked_nofollow(&root.join("real.txt"), true)
-                .expect_err("windows checked stat must fail closed");
-            assert_eq!(err.code(), crate::fs::FsErrorCode::PolicyDenied);
-            match &err {
-                FsError::PolicyDenied { verb } => assert_eq!(*verb, "fs:read"),
-                other => panic!("expected PolicyDenied, got {other:?}"),
-            }
+            let err = open_checked_nofollow(&root.join("missing.txt"), &read_opts)
+                .expect_err("missing file must fail");
+            assert_eq!(err.code(), crate::fs::FsErrorCode::NotFound);
+            let info = stat_checked_nofollow(&root.join("real.txt"), true).expect("stat regular");
+            assert!(info.is_file);
             return;
         }
         #[cfg(not(windows))]
@@ -2920,63 +4332,66 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "link.txt" && e.is_symlink));
     }
 
-    /// Windows has no handle-relative checked primitive yet: every
-    /// checked read/stat/list/walk/readlink operation must fail closed
-    /// with `PolicyDenied` (spec §8.1 #5) instead of falling back to a
-    /// path-based `std::fs` call that verifies the pathname.
+    /// Windows checked operations (Phase 6) are reparse-safe: regular
+    /// entries open/stat/list/walk successfully through verified
+    /// handles, while a symlink leaf is denied with `PolicyDenied`
+    /// carrying the canonical `fs:*` verb.
     #[cfg(windows)]
     #[test]
-    fn checked_operations_fail_closed_on_windows() {
+    fn checked_operations_reparse_safe_on_windows() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        // Strip the `\\?\` verbatim prefix `canonicalize` produces so
+        // the fixture exercises the supported non-verbatim path
+        // contract (Rev #8).
+        let root = strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(dir.path()).expect("canonical tempdir"),
+        );
         std::fs::write(root.join("real.txt"), b"data").unwrap();
-        let assert_denied = |err: FsError, expected_verb: &str| {
-            assert_eq!(err.code(), crate::fs::FsErrorCode::PolicyDenied);
-            match err {
-                FsError::PolicyDenied { verb } => assert_eq!(
-                    verb, expected_verb,
-                    "windows checked denial must carry the canonical fs:* verb"
-                ),
-                other => panic!("expected PolicyDenied, got {other:?}"),
-            }
-        };
         let read_opts = CheckedOpenOptions {
             read: true,
             ..Default::default()
         };
-        assert_denied(
-            open_checked_nofollow(&root.join("real.txt"), &read_opts)
-                .expect_err("open must fail closed"),
-            "fs:read",
-        );
-        assert_denied(
-            stat_checked_nofollow(&root.join("real.txt"), false)
-                .expect_err("stat must fail closed"),
-            "fs:read",
-        );
-        assert_denied(
-            open_parent_dir_nofollow(&root.join("real.txt"))
-                .expect_err("open parent must fail closed"),
-            "fs:read",
-        );
-        assert_denied(
-            read_dir_checked_nofollow(&root).expect_err("read_dir must fail closed"),
-            "fs:list",
-        );
-        assert_denied(
-            read_dir_recursive_checked_nofollow(&root)
-                .expect_err("recursive read_dir must fail closed"),
-            "fs:list",
-        );
-        assert_denied(
+        let mut file =
+            open_checked_nofollow(&root.join("real.txt"), &read_opts).expect("regular open");
+        use std::io::Read as _;
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("read");
+        assert_eq!(text, "data");
+        let info = stat_checked_nofollow(&root.join("real.txt"), false).expect("stat regular");
+        assert!(info.is_file);
+        let (parent, leaf) = open_parent_dir_nofollow(&root.join("real.txt")).expect("open parent");
+        assert_eq!(leaf, "real.txt");
+        drop(parent);
+        let entries = read_dir_checked_nofollow(&root).expect("read_dir regular");
+        assert!(entries.iter().any(|e| e.name == "real.txt" && e.is_file));
+        let recursive = read_dir_recursive_checked_nofollow(&root).expect("recursive read_dir");
+        assert!(recursive.iter().any(|e| e.name == "real.txt" && e.is_file));
+        let walked =
             walk_checked_nofollow(&root, &super::super::walk::NativeWalkOptions::default())
-                .expect_err("walk must fail closed"),
-            "fs:list",
-        );
-        assert_denied(
-            readlink_checked_nofollow(&root.join("real.txt"))
-                .expect_err("readlink must fail closed"),
-            "fs:read",
-        );
+                .expect("walk regular");
+        assert!(walked.iter().any(|e| e.name == "real.txt" && e.is_file));
+        // A regular file is not a link.
+        assert!(readlink_checked_nofollow(&root.join("real.txt")).is_err());
+        // Symlink creation is privilege-gated on Windows; when it
+        // succeeds, the checked open must deny the leaf.
+        if std::os::windows::fs::symlink_file(root.join("real.txt"), root.join("link.txt")).is_ok()
+        {
+            let err = open_checked_nofollow(&root.join("link.txt"), &read_opts)
+                .expect_err("symlink leaf must be denied");
+            assert_eq!(err.code(), crate::fs::FsErrorCode::PolicyDenied);
+            match &err {
+                FsError::PolicyDenied { verb } => assert_eq!(*verb, "fs:read"),
+                other => panic!("expected PolicyDenied, got {other:?}"),
+            }
+            // A write-mode open must also deny before modifying through
+            // the link.
+            let write_opts = CheckedOpenOptions {
+                write: true,
+                ..CheckedOpenOptions::default()
+            };
+            let err = open_checked_nofollow(&root.join("link.txt"), &write_opts)
+                .expect_err("symlink write open must be denied");
+            assert_eq!(err.code(), crate::fs::FsErrorCode::PolicyDenied);
+        }
     }
 }

@@ -350,6 +350,13 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, memory_only: bool
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String, options: Object<'js>| -> Result<Object<'js>> {
+                    // §7.4 fail-closed in checked mode: rusqlite/
+                    // libsqlite3-sys opens by pathname without an
+                    // `O_NOFOLLOW` custom SQLite VFS, so no adapter
+                    // means no operation for file-backed opens — even
+                    // when granted. Exact `:memory:` stays exempt
+                    // (mandatory authorizer blocks ATTACH/extension
+                    // loading); the fast path is unchanged.
                     if path != ":memory:" && !crate::perm_state::snapshot(&ctx).fast_path {
                         return Err(crate::node_compat::throw_with_code(
                             &ctx,
@@ -534,6 +541,11 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, memory_only: bool
                       progress_id: i32,
                       dispatch: Function<'js>|
                       -> Result<u32> {
+                    // §7.4 fail-closed in checked mode: a file-backed
+                    // backup destination opens by pathname without an
+                    // `O_NOFOLLOW` custom SQLite VFS, so it is denied
+                    // even when granted. Exact `:memory:` stays
+                    // exempt; the fast path is unchanged.
                     if path != ":memory:" && !crate::perm_state::snapshot(&ctx).fast_path {
                         return Err(crate::node_compat::throw_with_code(
                             &ctx,

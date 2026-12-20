@@ -63,19 +63,130 @@ fn internal<E>(_error: E) -> BindingError {
     BindingError::Internal
 }
 
-/// Host-file vault backends (`openFile`, `save`/`saveAs`, key-file
-/// paths) are not permission-mediated: in checked mode — including
-/// when no permission state was installed — they fail closed with
-/// `VAEL_PERMISSION_DENIED`. In-memory byte operations remain allowed.
-fn keepass_host_file_denied(state: &OpState) -> bool {
-    !matches!(
-        state.try_borrow::<crate::perm_state::PermissionRuntimeState>(),
-        Some(perm) if perm.is_unrestricted_fast_path()
-    )
+/// Permission snapshot + per-path checks for host-file vault backends
+/// (Phase 6): `openFile`/pending file opens and key-file paths need
+/// `fs:read`; `save`/`saveAs` need `fs:write`. In-memory byte
+/// operations (`open`/`toBytes`) remain exempt. Missing permission
+/// state yields the closed fallback engine (fail closed).
+fn keepass_perm(state: &OpState) -> crate::perm_state::PermCheck {
+    crate::perm_state::PermCheck::from_state(state)
+}
+
+fn kp_check(
+    perm: &crate::perm_state::PermCheck,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+) -> Result<std::path::PathBuf, BindingError> {
+    perm.check_fs(verb, path, "vael:keepass", "file")
+        .map_err(|_| permission_denied_error())
 }
 
 fn permission_denied_error() -> BindingError {
     BindingError::Keepass(KeePassError::permission_denied())
+}
+
+/// Re-authorizes a retained `keyFilePath` (P6-05): credentials parsed
+/// with a key file keep the resolved path alongside the resolved-once
+/// bytes, and every later use (`openPending`, saves, `toBytes*`) must
+/// re-pass `fs:read` so a post-open revocation denies instead of
+/// silently continuing to use the key. Fast path and path-less
+/// credentials (password / in-memory `keyFile` bytes) are exempt.
+fn kp_recheck_key_path(
+    perm: &crate::perm_state::PermCheck,
+    input: &CredentialInput,
+) -> Result<(), BindingError> {
+    if perm.fast {
+        return Ok(());
+    }
+    if let Some(path) = &input.key_file_path {
+        kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Read, path)?;
+    }
+    Ok(())
+}
+
+/// Reads a vault file bound to its permission decision (P6-07): on
+/// the sealed fast path the pathname `O_NOFOLLOW` reader is used;
+/// in checked mode on Unix the identity-bound handle-relative
+/// checked reader reads exactly the authorized object (no
+/// ancestor/leaf path-reopen TOCTOU), and other checked targets
+/// fail closed.
+fn kp_read_vault(
+    perm: &crate::perm_state::PermCheck,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BindingError> {
+    if perm.fast {
+        return keepass::file::read_vault(path, max_bytes).map_err(BindingError::from);
+    }
+    #[cfg(unix)]
+    {
+        keepass::file::read_vault_checked(path, max_bytes).map_err(BindingError::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, max_bytes);
+        Err(permission_denied_error())
+    }
+}
+
+/// Resolves a key-file path into retained bytes (P6-07): checked
+/// mode on Unix reads via the identity-bound checked reader; the
+/// fast path keeps the once-only pathname resolution.
+fn kp_resolve_key_file(
+    perm: &crate::perm_state::PermCheck,
+    input: &mut CredentialInput,
+) -> Result<(), BindingError> {
+    if perm.fast {
+        return keepass::resolve_key_file_once(input).map_err(BindingError::from);
+    }
+    #[cfg(unix)]
+    {
+        if input.key_file.is_none()
+            && let Some(path) = input.key_file_path.clone()
+        {
+            let bytes = keepass::file::read_key_file_checked(&path)?;
+            if bytes.is_empty() {
+                return Err(BindingError::Keepass(KeePassError::new(
+                    KeePassErrorCode::Invalid,
+                    "key file must not be empty",
+                )));
+            }
+            input.key_file = Some(zeroize::Zeroizing::new(bytes));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = input;
+        Err(permission_denied_error())
+    }
+}
+
+/// Writes a vault bound to its permission decision (P6-07): the
+/// write target is re-authorized (`fs:write`, against the live
+/// engine — async workers pass their cloned snapshot) immediately
+/// before commit, and in checked mode on Unix the save publishes
+/// through the pinned atomic no-follow writer. The fast path keeps
+/// [`keepass::file::write_vault`].
+fn kp_write_vault(
+    perm: &crate::perm_state::PermCheck,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), BindingError> {
+    if perm.fast {
+        return keepass::file::write_vault(path, bytes).map_err(BindingError::from);
+    }
+    let resolved = kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Write, path)?;
+    #[cfg(unix)]
+    {
+        keepass::file::write_vault_checked(resolved.to_string_lossy().as_ref(), bytes)
+            .map_err(BindingError::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (resolved, bytes);
+        Err(permission_denied_error())
+    }
 }
 
 fn encode_error(error: &BindingError) -> String {
@@ -797,7 +908,7 @@ fn parse_credentials<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     allow_key_path: bool,
-    host_file_denied: bool,
+    perm: &crate::perm_state::PermCheck,
 ) -> Result<CredentialInput, BindingError> {
     let mut input = CredentialInput::default();
     let mut key_path: Option<String> = None;
@@ -824,20 +935,22 @@ fn parse_credentials<'s>(
                         MAX_KEY_FILE_BYTES,
                     )?));
                 }
-                "keyFilePath" if host_file_denied => {
-                    return Err(permission_denied_error());
-                }
-                "keyFilePath" if allow_key_path => {
-                    key_path = Some(string_value(
-                        scope,
-                        field,
-                        "credentials.keyFilePath must be a string",
-                    )?);
-                }
                 "keyFilePath" => {
-                    return Err(type_error(
-                        "credentials.keyFilePath is accepted only by the file helpers",
-                    ));
+                    let raw =
+                        string_value(scope, field, "credentials.keyFilePath must be a string")?;
+                    // Checked mode: the key file is a host read and is
+                    // denied before any other credential handling.
+                    let resolved = if perm.fast {
+                        std::path::PathBuf::from(raw)
+                    } else {
+                        kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Read, &raw)?
+                    };
+                    if !allow_key_path {
+                        return Err(type_error(
+                            "credentials.keyFilePath is accepted only by the file helpers",
+                        ));
+                    }
+                    key_path = Some(resolved.to_string_lossy().into_owned());
                 }
                 _ => return Err(type_error("unknown credentials key")),
             }
@@ -854,8 +967,13 @@ fn parse_credentials<'s>(
     }
     // Resolve a key-file path into owned bytes exactly once, before the
     // input can be retained by a handle: later file changes cannot
-    // substitute the key between open() and save().
-    keepass::resolve_key_file_once(&mut input)?;
+    // substitute the key between open() and save(). The resolved path
+    // is retained alongside the bytes solely so later uses can
+    // re-authorize `fs:read` (P6-05); `build_credentials` never
+    // re-reads it when bytes are present.
+    let retained_key_path = input.key_file_path.clone();
+    kp_resolve_key_file(perm, &mut input)?;
+    input.key_file_path = retained_key_path;
     Ok(input)
 }
 
@@ -865,17 +983,12 @@ fn parse_optional_credentials<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     allow_key_path: bool,
-    host_file_denied: bool,
+    perm: &crate::perm_state::PermCheck,
 ) -> Result<Option<CredentialInput>, BindingError> {
     if value.is_undefined() {
         Ok(None)
     } else {
-        Ok(Some(parse_credentials(
-            scope,
-            value,
-            allow_key_path,
-            host_file_denied,
-        )?))
+        Ok(Some(parse_credentials(scope, value, allow_key_path, perm)?))
     }
 }
 
@@ -1549,13 +1662,20 @@ fn close_handle(handles: &Arc<Mutex<KeepassState>>, id: u64) -> Result<(), Bindi
 ///
 /// Returns the pending-source bytes freed by installing the vault, for
 /// aggregate-cap accounting by the caller.
-fn open_pending_sync(entry: &mut HandleEntry) -> Result<usize, BindingError> {
+fn open_pending_sync(
+    entry: &mut HandleEntry,
+    perm: &crate::perm_state::PermCheck,
+) -> Result<usize, BindingError> {
     let _open_guard = entry.try_begin_open()?;
     let (source, limits, input) = entry.pending_open_inputs()?;
+    if let PendingSource::File(path) = &source {
+        kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Read, path)?;
+    }
+    kp_recheck_key_path(perm, &input)?;
     let mut credentials = build_credentials(&input)?;
     let vault = match &source {
         PendingSource::File(path) => {
-            let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+            let bytes = kp_read_vault(perm, path, limits.read.max_input_bytes)?;
             Vault::open(&bytes, &mut credentials, limits)?
         }
         PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits)?,
@@ -1573,6 +1693,7 @@ fn save_sync_to_file(
     explicit: Option<CredentialInput>,
     options: &SaveOptions,
     target: Option<String>,
+    perm: &crate::perm_state::PermCheck,
 ) -> Result<(), BindingError> {
     // Pending takes precedence, then the bound-path error, then credentials:
     // an unbound (but open) database reports its bound path, not its
@@ -1588,6 +1709,7 @@ fn save_sync_to_file(
         })?,
     };
     let effective = entry.effective_credentials(explicit.as_ref())?;
+    kp_recheck_key_path(perm, &effective)?;
     let mut credentials = build_credentials(&effective)?;
     // Serialize without mutating the live vault's format state: only a
     // successful write below may re-stamp it (e.g. a failed kdbx3 saveAs
@@ -1596,7 +1718,9 @@ fn save_sync_to_file(
         .vault_mut()?
         .save_with_result(&mut credentials, options)?;
     let (bytes, write_options, version, rounds, compression) = outcome.into_saved();
-    keepass::file::write_vault(&path, &bytes)?;
+    // Re-authorize the write target immediately before commit and
+    // publish through the checked atomic writer in checked mode.
+    kp_write_vault(perm, &path, &bytes)?;
     if let Some(input) = explicit {
         entry.set_credentials(input);
     }
@@ -1629,7 +1753,7 @@ fn method_result(
     handle: u64,
     method: &str,
     args: v8::Local<'_, v8::Value>,
-    host_file_denied: bool,
+    perm: &crate::perm_state::PermCheck,
 ) -> Result<String, BindingError> {
     let array = args_length(args)?;
     let length = array.length();
@@ -1650,12 +1774,21 @@ fn method_result(
             if length != 0 {
                 return Err(type_error("openPending takes no arguments"));
             }
-            if host_file_denied
-                && with_entry_ref(handles, handle, |entry| Ok(entry.pending_is_file()))?
+            if !perm.fast
+                && let Ok((source, _limits, input)) = with_entry_ref(handles, handle, |entry| {
+                    entry.pending_open_inputs().map_err(BindingError::from)
+                })
             {
-                return Err(permission_denied_error());
+                // File-backed pending opens need `fs:read` on the
+                // vault path before the worker reads it, and any
+                // retained key-file path needs a fresh `fs:read`
+                // recheck (P6-05) even for in-memory vault bytes.
+                if let PendingSource::File(path) = &source {
+                    kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Read, path)?;
+                }
+                kp_recheck_key_path(perm, &input)?;
             }
-            let freed = with_entry(handles, handle, open_pending_sync)?;
+            let freed = with_entry(handles, handle, |entry| open_pending_sync(entry, perm))?;
             if freed > 0 {
                 handles
                     .lock()
@@ -1668,22 +1801,33 @@ fn method_result(
             if !(0..=2).contains(&length) {
                 return Err(type_error("saveBoundSync takes zero to two arguments"));
             }
-            if host_file_denied {
-                return Err(permission_denied_error());
-            }
             let explicit = parse_optional_credentials(
                 scope,
                 arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
                 true,
-                host_file_denied,
+                perm,
             )?;
             let options = parse_save_options(
                 scope,
                 arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
             )?;
+            // The bound path is re-derived inside `save_sync_to_file`;
+            // check it here when present (an unbound handle keeps its
+            // bound-path error from that helper).
+            if !perm.fast
+                && let Ok(Some(bound)) = with_entry_ref(handles, handle, |entry| {
+                    Ok(entry.bound_path().map(str::to_owned))
+                })
+            {
+                kp_check(
+                    perm,
+                    vaeljs_module_policy::permissions::FsVerb::Write,
+                    &bound,
+                )?;
+            }
             let _save_permit = acquire_save_permit(handles, handle)?;
             with_entry(handles, handle, |entry| {
-                save_sync_to_file(entry, explicit, &options, None)?;
+                save_sync_to_file(entry, explicit, &options, None, perm)?;
                 Ok(json::ok_unit())
             })
         }
@@ -1691,19 +1835,23 @@ fn method_result(
             if !(1..=3).contains(&length) {
                 return Err(type_error("saveAsSync takes one to three arguments"));
             }
-            if host_file_denied {
-                return Err(permission_denied_error());
-            }
             let path = string_value(
                 scope,
                 arg(scope, array, 0).unwrap(),
                 "path must be a string",
             )?;
+            let path = kp_check(
+                perm,
+                vaeljs_module_policy::permissions::FsVerb::Write,
+                &path,
+            )?
+            .to_string_lossy()
+            .into_owned();
             let explicit = parse_optional_credentials(
                 scope,
                 arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
                 true,
-                host_file_denied,
+                perm,
             )?;
             let options = parse_save_options(
                 scope,
@@ -1711,7 +1859,7 @@ fn method_result(
             )?;
             let _save_permit = acquire_save_permit(handles, handle)?;
             with_entry(handles, handle, |entry| {
-                save_sync_to_file(entry, explicit, &options, Some(path.clone()))?;
+                save_sync_to_file(entry, explicit, &options, Some(path.clone()), perm)?;
                 Ok(json::ok_unit())
             })
         }
@@ -2285,7 +2433,7 @@ fn module_call(
     handles: &Arc<Mutex<KeepassState>>,
     method: &str,
     args: v8::Local<'_, v8::Value>,
-    host_file_denied: bool,
+    perm: &crate::perm_state::PermCheck,
 ) -> Result<String, BindingError> {
     let array = args_length(args)?;
     let length = array.length();
@@ -2372,15 +2520,12 @@ fn module_call(
                             "invalid KDBX path",
                         )));
                     }
-                    if host_file_denied {
-                        return Err(permission_denied_error());
-                    }
-                    let input = parse_credentials(
-                        scope,
-                        arg(scope, array, 2).unwrap(),
-                        true,
-                        host_file_denied,
-                    )?;
+                    let path =
+                        kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Read, &path)?
+                            .to_string_lossy()
+                            .into_owned();
+                    let input =
+                        parse_credentials(scope, arg(scope, array, 2).unwrap(), true, perm)?;
                     // Eager credential validation; the built value is dropped
                     // (and zeroized) here — the retained CredentialInput is
                     // rebuilt at open/save time.
@@ -2401,12 +2546,8 @@ fn module_call(
                         "bytes must be a Uint8Array",
                         vault_limit,
                     )?;
-                    let input = parse_credentials(
-                        scope,
-                        arg(scope, array, 2).unwrap(),
-                        false,
-                        host_file_denied,
-                    )?;
+                    let input =
+                        parse_credentials(scope, arg(scope, array, 2).unwrap(), false, perm)?;
                     drop(build_credentials(&input)?);
                     HandleEntry::pending(
                         PendingSource::Bytes(zeroize::Zeroizing::new(bytes)),
@@ -2438,12 +2579,7 @@ fn module_call(
                 "bytes must be a Uint8Array",
                 vault_limit,
             )?;
-            let input = parse_credentials(
-                scope,
-                arg(scope, array, 1).unwrap(),
-                false,
-                host_file_denied,
-            )?;
+            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), false, perm)?;
             let mut credentials = build_credentials(&input)?;
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
             let id = {
@@ -2461,16 +2597,15 @@ fn module_call(
                 arg(scope, array, 0).unwrap(),
                 "path must be a string",
             )?;
-            if host_file_denied {
-                return Err(permission_denied_error());
-            }
-            let input =
-                parse_credentials(scope, arg(scope, array, 1).unwrap(), true, host_file_denied)?;
+            let path = kp_check(perm, vaeljs_module_policy::permissions::FsVerb::Read, &path)?
+                .to_string_lossy()
+                .into_owned();
+            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), true, perm)?;
             let limits = parse_limits(
                 scope,
                 arg(scope, array, 2).unwrap_or_else(|| undefined_value(scope)),
             )?;
-            let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
+            let bytes = kp_read_vault(perm, &path, limits.read.max_input_bytes)?;
             let mut credentials = build_credentials(&input)?;
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
             let id = {
@@ -2593,11 +2728,11 @@ fn op_vael_keepass_call<'s, 'i>(
         let handles = state_handle(&state)?;
         let method = string_value(scope, method, "method must be a string")?;
         let handle = handle_arg(scope, handle)?;
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let perm = keepass_perm(&state.borrow());
         if handle == 0 {
-            module_call(scope, &handles, &method, args, host_file_denied)
+            module_call(scope, &handles, &method, args, &perm)
         } else {
-            method_result(scope, &handles, handle, &method, args, host_file_denied)
+            method_result(scope, &handles, handle, &method, args, &perm)
         }
     })();
     let text = zeroize::Zeroizing::new(match result {
@@ -2618,12 +2753,13 @@ fn op_vael_keepass_to_bytes_sync<'s, 'i>(
     let result = (|| {
         let handles = state_handle(&state)?;
         let handle = handle_arg(scope, handle)?;
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
-        let explicit = parse_optional_credentials(scope, credentials, false, host_file_denied)?;
+        let perm = keepass_perm(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, false, &perm)?;
         let options = parse_save_options(scope, options)?;
         let _save_permit = acquire_save_permit(&handles, handle)?;
         with_entry(&handles, handle, |entry| {
             let effective = entry.effective_credentials(explicit.as_ref())?;
+            kp_recheck_key_path(&perm, &effective)?;
             let mut built = build_credentials(&effective)?;
             let bytes = entry.vault_mut()?.save(&mut built, &options)?;
             if let Some(input) = &explicit {
@@ -2997,14 +3133,16 @@ fn op_vael_keepass_open<'s, 'i>(
         let reservation = OpenSlotReservation::try_reserve(Arc::clone(&handles))?;
         let vault_limit = usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
         let bytes = bytes_value_limited(scope, bytes, "bytes must be a Uint8Array", vault_limit)?;
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
-        let input = parse_credentials(scope, credentials, false, host_file_denied)?;
+        let perm = keepass_perm(&state.borrow());
+        let input = parse_credentials(scope, credentials, false, &perm)?;
         let pending = bytes
             .len()
             .saturating_add(credential_reserved_bytes(&input));
         let job = PendingJobGuard::try_reserve(Arc::clone(&handles), pending)?;
         let retained = input.clone();
+        let worker_perm = perm.clone();
         Ok((reservation, retained, job, move || {
+            kp_recheck_key_path(&worker_perm, &input)?;
             let mut credentials = build_credentials(&input)?;
             Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
         }))
@@ -3042,12 +3180,16 @@ fn op_vael_keepass_open_file<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let reservation = OpenSlotReservation::try_reserve(Arc::clone(&handles))?;
-        if keepass_host_file_denied(&state.borrow()) {
-            return Err(permission_denied_error());
-        }
         let path = string_value(scope, path, "path must be a string")?;
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
-        let input = parse_credentials(scope, credentials, true, host_file_denied)?;
+        let perm = keepass_perm(&state.borrow());
+        let path = kp_check(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+        )?
+        .to_string_lossy()
+        .into_owned();
+        let input = parse_credentials(scope, credentials, true, &perm)?;
         let limits = parse_limits(scope, limits)?;
         let job = PendingJobGuard::try_reserve(
             Arc::clone(&handles),
@@ -3055,8 +3197,17 @@ fn op_vael_keepass_open_file<'s, 'i>(
         )?;
         let retained = input.clone();
         let bound = path.clone();
+        let worker_perm = perm.clone();
         Ok((reservation, retained, bound, job, move || {
-            let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
+            kp_recheck_key_path(&worker_perm, &input)?;
+            // Worker revocation recheck on the vault path itself
+            // before reading it (P6-05 residual).
+            kp_check(
+                &worker_perm,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+            )?;
+            let bytes = kp_read_vault(&worker_perm, &path, limits.read.max_input_bytes)?;
             let mut credentials = build_credentials(&input)?;
             Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
         }))
@@ -3110,15 +3261,28 @@ fn op_vael_keepass_open_handle<'s, 'i>(
         };
         let (source, limits, input) =
             with_entry_ref(&handles, handle, |entry| Ok(entry.pending_open_inputs()?))?;
-        if keepass_host_file_denied(&state.borrow()) && matches!(source, PendingSource::File(_)) {
-            return Err(permission_denied_error());
+        let perm = keepass_perm(&state.borrow());
+        if let PendingSource::File(path) = &source {
+            kp_check(&perm, vaeljs_module_policy::permissions::FsVerb::Read, path)?;
         }
+        kp_recheck_key_path(&perm, &input)?;
+        let worker_perm = perm.clone();
         let closed_worker = Arc::clone(&closed_flag);
         Ok((handles, handle, open_guard, closed_flag, job, move || {
+            kp_recheck_key_path(&worker_perm, &input)?;
+            // Worker revocation recheck on the vault path itself
+            // before reading it (P6-05 residual).
+            if let PendingSource::File(path) = &source {
+                kp_check(
+                    &worker_perm,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    path,
+                )?;
+            }
             let mut credentials = build_credentials(&input)?;
             let vault = match &source {
                 PendingSource::File(path) => {
-                    let bytes = keepass::file::read_vault(path, limits.read.max_input_bytes)?;
+                    let bytes = kp_read_vault(&worker_perm, path, limits.read.max_input_bytes)?;
                     Vault::open(&bytes, &mut credentials, limits)
                 }
                 PendingSource::Bytes(bytes) => Vault::open(bytes, &mut credentials, limits),
@@ -3181,11 +3345,13 @@ fn op_vael_keepass_to_bytes<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
-        let explicit = parse_optional_credentials(scope, credentials, false, host_file_denied)?;
+        let perm = keepass_perm(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, false, &perm)?;
         let options = parse_save_options(scope, options)?;
         let (effective, snapshot, permit, job, closed_flag) =
             async_snapshot(&handles, handle, &explicit)?;
+        kp_recheck_key_path(&perm, &effective)?;
+        let worker_perm = perm.clone();
         let closed_worker = Arc::clone(&closed_flag);
         Ok((
             handles,
@@ -3195,6 +3361,7 @@ fn op_vael_keepass_to_bytes<'s, 'i>(
             closed_flag,
             job,
             move || {
+                kp_recheck_key_path(&worker_perm, &effective)?;
                 let mut snapshot = snapshot;
                 let mut credentials = build_credentials(&effective)?;
                 let outcome = snapshot.save_with_result(&mut credentials, &options)?;
@@ -3258,15 +3425,21 @@ fn op_vael_keepass_save_as<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
-        if keepass_host_file_denied(&state.borrow()) {
-            return Err(permission_denied_error());
-        }
         let path = string_value(scope, path, "path must be a string")?;
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
-        let explicit = parse_optional_credentials(scope, credentials, true, host_file_denied)?;
+        let perm = keepass_perm(&state.borrow());
+        let path = kp_check(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &path,
+        )?
+        .to_string_lossy()
+        .into_owned();
+        let explicit = parse_optional_credentials(scope, credentials, true, &perm)?;
         let options = parse_save_options(scope, options)?;
         let (effective, snapshot, permit, job, closed_flag) =
             async_snapshot(&handles, handle, &explicit)?;
+        kp_recheck_key_path(&perm, &effective)?;
+        let worker_perm = perm.clone();
         let write_path = path.clone();
         let gate = write_gate_for(&handles, handle)?;
         let closed_worker = Arc::clone(&closed_flag);
@@ -3279,6 +3452,7 @@ fn op_vael_keepass_save_as<'s, 'i>(
             closed_flag,
             job,
             move || {
+                kp_recheck_key_path(&worker_perm, &effective)?;
                 let mut snapshot = snapshot;
                 let mut credentials = build_credentials(&effective)?;
                 let outcome = snapshot.save_with_result(&mut credentials, &options)?;
@@ -3290,7 +3464,10 @@ fn op_vael_keepass_save_as<'s, 'i>(
                 if closed_worker.load(Ordering::Acquire) {
                     return Err(BindingError::Keepass(KeePassError::closed()));
                 }
-                keepass::file::write_vault(&write_path, &saved.0)?;
+                // Worker revocation recheck on the write path
+                // immediately before commit (P6-05 residual), then
+                // the checked atomic publish.
+                kp_write_vault(&worker_perm, &write_path, &saved.0)?;
                 Ok((saved.1, saved.2, saved.3, saved.4))
             },
         ))
@@ -3344,11 +3521,8 @@ fn op_vael_keepass_save_bound<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
-        if keepass_host_file_denied(&state.borrow()) {
-            return Err(permission_denied_error());
-        }
-        let host_file_denied = keepass_host_file_denied(&state.borrow());
-        let explicit = parse_optional_credentials(scope, credentials, true, host_file_denied)?;
+        let perm = keepass_perm(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, true, &perm)?;
         let options = parse_save_options(scope, options)?;
         // Pending first, then the bound-path error, then credentials (inside
         // async_snapshot): an unbound open database reports its bound path.
@@ -3361,8 +3535,17 @@ fn op_vael_keepass_save_bound<'s, 'i>(
                 ))
             })
         })?;
+        let bound = kp_check(
+            &perm,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &bound,
+        )?
+        .to_string_lossy()
+        .into_owned();
         let (effective, snapshot, permit, job, closed_flag) =
             async_snapshot(&handles, handle, &explicit)?;
+        kp_recheck_key_path(&perm, &effective)?;
+        let worker_perm = perm.clone();
         let gate = write_gate_for(&handles, handle)?;
         let closed_worker = Arc::clone(&closed_flag);
         Ok((
@@ -3373,6 +3556,7 @@ fn op_vael_keepass_save_bound<'s, 'i>(
             closed_flag,
             job,
             move || {
+                kp_recheck_key_path(&worker_perm, &effective)?;
                 let mut snapshot = snapshot;
                 let mut credentials = build_credentials(&effective)?;
                 let outcome = snapshot.save_with_result(&mut credentials, &options)?;
@@ -3384,7 +3568,10 @@ fn op_vael_keepass_save_bound<'s, 'i>(
                 if closed_worker.load(Ordering::Acquire) {
                     return Err(BindingError::Keepass(KeePassError::closed()));
                 }
-                keepass::file::write_vault(&bound, &saved.0)?;
+                // Worker revocation recheck on the bound path
+                // immediately before commit (P6-05 residual), then
+                // the checked atomic publish.
+                kp_write_vault(&worker_perm, &bound, &saved.0)?;
                 Ok((saved.1, saved.2, saved.3, saved.4))
             },
         ))

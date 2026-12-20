@@ -1482,6 +1482,7 @@ fn worker_main(
     cancelled_op_id: &Arc<AtomicU64>,
 ) {
     let is_readonly = matches!(&target, OpenTarget::ReadOnlyFile(_));
+    let is_memory = matches!(&target, OpenTarget::Memory);
     let conn = match target {
         OpenTarget::Memory => Connection::open_in_memory(),
         OpenTarget::ReadOnlyFile(path) => Connection::open_with_flags(
@@ -1547,6 +1548,10 @@ fn worker_main(
             let _ = open_tx.send(Err(map_sqlite_error(&err)));
             return;
         }
+    }
+    if is_memory && let Err(err) = harden_memory_connection(&mut conn) {
+        let _ = open_tx.send(Err(map_sqlite_error(&err)));
+        return;
     }
     let interrupt = conn.get_interrupt_handle();
     let p_active = Arc::clone(active_op_id);
@@ -2038,6 +2043,108 @@ fn null_type(declared: Option<&str>) -> DbType {
     } else {
         DbType::Text
     }
+}
+
+/// Mandatory hardening for `:memory:` connections (P6-11), matching
+/// the `vaeljs-sqlite` baseline: ATTACH cannot create or write files,
+/// trusted schema is off, extension loading is disabled, temp tables
+/// stay in memory, and a baseline authorizer denies `ATTACH` to any
+/// named file, `DETACH`, `load_extension`, and file-mutating
+/// `PRAGMA`s — so guest SQL on an in-memory handle (permitted with
+/// zero `fs` permissions in checked mode) cannot touch host files
+/// via `ATTACH DATABASE` or `VACUUM INTO`. The empty-filename
+/// transient attach SQLite itself uses internally for plain
+/// `VACUUM` remains allowed. Must run after the driver pragmas
+/// above (which the authorizer would reject) and before the open
+/// is reported ready.
+#[allow(unsafe_code)]
+fn harden_memory_connection(conn: &mut Connection) -> Result<(), SqliteError> {
+    use rusqlite::config::DbConfig;
+    use rusqlite::ffi;
+    // SAFETY: the handle is live; `sqlite3_enable_load_extension` only
+    // flips the connection's load-extension flags.
+    unsafe {
+        ffi::sqlite3_enable_load_extension(conn.handle(), 0);
+        // SAFETY: the handle is live; `SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION`
+        // takes an `int` on/off value plus an `int*` result out-param
+        // (P6-13) — a null out-param is documented as ignored, and
+        // omitting it would make SQLite read an uninitialized vararg.
+        ffi::sqlite3_db_config(
+            conn.handle(),
+            ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
+            0,
+            std::ptr::null_mut::<std::ffi::c_int>(),
+        );
+    }
+    for flag in [
+        DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE,
+        DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE,
+        DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+    ] {
+        conn.set_db_config(flag, false)?;
+    }
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        match context.action {
+            AuthAction::Attach { filename } if !filename.is_empty() => Authorization::Deny,
+            AuthAction::Detach { .. } => Authorization::Deny,
+            AuthAction::Function { function_name }
+                if function_name.eq_ignore_ascii_case("load_extension") =>
+            {
+                Authorization::Deny
+            }
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } if !memory_allowed_pragma(pragma_name, pragma_value.is_some()) => Authorization::Deny,
+            _ => Authorization::Allow,
+        }
+    }))?;
+    Ok(())
+}
+
+/// PRAGMA allowlist for the `:memory:` baseline authorizer, matching
+/// `vaeljs-sqlite`: value-setting forms only for the listed safe
+/// pragmas; read-only forms for the additional listed names. Every
+/// file-mutating pragma (`temp_store`, `temp_store_directory`,
+/// `journal_mode`, `synchronous`, …) is denied.
+fn memory_allowed_pragma(name: &str, has_argument: bool) -> bool {
+    let in_list = |names: &[&str]| names.iter().any(|item| name.eq_ignore_ascii_case(item));
+    in_list(&[
+        "application_id",
+        "defer_foreign_keys",
+        "foreign_keys",
+        "foreign_key_check",
+        "foreign_key_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "integrity_check",
+        "quick_check",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+        "user_version",
+    ]) || (!has_argument
+        && in_list(&[
+            "busy_timeout",
+            "cell_size_check",
+            "collation_list",
+            "compile_options",
+            "database_list",
+            "encoding",
+            "freelist_count",
+            "function_list",
+            "journal_mode",
+            "module_list",
+            "page_count",
+            "page_size",
+            "pragma_list",
+            "schema_version",
+            "temp_store",
+            "trusted_schema",
+        ]))
 }
 
 // ---------------------------------------------------------------------------

@@ -85,6 +85,15 @@ pub struct TemplateOptions {
     pub max_function_calls: usize,
     /// Missing final-field behavior (default: [`MissingValue::Null`], TMPL-11).
     pub missing_value: MissingValue,
+    /// Checked-runtime environment snapshot for the `env`/`expandenv`
+    /// Sprig helpers (Phase 6). `None` preserves the historical
+    /// hermetic behavior: the helpers are not registered and templates
+    /// using them fail with an unknown-function error. When `Some`,
+    /// the map is the *already-authorized* subset of the runtime's
+    /// env store (the engine scanned the template, checked
+    /// `env:read` per referenced name, and filtered entries), so
+    /// rendering never consults the ambient process environment.
+    pub env: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
 }
 
 impl Default for TemplateOptions {
@@ -101,6 +110,7 @@ impl Default for TemplateOptions {
             max_iterations: render.max_iterations,
             max_function_calls: render.max_function_calls,
             missing_value: MissingValue::Null,
+            env: None,
         }
     }
 }

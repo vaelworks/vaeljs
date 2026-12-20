@@ -34,12 +34,101 @@ use super::{
 const MAX_BINDINGS: usize = 256;
 const MAX_MANAGED_OBJECTS: usize = 1_024;
 
-/// Migration directory/baseline host-file loading is not
-/// permission-mediated: in checked mode (including missing permission
-/// state) it fails closed with `VAEL_PERMISSION_DENIED`. Already-loaded
-/// (in-memory) migration sources remain available.
-fn migrate_host_file_denied(ctx: &Ctx<'_>) -> bool {
-    !crate::perm_state::snapshot(ctx).fast_path
+/// Permission helpers for migration ops (Phase 6): host-file
+/// migration directories/baselines need `fs:list` + `fs:read` per
+/// file; config/DSN targets follow the `vael:db` open rules. Loaded
+/// (in-memory) sources and open handles stay exempt.
+fn migrate_denied(verb: &str) -> MigrateOpError {
+    MigrateOpError {
+        code: "VAEL_PERMISSION_DENIED",
+        message: match verb {
+            "fs:write" => "Permission denied: fs:write",
+            "fs:list" => "Permission denied: fs:list",
+            "net:connect" => "Permission denied: net:connect",
+            _ => "Permission denied: fs:read",
+        },
+        database_kind: None,
+        reason: None,
+        constraint_kind: None,
+    }
+}
+
+fn check_migrate_dir(
+    snap: &crate::perm_state::PermSnapshot,
+    dir: &std::path::Path,
+) -> Result<PathBuf, MigrateOpError> {
+    if snap.fast_path {
+        return Ok(dir.to_path_buf());
+    }
+    // §7.4 opaque-backend rule (see V8 twin): directory-backed
+    // migration loading fails closed in checked mode.
+    let _ = dir;
+    Err(migrate_denied("fs:read"))
+}
+
+/// File-backed baseline loading fails closed in checked mode
+/// (P6-07/Rev #3): see the V8 twin — the `vaeljs-dbapi` loader
+/// reopens by pathname, detaching authorization from the read.
+fn check_migrate_file(
+    snap: &crate::perm_state::PermSnapshot,
+    path: &std::path::Path,
+) -> Result<PathBuf, MigrateOpError> {
+    if snap.fast_path {
+        return Ok(path.to_path_buf());
+    }
+    let _ = path;
+    Err(migrate_denied("fs:read"))
+}
+
+fn check_migrate_source(
+    snap: &crate::perm_state::PermSnapshot,
+    source: DecodedSource,
+) -> Result<DecodedSource, MigrateOpError> {
+    if snap.fast_path {
+        return Ok(source);
+    }
+    match source {
+        DecodedSource::Dir(dir) => Ok(DecodedSource::Dir(check_migrate_dir(snap, &dir)?)),
+        loaded => Ok(loaded),
+    }
+}
+
+fn check_migrate_config_target(ctx: &Ctx<'_>, cfg: &DbConfig) -> Result<(), MigrateOpError> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(());
+    }
+    match cfg.driver() {
+        Driver::Sqlite => {
+            let text = cfg
+                .sqlite_options()
+                .map(|opts| opts.database().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if text == ":memory:" {
+                return Ok(());
+            }
+            // §7.4: file-backed SQLite targets fail closed in checked mode.
+            Err(migrate_denied("fs:read"))
+        }
+        _ => {
+            if let Some(net) = cfg.network_options() {
+                let _ = crate::perm_state::check_net_connect_snapshot(
+                    &snap,
+                    vaeljs_module_policy::permissions::Transport::Tcp,
+                    Some(net.host()),
+                    Some(net.port()),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    "vael:db/migrate",
+                    "target",
+                );
+            }
+            Err(migrate_denied("net:connect"))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,16 +155,6 @@ impl MigrateOpError {
         Self {
             code: "CONFIG",
             message,
-            database_kind: None,
-            reason: None,
-            constraint_kind: None,
-        }
-    }
-
-    const fn permission_denied() -> Self {
-        Self {
-            code: "VAEL_PERMISSION_DENIED",
-            message: "Permission denied: vael:db/migrate host-file sources are not mediated in checked mode",
             database_kind: None,
             reason: None,
             constraint_kind: None,
@@ -941,9 +1020,13 @@ fn resolve_target(ctx: &Ctx<'_>, decoded: DecodedTarget) -> Result<ResolvedTarge
         DecodedTarget::Handle(rid) => Ok(ResolvedTarget::OpenDb(get_db(ctx, rid)?)),
         DecodedTarget::Dsn(dsn) => {
             let cfg = parse_dsn(&dsn).map_err(|e| MigrateOpError::config(e.detail()))?;
+            check_migrate_config_target(ctx, &cfg)?;
             Ok(ResolvedTarget::Config(cfg))
         }
-        DecodedTarget::Config(cfg) => Ok(ResolvedTarget::Config(cfg)),
+        DecodedTarget::Config(cfg) => {
+            check_migrate_config_target(ctx, &cfg)?;
+            Ok(ResolvedTarget::Config(cfg))
+        }
     }
 }
 
@@ -1390,9 +1473,10 @@ fn op_load<'js>(
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
-    if migrate_host_file_denied(&ctx) {
-        return immediate_err(&ctx, MigrateOpError::permission_denied());
-    }
+    let dir = match check_migrate_dir(&crate::perm_state::snapshot(&ctx), &dir) {
+        Ok(resolved) => resolved,
+        Err(e) => return immediate_err(&ctx, e),
+    };
     spawn_migrate_op(&ctx, async move {
         let joined = tokio::task::spawn_blocking(move || load_migrations_dir(&dir, &opts)).await;
         match joined {
@@ -1425,9 +1509,10 @@ fn op_prepare<'js>(
         Ok(s) => s,
         Err(e) => return immediate_err(&ctx, e),
     };
-    if migrate_host_file_denied(&ctx) && matches!(source, DecodedSource::Dir(_)) {
-        return immediate_err(&ctx, MigrateOpError::permission_denied());
-    }
+    let source = match check_migrate_source(&crate::perm_state::snapshot(&ctx), source) {
+        Ok(checked) => checked,
+        Err(e) => return immediate_err(&ctx, e),
+    };
     let dialect_name = match read_js_string(
         &ctx,
         &dialect_val,
@@ -1536,9 +1621,10 @@ fn op_baseline<'js>(
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
-    if migrate_host_file_denied(&ctx) {
-        return immediate_err(&ctx, MigrateOpError::permission_denied());
-    }
+    let path = match check_migrate_file(&crate::perm_state::snapshot(&ctx), &path) {
+        Ok(resolved) => resolved,
+        Err(e) => return immediate_err(&ctx, e),
+    };
     spawn_migrate_op(&ctx, async move {
         let joined = tokio::task::spawn_blocking(move || {
             let def = load_single_baseline_file(&path)?;
@@ -1617,6 +1703,10 @@ fn op_status<'js>(
         Ok(s) => s,
         Err(e) => return immediate_err(&ctx, e),
     };
+    let source = match check_migrate_source(&crate::perm_state::snapshot(&ctx), source) {
+        Ok(checked) => checked,
+        Err(e) => return immediate_err(&ctx, e),
+    };
     let opts = match decode_migrate_opts(&ctx, &opts_val) {
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
@@ -1670,6 +1760,10 @@ fn op_plan<'js>(
     };
     let source = match decode_source(&ctx, &source_val) {
         Ok(s) => s,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    let source = match check_migrate_source(&crate::perm_state::snapshot(&ctx), source) {
+        Ok(checked) => checked,
         Err(e) => return immediate_err(&ctx, e),
     };
     let opts = match decode_plan_opts(&ctx, &opts_val) {
@@ -1727,6 +1821,10 @@ fn op_up<'js>(
         Ok(s) => s,
         Err(e) => return immediate_err(&ctx, e),
     };
+    let source = match check_migrate_source(&crate::perm_state::snapshot(&ctx), source) {
+        Ok(checked) => checked,
+        Err(e) => return immediate_err(&ctx, e),
+    };
     let opts = match decode_up_opts(&ctx, &opts_val) {
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
@@ -1782,6 +1880,10 @@ fn op_down<'js>(
         Ok(s) => s,
         Err(e) => return immediate_err(&ctx, e),
     };
+    let source = match check_migrate_source(&crate::perm_state::snapshot(&ctx), source) {
+        Ok(checked) => checked,
+        Err(e) => return immediate_err(&ctx, e),
+    };
     let opts = match decode_down_opts(&ctx, &opts_val) {
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
@@ -1827,6 +1929,10 @@ fn op_verify<'js>(
 
     let source = match decode_source(&ctx, &source_val) {
         Ok(s) => s,
+        Err(e) => return immediate_err(&ctx, e),
+    };
+    let source = match check_migrate_source(&crate::perm_state::snapshot(&ctx), source) {
+        Ok(checked) => checked,
         Err(e) => return immediate_err(&ctx, e),
     };
     let decoded_target = match decode_optional_target(&ctx, &target_val) {
@@ -1887,10 +1993,17 @@ fn op_reconcile<'js>(
         Ok(r) => r,
         Err(e) => return immediate_err(&ctx, e),
     };
-    let opts = match decode_reconcile_opts(&ctx, &opts_val) {
+    let mut opts = match decode_reconcile_opts(&ctx, &opts_val) {
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
+    match check_migrate_source(
+        &crate::perm_state::snapshot(&ctx),
+        std::mem::replace(&mut opts.source, DecodedSource::Loaded(Vec::new())),
+    ) {
+        Ok(checked) => opts.source = checked,
+        Err(e) => return immediate_err(&ctx, e),
+    }
     spawn_migrate_op(&ctx, async move {
         let driver = resolved.driver();
         if !matches!(driver, Driver::MySql | Driver::MariaDb) {
@@ -1953,11 +2066,24 @@ fn op_flatten<'js>(
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
-    if migrate_host_file_denied(&ctx)
-        && (matches!(opts.baseline, DecodedBaseline::File(_))
-            || matches!(opts.legacy, DecodedSource::Dir(_)))
+    let mut opts = opts;
     {
-        return immediate_err(&ctx, MigrateOpError::permission_denied());
+        let snap = crate::perm_state::snapshot(&ctx);
+        match check_migrate_source(
+            &snap,
+            std::mem::replace(&mut opts.legacy, DecodedSource::Loaded(Vec::new())),
+        ) {
+            Ok(checked) => opts.legacy = checked,
+            Err(e) => return immediate_err(&ctx, e),
+        }
+        if !snap.fast_path
+            && let DecodedBaseline::File(baseline_path) = &opts.baseline
+        {
+            match check_migrate_file(&snap, baseline_path) {
+                Ok(resolved) => opts.baseline = DecodedBaseline::File(resolved),
+                Err(e) => return immediate_err(&ctx, e),
+            }
+        }
     }
     spawn_migrate_op(&ctx, async move {
         let driver = resolved.driver();

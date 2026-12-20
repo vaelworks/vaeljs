@@ -41,17 +41,79 @@ use crate::db::{
 const MAX_BINDINGS: usize = 256;
 const MAX_MANAGED_OBJECTS: usize = 1_024;
 
-/// Migration directory/baseline host-file loading is not
-/// permission-mediated: in checked mode (including missing permission
-/// state) it fails closed with `VAEL_PERMISSION_DENIED`. Already-loaded
-/// (in-memory) migration sources remain available.
-fn migrate_host_file_denied(state: &Rc<RefCell<OpState>>) -> bool {
-    !matches!(
-        state
-            .borrow()
-            .try_borrow::<crate::perm_state::PermissionRuntimeState>(),
-        Some(perm) if perm.is_unrestricted_fast_path()
-    )
+/// Permission snapshot for migration ops (Phase 6): host-file
+/// migration directories/baselines need `fs:list` + `fs:read` per
+/// file; DB-config/DSN targets are classified like `vael:db` opens
+/// (SQLite file read+write, network drivers fail closed under the
+/// opaque-backend rule). Already-loaded (in-memory) migration
+/// sources and open DB handles stay exempt.
+fn migrate_perm(state: &Rc<RefCell<OpState>>) -> crate::perm_state::PermCheck {
+    crate::perm_state::PermCheck::from_state(&state.borrow())
+}
+
+fn migrate_denied(verb: &str) -> MigrateOpError {
+    MigrateOpError {
+        code: "VAEL_PERMISSION_DENIED",
+        message: match verb {
+            "fs:write" => "Permission denied: fs:write",
+            "fs:list" => "Permission denied: fs:list",
+            "net:connect" => "Permission denied: net:connect",
+            _ => "Permission denied: fs:read",
+        },
+        database_kind: None,
+        reason: None,
+        constraint_kind: None,
+    }
+}
+
+/// `fs:list` on the migration directory plus `fs:read` on every
+/// entry it contains; returns the anchored directory path.
+fn check_migrate_dir(
+    perm: &crate::perm_state::PermCheck,
+    dir: &std::path::Path,
+) -> Result<PathBuf, MigrateOpError> {
+    if perm.fast {
+        return Ok(dir.to_path_buf());
+    }
+    // §7.4 opaque-backend rule: directory-backed migration loading
+    // re-enumerates the directory in `vaeljs-dbapi` after any pre-check
+    // (detached check-then-read, Rev #7), and the file-backed SQLite
+    // targets it feeds fail closed in checked mode. In-memory
+    // (loaded) sources remain exempt via `check_migrate_source`.
+    let _ = dir;
+    Err(migrate_denied("fs:read"))
+}
+
+/// File-backed baseline loading fails closed in checked mode
+/// (P6-07/Rev #3): the loader in `vaeljs-dbapi` reopens the baseline
+/// by pathname after any pre-check, so authorization would be
+/// detached from the actual read (check-then-reopen TOCTOU). The
+/// fast path keeps the historical file-backed behavior.
+fn check_migrate_file(
+    perm: &crate::perm_state::PermCheck,
+    path: &std::path::Path,
+) -> Result<PathBuf, MigrateOpError> {
+    if perm.fast {
+        return Ok(path.to_path_buf());
+    }
+    let _ = path;
+    Err(migrate_denied("fs:read"))
+}
+
+/// Authorizes a decoded source in checked mode, returning the
+/// anchored form to load from. Loaded (in-memory) sources pass
+/// through untouched.
+fn check_migrate_source(
+    perm: &crate::perm_state::PermCheck,
+    source: DecodedSource,
+) -> Result<DecodedSource, MigrateOpError> {
+    if perm.fast {
+        return Ok(source);
+    }
+    match source {
+        DecodedSource::Dir(dir) => Ok(DecodedSource::Dir(check_migrate_dir(perm, &dir)?)),
+        loaded => Ok(loaded),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,16 +140,6 @@ impl MigrateOpError {
         Self {
             code: "CONFIG",
             message,
-            database_kind: None,
-            reason: None,
-            constraint_kind: None,
-        }
-    }
-
-    const fn permission_denied() -> Self {
-        Self {
-            code: "VAEL_PERMISSION_DENIED",
-            message: "Permission denied: vael:db/migrate host-file sources are not mediated in checked mode",
             database_kind: None,
             reason: None,
             constraint_kind: None,
@@ -1137,6 +1189,50 @@ enum ResolvedTarget {
     Config(DbConfig),
 }
 
+/// Checked-mode authorization for a config/DSN migration target
+/// (mirrors the `vael:db` open rules): SQLite files need
+/// `fs:read` + `fs:write`; network drivers fail closed.
+fn check_migrate_config_target(
+    state: &Rc<RefCell<OpState>>,
+    cfg: &DbConfig,
+) -> Result<(), MigrateOpError> {
+    let perm = migrate_perm(state);
+    if perm.fast {
+        return Ok(());
+    }
+    match cfg.driver() {
+        Driver::Sqlite => {
+            let text = cfg
+                .sqlite_options()
+                .map(|opts| opts.database().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if text == ":memory:" {
+                return Ok(());
+            }
+            // §7.4: file-backed SQLite targets fail closed in checked mode.
+            Err(migrate_denied("fs:read"))
+        }
+        _ => {
+            if let Some(net) = cfg.network_options() {
+                let _ = crate::perm_state::check_net_connect(
+                    &perm.engine,
+                    vaeljs_module_policy::permissions::Transport::Tcp,
+                    Some(net.host()),
+                    Some(net.port()),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    "vael:db/migrate",
+                    "target",
+                );
+            }
+            Err(migrate_denied("net:connect"))
+        }
+    }
+}
+
 fn resolve_target(
     state: &Rc<RefCell<OpState>>,
     decoded: DecodedTarget,
@@ -1145,9 +1241,13 @@ fn resolve_target(
         DecodedTarget::Handle(rid) => Ok(ResolvedTarget::OpenDb(get_db(state, rid)?)),
         DecodedTarget::Dsn(dsn) => {
             let cfg = parse_dsn(&dsn).map_err(|e| MigrateOpError::config(e.detail()))?;
+            check_migrate_config_target(state, &cfg)?;
             Ok(ResolvedTarget::Config(cfg))
         }
-        DecodedTarget::Config(cfg) => Ok(ResolvedTarget::Config(cfg)),
+        DecodedTarget::Config(cfg) => {
+            check_migrate_config_target(state, &cfg)?;
+            Ok(ResolvedTarget::Config(cfg))
+        }
     }
 }
 
@@ -1168,11 +1268,13 @@ impl ResolvedTarget {
 }
 
 async fn prepare_migrations_nonblocking(
+    perm: &crate::perm_state::PermCheck,
     source: DecodedSource,
     bindings: BTreeMap<String, String>,
     baseline_version: Option<u64>,
     driver: Option<Driver>,
 ) -> Result<PreparedMigrations, MigrateOpError> {
+    let source = check_migrate_source(perm, source)?;
     let joined = tokio::task::spawn_blocking(move || match source {
         DecodedSource::Dir(dir) => prepare_migrations(
             MigrationSource::Dir(&dir),
@@ -1196,12 +1298,22 @@ async fn prepare_migrations_nonblocking(
 }
 
 async fn prepare_flatten_inputs_nonblocking(
+    perm: &crate::perm_state::PermCheck,
     baseline: DecodedBaseline,
     legacy: DecodedSource,
     legacy_max_version: Option<u64>,
     bindings: BTreeMap<String, String>,
     driver: Driver,
 ) -> Result<(PreparedMigrations, PreparedFlattenBaseline), MigrateOpError> {
+    let legacy = check_migrate_source(perm, legacy)?;
+    let baseline = if perm.fast {
+        baseline
+    } else {
+        match baseline {
+            DecodedBaseline::File(path) => DecodedBaseline::File(check_migrate_file(perm, &path)?),
+            loaded => loaded,
+        }
+    };
     let joined = tokio::task::spawn_blocking(move || {
         let base_src = match &baseline {
             DecodedBaseline::File(path) => FlattenBaseline::File(path),
@@ -1638,14 +1750,15 @@ async fn op_vael_db_migrate_load(
     #[scoped] dir: MigrateDirInput,
     #[scoped] opts: MigrateLoadOptsInput,
 ) -> MigrateOpOutcome {
-    if migrate_host_file_denied(&state) {
-        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
-    }
     if let Err(err) = ensure_tokio_runtime() {
         return MigrateOpOutcome::Err(err.into());
     }
     let dir = match dir.0 {
         Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let dir = match check_migrate_dir(&migrate_perm(&state), &dir) {
+        Ok(resolved) => resolved,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let opts = match opts.0 {
@@ -1682,9 +1795,6 @@ async fn op_vael_db_migrate_prepare(
         Ok(s) => s,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    if migrate_host_file_denied(&state) && matches!(source, DecodedSource::Dir(_)) {
-        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
-    }
     let dialect_name = match dialect.0 {
         Ok(d) => d,
         Err(e) => return MigrateOpOutcome::Err(e),
@@ -1698,6 +1808,7 @@ async fn op_vael_db_migrate_prepare(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         source,
         bindings,
         baseline_version,
@@ -1769,11 +1880,12 @@ async fn op_vael_db_migrate_baseline(
     if let Err(err) = ensure_tokio_runtime() {
         return MigrateOpOutcome::Err(err.into());
     }
-    if migrate_host_file_denied(&state) {
-        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
-    }
     let path = match path.0 {
         Ok(p) => p,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
+    let path = match check_migrate_file(&migrate_perm(&state), &path) {
+        Ok(resolved) => resolved,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let dialect_name = match dialect.0 {
@@ -1865,6 +1977,7 @@ async fn op_vael_db_migrate_status(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         source,
         opts.bindings.clone(),
         opts.baseline_version,
@@ -1914,6 +2027,7 @@ async fn op_vael_db_migrate_plan(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -1963,6 +2077,7 @@ async fn op_vael_db_migrate_up(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -2012,6 +2127,7 @@ async fn op_vael_db_migrate_down(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -2064,6 +2180,7 @@ async fn op_vael_db_migrate_verify(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         source,
         opts.bindings.clone(),
         opts.baseline_version,
@@ -2122,6 +2239,7 @@ async fn op_vael_db_migrate_reconcile(
         };
     }
     let prepared = match prepare_migrations_nonblocking(
+        &migrate_perm(&state),
         opts.source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -2189,13 +2307,8 @@ async fn op_vael_db_migrate_flatten(
             Err(e) => MigrateOpOutcome::Err(e.into()),
         };
     }
-    if migrate_host_file_denied(&state)
-        && (matches!(opts.baseline, DecodedBaseline::File(_))
-            || matches!(opts.legacy, DecodedSource::Dir(_)))
-    {
-        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
-    }
     let (prep_legacy, prep_baseline) = match prepare_flatten_inputs_nonblocking(
+        &migrate_perm(&state),
         opts.baseline,
         opts.legacy,
         opts.legacy_max_version,

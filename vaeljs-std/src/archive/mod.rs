@@ -74,9 +74,11 @@ pub use limits::{
     HARD_MAX_FILE_BYTES, HARD_MAX_PATH_LEN, HARD_MAX_TOTAL_BYTES, PackEntry, UnpackedEntry,
 };
 pub use ops::{
-    create_file, extract_file, list_file, pack_bytes, pack_bytes_with_limits, read_entry_file,
-    unpack_bytes,
+    CheckedArchiveError, create_file, create_file_checked, extract_file, extract_file_checked,
+    list_file, list_file_checked, pack_bytes, pack_bytes_with_limits, read_entry_file,
+    read_entry_file_checked, unpack_bytes,
 };
+pub use path_guard::apply_strip_components;
 
 /// The canonical `vael:archive` import specifier and module registry key.
 pub const SPECIFIER: &str = "vael:archive";

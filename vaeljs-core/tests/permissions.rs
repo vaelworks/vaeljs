@@ -619,17 +619,26 @@ envSet("OS", "Windows_NT");
 envSet("OSTYPE", "linux-gnu-test");
 assert(envOs() === "linux-gnu-test", "env.os() returned denied OS value: " + envOs());
 
-// --- vael:keepass host-file backends fail closed ---------------------------
+// --- vael:keepass host-file backends are permission-mediated (Phase 6) ---
 const kp = await import("vael:keepass");
-throwsCode(() => kp.openFileSync(ROOT + "/in/vault.kdbx", { password: "x" }), "VAEL_PERMISSION_DENIED", "keepass openFileSync denied");
-await rejectsCode(() => kp.openFile(ROOT + "/in/vault.kdbx", { password: "x" }), "VAEL_PERMISSION_DENIED", "keepass openFile denied");
-throwsCode(() => kp.openSync(new Uint8Array([1, 2, 3]), { password: "x", keyFilePath: ROOT + "/in/key.key" }), "VAEL_PERMISSION_DENIED", "keepass keyFilePath denied");
+// Denied tree: permission denied before any file access (Phase 6 mediation).
+throwsCode(() => kp.openFileSync(ROOT + "/secret/vault.kdbx", { password: "x" }), "VAEL_PERMISSION_DENIED", "keepass openFileSync denied outside tree");
+await rejectsCode(() => kp.openFile(ROOT + "/secret/vault.kdbx", { password: "x" }), "VAEL_PERMISSION_DENIED", "keepass openFile denied outside tree");
+throwsCode(() => kp.openSync(new Uint8Array([1, 2, 3]), { password: "x", keyFilePath: ROOT + "/secret/key.key" }), "VAEL_PERMISSION_DENIED", "keepass keyFilePath denied outside tree");
 const createdDb = kp.create();
-throwsCode(() => createdDb.saveAsSync(ROOT + "/out/saved.kdbx"), "VAEL_PERMISSION_DENIED", "keepass saveAsSync denied");
-await rejectsCode(() => createdDb.saveAs(ROOT + "/out/saved.kdbx"), "VAEL_PERMISSION_DENIED", "keepass saveAs denied");
-throwsCode(() => createdDb.saveSync(), "VAEL_PERMISSION_DENIED", "keepass saveSync denied");
+if (CHECKED_FS_OK) {
+  createdDb.saveAsSync(ROOT + "/out/saved.kdbx", { password: "pw" });
+  assert(nfs.existsSync(ROOT + "/out/saved.kdbx"), "granted keepass saveAsSync wrote file");
+  createdDb.saveSync();
+  await createdDb.saveAs(ROOT + "/out/saved2.kdbx", { password: "pw" });
+  const reopened = kp.openFileSync(ROOT + "/out/saved.kdbx", { password: "pw" });
+  assert(reopened.toBytesSync({ password: "pw" }).length > 0, "granted keepass openFileSync reopened vault");
+} else {
+  throwsCode(() => createdDb.saveAsSync(ROOT + "/out/saved.kdbx"), "VAEL_PERMISSION_DENIED", "keepass saveAsSync windows fail-closed");
+  await rejectsCode(() => createdDb.saveAs(ROOT + "/out/saved.kdbx"), "VAEL_PERMISSION_DENIED", "keepass saveAs windows fail-closed");
+  throwsCode(() => createdDb.saveSync(), "VAEL_PERMISSION_DENIED", "keepass saveSync windows fail-closed");
+}
 assert(createdDb.toBytesSync({ password: "pw" }).length > 0, "keepass in-memory toBytesSync remains allowed");
-assert(!nfs.existsSync(ROOT + "/out/saved.kdbx"), "denied keepass saveAsSync created no file");
 
 // --- vael:http static files go through checked fs (Phase 4A) -----------
 let httpMod = null;
@@ -647,15 +656,19 @@ if (httpMod && typeof httpMod.createRouter === "function") {
   throwsCode(() => httpMod.createRouter().static("/assets", ROOT + "/secret"), "VAEL_PERMISSION_DENIED", "http static open denied");
 }
 
-// --- vael:db/migrate host-file loading fails closed (when compiled in) ----
+// --- vael:db/migrate host-file loading is permission-mediated (Phase 6) ---
 let migrateMod = null;
 try { migrateMod = Vael.getBuiltInModule("vael:db/migrate"); } catch { migrateMod = null; }
 if (migrateMod && typeof migrateMod.loadMigrations === "function") {
-  await rejectsCode(() => migrateMod.loadMigrations(ROOT + "/in/migrations"), "VAEL_PERMISSION_DENIED", "migrate load dir denied");
+  // §7.4: directory-backed migration loading fails closed in
+  // checked mode on every platform (opaque DB backend), even when
+  // the tree is granted; in-memory sources remain exempt.
+  await rejectsCode(() => migrateMod.loadMigrations(ROOT + "/in/migrations"), "VAEL_PERMISSION_DENIED", "migrate load dir fail-closed in checked mode");
+  await rejectsCode(() => migrateMod.loadMigrations(ROOT + "/secret/migrations"), "VAEL_PERMISSION_DENIED", "migrate load dir denied outside tree");
   await rejectsCode(
-    () => migrateMod.flatten({ driver: "sqlite", database: ":memory:" }, { migrations: [], baseline: ROOT + "/in/baseline.sql" }),
+    () => migrateMod.flatten({ driver: "sqlite", database: ":memory:" }, { migrations: [], baseline: ROOT + "/secret/baseline.sql" }),
     "VAEL_PERMISSION_DENIED",
-    "migrate baseline file denied",
+    "migrate baseline file denied outside tree",
   );
 }
 
@@ -667,8 +680,8 @@ if (migrateMod && typeof migrateMod.loadMigrations === "function") {
 assert(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:" + ROOT + "/in/tree/child.txt" }).state === "granted", "recursive: read granted for in tree child");
 assert(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:" + ROOT + "/in/tree/secret.txt" }).state === "denied", "recursive: read denied for secret descendant");
 assert(Vael.permissions.querySync({ domain: "fs", verb: "write", target: "path:" + ROOT + "/out/tree2" }).state === "granted", "recursive: write granted for out tree");
-assert(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:" + ROOT + "/in/vault.kdbx" }).state === "granted", "unwired backends: read granted for in tree");
-assert(Vael.permissions.querySync({ domain: "fs", verb: "write", target: "path:" + ROOT + "/out/saved.kdbx" }).state === "granted", "unwired backends: write granted for out tree");
+assert(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:" + ROOT + "/in/vault.kdbx" }).state === "granted", "provider backends: read granted for in tree");
+assert(Vael.permissions.querySync({ domain: "fs", verb: "write", target: "path:" + ROOT + "/out/saved.kdbx" }).state === "granted", "provider backends: write granted for out tree");
 throwsCode(() => vfs.renameSync(ROOT + "/in/tree", ROOT + "/out/tree2"), "VAEL_PERMISSION_DENIED", "vael rename dir with denied child");
 throwsCode(() => nfs.renameSync(ROOT + "/in/tree", ROOT + "/out/tree2"), "ERR_ACCESS_DENIED", "node renameSync dir with denied child");
 await rejectsCode(() => nfsp.rename(ROOT + "/in/tree", ROOT + "/out/tree2"), "ERR_ACCESS_DENIED", "node promises rename dir with denied child");
@@ -756,8 +769,12 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
     std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
     std::fs::write(root.join("in/tree/child.txt"), "child\n").unwrap();
     std::fs::write(root.join("in/tree/secret.txt"), "secret\n").unwrap();
-    std::fs::write(root.join("in/migrations/001_init.sql"), "SELECT 1;\n").unwrap();
-    std::fs::write(root.join("in/baseline.sql"), "SELECT 1;\n").unwrap();
+    std::fs::write(
+        root.join("in/migrations/001_init.sql"),
+        "-- migrate:up\nSELECT 1;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("in/baseline.sql"), "-- migrate:up\nSELECT 1;\n").unwrap();
     std::fs::write(root.join("secret/b.txt"), "top\n").unwrap();
     let flags = vec![
         // The acceptance script ends with a console.log pass marker.
@@ -790,9 +807,12 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
         root.join("in/tree/secret.txt").exists(),
         "denied recursive op removed the denied child"
     );
-    assert!(
-        !root.join("out/saved.kdbx").exists(),
-        "denied keepass saveAsSync created a file"
+    // Phase 6: the granted saveAsSync creates the vault on Unix;
+    // Windows checked provider paths remain fail-closed.
+    assert_eq!(
+        root.join("out/saved.kdbx").exists(),
+        cfg!(unix),
+        "keepass saveAsSync existence must match checked-fs availability"
     );
     assert!(
         !root.join("out/tree2").exists(),

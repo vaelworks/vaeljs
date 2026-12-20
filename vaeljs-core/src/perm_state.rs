@@ -237,10 +237,14 @@ pub(crate) fn resolve_checked_host_path(
     follow_leaf_allowed: bool,
     operation: &str,
 ) -> Result<PathBuf, PermissionDenied> {
-    // Windows checked mode fails closed until Phase 6 handle-relative
-    // opens land (matching `vaeljs-std::fs::checked`): a path-based
-    // check here followed by an unchecked open would race reparse
-    // swaps, so refuse every checked host path on Windows.
+    // Windows checked host-path resolution remains fail-closed: this
+    // resolver feeds path-based provider backends (`std::fs` opens in
+    // `vaeljs-std` archive/config/keepass/SQLite), where a
+    // check-then-open sequence would race reparse swaps. The
+    // handle-verified Windows primitives live in
+    // `vaeljs-std::fs::checked` for the `vael:fs`/`node:fs` dispatch;
+    // provider paths stay denied in checked mode on Windows rather
+    // than following a swapped junction.
     if cfg!(windows) {
         return Err(fs_denied(verb, operation));
     }
@@ -306,6 +310,66 @@ pub(crate) fn check_fs_host_checked(
     };
     check_fs_resolved(engine, verb, Namespace::Host, &canonical, origin, operation)?;
     Ok(resolved)
+}
+
+/// A cloned permission-check snapshot for host ops that must check
+/// paths before (and possibly off-thread from) the isolate thread:
+/// the tree-shared engine, the anchored startup cwd, and the sealed
+/// fast-path flag. Missing permission state yields the closed
+/// fallback engine (fail closed, never unrestricted).
+#[derive(Clone)]
+#[allow(dead_code, reason = "provider modules are feature-gated")]
+pub(crate) struct PermCheck {
+    pub(crate) engine: Arc<PermissionEngine>,
+    pub(crate) base: PathBuf,
+    pub(crate) fast: bool,
+}
+
+#[allow(dead_code, reason = "provider modules are feature-gated")]
+impl PermCheck {
+    pub(crate) fn from_state(state: &OpState) -> Self {
+        match state.try_borrow::<PermissionRuntimeState>() {
+            Some(perm) if perm.is_unrestricted_fast_path() => Self {
+                engine: Arc::clone(&perm.engine),
+                base: PathBuf::new(),
+                fast: true,
+            },
+            Some(perm) => Self {
+                engine: Arc::clone(&perm.engine),
+                base: perm.startup_cwd_path().to_path_buf(),
+                fast: false,
+            },
+            None => Self {
+                engine: fallback_engine(),
+                base: startup_cwd(),
+                fast: false,
+            },
+        }
+    }
+
+    /// Resolves, symlink-checks, and policy-checks one host path,
+    /// returning the anchored absolute path for the subsequent OS I/O.
+    /// On the sealed fast path the raw path is returned untouched.
+    pub(crate) fn check_fs(
+        &self,
+        verb: FsVerb,
+        path: &str,
+        origin: &str,
+        operation: &str,
+    ) -> Result<PathBuf, PermissionDenied> {
+        if self.fast {
+            return Ok(PathBuf::from(path));
+        }
+        check_fs_host_checked(
+            &self.engine,
+            &self.base,
+            verb,
+            path,
+            false,
+            origin,
+            operation,
+        )
+    }
 }
 
 /// Checks one system-resource effect (for example `chdir` as

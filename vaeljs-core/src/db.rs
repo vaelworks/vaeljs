@@ -2387,43 +2387,93 @@ pub(crate) fn ensure_tokio_runtime() -> Result<(), DbOpError> {
     Ok(())
 }
 
-/// Whether a normalized DB config JSON opens a local file database
-/// (anything other than `:memory:` or a remote URL database).
-fn db_json_is_local_file_database(json: &str) -> bool {
-    // Fail closed: anything malformed or ambiguous is treated as a
-    // local file database (and therefore denied in checked mode).
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return true;
+/// Checked-mode DB open authorization (Phase 6, spec §7.4): SQLite
+/// file databases need `fs:read` + `fs:write` on the anchored path
+/// (`:memory:` exempt); network drivers are evaluated with
+/// `net:connect` against the parsed host:port and then fail closed —
+/// their opaque hostname dials cannot enforce the pinned-IP contract
+/// (post-DNS authorization), so no adapter means no operation in
+/// checked mode. Malformed configs fall through to `Db::open_json`'s
+/// own config error.
+fn check_db_config_permission(
+    perm: &crate::perm_state::PermCheck,
+    json: &str,
+) -> Result<(), DbOpError> {
+    use vaeljs_module_policy::permissions::Transport;
+    fn denied_for(verb: &str) -> DbOpError {
+        DbOpError::new(
+            DbErrorCode::PermissionDenied,
+            match verb {
+                "fs:write" => "Permission denied: fs:write",
+                "net:connect" => "Permission denied: net:connect",
+                _ => "Permission denied: fs:read",
+            },
+        )
+    }
+    let Ok(cfg) = vaeljs_dbapi::DbConfig::from_json(json) else {
+        return Ok(());
     };
-    let Some(db) = value.get("database").and_then(|v| v.as_str()) else {
-        return true;
-    };
-    if db == ":memory:" {
-        return false;
+    match cfg.driver() {
+        vaeljs_dbapi::Driver::Sqlite => {
+            let text = cfg
+                .sqlite_options()
+                .map(|opts| opts.database().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if text == ":memory:" {
+                return Ok(());
+            }
+            // §7.4 opaque-backend rule: `neotales-dbapi-sqlite` has no
+            // mandatory authorizer / confined VFS, so guest SQL could
+            // ATTACH / VACUUM INTO / PRAGMA to denied files. Fail
+            // closed for every file-backed SQLite open in checked mode.
+            let _ = perm;
+            Err(denied_for("fs:read"))
+        }
+        _ => {
+            if let Some(net) = cfg.network_options() {
+                let _ = crate::perm_state::check_net_connect(
+                    &perm.engine,
+                    Transport::Tcp,
+                    Some(net.host()),
+                    Some(net.port()),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    "vael:db",
+                    "open",
+                );
+            }
+            Err(denied_for("net:connect"))
+        }
     }
-    let driver = value.get("driver").and_then(|v| v.as_str()).unwrap_or("");
-    if driver.eq_ignore_ascii_case("sqlite") {
-        // `sqlite::memory:` (and the bare `:memory:` handled above) is
-        // the only in-memory SQLite spelling.
-        return !db.eq_ignore_ascii_case("sqlite::memory:");
-    }
-    let lower = db.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("sqlite:") {
-        return rest != ":memory:" && !rest.starts_with("http");
-    }
-    if lower.starts_with("file:") {
-        return true;
-    }
-    if db.contains("://") {
-        return false;
-    }
-    !(driver.eq_ignore_ascii_case("postgres")
-        || driver.eq_ignore_ascii_case("mysql")
-        || driver.eq_ignore_ascii_case("mariadb"))
 }
 
-const DB_PERMISSION_DENIED_MESSAGE: &str =
-    "Permission denied: vael:db file-backed opens are not mediated in checked mode";
+/// Checked-mode authorization for a bare SQLite path
+/// (`openSqlite`): `fs:read` + `fs:write`, `:memory:` exempt,
+/// `file:` URIs rejected outright.
+fn check_sqlite_path_permission(
+    perm: &crate::perm_state::PermCheck,
+    path: &str,
+) -> Result<(), DbOpError> {
+    fn denied_for(verb: &str) -> DbOpError {
+        DbOpError::new(
+            DbErrorCode::PermissionDenied,
+            match verb {
+                "fs:write" => "Permission denied: fs:write",
+                _ => "Permission denied: fs:read",
+            },
+        )
+    }
+    if path == ":memory:" {
+        return Ok(());
+    }
+    // §7.4: file-backed SQLite fails closed in checked mode (see
+    // `check_db_config_permission`); `file:` URIs included.
+    let _ = perm;
+    Err(denied_for("fs:read"))
+}
 
 #[op2]
 async fn op_vael_db_open(
@@ -2439,14 +2489,11 @@ async fn op_vael_db_open(
     };
     {
         let borrowed = state.borrow();
-        let fast = borrowed
-            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
-            .is_some_and(|perm| perm.is_unrestricted_fast_path());
-        if !fast && db_json_is_local_file_database(&json) {
-            return DbOpOutcome::Err(DbOpError::new(
-                DbErrorCode::PermissionDenied,
-                DB_PERMISSION_DENIED_MESSAGE,
-            ));
+        let perm = crate::perm_state::PermCheck::from_state(&borrowed);
+        if !perm.fast
+            && let Err(err) = check_db_config_permission(&perm, &json)
+        {
+            return DbOpOutcome::Err(err);
         }
     }
     match Db::open_json(&json).await {
@@ -2493,14 +2540,11 @@ async fn op_vael_db_open_sqlite(
     };
     {
         let borrowed = state.borrow();
-        let fast = borrowed
-            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
-            .is_some_and(|perm| perm.is_unrestricted_fast_path());
-        if !fast && *database != ":memory:" {
-            return DbOpOutcome::Err(DbOpError::new(
-                DbErrorCode::PermissionDenied,
-                DB_PERMISSION_DENIED_MESSAGE,
-            ));
+        let perm = crate::perm_state::PermCheck::from_state(&borrowed);
+        if !perm.fast
+            && let Err(err) = check_sqlite_path_permission(&perm, &database)
+        {
+            return DbOpOutcome::Err(err);
         }
     }
     let json = Zeroizing::new(

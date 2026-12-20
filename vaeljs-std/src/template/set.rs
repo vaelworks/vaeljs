@@ -92,6 +92,41 @@ impl TemplateSet {
         &self.options
     }
 
+    /// Replaces (not merges) the checked env snapshot and invalidates
+    /// the composed-template cache. Used on every checked render so a
+    /// revocation since `add` takes effect immediately. The caller is
+    /// responsible for having authorized every entry (`env:read`).
+    pub fn replace_env(&mut self, entries: BTreeMap<String, String>) {
+        // Keep `Some(Arc::new(map))` even when the authorized
+        // snapshot is empty (Rev #4): the caller has already
+        // authorized every key, so an authorized-but-unset key
+        // must render as `""` through the registered env helpers
+        // — exactly as direct and compiled checked renders do.
+        // Converting an empty snapshot to `None` would drop the
+        // helpers entirely and make set renders fail where the
+        // other render paths succeed.
+        self.options.env = Some(Arc::new(entries));
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Installs (or merges into) the checked env snapshot consulted
+    /// by the `env`/`expandenv` helpers. The caller is responsible
+    /// for having authorized every entry (`env:read`) before calling;
+    /// this method performs no policy checks itself. Invalidates the
+    /// composed-template cache so the func map is rebuilt.
+    pub fn merge_env(&mut self, entries: BTreeMap<String, String>) {
+        let map = self
+            .options
+            .env
+            .get_or_insert_with(|| Arc::new(BTreeMap::new()));
+        Arc::make_mut(map).extend(entries);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
     /// Validates and registers a named template in the set, replacing any
     /// previous entry with the same `name`.
     ///

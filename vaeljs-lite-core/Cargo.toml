@@ -46,7 +46,7 @@ vael-ansi = ["vaeljs-builtins/ansi"]
 # keeps it out.
 vael-archive = ["dep:vaeljs-std", "vaeljs-std/archive"]
 # The `vael:keepass` KDBX module backed by `vaeljs-std/keepass`.
-vael-keepass = ["dep:vaeljs-std", "vaeljs-std/keepass", "dep:zeroize"]
+vael-keepass = ["dep:vaeljs-std", "vaeljs-std/keepass", "dep:zeroize", "vaeljs-std/fs"]
 # The `vael:config` layered configuration module backed by `vaeljs-std/config`
 # (zero Tokio). Embedders can toggle `config-toml` / `config-yaml` / other
 # providers individually, e.g. to align with whether `vael:toml` / `vael:yaml`
@@ -218,7 +218,7 @@ node-ffi = ["node-compat", "dep:vaeljs-ffi"]
 node-http2 = ["node-compat", "dep:simoom-h2"]
 # Standalone synchronous `node:sqlite` (zero Tokio/hyper) backed by the shared
 # `vaeljs-sqlite` native helper. Absent on wasm32 and under `--no-default-features`.
-node-sqlite = ["node-compat", "dep:vaeljs-sqlite", "dep:base64", "dep:serde", "dep:serde_json"]
+node-sqlite = ["node-compat", "dep:vaeljs-sqlite", "dep:base64", "dep:serde", "dep:serde_json", "dep:vaeljs-std", "vaeljs-std/fs"]
 
 # `vael.jsonc` `ImportResolver` integration for local `imports` and workspace
 # packages. Opt-in so `--no-default-features` stays free of manifest/glob deps.

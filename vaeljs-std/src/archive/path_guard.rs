@@ -171,7 +171,7 @@ pub(crate) fn validate_and_normalize_archive_path(
 /// Applies `--strip-components` to an already-validated normalized path.
 ///
 /// Returns `None` if the path has `<= strip` components and should be skipped.
-pub(crate) fn apply_strip_components(normalized: &str, strip: usize) -> Option<String> {
+pub fn apply_strip_components(normalized: &str, strip: usize) -> Option<String> {
     if strip == 0 {
         return Some(normalized.to_owned());
     }

@@ -432,6 +432,7 @@ pub(crate) fn readdir_nofollow_handle(
 
     let file = OpenOptions::new()
         .read(true)
+        .share_mode(0x0000_0001 | 0x0000_0002) // FILE_SHARE_READ | FILE_SHARE_WRITE (never share-delete)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(map_io_error)?;
@@ -444,7 +445,14 @@ pub(crate) fn readdir_nofollow_handle(
     }
     let nt_final_path = nt_final_path(&file)?;
     match (parent_nt_path, child_name) {
-        (None, None) => {}
+        (None, None) => {
+            // No parent chain to compare against: verify this
+            // function's own opened handle directly (DOS final path
+            // vs the canonical spelling of `path`) so a junction
+            // swapped onto the directory itself cannot redirect the
+            // listing (P6-04a).
+            super::checked::win_verify_opened(&file, path, "fs:list")?;
+        }
         (Some(parent), Some(name)) if nt_child_matches(parent, name, &nt_final_path) => {}
         _ => {
             return Err(FsError::InvalidPath {

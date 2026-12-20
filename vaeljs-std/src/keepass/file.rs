@@ -132,6 +132,92 @@ pub fn read_vault(path: &str, max_bytes: u64) -> Result<Vec<u8>, KeePassError> {
     Ok(bytes)
 }
 
+/// Maps a checked-reader failure onto the KeePass error taxonomy:
+/// policy/symlink refusals are unsafe-path errors, over-cap reads
+/// are limits, and missing/directory/other I/O failures keep the
+/// same reasons as the pathname-open helpers above.
+#[cfg(all(unix, feature = "fs"))]
+fn checked_read_error(error: &crate::fs::FsError, message: &'static str) -> KeePassError {
+    use crate::fs::FsErrorCode;
+    match error.code() {
+        FsErrorCode::PolicyDenied | FsErrorCode::InvalidPath => KeePassError::unsafe_path(),
+        FsErrorCode::TooLarge => KeePassError::new(
+            KeePassErrorCode::Limit,
+            if message.contains("key file") {
+                "key file exceeds the configured limit"
+            } else {
+                "KDBX input exceeds the configured limit"
+            },
+        ),
+        FsErrorCode::NotFound => {
+            KeePassError::new(KeePassErrorCode::Io, message).with_reason(KeePassIoReason::NotFound)
+        }
+        FsErrorCode::IsADirectory => KeePassError::new(KeePassErrorCode::Io, message)
+            .with_reason(KeePassIoReason::IsDirectory),
+        _ => KeePassError::new(KeePassErrorCode::Io, message).with_reason(KeePassIoReason::Io),
+    }
+}
+
+/// Checked-mode vault read (P6-07): reads through the
+/// identity-bound handle-relative no-follow reader so no ancestor
+/// or leaf symlink can redirect the bytes after the caller's
+/// permission check. Unix + `fs` feature only; other targets keep
+/// the pathname `O_NOFOLLOW` reader (checked host paths fail
+/// closed there before this is reachable).
+///
+/// # Errors
+///
+/// Same taxonomy as [`read_vault`].
+#[cfg(all(unix, feature = "fs"))]
+pub fn read_vault_checked(path: &str, max_bytes: u64) -> Result<Vec<u8>, KeePassError> {
+    validate_path(path, true)?;
+    crate::fs::read_file_checked_nofollow(
+        path,
+        crate::fs::ReadOptions {
+            max_bytes: Some(max_bytes),
+        },
+    )
+    .map_err(|e| checked_read_error(&e, "unable to read KDBX file"))
+}
+
+/// Checked-mode key-file read (P6-07); see [`read_vault_checked`].
+///
+/// # Errors
+///
+/// Same taxonomy as [`read_key_file`].
+#[cfg(all(unix, feature = "fs"))]
+pub fn read_key_file_checked(path: &str) -> Result<Vec<u8>, KeePassError> {
+    validate_path(path, true)?;
+    crate::fs::read_file_checked_nofollow(
+        path,
+        crate::fs::ReadOptions {
+            max_bytes: Some(super::limits::MAX_KEY_FILE_BYTES as u64),
+        },
+    )
+    .map_err(|e| checked_read_error(&e, "unable to read KDBX key file"))
+}
+
+/// Checked-mode vault write (P6-07): publishes through the pinned
+/// atomic no-follow writer (sibling temp under the pinned parent,
+/// `renameat` publication), so no destination symlink or swapped
+/// ancestor can redirect the save after authorization. Unix + `fs`
+/// feature only; other checked targets fail closed at the host
+/// resolver before this is reachable.
+///
+/// # Errors
+///
+/// Same taxonomy as [`write_vault`].
+#[cfg(all(unix, feature = "fs"))]
+pub fn write_vault_checked(path: &str, bytes: &[u8]) -> Result<(), KeePassError> {
+    validate_path(path, false)?;
+    crate::fs::write_file_atomic_checked_nofollow(
+        std::path::Path::new(path),
+        bytes,
+        crate::fs::AtomicFileOptions::default(),
+    )
+    .map_err(|e| checked_read_error(&e, "unable to write KDBX file"))
+}
+
 /// Reads a key file, refusing symlinks and enforcing the crate's 64 KiB cap.
 ///
 /// # Errors
