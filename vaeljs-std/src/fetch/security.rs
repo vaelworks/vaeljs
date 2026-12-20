@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 #[cfg(feature = "otel")]
@@ -17,8 +18,8 @@ use url::{Host, Url};
 
 use crate::fetch::error::FetchError;
 use crate::fetch::types::{
-    MAX_ALLOWED_DOWNLOAD_BYTES, MAX_ALLOWED_REDIRECTS, MAX_ALLOWED_RESPONSE_BYTES, MAX_DNS_TIMEOUT,
-    MAX_TIMEOUT,
+    FetchNetAuthorizer, MAX_ALLOWED_DOWNLOAD_BYTES, MAX_ALLOWED_REDIRECTS,
+    MAX_ALLOWED_RESPONSE_BYTES, MAX_DNS_TIMEOUT, MAX_TIMEOUT,
 };
 
 /// Allowed HTTP methods for `fetch_sync`.
@@ -558,9 +559,175 @@ pub(crate) fn bound_is_cancelled() -> bool {
     })
 }
 
+/// Typed permission-denial payload carried inside an `io::Error`
+/// crossing the `ureq` boundary. Classifiers downcast to this type
+/// (walking the error source chain) instead of parsing message text.
+#[derive(Debug)]
+pub(crate) struct FetchNetPermissionDenied {
+    /// Canonical denied permission, e.g. `"net:connect"`.
+    pub(crate) verb: String,
+}
+
+impl fmt::Display for FetchNetPermissionDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.verb)
+    }
+}
+
+impl std::error::Error for FetchNetPermissionDenied {}
+
+/// Builds the `io::Error` an authorizer denial travels as.
+pub(crate) fn permission_denied_io(permission: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        FetchNetPermissionDenied {
+            verb: permission.to_owned(),
+        },
+    )
+}
+
+/// Extracts the canonical permission name from an authorizer-denial
+/// `io::Error`, if `err` is one, by downcasting its payload (and any
+/// wrapped source) to [`FetchNetPermissionDenied`].
+pub(crate) fn permission_denied_name(err: &io::Error) -> Option<String> {
+    if err.kind() != io::ErrorKind::PermissionDenied {
+        return None;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(error) = current {
+        if let Some(denied) = error.downcast_ref::<FetchNetPermissionDenied>() {
+            return Some(denied.verb.clone());
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// Walks any error's source chain (e.g. a wrapped `ureq::Error`)
+/// looking for a [`FetchNetPermissionDenied`] payload.
+pub(crate) fn permission_denied_name_in_chain(
+    err: &(dyn std::error::Error + 'static),
+) -> Option<String> {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(denied) = error.downcast_ref::<FetchNetPermissionDenied>() {
+            return Some(denied.verb.clone());
+        }
+        // An `io::Error` in the chain wraps its payload behind
+        // `get_ref()` rather than exposing it as a `source()`, so a
+        // denial payload stored there (e.g. by `permission_denied_io`)
+        // is invisible to the plain source walk above.
+        if let Some(io_err) = error.downcast_ref::<io::Error>()
+            && let Some(denied) = io_err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<FetchNetPermissionDenied>())
+        {
+            return Some(denied.verb.clone());
+        }
+        current = error.source();
+    }
+    None
+}
+
+thread_local! {
+    static BOUND_AUTHORIZER: RefCell<Option<Arc<dyn FetchNetAuthorizer>>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs the runtime-permission authorizer for one fetch/download
+/// call on this thread. Dropping the bind restores the previous one.
+pub(crate) struct AuthorizerBind {
+    prev: Option<Arc<dyn FetchNetAuthorizer>>,
+}
+
+impl AuthorizerBind {
+    pub(crate) fn install(authorizer: Option<Arc<dyn FetchNetAuthorizer>>) -> Self {
+        let prev = BOUND_AUTHORIZER.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let prev = guard.clone();
+            *guard = authorizer;
+            prev
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for AuthorizerBind {
+    fn drop(&mut self) {
+        BOUND_AUTHORIZER.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
+/// The authorizer bound for the current fetch/download call, if any.
+pub(crate) fn bound_authorizer() -> Option<Arc<dyn FetchNetAuthorizer>> {
+    BOUND_AUTHORIZER.with(|slot| slot.borrow().clone())
+}
+
+/// Pre-commit re-check for downloads: returns the canonical denied
+/// permission (`fs:write` / `fs:remove`) when policy was revoked
+/// while the body was streaming.
+pub(crate) type PreCommitCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+thread_local! {
+    static BOUND_PRECOMMIT: RefCell<Option<PreCommitCheck>> = const { RefCell::new(None) };
+}
+
+/// Installs the download pre-commit re-check for one call on this thread.
+pub(crate) struct PreCommitBind {
+    prev: Option<PreCommitCheck>,
+}
+
+impl PreCommitBind {
+    pub(crate) fn install(check: Option<PreCommitCheck>) -> Self {
+        let prev = BOUND_PRECOMMIT.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let prev = guard.clone();
+            *guard = check;
+            prev
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for PreCommitBind {
+    fn drop(&mut self) {
+        BOUND_PRECOMMIT.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
+/// Runs the bound download pre-commit check, if any.
+pub(crate) fn run_bound_precommit() -> Result<(), String> {
+    let check = BOUND_PRECOMMIT.with(|slot| slot.borrow().clone());
+    match check {
+        Some(check) => check(),
+        None => Ok(()),
+    }
+}
+
+/// Parses a `host:port` netloc into `(host, port)`, handling
+/// bracketed IPv6 literals. Returns `None` for undecodable shapes.
+pub(crate) fn parse_netloc(netloc: &str) -> Option<(String, u16)> {
+    if let Some(rest) = netloc.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?.parse().ok()?;
+        return Some((host.to_owned(), port));
+    }
+    let (host, port) = netloc.rsplit_once(':')?;
+    Some((host.to_owned(), port.parse().ok()?))
+}
+
 /// Custom `ureq` resolver enforcing bounded DNS lookup (`min(remaining, 10s)`)
 /// and blocking disallowed IP addresses when `allow_private_ips == false`.
-#[derive(Debug)]
+///
+/// When a [`FetchNetAuthorizer`] is installed it runs the runtime
+/// permission checks: `net:dns` and the logical `net:connect` before
+/// resolution (literal IPs skip DNS), then `net:connect` per resolved
+/// concrete IP before the addresses reach the dialer — so a DNS
+/// answer pointing at a denied address (including rebinding) never
+/// opens a socket. The SSRF filter is independent and always applies.
+#[derive(Clone)]
 pub(crate) struct SsrfGuardResolver {
     pub(crate) allow_private_ips: bool,
     pub(crate) deadline: Instant,
@@ -570,6 +737,34 @@ pub(crate) struct SsrfGuardResolver {
     /// re-filtered on read. Default fetch calls leave this off so every hop
     /// re-resolves.
     pub(crate) use_cache: bool,
+    /// Runtime-permission authorizer, when the calling runtime is on
+    /// the checked path. `None` preserves the legacy SSRF-only flow.
+    pub(crate) authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    /// Lowercase scheme for authorizer events (`http`/`https`), when known.
+    pub(crate) scheme: Option<String>,
+    /// Uppercase HTTP method for authorizer events, when known.
+    pub(crate) method: Option<String>,
+    /// Redirect hop index for authorizer events.
+    pub(crate) hop: u32,
+}
+
+impl fmt::Debug for SsrfGuardResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsrfGuardResolver")
+            .field("allow_private_ips", &self.allow_private_ips)
+            .field("deadline", &self.deadline)
+            .field("max_dns_timeout", &self.max_dns_timeout)
+            .field("cancel", &self.cancel.as_ref().map(|_| "[SET]"))
+            .field("use_cache", &self.use_cache)
+            .field(
+                "authorizer",
+                &self.authorizer.as_ref().map(|_| "[CONFIGURED]"),
+            )
+            .field("scheme", &self.scheme)
+            .field("method", &self.method)
+            .field("hop", &self.hop)
+            .finish()
+    }
 }
 
 impl SsrfGuardResolver {
@@ -580,7 +775,100 @@ impl SsrfGuardResolver {
             max_dns_timeout: MAX_DNS_TIMEOUT,
             cancel: None,
             use_cache: false,
+            authorizer: None,
+            scheme: None,
+            method: None,
+            hop: 0,
         }
+    }
+
+    /// Installs the runtime-permission authorizer and event context.
+    pub(crate) fn with_authorizer(
+        mut self,
+        authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+        scheme: Option<String>,
+        method: Option<String>,
+        hop: u32,
+    ) -> Self {
+        self.authorizer = authorizer;
+        self.scheme = scheme;
+        self.method = method;
+        self.hop = hop;
+        self
+    }
+
+    fn denied_error(permission: String) -> io::Error {
+        permission_denied_io(&permission)
+    }
+
+    /// Pre-resolution authorizer checks for one `netloc`: `net:dns`
+    /// for hostnames, then the logical `net:connect`. Literal IPs go
+    /// straight to the resolved-IP connect check. No-op without an
+    /// authorizer.
+    fn authorize_request(&self, netloc: &str) -> io::Result<Option<(String, u16, Option<IpAddr>)>> {
+        let Some(authorizer) = &self.authorizer else {
+            return Ok(None);
+        };
+        let Some((host, port)) = parse_netloc(netloc) else {
+            return Err(Self::denied_error("net:connect".to_owned()));
+        };
+        let literal = host.parse::<IpAddr>().ok();
+        if let Some(ip) = literal {
+            authorizer
+                .authorize_connect(
+                    Some(&host),
+                    port,
+                    Some(ip),
+                    self.scheme.as_deref(),
+                    self.method.as_deref(),
+                    self.hop,
+                )
+                .map_err(Self::denied_error)?;
+            return Ok(Some((host, port, Some(ip))));
+        }
+        authorizer
+            .authorize_dns(&host, None)
+            .map_err(Self::denied_error)?;
+        authorizer
+            .authorize_connect(
+                Some(&host),
+                port,
+                None,
+                self.scheme.as_deref(),
+                self.method.as_deref(),
+                self.hop,
+            )
+            .map_err(Self::denied_error)?;
+        Ok(Some((host, port, None)))
+    }
+
+    /// Post-resolution authorizer checks: every candidate IP must be
+    /// an authorized connect target before the dialer sees it. Literal
+    /// hosts were already checked with their IP at request time.
+    fn authorize_resolved(
+        &self,
+        checked: &Option<(String, u16, Option<IpAddr>)>,
+        addrs: &[SocketAddr],
+    ) -> io::Result<()> {
+        let (Some(authorizer), Some((host, _, literal))) = (&self.authorizer, checked) else {
+            return Ok(());
+        };
+        if literal.is_some() {
+            return Ok(());
+        }
+        for addr in addrs {
+            authorizer
+                .authorize_connect(
+                    Some(host),
+                    addr.port(),
+                    Some(addr.ip()),
+                    self.scheme.as_deref(),
+                    self.method.as_deref(),
+                    self.hop,
+                )
+                .map_err(Self::denied_error)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_cancellable(
@@ -668,10 +956,16 @@ impl SsrfGuardResolver {
                 "DNS resolution timed out",
             ));
         }
+        // Permission pre-checks run before the cache and before any
+        // resolution: `net:dns` + logical `net:connect` for hostnames,
+        // the resolved-IP `net:connect` for literal IPs.
+        let checked = self.authorize_request(netloc)?;
         if self.use_cache
             && let Some(cached) = dns_cache_lookup(netloc, self.allow_private_ips)
         {
-            return filter_resolved_addrs(cached, self.allow_private_ips);
+            let addrs = filter_resolved_addrs(cached, self.allow_private_ips)?;
+            self.authorize_resolved(&checked, &addrs)?;
+            return Ok(addrs);
         }
         // Waiter slots are released when this function returns, including on
         // timeout. The OS thread holds a separate permit until `getaddrinfo`
@@ -732,6 +1026,10 @@ impl SsrfGuardResolver {
             match rx.recv_timeout(slice) {
                 Ok(Ok(addrs)) => {
                     let addrs = filter_resolved_addrs(addrs, self.allow_private_ips)?;
+                    // Rebinding guard: every resolved candidate must
+                    // pass the permission check before the dialer (or
+                    // the cache) ever sees it.
+                    self.authorize_resolved(&checked, &addrs)?;
                     if self.use_cache {
                         dns_cache_insert(netloc, self.allow_private_ips, &addrs);
                     }
@@ -914,17 +1212,21 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
             .min(cap);
 
         let bound = self.cancel.clone().or_else(bound_cancel_flag);
-        let addrs = match self.resolve_cancellable(&netloc, bound.as_deref(), Some(phase_deadline))
-        {
-            Ok(addrs) => addrs,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(ureq::Error::Io(err));
-            }
-            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                return Err(ureq::Error::Timeout(ureq::Timeout::Resolve));
-            }
-            Err(_) => return Err(ureq::Error::HostNotFound),
-        };
+        // Per-call clone so authorizer events carry this hop's scheme
+        // without mutating the shared resolver.
+        let mut scoped = self.clone();
+        scoped.scheme = Some(scheme.as_str().to_owned());
+        let addrs =
+            match scoped.resolve_cancellable(&netloc, bound.as_deref(), Some(phase_deadline)) {
+                Ok(addrs) => addrs,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(ureq::Error::Io(err));
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    return Err(ureq::Error::Timeout(ureq::Timeout::Resolve));
+                }
+                Err(_) => return Err(ureq::Error::HostNotFound),
+            };
 
         let mut result = self.empty();
         for addr in config.ip_family().keep_wanted(addrs.into_iter()) {
@@ -1428,6 +1730,10 @@ mod tests {
             max_dns_timeout: Duration::from_secs(10),
             cancel: None,
             use_cache: false,
+            authorizer: None,
+            scheme: None,
+            method: None,
+            hop: 0,
         };
         let err = zero
             .resolve_cancellable("127.0.0.1:80", None, None)

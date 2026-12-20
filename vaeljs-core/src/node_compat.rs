@@ -135,7 +135,7 @@ use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 use vaeljs_std::fetch::{
     DEFAULT_TIMEOUT, FetchBody, FetchBodyReader, FetchCancelToken, FetchError, FetchMemoryBudget,
     FetchOptions, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS,
-    RedirectPolicy, fetch_stream_open_with_budget,
+    RedirectPolicy, fetch_stream_open_with_budget_and_authorizer,
 };
 use zeroize::Zeroizing;
 
@@ -2816,7 +2816,7 @@ fn op_node_process_env_list_gate(state: &mut OpState) -> Result<bool, NodeOpErro
         return Ok(true);
     }
     let engine = std::sync::Arc::clone(&perm.engine);
-    let cwd = perm.startup_cwd.clone();
+    let cwd = perm.startup_cwd_owned();
     // Candidate keys from the same sources as the entries snapshot:
     // zero listable candidates (with a non-empty universe) also fails
     // closed, so a read-only surface cannot enumerate at all.
@@ -4399,7 +4399,7 @@ fn op_node_fs_permission_gate(
             "fsPermissionGate",
         )
     } else {
-        let base = perm.startup_cwd.clone();
+        let base = perm.startup_cwd_owned();
         crate::perm_state::check_fs_host_checked(
             &perm.engine,
             &base,
@@ -4452,7 +4452,7 @@ fn op_node_fs_permission_gate_fd(
         ));
     };
     let path_text = path.to_string_lossy().into_owned();
-    let base = perm.startup_cwd.clone();
+    let base = perm.startup_cwd_owned();
     let engine = std::sync::Arc::clone(&perm.engine);
     let check = |verb: FsVerb| {
         crate::perm_state::check_fs_host_checked(
@@ -4666,7 +4666,7 @@ fn node_fs_perm_snapshot(state: &OpState) -> NodeFsPermSnapshot {
     match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
         Some(perm) if !perm.is_unrestricted_fast_path() => NodeFsPermSnapshot {
             engine: Some(std::sync::Arc::clone(&perm.engine)),
-            cwd: perm.startup_cwd.clone(),
+            cwd: perm.startup_cwd_owned(),
             checked: true,
         },
         Some(_) => NodeFsPermSnapshot {
@@ -10117,6 +10117,10 @@ async fn op_node_web_fetch_start(
     #[smi] request_id: u32,
 ) -> Result<WebFetchStartDto, NodeOpError> {
     let shared = Arc::clone(&state.borrow().borrow::<WebFetchTable>().shared);
+    // Checked path: captured here so the blocking worker's stream open
+    // authorizes DNS + connect (logical and resolved) even though this
+    // surface forces `allow_private_ips: true` for its SSRF guard.
+    let authorizer = crate::perm_state::fetch_authorizer_from_state(&state.borrow(), "web:fetch");
     // Capture request deadline at JS op admission time rather than after worker
     // queue delays.
     let deadline = Instant::now() + shared.effective_timeout();
@@ -10267,12 +10271,13 @@ async fn op_node_web_fetch_start(
             ..Default::default()
         };
         let memory_budget = Arc::clone(&shared_worker.byte_budget) as Arc<dyn FetchMemoryBudget>;
-        let res = fetch_stream_open_with_budget(
+        let res = fetch_stream_open_with_budget_and_authorizer(
             &url,
             &opts,
             deadline,
             &cancel_token,
             Some(memory_budget),
+            authorizer,
         );
         drop(opts);
         drop(_reservation);
@@ -10280,6 +10285,13 @@ async fn op_node_web_fetch_start(
             Ok(resp) => resp,
             Err(FetchError::Cancelled) => {
                 return Err(NodeOpError::type_err("Fetch request was aborted"));
+            }
+            Err(FetchError::PermissionDenied { permission }) => {
+                return Err(NodeOpError::new(
+                    "TypeError",
+                    Some("VAEL_PERMISSION_DENIED"),
+                    format!("Permission denied: {permission}"),
+                ));
             }
             Err(err) => return Err(NodeOpError::type_err(err.to_string())),
         };

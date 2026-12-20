@@ -20,17 +20,18 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::fetch::error::FetchError;
 use crate::fetch::security::{
-    DeadlineBind, SsrfGuardResolver, constant_time_eq_32, format_sha256_hex,
-    is_cross_origin_stripped_header, is_forbidden_framing_header, is_sensitive_header_name,
-    normalize_method, parse_expected_sha256, redact_url, validate_and_prepare_initial_url,
-    validate_bearer_token, validate_download_max_bytes, validate_header_name,
-    validate_header_value, validate_max_redirects, validate_max_response_bytes,
-    validate_redirect_url, validate_timeout, validate_user_agent,
+    AuthorizerBind, DeadlineBind, PreCommitBind, SsrfGuardResolver, bound_authorizer,
+    constant_time_eq_32, format_sha256_hex, is_cross_origin_stripped_header,
+    is_forbidden_framing_header, is_sensitive_header_name, normalize_method, parse_expected_sha256,
+    permission_denied_name, permission_denied_name_in_chain, redact_url,
+    validate_and_prepare_initial_url, validate_bearer_token, validate_download_max_bytes,
+    validate_header_name, validate_header_value, validate_max_redirects,
+    validate_max_response_bytes, validate_redirect_url, validate_timeout, validate_user_agent,
 };
 use crate::fetch::types::{
     DEFAULT_USER_AGENT, DOWNLOAD_CHUNK_BYTES, DownloadOptions, DownloadProgress, DownloadResult,
-    FetchBody, FetchByteBudget, FetchByteReservation, FetchMemoryBudget, FetchOptions,
-    FetchRequest, FetchResponse, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES,
+    FetchBody, FetchByteBudget, FetchByteReservation, FetchMemoryBudget, FetchNetAuthorizer,
+    FetchOptions, FetchRequest, FetchResponse, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES,
     MAX_REQUEST_HEADERS, RedirectPolicy,
 };
 
@@ -159,6 +160,58 @@ pub fn fetch_sync_cancellable(
 /// # Errors
 ///
 /// Same as [`fetch_sync_cancellable`].
+/// [`fetch_sync`] with an explicit runtime-permission authorizer.
+///
+/// Trusted Rust entrypoint (spec §6.3): the authorizer is passed
+/// separately from [`FetchOptions`] so the public options struct
+/// stays source-compatible for downstream exhaustive literals.
+///
+/// # Errors
+///
+/// Same as [`fetch_sync`], plus [`FetchError::PermissionDenied`] when
+/// the authorizer vetoes a DNS/connect effect.
+pub fn fetch_with_authorizer(
+    url: &str,
+    opts: &FetchOptions,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Result<FetchResponse, FetchError> {
+    fetch_sync_cancellable_with_deadline_and_authorizer(url, opts, None, None, None, authorizer)
+}
+
+/// [`fetch_sync_cancellable_with_deadline`] with an explicit authorizer.
+///
+/// # Errors
+///
+/// Same as [`fetch_sync_cancellable_with_deadline`].
+pub fn fetch_sync_cancellable_with_deadline_and_authorizer(
+    url: &str,
+    opts: &FetchOptions,
+    cancel: Option<&Arc<AtomicBool>>,
+    byte_budget: Option<&Arc<FetchByteBudget>>,
+    deadline: Option<Instant>,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Result<FetchResponse, FetchError> {
+    let _auth_bind = AuthorizerBind::install(authorizer);
+    fetch_sync_cancellable_with_deadline(url, opts, cancel, byte_budget, deadline)
+}
+
+/// Executes a [`FetchRequest`] with an explicit authorizer.
+///
+/// # Errors
+///
+/// Same as [`fetch_request_sync`].
+pub fn fetch_request_with_authorizer(
+    request: &FetchRequest,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Result<FetchResponse, FetchError> {
+    fetch_with_authorizer(&request.url, &request.options, authorizer)
+}
+
+/// [`fetch_sync_cancellable`] with a caller-supplied ABSOLUTE deadline.
+///
+/// # Errors
+///
+/// Same as [`fetch_sync_cancellable`].
 pub fn fetch_sync_cancellable_with_deadline(
     url: &str,
     opts: &FetchOptions,
@@ -166,6 +219,7 @@ pub fn fetch_sync_cancellable_with_deadline(
     byte_budget: Option<&Arc<FetchByteBudget>>,
     deadline: Option<Instant>,
 ) -> Result<FetchResponse, FetchError> {
+    let net_authorizer = bound_authorizer();
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(FetchError::Cancelled);
     }
@@ -191,10 +245,13 @@ pub fn fetch_sync_cancellable_with_deadline(
         &initial_url,
         opts.allow_private_ips,
         deadline,
+        net_authorizer.as_ref(),
+        0,
+        Some(&method),
     )?;
 
-    let (agent, wire_status) = build_agent(opts, deadline)?;
-    let plain_agent = agent_without_client_auth(opts, deadline)?;
+    let (agent, wire_status) = build_agent(opts, deadline, &method)?;
+    let plain_agent = agent_without_client_auth(opts, deadline, &method)?;
     let _wire_bind = WireBind::install(&wire_status);
     let (response, final_url, redirected) = execute_with_redirects(
         &agent,
@@ -211,6 +268,7 @@ pub fn fetch_sync_cancellable_with_deadline(
         opts.proxy.as_deref(),
         deadline,
         cancel.map(Arc::as_ref),
+        net_authorizer.as_ref(),
     )?;
 
     let status = response.status().as_u16();
@@ -387,6 +445,95 @@ pub fn download_sync_cancellable_with_budget(
 /// # Errors
 ///
 /// Same as [`download_sync_cancellable_with_budget`].
+/// [`download_sync`] with an explicit runtime-permission authorizer.
+///
+/// Trusted Rust entrypoint (spec §6.3): the authorizer (and optional
+/// [`crate::fetch::FetchPreCommitCheck`] re-run right before the
+/// atomic commit) are passed separately from [`DownloadOptions`] so
+/// the public options struct stays source-compatible.
+///
+/// # Errors
+///
+/// Same as [`download_sync`], plus [`FetchError::PermissionDenied`].
+pub fn download_with_authorizer(
+    url: &str,
+    dest_path: &Path,
+    opts: &DownloadOptions,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Result<DownloadResult, FetchError> {
+    download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
+        url, dest_path, opts, None, None, None, None, authorizer, None,
+    )
+}
+
+/// [`download_sync_cancellable_with_budget_and_deadline`] with an
+/// explicit authorizer.
+///
+/// # Errors
+///
+/// Same as [`download_sync_cancellable_with_budget_and_deadline`].
+#[allow(clippy::too_many_arguments)]
+pub fn download_sync_cancellable_with_budget_and_deadline_and_authorizer(
+    url: &str,
+    dest_path: &Path,
+    opts: &DownloadOptions,
+    cancel: Option<&Arc<AtomicBool>>,
+    byte_budget: Option<&Arc<FetchByteBudget>>,
+    on_progress: Option<&mut dyn FnMut(DownloadProgress) -> Result<(), FetchError>>,
+    deadline: Option<Instant>,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Result<DownloadResult, FetchError> {
+    download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
+        url,
+        dest_path,
+        opts,
+        cancel,
+        byte_budget,
+        on_progress,
+        deadline,
+        authorizer,
+        None,
+    )
+}
+
+/// [`download_sync_cancellable_with_budget_and_deadline_and_authorizer`]
+/// with an optional pre-commit policy re-check.
+///
+/// # Errors
+///
+/// Same as [`download_sync_cancellable_with_budget_and_deadline`], plus
+/// a pre-commit veto surfaced as [`FetchError::PermissionDenied`].
+#[allow(clippy::too_many_arguments)]
+pub fn download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
+    url: &str,
+    dest_path: &Path,
+    opts: &DownloadOptions,
+    cancel: Option<&Arc<AtomicBool>>,
+    byte_budget: Option<&Arc<FetchByteBudget>>,
+    on_progress: Option<&mut dyn FnMut(DownloadProgress) -> Result<(), FetchError>>,
+    deadline: Option<Instant>,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    precommit: Option<crate::fetch::types::FetchPreCommitCheck>,
+) -> Result<DownloadResult, FetchError> {
+    let _auth_bind = AuthorizerBind::install(authorizer);
+    let _precommit_bind = PreCommitBind::install(precommit);
+    download_sync_cancellable_with_budget_and_deadline(
+        url,
+        dest_path,
+        opts,
+        cancel,
+        byte_budget,
+        on_progress,
+        deadline,
+    )
+}
+
+/// [`download_sync_cancellable_with_budget`] with a caller-supplied
+/// ABSOLUTE deadline.
+///
+/// # Errors
+///
+/// Same as [`download_sync_cancellable_with_budget`].
 pub fn download_sync_cancellable_with_budget_and_deadline(
     url: &str,
     dest_path: &Path,
@@ -396,6 +543,7 @@ pub fn download_sync_cancellable_with_budget_and_deadline(
     mut on_progress: Option<&mut dyn FnMut(DownloadProgress) -> Result<(), FetchError>>,
     deadline: Option<Instant>,
 ) -> Result<DownloadResult, FetchError> {
+    let net_authorizer = bound_authorizer();
     let validated_deadline = validate_timeout(opts.timeout)?;
     let deadline = deadline.unwrap_or(validated_deadline);
     validate_max_redirects(opts.max_redirects)?;
@@ -468,6 +616,9 @@ pub fn download_sync_cancellable_with_budget_and_deadline(
         &initial_url,
         opts.allow_private_ips,
         deadline,
+        net_authorizer.as_ref(),
+        0,
+        Some("GET"),
     )?;
 
     let (agent, wire_status) = build_agent_for_download(opts, deadline)?;
@@ -488,6 +639,7 @@ pub fn download_sync_cancellable_with_budget_and_deadline(
         opts.proxy.as_deref(),
         deadline,
         cancel.map(Arc::as_ref),
+        net_authorizer.as_ref(),
     )?;
 
     let status = response.status().as_u16();
@@ -1743,8 +1895,13 @@ fn resolve_validated_destination_ip(
     host: &str,
     port: u16,
     deadline: Instant,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    scheme: Option<String>,
+    allow_private_ips: bool,
+    method: Option<String>,
 ) -> Result<std::net::IpAddr, ureq::Error> {
-    let resolver = SsrfGuardResolver::new(false, deadline);
+    let resolver = SsrfGuardResolver::new(allow_private_ips, deadline)
+        .with_authorizer(authorizer, scheme, method, 0);
     let addrs = resolver
         .resolve_cancellable(&format_authority_host(host, port), None, Some(deadline))
         .map_err(|err| match err.kind() {
@@ -1823,6 +1980,8 @@ struct ObservingConnector {
     origin_tls: Option<Arc<rustls::ClientConfig>>,
     proxy_tls: Option<Arc<rustls::ClientConfig>>,
     allow_private_ips: bool,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    method: Option<String>,
 }
 
 impl std::fmt::Debug for ObservingConnector {
@@ -1847,14 +2006,12 @@ impl ureq::unversioned::transport::Connector<()> for ObservingConnector {
                 "fetch cancelled",
             )));
         }
-        let target_host = details.uri.host().unwrap_or("").to_owned();
-        let bare_host = target_host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(&target_host)
-            .to_owned();
-        let is_hostname = !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err();
-        let needs_bind = !self.allow_private_ips && details.config.proxy().is_some() && is_hostname;
+        // H1: an authorizer forces IP-pinned proxy destinations even
+        // when `allow_private_ips` relaxes the SSRF guard. Literal-IP
+        // targets are pinned too (the manual connector re-authorizes
+        // them inside `connect_via_proxy_manual`).
+        let needs_bind = (!self.allow_private_ips || self.authorizer.is_some())
+            && details.config.proxy().is_some();
         let https_proxy_manual = self.origin_tls.is_some()
             && details
                 .config
@@ -2039,7 +2196,12 @@ impl ObservingConnector {
         let cancel = crate::fetch::security::bound_cancel_flag()
             .map(super::FetchCancelToken::from_caller_flag)
             .unwrap_or_default();
-        let resolver = SsrfGuardResolver::new(self.allow_private_ips, deadline);
+        let resolver = SsrfGuardResolver::new(self.allow_private_ips, deadline).with_authorizer(
+            self.authorizer.clone(),
+            Some(if proxy_is_https { "https" } else { "http" }.to_owned()),
+            self.method.clone(),
+            0,
+        );
         let proxy_addrs = resolver
             .resolve_cancellable(
                 &format_authority_host(proxy_host, proxy_port),
@@ -2058,8 +2220,19 @@ impl ObservingConnector {
         );
 
         // Bind the destination to a policy-validated IP when required.
+        // An authorizer always binds (H1): the CONNECT authority is a
+        // vetted IP, never a hostname the proxy could re-resolve.
+        let bind = bind || self.authorizer.is_some();
         let connect_authority = if bind {
-            let ip = resolve_validated_destination_ip(&origin_host, origin_port, deadline)?;
+            let ip = resolve_validated_destination_ip(
+                &origin_host,
+                origin_port,
+                deadline,
+                self.authorizer.clone(),
+                details.uri.scheme_str().map(str::to_owned),
+                self.allow_private_ips,
+                self.method.clone(),
+            )?;
             format_authority_ip(ip, origin_port)
         } else {
             format_authority_host(&origin_host, origin_port)
@@ -2377,6 +2550,7 @@ fn default_tls_config() -> ureq::tls::TlsConfig {
 fn agent_without_client_auth(
     opts: &FetchOptions,
     deadline: Instant,
+    method: &str,
 ) -> Result<Option<ureq::Agent>, FetchError> {
     if opts.tls_client_cert_pem_path.is_none() && opts.tls_client_key_pem_path.is_none() {
         return Ok(None);
@@ -2394,6 +2568,8 @@ fn agent_without_client_auth(
             None,
             opts.proxy.as_deref(),
             deadline,
+            bound_authorizer(),
+            Some(method),
         )?
         .0,
     ))
@@ -2417,6 +2593,8 @@ fn download_agent_without_client_auth(
             None,
             opts.proxy.as_deref(),
             deadline,
+            bound_authorizer(),
+            Some("GET"),
         )?
         .0,
     ))
@@ -2425,6 +2603,7 @@ fn download_agent_without_client_auth(
 fn build_agent(
     opts: &FetchOptions,
     deadline: Instant,
+    method: &str,
 ) -> Result<(ureq::Agent, WireStatusSlot), FetchError> {
     build_agent_parts(
         opts.allow_private_ips,
@@ -2436,6 +2615,8 @@ fn build_agent(
         opts.tls_client_key_pem_path.as_deref(),
         opts.proxy.as_deref(),
         deadline,
+        bound_authorizer(),
+        Some(method),
     )
 }
 
@@ -2453,6 +2634,8 @@ fn build_agent_for_download(
         opts.tls_client_key_pem_path.as_deref(),
         opts.proxy.as_deref(),
         deadline,
+        bound_authorizer(),
+        Some("GET"),
     )
 }
 
@@ -2537,6 +2720,8 @@ fn build_agent_parts(
     tls_client_key_pem_path: Option<&Path>,
     proxy: Option<&str>,
     deadline: Instant,
+    net_authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    method: Option<&str>,
 ) -> Result<(ureq::Agent, WireStatusSlot), FetchError> {
     let wire_status: WireStatusSlot = new_wire_status_slot();
     let custom_tls = tls_ca_pem_path.is_some()
@@ -2546,8 +2731,10 @@ fn build_agent_parts(
     // must be re-read on the next request. Proxy agents are likewise never
     // pooled or cached: manual proxy transports bind per-request deadlines
     // and CONNECT targets, and proxy setup DNS must use the shared request
-    // deadline rather than a cached agent's build-time window.
-    if !keep_alive || custom_tls || proxy.is_some() {
+    // deadline rather than a cached agent's build-time window. Authorized
+    // agents are never pooled either: their resolver carries the caller's
+    // permission engine, which a cached agent must not outlive.
+    if !keep_alive || custom_tls || proxy.is_some() || net_authorizer.is_some() {
         let agent = assemble_agent(
             allow_private_ips,
             false,
@@ -2558,6 +2745,8 @@ fn build_agent_parts(
             tls_client_key_pem_path,
             proxy,
             deadline,
+            net_authorizer,
+            method,
         )?;
         return Ok((agent, wire_status));
     }
@@ -2583,6 +2772,8 @@ fn build_agent_parts(
             tls_client_key_pem_path,
             proxy,
             far,
+            None,
+            method,
         )
     })?;
     Ok((agent, wire_status))
@@ -2599,6 +2790,8 @@ fn assemble_agent(
     tls_client_key_pem_path: Option<&Path>,
     proxy: Option<&str>,
     deadline: Instant,
+    net_authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+    method: Option<&str>,
 ) -> Result<ureq::Agent, FetchError> {
     let https_proxy =
         proxy.is_some_and(|raw| Url::parse(raw).is_ok_and(|url| url.scheme() == "https"));
@@ -2629,7 +2822,13 @@ fn assemble_agent(
     } else {
         None
     };
-    let proxy = proxy_for(proxy, allow_private_ips, deadline)?;
+    let proxy = proxy_for(
+        proxy,
+        allow_private_ips,
+        deadline,
+        net_authorizer.as_ref(),
+        method,
+    )?;
     let (idle, idle_per_host) = if keep_alive { (8, 2) } else { (0, 0) };
     let config = ureq::config::Config::builder()
         .https_only(false)
@@ -2652,6 +2851,8 @@ fn assemble_agent(
     let mut resolver = SsrfGuardResolver::new(allow_private_ips, deadline);
     resolver.cancel = None;
     resolver.use_cache = keep_alive;
+    resolver.authorizer = net_authorizer.clone();
+    resolver.method = method.map(ToOwned::to_owned);
     Ok(ureq::Agent::with_parts(
         config,
         ObservingConnector {
@@ -2659,6 +2860,8 @@ fn assemble_agent(
             origin_tls,
             proxy_tls,
             allow_private_ips,
+            authorizer: net_authorizer,
+            method: method.map(ToOwned::to_owned),
         },
         resolver,
     ))
@@ -2675,8 +2878,10 @@ fn strip_mismatched_host_for_pinned_proxy(
     url: &Url,
     allow_private_ips: bool,
     proxy: Option<&str>,
+    net_authorizer: Option<&Arc<dyn FetchNetAuthorizer>>,
 ) {
-    if allow_private_ips || proxy.is_none() {
+    // Pinned whenever SSRF binds OR an authorizer forces pinning (H1).
+    if proxy.is_none() || (allow_private_ips && net_authorizer.is_none()) {
         return;
     }
     let Some(raw_host) = url.host_str() else {
@@ -2781,6 +2986,7 @@ fn execute_with_redirects(
     proxy: Option<&str>,
     deadline: Instant,
     cancel: Option<&AtomicBool>,
+    net_authorizer: Option<&Arc<dyn FetchNetAuthorizer>>,
 ) -> Result<(ureq::http::Response<ureq::Body>, Url, bool), FetchError> {
     let mut redirects_followed: usize = 0;
     let initial_origin = current_url.origin();
@@ -2815,6 +3021,7 @@ fn execute_with_redirects(
             &current_url,
             allow_private_ips,
             proxy,
+            net_authorizer,
         );
 
         let mut builder = ureq::http::Request::builder()
@@ -2885,6 +3092,9 @@ fn execute_with_redirects(
                             &next_url,
                             allow_private_ips,
                             deadline,
+                            net_authorizer,
+                            u32::try_from(redirects_followed + 1).unwrap_or(u32::MAX),
+                            Some(&method),
                         ) {
                             break Err(err);
                         }
@@ -3085,6 +3295,40 @@ const MAX_PEM_BYTES: u64 = 1024 * 1024;
 /// it is a non-empty regular file of at most 1 MiB. Bytes are read from that
 /// same handle, so a metadata-then-read swap cannot redirect the read.
 pub(crate) fn read_pem_limited(path: &Path) -> Result<Zeroizing<Vec<u8>>, FetchError> {
+    // H2: in checked mode (an authorizer is bound) PEM paths are read
+    // through the checked no-follow filesystem, which fails closed on
+    // Windows too, instead of an unchecked `OpenOptions` open.
+    if bound_authorizer().is_some() {
+        #[cfg(feature = "fs")]
+        {
+            let bytes = crate::fs::read_file_checked_nofollow(
+                path,
+                crate::fs::ReadOptions {
+                    max_bytes: Some(MAX_PEM_BYTES),
+                },
+            )
+            .map_err(|_| FetchError::PermissionDenied {
+                permission: "fs:read".to_owned(),
+            })?;
+            if bytes.is_empty() {
+                return Err(FetchError::InvalidOption {
+                    reason: "TLS PEM path must be a non-empty file of at most 1 MiB",
+                });
+            }
+            return Ok(Zeroizing::new(bytes));
+        }
+        #[cfg(all(not(feature = "fs"), windows))]
+        {
+            return Err(FetchError::PermissionDenied {
+                permission: "fs:read".to_owned(),
+            });
+        }
+        #[cfg(all(not(feature = "fs"), not(windows)))]
+        {
+            // Unix without the `fs` feature: fall through to the
+            // `O_NOFOLLOW` open in `open_pem_file` below.
+        }
+    }
     let mut file = open_pem_file(path)?;
     let meta = file.metadata().map_err(|_| FetchError::InvalidOption {
         reason: "TLS PEM path could not be read",
@@ -3115,7 +3359,14 @@ fn open_pem_file(path: &Path) -> Result<File, FetchError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        // Checked mode refuses to follow a symlink leaf (H2); the
+        // unchecked legacy path keeps its historical flags.
+        let nofollow = bound_authorizer().is_some();
+        options.custom_flags(if nofollow {
+            libc::O_NONBLOCK | libc::O_NOFOLLOW
+        } else {
+            libc::O_NONBLOCK
+        });
     }
     options.open(path).map_err(|_| FetchError::InvalidOption {
         reason: "TLS PEM path could not be read",
@@ -3320,37 +3571,74 @@ fn prevalidate_client_auth(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), FetchE
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_proxy_destination(
     proxy: Option<&str>,
     destination: &Url,
     allow_private_ips: bool,
     deadline: Instant,
+    net_authorizer: Option<&Arc<dyn FetchNetAuthorizer>>,
+    hop: u32,
+    method: Option<&str>,
 ) -> Result<(), FetchError> {
     let Some(proxy) = proxy else {
         return Ok(());
     };
-    if allow_private_ips {
+    // H1: `allow_private_ips` relaxes only the SSRF guard. It must
+    // never skip runtime-permission authorization of the origin (or
+    // proxy) destination: whenever an authorizer is present, resolve
+    // and authorize hostname/port and every resolved IP here, on hop
+    // 0 and on every redirect hop (callers re-invoke per hop).
+    if allow_private_ips && net_authorizer.is_none() {
         return Ok(());
     }
     // Literal private destinations and proxy hosts are already rejected. Resolve
     // both names before the proxy is dialed so a public proxy cannot reach a
     // private origin that this process never looked up.
-    crate::fetch::security::check_url_ssrf(destination, false)?;
-    resolve_host_for_ssrf(destination, deadline)?;
+    if !allow_private_ips {
+        crate::fetch::security::check_url_ssrf(destination, false)?;
+    }
+    resolve_host_for_ssrf(
+        destination,
+        deadline,
+        net_authorizer,
+        allow_private_ips,
+        hop,
+        method,
+    )?;
     let parsed = Url::parse(proxy).map_err(|_| FetchError::InvalidOption {
         reason: "proxy URL is invalid",
     })?;
-    resolve_host_for_ssrf(&parsed, deadline)?;
+    resolve_host_for_ssrf(
+        &parsed,
+        deadline,
+        net_authorizer,
+        allow_private_ips,
+        hop,
+        method,
+    )?;
     Ok(())
 }
 
-fn resolve_host_for_ssrf(url: &Url, deadline: Instant) -> Result<(), FetchError> {
+fn resolve_host_for_ssrf(
+    url: &Url,
+    deadline: Instant,
+    net_authorizer: Option<&Arc<dyn FetchNetAuthorizer>>,
+    allow_private_ips: bool,
+    hop: u32,
+    method: Option<&str>,
+) -> Result<(), FetchError> {
     let host = url.host_str().ok_or(FetchError::InvalidOption {
         reason: "proxy host is blocked by SSRF policy",
     })?;
     let port = url.port_or_known_default().unwrap_or(80);
     let netloc = format!("{host}:{port}");
-    let resolver = SsrfGuardResolver::new(false, deadline);
+    let resolver = SsrfGuardResolver::new(allow_private_ips, deadline).with_authorizer(
+        net_authorizer.cloned(),
+        Some(url.scheme().to_owned()),
+        method.map(ToOwned::to_owned),
+        hop,
+    );
     // Pass the request's bound cancellation token into the proxy DNS
     // wait so aborting a proxied fetch unblocks the lookup immediately
     // instead of waiting until the DNS deadline.
@@ -3358,6 +3646,9 @@ fn resolve_host_for_ssrf(url: &Url, deadline: Instant) -> Result<(), FetchError>
     match resolver.resolve_cancellable(&netloc, bound_cancel.as_deref(), Some(deadline)) {
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => Err(FetchError::Cancelled),
+        Err(err) if permission_denied_name(&err).is_some() => Err(FetchError::PermissionDenied {
+            permission: permission_denied_name(&err).unwrap_or_else(|| "net:connect".into()),
+        }),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(FetchError::SsrfBlocked {
             url: redact_url(url),
         }),
@@ -3374,6 +3665,8 @@ fn proxy_for(
     proxy: Option<&str>,
     allow_private_ips: bool,
     deadline: Instant,
+    net_authorizer: Option<&Arc<dyn FetchNetAuthorizer>>,
+    method: Option<&str>,
 ) -> Result<Option<ureq::Proxy>, FetchError> {
     let Some(proxy) = proxy else {
         return Ok(None);
@@ -3401,10 +3694,18 @@ fn proxy_for(
             reason: "proxy host is blocked by SSRF policy",
         }
     })?;
-    if !allow_private_ips {
+    if !allow_private_ips || net_authorizer.is_some() {
         // Proxy setup DNS shares the request's absolute deadline; it must
-        // never start a fresh DNS timeout window.
-        resolve_host_for_ssrf(&parsed, deadline)?;
+        // never start a fresh DNS timeout window. An authorizer forces
+        // resolution+authorization even when SSRF is relaxed.
+        resolve_host_for_ssrf(
+            &parsed,
+            deadline,
+            net_authorizer,
+            allow_private_ips,
+            0,
+            method,
+        )?;
     }
     // ureq speaks HTTP CONNECT for HTTPS targets, so the TLS session is
     // end-to-end with the origin. A cleartext http:// proxy sees only the
@@ -3518,6 +3819,11 @@ fn classify_ureq_error(
         return FetchError::Cancelled;
     }
 
+    // Typed authorizer denial anywhere in the ureq source chain.
+    if let Some(permission) = permission_denied_name_in_chain(&error) {
+        return FetchError::PermissionDenied { permission };
+    }
+
     match error {
         ureq::Error::Io(io_err) => {
             let kind = io_err.kind();
@@ -3533,6 +3839,9 @@ fn classify_ureq_error(
                 return FetchError::Cancelled;
             }
             if kind == io::ErrorKind::PermissionDenied {
+                if let Some(permission) = permission_denied_name(&io_err) {
+                    return FetchError::PermissionDenied { permission };
+                }
                 return FetchError::SsrfBlocked { url: redacted };
             }
             if kind == io::ErrorKind::TimedOut
@@ -3628,6 +3937,36 @@ fn is_timeout_io_error(err: &io::Error) -> bool {
         .is_some_and(|ue| matches!(ue, ureq::Error::Timeout(_)))
 }
 
+/// Rejects any symlink/reparse ancestor component of `parent`
+/// (checked mode only): walks the absolutized path prefix by prefix.
+fn validate_no_symlink_ancestors(parent: &Path) -> Result<(), FetchError> {
+    let absolute = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(map_io_error)?.join(parent)
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    // The drive/root prefix itself may report oddly on
+                    // some platforms; only reject real components.
+                    if current.components().count() > 1 {
+                        return Err(FetchError::InvalidOption {
+                            reason: "destination parent directory must be a non-symlink directory",
+                        });
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(map_io_error(err)),
+        }
+    }
+    Ok(())
+}
+
 fn validate_destination_upfront(
     dest_path: &Path,
     overwrite: bool,
@@ -3660,6 +3999,11 @@ fn validate_destination_upfront(
         return Err(FetchError::InvalidOption {
             reason: "destination parent directory must be a non-symlink directory",
         });
+    }
+    // Checked mode: validate EVERY ancestor component before any
+    // canonicalization follows symlinks (M2).
+    if bound_authorizer().is_some() {
+        validate_no_symlink_ancestors(parent)?;
     }
     let parent_canon = std::fs::canonicalize(parent).map_err(map_io_error)?;
 
@@ -3710,6 +4054,12 @@ fn commit_temp_file(
 ) -> Result<(), FetchError> {
     let _ = parent_dir;
     let _ = file;
+    // Pre-commit policy re-check (checked mode): a `revokeSync`
+    // landing during streaming rejects BEFORE any rename/link, and
+    // the caller's temp-file guard then unlinks the staging file.
+    if let Err(permission) = crate::fetch::security::run_bound_precommit() {
+        return Err(FetchError::PermissionDenied { permission });
+    }
     #[cfg(unix)]
     {
         commit_temp_file_unix(
@@ -3772,6 +4122,13 @@ fn commit_temp_file(
     #[cfg(not(any(unix, windows)))]
     {
         let _ = parent_dir;
+        // Checked mode fails closed off Unix/Windows (M2): never fall
+        // back to an unchecked path-based rename/hard-link.
+        if bound_authorizer().is_some() {
+            return Err(FetchError::PermissionDenied {
+                permission: "fs:write".to_owned(),
+            });
+        }
         check_download_still_live(cancel, deadline, redacted)?;
         if overwrite {
             std::fs::rename(guard.path(), dest_path).map_err(map_io_error)?;
@@ -4930,6 +5287,10 @@ mod tests {
             "localhost",
             80,
             Instant::now() + Duration::from_secs(5),
+            None,
+            None,
+            false,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -5192,6 +5553,7 @@ mod tests {
                 &Url::parse(url).unwrap(),
                 false,
                 Some("http://proxy:8080"),
+                None,
             );
             !headers.is_empty()
         }
@@ -5224,6 +5586,7 @@ mod tests {
                 &Url::parse(url).unwrap(),
                 false,
                 Some("http://proxy:8080"),
+                None,
             );
             !headers.is_empty()
         }

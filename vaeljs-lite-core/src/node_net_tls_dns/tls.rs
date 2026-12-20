@@ -419,6 +419,22 @@ pub(crate) struct Client {
     pub(crate) session_store: Arc<rustls::client::ClientSessionMemoryCache>,
 }
 
+impl Client {
+    /// Configured SNI/server name as text, when the guest supplied one.
+    pub(crate) fn server_name_text(&self) -> Option<String> {
+        match &self.name {
+            Some(ServerName::DnsName(name)) => Some(name.as_ref().to_owned()),
+            Some(ServerName::IpAddress(rustls::pki_types::IpAddr::V4(v4))) => {
+                Some(std::net::Ipv4Addr::from(*v4).to_string())
+            }
+            Some(ServerName::IpAddress(rustls::pki_types::IpAddr::V6(v6))) => {
+                Some(std::net::Ipv6Addr::from(*v6).to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Server {
     config: Arc<rustls::ServerConfig>,
     bytes: Arc<Vec<ByteReservation>>,

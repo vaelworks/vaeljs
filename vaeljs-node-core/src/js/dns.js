@@ -459,6 +459,7 @@
                 bagSet(queryOpts, "tries", this.#tries);
                 bagSet(queryOpts, "maxTimeoutMs", this.#maxTimeout);
                 bagSet(queryOpts, "token", token);
+                bagSet(queryOpts, "customServers", this.#servers !== null ? 1 : 0);
                 let native;
                 try {
                     native = host.dnsUdpQuery(name, rrtype, servers, localAddrs, queryOpts);

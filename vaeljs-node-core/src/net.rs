@@ -563,6 +563,16 @@ impl SocketAddressInfo {
     pub fn into_remote_address(self) -> Option<String> {
         self.remote_address
     }
+
+    /// Reconstructs the peer `SocketAddr` (IP and port), when the
+    /// socket had a peer endpoint. Unlike [`Self::into_remote_address`],
+    /// which returns only the bare IP string, callers authorizing a
+    /// resolved connect need the port as well.
+    #[must_use]
+    pub fn remote_socket_addr(&self) -> Option<SocketAddr> {
+        let ip: IpAddr = self.remote_address.as_ref()?.parse().ok()?;
+        Some(SocketAddr::new(ip, self.remote_port?))
+    }
 }
 
 /// Address and actual bound port of a TCP server.

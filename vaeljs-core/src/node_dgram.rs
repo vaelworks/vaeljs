@@ -16,7 +16,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use vaeljs_node_core::dgram::{self, Bound, DgramError, Entry, SocketTable, address_parts};
 
-use crate::node_net_tls_dns::{NetOpError, node_err};
+use crate::node_net_tls_dns::{NetOpError, net_denied, node_err};
 
 type Address = (String, &'static str, u16);
 struct Packet(Vec<u8>, Address);
@@ -102,6 +102,11 @@ pub(crate) async fn op_node_dgram_lookup(
     #[string] host: String,
     ipv6: bool,
 ) -> Result<String, NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(&state.borrow());
+    if !snap.fast_path && host.parse::<std::net::IpAddr>().is_err() {
+        crate::perm_state::check_net_dns(&snap.engine, &host, None, "node:dgram", "lookup")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     let lookup = state
         .borrow()
         .borrow::<NodeDgramState>()
@@ -113,9 +118,28 @@ pub(crate) async fn op_node_dgram_lookup(
     // until `getaddrinfo` actually returns, even past our deadline —
     // matching Lite and `resolve_host_bounded`. Aborting/dropping the
     // task handle only detaches it; the closure keeps the permits.
+    let host_for_check = host.clone();
     let mut task = tokio::task::spawn_blocking(move || lookup.resolve(&host, ipv6));
     match tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await {
-        Ok(result) => Ok(result.map_err(|_| DgramError::lookup())??),
+        Ok(result) => {
+            let resolved = result.map_err(|_| DgramError::lookup())??;
+            // M5: the returned address is filtered against explicit
+            // `net:dns` IP/CIDR denies.
+            if !snap.fast_path
+                && let Ok(ip) = resolved.parse::<std::net::IpAddr>()
+            {
+                crate::perm_state::check_net_dns_resolved(
+                    &snap.engine,
+                    &host_for_check,
+                    ip,
+                    None,
+                    "node:dgram",
+                    "lookup",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+            }
+            Ok(resolved)
+        }
         Err(_) => {
             task.abort();
             Err(node_err("ETIMEDOUT", "UDP hostname lookup timed out"))
@@ -131,6 +155,11 @@ pub(crate) fn op_node_dgram_bind(
     port: u16,
     #[serde] (reuse, only_v6, recv, send, reuse_port): (bool, bool, u32, u32, bool),
 ) -> Result<(), NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    if !snap.fast_path && host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+        crate::perm_state::check_net_dns(&snap.engine, host, None, "node:dgram", "bind")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     let entry = state.borrow_mut::<NodeDgramState>().get_mut(id)?;
     if entry.bound.is_some() {
         return Err(node_err(
@@ -139,7 +168,30 @@ pub(crate) fn op_node_dgram_bind(
         ));
     }
     let addr = dgram::address(host, port, entry.ipv6)?;
+    if !snap.fast_path {
+        crate::perm_state::check_net_listen(
+            &snap.engine,
+            vaeljs_module_policy::permissions::Transport::Udp,
+            Some(host),
+            Some(port),
+            Some(addr.ip()),
+            "node:dgram",
+            "bind",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
     let (socket, local) = dgram::bind(addr, reuse, only_v6, recv, send, reuse_port)?;
+    if port == 0 && !snap.fast_path {
+        crate::perm_state::check_net_listen_assigned_denied(
+            &snap.engine,
+            snap.cwd_path(),
+            &local.ip().to_string(),
+            local.port(),
+            "node:dgram",
+            "bind",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
     let socket = UdpSocket::from_std(socket).map_err(DgramError::from)?;
     entry.bound = Some(Bound {
         socket: Socket {
@@ -161,9 +213,26 @@ pub(crate) fn op_node_dgram_connect(
     #[string] host: &str,
     port: u16,
 ) -> Result<Address, NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    if !snap.fast_path && host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+        crate::perm_state::check_net_dns(&snap.engine, host, None, "node:dgram", "connect")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     let entry = state.borrow::<NodeDgramState>().get(id)?;
     let bound = entry.bound()?;
     let addr = dgram::address(host, port, entry.ipv6)?;
+    if !snap.fast_path {
+        crate::perm_state::check_net_datagram(
+            &snap.engine,
+            vaeljs_module_policy::permissions::NetVerb::Send,
+            Some(host),
+            Some(port),
+            Some(addr.ip()),
+            "node:dgram",
+            "connect",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
     bound.socket.send_cancel.send_replace(());
     dgram::socket_ref(&*bound.socket.io)
         .connect(&addr.into())
@@ -198,6 +267,17 @@ pub(crate) fn op_node_dgram_option(
     #[string] option: &str,
     value: u32,
 ) -> Result<u32, NetOpError> {
+    // Multicast control fails closed in checked mode: no endpoint
+    // grant expresses kernel multicast state (spec 7.2).
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    if !snap.fast_path
+        && matches!(
+            option,
+            "multicastTTL" | "multicastLoopback" | "multicastInterface"
+        )
+    {
+        return Err(node_err("ERR_ACCESS_DENIED", "Permission denied: net:send"));
+    }
     let entry = state.borrow::<NodeDgramState>().get(id)?;
     let socket = &*entry.bound()?.socket.io;
     Ok(dgram::socket_option(
@@ -216,6 +296,10 @@ pub(crate) fn op_node_dgram_membership(
     #[string] interface: &str,
     join: bool,
 ) -> Result<(), NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    if !snap.fast_path {
+        return Err(node_err("ERR_ACCESS_DENIED", "Permission denied: net:send"));
+    }
     let entry = state.borrow::<NodeDgramState>().get(id)?;
     let socket = &*entry.bound()?.socket.io;
     Ok(dgram::membership(
@@ -236,6 +320,10 @@ pub(crate) fn op_node_dgram_source_specific_membership(
     #[string] source: &str,
     join: bool,
 ) -> Result<(), NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    if !snap.fast_path {
+        return Err(node_err("ERR_ACCESS_DENIED", "Permission denied: net:send"));
+    }
     let entry = state.borrow::<NodeDgramState>().get(id)?;
     let socket = &*entry.bound()?.socket.io;
     Ok(dgram::source_specific_membership(
@@ -253,6 +341,7 @@ pub(crate) async fn op_node_dgram_recv(
     state: Rc<RefCell<OpState>>,
     id: u32,
 ) -> Result<Packet, NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(&state.borrow());
     let (socket, mut cancel, _permit, scratch, ipv6) = {
         let state = state.borrow();
         let entry = state.borrow::<NodeDgramState>().get(id)?;
@@ -268,32 +357,54 @@ pub(crate) async fn op_node_dgram_recv(
     };
     // NDGRAM-03: borrow the per-socket scratch for the duration of this
     // receive (the single receive permit guarantees exclusivity) instead
-    // of zeroing a fresh 64 KiB buffer per datagram.
-    let mut data = std::mem::take(&mut *scratch.borrow_mut());
-    if data.len() < dgram::RECV_CAPACITY {
-        data.resize(dgram::RECV_CAPACITY, 0);
-    }
-    let outcome = tokio::select! {
-        biased;
-        _ = cancel.changed() => Err(DgramError::closed()),
-        result = poll_fn(|cx| {
-            let Some(socket) = socket.upgrade() else { return Poll::Ready(Err(DgramError::closed())); };
-            let mut buf = ReadBuf::new(&mut data);
-            socket.poll_recv_from(cx, &mut buf)
-                .map(|result| result.map(|peer| (buf.filled().len(), peer)).map_err(DgramError::from))
-        }) => result,
-    };
-    let (size, peer) = match outcome {
-        Ok(value) => value,
-        Err(error) => {
-            *scratch.borrow_mut() = data;
-            return Err(error.into());
+    // of zeroing a fresh 64 KiB buffer per datagram. In checked mode a
+    // denied datagram is dropped here and the receive continues — the
+    // peer's bytes never reach JS.
+    loop {
+        let mut data = std::mem::take(&mut *scratch.borrow_mut());
+        if data.len() < dgram::RECV_CAPACITY {
+            data.resize(dgram::RECV_CAPACITY, 0);
         }
-    };
-    let packet = data[..size].to_vec();
-    *scratch.borrow_mut() = data;
-    dgram::check_payload(size, ipv6)?;
-    Ok(Packet(packet, address_parts(peer)))
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.changed() => Err(DgramError::closed()),
+            result = poll_fn(|cx| {
+                let Some(socket) = socket.upgrade() else { return Poll::Ready(Err(DgramError::closed())); };
+                let mut buf = ReadBuf::new(&mut data);
+                socket.poll_recv_from(cx, &mut buf)
+                    .map(|result| result.map(|peer| (buf.filled().len(), peer)).map_err(DgramError::from))
+            }) => result,
+        };
+        let (size, peer) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                *scratch.borrow_mut() = data;
+                return Err(error.into());
+            }
+        };
+        let packet = data[..size].to_vec();
+        *scratch.borrow_mut() = data;
+        // L3: `net:receive` admission BEFORE payload-size validation,
+        // so a denied oversized datagram is silently dropped.
+        if !snap.fast_path {
+            let peer_host = peer.ip().to_string();
+            let admitted = crate::perm_state::check_net_datagram(
+                &snap.engine,
+                vaeljs_module_policy::permissions::NetVerb::Receive,
+                Some(&peer_host),
+                Some(peer.port()),
+                Some(peer.ip()),
+                "node:dgram",
+                "receive",
+            )
+            .is_ok();
+            if !admitted {
+                continue;
+            }
+        }
+        dgram::check_payload(size, ipv6)?;
+        return Ok(Packet(packet, address_parts(peer)));
+    }
 }
 
 fn send_target(
@@ -316,13 +427,38 @@ pub(crate) fn op_node_dgram_try_send(
     #[string] host: &str,
     port: u16,
 ) -> Result<i32, NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    if !snap.fast_path && host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+        crate::perm_state::check_net_dns(&snap.engine, host, None, "node:dgram", "send")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     let entry = state.borrow::<NodeDgramState>().get(id)?;
     dgram::check_payload(data.len(), entry.ipv6)?;
     let socket = &entry.bound()?.socket;
     let _permit = entry.admit_send()?;
+    let target = send_target(entry, host, port)?;
+    if !snap.fast_path {
+        let (check_host, check_port, check_ip) = match target {
+            Some(addr) => (host.to_owned(), addr.port(), Some(addr.ip())),
+            None => match socket.io.peer_addr() {
+                Ok(peer) => (peer.ip().to_string(), peer.port(), Some(peer.ip())),
+                Err(_) => (String::new(), port, None),
+            },
+        };
+        crate::perm_state::check_net_datagram(
+            &snap.engine,
+            vaeljs_module_policy::permissions::NetVerb::Send,
+            Some(&check_host),
+            Some(check_port),
+            check_ip,
+            "node:dgram",
+            "send",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
     let io = dgram::socket_ref(&*socket.io);
     // The syscall can succeed before Tokio delivers a writable notification.
-    match match send_target(entry, host, port)? {
+    match match target {
         Some(addr) => io.send_to(data, &addr.into()),
         None => io.send(data),
     } {
@@ -340,6 +476,11 @@ pub(crate) async fn op_node_dgram_send(
     #[string] host: String,
     port: u16,
 ) -> Result<u32, NetOpError> {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(&state.borrow());
+    if !snap.fast_path && host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+        crate::perm_state::check_net_dns(&snap.engine, &host, None, "node:dgram", "send")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     let (socket, mut cancel, target, _permit) = {
         let state = state.borrow();
         let entry = state.borrow::<NodeDgramState>().get(id)?;
@@ -353,6 +494,25 @@ pub(crate) async fn op_node_dgram_send(
             permit,
         )
     };
+    if !snap.fast_path {
+        let (check_host, check_port, check_ip) = match target {
+            Some(addr) => (host.clone(), addr.port(), Some(addr.ip())),
+            None => match socket.upgrade().and_then(|s| s.peer_addr().ok()) {
+                Some(peer) => (peer.ip().to_string(), peer.port(), Some(peer.ip())),
+                None => (host.clone(), port, None),
+            },
+        };
+        crate::perm_state::check_net_datagram(
+            &snap.engine,
+            vaeljs_module_policy::permissions::NetVerb::Send,
+            Some(&check_host),
+            Some(check_port),
+            check_ip,
+            "node:dgram",
+            "send",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
     let size = tokio::select! {
         biased;
         change = cancel.changed() => return Err(if change.is_ok() {

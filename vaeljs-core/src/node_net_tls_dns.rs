@@ -405,6 +405,167 @@ fn net_state(state: &Rc<RefCell<OpState>>) -> Arc<NetInner> {
     state.borrow().borrow::<NodeNetState>().inner.clone()
 }
 
+// ---------------------------------------------------------------------------
+// Runtime permission checks (`net` domain)
+//
+// Every dial/listen/accept/DNS effect below is authorized in Rust
+// before the socket exists: DNS + logical connect before resolution,
+// resolved-IP connect before `connect()`, listen before bind, accept
+// before the peer is admitted to JS, IPC before connect/bind. On the
+// sealed `allow_all` fast path the snapshot short-circuits with no
+// event construction. Denials surface as `ERR_ACCESS_DENIED`.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn net_perm(state: &Rc<RefCell<OpState>>) -> crate::perm_state::NetPermSnapshot {
+    crate::perm_state::NetPermSnapshot::from_state(&state.borrow())
+}
+
+pub(crate) fn net_denied(
+    denied: &vaeljs_module_policy::permissions::PermissionDenied,
+) -> NetOpError {
+    node_err(
+        "ERR_ACCESS_DENIED",
+        format!("Permission denied: {}", denied.verb.name()),
+    )
+}
+
+pub(crate) fn check_dns_connect_request(
+    snap: &crate::perm_state::NetPermSnapshot,
+    transport: vaeljs_module_policy::permissions::Transport,
+    host: &str,
+    port: u16,
+    origin: &str,
+    operation: &str,
+) -> Result<(), NetOpError> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let engine = &snap.engine;
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::perm_state::check_net_connect_resolved(
+            engine,
+            transport,
+            Some(host),
+            port,
+            ip,
+            None,
+            None,
+            0,
+            0,
+            origin,
+            operation,
+        )
+        .map_err(|denied| net_denied(&denied)),
+        Err(_) => {
+            crate::perm_state::check_net_dns(engine, host, None, origin, operation)
+                .map_err(|denied| net_denied(&denied))?;
+            crate::perm_state::check_net_connect(
+                engine,
+                transport,
+                Some(host),
+                Some(port),
+                None,
+                None,
+                None,
+                0,
+                0,
+                origin,
+                operation,
+            )
+            .map_err(|denied| net_denied(&denied))
+        }
+    }
+}
+
+pub(crate) fn check_connect_resolved_addrs(
+    snap: &crate::perm_state::NetPermSnapshot,
+    transport: vaeljs_module_policy::permissions::Transport,
+    host: &str,
+    addrs: &[SocketAddr],
+    origin: &str,
+    operation: &str,
+) -> Result<(), NetOpError> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    for addr in addrs {
+        crate::perm_state::check_net_connect_resolved(
+            &snap.engine,
+            transport,
+            Some(host),
+            addr.port(),
+            addr.ip(),
+            None,
+            None,
+            0,
+            0,
+            origin,
+            operation,
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_listen_request(
+    snap: &crate::perm_state::NetPermSnapshot,
+    transport: vaeljs_module_policy::permissions::Transport,
+    host: &str,
+    port: u16,
+    origin: &str,
+    operation: &str,
+) -> Result<(), NetOpError> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    crate::perm_state::check_net_listen(
+        &snap.engine,
+        transport,
+        Some(host),
+        Some(port),
+        ip,
+        origin,
+        operation,
+    )
+    .map_err(|denied| net_denied(&denied))
+}
+
+#[allow(dead_code)]
+pub(crate) fn check_listen_assigned(
+    snap: &crate::perm_state::NetPermSnapshot,
+    local: SocketAddr,
+    origin: &str,
+    operation: &str,
+) -> Result<(), NetOpError> {
+    check_listen_assigned_for_host(snap, local, origin, operation, None)
+}
+
+/// [`check_listen_assigned`] also denying on the original requested
+/// bind hostname when it differs from the assigned local IP (M4).
+pub(crate) fn check_listen_assigned_for_host(
+    snap: &crate::perm_state::NetPermSnapshot,
+    local: SocketAddr,
+    origin: &str,
+    operation: &str,
+    requested_host: Option<&str>,
+) -> Result<(), NetOpError> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    crate::perm_state::check_net_listen_assigned_denied_for_host(
+        &snap.engine,
+        snap.cwd_path(),
+        &local.ip().to_string(),
+        local.port(),
+        origin,
+        operation,
+        vaeljs_module_policy::permissions::Transport::Tcp,
+        requested_host,
+    )
+    .map_err(|denied| net_denied(&denied))
+}
+
 #[derive(Debug)]
 pub(crate) struct NetOpError {
     class: &'static str,
@@ -1184,10 +1345,10 @@ async fn resolve_host_bounded(
         Err(_) => Err(node_err("ETIMEDOUT", "DNS lookup timed out")),
         Ok(Err(_)) => Err(node_err("EIO", "DNS lookup task failed")),
         Ok(Ok(Err(_))) => Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND")),
-        // H3: cap dial candidates (interleaving v4/v6 so neither family
-        // starves the other) so a DNS response/`/etc/hosts` cannot spawn
-        // an unbounded number of Happy Eyeballs connection attempts.
-        Ok(Ok(Ok(addrs))) => Ok(cap_dial_addresses(addrs)),
+        // L6: return the FULL resolved set so callers authorize
+        // every candidate first; capping happens at the dial/bind
+        // site after the checks (see `cap_dial_addresses`).
+        Ok(Ok(Ok(addrs))) => Ok(addrs),
     }
 }
 
@@ -1479,7 +1640,19 @@ pub(crate) async fn op_node_net_tcp_connect(
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Err(cancelled());
     }
-    let addrs: Vec<SocketAddr> = resolve_host_bounded(&inner, host, port, &mut cancel_rx)
+    // Permission: DNS + logical connect before resolution (literal
+    // IPs check the resolved endpoint directly), then every resolved
+    // candidate IP before any `connect()`.
+    let snap = net_perm(&state);
+    check_dns_connect_request(
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tcp,
+        &host,
+        port,
+        "node:net",
+        "connect",
+    )?;
+    let addrs: Vec<SocketAddr> = resolve_host_bounded(&inner, host.clone(), port, &mut cancel_rx)
         .await?
         .into_iter()
         .filter(|a| match family {
@@ -1491,6 +1664,15 @@ pub(crate) async fn op_node_net_tcp_connect(
     if addrs.is_empty() {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
+    check_connect_resolved_addrs(
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tcp,
+        &host,
+        &addrs,
+        "node:net",
+        "connect",
+    )?;
+    let addrs = cap_dial_addresses(addrs);
     let (stream, attempted) = connect_tcp_candidates(
         &inner,
         addrs,
@@ -1555,6 +1737,34 @@ pub(crate) async fn op_node_net_unix_connect(
     let (_cancel_guard, mut cancel_rx) = register_dial_cancel(&inner, cancel_token)?;
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Err(node_err("ECONNABORTED", "connect cancelled"));
+    }
+    let snap = net_perm(&state);
+    if !snap.fast_path {
+        let canonical = crate::perm_state::canonical_ipc_path(snap.cwd_path(), &path)
+            .map_err(|denied| net_denied(&denied))?;
+        crate::perm_state::check_net_ipc(&snap.engine, &canonical, "node:net", "connect")
+            .map_err(|denied| net_denied(&denied))?;
+        // Unix sockets also require fs rights (spec 5.2.4, M3).
+        crate::perm_state::check_fs_host_checked(
+            &snap.engine,
+            snap.cwd_path(),
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+            "node:net",
+            "connect",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+        crate::perm_state::check_fs_host_checked(
+            &snap.engine,
+            snap.cwd_path(),
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &path,
+            false,
+            "node:net",
+            "connect",
+        )
+        .map_err(|denied| net_denied(&denied))?;
     }
     let attempt = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path));
     tokio::pin!(attempt);
@@ -1880,6 +2090,8 @@ pub(crate) fn op_node_net_socket_address(
 /// hosts without IPv6.
 async fn bind_tcp_listener_async(
     inner: &Arc<NetInner>,
+    snap: &crate::perm_state::NetPermSnapshot,
+    transport: vaeljs_module_policy::permissions::Transport,
     host: &str,
     port: u16,
     backlog: u32,
@@ -1887,6 +2099,28 @@ async fn bind_tcp_listener_async(
 ) -> Result<TcpListener, NetOpError> {
     let mut cancel_rx: Option<watch::Receiver<bool>> = None;
     let addrs = resolve_host_bounded(inner, host.to_owned(), port, &mut cancel_rx).await?;
+    // M1: every resolved candidate is listen-checked on its
+    // concrete IP before any bind (hostname binds included; the
+    // caller already ran the logical request-phase check).
+    if !snap.fast_path {
+        for addr in &addrs {
+            crate::perm_state::check_net_listen(
+                &snap.engine,
+                transport,
+                Some(host),
+                Some(addr.port()),
+                Some(addr.ip()),
+                if transport == vaeljs_module_policy::permissions::Transport::Tls {
+                    "node:tls"
+                } else {
+                    "node:net"
+                },
+                "listen",
+            )
+            .map_err(|denied| net_denied(&denied))?;
+        }
+    }
+    let addrs = cap_dial_addresses(addrs);
     let mut last_err: Option<NetOpError> = None;
     for addr in &addrs {
         match vaeljs_node_core::net::bind_tcp_listener(*addr, backlog, ipv6_only) {
@@ -1901,6 +2135,23 @@ async fn bind_tcp_listener_async(
         }
     }
     if host == "::" && ipv6_only != Some(true) {
+        // M1: the IPv4 fallback bind is a distinct listen effect.
+        if !snap.fast_path {
+            crate::perm_state::check_net_listen(
+                &snap.engine,
+                transport,
+                Some("0.0.0.0"),
+                Some(port),
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                if transport == vaeljs_module_policy::permissions::Transport::Tls {
+                    "node:tls"
+                } else {
+                    "node:net"
+                },
+                "listen",
+            )
+            .map_err(|denied| net_denied(&denied))?;
+        }
         let fallback = SocketAddr::from(([0, 0, 0, 0], port));
         if let Ok(std_listener) =
             vaeljs_node_core::net::bind_tcp_listener(fallback, backlog, ipv6_only)
@@ -1928,10 +2179,33 @@ pub(crate) async fn op_node_net_tcp_listen(
         "maximum open servers reached",
     )?;
     let ipv6_only = opts.and_then(|o| o.ipv6_only);
-    let listener = bind_tcp_listener_async(&inner, &host, port, backlog, ipv6_only).await?;
+    let snap = net_perm(&state);
+    check_listen_request(
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tcp,
+        &host,
+        port,
+        "node:net",
+        "listen",
+    )?;
+    let listener = bind_tcp_listener_async(
+        &inner,
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tcp,
+        &host,
+        port,
+        backlog,
+        ipv6_only,
+    )
+    .await?;
     let local = listener
         .local_addr()
         .map_err(|e| io_err("local_addr failed", &e))?;
+    // Ephemeral bind: refuse to publish the listener if the assigned
+    // port is exactly denied (listener drops unbound on error).
+    if port == 0 {
+        check_listen_assigned_for_host(&snap, local, "node:net", "listen", Some(&host))?;
+    }
     let (cancel, _) = watch::channel(false);
     let id = inner.alloc_id();
     let entry = NetServerEntry {
@@ -1968,6 +2242,23 @@ pub(crate) async fn op_node_net_unix_listen(
         max_open_servers(),
         "maximum open servers reached",
     )?;
+    let snap = net_perm(&state);
+    if !snap.fast_path {
+        let canonical = crate::perm_state::canonical_ipc_path(snap.cwd_path(), &path)
+            .map_err(|denied| net_denied(&denied))?;
+        crate::perm_state::check_net_ipc(&snap.engine, &canonical, "node:net", "listen")
+            .map_err(|denied| net_denied(&denied))?;
+        crate::perm_state::check_fs_host_checked(
+            &snap.engine,
+            snap.cwd_path(),
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &path,
+            false,
+            "node:net",
+            "listen",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+    }
     let listener = UnixListener::bind(&path).map_err(|e| io_err("Unix listen failed", &e))?;
     // `readableAll` / `writableAll` widen the socket file permissions.
     // M1: the cleanup inode is captured via symlink_metadata (socket
@@ -2044,6 +2335,7 @@ pub(crate) async fn op_node_net_server_accept(
         return Ok(None);
     };
     let mut rx = entry.cancel.subscribe();
+    let snap = net_perm(&state);
     match entry.listener {
         ListenerKind::Tcp(listener) => {
             let guard = listener.lock().await;
@@ -2054,7 +2346,25 @@ pub(crate) async fn op_node_net_server_accept(
                 biased;
                 _ = rx.changed() => Ok(None),
                 res = guard.accept() => {
-                    let (stream, _) = res.map_err(|e| io_err("TCP accept failed", &e))?;
+                    let (stream, peer) = res.map_err(|e| io_err("TCP accept failed", &e))?;
+                    // Admission check before the socket reaches JS:
+                    // denied peers are closed here and never delivered.
+                    if !snap.fast_path {
+                        let local = guard
+                            .local_addr()
+                            .map_err(|e| io_err("local_addr failed", &e))?;
+                        crate::perm_state::check_net_accept(
+                            &snap.engine,
+                            vaeljs_module_policy::permissions::Transport::Tcp,
+                            Some(&local.ip().to_string()),
+                            local.port(),
+                            peer.ip(),
+                            peer.port(),
+                            "node:net",
+                            "accept",
+                        )
+                        .map_err(|denied| net_denied(&denied))?;
+                    }
                     let sock_id = insert_tcp_socket(&inner, stream, false, Vec::new())?;
                     Ok(Some(sock_id))
                 }
@@ -2071,6 +2381,21 @@ pub(crate) async fn op_node_net_server_accept(
                 _ = rx.changed() => Ok(None),
                 res = guard.accept() => {
                     let (stream, _) = res.map_err(|e| io_err("Unix accept failed", &e))?;
+                    if !snap.fast_path
+                        && let Some(path) = entry.unix_path.as_deref()
+                    {
+                        let canonical = match crate::perm_state::canonical_ipc_path(snap.cwd_path(), path) {
+                            Ok(canonical) => canonical,
+                            Err(denied) => return Err(net_denied(&denied)),
+                        };
+                        crate::perm_state::check_net_ipc(
+                            &snap.engine,
+                            &canonical,
+                            "node:net",
+                            "accept",
+                        )
+                        .map_err(|denied| net_denied(&denied))?;
+                    }
                     let sock_id = insert_unix_stream(&inner, stream, false)?;
                     Ok(Some(sock_id))
                 }
@@ -3151,7 +3476,25 @@ pub(crate) async fn op_node_tls_connect(
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Err(node_err("ECONNABORTED", "connect cancelled"));
     }
+    let snap = net_perm(&state);
+    check_dns_connect_request(
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tls,
+        &host,
+        port,
+        "node:tls",
+        "connect",
+    )?;
     let addrs = resolve_host_bounded(&inner, host.clone(), port, &mut cancel_rx).await?;
+    check_connect_resolved_addrs(
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tls,
+        &host,
+        &addrs,
+        "node:tls",
+        "connect",
+    )?;
+    let addrs = cap_dial_addresses(addrs);
     let mut last_err: Option<NetOpError> = None;
     let mut tcp: Option<TcpStream> = None;
     for addr in addrs {
@@ -3285,6 +3628,39 @@ pub(crate) async fn op_node_tls_upgrade(
             .or_else(|| opts.servername.clone().filter(|name| !name.is_empty()))
             .or_else(|| entry.addr.clone().into_remote_address())
             .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS peer identity is unavailable"))?;
+        // L2: re-authorize `net:connect` (Tls) against the live
+        // engine before withdrawing the base socket, so a
+        // `revokeSync` (or an updated `servername`) wins.
+        {
+            let snap = crate::perm_state::NetPermSnapshot::from_state(&state.borrow());
+            if !snap.fast_path {
+                // R2-M1: `into_remote_address()` yields only the bare
+                // IP (no `:port`), so parsing it as a `SocketAddr`
+                // always failed and this authorization was silently
+                // skipped. Reconstruct the real peer endpoint and
+                // fail closed when it is unavailable.
+                let Some(peer) = entry.addr.remote_socket_addr() else {
+                    return Err(node_err(
+                        "ERR_ACCESS_DENIED",
+                        "Permission denied: net:connect (peer address unavailable for TLS upgrade)",
+                    ));
+                };
+                crate::perm_state::check_net_connect_resolved(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::Transport::Tls,
+                    Some(&identity),
+                    peer.port(),
+                    peer.ip(),
+                    Some("https"),
+                    None,
+                    0,
+                    0,
+                    "node:tls",
+                    "upgrade",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+            }
+        }
         let server_name = ServerName::try_from(identity)
             .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
         // Admission is the capability transition: withdraw the entry only
@@ -3598,10 +3974,31 @@ pub(crate) async fn op_node_tls_listen(
     )?;
     let ipv6_only = opts.ipv6_only;
     let (cfg, server_auth, own_leaf_der) = build_tls_server_config_inner(opts)?;
-    let listener = bind_tcp_listener_async(&inner, &host, port, backlog, ipv6_only).await?;
+    let snap = net_perm(&state);
+    check_listen_request(
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tls,
+        &host,
+        port,
+        "node:tls",
+        "listen",
+    )?;
+    let listener = bind_tcp_listener_async(
+        &inner,
+        &snap,
+        vaeljs_module_policy::permissions::Transport::Tls,
+        &host,
+        port,
+        backlog,
+        ipv6_only,
+    )
+    .await?;
     let local = listener
         .local_addr()
         .map_err(|e| io_err("TLS local_addr failed", &e))?;
+    if port == 0 {
+        check_listen_assigned_for_host(&snap, local, "node:tls", "listen", Some(&host))?;
+    }
     let (cancel, mut cancel_rx) = watch::channel(false);
     let (accepted_tx, accepted_rx) = mpsc::channel::<TlsAcceptEvent>(64);
     let id = inner.alloc_id();
@@ -3625,6 +4022,7 @@ pub(crate) async fn op_node_tls_listen(
     let server_auth_bg = server_auth.clone();
     let own_leaf_bg = own_leaf_der.clone();
     let inner_bg = Arc::clone(&inner);
+    let accept_snap = snap.clone();
     tokio::spawn(async move {
         let sem = Arc::new(Semaphore::new(64));
         loop {
@@ -3663,6 +4061,28 @@ pub(crate) async fn op_node_tls_listen(
                     }
                 }
             };
+            // Admission before any handshake bytes: a denied peer's
+            // socket is dropped here and never reaches JS or TLS.
+            if !accept_snap.fast_path {
+                let admitted = match (listener.local_addr(), stream.peer_addr()) {
+                    (Ok(local_addr), Ok(peer_addr)) => crate::perm_state::check_net_accept(
+                        &accept_snap.engine,
+                        vaeljs_module_policy::permissions::Transport::Tls,
+                        Some(&local_addr.ip().to_string()),
+                        local_addr.port(),
+                        peer_addr.ip(),
+                        peer_addr.port(),
+                        "node:tls",
+                        "accept",
+                    )
+                    .is_ok(),
+                    _ => false,
+                };
+                if !admitted {
+                    drop(stream);
+                    continue;
+                }
+            }
             let acc = acceptor.clone();
             let tx = accepted_tx.clone();
             let inner_hs = Arc::clone(&inner_bg);
@@ -4177,22 +4597,44 @@ pub(crate) struct DnsLookupOpts {
 
 #[op2]
 pub(crate) async fn op_node_dns_lookup(
+    state: Rc<RefCell<OpState>>,
     #[string] hostname: String,
     #[serde] opts: Option<DnsLookupOpts>,
 ) -> Result<DnsLookupRows, NetOpError> {
     if hostname.is_empty() || hostname.len() > 253 || hostname.as_bytes().contains(&0) {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
+    let snap = net_perm(&state);
+    if !snap.fast_path {
+        crate::perm_state::check_net_dns(&snap.engine, &hostname, None, "node:dns", "lookup")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     let (family, hints) = opts
         .map(|o| (o.family.unwrap_or(0), o.hints.unwrap_or(0)))
         .unwrap_or((0, 0));
-    let addrs = tokio::time::timeout(
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
         DNS_LOOKUP_TIMEOUT,
         tokio::net::lookup_host((hostname.as_str(), 0)),
     )
     .await
     .map_err(|_| node_err("ETIMEDOUT", "DNS lookup timed out"))?
-    .map_err(|_| node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"))?;
+    .map_err(|_| node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"))?
+    .collect();
+    // M5: returned addresses are filtered against explicit
+    // `net:dns` IP/CIDR denies (any denied candidate rejects).
+    if !snap.fast_path {
+        for addr in &addrs {
+            crate::perm_state::check_net_dns_resolved(
+                &snap.engine,
+                &hostname,
+                addr.ip(),
+                None,
+                "node:dns",
+                "lookup",
+            )
+            .map_err(|denied| net_denied(&denied))?;
+        }
+    }
 
     let seen = dns_lookup_rows_hints(addrs, family, hints);
     if seen.is_empty() {
@@ -4203,12 +4645,18 @@ pub(crate) async fn op_node_dns_lookup(
 
 #[op2]
 pub(crate) async fn op_node_dns_lookup_service(
+    state: Rc<RefCell<OpState>>,
     #[string] address: String,
     port: u16,
 ) -> Result<DnsServiceResult, NetOpError> {
     let ip: IpAddr = address
         .parse()
         .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid IP address"))?;
+    let snap = net_perm(&state);
+    if !snap.fast_path {
+        crate::perm_state::check_net_dns(&snap.engine, &address, None, "node:dns", "lookupService")
+            .map_err(|denied| net_denied(&denied))?;
+    }
     Ok(DnsServiceResult(dns_service(ip, port)))
 }
 
@@ -4276,6 +4724,11 @@ pub(crate) struct DnsQueryOpts {
     /// NDNS-04: cancel token from the JS Resolver (see `dnsCancels`).
     #[serde(default)]
     token: Option<u32>,
+    /// Guest-explicit server list flag from the JS facade (`1` when
+    /// `Resolver.setServers` was called). Absent defaults to custom
+    /// for direct op callers, preserving the strict check.
+    #[serde(default)]
+    custom_servers: Option<u32>,
 }
 
 /// Removes a DNS cancel registration when the query future ends.
@@ -4465,6 +4918,12 @@ pub(crate) async fn op_node_dns_udp_query(
     // NDNS-01: bound concurrent wire queries per isolate so a script
     // cannot exhaust process-wide file descriptors with pending DNS.
     let inner = net_state(&state);
+    let snap = net_perm(&state);
+    let custom_servers = servers.is_some()
+        && query_opts
+            .as_ref()
+            .and_then(|o| o.custom_servers)
+            .is_none_or(|v| v != 0);
     drop(state);
     let _dns_permit = inner
         .dns_queries
@@ -4519,6 +4978,58 @@ pub(crate) async fn op_node_dns_udp_query(
         None => read_resolv_conf_servers(),
     };
 
+    // Permission: the question itself always needs `net:dns`; an
+    // explicit (guest-chosen) resolver additionally needs
+    // `net:send` (and `net:connect` for the TCP fallback) to that
+    // server. System resolvers are a trusted implementation detail.
+    if !snap.fast_path {
+        crate::perm_state::check_net_dns(
+            &snap.engine,
+            &hostname,
+            Some(&rrtype),
+            "node:dns",
+            "query",
+        )
+        .map_err(|denied| net_denied(&denied))?;
+        if custom_servers {
+            for srv in &server_list {
+                // M5: unparseable custom server entries are rejected
+                // upfront, never silently skipped.
+                let Some(addr) = parse_dns_server_addr(srv) else {
+                    return Err(node_err(
+                        "ERR_INVALID_ARG_VALUE",
+                        "Invalid DNS server address",
+                    ));
+                };
+                let ip_text = addr.ip().to_string();
+                crate::perm_state::check_net_datagram(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::NetVerb::Send,
+                    Some(&ip_text),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+                crate::perm_state::check_net_connect(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::Transport::Dns,
+                    Some(&ip_text),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    None,
+                    None,
+                    0,
+                    0,
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+            }
+        }
+    }
+
     // NDNS-05/NDNS-09: one overall deadline per query (timeout x tries,
     // optionally capped by maxTimeout), shared across servers and rounds.
     let opts = query_opts.unwrap_or_default();
@@ -4570,6 +5081,35 @@ pub(crate) async fn op_node_dns_udp_query(
             let Some(addr) = parse_dns_server_addr(srv) else {
                 continue;
             };
+            // M5: re-check custom servers on every retry round so a
+            // `revokeSync` landing mid-query takes effect at once.
+            if !snap.fast_path && custom_servers {
+                let ip_text = addr.ip().to_string();
+                crate::perm_state::check_net_datagram(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::NetVerb::Send,
+                    Some(&ip_text),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+                crate::perm_state::check_net_connect(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::Transport::Dns,
+                    Some(&ip_text),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    None,
+                    None,
+                    0,
+                    0,
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+            }
             // Bound EVERY attempt by the per-attempt timeout (never the
             // whole timeout*tries budget), share the remaining budget
             // across servers left in this round, and keep the overall
@@ -4641,6 +5181,20 @@ pub(crate) async fn op_node_dns_udp_query(
             };
             // NDNS-07: a truncated UDP answer is retried over TCP;
             // partial UDP data is never returned to the caller.
+            // M5: re-check before the TCP fallback as well.
+            if parsed.truncated && !snap.fast_path && custom_servers {
+                let ip_text = addr.ip().to_string();
+                crate::perm_state::check_net_datagram(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::NetVerb::Send,
+                    Some(&ip_text),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| net_denied(&denied))?;
+            }
             let parsed = if parsed.truncated {
                 // Cancellation aborts the TCP fallback immediately,
                 // releasing the query permit and socket (NDNS-04/07).
@@ -4685,6 +5239,32 @@ pub(crate) async fn op_node_dns_udp_query(
                 _ => return Err(node_err("EBADRESP", "DNS query returned error rcode")),
             }
 
+            // M5: reject answers carrying an A/AAAA record whose IP
+            // is explicitly denied for `net:dns`.
+            if !snap.fast_path {
+                for record in &parsed.answers {
+                    let ip = match &record.data {
+                        vaeljs_node_core::net::DnsRecordData::A(v4) => {
+                            Some(std::net::IpAddr::V4(*v4))
+                        }
+                        vaeljs_node_core::net::DnsRecordData::Aaaa(v6) => {
+                            Some(std::net::IpAddr::V6(*v6))
+                        }
+                        _ => None,
+                    };
+                    if let Some(ip) = ip {
+                        crate::perm_state::check_net_dns_resolved(
+                            &snap.engine,
+                            &hostname,
+                            ip,
+                            Some(&rrtype),
+                            "node:dns",
+                            "query",
+                        )
+                        .map_err(|denied| net_denied(&denied))?;
+                    }
+                }
+            }
             // NDNS-02: filter by class and qtype (shared with Lite).
             return dns_answers_to_json(parsed, rtype)
                 .map(DnsRows)

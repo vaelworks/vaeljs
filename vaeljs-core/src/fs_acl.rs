@@ -44,7 +44,7 @@ fn check_acl_perm(
     }
     let resolved = crate::perm_state::check_fs_host_checked(
         &perm.engine,
-        &perm.startup_cwd,
+        perm.startup_cwd_path(),
         verb,
         path,
         !follow_symlinks,

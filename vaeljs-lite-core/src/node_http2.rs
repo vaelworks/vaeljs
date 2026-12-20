@@ -139,6 +139,13 @@ impl H2Err {
     }
 }
 
+fn h2_denied_err(denied: &vaeljs_module_policy::permissions::PermissionDenied) -> H2Err {
+    H2Err::new(
+        "ERR_ACCESS_DENIED",
+        format!("Permission denied: {}", denied.verb.name()),
+    )
+}
+
 fn throw(ctx: &Ctx<'_>, error: H2Err) -> rquickjs::Error {
     crate::node_compat::throw_with_code(ctx, error.kind(), Some(error.code), &error.message)
 }
@@ -3444,6 +3451,7 @@ struct ListenerConfig {
     tls: Option<Arc<http2_bridge::TlsServer>>,
     allow_http1: bool,
     config: Config,
+    perm: Option<crate::perm_state::PermSnapshot>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3578,6 +3586,33 @@ fn run_listener(
         }
         match listener.accept() {
             Ok((tcp, remote)) => {
+                // Admission (`net:accept`) before any handshake
+                // thread spawns: denied peers are shut down here.
+                if let Some(snap) = &config.perm {
+                    let transport = if config.tls.is_some() {
+                        vaeljs_module_policy::permissions::Transport::Tls
+                    } else {
+                        vaeljs_module_policy::permissions::Transport::Tcp
+                    };
+                    let admitted = match listener.local_addr() {
+                        Ok(local) => crate::perm_state::check_net_accept_snapshot(
+                            snap,
+                            transport,
+                            Some(&local.ip().to_string()),
+                            local.port(),
+                            remote.ip(),
+                            remote.port(),
+                            "node:http2",
+                            "accept",
+                        )
+                        .is_ok(),
+                        Err(_) => false,
+                    };
+                    if !admitted {
+                        let _ = tcp.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                }
                 if state.pending_accepts.load(Ordering::SeqCst) >= MAX_PENDING_ACCEPTS {
                     // Reject instead of spawning unbounded handshake threads.
                     let _ = tcp.shutdown(Shutdown::Both);
@@ -3795,6 +3830,59 @@ fn host_connect<'js>(
         return reject_sync(ctx, H2Err::new("EACCES", "Host networking is disabled"));
     }
     let parsed = parse_authority(&authority, &options).map_err(|error| throw(ctx, error))?;
+    // Permission: DNS + logical connect before resolution (literal
+    // IPs check the resolved endpoint directly); the resolved-IP
+    // recheck runs in `connect_client` before dialing.
+    let perm = crate::perm_state::net_snapshot_checked(ctx);
+    if let Some(snap) = &perm {
+        let transport = if parsed.secure {
+            vaeljs_module_policy::permissions::Transport::Tls
+        } else {
+            vaeljs_module_policy::permissions::Transport::Tcp
+        };
+        let denied = match parsed.host.parse::<std::net::IpAddr>() {
+            Ok(ip) => crate::perm_state::check_net_connect_resolved_snapshot(
+                snap,
+                transport,
+                Some(&parsed.host),
+                parsed.port,
+                ip,
+                Some(&parsed.scheme),
+                None,
+                0,
+                0,
+                "node:http2",
+                "connect",
+            )
+            .err(),
+            Err(_) => crate::perm_state::check_net_dns_snapshot(
+                snap,
+                &parsed.host,
+                None,
+                "node:http2",
+                "connect",
+            )
+            .and_then(|()| {
+                crate::perm_state::check_net_connect_snapshot(
+                    snap,
+                    transport,
+                    Some(&parsed.host),
+                    Some(parsed.port),
+                    None,
+                    Some(&parsed.scheme),
+                    None,
+                    0,
+                    0,
+                    "node:http2",
+                    "connect",
+                )
+            })
+            .err(),
+        };
+        if let Some(denied) = denied {
+            return reject_sync(ctx, h2_denied_err(&denied));
+        }
+    }
     let settings = own_object(&options, "settings");
     if settings
         .as_ref()
@@ -3888,7 +3976,7 @@ fn host_connect<'js>(
             }
         };
         let stopped = || route.stopped.load(Ordering::SeqCst);
-        match connect_client(&host, port, secure, tls.as_ref(), &stopped) {
+        match connect_client(&host, port, secure, tls.as_ref(), &stopped, perm.as_ref()) {
             Ok((transport, encrypted, alpn, protocol, local, remote)) => {
                 settle(
                     &route.queue,
@@ -3970,6 +4058,7 @@ fn connect_client(
     secure: bool,
     tls: Option<&http2_bridge::TlsClient>,
     stopped: &dyn Fn() -> bool,
+    perm: Option<&crate::perm_state::PermSnapshot>,
 ) -> H2Result<ClientConnection> {
     let started = Instant::now();
     let addrs: Vec<std::net::SocketAddr> = (host, port)
@@ -3982,6 +4071,31 @@ fn connect_client(
             "ENOTFOUND",
             "HTTP/2 authority could not be resolved",
         ));
+    }
+    // DNS-rebinding guard: every resolved candidate must pass the
+    // connect check before any dial.
+    if let Some(snap) = perm {
+        let transport = if secure {
+            vaeljs_module_policy::permissions::Transport::Tls
+        } else {
+            vaeljs_module_policy::permissions::Transport::Tcp
+        };
+        for addr in &addrs {
+            crate::perm_state::check_net_connect_resolved_snapshot(
+                snap,
+                transport,
+                Some(host),
+                addr.port(),
+                addr.ip(),
+                None,
+                None,
+                0,
+                0,
+                "node:http2",
+                "connect",
+            )
+            .map_err(|denied| h2_denied_err(&denied))?;
+        }
     }
     let mut last = H2Err::new("ECONNREFUSED", "HTTP/2 TCP connect failed");
     let mut tcp = None;
@@ -4635,6 +4749,60 @@ fn host_stream_consume<'js>(
     }
 }
 
+/// Checked listener bind (M1): hostname binds resolve once here
+/// (on the listener thread), every resolved IP is listen-checked,
+/// and the first vetted addr is bound directly.
+fn socket_bind_checked(
+    host: &str,
+    port: u16,
+    perm: &Option<crate::perm_state::PermSnapshot>,
+    transport: vaeljs_module_policy::permissions::Transport,
+) -> Result<TcpListener, H2Err> {
+    let Some(snap) = perm else {
+        return TcpListener::bind((host, port))
+            .map_err(|error| io_error(&error, "HTTP/2 listen failed"));
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                transport,
+                Some(host),
+                Some(port),
+                Some(ip),
+                "node:http2",
+                "listen",
+            )
+            .map_err(|denied| h2_denied_err(&denied))?;
+            TcpListener::bind((ip, port)).map_err(|error| io_error(&error, "HTTP/2 listen failed"))
+        }
+        Err(_) => {
+            crate::perm_state::check_net_dns_snapshot(snap, host, None, "node:http2", "listen")
+                .map_err(|denied| h2_denied_err(&denied))?;
+            let addrs: Vec<std::net::SocketAddr> = (host, port)
+                .to_socket_addrs()
+                .map_err(|error| io_error(&error, "HTTP/2 listen failed"))?
+                .collect();
+            let first = addrs.first().copied().ok_or_else(|| {
+                H2Err::new("EADDRNOTAVAIL", "HTTP/2 listen failed (EADDRNOTAVAIL)")
+            })?;
+            for addr in &addrs {
+                crate::perm_state::check_net_listen_snapshot(
+                    snap,
+                    transport,
+                    Some(host),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "node:http2",
+                    "listen",
+                )
+                .map_err(|denied| h2_denied_err(&denied))?;
+            }
+            TcpListener::bind(first).map_err(|error| io_error(&error, "HTTP/2 listen failed"))
+        }
+    }
+}
+
 fn host_server_listen<'js>(
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
@@ -4684,6 +4852,28 @@ fn host_server_listen<'js>(
         }
         None => None,
     };
+    // Permission: `net:listen` on the bind endpoint before binding.
+    let perm = crate::perm_state::net_snapshot_checked(ctx);
+    let listen_transport = if tls.is_some() {
+        vaeljs_module_policy::permissions::Transport::Tls
+    } else {
+        vaeljs_module_policy::permissions::Transport::Tcp
+    };
+    if let Some(snap) = &perm {
+        let transport = listen_transport;
+        let ip = host.parse::<std::net::IpAddr>().ok();
+        if let Err(denied) = crate::perm_state::check_net_listen_snapshot(
+            snap,
+            transport,
+            Some(&host),
+            Some(port),
+            ip,
+            "node:http2",
+            "listen",
+        ) {
+            return reject_sync(ctx, h2_denied_err(&denied));
+        }
+    }
     // NH2-06: the bind (including `getaddrinfo` for a hostname) runs on the
     // listener thread below, never synchronously on the isolate thread.
     let id = runtime.state.alloc_id();
@@ -4728,9 +4918,13 @@ fn host_server_listen<'js>(
         tls,
         allow_http1,
         config,
+        perm: perm.clone(),
     });
     let spawn_result = runtime.spawn("lite-http2-listen", move || {
-        let listener = match TcpListener::bind((host.as_str(), port)) {
+        // M1: hostname binds resolve once (after `net:dns` on the
+        // JS thread request plus resolved-IP listens here), and the
+        // first vetted addr is bound directly.
+        let listener = match socket_bind_checked(&host, port, &perm, listen_transport) {
             Ok(listener) => listener,
             Err(error) => {
                 state
@@ -4738,10 +4932,30 @@ fn host_server_listen<'js>(
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&id);
-                settle(&queue, op, Err(io_error(&error, "HTTP/2 listen failed")));
+                settle(&queue, op, Err(error));
                 return;
             }
         };
+        // Ephemeral bind: refuse to publish when the assigned port
+        // is exactly denied (listener drops unbound on return).
+        if port == 0
+            && let Some(snap) = &perm
+            && let Ok(local) = listener.local_addr()
+            && let Err(denied) = crate::perm_state::check_net_listen_assigned_denied_snapshot(
+                snap,
+                &local.ip().to_string(),
+                local.port(),
+                "listen",
+            )
+        {
+            state
+                .servers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+            settle(&queue, op, Err(h2_denied_err(&denied)));
+            return;
+        }
         let info = match listener.local_addr() {
             Ok(address) => json!({
                 "id": id,

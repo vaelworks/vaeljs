@@ -483,7 +483,10 @@ fn congestion_factory(
     }
 }
 
-fn transport_config(options: &Options) -> Result<TransportConfig, QuicError> {
+fn transport_config_with_migration(
+    options: &Options,
+    _migration_enabled: bool,
+) -> Result<TransportConfig, QuicError> {
     let mut config = TransportConfig::default();
     let bidi = options
         .max_streams_bidi
@@ -519,6 +522,16 @@ fn transport_config(options: &Options) -> Result<TransportConfig, QuicError> {
 
 /// Builds a QUIC server configuration (TLS 1.3 + rustls `ring`).
 pub fn server_config(options: &Options) -> Result<Arc<ServerConfig>, QuicError> {
+    server_config_with_migration(options, true)
+}
+
+/// [`server_config`] with explicit connection-migration control.
+/// Checked engines pass `false` so peers cannot migrate sessions
+/// to unvetted addresses after admission.
+pub fn server_config_with_migration(
+    options: &Options,
+    migration_enabled: bool,
+) -> Result<Arc<ServerConfig>, QuicError> {
     let certs = options
         .certs
         .as_deref()
@@ -542,7 +555,15 @@ pub fn server_config(options: &Options) -> Result<Arc<ServerConfig>, QuicError> 
     let crypto = QuicServerConfig::try_from(Arc::new(tls))
         .map_err(|error| QuicError::invalid(format!("QUIC TLS configuration failed: {error}")))?;
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(Arc::new(transport_config(options)?));
+    // Checked mode disables connection migration (spec 5.2.4): the
+    // server refuses peer address migration and advertises
+    // `disable_active_migration`; no preferred address is ever set,
+    // so clients are never steered to an unvetted address.
+    config.migration(migration_enabled);
+    config.transport_config(Arc::new(transport_config_with_migration(
+        options,
+        migration_enabled,
+    )?));
     Ok(Arc::new(config))
 }
 
@@ -602,6 +623,17 @@ pub fn client_config(
     options: &Options,
     address: &str,
 ) -> Result<(ClientConfig, String), QuicError> {
+    client_config_with_migration(options, address, true)
+}
+
+/// [`client_config`] with explicit migration control: checked
+/// engines pass `false` so a server preferred-address transport
+/// parameter can never redirect the client to an unvetted address.
+pub fn client_config_with_migration(
+    options: &Options,
+    address: &str,
+    migration_enabled: bool,
+) -> Result<(ClientConfig, String), QuicError> {
     let alpn = options.alpn_protocols()?;
     let mut roots = rustls::RootCertStore::empty();
     match options.ca.as_deref() {
@@ -633,7 +665,10 @@ pub fn client_config(
     let crypto = QuicClientConfig::try_from(tls)
         .map_err(|error| QuicError::invalid(format!("QUIC TLS configuration failed: {error}")))?;
     let mut config = ClientConfig::new(Arc::new(crypto));
-    config.transport_config(Arc::new(transport_config(options)?));
+    config.transport_config(Arc::new(transport_config_with_migration(
+        options,
+        migration_enabled,
+    )?));
     Ok((config, options.server_name_for(address)))
 }
 

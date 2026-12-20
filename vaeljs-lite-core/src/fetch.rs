@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -29,8 +29,8 @@ use vaeljs_std::fetch::{
     FetchOptions, FetchQueuePermit, FetchResponse, MAX_ALLOWED_DOWNLOAD_BYTES,
     MAX_ALLOWED_REDIRECTS, MAX_ALLOWED_RESPONSE_BYTES, MAX_REQUEST_HEADER_BYTES, MAX_TIMEOUT,
     MAX_URL_BYTES, RedirectPolicy, Zeroizing, decode_worst_case_bytes,
-    download_sync_cancellable_with_budget, download_sync_cancellable_with_budget_and_deadline,
-    fetch_sync_cancellable_with_deadline, redact_url_str,
+    download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit,
+    fetch_sync_cancellable_with_deadline_and_authorizer, redact_url_str,
 };
 
 use crate::native::{
@@ -372,6 +372,22 @@ fn error_object<'js>(ctx: &Ctx<'js>, err: &FetchError) -> Result<Object<'js>> {
             .enumerable()
             .configurable(),
     )?;
+    if let FetchError::PermissionDenied { permission } = err {
+        obj.prop(
+            "name",
+            Property::from("PermissionDenied")
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        obj.prop(
+            "permission",
+            Property::from(permission.as_str())
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+    }
     if let FetchError::HttpStatus { status, .. } = err {
         obj.prop(
             "status",
@@ -2558,6 +2574,50 @@ fn host_is_plain_object<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
     Ok(proto.is_null() || proto == plain_proto)
 }
 
+/// H2: checked-mode authorization of guest TLS PEM paths (mirrors
+/// vaeljs-core): `fs:read` via the checked snapshot resolver, with
+/// the anchored resolved path installed back into the options.
+fn authorize_pem_slot_snapshot(
+    snap: &crate::perm_state::PermSnapshot,
+    slot: &mut Option<PathBuf>,
+) -> std::result::Result<(), vaeljs_module_policy::permissions::PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let Some(path) = slot.clone() else {
+        return Ok(());
+    };
+    let text = path.to_string_lossy().into_owned();
+    let resolved = crate::perm_state::check_fs_host_snapshot_checked(
+        snap,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &text,
+        false,
+        "vael:fetch",
+        "fetch",
+    )?;
+    *slot = Some(resolved);
+    Ok(())
+}
+
+fn authorize_fetch_pems_snapshot(
+    snap: &crate::perm_state::PermSnapshot,
+    opts: &mut FetchOptions,
+) -> std::result::Result<(), vaeljs_module_policy::permissions::PermissionDenied> {
+    authorize_pem_slot_snapshot(snap, &mut opts.tls_ca_pem_path)?;
+    authorize_pem_slot_snapshot(snap, &mut opts.tls_client_cert_pem_path)?;
+    authorize_pem_slot_snapshot(snap, &mut opts.tls_client_key_pem_path)
+}
+
+fn authorize_download_pems_snapshot(
+    snap: &crate::perm_state::PermSnapshot,
+    opts: &mut DownloadOptions,
+) -> std::result::Result<(), vaeljs_module_policy::permissions::PermissionDenied> {
+    authorize_pem_slot_snapshot(snap, &mut opts.tls_ca_pem_path)?;
+    authorize_pem_slot_snapshot(snap, &mut opts.tls_client_cert_pem_path)?;
+    authorize_pem_slot_snapshot(snap, &mut opts.tls_client_key_pem_path)
+}
+
 fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     // Deadline anchor at the VERY TOP, before URL/option parsing, so
     // request preparation time counts against `timeoutMs`.
@@ -2575,10 +2635,20 @@ fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
     };
     let built = build_fetch_options(&ctx, args.0.get(1), &mut request_hold);
     let _request_hold = &request_hold;
-    let (opts, signal) = match built? {
+    let (mut opts, signal) = match built? {
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
+    let snap = crate::perm_state::snapshot(&ctx);
+    if let Err(denied) = authorize_fetch_pems_snapshot(&snap, &mut opts) {
+        return error_object(
+            &ctx,
+            &FetchError::PermissionDenied {
+                permission: denied.verb.name().to_owned(),
+            },
+        );
+    }
+    let authorizer = crate::perm_state::fetch_authorizer_from_snapshot(&snap, "vael:fetch");
     if signal.has_signal {
         return Err(Exception::throw_type(
             &ctx,
@@ -2598,12 +2668,13 @@ fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
     let invocation_deadline = invoked_at
         .checked_add(opts.timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-    let response = match fetch_sync_cancellable_with_deadline(
+    let response = match fetch_sync_cancellable_with_deadline_and_authorizer(
         &url,
         &opts,
         None,
         budget.as_ref(),
         Some(invocation_deadline),
+        authorizer,
     ) {
         Ok(resp) => resp,
         Err(e) => return error_object(&ctx, &e),
@@ -2624,17 +2695,27 @@ fn host_fetch_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         Err(e) => return error_object(&ctx, &e),
     };
     let built = build_fetch_options(&ctx, args.0.get(1), &mut request_hold);
-    let (opts, signal) = match built? {
+    let (mut opts, signal) = match built? {
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
+    let snap = crate::perm_state::snapshot(&ctx);
+    if let Err(denied) = authorize_fetch_pems_snapshot(&snap, &mut opts) {
+        return error_object(
+            &ctx,
+            &FetchError::PermissionDenied {
+                permission: denied.verb.name().to_owned(),
+            },
+        );
+    }
+    let authorizer = crate::perm_state::fetch_authorizer_from_snapshot(&snap, "vael:fetch");
     if signal.aborted {
         return aborted_object(&ctx, signal.reason);
     }
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (url, opts);
+        let _ = (url, opts, authorizer);
         return error_object(
             &ctx,
             &FetchError::Io {
@@ -2755,12 +2836,13 @@ fn host_fetch_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
                     );
                     return;
                 }
-                let res = fetch_sync_cancellable_with_deadline(
+                let res = fetch_sync_cancellable_with_deadline_and_authorizer(
                     &url,
                     &opts,
                     Some(&cancel_worker),
                     Some(&budget),
                     Some(deadline_for_run),
+                    authorizer,
                 );
                 completions_for_run.push_resolve(
                     op_id,
@@ -2967,6 +3049,44 @@ fn host_download_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obje
             Ok(tuple) => tuple,
             Err(e) => return error_object(&ctx, &e),
         };
+    let snap = crate::perm_state::snapshot(&ctx);
+    if let Err(denied) = authorize_download_pems_snapshot(&snap, &mut opts) {
+        return error_object(
+            &ctx,
+            &FetchError::PermissionDenied {
+                permission: denied.verb.name().to_owned(),
+            },
+        );
+    }
+    // Checked path: `fs:write` (+ `fs:remove` when overwriting) on
+    // the anchored destination before any staging file or network
+    // I/O; only the resolved path is used. Windows checked mode
+    // fails closed inside the resolver (M2).
+    let dest = match crate::perm_state::check_download_dest_snapshot(
+        &snap,
+        &dest_path,
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    ) {
+        Ok(path) => path,
+        Err(denied) => {
+            return error_object(
+                &ctx,
+                &FetchError::PermissionDenied {
+                    permission: denied.verb.name().to_owned(),
+                },
+            );
+        }
+    };
+    let authorizer = crate::perm_state::fetch_authorizer_from_snapshot(&snap, "vael:fetch");
+    let precommit = crate::perm_state::download_precommit_from_snapshot(
+        &snap,
+        dest_path.clone(),
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    );
     if let Err(err) = shrink_download_timeout_for_prep(&mut opts, invoked_at, &url) {
         return error_object(&ctx, &err);
     }
@@ -3003,22 +3123,28 @@ fn host_download_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obje
             }
             Ok(())
         };
-        download_sync_cancellable_with_budget(
+        download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
             &url,
-            Path::new(&dest_path),
+            &dest,
             &opts,
             Some(&cancel),
             byte_budget.as_ref(),
             Some(&mut cb),
+            None,
+            authorizer,
+            precommit,
         )
     } else {
-        download_sync_cancellable_with_budget(
+        download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
             &url,
-            Path::new(&dest_path),
+            &dest,
             &opts,
             None,
             byte_budget.as_ref(),
             None,
+            None,
+            authorizer,
+            precommit,
         )
     };
 
@@ -3046,11 +3172,45 @@ fn host_download_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
         Err(e) => return error_object(&ctx, &e),
     };
     let dest_path = read_strict_string_type(&ctx, &args.0[1], "destPath must be a string")?;
-    let (opts, on_progress, signal) = match build_download_options(&ctx, args.0.get(2), &mut hold)?
-    {
-        Ok(tuple) => tuple,
-        Err(e) => return error_object(&ctx, &e),
+    let (mut opts, on_progress, signal) =
+        match build_download_options(&ctx, args.0.get(2), &mut hold)? {
+            Ok(tuple) => tuple,
+            Err(e) => return error_object(&ctx, &e),
+        };
+    let snap = crate::perm_state::snapshot(&ctx);
+    if let Err(denied) = authorize_download_pems_snapshot(&snap, &mut opts) {
+        return error_object(
+            &ctx,
+            &FetchError::PermissionDenied {
+                permission: denied.verb.name().to_owned(),
+            },
+        );
+    }
+    let dest = match crate::perm_state::check_download_dest_snapshot(
+        &snap,
+        &dest_path,
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    ) {
+        Ok(path) => path,
+        Err(denied) => {
+            return error_object(
+                &ctx,
+                &FetchError::PermissionDenied {
+                    permission: denied.verb.name().to_owned(),
+                },
+            );
+        }
     };
+    let authorizer = crate::perm_state::fetch_authorizer_from_snapshot(&snap, "vael:fetch");
+    let precommit = crate::perm_state::download_precommit_from_snapshot(
+        &snap,
+        dest_path.clone(),
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    );
     // Absolute deadline anchored at JS invocation (before option
     // parsing returned and before queueing for a worker), mirroring
     // `host_fetch_start`: it is passed INTO the async download
@@ -3066,7 +3226,15 @@ fn host_download_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (url, dest_path, opts, on_progress, invocation_deadline);
+        let _ = (
+            url,
+            dest,
+            opts,
+            on_progress,
+            invocation_deadline,
+            authorizer,
+            precommit,
+        );
         return error_object(
             &ctx,
             &FetchError::Io {
@@ -3284,24 +3452,28 @@ fn host_download_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
                                 }
                             }
                         };
-                    download_sync_cancellable_with_budget_and_deadline(
+                    download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
                         &url,
-                        Path::new(&dest_path),
+                        &dest,
                         &opts,
                         Some(&cancel_worker),
                         Some(&byte_budget),
                         Some(&mut cb),
                         Some(deadline_for_run),
+                        authorizer,
+                        precommit,
                     )
                 } else {
-                    download_sync_cancellable_with_budget_and_deadline(
+                    download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
                         &url,
-                        Path::new(&dest_path),
+                        &dest,
                         &opts,
                         Some(&cancel_worker),
                         Some(&byte_budget),
                         None,
                         Some(deadline_for_run),
+                        authorizer,
+                        precommit,
                     )
                 };
 

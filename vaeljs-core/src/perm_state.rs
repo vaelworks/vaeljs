@@ -11,6 +11,8 @@
 //! cached flag short-circuits every check here with no event construction,
 //! so default-open runtimes pay no permission dispatch cost.
 
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,13 +38,20 @@ use vaeljs_module_policy::permissions::{
     all(feature = "vael-otel", not(target_arch = "wasm32"))
 ))]
 use vaeljs_module_policy::permissions::{EnvPurpose, EnvStore, EnvVerb};
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+use vaeljs_module_policy::permissions::{NetVerb, Transport};
 #[cfg(any(feature = "vael-env", feature = "node-compat"))]
 use vaeljs_module_policy::permissions::{PermissionDomain, PermissionError, PermissionState};
 
 /// Per-isolate permission state installed in `OpState` at assembly time.
 pub(crate) struct PermissionRuntimeState {
     pub(crate) engine: Arc<PermissionEngine>,
-    pub(crate) startup_cwd: PathBuf,
+    /// Anchored startup cwd. `None` on the sealed fast path: no
+    /// owned allocation (and no `canonicalize` syscall) is made when
+    /// every permission check short-circuits. Callers that genuinely
+    /// need a cwd value on the fast path use
+    /// [`Self::startup_cwd_owned`].
+    pub(crate) startup_cwd: Option<PathBuf>,
     unrestricted_fast_path: bool,
 }
 
@@ -51,8 +60,27 @@ impl PermissionRuntimeState {
         let unrestricted_fast_path = engine.is_unrestricted_fast_path();
         Self {
             engine,
-            startup_cwd: startup_cwd(),
+            startup_cwd: if unrestricted_fast_path {
+                None
+            } else {
+                Some(startup_cwd())
+            },
             unrestricted_fast_path,
+        }
+    }
+
+    /// The anchored startup cwd as a path slice; empty on the fast
+    /// path (where checked-mode callers never reach a cwd use).
+    pub(crate) fn startup_cwd_path(&self) -> &Path {
+        self.startup_cwd.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// An owned startup cwd, computing the fallback only when the
+    /// fast path deferred it (one-time wiring such as the fs backend).
+    pub(crate) fn startup_cwd_owned(&self) -> PathBuf {
+        match &self.startup_cwd {
+            Some(cwd) => cwd.clone(),
+            None => startup_cwd(),
         }
     }
 
@@ -168,6 +196,21 @@ fn fs_denied(verb: FsVerb, operation: &str) -> PermissionDenied {
     }
 }
 
+/// True for a symlink (Unix) or any reparse point (Windows
+/// `FILE_ATTRIBUTE_REPARSE_POINT`, which also covers symlinks and
+/// junctions that `is_symlink()` alone misses).
+fn metadata_is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Resolves a guest host path into an anchored absolute `PathBuf` for
 /// checked mode: rejects NUL bytes and any `..` component, anchors
 /// relative paths against the canonical `base` (the startup cwd), and
@@ -182,6 +225,13 @@ pub(crate) fn resolve_checked_host_path(
     follow_leaf_allowed: bool,
     operation: &str,
 ) -> Result<PathBuf, PermissionDenied> {
+    // Windows checked mode fails closed until Phase 6 handle-relative
+    // opens land (matching `vaeljs-std::fs::checked`): a path-based
+    // check here followed by an unchecked open would race reparse
+    // swaps, so refuse every checked host path on Windows.
+    if cfg!(windows) {
+        return Err(fs_denied(verb, operation));
+    }
     if raw_path.contains('\0') {
         return Err(fs_denied(verb, operation));
     }
@@ -215,7 +265,7 @@ pub(crate) fn resolve_checked_host_path(
             break;
         }
         match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if metadata_is_link_or_reparse(&meta) => {
                 return Err(fs_denied(verb, operation));
             }
             Ok(_) => {}
@@ -387,6 +437,882 @@ fn check_fs_resolved(
         },
     );
     engine.evaluate(&event)
+}
+
+// ---------------------------------------------------------------------------
+// Network permission checks (`net` domain)
+//
+// Every network effect is checked in Rust at the boundary that performs
+// it, before DNS, before `connect()`, before `bind()`, and before an
+// accepted peer is admitted to JS. Callers gate on the sealed
+// `allow_all` fast path (`PermissionRuntimeState::is_unrestricted_fast_path`)
+// and skip these helpers entirely there; the SSRF guard in
+// `vaeljs-std::fetch` stays in force regardless.
+//
+// Phase contract (see the policy matcher): a `Request`-phase connect
+// check may name a hostname with no resolved IP; a `Resolved`/`Use`
+// check must carry the concrete pinned IP and a nonzero port. The
+// resolved-IP check therefore runs twice for special-use addresses
+// (loopback/private/link-local/...): once with the logical hostname
+// (so `host:` name grants and CIDR denies both apply) and once with
+// the bare IP (so a name grant alone cannot reach a special-use
+// address without an explicit IP/CIDR/unscoped grant, per spec 5.2.3).
+// ---------------------------------------------------------------------------
+
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+fn event_at(
+    origin: &str,
+    operation: &str,
+    phase: Phase,
+    detail: PermissionDetail,
+) -> PermissionEvent {
+    PermissionEvent {
+        id: 0,
+        step: 0,
+        runtime_id: 0,
+        origin: origin.to_owned(),
+        operation: operation.to_owned(),
+        mode: Mode::Sync,
+        phase,
+        detail,
+    }
+}
+
+/// A cloned network-permission snapshot for checks that run off the
+/// isolate thread (accept loops, dial workers): the tree-shared engine
+/// plus the sealed fast-path flag captured at listener/dial creation.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[derive(Clone)]
+pub(crate) struct NetPermSnapshot {
+    /// Tree-shared permission engine.
+    pub(crate) engine: Arc<PermissionEngine>,
+    /// Anchored startup cwd for selector queries. `None` on the
+    /// sealed fast path — never cloned or computed there.
+    pub(crate) cwd: Option<PathBuf>,
+    /// Sealed unrestricted fast path: every check is skipped.
+    pub(crate) fast_path: bool,
+}
+
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+impl NetPermSnapshot {
+    /// Captures the snapshot from an `OpState`, falling back to the
+    /// closed `deny_all` engine when no permission state is installed
+    /// (missing state fails closed, never unrestricted).
+    pub(crate) fn from_state(state: &OpState) -> Self {
+        match state.try_borrow::<PermissionRuntimeState>() {
+            Some(perm) if perm.is_unrestricted_fast_path() => Self {
+                engine: Arc::clone(&perm.engine),
+                cwd: None,
+                fast_path: true,
+            },
+            Some(perm) => Self {
+                engine: Arc::clone(&perm.engine),
+                cwd: perm.startup_cwd.clone(),
+                fast_path: false,
+            },
+            None => Self {
+                engine: fallback_engine(),
+                cwd: Some(startup_cwd()),
+                fast_path: false,
+            },
+        }
+    }
+
+    /// The snapshot cwd as a path slice; empty on the fast path.
+    pub(crate) fn cwd_path(&self) -> &Path {
+        self.cwd.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+}
+
+/// Whether `ip` is a special-use address (loopback, private, link-local,
+/// unspecified, multicast, documentation, benchmarking, CGNAT, or
+/// otherwise non-public) that a DNS name grant alone must not reach.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn ip_requires_explicit_grant(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..=19).contains(&b))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_requires_explicit_grant(IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return ip_requires_explicit_grant(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            // IPv4-translated ::ffff:0:0:0/96 (before the mapped
+            // shortcut below would otherwise return the embedded
+            // address's own classification).
+            (segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0xffff
+                && segs[6] == 0)
+                || v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || segs[0] == 0x0064
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 0100::/64 discard-only
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // 2001:2::/48 benchmarking
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
+        }
+    }
+}
+
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn net_event(
+    verb: NetVerb,
+    transport: Transport,
+    host: Option<&str>,
+    port: Option<u16>,
+    ip: Option<IpAddr>,
+    peer_port: Option<u16>,
+    ipc_path: Option<String>,
+    scheme: Option<&str>,
+    method: Option<&str>,
+    rrtype: Option<&str>,
+    hop: u32,
+    attempt: u32,
+    phase: Phase,
+    origin: &str,
+    operation: &str,
+) -> PermissionEvent {
+    event_at(
+        origin,
+        operation,
+        phase,
+        PermissionDetail::Net {
+            verb,
+            transport,
+            host: host.map(ToOwned::to_owned),
+            port,
+            ip,
+            peer_port,
+            ipc_path,
+            scheme: scheme.map(ToOwned::to_owned),
+            method: method.map(ToOwned::to_owned),
+            rrtype: rrtype.map(str::to_ascii_uppercase),
+            hop,
+            attempt,
+        },
+    )
+}
+
+/// Checks a DNS question (`net:dns` on the normalized name). Used for
+/// explicit `node:dns` operations and for the implicit resolution a
+/// dial performs before connecting. Literal-IP dials skip this check.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn check_net_dns(
+    engine: &PermissionEngine,
+    name: &str,
+    rrtype: Option<&str>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = net_event(
+        NetVerb::Dns,
+        Transport::Dns,
+        Some(name),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        rrtype,
+        0,
+        0,
+        Phase::Request,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// Checks one resolved DNS answer IP (`net:dns` with a concrete
+/// IP): explicit IP/CIDR denies on the `dns` verb apply to returned
+/// A/AAAA records even when the name itself is granted (M5).
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn check_net_dns_resolved(
+    engine: &PermissionEngine,
+    name: &str,
+    ip: IpAddr,
+    rrtype: Option<&str>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = net_event(
+        NetVerb::Dns,
+        Transport::Dns,
+        Some(name),
+        None,
+        Some(ip),
+        None,
+        None,
+        None,
+        None,
+        rrtype,
+        0,
+        0,
+        Phase::Resolved,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// Checks one logical connect endpoint (`net:connect`) at request
+/// phase: `host` is the logical hostname or literal IP as dialed and
+/// `ip` is `None` until resolution pins a concrete address.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub(crate) fn check_net_connect(
+    engine: &PermissionEngine,
+    transport: Transport,
+    host: Option<&str>,
+    port: Option<u16>,
+    ip: Option<IpAddr>,
+    scheme: Option<&str>,
+    method: Option<&str>,
+    hop: u32,
+    attempt: u32,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let phase = if ip.is_some() {
+        Phase::Resolved
+    } else {
+        Phase::Request
+    };
+    let event = net_event(
+        NetVerb::Connect,
+        transport,
+        host,
+        port,
+        ip,
+        None,
+        None,
+        scheme,
+        method,
+        None,
+        hop,
+        attempt,
+        phase,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// Checks a resolved concrete IP before `connect()` (DNS-rebinding
+/// guard): the logical hostname check (name grants + IP/CIDR denies)
+/// plus, for special-use addresses, a bare-IP check so a name grant
+/// alone never reaches loopback/private space.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub(crate) fn check_net_connect_resolved(
+    engine: &PermissionEngine,
+    transport: Transport,
+    host: Option<&str>,
+    port: u16,
+    ip: IpAddr,
+    scheme: Option<&str>,
+    method: Option<&str>,
+    hop: u32,
+    attempt: u32,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    check_net_connect(
+        engine,
+        transport,
+        host,
+        Some(port),
+        Some(ip),
+        scheme,
+        method,
+        hop,
+        attempt,
+        origin,
+        operation,
+    )?;
+    if ip_requires_explicit_grant(ip) {
+        check_net_connect(
+            engine,
+            transport,
+            None,
+            Some(port),
+            Some(ip),
+            scheme,
+            method,
+            hop,
+            attempt,
+            origin,
+            operation,
+        )?;
+    }
+    Ok(())
+}
+
+/// Checks a bind/listen endpoint (`net:listen`) before binding. Port
+/// `0` (ephemeral) is allowed at request phase only with an explicit
+/// ephemeral listen grant; see [`check_net_listen_assigned_denied`].
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn check_net_listen(
+    engine: &PermissionEngine,
+    transport: Transport,
+    host: Option<&str>,
+    port: Option<u16>,
+    ip: Option<IpAddr>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = net_event(
+        NetVerb::Listen,
+        transport,
+        host,
+        port,
+        ip,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        Phase::Request,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// After binding an ephemeral (port `0`) listener, refuses to publish
+/// or accept on the assigned port when an exact deny covers it.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn check_net_listen_assigned_denied(
+    engine: &PermissionEngine,
+    base: &Path,
+    host: &str,
+    port: u16,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    check_net_listen_assigned_denied_for_host(
+        engine,
+        base,
+        host,
+        port,
+        origin,
+        operation,
+        Transport::Tcp,
+        None,
+    )
+}
+
+/// [`check_net_listen_assigned_denied`] additionally checking the
+/// original requested bind hostname when it differs from the
+/// assigned local IP, failing closed on any `query` error, and
+/// running hook evaluation (a concrete `net:listen` event) when the
+/// query state is `Conditional`.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_net_listen_assigned_denied_for_host(
+    engine: &PermissionEngine,
+    base: &Path,
+    host: &str,
+    port: u16,
+    origin: &str,
+    operation: &str,
+    transport: Transport,
+    requested_host: Option<&str>,
+) -> Result<(), PermissionDenied> {
+    use vaeljs_module_policy::permissions::PermissionState;
+    let denied = || PermissionDenied {
+        verb: Verb::Net(NetVerb::Listen),
+        by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+        operation: operation.to_owned(),
+    };
+    let mut candidates: Vec<&str> = vec![host];
+    if let Some(requested) = requested_host
+        && !requested.is_empty()
+        && requested != host
+    {
+        candidates.push(requested);
+    }
+    for candidate in candidates {
+        let selector = if candidate.contains(':') && !candidate.starts_with('[') {
+            format!("host:[{candidate}]:{port}")
+        } else {
+            format!("host:{candidate}:{port}")
+        };
+        match engine.query(
+            vaeljs_module_policy::permissions::PermissionDomain::Net,
+            Some(Verb::Net(NetVerb::Listen)),
+            Some(&selector),
+            base,
+        ) {
+            Ok(PermissionState::Denied) => return Err(denied()),
+            Ok(PermissionState::Granted) => {}
+            Ok(PermissionState::Conditional) => {
+                let ip = candidate.parse::<IpAddr>().ok();
+                check_net_listen(
+                    engine,
+                    transport,
+                    Some(candidate),
+                    Some(port),
+                    ip,
+                    origin,
+                    operation,
+                )?;
+            }
+            // Fail closed: a query error must never read as granted.
+            Err(_) => return Err(denied()),
+        }
+    }
+    Ok(())
+}
+
+/// Checks admission of one accepted peer (`net:accept`) with the local
+/// endpoint and the remote peer address. Denied peers are closed by
+/// the caller before any byte reaches JS.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_net_accept(
+    engine: &PermissionEngine,
+    transport: Transport,
+    local_host: Option<&str>,
+    local_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = net_event(
+        NetVerb::Accept,
+        transport,
+        local_host,
+        Some(local_port),
+        Some(peer_ip),
+        Some(peer_port),
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        Phase::Use,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// Checks one datagram endpoint (`net:send` / `net:receive`).
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_net_datagram(
+    engine: &PermissionEngine,
+    verb: NetVerb,
+    host: Option<&str>,
+    port: Option<u16>,
+    ip: Option<IpAddr>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let phase = if ip.is_some() {
+        Phase::Resolved
+    } else {
+        Phase::Request
+    };
+    let event = net_event(
+        verb,
+        Transport::Udp,
+        host,
+        port,
+        ip,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        phase,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// Canonicalizes a guest IPC path to the absolute form the policy
+/// matcher expects: relative paths anchor at the startup cwd,
+/// `..` components and symlink/reparse ancestors are rejected
+/// outright, and Windows named pipes are normalized
+/// case-insensitively to `\\.\pipe\...`.
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn canonical_ipc_path(base: &Path, raw: &str) -> Result<String, PermissionDenied> {
+    let ipc_denied = || PermissionDenied {
+        verb: Verb::Net(NetVerb::Ipc),
+        by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+        operation: "ipc".to_owned(),
+    };
+    if raw.contains('\0') {
+        return Err(ipc_denied());
+    }
+    // Windows named pipes, case-insensitive prefix normalization:
+    // `\\.\PIPE\x`, `//./pipe/x` etc. canonicalize to `\\.\pipe\x`
+    // so the matcher parses them as Windows pipes, not Unix paths.
+    let lower = raw.to_ascii_lowercase();
+    let pipe_rest = if lower.starts_with(r"\\.\pipe\") {
+        Some(&raw[r"\\.\pipe\".len()..])
+    } else if lower.starts_with("//./pipe/") {
+        Some(&raw["//./pipe/".len()..])
+    } else {
+        None
+    };
+    if let Some(rest) = pipe_rest {
+        if rest.is_empty()
+            || rest
+                .split(['\\', '/'])
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(ipc_denied());
+        }
+        return Ok(format!(r"\\.\pipe\{rest}"));
+    }
+    let raw_path = Path::new(raw);
+    // Reject traversal outright — never fold `..` lexically across a
+    // component the policy never saw.
+    if raw_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ipc_denied());
+    }
+    let absolute = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base.join(raw_path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        if !matches!(component, Component::CurDir) {
+            normalized.push(component.as_os_str());
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized = absolute;
+    }
+    // Reject symlink/reparse ancestors (and leaf) that exist.
+    {
+        let mut current = PathBuf::new();
+        for component in normalized.components() {
+            current.push(component.as_os_str());
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if metadata_is_link_or_reparse(&meta) => {
+                    return Err(ipc_denied());
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    if cfg!(windows) {
+        Ok(normalized.to_string_lossy().replace('\\', "/"))
+    } else {
+        Ok(normalized.to_string_lossy().into_owned())
+    }
+}
+
+/// Checks one local IPC endpoint (`net:ipc`) before connecting to or
+/// binding a Unix-domain socket / named pipe. `ipc_path` must already
+/// be canonical (see [`canonical_ipc_path`]).
+#[cfg(any(feature = "node-compat", feature = "vael-fetch", feature = "vael-http"))]
+#[allow(dead_code)]
+pub(crate) fn check_net_ipc(
+    engine: &PermissionEngine,
+    ipc_path: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = net_event(
+        NetVerb::Ipc,
+        Transport::Unix,
+        None,
+        None,
+        None,
+        None,
+        Some(ipc_path.to_owned()),
+        None,
+        None,
+        None,
+        0,
+        0,
+        Phase::Request,
+        origin,
+        operation,
+    );
+    engine.evaluate(&event)
+}
+
+/// [`vaeljs_std::fetch::FetchNetAuthorizer`] backed by one runtime's
+/// permission engine. Installed on fetch/download options whenever
+/// the runtime is not on the sealed fast path. Denials return the
+/// canonical `domain:verb` name only — never target values.
+#[cfg(feature = "vael-fetch")]
+pub(crate) struct EngineFetchAuthorizer {
+    engine: Arc<PermissionEngine>,
+    origin: &'static str,
+}
+
+#[cfg(feature = "vael-fetch")]
+impl vaeljs_std::fetch::FetchNetAuthorizer for EngineFetchAuthorizer {
+    fn authorize_dns(&self, host: &str, rrtype: Option<&str>) -> Result<(), String> {
+        check_net_dns(&self.engine, host, rrtype, self.origin, "fetch")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<IpAddr>,
+        scheme: Option<&str>,
+        method: Option<&str>,
+        hop: u32,
+    ) -> Result<(), String> {
+        let transport = if scheme == Some("https") {
+            Transport::Tls
+        } else {
+            Transport::Tcp
+        };
+        let result = match ip {
+            Some(ip) => check_net_connect_resolved(
+                &self.engine,
+                transport,
+                host,
+                port,
+                ip,
+                scheme,
+                method,
+                hop,
+                0,
+                self.origin,
+                "fetch",
+            ),
+            None => check_net_connect(
+                &self.engine,
+                transport,
+                host,
+                Some(port),
+                None,
+                scheme,
+                method,
+                hop,
+                0,
+                self.origin,
+                "fetch",
+            ),
+        };
+        result.map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+/// Builds the fetch authorizer for one `{vael,web}:fetch` origin from
+/// an `OpState`: `None` on the sealed fast path, otherwise an
+/// engine-backed authorizer (the closed fallback engine when no
+/// permission state is installed).
+#[cfg(feature = "vael-fetch")]
+pub(crate) fn fetch_authorizer_from_state(
+    state: &OpState,
+    origin: &'static str,
+) -> Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => Some(Arc::new(EngineFetchAuthorizer {
+            engine: Arc::clone(&perm.engine),
+            origin,
+        })),
+        None => Some(Arc::new(EngineFetchAuthorizer {
+            engine: fallback_engine(),
+            origin,
+        })),
+    }
+}
+
+/// Resolves and policy-checks a `vael:fetch` download destination
+/// (`fs:write` on the checked path, or the raw path on the fast
+/// path). The returned anchored path is what the download staging
+/// code must use — never the raw guest string.
+#[cfg(feature = "vael-fetch")]
+pub(crate) fn check_download_dest(
+    state: &OpState,
+    raw: &str,
+    origin: &str,
+    operation: &str,
+    overwrite: bool,
+) -> Result<PathBuf, PermissionDenied> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(PathBuf::from(raw)),
+        Some(perm) => {
+            let resolved = check_fs_host_checked(
+                &perm.engine,
+                perm.startup_cwd_path(),
+                FsVerb::Write,
+                raw,
+                false,
+                origin,
+                operation,
+            )?;
+            // Replacing an existing file also requires `fs:remove`.
+            if overwrite || resolved.exists() {
+                check_fs_host_checked(
+                    &perm.engine,
+                    perm.startup_cwd_path(),
+                    FsVerb::Remove,
+                    raw,
+                    false,
+                    origin,
+                    operation,
+                )?;
+            }
+            Ok(resolved)
+        }
+        None => {
+            let cwd = startup_cwd();
+            let resolved = check_fs_host_checked(
+                &fallback_engine(),
+                &cwd,
+                FsVerb::Write,
+                raw,
+                false,
+                origin,
+                operation,
+            )?;
+            if overwrite || resolved.exists() {
+                check_fs_host_checked(
+                    &fallback_engine(),
+                    &cwd,
+                    FsVerb::Remove,
+                    raw,
+                    false,
+                    origin,
+                    operation,
+                )?;
+            }
+            Ok(resolved)
+        }
+    }
+}
+
+/// Builds the download pre-commit re-check (spec §2/M2): re-runs the
+/// `fs:write` (and, when overwriting or the destination now exists,
+/// `fs:remove`) policy check against the live engine right before
+/// the atomic commit, so a `revokeSync` during streaming rejects
+/// before rename. `None` on the sealed fast path.
+#[cfg(feature = "vael-fetch")]
+pub(crate) fn download_precommit_from_state(
+    state: &OpState,
+    raw: String,
+    origin: &'static str,
+    operation: &'static str,
+    overwrite: bool,
+) -> Option<vaeljs_std::fetch::FetchPreCommitCheck> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => {
+            let engine = Arc::clone(&perm.engine);
+            let cwd = perm.startup_cwd_path().to_path_buf();
+            Some(Arc::new(move || {
+                let resolved = check_fs_host_checked(
+                    &engine,
+                    &cwd,
+                    FsVerb::Write,
+                    &raw,
+                    false,
+                    origin,
+                    operation,
+                )
+                .map_err(|denied| denied.verb.name().to_owned())?;
+                if overwrite || resolved.exists() {
+                    check_fs_host_checked(
+                        &engine,
+                        &cwd,
+                        FsVerb::Remove,
+                        &raw,
+                        false,
+                        origin,
+                        operation,
+                    )
+                    .map_err(|denied| denied.verb.name().to_owned())?;
+                }
+                Ok(())
+            }))
+        }
+        None => {
+            let cwd = startup_cwd();
+            Some(Arc::new(move || {
+                let resolved = check_fs_host_checked(
+                    &fallback_engine(),
+                    &cwd,
+                    FsVerb::Write,
+                    &raw,
+                    false,
+                    origin,
+                    operation,
+                )
+                .map_err(|denied| denied.verb.name().to_owned())?;
+                if overwrite || resolved.exists() {
+                    check_fs_host_checked(
+                        &fallback_engine(),
+                        &cwd,
+                        FsVerb::Remove,
+                        &raw,
+                        false,
+                        origin,
+                        operation,
+                    )
+                    .map_err(|denied| denied.verb.name().to_owned())?;
+                }
+                Ok(())
+            }))
+        }
+    }
 }
 
 #[cfg(test)]

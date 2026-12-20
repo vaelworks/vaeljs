@@ -625,11 +625,20 @@ throwsCode(() => createdDb.saveSync(), "VAEL_PERMISSION_DENIED", "keepass saveSy
 assert(createdDb.toBytesSync({ password: "pw" }).length > 0, "keepass in-memory toBytesSync remains allowed");
 assert(!nfs.existsSync(ROOT + "/out/saved.kdbx"), "denied keepass saveAsSync created no file");
 
-// --- vael:http static files fail closed (when the module is compiled in) --
+// --- vael:http static files go through checked fs (Phase 4A) -----------
 let httpMod = null;
 try { httpMod = Vael.getBuiltInModule("vael:http"); } catch { httpMod = null; }
 if (httpMod && typeof httpMod.createRouter === "function") {
-  throwsCode(() => httpMod.createRouter().static("/assets", ROOT + "/in"), "VAEL_PERMISSION_DENIED", "http static open denied");
+  if (CHECKED_FS_OK) {
+    // Granted tree: registration succeeds and serves checked files.
+    const staticRouter = httpMod.createRouter().static("/assets", ROOT + "/in");
+    const staticRes = await staticRouter.fetch("/assets/a.txt");
+    assert(staticRes.status === 200, "http static granted tree served, got " + staticRes.status);
+  } else {
+    throwsCode(() => httpMod.createRouter().static("/assets", ROOT + "/in"), "VAEL_PERMISSION_DENIED", "http static windows fail-closed");
+  }
+  // Ungranted tree: registration denied in checked mode.
+  throwsCode(() => httpMod.createRouter().static("/assets", ROOT + "/secret"), "VAEL_PERMISSION_DENIED", "http static open denied");
 }
 
 // --- vael:db/migrate host-file loading fails closed (when compiled in) ----

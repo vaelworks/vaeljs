@@ -579,7 +579,7 @@ fn op_vael_env_to_object<'s, 'i>(
                 Some(perm) if perm.is_unrestricted_fast_path() => None,
                 Some(perm) => Some((
                     std::sync::Arc::clone(&perm.engine),
-                    perm.startup_cwd.clone(),
+                    perm.startup_cwd_owned(),
                 )),
             }
         };

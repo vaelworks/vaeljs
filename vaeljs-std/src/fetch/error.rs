@@ -48,6 +48,9 @@ pub enum FetchErrorCode {
     Busy,
     /// Per-isolate aggregate fetch byte budget is exhausted.
     Limit,
+    /// A runtime permission check (`Vael.permissions`) vetoed the
+    /// requested network or filesystem effect.
+    PermissionDenied,
 }
 
 impl FetchErrorCode {
@@ -72,6 +75,7 @@ impl FetchErrorCode {
             Self::InvalidJson => "VAEL_FETCH_INVALID_JSON",
             Self::Busy => "VAEL_FETCH_BUSY",
             Self::Limit => "VAEL_FETCH_LIMIT",
+            Self::PermissionDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 }
@@ -236,6 +240,14 @@ pub enum FetchError {
     /// The isolate's aggregate fetch byte budget is exhausted.
     #[error("fetch memory budget exceeded")]
     Limit,
+
+    /// A runtime permission check vetoed this effect.
+    #[error("Permission denied: {permission}")]
+    PermissionDenied {
+        /// Canonical denied permission, for example `"net:connect"` or
+        /// `"fs:write"`. Never carries target values.
+        permission: String,
+    },
 }
 
 impl FetchError {
@@ -263,6 +275,7 @@ impl FetchError {
             Self::InvalidJson { .. } => FetchErrorCode::InvalidJson,
             Self::Busy => FetchErrorCode::Busy,
             Self::Limit => FetchErrorCode::Limit,
+            Self::PermissionDenied { .. } => FetchErrorCode::PermissionDenied,
         }
     }
 
@@ -289,7 +302,8 @@ impl FetchError {
             | Self::InvalidUtf8
             | Self::InvalidJson { .. }
             | Self::Busy
-            | Self::Limit => None,
+            | Self::Limit
+            | Self::PermissionDenied { .. } => None,
         }
     }
 }

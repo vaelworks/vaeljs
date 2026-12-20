@@ -33,6 +33,25 @@ pub struct OpenedStaticFile {
     pub mime_type: &'static str,
     /// Optional last-modification timestamp from the opened file metadata.
     pub modified: Option<SystemTime>,
+    /// Whether the opened file is the directory's index file.
+    served_index: bool,
+}
+
+impl OpenedStaticFile {
+    /// Returns whether the opened file is the directory index file
+    /// (`index_file`) rather than the final path component itself.
+    ///
+    /// Callers authorizing the served path in checked mode must use
+    /// this to authorize the exact path that was opened: joining the
+    /// index file onto the candidate when `true`, and the candidate
+    /// itself when `false`. Re-deriving it from a fresh filesystem
+    /// probe after the blocking open would reintroduce a TOCTOU race
+    /// (the candidate may have been a file before the open and a
+    /// directory during it, or vice versa).
+    #[must_use]
+    pub fn served_index(&self) -> bool {
+        self.served_index
+    }
 }
 
 /// Anchored root directory for safe static file serving.
@@ -178,7 +197,7 @@ impl StaticRoot {
             let index = index_file.ok_or_else(not_found)?;
             let fd = open_entry(self.root_fd.as_fd(), index, false)?;
             let file = File::from(fd);
-            return finish_regular_file(file, index, max_bytes);
+            return finish_regular_file(file, index, max_bytes, true);
         }
 
         let last = components.len() - 1;
@@ -205,12 +224,12 @@ impl StaticRoot {
             let index = index_file.ok_or_else(not_found)?;
             let index_fd = open_entry(final_file.as_fd(), index, false)?;
             let index_file = File::from(index_fd);
-            return finish_regular_file(index_file, index, max_bytes);
+            return finish_regular_file(index_file, index, max_bytes, true);
         }
         if requires_dir || !final_meta.is_file() {
             return Err(not_found());
         }
-        finish_regular_file(final_file, final_name, max_bytes)
+        finish_regular_file(final_file, final_name, max_bytes, false)
     }
 
     #[cfg(windows)]
@@ -229,7 +248,7 @@ impl StaticRoot {
         if components.is_empty() {
             let index = index_file.ok_or_else(not_found)?;
             let file = open_child_file(&self.root_handle, index, allow_dotfiles)?;
-            return finish_regular_file(file, index, max_bytes);
+            return finish_regular_file(file, index, max_bytes, true);
         }
 
         let last = components.len() - 1;
@@ -246,12 +265,12 @@ impl StaticRoot {
                 if requires_dir {
                     return Err(not_found());
                 }
-                finish_regular_file(final_file, final_name, max_bytes)
+                finish_regular_file(final_file, final_name, max_bytes, false)
             }
             OpenedComponent::Directory(dir_file) => {
                 let index = index_file.ok_or_else(not_found)?;
                 let index_file_handle = open_child_file(&dir_file, index, allow_dotfiles)?;
-                finish_regular_file(index_file_handle, index, max_bytes)
+                finish_regular_file(index_file_handle, index, max_bytes, true)
             }
         }
     }
@@ -267,7 +286,7 @@ impl StaticRoot {
         if components.is_empty() {
             let index = index_file.ok_or_else(not_found)?;
             let file = open_portable(&self.root_path, index)?;
-            return finish_regular_file(file, index, max_bytes);
+            return finish_regular_file(file, index, max_bytes, true);
         }
 
         let mut current = self.root_path.clone();
@@ -295,12 +314,12 @@ impl StaticRoot {
         if opened_meta.is_dir() {
             let index = index_file.ok_or_else(not_found)?;
             let index_file = open_portable(&current.join(final_name), index)?;
-            return finish_regular_file(index_file, index, max_bytes);
+            return finish_regular_file(index_file, index, max_bytes, true);
         }
         if requires_dir || !opened_meta.is_file() {
             return Err(not_found());
         }
-        finish_regular_file(final_file, final_name, max_bytes)
+        finish_regular_file(final_file, final_name, max_bytes, false)
     }
 }
 
@@ -357,7 +376,12 @@ fn validate_component(component: &str, allow_dotfiles: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn finish_regular_file(file: File, name: &str, max_bytes: u64) -> io::Result<OpenedStaticFile> {
+fn finish_regular_file(
+    file: File,
+    name: &str,
+    max_bytes: u64,
+    served_index: bool,
+) -> io::Result<OpenedStaticFile> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(not_found());
@@ -374,6 +398,7 @@ fn finish_regular_file(file: File, name: &str, max_bytes: u64) -> io::Result<Ope
         size,
         mime_type: mime_type_for_path(Path::new(name)),
         modified: meta.modified().ok(),
+        served_index,
     })
 }
 

@@ -122,7 +122,7 @@ use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 use vaeljs_std::fetch::{
     DEFAULT_TIMEOUT, FetchBody, FetchBodyReader, FetchCancelToken, FetchError, FetchMemoryBudget,
     FetchOptions, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS,
-    RedirectPolicy, fetch_stream_open_with_budget,
+    RedirectPolicy, fetch_stream_open_with_budget_and_authorizer,
 };
 
 use crate::native::{freeze_native, make_coded_error, set_null_proto};
@@ -10410,6 +10410,7 @@ struct QueuedLiteFetchPayload {
     body: Option<Vec<u8>>,
     redirect: RedirectPolicy,
     _reservation: crate::reactor::ByteReservation,
+    authorizer: Option<Arc<dyn vaeljs_std::fetch::FetchNetAuthorizer>>,
 }
 
 #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
@@ -11329,6 +11330,13 @@ fn host_web_fetch_start<'js>(
         )?;
 
         let registered_hook_id = hook_guard.hook_id;
+        // Checked path: captured here so the worker's stream open
+        // authorizes DNS + connect even though this surface forces
+        // `allow_private_ips: true` for its SSRF guard.
+        let authorizer = crate::perm_state::fetch_authorizer_from_snapshot(
+            &crate::perm_state::snapshot(ctx),
+            "web:fetch",
+        );
         let entry = Arc::new(PendingLiteStart {
             op_id,
             cancel: cancel_token,
@@ -11340,6 +11348,7 @@ fn host_web_fetch_start<'js>(
                 body: fetch_body,
                 redirect: redirect_policy,
                 _reservation: req_reservation,
+                authorizer,
             })),
             aborted: AtomicBool::new(false),
         });
@@ -11403,6 +11412,7 @@ fn host_web_fetch_start<'js>(
                 body,
                 redirect,
                 _reservation,
+                authorizer,
             } = payload;
             let opts = FetchOptions {
                 method,
@@ -11421,12 +11431,13 @@ fn host_web_fetch_start<'js>(
                 completions: Arc::clone(&worker_completions),
                 cap_bytes: worker_wf.fetch_limit,
             });
-            let res = fetch_stream_open_with_budget(
+            let res = fetch_stream_open_with_budget_and_authorizer(
                 &url,
                 &opts,
                 deadline,
                 &worker_entry.cancel,
                 Some(memory_budget),
+                authorizer,
             );
             drop(opts);
             drop(_reservation);
@@ -11731,14 +11742,18 @@ fn host_web_fetch_start<'js>(
                     {
                         return;
                     }
-                    let msg = match err {
-                        FetchError::Cancelled => "Fetch request was aborted".to_owned(),
-                        other => other.to_string(),
+                    let (msg, code) = match err {
+                        FetchError::Cancelled => ("Fetch request was aborted".to_owned(), None),
+                        FetchError::PermissionDenied { permission } => (
+                            format!("Permission denied: {permission}"),
+                            Some("VAEL_PERMISSION_DENIED"),
+                        ),
+                        other => (other.to_string(), None),
                     };
                     worker_completions.push_resolve(
                         op_id,
                         Box::new(move |ctx| {
-                            let val = make_error_value(ctx, Some("TypeError"), None, &msg)?;
+                            let val = make_error_value(ctx, Some("TypeError"), code, &msg)?;
                             Ok(crate::reactor::JsOutcome::Reject(val))
                         }),
                     );

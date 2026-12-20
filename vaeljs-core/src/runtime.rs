@@ -3483,7 +3483,7 @@ impl Runtime {
                 std::sync::Arc::clone(&host_config.permissions),
             );
             let fs_permissions = permission_state.engine.clone();
-            let fs_cwd = permission_state.startup_cwd.clone();
+            let fs_cwd = permission_state.startup_cwd_owned();
             state.put(permission_state);
             crate::fs::configure_backend_permissions(&mut state, fs_permissions, fs_cwd);
         }

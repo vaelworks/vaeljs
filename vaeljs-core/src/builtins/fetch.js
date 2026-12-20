@@ -167,6 +167,15 @@ function createVaelFetch(deps) {
         if (outcome.name === "TypeError") {
             throw new makeTypeError(outcome.message);
         }
+        if (outcome.code === "VAEL_PERMISSION_DENIED") {
+            const err = new makeError(outcome.message);
+            defineOwn(err, "name", "PermissionDenied", false, true);
+            defineOwn(err, "code", outcome.code, true, false);
+            if (hasOwn(outcome, "permission") && outcome.permission !== undefined) {
+                defineOwn(err, "permission", outcome.permission, true, false);
+            }
+            throw err;
+        }
         throw new FetchError(outcome.code, outcome.message, outcome.status, outcome.url);
     }
 

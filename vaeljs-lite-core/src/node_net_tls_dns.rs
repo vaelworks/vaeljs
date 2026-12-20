@@ -66,6 +66,31 @@ const UNSUPPORTED: NetError = NetError("ERR_NOT_IMPLEMENTED", "Network option is
 const UNSUPPORTED_PLATFORM: NetError =
     NetError("ENOTSUP", "Unix sockets are not supported on this platform");
 const NOT_FOUND: NetError = NetError("ENOTFOUND", "Name or address family not found");
+/// Permission-denial error with a static message per verb (the
+/// `NetError` message field is `&'static str`).
+pub(crate) fn denied_net_error(
+    denied: &vaeljs_module_policy::permissions::PermissionDenied,
+) -> NetError {
+    use vaeljs_module_policy::permissions::{NetVerb, Verb};
+    match denied.verb {
+        Verb::Net(NetVerb::Dns) => NetError("ERR_ACCESS_DENIED", "Permission denied: net:dns"),
+        Verb::Net(NetVerb::Connect) => {
+            NetError("ERR_ACCESS_DENIED", "Permission denied: net:connect")
+        }
+        Verb::Net(NetVerb::Listen) => {
+            NetError("ERR_ACCESS_DENIED", "Permission denied: net:listen")
+        }
+        Verb::Net(NetVerb::Accept) => {
+            NetError("ERR_ACCESS_DENIED", "Permission denied: net:accept")
+        }
+        Verb::Net(NetVerb::Send) => NetError("ERR_ACCESS_DENIED", "Permission denied: net:send"),
+        Verb::Net(NetVerb::Receive) => {
+            NetError("ERR_ACCESS_DENIED", "Permission denied: net:receive")
+        }
+        Verb::Net(NetVerb::Ipc) => NetError("ERR_ACCESS_DENIED", "Permission denied: net:ipc"),
+        _ => NetError("ERR_ACCESS_DENIED", "Permission denied"),
+    }
+}
 const TIMEOUT: NetError = NetError("ETIMEDOUT", "Network operation timed out");
 const BUDGET: NetError = NetError("ENOBUFS", "Network byte budget exhausted");
 
@@ -453,12 +478,14 @@ enum Cmd {
         auto_select: bool,
         attempt_timeout_ms: u32,
         local: Option<SocketAddr>,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     #[cfg(unix)]
     UnixConnect {
         id: Id,
         path: String,
         cancel_token: Option<u32>,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     Listen {
         id: Id,
@@ -468,18 +495,24 @@ enum Cmd {
         readable_all: bool,
         writable_all: bool,
         tls: Option<tls::Server>,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     Upgrade {
         old: Id,
         id: Id,
         tls: tls::Client,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     Read(Id, Kind),
     Write(Id, Kind, Vec<u8>, ByteReservation),
     End(Id, Kind),
     Accept(Id, Kind),
     Resolve(Job, ByteReservation),
-    Query(dns::Request, ByteReservation),
+    Query(
+        dns::Request,
+        ByteReservation,
+        Option<crate::perm_state::PermSnapshot>,
+    ),
 }
 
 impl Cmd {
@@ -635,10 +668,12 @@ enum Job {
         auto_select: bool,
         attempt_timeout_ms: u32,
         local: Option<SocketAddr>,
+        perm: Option<crate::perm_state::PermSnapshot>,
+        tls: bool,
     },
     #[cfg(unix)]
-    UnixConnect(String),
-    Lookup(String, u8, u32),
+    UnixConnect(String, Option<crate::perm_state::PermSnapshot>),
+    Lookup(String, u8, u32, Option<crate::perm_state::PermSnapshot>),
 }
 
 enum JobResult {
@@ -891,12 +926,40 @@ fn work(control: Arc<Control>, dns_only: bool) {
                 auto_select,
                 attempt_timeout_ms,
                 local,
+                perm,
+                tls,
             } => {
                 let start = Instant::now();
                 let cancelled_all = || cancelled() || slot_closed(id);
                 let result = resolve(&host, port, family).and_then(|addrs| {
                     if start.elapsed() >= LOOKUP_TIMEOUT || cancelled_all() {
                         return Err(TIMEOUT);
+                    }
+                    // DNS-rebinding guard: every resolved candidate
+                    // must pass the connect check before any dial.
+                    if let Some(snap) = &perm {
+                        // L1: TLS dials are checked as Transport::Tls.
+                        let transport = if tls {
+                            vaeljs_module_policy::permissions::Transport::Tls
+                        } else {
+                            vaeljs_module_policy::permissions::Transport::Tcp
+                        };
+                        for addr in &addrs {
+                            crate::perm_state::check_net_connect_resolved_snapshot(
+                                snap,
+                                transport,
+                                Some(&host),
+                                addr.port(),
+                                addr.ip(),
+                                None,
+                                None,
+                                0,
+                                0,
+                                "node:net",
+                                "connect",
+                            )
+                            .map_err(|denied| denied_net_error(&denied))?;
+                        }
                     }
                     send(JobResult::Dialing);
                     dial_candidates(
@@ -911,15 +974,57 @@ fn work(control: Arc<Control>, dns_only: bool) {
                 JobResult::Dial(result)
             }
             #[cfg(unix)]
-            Job::UnixConnect(path) => JobResult::Dial(
+            Job::UnixConnect(path, perm) => JobResult::Dial((|| {
+                if let Some(snap) = &perm {
+                    let canonical = crate::perm_state::canonical_ipc_path(&snap.cwd, &path)
+                        .map_err(|denied| denied_net_error(&denied))?;
+                    crate::perm_state::check_net_ipc_snapshot(
+                        snap, &canonical, "node:net", "connect",
+                    )
+                    .map_err(|denied| denied_net_error(&denied))?;
+                    crate::perm_state::check_fs_host_snapshot_checked(
+                        snap,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &path,
+                        false,
+                        "node:net",
+                        "connect",
+                    )
+                    .map_err(|denied| denied_net_error(&denied))?;
+                    crate::perm_state::check_fs_host_snapshot_checked(
+                        snap,
+                        vaeljs_module_policy::permissions::FsVerb::Write,
+                        &path,
+                        false,
+                        "node:net",
+                        "connect",
+                    )
+                    .map_err(|denied| denied_net_error(&denied))?;
+                }
                 std::os::unix::net::UnixStream::connect(&path)
                     .map(|stream| (PlainStream::Unix(stream), Vec::new()))
-                    .map_err(NetError::io),
-            ),
-            Job::Lookup(host, family, hints) => JobResult::Lookup(
+                    .map_err(NetError::io)
+            })()),
+            Job::Lookup(host, family, hints, perm) => JobResult::Lookup(
                 // Family/hints filtering happens in `lookup_rows` so
-                // V4MAPPED synthesis still sees IPv4 results.
-                resolve(&host, 0, 0).map(|addrs| dns::lookup_rows(addrs, family, hints)),
+                // V4MAPPED synthesis still sees IPv4 results. M5:
+                // every returned address is dns-resolved checked.
+                resolve(&host, 0, 0).and_then(|addrs| {
+                    if let Some(snap) = &perm {
+                        for addr in &addrs {
+                            crate::perm_state::check_net_dns_resolved_snapshot(
+                                snap,
+                                &host,
+                                addr.ip(),
+                                None,
+                                "node:dns",
+                                "lookup",
+                            )
+                            .map_err(|denied| denied_net_error(&denied))?;
+                        }
+                    }
+                    Ok(dns::lookup_rows(addrs, family, hints))
+                }),
             ),
         };
         send(result);
@@ -1061,6 +1166,13 @@ impl ListenerStream {
                 .map(|(accepted, _)| PlainStream::Unix(accepted)),
         }
     }
+    fn local_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(stream) => stream.local_addr().ok(),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
 }
 
 struct Listener {
@@ -1069,8 +1181,13 @@ struct Listener {
     accept: Option<OpId>,
     handshakes: Vec<Id>,
     ready: VecDeque<Id>,
-    // No `unix` path/inode here: single ownership lives in
-    // `Slot.unix_unlink` (see `Slot::take_unix_unlink`).
+    perm: Option<crate::perm_state::PermSnapshot>,
+    // Bound Unix socket path (M3): retained so `accept` can
+    // re-check `net:ipc` against the live engine (the stream's
+    // `local_addr()` is `None` for Unix listeners). Unlink
+    // ownership stays in `Slot.unix_unlink`.
+    #[cfg(unix)]
+    unix_path: Option<String>,
 }
 
 struct Handshake {
@@ -1606,6 +1723,7 @@ impl Tables {
                 auto_select,
                 attempt_timeout_ms,
                 local,
+                perm,
                 ..
             } => {
                 let tls = tls.map(|tls| (tls, host.clone()));
@@ -1620,6 +1738,8 @@ impl Tables {
                         auto_select,
                         attempt_timeout_ms,
                         local,
+                        perm,
+                        tls: tls.is_some(),
                     },
                     PendingKind::Connect(id, tls),
                 ) {
@@ -1629,11 +1749,11 @@ impl Tables {
                 Err(BUSY)
             }
             #[cfg(unix)]
-            Cmd::UnixConnect { id, path, .. } => {
+            Cmd::UnixConnect { id, path, perm, .. } => {
                 if self.job(
                     control,
                     op,
-                    Job::UnixConnect(path),
+                    Job::UnixConnect(path, perm),
                     PendingKind::Connect(id, None),
                 ) {
                     return;
@@ -1649,7 +1769,13 @@ impl Tables {
                 readable_all,
                 writable_all,
                 tls,
+                perm,
             } => {
+                let requested_port = match &addr {
+                    ListenAddr::Tcp(socket_addr) => Some(socket_addr.port()),
+                    #[cfg(unix)]
+                    ListenAddr::Unix(_) => None,
+                };
                 // On non-unix targets the chmod-mode flags below are
                 // unused (the `Unix` listen arm is cfg'd out).
                 #[cfg(not(unix))]
@@ -1677,6 +1803,27 @@ impl Tables {
                                         && socket_addr.ip().is_unspecified()
                                         && ipv6_only != Some(true)
                                     {
+                                        // M1: the IPv4 fallback is a
+                                        // distinct listen effect.
+                                        if let Some(snap) = &perm {
+                                            let transport = if tls.is_some() {
+                                                vaeljs_module_policy::permissions::Transport::Tls
+                                            } else {
+                                                vaeljs_module_policy::permissions::Transport::Tcp
+                                            };
+                                            crate::perm_state::check_net_listen_snapshot(
+                                                snap,
+                                                transport,
+                                                Some("0.0.0.0"),
+                                                Some(socket_addr.port()),
+                                                Some(std::net::IpAddr::V4(
+                                                    std::net::Ipv4Addr::UNSPECIFIED,
+                                                )),
+                                                "node:net",
+                                                "listen",
+                                            )
+                                            .map_err(|denied| denied_net_error(&denied))?;
+                                        }
                                         let fallback =
                                             SocketAddr::from(([0, 0, 0, 0], socket_addr.port()));
                                         let std_listener =
@@ -1761,6 +1908,24 @@ impl Tables {
                         }
                         return Err(error);
                     }
+                    // Ephemeral bind: refuse to publish the listener
+                    // when the assigned port is exactly denied.
+                    if let (Some(snap), Some(0)) = (&perm, requested_port)
+                        && let Some(local) = listener_stream.local_addr()
+                        && let Err(denied) =
+                            crate::perm_state::check_net_listen_assigned_denied_snapshot(
+                                snap,
+                                &local.ip().to_string(),
+                                local.port(),
+                                "listen",
+                            )
+                    {
+                        #[cfg(unix)]
+                        if let Some((path, inode)) = &unix_info {
+                            vaeljs_node_core::net::unlink_unix_socket_if_same(path, *inode);
+                        }
+                        return Err(denied_net_error(&denied));
+                    }
                     self.listeners.insert(
                         id,
                         Listener {
@@ -1769,6 +1934,9 @@ impl Tables {
                             accept: None,
                             handshakes: Vec::new(),
                             ready: VecDeque::new(),
+                            perm,
+                            #[cfg(unix)]
+                            unix_path: unix_info.as_ref().map(|(path, _)| path.clone()),
                         },
                     );
                     Ok(Output::Number(id))
@@ -1778,55 +1946,107 @@ impl Tables {
                 }
                 listening
             }
-            Cmd::Upgrade { old, id, tls } => {
-                // Release a parked plain read as *transferred* (not EOF): the
-                // JS read loop recognizes the code and stops without closing
-                // the base socket (NTLS-23, STARTTLS pattern).
-                let parked_read = self
-                    .sockets
-                    .get_mut(&old)
-                    .and_then(|socket| socket.read.take());
-                if let Some(read_op) = parked_read {
-                    clear_parked(control, old, false);
-                    control.finish(
-                        read_op,
-                        Err(NetError(
-                            "ERR_TLS_TRANSFERRED",
-                            "Socket read transferred to TLS upgrade",
-                        )),
-                    );
-                }
-                {
-                    let mut state = control.lock();
-                    if let Some(mut meta) = state.sockets.remove(&old)
-                        && !meta.slot.closed
-                    {
-                        meta.kind = Kind::Tls;
-                        meta.slot.transferring = false;
-                        state.sockets.insert(id, meta);
-                    }
-                }
-                let upgraded = self
-                    .sockets
-                    .remove(&old)
-                    .ok_or(CLOSED)
-                    .and_then(|mut socket| {
-                        if !control.lock().sockets.contains_key(&id) {
-                            return Err(CLOSED);
+            Cmd::Upgrade { old, id, tls, perm } => {
+                // L2: re-authorize `net:connect` (Tls) against the
+                // live engine before transferring the socket, so a
+                // `revokeSync` landing before the upgrade wins.
+                let recheck: NetResult<()> = (|| {
+                    let Some(snap) = &perm else {
+                        return Ok(());
+                    };
+                    let socket = self.sockets.get(&old).ok_or(CLOSED)?;
+                    let tcp = socket.stream.as_tcp().ok_or(CLOSED)?;
+                    let peer = tcp.peer_addr().map_err(NetError::io)?;
+                    let host = tls
+                        .server_name_text()
+                        .unwrap_or_else(|| peer.ip().to_string());
+                    crate::perm_state::check_net_connect_resolved_snapshot(
+                        snap,
+                        vaeljs_module_policy::permissions::Transport::Tls,
+                        Some(&host),
+                        peer.port(),
+                        peer.ip(),
+                        Some("https"),
+                        None,
+                        0,
+                        0,
+                        "node:tls",
+                        "upgrade",
+                    )
+                    .map_err(|denied| denied_net_error(&denied))
+                })();
+                match recheck {
+                    Err(error) => {
+                        // Admission (`Cmd::admit`) already withdrew the
+                        // plaintext capability (`snapshot = None`,
+                        // `transferring = true`) before this driver-side
+                        // re-check ran. Undo that withdrawal on failure:
+                        // leaving `transferring` set orphans the base
+                        // socket (its parked read is never serviced and
+                        // the reactor never drains), and a cleared
+                        // snapshot makes JS `detach()` the base socket
+                        // without ever closing the native entry.
+                        if let Some(socket) = self.sockets.get(&old) {
+                            let snap = socket.snapshot();
+                            let mut state = control.lock();
+                            if let Some(meta) = state.sockets.get_mut(&old) {
+                                meta.slot.transferring = false;
+                                meta.slot.snapshot = Some(Arc::new(snap));
+                            }
                         }
-                        socket.secure(
-                            control,
-                            HandshakeTarget::Connect(op),
-                            tls::Side::Client(&tls, None),
-                        )?;
-                        self.sockets.insert(id, socket);
-                        Ok(())
-                    });
-                if let Err(error) = upgraded {
-                    control.lock().sockets.remove(&id);
-                    Err(error)
-                } else {
-                    return;
+                        Err(error)
+                    }
+                    Ok(()) => {
+                        // Release a parked plain read as *transferred* (not EOF): the
+                        // JS read loop recognizes the code and stops without closing
+                        // the base socket (NTLS-23, STARTTLS pattern).
+                        let parked_read = self
+                            .sockets
+                            .get_mut(&old)
+                            .and_then(|socket| socket.read.take());
+                        if let Some(read_op) = parked_read {
+                            clear_parked(control, old, false);
+                            control.finish(
+                                read_op,
+                                Err(NetError(
+                                    "ERR_TLS_TRANSFERRED",
+                                    "Socket read transferred to TLS upgrade",
+                                )),
+                            );
+                        }
+                        {
+                            let mut state = control.lock();
+                            if let Some(mut meta) = state.sockets.remove(&old)
+                                && !meta.slot.closed
+                            {
+                                meta.kind = Kind::Tls;
+                                meta.slot.transferring = false;
+                                state.sockets.insert(id, meta);
+                            }
+                        }
+                        let upgraded =
+                            self.sockets
+                                .remove(&old)
+                                .ok_or(CLOSED)
+                                .and_then(|mut socket| {
+                                    if !control.lock().sockets.contains_key(&id) {
+                                        return Err(CLOSED);
+                                    }
+                                    socket.secure(
+                                        control,
+                                        HandshakeTarget::Connect(op),
+                                        tls::Side::Client(&tls, None),
+                                    )?;
+                                    self.sockets.insert(id, socket);
+                                    Ok(())
+                                });
+                        if let Err(error) = upgraded {
+                            control.lock().sockets.remove(&id);
+                            Err(error)
+                        } else {
+                            return;
+                        }
+                    }
                 }
             }
             Cmd::Read(id, _) => {
@@ -1864,9 +2084,9 @@ impl Tables {
                 control.lock().pending_dns -= 1;
                 Err(BUSY)
             }
-            Cmd::Query(request, permit) => {
+            Cmd::Query(request, permit, perm) => {
                 let request_token = request.token();
-                match dns::Query::start(request, permit) {
+                match dns::Query::start(request, permit, perm) {
                     Ok(query) => {
                         // Admission already registered (token, op); re-check
                         // defensively in case cancellation landed between
@@ -2121,6 +2341,49 @@ impl Tables {
             let Some((sid, stream)) = accepted else {
                 return Ok(None);
             };
+            // Admission (`net:accept`) before the socket is published
+            // or any TLS handshake starts: denied peers are dropped
+            // here and never reach JS.
+            if let Some(snap) = &listener.perm
+                && let (Some(local), Some(peer)) =
+                    (listener.stream.local_addr(), stream.peer_addr())
+            {
+                let transport = if listener.config.is_some() {
+                    vaeljs_module_policy::permissions::Transport::Tls
+                } else {
+                    vaeljs_module_policy::permissions::Transport::Tcp
+                };
+                if let Err(denied) = crate::perm_state::check_net_accept_snapshot(
+                    snap,
+                    transport,
+                    Some(&local.ip().to_string()),
+                    local.port(),
+                    peer.ip(),
+                    peer.port(),
+                    "node:net",
+                    "accept",
+                ) {
+                    control.lock().sockets.remove(&sid);
+                    return Err(denied_net_error(&denied));
+                }
+            }
+            // M3: Unix listeners have no `local_addr()`; re-check
+            // `net:ipc` on the retained bound path before install.
+            #[cfg(unix)]
+            if let Some(snap) = &listener.perm
+                && let Some(path) = &listener.unix_path
+            {
+                let denied =
+                    crate::perm_state::canonical_ipc_path(&snap.cwd, path).and_then(|canonical| {
+                        crate::perm_state::check_net_ipc_snapshot(
+                            snap, &canonical, "node:net", "accept",
+                        )
+                    });
+                if let Err(denied) = denied {
+                    control.lock().sockets.remove(&sid);
+                    return Err(denied_net_error(&denied));
+                }
+            }
             let install = (|| {
                 let mut socket = Socket::from_plain(stream)?;
                 let ready = if let Some(config) = &listener.config {
@@ -2546,6 +2809,57 @@ fn backlog_of(args: &Args<'_, '_>) -> Result<u32> {
     }
 }
 
+fn net_perm_of(args: &Args<'_, '_>) -> Option<crate::perm_state::PermSnapshot> {
+    crate::perm_state::net_snapshot_checked(args.0)
+}
+
+/// Request-phase DNS + logical-connect check for one dial target.
+/// Literal IPs go straight to the resolved-IP connect check.
+fn check_dns_connect_req(
+    args: &Args<'_, '_>,
+    snap: &crate::perm_state::PermSnapshot,
+    transport: vaeljs_module_policy::permissions::Transport,
+    host: &str,
+    port: u16,
+    origin: &str,
+    operation: &str,
+) -> Result<()> {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => crate::perm_state::check_net_connect_resolved_snapshot(
+            snap,
+            transport,
+            Some(host),
+            port,
+            ip,
+            None,
+            None,
+            0,
+            0,
+            origin,
+            operation,
+        )
+        .map_err(|denied| denied_net_error(&denied).throw(args.0)),
+        Err(_) => {
+            crate::perm_state::check_net_dns_snapshot(snap, host, None, origin, operation)
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            crate::perm_state::check_net_connect_snapshot(
+                snap,
+                transport,
+                Some(host),
+                Some(port),
+                None,
+                None,
+                None,
+                0,
+                0,
+                origin,
+                operation,
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))
+        }
+    }
+}
+
 fn host_name(args: &Args<'_, '_>) -> Result<String> {
     let name = args.text(0, 253)?;
     if name.is_empty() || name.contains('\0') {
@@ -2776,10 +3090,36 @@ pub(super) fn install<'js>(
             .as_number()
             .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
             .map(|n| n as u32);
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            let canonical = crate::perm_state::canonical_ipc_path(&snap.cwd, &path)
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            crate::perm_state::check_net_ipc_snapshot(snap, &canonical, "node:net", "connect")
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            crate::perm_state::check_fs_host_snapshot_checked(
+                snap,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+                false,
+                "node:net",
+                "connect",
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            crate::perm_state::check_fs_host_snapshot_checked(
+                snap,
+                vaeljs_module_policy::permissions::FsVerb::Write,
+                &path,
+                false,
+                "node:net",
+                "connect",
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+        }
         Ok(Cmd::UnixConnect {
             id: c.id().map_err(|e| e.throw(args.0))?,
             path,
             cancel_token: token,
+            perm,
         })
     })?;
     #[cfg(not(unix))]
@@ -2793,6 +3133,22 @@ pub(super) fn install<'js>(
             return Err(INVALID.throw(args.0));
         }
         let opts = args.opts(2)?;
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            let canonical = crate::perm_state::canonical_ipc_path(&snap.cwd, &path)
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            crate::perm_state::check_net_ipc_snapshot(snap, &canonical, "node:net", "listen")
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            crate::perm_state::check_fs_host_snapshot_checked(
+                snap,
+                vaeljs_module_policy::permissions::FsVerb::Write,
+                &path,
+                false,
+                "node:net",
+                "listen",
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+        }
         Ok(Cmd::Listen {
             id: c.id().map_err(|e| e.throw(args.0))?,
             addr: ListenAddr::Unix(path),
@@ -2801,6 +3157,7 @@ pub(super) fn install<'js>(
             readable_all: opts.get::<bool>("readableAll")?.unwrap_or(false),
             writable_all: opts.get::<bool>("writableAll")?.unwrap_or(false),
             tls: None,
+            perm,
         })
     })?;
     #[cfg(not(unix))]
@@ -2810,10 +3167,24 @@ pub(super) fn install<'js>(
     register("netTcpConnect", |args, c| {
         let opts = args.opts(2)?;
         let family = opts.family()?;
+        let host = host_name(args)?;
+        let port = args.port(1, false)?;
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            check_dns_connect_req(
+                args,
+                snap,
+                vaeljs_module_policy::permissions::Transport::Tcp,
+                &host,
+                port,
+                "node:net",
+                "connect",
+            )?;
+        }
         Ok(Cmd::Connect {
             id: c.id().map_err(|e| e.throw(args.0))?,
-            host: host_name(args)?,
-            port: args.port(1, false)?,
+            host,
+            port,
             family,
             tls: None,
             cancel_token: cancel_token_of(&opts)?,
@@ -2823,26 +3194,65 @@ pub(super) fn install<'js>(
                 .map(|n| (n as u32).max(10))
                 .unwrap_or(250),
             local: local_bind_of(&opts, family)?,
+            perm,
         })
     })?;
     register("netTcpListen", |args, c| {
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            let host_text = host_name(args)?;
+            if host_text.parse::<std::net::IpAddr>().is_err() {
+                crate::perm_state::check_net_dns_snapshot(
+                    snap, &host_text, None, "node:net", "listen",
+                )
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            }
+        }
+        let bind = bind_address(args)?;
+        if let Some(snap) = &perm {
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Tcp,
+                Some(&bind.ip().to_string()),
+                Some(bind.port()),
+                Some(bind.ip()),
+                "node:net",
+                "listen",
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+        }
         Ok(Cmd::Listen {
             id: c.id().map_err(|e| e.throw(args.0))?,
-            addr: ListenAddr::Tcp(bind_address(args)?),
+            addr: ListenAddr::Tcp(bind),
             backlog: backlog_of(args)?,
             ipv6_only: args.opts(3)?.get::<bool>("ipv6Only")?,
             readable_all: false,
             writable_all: false,
             tls: None,
+            perm,
         })
     })?;
     register("tlsConnect", |args, c| {
         let opts = args.opts(2)?;
         let family = opts.family()?;
+        let host = host_name(args)?;
+        let port = args.port(1, false)?;
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            check_dns_connect_req(
+                args,
+                snap,
+                vaeljs_module_policy::permissions::Transport::Tls,
+                &host,
+                port,
+                "node:tls",
+                "connect",
+            )?;
+        }
         Ok(Cmd::Connect {
             id: c.id().map_err(|e| e.throw(args.0))?,
-            host: host_name(args)?,
-            port: args.port(1, false)?,
+            host,
+            port,
             family,
             tls: Some(tls::Client::parse(&opts, c)?),
             // H2: wire the JS-allocated cancel token so TLSSocket destroy
@@ -2851,18 +3261,43 @@ pub(super) fn install<'js>(
             auto_select: true,
             attempt_timeout_ms: 250,
             local: local_bind_of(&opts, family)?,
+            perm,
         })
     })?;
     register("tlsListen", |args, c| {
         let opts = args.opts(3)?;
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            let host_text = host_name(args)?;
+            if host_text.parse::<std::net::IpAddr>().is_err() {
+                crate::perm_state::check_net_dns_snapshot(
+                    snap, &host_text, None, "node:tls", "listen",
+                )
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            }
+        }
+        let bind = bind_address(args)?;
+        if let Some(snap) = &perm {
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Tls,
+                Some(&bind.ip().to_string()),
+                Some(bind.port()),
+                Some(bind.ip()),
+                "node:tls",
+                "listen",
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+        }
         Ok(Cmd::Listen {
             id: c.id().map_err(|e| e.throw(args.0))?,
-            addr: ListenAddr::Tcp(bind_address(args)?),
+            addr: ListenAddr::Tcp(bind),
             backlog: backlog_of(args)?,
             ipv6_only: opts.get::<bool>("ipv6Only")?,
             readable_all: false,
             writable_all: false,
             tls: Some(tls::Server::parse(&opts, c)?),
+            perm,
         })
     })?;
     register("tlsUpgrade", |args, c| {
@@ -2871,6 +3306,7 @@ pub(super) fn install<'js>(
             old: args.id()?,
             id: c.id().map_err(|e| e.throw(args.0))?,
             tls: tls::Client::parse(&opts, c)?,
+            perm: net_perm_of(args),
         })
     })?;
     for (kind, read, write, end, accept) in [
@@ -3106,7 +3542,19 @@ pub(super) fn install<'js>(
     }
     register("dnsLookup", |args, c| {
         let opts = args.opts(1)?;
-        let job = Job::Lookup(host_name(args)?, opts.family()?, opts.hints()?);
+        let perm = net_perm_of(args);
+        let job = Job::Lookup(
+            host_name(args)?,
+            opts.family()?,
+            opts.hints()?,
+            perm.clone(),
+        );
+        if let Job::Lookup(name, _, _, _) = &job
+            && let Some(snap) = &perm
+        {
+            crate::perm_state::check_net_dns_snapshot(snap, name, None, "node:dns", "lookup")
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+        }
         if c.lock().pending_dns >= MAX_DNS {
             return Err(BUSY.throw(args.0));
         }
@@ -3125,6 +3573,18 @@ pub(super) fn install<'js>(
                         &ctx,
                         NetError("EACCES", "Host networking is disabled").throw(&ctx),
                     );
+                }
+                if let Some(snap) = crate::perm_state::net_snapshot_checked(&ctx)
+                    && let Ok(address) = Args(&ctx, &args.0).text(0, 64)
+                    && let Err(denied) = crate::perm_state::check_net_dns_snapshot(
+                        &snap,
+                        &address,
+                        None,
+                        "node:dns",
+                        "lookupService",
+                    )
+                {
+                    return reject(&ctx, denied_net_error(&denied).throw(&ctx));
                 }
                 let result = dns::service(&Args(&ctx, &args.0));
                 match result {
@@ -3162,7 +3622,59 @@ pub(super) fn install<'js>(
         let permit = c
             .reserve(dns::RESPONSE_BYTES)
             .map_err(|e| e.throw(args.0))?;
-        Ok(Cmd::Query(dns::Request::parse(args)?, permit))
+        let request = dns::Request::parse(args)?;
+        // Permission: the question needs `net:dns`; guest-chosen
+        // resolver servers additionally need `net:send` +
+        // `net:connect` to that server. M5: a guest-passed server
+        // is checked even when it coincides with a system server
+        // (the `custom` flag distinguishes explicit lists); the
+        // worker re-checks per attempt/round (see dns::Query::open).
+        let perm = net_perm_of(args);
+        if let Some(snap) = &perm {
+            crate::perm_state::check_net_dns_snapshot(
+                snap,
+                request.name(),
+                Some(request.rrtype_name()),
+                "node:dns",
+                "query",
+            )
+            .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            let system: Vec<SocketAddr> = dns::servers()
+                .iter()
+                .filter_map(|raw| dns::server(raw))
+                .collect();
+            for srv in request.servers_all() {
+                if !request.is_custom() && system.contains(srv) {
+                    continue;
+                }
+                let ip_text = srv.ip().to_string();
+                crate::perm_state::check_net_datagram_snapshot(
+                    snap,
+                    vaeljs_module_policy::permissions::NetVerb::Send,
+                    Some(&ip_text),
+                    Some(srv.port()),
+                    Some(srv.ip()),
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+                crate::perm_state::check_net_connect_snapshot(
+                    snap,
+                    vaeljs_module_policy::permissions::Transport::Dns,
+                    Some(&ip_text),
+                    Some(srv.port()),
+                    Some(srv.ip()),
+                    None,
+                    None,
+                    0,
+                    0,
+                    "node:dns",
+                    "query",
+                )
+                .map_err(|denied| denied_net_error(&denied).throw(args.0))?;
+            }
+        }
+        Ok(Cmd::Query(request, permit, perm))
     })?;
     Ok(())
 }
@@ -3297,6 +3809,9 @@ mod tests {
             accept: Some(1),
             handshakes: Vec::new(),
             ready: VecDeque::new(),
+            perm: None,
+            #[cfg(unix)]
+            unix_path: None,
         };
         {
             let mut state = control.lock();
@@ -3362,6 +3877,7 @@ mod tests {
                         readable_all: false,
                         writable_all: false,
                         tls: None,
+                        perm: None,
                     },
                 )
                 .unwrap();
@@ -3377,7 +3893,7 @@ mod tests {
                     &ctx,
                     &reactor,
                     &net,
-                    Cmd::Resolve(Job::Lookup("localhost".into(), 4, 0), bytes),
+                    Cmd::Resolve(Job::Lookup("localhost".into(), 4, 0, None), bytes),
                 )
                 .unwrap();
                 assert_eq!(reactor.borrow().pending_promises_len(), 3);
@@ -3425,6 +3941,7 @@ mod tests {
                     auto_select: false,
                     attempt_timeout_ms: 250,
                     local: None,
+                    perm: None,
                 },
             )
             .unwrap();

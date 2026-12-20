@@ -40,7 +40,7 @@ pub(super) fn service(args: &Args<'_, '_>) -> Result<Json> {
     Ok(json!(dns_service(address, args.port(1, true)?)))
 }
 
-fn server(raw: &str) -> Option<SocketAddr> {
+pub(super) fn server(raw: &str) -> Option<SocketAddr> {
     raw.parse::<IpAddr>()
         .map(|ip| SocketAddr::new(ip, 53))
         .ok()
@@ -67,11 +67,47 @@ pub(super) struct Request {
     tries: u32,
     /// NDNS-04: JS Resolver cancel token, if any.
     token: Option<u32>,
+    /// Guest-explicit server list (JS `customServers` flag).
+    custom: bool,
 }
 
 impl Request {
     pub(super) fn token(&self) -> Option<u32> {
         self.token
+    }
+
+    /// The question name (for the `net:dns` permission check).
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The question record type name (for permission events).
+    pub(super) fn rrtype_name(&self) -> &'static str {
+        match self.rrtype {
+            DnsRecordType::A => "A",
+            DnsRecordType::Aaaa => "AAAA",
+            DnsRecordType::Ns => "NS",
+            DnsRecordType::Cname => "CNAME",
+            DnsRecordType::Ptr => "PTR",
+            DnsRecordType::Mx => "MX",
+            DnsRecordType::Txt => "TXT",
+            DnsRecordType::Soa => "SOA",
+            DnsRecordType::Srv => "SRV",
+            DnsRecordType::Naptr => "NAPTR",
+            DnsRecordType::Caa => "CAA",
+            DnsRecordType::Tlsa => "TLSA",
+            DnsRecordType::Any => "ANY",
+        }
+    }
+
+    /// All configured server endpoints (for custom-server checks).
+    pub(super) fn servers_all(&self) -> &[SocketAddr] {
+        &self.all_servers
+    }
+
+    /// Whether the server list was explicitly guest-chosen.
+    pub(super) fn is_custom(&self) -> bool {
+        self.custom
     }
 }
 
@@ -150,6 +186,7 @@ impl Request {
             budget_ms = budget_ms.min(max_timeout_ms);
         }
         budget_ms = budget_ms.min(2_147_483_647);
+        let custom = !matches!(query_opts.get::<f64>("customServers")?, Some(0.0));
         let token = match query_opts.get::<f64>("token")? {
             Some(value) if value.fract() == 0.0 && (1.0..=4294967295.0).contains(&value) => {
                 Some(value as u32)
@@ -169,6 +206,7 @@ impl Request {
             per_attempt: Duration::from_millis(timeout_ms.min(2_147_483_647)),
             tries,
             token,
+            custom,
         })
     }
 }
@@ -206,6 +244,9 @@ pub(super) struct Query {
     sent: bool,
     last: NetError,
     pub(super) permit: ByteReservation,
+    /// Permission snapshot for per-attempt custom-server re-checks
+    /// and returned-answer filtering (M5).
+    perm: Option<crate::perm_state::PermSnapshot>,
 }
 
 impl Query {
@@ -214,7 +255,11 @@ impl Query {
         self.request.token
     }
 
-    pub(super) fn start(request: Request, permit: ByteReservation) -> NetResult<Self> {
+    pub(super) fn start(
+        request: Request,
+        permit: ByteReservation,
+        perm: Option<crate::perm_state::PermSnapshot>,
+    ) -> NetResult<Self> {
         let id = vaeljs_std::crypto::envelope::random_bytes(2)
             .map_err(|_| NetError("EIO", "DNS transaction randomness unavailable"))?;
         let id = u16::from_be_bytes([id[0], id[1]]);
@@ -252,12 +297,45 @@ impl Query {
             sent: false,
             last,
             permit,
+            perm,
         })
     }
 
     fn open(&mut self, now: Instant) -> NetResult<()> {
         let count = self.request.servers.len() as u32;
         let addr = self.request.servers.pop_front().ok_or(self.last)?;
+        // M5: re-check guest-chosen servers on EVERY attempt/round
+        // (and thus before any TCP fallback to the same server),
+        // so a mid-query `revokeSync` takes effect immediately.
+        if self.request.is_custom()
+            && let Some(snap) = &self.perm
+        {
+            let ip_text = addr.ip().to_string();
+            crate::perm_state::check_net_datagram_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::NetVerb::Send,
+                Some(&ip_text),
+                Some(addr.port()),
+                Some(addr.ip()),
+                "node:dns",
+                "query",
+            )
+            .map_err(|denied| denied_net_error(&denied))?;
+            crate::perm_state::check_net_connect_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Dns,
+                Some(&ip_text),
+                Some(addr.port()),
+                Some(addr.ip()),
+                None,
+                None,
+                0,
+                0,
+                "node:dns",
+                "query",
+            )
+            .map_err(|denied| denied_net_error(&denied))?;
+        }
         // Per-attempt bound first, then the per-round server share, then
         // the overall deadline (NDNS-05/NDNS-09).
         let per_attempt = now
@@ -431,7 +509,17 @@ impl Query {
             match self.poll_tcp(now) {
                 Some(Ok(response)) => {
                     self.tcp = None;
-                    return Some(rows(response, self.request.rrtype));
+                    return Some(
+                        match check_answers(
+                            &self.perm,
+                            &response,
+                            &self.request.name.clone(),
+                            self.request.rrtype_name(),
+                        ) {
+                            Ok(()) => rows(response, self.request.rrtype),
+                            Err(error) => Err(error),
+                        },
+                    );
                 }
                 Some(Err(error)) => {
                     self.tcp = None;
@@ -518,7 +606,17 @@ impl Query {
             }
         })();
         match receive {
-            Ok(Some(response)) => Some(rows(response, self.request.rrtype)),
+            Ok(Some(response)) => Some(
+                match check_answers(
+                    &self.perm,
+                    &response,
+                    &self.request.name.clone(),
+                    self.request.rrtype_name(),
+                ) {
+                    Ok(()) => rows(response, self.request.rrtype),
+                    Err(error) => Err(error),
+                },
+            ),
             Ok(None) => {
                 if want_tcp {
                     let addr = self.server?;
@@ -549,6 +647,38 @@ impl Query {
             }
         }
     }
+}
+
+/// M5: rejects a response carrying an A/AAAA record whose IP is
+/// explicitly denied for `net:dns`.
+fn check_answers(
+    perm: &Option<crate::perm_state::PermSnapshot>,
+    response: &DnsResponse,
+    name: &str,
+    rrtype: &str,
+) -> NetResult<()> {
+    let Some(snap) = perm else {
+        return Ok(());
+    };
+    for record in &response.answers {
+        let ip = match &record.data {
+            vaeljs_node_core::net::DnsRecordData::A(v4) => Some(std::net::IpAddr::V4(*v4)),
+            vaeljs_node_core::net::DnsRecordData::Aaaa(v6) => Some(std::net::IpAddr::V6(*v6)),
+            _ => None,
+        };
+        if let Some(ip) = ip {
+            crate::perm_state::check_net_dns_resolved_snapshot(
+                snap,
+                name,
+                ip,
+                Some(rrtype),
+                "node:dns",
+                "query",
+            )
+            .map_err(|denied| denied_net_error(&denied))?;
+        }
+    }
+    Ok(())
 }
 
 fn rows(response: DnsResponse, rrtype: DnsRecordType) -> NetResult<Json> {

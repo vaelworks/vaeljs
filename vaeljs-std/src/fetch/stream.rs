@@ -24,13 +24,14 @@ use crate::fetch::decode::{
 };
 use crate::fetch::error::FetchError;
 use crate::fetch::security::{
-    SsrfGuardResolver, is_cross_origin_stripped_header, is_http_token_char,
-    is_sensitive_header_name, normalize_method, redact_url, redact_url_str,
-    validate_and_prepare_initial_url, validate_max_redirects, validate_max_response_bytes,
-    validate_redirect_url, validate_timeout,
+    AuthorizerBind, SsrfGuardResolver, bound_authorizer, is_cross_origin_stripped_header,
+    is_http_token_char, is_sensitive_header_name, normalize_method, permission_denied_name,
+    redact_url, redact_url_str, validate_and_prepare_initial_url, validate_max_redirects,
+    validate_max_response_bytes, validate_redirect_url, validate_timeout,
 };
 use crate::fetch::types::{
-    FetchMemoryBudget, MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS, RedactedResponseHeaders,
+    FetchMemoryBudget, FetchNetAuthorizer, MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS,
+    RedactedResponseHeaders,
 };
 use crate::fetch::{FetchOptions, RedirectPolicy};
 
@@ -1061,6 +1062,33 @@ pub fn fetch_stream_open_with_deadline(
 /// Same error contract as [`fetch_stream_open`]; exhaustion of `memory_budget`
 /// during Brotli decoding fails [`FetchBodyReader::read_chunk`] with
 /// [`FetchError::SharedDecompressionMemoryExceeded`].
+/// [`fetch_stream_open_with_budget`] with an explicit authorizer.
+///
+/// Trusted Rust entrypoint (spec §6.3): passed separately from
+/// [`FetchOptions`] to keep the public options struct compatible.
+///
+/// # Errors
+///
+/// Same as [`fetch_stream_open_with_budget`].
+pub fn fetch_stream_open_with_budget_and_authorizer(
+    url: &str,
+    opts: &FetchOptions,
+    deadline: Instant,
+    cancel: &FetchCancelToken,
+    memory_budget: Option<Arc<dyn FetchMemoryBudget>>,
+    authorizer: Option<Arc<dyn FetchNetAuthorizer>>,
+) -> Result<FetchStreamResponse, FetchError> {
+    let _auth_bind = AuthorizerBind::install(authorizer);
+    fetch_stream_open_with_budget(url, opts, deadline, cancel, memory_budget)
+}
+
+/// Streaming fetch with an optional shared memory budget; see
+/// [`fetch_stream_open_with_budget_and_authorizer`] for the
+/// authorizer variant.
+///
+/// # Errors
+///
+/// Same error contract as [`fetch_stream_open`].
 pub fn fetch_stream_open_with_budget(
     url: &str,
     opts: &FetchOptions,
@@ -1104,11 +1132,18 @@ pub fn fetch_stream_open_with_budget(
             });
         }
 
-        let mut stream =
-            match connect_transport(&current_url, opts, deadline, cancel, use_client_auth) {
-                Ok(stream) => stream,
-                Err(err) => break Err(err),
-            };
+        let mut stream = match connect_transport(
+            &current_url,
+            opts,
+            deadline,
+            cancel,
+            use_client_auth,
+            &method,
+            redirects_followed as u32,
+        ) {
+            Ok(stream) => stream,
+            Err(err) => break Err(err),
+        };
         let attach_guard = SocketAttachGuard::from_attached(cancel);
 
         if let Err(err) = write_http_request(
@@ -1507,6 +1542,8 @@ fn connect_transport(
     deadline: Instant,
     cancel: &FetchCancelToken,
     use_client_auth: bool,
+    method: &str,
+    hop: u32,
 ) -> Result<TransportStream, FetchError> {
     if opts.proxy.is_some() {
         return Err(FetchError::InvalidOption {
@@ -1524,7 +1561,12 @@ fn connect_transport(
         })?;
     let netloc = format!("{host_str}:{port}");
 
-    let resolver = SsrfGuardResolver::new(opts.allow_private_ips, deadline);
+    let resolver = SsrfGuardResolver::new(opts.allow_private_ips, deadline).with_authorizer(
+        bound_authorizer(),
+        Some(url.scheme().to_owned()),
+        Some(method.to_owned()),
+        hop,
+    );
     let addrs = resolver
         .resolve_cancellable(&netloc, Some(cancel.flag()), None)
         .map_err(|err| classify_dns_or_connect_io(&err, cancel, deadline, &redacted, true))?;
@@ -2300,6 +2342,9 @@ fn classify_dns_or_connect_io(
         return FetchError::Cancelled;
     }
     if err.kind() == io::ErrorKind::PermissionDenied {
+        if let Some(permission) = permission_denied_name(err) {
+            return FetchError::PermissionDenied { permission };
+        }
         return FetchError::SsrfBlocked {
             url: redacted_url.to_owned(),
         };

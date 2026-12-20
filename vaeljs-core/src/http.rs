@@ -13,7 +13,7 @@ use std::convert::Infallible;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1293,6 +1293,9 @@ fn op_vael_http_router_match<'s>(
 
 struct StaticRootResource {
     root: Arc<StaticRoot>,
+    /// Anchored root path used for per-file `fs:read` checks in
+    /// checked mode (the raw guest string on the fast path).
+    root_path: PathBuf,
 }
 
 impl Resource for StaticRootResource {
@@ -1301,30 +1304,15 @@ impl Resource for StaticRootResource {
     }
 }
 
-/// Static-file roots/resolution read host files outside the mediated
-/// `vael:fs`/`node:fs` surfaces: in checked mode (including missing
-/// permission state) they fail closed with `VAEL_PERMISSION_DENIED`.
-fn http_static_host_file_denied(state: &OpState) -> bool {
-    !matches!(
-        state.try_borrow::<crate::perm_state::PermissionRuntimeState>(),
-        Some(perm) if perm.is_unrestricted_fast_path()
-    )
-}
-
+/// Static-file roots are mediated through the checked filesystem:
+/// the root and every served file need `fs:read` in checked mode
+/// (missing permission state fails closed via the fallback engine).
 #[op2]
 fn op_vael_http_static_open<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &mut OpState,
     #[string] root_dir: String,
 ) -> v8::Local<'s, v8::Value> {
-    if http_static_host_file_denied(state) {
-        return failure(
-            scope,
-            "Error",
-            Some("VAEL_PERMISSION_DENIED"),
-            "Permission denied: vael:http static files are not mediated in checked mode",
-        );
-    }
     if root_dir.is_empty() || root_dir.as_bytes().contains(&0) {
         return failure(
             scope,
@@ -1333,10 +1321,35 @@ fn op_vael_http_static_open<'s>(
             "static rootDir must be a non-empty string",
         );
     }
-    match StaticRoot::open(Path::new(&root_dir)) {
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    let root_path = if snap.fast_path {
+        PathBuf::from(&root_dir)
+    } else {
+        match crate::perm_state::check_fs_host_checked(
+            &snap.engine,
+            snap.cwd_path(),
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &root_dir,
+            false,
+            "vael:http",
+            "static",
+        ) {
+            Ok(path) => path,
+            Err(denied) => {
+                return failure(
+                    scope,
+                    "PermissionDenied",
+                    Some("VAEL_PERMISSION_DENIED"),
+                    &format!("Permission denied: {}", denied.verb.name()),
+                );
+            }
+        }
+    };
+    match StaticRoot::open(&root_path) {
         Ok(root) => {
             let rid = state.resource_table.add(StaticRootResource {
                 root: Arc::new(root),
+                root_path,
             });
             let obj = response_obj(scope);
             set_bool(scope, obj, "ok", true);
@@ -1370,15 +1383,22 @@ enum StaticResolveResult {
         last_modified: Option<String>,
         content_range: Option<String>,
         guard: Option<HttpBudgetGuard>,
+        /// Whether the bytes came from the directory index file
+        /// actually opened by `StaticRoot::open_file` (see
+        /// `OpenedStaticFile::served_index`); the async caller
+        /// authorizes that exact path after the blocking open.
+        served_index: bool,
     },
     NotModified {
         etag: String,
         last_modified: Option<String>,
+        served_index: bool,
     },
     RangeNotSatisfiable {
         total_size: u64,
         etag: String,
         last_modified: Option<String>,
+        served_index: bool,
     },
     Miss {
         status: u16,
@@ -1673,6 +1693,7 @@ fn resolve_static_blocking(
             Err(_) => return static_miss(500, Some("VAEL_HTTP_INTERNAL"), "Internal Server Error"),
         };
     let total = opened.size;
+    let served_index = opened.served_index();
     let modified = opened.modified;
     let mime_type = opened.mime_type;
     let max_response_body_bytes = response_budget.limit as u64;
@@ -1695,6 +1716,7 @@ fn resolve_static_blocking(
                 return StaticResolveResult::NotModified {
                     etag,
                     last_modified,
+                    served_index,
                 };
             }
         } else if !if_modified_since.is_empty()
@@ -1706,6 +1728,7 @@ fn resolve_static_blocking(
             return StaticResolveResult::NotModified {
                 etag,
                 last_modified,
+                served_index,
             };
         }
         return StaticResolveResult::File {
@@ -1717,6 +1740,7 @@ fn resolve_static_blocking(
             last_modified,
             content_range: None,
             guard: None,
+            served_index,
         };
     }
 
@@ -1759,6 +1783,7 @@ fn resolve_static_blocking(
             return StaticResolveResult::NotModified {
                 etag,
                 last_modified,
+                served_index,
             };
         }
     } else if !if_modified_since.is_empty()
@@ -1771,6 +1796,7 @@ fn resolve_static_blocking(
         return StaticResolveResult::NotModified {
             etag,
             last_modified,
+            served_index,
         };
     }
 
@@ -1793,6 +1819,7 @@ fn resolve_static_blocking(
                         total_size: total,
                         etag,
                         last_modified,
+                        served_index,
                     };
                 }
                 ParsedRange::Satisfiable {
@@ -1832,6 +1859,7 @@ fn resolve_static_blocking(
         last_modified,
         content_range: want_range.then(|| format!("bytes {start}-{end}/{total}")),
         guard,
+        served_index,
     }
 }
 
@@ -1857,6 +1885,7 @@ impl<'a> ToV8<'a> for StaticResolveOutcome {
                 last_modified,
                 content_range,
                 guard,
+                served_index: _,
             } => {
                 let Some(v8_bytes) = bytes_to_v8(scope, body) else {
                     set_bool(scope, obj, "ok", false);
@@ -1882,6 +1911,7 @@ impl<'a> ToV8<'a> for StaticResolveOutcome {
             StaticResolveResult::NotModified {
                 etag,
                 last_modified,
+                served_index: _,
             } => {
                 set_bool(scope, obj, "ok", true);
                 set_number(scope, obj, "status", 304.0);
@@ -1894,6 +1924,7 @@ impl<'a> ToV8<'a> for StaticResolveOutcome {
                 total_size,
                 etag,
                 last_modified,
+                served_index: _,
             } => {
                 set_bool(scope, obj, "ok", true);
                 set_number(scope, obj, "status", 416.0);
@@ -1931,14 +1962,7 @@ async fn op_vael_http_static_resolve(
     #[string] headers_packed: String,
     #[smi] request_rid: i32,
 ) -> StaticResolveOutcome {
-    {
-        let borrowed = state.borrow();
-        if http_static_host_file_denied(&borrowed) {
-            return StaticResolveOutcome {
-                result: static_miss(403, Some("VAEL_PERMISSION_DENIED"), "Permission Denied"),
-            };
-        }
-    }
+    let snap = crate::perm_state::NetPermSnapshot::from_state(&state.borrow());
     let has_index = (flags & 1) != 0;
     let allow_dotfiles = (flags & 2) != 0;
     let is_head = (flags & 4) != 0;
@@ -1951,10 +1975,10 @@ async fn op_vael_http_static_resolve(
     // proceeds) from present-but-empty (`Some("")`, full 200).
     let if_range_present = header_parts.next() == Some("1");
     let if_range = if_range_present.then_some(if_range_value);
-    let (root, response_budget, driver) = {
+    let (root, root_path, response_budget, driver) = {
         let borrowed = state.borrow();
-        let root = match borrowed.resource_table.get::<StaticRootResource>(root_rid) {
-            Ok(resource) => Arc::clone(&resource.root),
+        let (root, root_path) = match borrowed.resource_table.get::<StaticRootResource>(root_rid) {
+            Ok(resource) => (Arc::clone(&resource.root), resource.root_path.clone()),
             Err(_) => {
                 return StaticResolveOutcome {
                     result: static_miss(500, Some("VAEL_HTTP_CLOSED"), "Internal Server Error"),
@@ -1981,13 +2005,92 @@ async fn op_vael_http_static_resolve(
         let driver = borrowed
             .try_borrow::<HttpState>()
             .and_then(|http_state| http_state.driver.clone());
-        (root, response_budget, driver)
+        (root, root_path, response_budget, driver)
     };
     let Some(driver) = driver else {
         return StaticResolveOutcome {
             result: static_miss(500, Some("VAEL_HTTP_NO_EXECUTOR"), "Internal Server Error"),
         };
     };
+
+    // Per-file `fs:read` mediation: the candidate under the anchored
+    // root (plus the index file for directory requests) must pass
+    // before the confined static opener sees it. The index candidate
+    // is checked whenever the opener could serve it: empty rel_path
+    // (`GET /`), trailing-slash directory requests, AND any request
+    // whose candidate is an existing directory with no trailing
+    // slash (`GET /sub`) — the confined opener serves `indexFile`
+    // for all of those (H3). Re-run right after the blocking I/O
+    // below so a `revokeSync` landing during the await still wins.
+    let static_candidate = {
+        let mut candidate = root_path.clone();
+        for segment in rel_path.split('/') {
+            if !segment.is_empty() && segment != "." {
+                candidate.push(segment);
+            }
+        }
+        candidate
+    };
+    let rel_path_check = rel_path.clone();
+    let index_file_check = index_file.clone();
+    let check_static_candidates = |snap: &crate::perm_state::NetPermSnapshot| -> bool {
+        if snap.fast_path {
+            return true;
+        }
+        let candidate_is_dir =
+            std::fs::symlink_metadata(&static_candidate).is_ok_and(|meta| meta.is_dir());
+        let mut candidates = vec![static_candidate.clone()];
+        if has_index
+            && (rel_path_check.is_empty() || rel_path_check.ends_with('/') || candidate_is_dir)
+        {
+            candidates.push(static_candidate.join(&index_file_check));
+        }
+        candidates.iter().all(|path| {
+            crate::perm_state::check_fs_host_checked(
+                &snap.engine,
+                snap.cwd_path(),
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path.to_string_lossy(),
+                false,
+                "vael:http",
+                "static",
+            )
+            .is_ok()
+        })
+    };
+    // Exact-path check used after the blocking open: authorizes the
+    // one path `StaticRoot::open_file` actually opened (reported via
+    // `served_index`), never a fresh filesystem probe. Re-probing
+    // `candidate_is_dir` after `spawn_blocking` would lose a
+    // directory-swap race (candidate a file before the open, a
+    // directory during it — the index bytes would sail through with
+    // only the candidate path authorized).
+    let check_static_exact =
+        |snap: &crate::perm_state::NetPermSnapshot, served_index: bool| -> bool {
+            if snap.fast_path {
+                return true;
+            }
+            let path = if served_index {
+                static_candidate.join(&index_file_check)
+            } else {
+                static_candidate.clone()
+            };
+            crate::perm_state::check_fs_host_checked(
+                &snap.engine,
+                snap.cwd_path(),
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path.to_string_lossy(),
+                false,
+                "vael:http",
+                "static",
+            )
+            .is_ok()
+        };
+    if !check_static_candidates(&snap) {
+        return StaticResolveOutcome {
+            result: static_miss(403, Some("VAEL_PERMISSION_DENIED"), "Permission Denied"),
+        };
+    }
 
     let index_owned = if has_index { Some(index_file) } else { None };
     // Acquire the static-I/O permit asynchronously BEFORE `spawn_blocking`
@@ -2020,6 +2123,23 @@ async fn op_vael_http_static_resolve(
         Ok(result) => result,
         Err(_) => static_miss(500, Some("VAEL_HTTP_INTERNAL"), "Internal Server Error"),
     };
+    // Post-blocking re-check (H3 race): bytes already read from disk
+    // are only handed to JS if the live engine still grants the
+    // exact path the blocking open actually opened (`served_index`
+    // from `OpenedStaticFile`), after the await.
+    let served_index = match &result {
+        StaticResolveResult::File { served_index, .. }
+        | StaticResolveResult::NotModified { served_index, .. }
+        | StaticResolveResult::RangeNotSatisfiable { served_index, .. } => Some(*served_index),
+        StaticResolveResult::Miss { .. } => None,
+    };
+    if let Some(served_index) = served_index
+        && !check_static_exact(&snap, served_index)
+    {
+        return StaticResolveOutcome {
+            result: static_miss(403, Some("VAEL_PERMISSION_DENIED"), "Permission Denied"),
+        };
+    }
     if request_rid >= 0
         && let StaticResolveResult::File {
             guard: guard @ Some(_),
@@ -2477,7 +2597,85 @@ fn op_vael_http_listen<'s>(
         );
     }
 
-    let std_listener = match std::net::TcpListener::bind((host.as_str(), port_u16)) {
+    // Permission: `net:listen` on the bind endpoint before binding.
+    // M1: hostname binds are DNS-checked, resolved ONCE, checked on
+    // every resolved IP, and the first vetted addr is bound directly.
+    let snap = crate::perm_state::NetPermSnapshot::from_state(state);
+    let mut vetted_bind_addr: Option<std::net::SocketAddr> = None;
+    if !snap.fast_path {
+        let literal_ip = host.parse::<std::net::IpAddr>().ok();
+        macro_rules! deny_return {
+            ($denied:expr) => {{
+                counts.servers.fetch_sub(1, Ordering::Relaxed);
+                return failure(
+                    scope,
+                    "PermissionDenied",
+                    Some("VAEL_PERMISSION_DENIED"),
+                    &format!("Permission denied: {}", $denied.verb.name()),
+                );
+            }};
+        }
+        if let Err(denied) = crate::perm_state::check_net_listen(
+            &snap.engine,
+            vaeljs_module_policy::permissions::Transport::Tcp,
+            Some(&host),
+            Some(port_u16),
+            literal_ip,
+            "vael:http",
+            "listen",
+        ) {
+            deny_return!(&denied);
+        }
+        if literal_ip.is_none() {
+            if let Err(denied) =
+                crate::perm_state::check_net_dns(&snap.engine, &host, None, "vael:http", "listen")
+            {
+                deny_return!(&denied);
+            }
+            use std::net::ToSocketAddrs as _;
+            let resolved: Vec<std::net::SocketAddr> =
+                match (host.as_str(), port_u16).to_socket_addrs() {
+                    Ok(addrs) => addrs.collect(),
+                    Err(err) => {
+                        counts.servers.fetch_sub(1, Ordering::Relaxed);
+                        return failure(
+                            scope,
+                            "Error",
+                            Some("VAEL_HTTP_BIND"),
+                            &format!("failed to bind listener: {err}"),
+                        );
+                    }
+                };
+            if resolved.is_empty() {
+                counts.servers.fetch_sub(1, Ordering::Relaxed);
+                return failure(
+                    scope,
+                    "Error",
+                    Some("VAEL_HTTP_BIND"),
+                    "failed to bind listener: no addresses resolved",
+                );
+            }
+            for addr in &resolved {
+                if let Err(denied) = crate::perm_state::check_net_listen(
+                    &snap.engine,
+                    vaeljs_module_policy::permissions::Transport::Tcp,
+                    Some(&host),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "vael:http",
+                    "listen",
+                ) {
+                    deny_return!(&denied);
+                }
+            }
+            vetted_bind_addr = resolved.first().copied();
+        }
+    }
+
+    let std_listener = match match vetted_bind_addr {
+        Some(addr) => std::net::TcpListener::bind(addr),
+        None => std::net::TcpListener::bind((host.as_str(), port_u16)),
+    } {
         Ok(l) => l,
         Err(err) => {
             counts.servers.fetch_sub(1, Ordering::Relaxed);
@@ -2528,6 +2726,28 @@ fn op_vael_http_listen<'s>(
         (listener, local_addr)
     };
 
+    if port_u16 == 0
+        && !snap.fast_path
+        && let Err(denied) = crate::perm_state::check_net_listen_assigned_denied_for_host(
+            &snap.engine,
+            snap.cwd_path(),
+            &local_addr.ip().to_string(),
+            local_addr.port(),
+            "vael:http",
+            "listen",
+            vaeljs_module_policy::permissions::Transport::Tcp,
+            Some(&host),
+        )
+    {
+        counts.servers.fetch_sub(1, Ordering::Relaxed);
+        return failure(
+            scope,
+            "PermissionDenied",
+            Some("VAEL_PERMISSION_DENIED"),
+            &format!("Permission denied: {}", denied.verb.name()),
+        );
+    }
+
     let (req_tx, req_rx) = mpsc::channel::<IncomingRequest>(REQUEST_CHANNEL_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -2555,6 +2775,7 @@ fn op_vael_http_listen<'s>(
         accept_active_conns,
         accept_conns_drained,
         Arc::clone(&drain_deadline),
+        snap,
     ));
 
     let inner = Arc::new(ServerInner {
@@ -2601,7 +2822,9 @@ async fn run_accept_loop(
     active_conns: Arc<AtomicUsize>,
     conns_drained: Arc<Notify>,
     drain_deadline: Arc<StdMutex<Option<tokio::time::Instant>>>,
+    perm: crate::perm_state::NetPermSnapshot,
 ) {
+    let local_addr = listener.local_addr().ok();
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -2642,6 +2865,30 @@ async fn run_accept_loop(
                 continue;
             }
         };
+
+        // Admission (`net:accept`) before the connection is served:
+        // denied peers are closed here and never reach a handler.
+        if !perm.fast_path {
+            let admitted = match local_addr {
+                Some(local) => crate::perm_state::check_net_accept(
+                    &perm.engine,
+                    vaeljs_module_policy::permissions::Transport::Tcp,
+                    Some(&local.ip().to_string()),
+                    local.port(),
+                    remote_addr.ip(),
+                    remote_addr.port(),
+                    "vael:http",
+                    "accept",
+                )
+                .is_ok(),
+                None => false,
+            };
+            if !admitted {
+                drop(stream);
+                drop(permit);
+                continue;
+            }
+        }
 
         let conn_guard =
             ActiveConnGuard::new(Arc::clone(&active_conns), Arc::clone(&conns_drained));

@@ -163,6 +163,17 @@ function createVaelFetch(host) {
     freeze(FetchError);
 
     function makeFetchError(err) {
+        if (hasOwn(err, "code") && err.code === "VAEL_PERMISSION_DENIED") {
+            const permErr = new makeError(
+                hasOwn(err, "message") ? err.message : "Permission denied",
+            );
+            defineOwn(permErr, "name", "PermissionDenied", false, true);
+            defineOwn(permErr, "code", err.code, true, false);
+            if (hasOwn(err, "permission")) {
+                defineOwn(permErr, "permission", err.permission, true, false);
+            }
+            return permErr;
+        }
         if (hasOwn(err, "aborted") && err.aborted === true) {
             return hasOwn(err, "reason") && err.reason !== undefined
                 ? err.reason

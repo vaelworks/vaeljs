@@ -50,6 +50,20 @@ struct Job {
     socket: Arc<UdpSocket>,
     request: Request,
     permit: Option<Permit>,
+    /// Checked-path permission snapshot for receive admission
+    /// (`net:receive` is enforced in the driver poll, before the
+    /// datagram is delivered to JS; denied datagrams are dropped).
+    perm: Option<crate::perm_state::PermSnapshot>,
+}
+
+/// Checked-path permission snapshot for this context (`None` on the
+/// sealed fast path, where every check is skipped).
+fn dgram_snap(ctx: &Ctx<'_>) -> Option<crate::perm_state::PermSnapshot> {
+    crate::perm_state::net_snapshot_checked_from(ctx)
+}
+
+fn perm_denied<T>(ctx: &Ctx<'_>, message: &'static str) -> Result<T> {
+    as_js(ctx, Err(DgramError::new("ERR_ACCESS_DENIED", message)))
 }
 
 enum Reply {
@@ -66,6 +80,25 @@ impl Job {
         match &self.request {
             Request::Receive => match retry(self.socket.recv_from(scratch))? {
                 Ok((size, peer)) => {
+                    // Checked mode: a denied peer's datagram is
+                    // dropped here (already consumed from the kernel)
+                    // and the job keeps polling for the next one.
+                    if let Some(snap) = &self.perm {
+                        let peer_host = peer.ip().to_string();
+                        if crate::perm_state::check_net_datagram_snapshot(
+                            snap,
+                            vaeljs_module_policy::permissions::NetVerb::Receive,
+                            Some(&peer_host),
+                            Some(peer.port()),
+                            Some(peer.ip()),
+                            "node:dgram",
+                            "receive",
+                        )
+                        .is_err()
+                        {
+                            return None;
+                        }
+                    }
                     Some(dgram::check_payload(size, peer.is_ipv6()).and_then(|()| {
                         // Reserve against the global completion budget, not
                         // a small dgram-only cap: the cap check counts every
@@ -83,6 +116,36 @@ impl Job {
                 Err(error) => Some(Err(error)),
             },
             Request::Send(data, target) => {
+                // R2-L1: re-check `net:send` in the driver poll so a
+                // `revokeSync` landing while this send sat queued for
+                // backpressure retry takes effect before the datagram
+                // leaves. (The submit-time check in `dgramSend` cannot
+                // see a later revocation.)
+                if let Some(snap) = &self.perm {
+                    let (check_host, check_port, check_ip) = match target {
+                        Some(addr) => (addr.ip().to_string(), Some(addr.port()), Some(addr.ip())),
+                        None => match self.socket.peer_addr() {
+                            Ok(peer) => (peer.ip().to_string(), Some(peer.port()), Some(peer.ip())),
+                            Err(_) => (String::new(), None, None),
+                        },
+                    };
+                    if crate::perm_state::check_net_datagram_snapshot(
+                        snap,
+                        vaeljs_module_policy::permissions::NetVerb::Send,
+                        Some(&check_host),
+                        check_port,
+                        check_ip,
+                        "node:dgram",
+                        "send",
+                    )
+                    .is_err()
+                    {
+                        return Some(Err(DgramError::new(
+                            "ERR_ACCESS_DENIED",
+                            "Permission denied: net:send",
+                        )));
+                    }
+                }
                 try_send(&self.socket, data, *target).map(|result| result.map(Reply::Sent))
             }
         }
@@ -314,6 +377,7 @@ fn submit<'js>(
     socket: Arc<UdpSocket>,
     request: Request,
     permit: Permit,
+    perm: Option<crate::perm_state::PermSnapshot>,
 ) -> Result<Object<'js>> {
     let completions = reactor.completions_handle();
     if reactor.dgram.driver.is_none() {
@@ -334,6 +398,7 @@ fn submit<'js>(
             socket,
             request,
             permit: Some(permit),
+            perm,
         });
     Ok(result)
 }
@@ -344,6 +409,7 @@ fn lookup<'js>(
     id: u32,
     name: String,
     ipv6: bool,
+    perm: Option<crate::perm_state::PermSnapshot>,
 ) -> Result<Object<'js>> {
     let lookup = as_js(
         &ctx,
@@ -374,6 +440,30 @@ fn lookup<'js>(
             .name("vaeljs-udp-lookup".into())
             .spawn(move || {
                 let resolved = lookup.resolve(&name, ipv6);
+                // M5: filter the returned address against explicit
+                // `net:dns` IP/CIDR denies.
+                let resolved = match (resolved, &perm) {
+                    (Ok(addr), Some(snap)) => match addr.parse::<std::net::IpAddr>() {
+                        Ok(ip)
+                            if crate::perm_state::check_net_dns_resolved_snapshot(
+                                snap,
+                                &name,
+                                ip,
+                                None,
+                                "node:dgram",
+                                "lookup",
+                            )
+                            .is_err() =>
+                        {
+                            Err(DgramError::new(
+                                "ERR_ACCESS_DENIED",
+                                "Permission denied: net:dns",
+                            ))
+                        }
+                        _ => Ok(addr),
+                    },
+                    (resolved, _) => resolved,
+                };
                 // Deadline-checked completion.
                 let addr2 = if started.elapsed() > LOOKUP_TIMEOUT {
                     Err(DgramError::new(
@@ -466,7 +556,15 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                           id: u32,
                           host: String,
                           ipv6: bool| {
-        lookup(ctx, r, id, host, ipv6)
+        let snap = dgram_snap(&ctx);
+        if let Some(s) = &snap
+            && host.parse::<std::net::IpAddr>().is_err()
+            && crate::perm_state::check_net_dns_snapshot(s, &host, None, "node:dgram", "lookup")
+                .is_err()
+        {
+            return perm_denied(&ctx, "Permission denied: net:dns");
+        }
+        lookup(ctx, r, id, host, ipv6, snap)
     });
     bind!("dgramBind", |r,
                         ctx: Ctx<'js>,
@@ -475,6 +573,15 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                         port: u16,
                         config: Config| {
         let List((reuse, only_v6, recv, send, reuse_port)) = config;
+        let snap = dgram_snap(&ctx);
+        if let Some(snap) = &snap
+            && !name.is_empty()
+            && name.parse::<std::net::IpAddr>().is_err()
+            && crate::perm_state::check_net_dns_snapshot(snap, &name, None, "node:dgram", "bind")
+                .is_err()
+        {
+            return perm_denied(&ctx, "Permission denied: net:dns");
+        }
         let entry = as_js(&ctx, r.dgram.sockets.get_mut(id))?;
         if entry.bound.is_some() {
             return as_js(
@@ -486,10 +593,36 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             );
         }
         let addr = as_js(&ctx, dgram::address(&name, port, entry.ipv6))?;
+        if let Some(snap) = &snap
+            && crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Udp,
+                Some(&name),
+                Some(port),
+                Some(addr.ip()),
+                "node:dgram",
+                "bind",
+            )
+            .is_err()
+        {
+            return perm_denied(&ctx, "Permission denied: net:listen");
+        }
         let (socket, local) = as_js(
             &ctx,
             dgram::bind(addr, reuse, only_v6, recv, send, reuse_port),
         )?;
+        if port == 0
+            && let Some(snap) = &snap
+            && crate::perm_state::check_net_listen_assigned_denied_snapshot(
+                snap,
+                &local.ip().to_string(),
+                local.port(),
+                "bind",
+            )
+            .is_err()
+        {
+            return perm_denied(&ctx, "Permission denied: net:listen");
+        }
         entry.bound = Some(Bound {
             socket: Arc::new(socket),
             local,
@@ -507,8 +640,31 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                            id: u32,
                            name: String,
                            port: u16| {
+        let snap = dgram_snap(&ctx);
+        if let Some(snap) = &snap
+            && !name.is_empty()
+            && name.parse::<std::net::IpAddr>().is_err()
+            && crate::perm_state::check_net_dns_snapshot(snap, &name, None, "node:dgram", "connect")
+                .is_err()
+        {
+            return perm_denied(&ctx, "Permission denied: net:dns");
+        }
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let addr = as_js(&ctx, dgram::address(&name, port, entry.ipv6))?;
+        if let Some(snap) = &snap
+            && crate::perm_state::check_net_datagram_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::NetVerb::Send,
+                Some(&name),
+                Some(port),
+                Some(addr.ip()),
+                "node:dgram",
+                "connect",
+            )
+            .is_err()
+        {
+            return perm_denied(&ctx, "Permission denied: net:send");
+        }
         let bound = as_js(&ctx, entry.bound())?;
         let connect = || bound.socket.connect(addr).map_err(DgramError::from);
         let result = match &r.dgram.driver {
@@ -536,6 +692,15 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                           id: u32,
                           option: String,
                           value: u32| {
+        // Multicast control fails closed in checked mode (spec 7.2).
+        if dgram_snap(&ctx).is_some()
+            && matches!(
+                option.as_str(),
+                "multicastTTL" | "multicastLoopback" | "multicastInterface"
+            )
+        {
+            return perm_denied(&ctx, "Permission denied: net:send");
+        }
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let socket = &as_js(&ctx, entry.bound())?.socket;
         as_js(
@@ -546,6 +711,9 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
     bind!(
         "dgramMembership",
         |r, ctx: Ctx<'js>, id: u32, group: String, interface: String, join: bool| {
+            if dgram_snap(&ctx).is_some() {
+                return perm_denied(&ctx, "Permission denied: net:send");
+            }
             let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
             let socket = &as_js(&ctx, entry.bound())?.socket;
             as_js(
@@ -569,6 +737,9 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
          interface: String,
          source: String,
          join: bool| {
+            if dgram_snap(&ctx).is_some() {
+                return perm_denied(&ctx, "Permission denied: net:send");
+            }
             let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
             let socket = &as_js(&ctx, entry.bound())?.socket;
             as_js(
@@ -588,7 +759,15 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let socket = as_js(&ctx, entry.bound())?.socket.clone();
         let permit = as_js(&ctx, entry.admit_recv())?;
-        submit(&ctx, r, id, socket, Request::Receive, permit)
+        submit(
+            &ctx,
+            r,
+            id,
+            socket,
+            Request::Receive,
+            permit,
+            dgram_snap(&ctx),
+        )
     });
     bind!("dgramSend", |r,
                         ctx: Ctx<'js>,
@@ -604,6 +783,42 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         } else {
             Some(as_js(&ctx, dgram::address(&name, port, entry.ipv6))?)
         };
+        let snap = dgram_snap(&ctx);
+        if let Some(snap) = &snap {
+            if !name.is_empty()
+                && name.parse::<std::net::IpAddr>().is_err()
+                && crate::perm_state::check_net_dns_snapshot(
+                    snap,
+                    &name,
+                    None,
+                    "node:dgram",
+                    "send",
+                )
+                .is_err()
+            {
+                return perm_denied(&ctx, "Permission denied: net:dns");
+            }
+            let (check_host, check_port, check_ip) = match target {
+                Some(addr) => (name.clone(), addr.port(), Some(addr.ip())),
+                None => match socket.peer_addr() {
+                    Ok(peer) => (peer.ip().to_string(), peer.port(), Some(peer.ip())),
+                    Err(_) => (name.clone(), port, None),
+                },
+            };
+            if crate::perm_state::check_net_datagram_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::NetVerb::Send,
+                Some(&check_host),
+                Some(check_port),
+                check_ip,
+                "node:dgram",
+                "send",
+            )
+            .is_err()
+            {
+                return perm_denied(&ctx, "Permission denied: net:send");
+            }
+        }
         enum SendOutcome {
             Sent(usize),
             Retry(Vec<u8>),
@@ -626,10 +841,18 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         )?;
         match as_js(&ctx, outcome)? {
             SendOutcome::Sent(size) => (size as u32).into_js(&ctx),
-            SendOutcome::Retry(data) => {
-                submit(&ctx, r, id, socket, Request::Send(data, target), permit)
-                    .map(Object::into_value)
-            }
+            SendOutcome::Retry(data) => submit(
+                &ctx,
+                r,
+                id,
+                socket,
+                Request::Send(data, target),
+                permit,
+                // L5: preserve the snapshot so the driver re-checks
+                // `net:send` against the live engine at execution.
+                snap.clone(),
+            )
+            .map(Object::into_value),
         }
     });
     bind!("dgramSetRef", |r, id: f64, refed: bool| {
@@ -660,6 +883,7 @@ mod tests {
             socket: socket.clone(),
             request: Request::Send(vec![b'a'], None),
             permit: Some(entry.admit_send().unwrap()),
+            perm: None,
         });
         driver.submit(Job {
             socket_id: id,
@@ -667,6 +891,7 @@ mod tests {
             socket,
             request: Request::Receive,
             permit: Some(entry.admit_recv().unwrap()),
+            perm: None,
         });
 
         driver.reassociate(id, &completions, || {

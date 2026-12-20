@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use rquickjs::{Ctx, Function, Object, Promise, Result, String as JsString, TypedArray};
 use vaeljs_node_core::quic::{
     Engine, EngineEvent, MAX_DATAGRAM_RECEIVE_BUFFER, Options, QuicError, ReadResult,
-    client_config as quic_client_config, server_config as quic_server_config,
+    client_config_with_migration as quic_client_config_mig,
+    server_config_with_migration as quic_server_config_mig,
 };
 
 use crate::native::{make_coded_error, new_null_proto_object, with_uint8_array_bytes_non_shared};
@@ -37,6 +38,7 @@ enum Cmd {
     Listen {
         op: OpId,
         options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     /// Listen whose bind address was already resolved off the driver thread
     /// (NQUIC-11), so a slow resolver cannot stall every endpoint.
@@ -44,22 +46,26 @@ enum Cmd {
         op: OpId,
         options: Options,
         bind: SocketAddr,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     ListenOn {
         op: OpId,
         endpoint: u32,
         options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     Connect {
         op: OpId,
         address: String,
         options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     ConnectOn {
         op: OpId,
         endpoint: u32,
         address: String,
         options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     /// A connect whose hostname was already resolved off the driver thread.
     ConnectResolved {
@@ -71,6 +77,11 @@ enum Cmd {
         /// Pre-resolved bind address for a fresh endpoint, when the caller
         /// supplied a hostname `address` (NQUIC-11).
         bind: Option<SocketAddr>,
+        /// Permission snapshot carried across the worker resolution so
+        /// the driver re-checks `net:connect` right before emitting
+        /// the Initial (a `revokeSync` landing during resolution must
+        /// still win, H5).
+        perm: Option<crate::perm_state::PermSnapshot>,
     },
     /// A pre-driver failure (for example DNS resolution) reported as a rejection.
     Fail {
@@ -284,6 +295,123 @@ fn finish_quic_error(queue: &CompletionQueue, op: OpId, error: QuicError) {
     finish_error(queue, op, error.code.to_owned(), error.message);
 }
 
+fn quic_denied(denied: &vaeljs_module_policy::permissions::PermissionDenied) -> QuicError {
+    QuicError::new(
+        "ERR_ACCESS_DENIED",
+        format!("Permission denied: {}", denied.verb.name()),
+    )
+}
+
+/// Splits a `host:port` / `[v6]:port` address into host text and port.
+fn split_host_port(address: &str) -> Option<(String, u16)> {
+    let trimmed = address.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        return Some((host.to_owned(), tail.strip_prefix(':')?.parse().ok()?));
+    }
+    let (host, port) = trimmed.rsplit_once(':')?;
+    Some((host.to_owned(), port.parse().ok()?))
+}
+
+/// Resolves every candidate for `address` (no first-only truncation).
+fn parse_all_addresses(address: &str) -> std::result::Result<Vec<SocketAddr>, String> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let addrs: Vec<SocketAddr> = address
+        .to_socket_addrs()
+        .map_err(|_| "Invalid QUIC address".to_owned())?
+        .collect();
+    if addrs.is_empty() {
+        Err("Invalid QUIC address".to_owned())
+    } else {
+        Ok(addrs)
+    }
+}
+
+/// Checked-path remote resolution: every candidate is authorized
+/// before the first addr is handed to the engine, so no QUIC Initial
+/// is sent to an unauthorized address.
+fn resolve_checked_remote(
+    perm: Option<&crate::perm_state::PermSnapshot>,
+    address: &str,
+) -> std::result::Result<SocketAddr, QuicError> {
+    let Some(snap) = perm else {
+        return parse_address(address)
+            .map_err(|_| QuicError::invalid("Invalid QUIC remote address"));
+    };
+    // DNS + logical connect before any resolution (H4).
+    quic_connect_request(snap, address)?;
+    let addrs = parse_all_addresses(address)
+        .map_err(|_| QuicError::invalid("Invalid QUIC remote address"))?;
+    let host = split_host_port(address)
+        .map(|(h, _)| h)
+        .unwrap_or_else(|| addrs[0].ip().to_string());
+    for addr in &addrs {
+        crate::perm_state::check_net_connect_resolved_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::Transport::Quic,
+            Some(&host),
+            addr.port(),
+            addr.ip(),
+            None,
+            None,
+            0,
+            0,
+            "node:quic",
+            "connect",
+        )
+        .map_err(|denied| quic_denied(&denied))?;
+    }
+    Ok(addrs[0])
+}
+
+/// Worker-thread variant of [`resolve_checked_remote`]: resolves all
+/// candidates, authorizes each, and returns the first addr. Errors
+/// carry `(code, message)` for the `Cmd::Fail` rejection path.
+fn parse_all_addresses_checked(
+    address: &str,
+    perm: Option<&crate::perm_state::PermSnapshot>,
+) -> std::result::Result<SocketAddr, (String, String)> {
+    let invalid = || {
+        (
+            "ERR_INVALID_ARG_VALUE".to_owned(),
+            "Invalid QUIC remote address".to_owned(),
+        )
+    };
+    let Some(snap) = perm else {
+        return parse_address(address).map_err(|_| invalid());
+    };
+    quic_connect_request(snap, address)
+        .map_err(|error| (error.code.to_owned(), error.message.clone()))?;
+    let addrs = parse_all_addresses(address).map_err(|_| invalid())?;
+    let host = split_host_port(address)
+        .map(|(h, _)| h)
+        .unwrap_or_else(|| addrs[0].ip().to_string());
+    for addr in &addrs {
+        crate::perm_state::check_net_connect_resolved_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::Transport::Quic,
+            Some(&host),
+            addr.port(),
+            addr.ip(),
+            None,
+            None,
+            0,
+            0,
+            "node:quic",
+            "connect",
+        )
+        .map_err(|denied| {
+            (
+                "ERR_ACCESS_DENIED".to_owned(),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        })?;
+    }
+    Ok(addrs[0])
+}
+
 fn parse_address(address: &str) -> std::result::Result<SocketAddr, String> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Ok(addr);
@@ -293,6 +421,66 @@ fn parse_address(address: &str) -> std::result::Result<SocketAddr, String> {
         .ok()
         .and_then(|mut addrs| addrs.next())
         .ok_or_else(|| "Invalid QUIC address".to_owned())
+}
+
+/// Checked bind resolution (H4/M1): hostname binds are DNS-checked,
+/// listen-checked logically, resolved once, and listen-checked on
+/// every resolved IP; the first vetted addr is returned for direct
+/// binding (never re-resolved). Literal binds are listen-checked
+/// with their concrete IP.
+fn resolve_checked_bind(
+    perm: Option<&crate::perm_state::PermSnapshot>,
+    address: &str,
+) -> std::result::Result<SocketAddr, QuicError> {
+    let Some(snap) = perm else {
+        return parse_address(address).map_err(|_| QuicError::invalid("Invalid QUIC bind address"));
+    };
+    let (host, port) =
+        split_host_port(address).ok_or_else(|| QuicError::invalid("Invalid QUIC bind address"))?;
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Quic,
+                Some(&host),
+                Some(port),
+                Some(ip),
+                "node:quic",
+                "listen",
+            )
+            .map_err(|denied| quic_denied(&denied))?;
+            Ok(SocketAddr::new(ip, port))
+        }
+        Err(_) => {
+            crate::perm_state::check_net_dns_snapshot(snap, &host, None, "node:quic", "listen")
+                .map_err(|denied| quic_denied(&denied))?;
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Quic,
+                Some(&host),
+                Some(port),
+                None,
+                "node:quic",
+                "listen",
+            )
+            .map_err(|denied| quic_denied(&denied))?;
+            let addrs = parse_all_addresses(address)
+                .map_err(|_| QuicError::invalid("Invalid QUIC bind address"))?;
+            for addr in &addrs {
+                crate::perm_state::check_net_listen_snapshot(
+                    snap,
+                    vaeljs_module_policy::permissions::Transport::Quic,
+                    Some(&host),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "node:quic",
+                    "listen",
+                )
+                .map_err(|denied| quic_denied(&denied))?;
+            }
+            Ok(addrs[0])
+        }
+    }
 }
 
 fn endpoint_json(endpoint: u32, local: SocketAddr) -> String {
@@ -363,6 +551,33 @@ struct PendingEvent {
     datagram: Option<(u32, usize)>,
 }
 
+/// Per-endpoint server admission filter (`net:accept`): first
+/// contact from each peer is checked in `pump_endpoint` before the
+/// engine sees the datagram; denied peers stay dropped.
+struct AcceptFilter {
+    perm: crate::perm_state::PermSnapshot,
+    local_host: String,
+    local_port: u16,
+    admitted: std::collections::HashSet<SocketAddr>,
+    denied: std::collections::HashSet<SocketAddr>,
+    /// Engine revision cached admissions were decided under; any
+    /// advance (`revokeSync`) invalidates both sets.
+    revision: u64,
+}
+
+/// Bounded admission-cache insertion (H5): spoofed sources cannot
+/// grow the sets without bound; evicted peers are re-checked on
+/// their next datagram, never silently admitted.
+fn insert_bounded(set: &mut std::collections::HashSet<SocketAddr>, addr: SocketAddr) {
+    const MAX_CACHED_PEERS: usize = 256;
+    if set.len() >= MAX_CACHED_PEERS
+        && let Some(old) = set.iter().next().copied()
+    {
+        set.remove(&old);
+    }
+    set.insert(addr);
+}
+
 struct Driver {
     control: Arc<Control>,
     engine: Engine,
@@ -371,6 +586,7 @@ struct Driver {
     pending_datagram_bytes: HashMap<(u32, u32), usize>,
     event_waiters: HashMap<u32, VecDeque<OpId>>,
     read_waiters: HashMap<(u32, u64), VecDeque<(OpId, usize)>>,
+    accept_filter: HashMap<u32, AcceptFilter>,
 }
 
 impl Driver {
@@ -383,6 +599,7 @@ impl Driver {
             pending_datagram_bytes: HashMap::new(),
             event_waiters: HashMap::new(),
             read_waiters: HashMap::new(),
+            accept_filter: HashMap::new(),
         };
         driver.loop_forever();
     }
@@ -449,21 +666,25 @@ impl Driver {
         let now = Instant::now();
         let queue = Arc::clone(self.queue());
         match command {
-            Cmd::Listen { op, options } => match self.listen(options) {
+            Cmd::Listen { op, options, perm } => match self.listen(options, perm) {
                 Ok(json) => finish_json(&queue, op, json),
                 Err(error) => finish_quic_error(&queue, op, error),
             },
-            Cmd::ListenResolved { op, options, bind } => {
-                match self.listen_resolved(options, bind) {
-                    Ok(json) => finish_json(&queue, op, json),
-                    Err(error) => finish_quic_error(&queue, op, error),
-                }
-            }
+            Cmd::ListenResolved {
+                op,
+                options,
+                bind,
+                perm,
+            } => match self.listen_resolved(options, bind, perm) {
+                Ok(json) => finish_json(&queue, op, json),
+                Err(error) => finish_quic_error(&queue, op, error),
+            },
             Cmd::ListenOn {
                 op,
                 endpoint,
                 options,
-            } => match self.listen_on(endpoint, options) {
+                perm,
+            } => match self.listen_on(endpoint, options, perm) {
                 Ok(()) => finish_json(&queue, op, "null".to_owned()),
                 Err(error) => finish_quic_error(&queue, op, error),
             },
@@ -471,7 +692,8 @@ impl Driver {
                 op,
                 address,
                 options,
-            } => match self.connect(address, options) {
+                perm,
+            } => match self.connect(address, options, perm) {
                 Ok(json) => {
                     finish_json(&queue, op, json);
                     self.pump_endpoints();
@@ -483,7 +705,8 @@ impl Driver {
                 endpoint,
                 address,
                 options,
-            } => match self.connect_on(endpoint, address, options) {
+                perm,
+            } => match self.connect_on(endpoint, address, options, perm) {
                 Ok(json) => finish_json(&queue, op, json),
                 Err(error) => finish_quic_error(&queue, op, error),
             },
@@ -494,9 +717,32 @@ impl Driver {
                 servername,
                 mut options,
                 bind,
+                perm,
             } => {
+                // H5: re-check `net:connect` against the LIVE engine
+                // (the snapshot shares the tree engine Arc) right
+                // before any Initial can be emitted.
+                let recheck = match &perm {
+                    Some(snap) => crate::perm_state::check_net_connect_resolved_snapshot(
+                        snap,
+                        vaeljs_module_policy::permissions::Transport::Quic,
+                        Some(&servername),
+                        remote.port(),
+                        remote.ip(),
+                        None,
+                        None,
+                        0,
+                        0,
+                        "node:quic",
+                        "connect",
+                    )
+                    .map_err(|denied| quic_denied(&denied)),
+                    None => Ok(()),
+                };
                 options.servername = Some(servername.clone());
-                match self.connect_resolved_bound(endpoint, remote, servername, options, bind) {
+                match recheck.and_then(|()| {
+                    self.connect_resolved_bound(endpoint, remote, servername, options, bind, perm)
+                }) {
                     Ok(json) => {
                         finish_json(&queue, op, json);
                         self.pump_endpoints();
@@ -609,6 +855,7 @@ impl Driver {
                 self.pump_endpoint(endpoint);
                 self.fail_endpoint_waiters(endpoint);
                 self.endpoints.remove(&endpoint);
+                self.accept_filter.remove(&endpoint);
                 self.engine.remove_endpoint(endpoint);
                 // NQUIC-07: do not retain an incoming queue (or its key in
                 // the per-wakeup emptiness scan) for a dead endpoint.
@@ -618,6 +865,7 @@ impl Driver {
             Cmd::EndpointDestroy { endpoint } => {
                 self.fail_endpoint_waiters(endpoint);
                 self.endpoints.remove(&endpoint);
+                self.accept_filter.remove(&endpoint);
                 self.engine.remove_endpoint(endpoint);
                 self.control.lock().incoming.remove(&endpoint);
             }
@@ -632,10 +880,23 @@ impl Driver {
         }
     }
 
-    fn listen(&mut self, options: Options) -> std::result::Result<String, QuicError> {
-        let address = options.address.as_deref().unwrap_or("0.0.0.0:0");
-        let (socket, local) = bind(address)?;
-        self.listen_bound(options, socket, local)
+    fn listen(
+        &mut self,
+        options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
+    ) -> std::result::Result<String, QuicError> {
+        let address = options
+            .address
+            .clone()
+            .unwrap_or_else(|| "0.0.0.0:0".to_owned());
+        let (socket, local) = match &perm {
+            Some(_) => {
+                let addr = resolve_checked_bind(perm.as_ref(), &address)?;
+                bind_addr(addr)?
+            }
+            None => bind(&address)?,
+        };
+        self.listen_bound(options, socket, local, &address, perm)
     }
 
     /// Listen on an already-resolved bind address (NQUIC-11): the only
@@ -644,9 +905,35 @@ impl Driver {
         &mut self,
         options: Options,
         bind_address: SocketAddr,
+        perm: Option<crate::perm_state::PermSnapshot>,
     ) -> std::result::Result<String, QuicError> {
+        let requested = bind_address.port();
+        if let Some(snap) = &perm {
+            let host = bind_address.ip().to_string();
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Quic,
+                Some(&host),
+                Some(bind_address.port()),
+                Some(bind_address.ip()),
+                "node:quic",
+                "listen",
+            )
+            .map_err(|denied| quic_denied(&denied))?;
+        }
         let (socket, local) = bind_addr(bind_address)?;
-        self.listen_bound(options, socket, local)
+        if requested == 0
+            && let Some(snap) = &perm
+            && let Err(denied) = crate::perm_state::check_net_listen_assigned_denied_snapshot(
+                snap,
+                &local.ip().to_string(),
+                local.port(),
+                "listen",
+            )
+        {
+            return Err(quic_denied(&denied));
+        }
+        self.listen_bound(options, socket, local, "", perm)
     }
 
     fn listen_bound(
@@ -654,8 +941,27 @@ impl Driver {
         options: Options,
         socket: UdpSocket,
         local: SocketAddr,
+        bind_address: &str,
+        perm: Option<crate::perm_state::PermSnapshot>,
     ) -> std::result::Result<String, QuicError> {
-        let server = quic_server_config(&options)?;
+        // Ephemeral bind via the synchronous path: refuse to publish
+        // when the assigned port is exactly denied.
+        if bind_address
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            == Some(0)
+            && let Some(snap) = &perm
+            && let Err(denied) = crate::perm_state::check_net_listen_assigned_denied_snapshot(
+                snap,
+                &local.ip().to_string(),
+                local.port(),
+                "listen",
+            )
+        {
+            return Err(quic_denied(&denied));
+        }
+        let server = quic_server_config_mig(&options, perm.is_none())?;
         let endpoint = self.engine.add_endpoint(Some(server))?;
         self.engine
             .set_handshake_timeout(endpoint, options.handshake_timeout());
@@ -663,12 +969,64 @@ impl Driver {
             self.engine.remove_endpoint(endpoint);
             return Err(error);
         }
+        if let Some(snap) = perm {
+            self.accept_filter.insert(
+                endpoint,
+                AcceptFilter {
+                    revision: snap.engine.revision(),
+                    perm: snap,
+                    local_host: local.ip().to_string(),
+                    local_port: local.port(),
+                    admitted: std::collections::HashSet::new(),
+                    denied: std::collections::HashSet::new(),
+                },
+            );
+        }
         self.pump_endpoint(endpoint);
         Ok(endpoint_json(endpoint, local))
     }
 
-    fn listen_on(&mut self, endpoint: u32, options: Options) -> std::result::Result<(), QuicError> {
-        let server = quic_server_config(&options)?;
+    fn listen_on(
+        &mut self,
+        endpoint: u32,
+        options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
+    ) -> std::result::Result<(), QuicError> {
+        let server = quic_server_config_mig(&options, perm.is_none())?;
+        if let Some(snap) = &perm {
+            // H4: ALWAYS authorize `net:listen` against the actual
+            // bound local address; fail closed if unavailable.
+            let local = self
+                .endpoints
+                .get(&endpoint)
+                .and_then(|handle| handle.socket.local_addr().ok())
+                .ok_or_else(|| {
+                    QuicError::new("ERR_ACCESS_DENIED", "Permission denied: net:listen")
+                })?;
+            let host = local.ip().to_string();
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Quic,
+                Some(&host),
+                Some(local.port()),
+                Some(local.ip()),
+                "node:quic",
+                "listen",
+            )
+            .map_err(|denied| quic_denied(&denied))?;
+            let perm = perm.clone().expect("checked above");
+            self.accept_filter.insert(
+                endpoint,
+                AcceptFilter {
+                    revision: perm.engine.revision(),
+                    perm,
+                    local_host: local.ip().to_string(),
+                    local_port: local.port(),
+                    admitted: std::collections::HashSet::new(),
+                    denied: std::collections::HashSet::new(),
+                },
+            );
+        }
         self.engine.enable_server(endpoint, server)?;
         self.engine
             .set_handshake_timeout(endpoint, options.handshake_timeout());
@@ -680,12 +1038,12 @@ impl Driver {
         &mut self,
         address: String,
         mut options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     ) -> std::result::Result<String, QuicError> {
-        let remote = parse_address(&address)
-            .map_err(|_| QuicError::invalid("Invalid QUIC remote address"))?;
+        let remote = resolve_checked_remote(perm.as_ref(), &address)?;
         let servername = options.server_name_for(&address);
         options.servername = Some(servername.clone());
-        self.connect_resolved(None, remote, servername, options)
+        self.connect_resolved(None, remote, servername, options, perm)
     }
 
     fn connect_on(
@@ -693,12 +1051,12 @@ impl Driver {
         endpoint: u32,
         address: String,
         mut options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     ) -> std::result::Result<String, QuicError> {
-        let remote = parse_address(&address)
-            .map_err(|_| QuicError::invalid("Invalid QUIC remote address"))?;
+        let remote = resolve_checked_remote(perm.as_ref(), &address)?;
         let servername = options.server_name_for(&address);
         options.servername = Some(servername.clone());
-        self.connect_resolved(Some(endpoint), remote, servername, options)
+        self.connect_resolved(Some(endpoint), remote, servername, options, perm)
     }
 
     /// Creates a client session against an already-resolved address.
@@ -711,8 +1069,9 @@ impl Driver {
         remote: SocketAddr,
         servername: String,
         options: Options,
+        perm: Option<crate::perm_state::PermSnapshot>,
     ) -> std::result::Result<String, QuicError> {
-        self.connect_resolved_bound(existing, remote, servername, options, None)
+        self.connect_resolved_bound(existing, remote, servername, options, None, perm)
     }
 
     fn connect_resolved_bound(
@@ -722,8 +1081,12 @@ impl Driver {
         servername: String,
         options: Options,
         bind_address: Option<SocketAddr>,
+        perm: Option<crate::perm_state::PermSnapshot>,
     ) -> std::result::Result<String, QuicError> {
-        let (client, _) = quic_client_config(&options, &remote.to_string())?;
+        // H5: checked mode disables migration (server-side
+        // `disable_active_migration` is honoured by quinn clients,
+        // and our own servers never set a preferred address).
+        let (client, _) = quic_client_config_mig(&options, &remote.to_string(), perm.is_none())?;
         let now = Instant::now();
         let (endpoint, local) = match existing {
             Some(endpoint) => {
@@ -740,10 +1103,33 @@ impl Driver {
             }
             None => {
                 let (socket, local) = match bind_address {
-                    Some(bind_address) => bind_addr(bind_address)?,
+                    Some(bind_address) => {
+                        // H4: a pre-resolved explicit bind was vetted
+                        // in the worker; re-check on the driver too.
+                        if let Some(snap) = &perm {
+                            let host = bind_address.ip().to_string();
+                            crate::perm_state::check_net_listen_snapshot(
+                                snap,
+                                vaeljs_module_policy::permissions::Transport::Quic,
+                                Some(&host),
+                                Some(bind_address.port()),
+                                Some(bind_address.ip()),
+                                "node:quic",
+                                "listen",
+                            )
+                            .map_err(|denied| quic_denied(&denied))?;
+                        }
+                        bind_addr(bind_address)?
+                    }
                     None => {
                         let bind_address = options.address.as_deref().unwrap_or("0.0.0.0:0");
-                        bind(bind_address)?
+                        match &perm {
+                            Some(_) if options.address.is_some() => {
+                                let addr = resolve_checked_bind(perm.as_ref(), bind_address)?;
+                                bind_addr(addr)?
+                            }
+                            _ => bind(bind_address)?,
+                        }
                     }
                 };
                 let endpoint = self.engine.add_endpoint(None)?;
@@ -906,6 +1292,38 @@ impl Driver {
         };
         let mut transmits = Vec::new();
         for (data, from) in datagrams {
+            // Server admission (`net:accept`) on first contact:
+            // denied peers' datagrams never reach the engine.
+            if let Some(filter) = self.accept_filter.get_mut(&endpoint) {
+                let revision = filter.perm.engine.revision();
+                if revision != filter.revision {
+                    filter.admitted.clear();
+                    filter.denied.clear();
+                    filter.revision = revision;
+                }
+                if filter.denied.contains(&from) {
+                    continue;
+                }
+                if !filter.admitted.contains(&from) {
+                    let admitted = crate::perm_state::check_net_accept_snapshot(
+                        &filter.perm,
+                        vaeljs_module_policy::permissions::Transport::Quic,
+                        Some(&filter.local_host),
+                        filter.local_port,
+                        from.ip(),
+                        from.port(),
+                        "node:quic",
+                        "accept",
+                    )
+                    .is_ok();
+                    if admitted {
+                        insert_bounded(&mut filter.admitted, from);
+                    } else {
+                        insert_bounded(&mut filter.denied, from);
+                        continue;
+                    }
+                }
+            }
             if let Ok(mut replies) = self.engine.handle_datagram(endpoint, data, from, now) {
                 transmits.append(&mut replies);
             }
@@ -1187,6 +1605,7 @@ impl Driver {
         self.endpoints.clear();
         self.control.lock().incoming.clear();
         self.pending_events.clear();
+        self.accept_filter.clear();
         self.pending_datagram_bytes.clear();
         self.event_waiters.clear();
         self.read_waiters.clear();
@@ -1321,7 +1740,45 @@ fn submit_connect(
     endpoint: Option<u32>,
     address: String,
     options: Options,
+    perm: Option<crate::perm_state::PermSnapshot>,
 ) -> Result<()> {
+    // H4: an explicit bind address on a fresh endpoint is
+    // listen-authorized (after `net:dns` for hostnames) BEFORE any
+    // socket is bound; the worker/driver re-check resolved IPs.
+    if endpoint.is_none()
+        && options.address.is_some()
+        && let Some(snap) = &perm
+    {
+        let bind_address = options.address.as_deref().expect("checked is_some");
+        let (host, port) = split_host_port(bind_address).ok_or_else(|| {
+            throw_with_code(
+                ctx,
+                Some("Error"),
+                Some("ERR_INVALID_ARG_VALUE"),
+                "Invalid QUIC bind address",
+            )
+        })?;
+        if host.parse::<std::net::IpAddr>().is_err() {
+            crate::perm_state::check_net_dns_snapshot(snap, &host, None, "node:quic", "connect")
+                .map_err(|denied| {
+                    let error = quic_denied(&denied);
+                    throw_with_code(ctx, Some("Error"), Some(error.code), &error.message)
+                })?;
+        }
+        crate::perm_state::check_net_listen_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::Transport::Quic,
+            Some(&host),
+            Some(port),
+            host.parse::<std::net::IpAddr>().ok(),
+            "node:quic",
+            "listen",
+        )
+        .map_err(|denied| {
+            let error = quic_denied(&denied);
+            throw_with_code(ctx, Some("Error"), Some(error.code), &error.message)
+        })?;
+    }
     let bind_literal = options
         .address
         .as_deref()
@@ -1334,11 +1791,13 @@ fn submit_connect(
                 endpoint,
                 address,
                 options,
+                perm,
             },
             None => Cmd::Connect {
                 op,
                 address,
                 options,
+                perm,
             },
         };
         submit(reactor, command).map_err(|error| {
@@ -1361,40 +1820,44 @@ fn submit_connect(
     let control = Arc::clone(&runtime.control);
     let fallback = options.clone();
     let fallback_address = address.clone();
-    let job = Box::new(move || match parse_address(&address) {
-        Ok(remote) => {
-            // NQUIC-11: resolve a hostname bind address here too, so the
-            // driver thread never blocks in DNS for `connect` either.
-            let bind = match (&options.address, endpoint) {
-                (Some(bind_address), None) => match parse_address(bind_address) {
-                    Ok(bind) => Some(bind),
-                    Err(_) => {
-                        control.submit(Cmd::Fail {
-                            op,
-                            code: "ERR_INVALID_ARG_VALUE".to_owned(),
-                            message: "Invalid QUIC bind address".to_owned(),
-                        });
-                        return;
+    let perm_job = perm.clone();
+    let job = Box::new(
+        move || match parse_all_addresses_checked(&address, perm_job.as_ref()) {
+            Ok(remote) => {
+                // NQUIC-11: resolve a hostname bind address here too, so the
+                // driver thread never blocks in DNS for `connect` either.
+                // H4/M1: the bind is DNS+listen checked on every
+                // resolved IP here; the driver re-checks before bind.
+                let bind = match (&options.address, endpoint) {
+                    (Some(bind_address), None) => {
+                        match resolve_checked_bind(perm_job.as_ref(), bind_address) {
+                            Ok(bind) => Some(bind),
+                            Err(error) => {
+                                control.submit(Cmd::Fail {
+                                    op,
+                                    code: error.code.to_owned(),
+                                    message: error.message.clone(),
+                                });
+                                return;
+                            }
+                        }
                     }
-                },
-                _ => None,
-            };
-            let servername = options.server_name_for(&address);
-            control.submit(Cmd::ConnectResolved {
-                op,
-                endpoint,
-                remote,
-                servername,
-                options,
-                bind,
-            });
-        }
-        Err(_) => control.submit(Cmd::Fail {
-            op,
-            code: "ERR_INVALID_ARG_VALUE".to_owned(),
-            message: "Invalid QUIC remote address".to_owned(),
-        }),
-    });
+                    _ => None,
+                };
+                let servername = options.server_name_for(&address);
+                control.submit(Cmd::ConnectResolved {
+                    op,
+                    endpoint,
+                    remote,
+                    servername,
+                    options,
+                    bind,
+                    perm: perm_job.clone(),
+                });
+            }
+            Err((code, message)) => control.submit(Cmd::Fail { op, code, message }),
+        },
+    );
     if reactor.spawn_worker(job).is_ok() {
         return Ok(());
     }
@@ -1405,11 +1868,13 @@ fn submit_connect(
             endpoint,
             address: fallback_address,
             options: fallback,
+            perm,
         },
         None => Cmd::Connect {
             op,
             address: fallback_address,
             options: fallback,
+            perm,
         },
     };
     submit(reactor, command)
@@ -1427,15 +1892,24 @@ fn submit_listen(
     ctx: &Ctx<'_>,
     op: OpId,
     options: Options,
+    perm: Option<crate::perm_state::PermSnapshot>,
 ) -> Result<()> {
     let address = options
         .address
         .clone()
         .unwrap_or_else(|| "0.0.0.0:0".to_owned());
     if let Ok(bind) = address.parse::<SocketAddr>() {
-        return submit(reactor, Cmd::ListenResolved { op, options, bind })
-            .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))
-            .map(|_| ());
+        return submit(
+            reactor,
+            Cmd::ListenResolved {
+                op,
+                options,
+                bind,
+                perm,
+            },
+        )
+        .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))
+        .map(|_| ());
     }
     let runtime = match ensure_runtime(reactor) {
         Ok(runtime) => runtime,
@@ -1451,14 +1925,22 @@ fn submit_listen(
     };
     let control = Arc::clone(&runtime.control);
     let fallback = options.clone();
-    let job = Box::new(move || match parse_address(&address) {
-        Ok(bind) => control.submit(Cmd::ListenResolved { op, options, bind }),
-        Err(_) => control.submit(Cmd::Fail {
-            op,
-            code: "ERR_INVALID_ARG_VALUE".to_owned(),
-            message: "Invalid QUIC bind address".to_owned(),
-        }),
-    });
+    let perm_job = perm.clone();
+    let job = Box::new(
+        move || match resolve_checked_bind(perm_job.as_ref(), &address) {
+            Ok(bind) => control.submit(Cmd::ListenResolved {
+                op,
+                options,
+                bind,
+                perm: perm_job,
+            }),
+            Err(error) => control.submit(Cmd::Fail {
+                op,
+                code: error.code.to_owned(),
+                message: error.message.clone(),
+            }),
+        },
+    );
     if reactor.spawn_worker(job).is_ok() {
         return Ok(());
     }
@@ -1467,10 +1949,108 @@ fn submit_listen(
         Cmd::Listen {
             op,
             options: fallback,
+            perm,
         },
     )
     .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))?;
     Ok(())
+}
+
+/// Request-phase listen check for a QUIC bind address.
+fn quic_listen_request(
+    snap: &crate::perm_state::PermSnapshot,
+    options: &Options,
+) -> std::result::Result<(), QuicError> {
+    let bind_address = options.address.as_deref().unwrap_or("0.0.0.0:0");
+    let (host, port) = split_host_port(bind_address)
+        .ok_or_else(|| QuicError::invalid("Invalid QUIC bind address"))?;
+    // M1: hostname binds resolve once after `net:dns`; every
+    // resolved IP is listen-checked here at request phase, and the
+    // driver binds the first vetted addr without re-resolving.
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::perm_state::check_net_listen_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::Transport::Quic,
+            Some(&host),
+            Some(port),
+            Some(ip),
+            "node:quic",
+            "listen",
+        )
+        .map_err(|denied| quic_denied(&denied)),
+        Err(_) => {
+            crate::perm_state::check_net_dns_snapshot(snap, &host, None, "node:quic", "listen")
+                .map_err(|denied| quic_denied(&denied))?;
+            crate::perm_state::check_net_listen_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Quic,
+                Some(&host),
+                Some(port),
+                None,
+                "node:quic",
+                "listen",
+            )
+            .map_err(|denied| quic_denied(&denied))?;
+            let addrs = parse_all_addresses(bind_address)
+                .map_err(|_| QuicError::invalid("Invalid QUIC bind address"))?;
+            for addr in &addrs {
+                crate::perm_state::check_net_listen_snapshot(
+                    snap,
+                    vaeljs_module_policy::permissions::Transport::Quic,
+                    Some(&host),
+                    Some(addr.port()),
+                    Some(addr.ip()),
+                    "node:quic",
+                    "listen",
+                )
+                .map_err(|denied| quic_denied(&denied))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Request-phase DNS + logical-connect check for a QUIC remote.
+fn quic_connect_request(
+    snap: &crate::perm_state::PermSnapshot,
+    address: &str,
+) -> std::result::Result<(), QuicError> {
+    let (host, port) = split_host_port(address)
+        .ok_or_else(|| QuicError::invalid("Invalid QUIC remote address"))?;
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::perm_state::check_net_connect_resolved_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::Transport::Quic,
+            Some(&host),
+            port,
+            ip,
+            None,
+            None,
+            0,
+            0,
+            "node:quic",
+            "connect",
+        )
+        .map_err(|denied| quic_denied(&denied)),
+        Err(_) => {
+            crate::perm_state::check_net_dns_snapshot(snap, &host, None, "node:quic", "connect")
+                .map_err(|denied| quic_denied(&denied))?;
+            crate::perm_state::check_net_connect_snapshot(
+                snap,
+                vaeljs_module_policy::permissions::Transport::Quic,
+                Some(&host),
+                Some(port),
+                None,
+                None,
+                None,
+                0,
+                0,
+                "node:quic",
+                "connect",
+            )
+            .map_err(|denied| quic_denied(&denied))
+        }
+    }
 }
 
 fn deny(ctx: &Ctx<'_>) -> Result<()> {
@@ -1524,8 +2104,19 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let parsed = options_from(r, options).map_err(|error| {
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
+        let perm = crate::perm_state::net_snapshot_checked_from(&ctx);
+        if let Some(snap) = &perm
+            && let Err(error) = quic_listen_request(snap, &parsed)
+        {
+            return Err(throw_with_code(
+                &ctx,
+                Some("Error"),
+                Some(error.code),
+                &error.message,
+            ));
+        }
         let (op, out) = pending(&ctx, r)?;
-        submit_listen(r, &ctx, op, parsed)?;
+        submit_listen(r, &ctx, op, parsed, perm)?;
         Ok(out)
     });
     bind!("quicListenOn", |r,
@@ -1539,6 +2130,10 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let parsed = options_from(r, options).map_err(|error| {
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
+        // H4: no request-phase decoy check here — the driver
+        // authorizes `net:listen` against the endpoint's ACTUAL
+        // bound local address and fails closed if unavailable.
+        let perm = crate::perm_state::net_snapshot_checked_from(&ctx);
         let (op, out) = pending(&ctx, r)?;
         submit(
             r,
@@ -1546,6 +2141,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                 op,
                 endpoint,
                 options: parsed,
+                perm,
             },
         )
         .map_err(|error| throw_with_code(&ctx, Some("Error"), Some(error.code), &error.message))?;
@@ -1562,8 +2158,19 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let parsed = options_from(r, options).map_err(|error| {
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
+        let perm = crate::perm_state::net_snapshot_checked_from(&ctx);
+        if let Some(snap) = &perm
+            && let Err(error) = quic_connect_request(snap, &address)
+        {
+            return Err(throw_with_code(
+                &ctx,
+                Some("Error"),
+                Some(error.code),
+                &error.message,
+            ));
+        }
         let (op, out) = pending(&ctx, r)?;
-        submit_connect(r, &ctx, op, None, address, parsed)?;
+        submit_connect(r, &ctx, op, None, address, parsed, perm)?;
         Ok(out)
     });
     bind!("quicConnectOn", |r,
@@ -1578,8 +2185,19 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let parsed = options_from(r, options).map_err(|error| {
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
+        let perm = crate::perm_state::net_snapshot_checked_from(&ctx);
+        if let Some(snap) = &perm
+            && let Err(error) = quic_connect_request(snap, &address)
+        {
+            return Err(throw_with_code(
+                &ctx,
+                Some("Error"),
+                Some(error.code),
+                &error.message,
+            ));
+        }
         let (op, out) = pending(&ctx, r)?;
-        submit_connect(r, &ctx, op, Some(endpoint), address, parsed)?;
+        submit_connect(r, &ctx, op, Some(endpoint), address, parsed, perm)?;
         Ok(out)
     });
     bind!("quicEvent", |r,
@@ -1815,6 +2433,7 @@ mod tests {
             pending_datagram_bytes: HashMap::new(),
             event_waiters: HashMap::new(),
             read_waiters: HashMap::new(),
+            accept_filter: HashMap::new(),
         };
         let endpoint = driver.engine.add_endpoint(None).expect("endpoint");
         (driver, endpoint)

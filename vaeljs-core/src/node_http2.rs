@@ -46,8 +46,14 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::node_net_tls_dns::{
     PemOrArray, ServerAddressInfo, ServerAuthContext, TlsConnectOpts, TlsListenOpts,
-    build_http2_tls_server_config, build_tls_client_config, register_accepted_tls_stream,
+    build_http2_tls_server_config, build_tls_client_config, check_connect_resolved_addrs,
+    check_dns_connect_request, check_listen_assigned_for_host, check_listen_request, net_denied,
+    net_perm, register_accepted_tls_stream,
 };
+
+fn http2_net_denied(err: crate::node_net_tls_dns::NetOpError) -> Http2OpError {
+    http2_err(err.code(), err.message().to_owned())
+}
 
 const MAX_OPEN_HTTP2_SERVERS: usize = 64;
 const MAX_OPEN_HTTP2_SESSIONS: usize = 128;
@@ -1816,13 +1822,77 @@ pub(crate) async fn op_node_http2_connect(
     })?;
     let parsed = parse_authority(&authority, &opts)?;
 
-    let tcp = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((parsed.host.as_str(), parsed.port)),
+    // Permission: DNS + logical connect before resolution, then the
+    // resolved concrete IP before `connect()` (the fast path keeps
+    // tokio's combined resolve+connect).
+    let snap = net_perm(&state);
+    let transport = if parsed.secure {
+        vaeljs_module_policy::permissions::Transport::Tls
+    } else {
+        vaeljs_module_policy::permissions::Transport::Tcp
+    };
+    check_dns_connect_request(
+        &snap,
+        transport,
+        &parsed.host,
+        parsed.port,
+        "node:http2",
+        "connect",
     )
-    .await
-    .map_err(|_| http2_err("ETIMEDOUT", "HTTP/2 TCP connect timed out"))?
-    .map_err(|error| io_error(&error, "HTTP/2 TCP connect failed"))?;
+    .map_err(http2_net_denied)?;
+    let tcp = if snap.fast_path {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TcpStream::connect((parsed.host.as_str(), parsed.port)),
+        )
+        .await
+        .map_err(|_| http2_err("ETIMEDOUT", "HTTP/2 TCP connect timed out"))?
+        .map_err(|error| io_error(&error, "HTTP/2 TCP connect failed"))?
+    } else {
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
+        )
+        .await
+        .map_err(|_| http2_err("ETIMEDOUT", "HTTP/2 DNS lookup timed out"))?
+        .map_err(|error| io_error(&error, "HTTP/2 DNS lookup failed"))?
+        .collect();
+        if addrs.is_empty() {
+            return Err(http2_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
+        }
+        check_connect_resolved_addrs(
+            &snap,
+            transport,
+            &parsed.host,
+            &addrs,
+            "node:http2",
+            "connect",
+        )
+        .map_err(http2_net_denied)?;
+        let mut last_err: Option<std::io::Error> = None;
+        let mut connected = None;
+        for addr in addrs {
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Ok(Err(error)) => last_err = Some(error),
+                Err(_) => {
+                    return Err(http2_err("ETIMEDOUT", "HTTP/2 TCP connect timed out"));
+                }
+            }
+        }
+        match connected {
+            Some(stream) => stream,
+            None => {
+                return Err(match last_err {
+                    Some(error) => io_error(&error, "HTTP/2 TCP connect failed"),
+                    None => http2_err("ECONNREFUSED", "HTTP/2 TCP connect failed"),
+                });
+            }
+        }
+    };
     let _ = tcp.set_nodelay(true);
     let local = tcp.local_addr().ok();
     let peer = tcp.peer_addr().ok();
@@ -3018,13 +3088,64 @@ pub(crate) async fn op_node_http2_server_listen(
     } else {
         (None, None, None)
     };
-    let listener = TcpListener::bind((host.as_str(), port))
-        .await
-        .map_err(|err| io_error(&err, "HTTP/2 listen failed"))?;
-    let address = listener
+    let snap = net_perm(&state);
+    let listen_transport = if tls.is_some() {
+        vaeljs_module_policy::permissions::Transport::Tls
+    } else {
+        vaeljs_module_policy::permissions::Transport::Tcp
+    };
+    check_listen_request(&snap, listen_transport, &host, port, "node:http2", "listen")
+        .map_err(http2_net_denied)?;
+    // M1: hostname binds resolve once after `net:dns`, every
+    // resolved IP is listen-checked, and the first vetted addr is
+    // bound directly (never re-resolved).
+    let listener = if !snap.fast_path && host.parse::<std::net::IpAddr>().is_err() {
+        crate::perm_state::check_net_dns(&snap.engine, &host, None, "node:http2", "listen")
+            .map_err(|denied| http2_net_denied(net_denied(&denied)))?;
+        let mut addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|err| io_error(&err, "HTTP/2 listen failed"))?;
+        let first = addrs
+            .next()
+            .ok_or_else(|| http2_err("EADDRNOTAVAIL", "HTTP/2 listen failed (EADDRNOTAVAIL)"))?;
+        crate::perm_state::check_net_listen(
+            &snap.engine,
+            listen_transport,
+            Some(&host),
+            Some(first.port()),
+            Some(first.ip()),
+            "node:http2",
+            "listen",
+        )
+        .map_err(|denied| http2_net_denied(net_denied(&denied)))?;
+        for addr in addrs {
+            crate::perm_state::check_net_listen(
+                &snap.engine,
+                listen_transport,
+                Some(&host),
+                Some(addr.port()),
+                Some(addr.ip()),
+                "node:http2",
+                "listen",
+            )
+            .map_err(|denied| http2_net_denied(net_denied(&denied)))?;
+        }
+        TcpListener::bind(first)
+            .await
+            .map_err(|err| io_error(&err, "HTTP/2 listen failed"))?
+    } else {
+        TcpListener::bind((host.as_str(), port))
+            .await
+            .map_err(|err| io_error(&err, "HTTP/2 listen failed"))?
+    };
+    let local_addr = listener
         .local_addr()
-        .map_err(|err| io_error(&err, "HTTP/2 local address unavailable"))?
-        .into();
+        .map_err(|err| io_error(&err, "HTTP/2 local address unavailable"))?;
+    if port == 0 {
+        check_listen_assigned_for_host(&snap, local_addr, "node:http2", "listen", Some(&host))
+            .map_err(http2_net_denied)?;
+    }
+    let address: ServerAddressInfo = local_addr.into();
     let id = inner.alloc_id();
     let (cancel, cancel_rx) = watch::channel(false);
     let (done_tx, done) = watch::channel(false);
@@ -3045,6 +3166,9 @@ pub(crate) async fn op_node_http2_server_listen(
         allow_http1: options.allow_http1,
         tls_server_auth,
         tls_own_leaf_der,
+        perm: snap,
+        listen_transport,
+        local_addr,
     };
     tokio::spawn(async move {
         drive_listener(listener, config, tx, cancel_rx, &inner).await;
@@ -3065,6 +3189,12 @@ struct ServerConfig {
     // C1-R2: auth context + own leaf for the HTTP/1.1 fallback socket.
     tls_server_auth: Option<Arc<ServerAuthContext>>,
     tls_own_leaf_der: Option<Vec<u8>>,
+    /// Permission snapshot for per-peer `net:accept` admission.
+    perm: crate::perm_state::NetPermSnapshot,
+    /// Transport recorded for accept events.
+    listen_transport: vaeljs_module_policy::permissions::Transport,
+    /// Bound local endpoint recorded for accept events.
+    local_addr: std::net::SocketAddr,
 }
 
 async fn drive_listener(
@@ -3085,7 +3215,26 @@ async fn drive_listener(
             _ = wait_cancel(&mut cancel) => break,
             _ = connections.join_next(), if !connections.is_empty() => {}
             incoming = listener.accept() => match incoming {
-                Ok((tcp, _)) => {
+                Ok((tcp, peer)) => {
+                    // Admission before any HTTP/2 (or TLS) handshake
+                    // bytes: denied peers are dropped unadmitted.
+                    if !config.perm.fast_path {
+                        let admitted = crate::perm_state::check_net_accept(
+                            &config.perm.engine,
+                            config.listen_transport,
+                            Some(&config.local_addr.ip().to_string()),
+                            config.local_addr.port(),
+                            peer.ip(),
+                            peer.port(),
+                            "node:http2",
+                            "accept",
+                        )
+                        .is_ok();
+                        if !admitted {
+                            drop(tcp);
+                            continue;
+                        }
+                    }
                     let Ok(listener_permit) = Arc::clone(&listener_handshakes).try_acquire_owned() else { continue };
                     let Ok(isolate_permit) = Arc::clone(&reserved_handshake).try_acquire_owned()
                         .or_else(|_| Arc::clone(&inner.shared_handshakes).try_acquire_owned()) else { continue };

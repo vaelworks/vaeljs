@@ -278,7 +278,7 @@ fn op_vael_permissions_call<'s, 'i>(
     let engine = engine_from_state(state);
     let base = state
         .try_borrow::<PermissionRuntimeState>()
-        .map(|state| state.startup_cwd.clone())
+        .map(|state| state.startup_cwd_owned())
         .unwrap_or_else(crate::perm_state::startup_cwd_fallback);
     let descriptor = match parse_descriptor(scope, descriptor) {
         Ok(descriptor) => descriptor,

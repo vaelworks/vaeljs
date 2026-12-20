@@ -30,8 +30,8 @@ use vaeljs_std::fetch::{
     DownloadOptions, DownloadProgress, DownloadResult, FetchAdmission, FetchBody, FetchBudgetHold,
     FetchByteBudget, FetchError, FetchOptions, FetchResponse, MAX_REQUEST_BODY_BYTES,
     MAX_REQUEST_HEADER_BYTES, MAX_URL_BYTES, Zeroizing, decode_worst_case_bytes,
-    download_sync_cancellable_with_budget, download_sync_cancellable_with_budget_and_deadline,
-    fetch_sync_cancellable, redact_url_str,
+    download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit,
+    fetch_sync_cancellable_with_deadline_and_authorizer, redact_url_str,
 };
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -51,6 +51,66 @@ impl From<FetchError> for FetchBindingError {
     fn from(err: FetchError) -> Self {
         Self::Fetch(err)
     }
+}
+
+fn permission_failed(
+    denied: &vaeljs_module_policy::permissions::PermissionDenied,
+) -> FetchBindingError {
+    FetchBindingError::Fetch(FetchError::PermissionDenied {
+        permission: denied.verb.name().to_owned(),
+    })
+}
+
+/// H2: in checked mode every guest-supplied TLS PEM path is
+/// authorized (`fs:read`, no-follow resolution) and replaced with
+/// the anchored resolved path before `vaeljs-std` opens it through
+/// the checked no-follow filesystem. Fast path skips entirely.
+fn authorize_pem_slot(
+    state: &OpState,
+    slot: &mut Option<PathBuf>,
+) -> Result<(), vaeljs_module_policy::permissions::PermissionDenied> {
+    let Some(path) = slot.clone() else {
+        return Ok(());
+    };
+    if let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        && perm.is_unrestricted_fast_path()
+    {
+        return Ok(());
+    }
+    let text = path.to_string_lossy().into_owned();
+    let cwd = match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) => perm.startup_cwd_owned(),
+        None => crate::perm_state::startup_cwd_fallback(),
+    };
+    let resolved = crate::perm_state::check_fs_host_checked(
+        &crate::perm_state::engine_from_state(state),
+        &cwd,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &text,
+        false,
+        "vael:fetch",
+        "fetch",
+    )?;
+    *slot = Some(resolved);
+    Ok(())
+}
+
+fn authorize_fetch_pems(
+    state: &OpState,
+    opts: &mut FetchOptions,
+) -> Result<(), vaeljs_module_policy::permissions::PermissionDenied> {
+    authorize_pem_slot(state, &mut opts.tls_ca_pem_path)?;
+    authorize_pem_slot(state, &mut opts.tls_client_cert_pem_path)?;
+    authorize_pem_slot(state, &mut opts.tls_client_key_pem_path)
+}
+
+fn authorize_download_pems(
+    state: &OpState,
+    opts: &mut DownloadOptions,
+) -> Result<(), vaeljs_module_policy::permissions::PermissionDenied> {
+    authorize_pem_slot(state, &mut opts.tls_ca_pem_path)?;
+    authorize_pem_slot(state, &mut opts.tls_client_cert_pem_path)?;
+    authorize_pem_slot(state, &mut opts.tls_client_key_pem_path)
 }
 
 /// Per-isolate Tokio driver handle captured at isolate creation for fallback
@@ -378,6 +438,13 @@ fn set_failure<'s>(
             set_string(scope, object, "message", msg);
         }
         FetchBindingError::Fetch(fetch_err) => {
+            if let FetchError::PermissionDenied { permission } = fetch_err {
+                set_string(scope, object, "name", "PermissionDenied");
+                set_string(scope, object, "code", fetch_err.code().as_str());
+                set_string(scope, object, "permission", permission);
+                set_string(scope, object, "message", &fetch_err.to_string());
+                return;
+            }
             set_string(scope, object, "name", "FetchError");
             set_string(scope, object, "code", fetch_err.code().as_str());
             set_string(scope, object, "message", &fetch_err.to_string());
@@ -2165,7 +2232,7 @@ fn op_vael_fetch_sync<'s>(
             return obj.into();
         }
     };
-    let opts = match parse_fetch_options(scope, options, &mut hold, true) {
+    let mut opts = match parse_fetch_options(scope, options, &mut hold, true) {
         Ok(o) => o,
         Err(err) => {
             let obj = response_obj(scope);
@@ -2173,8 +2240,23 @@ fn op_vael_fetch_sync<'s>(
             return obj.into();
         }
     };
+    if let Err(denied) = authorize_fetch_pems(state, &mut opts) {
+        let obj = response_obj(scope);
+        set_failure(scope, obj, &permission_failed(&denied));
+        return obj.into();
+    }
+    // Checked path: the resolver authorizes DNS + logical/resolved
+    // connect per hop inside `vaeljs-std` (SSRF guard unaffected).
+    let authorizer = crate::perm_state::fetch_authorizer_from_state(state, "vael:fetch");
     let obj = response_obj(scope);
-    match fetch_sync_cancellable(&url, &opts, None, Some(&budget)) {
+    match fetch_sync_cancellable_with_deadline_and_authorizer(
+        &url,
+        &opts,
+        None,
+        Some(&budget),
+        None,
+        authorizer,
+    ) {
         Ok(resp) => match fetch_response_to_v8(scope, resp) {
             Ok(val) => {
                 set_bool(scope, obj, "ok", true);
@@ -2202,10 +2284,14 @@ async fn op_vael_fetch_async(
         }
         Err(err) => return FetchOutcome::Err(err),
     };
-    let opts = match options.opts {
+    let mut opts = match options.opts {
         Ok(o) => o,
         Err(err) => return FetchOutcome::Err(err),
     };
+    if let Err(denied) = authorize_fetch_pems(&state.borrow(), &mut opts) {
+        return FetchOutcome::Err(permission_failed(&denied));
+    }
+    let authorizer = crate::perm_state::fetch_authorizer_from_state(&state.borrow(), "vael:fetch");
     let (admission, notify, budget) = match state.borrow().try_borrow::<FetchState>() {
         Some(fetch_state) => (
             Arc::clone(&fetch_state.admission),
@@ -2313,7 +2399,14 @@ async fn op_vael_fetch_async(
         };
         let _held = request_hold;
         let _url_held = url_hold;
-        fetch_sync_cancellable(&url, &opts, Some(&cancel_worker), Some(&budget))
+        fetch_sync_cancellable_with_deadline_and_authorizer(
+            &url,
+            &opts,
+            Some(&cancel_worker),
+            Some(&budget),
+            None,
+            authorizer,
+        )
     }) {
         Ok(handle) => handle,
         Err(err) => return FetchOutcome::Err(err),
@@ -2348,15 +2441,15 @@ fn op_vael_fetch_download_sync<'s>(
             return obj.into();
         }
     };
-    let dest = match copy_strict_string(scope, dest_path, "destPath must be a string") {
-        Ok(d) => PathBuf::from(d),
+    let dest_text = match copy_strict_string(scope, dest_path, "destPath must be a string") {
+        Ok(d) => d,
         Err(err) => {
             let obj = response_obj(scope);
             set_failure(scope, obj, &err);
             return obj.into();
         }
     };
-    let (opts, progress_fn) = match parse_download_options(scope, options, true, &mut hold) {
+    let (mut opts, progress_fn) = match parse_download_options(scope, options, true, &mut hold) {
         Ok(pair) => pair,
         Err(err) => {
             let obj = response_obj(scope);
@@ -2364,6 +2457,37 @@ fn op_vael_fetch_download_sync<'s>(
             return obj.into();
         }
     };
+    if let Err(denied) = authorize_download_pems(state, &mut opts) {
+        let obj = response_obj(scope);
+        set_failure(scope, obj, &permission_failed(&denied));
+        return obj.into();
+    }
+    // Checked path: `fs:write` (+ `fs:remove` when overwriting) on
+    // the anchored destination before any staging file or network
+    // I/O, and only the resolved path below. Windows checked mode
+    // fails closed inside `check_download_dest` (M2).
+    let dest = match crate::perm_state::check_download_dest(
+        state,
+        &dest_text,
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    ) {
+        Ok(path) => path,
+        Err(denied) => {
+            let obj = response_obj(scope);
+            set_failure(scope, obj, &permission_failed(&denied));
+            return obj.into();
+        }
+    };
+    let authorizer = crate::perm_state::fetch_authorizer_from_state(state, "vael:fetch");
+    let precommit = crate::perm_state::download_precommit_from_state(
+        state,
+        dest_text.clone(),
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    );
     let _header_hold = &hold;
 
     let mut caught_exc: Option<v8::Global<v8::Value>> = None;
@@ -2384,16 +2508,29 @@ fn op_vael_fetch_download_sync<'s>(
             }
             Ok(())
         };
-        download_sync_cancellable_with_budget(
+        download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
             &url,
             &dest,
             &opts,
             None,
             byte_budget.as_ref(),
             Some(&mut cb),
+            None,
+            authorizer,
+            precommit,
         )
     } else {
-        download_sync_cancellable_with_budget(&url, &dest, &opts, None, byte_budget.as_ref(), None)
+        download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
+            &url,
+            &dest,
+            &opts,
+            None,
+            byte_budget.as_ref(),
+            None,
+            None,
+            authorizer,
+            precommit,
+        )
     };
 
     if let Some(exc_global) = caught_exc {
@@ -2435,15 +2572,15 @@ fn op_vael_fetch_download_start<'s>(
             return obj.into();
         }
     };
-    let dest = match copy_strict_string(scope, dest_path, "destPath must be a string") {
-        Ok(d) => PathBuf::from(d),
+    let dest_text = match copy_strict_string(scope, dest_path, "destPath must be a string") {
+        Ok(d) => d,
         Err(err) => {
             let obj = response_obj(scope);
             set_failure(scope, obj, &err);
             return obj.into();
         }
     };
-    let (opts, progress_fn) = match parse_download_options(scope, options, false, &mut hold) {
+    let (mut opts, progress_fn) = match parse_download_options(scope, options, false, &mut hold) {
         Ok(pair) => pair,
         Err(err) => {
             let obj = response_obj(scope);
@@ -2451,6 +2588,33 @@ fn op_vael_fetch_download_start<'s>(
             return obj.into();
         }
     };
+    if let Err(denied) = authorize_download_pems(state, &mut opts) {
+        let obj = response_obj(scope);
+        set_failure(scope, obj, &permission_failed(&denied));
+        return obj.into();
+    }
+    let dest = match crate::perm_state::check_download_dest(
+        state,
+        &dest_text,
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    ) {
+        Ok(path) => path,
+        Err(denied) => {
+            let obj = response_obj(scope);
+            set_failure(scope, obj, &permission_failed(&denied));
+            return obj.into();
+        }
+    };
+    let authorizer = crate::perm_state::fetch_authorizer_from_state(state, "vael:fetch");
+    let precommit = crate::perm_state::download_precommit_from_state(
+        state,
+        dest_text.clone(),
+        "vael:fetch",
+        "download",
+        opts.overwrite,
+    );
     let request_hold = hold;
     let has_progress = progress_fn.is_some();
 
@@ -2544,7 +2708,7 @@ fn op_vael_fetch_download_start<'s>(
                     }
                 }
             };
-            download_sync_cancellable_with_budget_and_deadline(
+            download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
                 &url,
                 &dest,
                 &opts,
@@ -2552,9 +2716,11 @@ fn op_vael_fetch_download_start<'s>(
                 byte_budget.as_ref(),
                 Some(&mut cb),
                 Some(deadline),
+                authorizer,
+                precommit,
             )
         } else {
-            download_sync_cancellable_with_budget_and_deadline(
+            download_sync_cancellable_with_budget_and_deadline_and_authorizer_and_precommit(
                 &url,
                 &dest,
                 &opts,
@@ -2562,6 +2728,8 @@ fn op_vael_fetch_download_start<'s>(
                 byte_budget.as_ref(),
                 None,
                 Some(deadline),
+                authorizer,
+                precommit,
             )
         };
         // Terminal: progress still queued in the channel is stale

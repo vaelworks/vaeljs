@@ -1,7 +1,9 @@
 //! Public configuration, request, response, and download types for `vaeljs-std`.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -175,6 +177,53 @@ pub trait FetchMemoryBudget: Send + Sync {
     /// the exact `bytes` passed to the matching `try_reserve` call.
     fn release(&self, bytes: usize);
 }
+
+/// Runtime-permission authorizer consulted before DNS resolution and
+/// again on every resolved concrete IP, before any socket is opened.
+///
+/// Engine bindings (`vaeljs-core` / `vaeljs-lite-core`) install an
+/// implementation backed by the runtime `PermissionEngine` whenever
+/// the runtime is not on the sealed unrestricted fast path. Returning
+/// `Err(permission)` denies the effect with
+/// [`FetchError::PermissionDenied`]; `permission` is the canonical
+/// `domain:verb` name (for example `"net:dns"` or `"net:connect"`)
+/// and must never carry target values. The SSRF guard runs
+/// independently of this authorizer and is never relaxed by it.
+pub trait FetchNetAuthorizer: Send + Sync {
+    /// Authorizes one DNS question for `host` before resolution.
+    /// Literal-IP hosts never reach this hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_dns(&self, host: &str, rrtype: Option<&str>) -> Result<(), String>;
+
+    /// Authorizes one connect endpoint. Called with the logical
+    /// `host` and `ip == None` before DNS resolution, and again per
+    /// resolved candidate with `ip == Some(...)` before `connect()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the canonical denied permission name on veto.
+    fn authorize_connect(
+        &self,
+        host: Option<&str>,
+        port: u16,
+        ip: Option<IpAddr>,
+        scheme: Option<&str>,
+        method: Option<&str>,
+        hop: u32,
+    ) -> Result<(), String>;
+}
+
+/// Pre-commit policy re-check for downloads, run immediately before
+/// the atomic rename/link that publishes the staged temp file.
+/// Returning `Err(permission)` aborts the commit (and unlinks the
+/// staging file) with [`FetchError::PermissionDenied`]; `permission`
+/// is the canonical `domain:verb` name. Engine bindings install this
+/// to re-check `fs:write` (and `fs:remove` when overwriting) so a
+/// `revokeSync` landing during streaming takes effect before commit.
+pub type FetchPreCommitCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Default aggregate native-byte budget for one isolate's buffered `vael:fetch` work.
 pub const DEFAULT_FETCH_BYTE_BUDGET: usize = 64 * 1024 * 1024;
