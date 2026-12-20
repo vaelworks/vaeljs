@@ -62,7 +62,11 @@ const MAX_SHARED_PENDING_HANDSHAKES: usize = 64;
 const MAX_PENDING_HANDSHAKES_PER_LISTENER: usize = 16;
 const MAX_HTTP1_FALLBACK_CONNECTIONS: usize = 128;
 const MAX_SERVER_CONCURRENT_STREAMS: u32 = 256;
-const MAX_SERVER_EVENT_BACKLOG: usize = 32;
+/// Accepted-session backlog before `session_next` drains it. Sized to the
+/// concurrent-stream cap so a burst of `c=64` (or larger) clients cannot
+/// trip `NGHTTP2_REFUSED_STREAM` merely because JS has not accepted yet;
+/// memory stays bounded by the per-stream header/event caps below.
+const MAX_SERVER_EVENT_BACKLOG: usize = 256;
 const MAX_SERVER_STREAM_BACKLOG: usize = 64;
 const MAX_OPEN_HTTP2_STREAMS: usize = 4096;
 const MAX_HTTP2_HEADERS: usize = 256;
@@ -109,6 +113,10 @@ const CLOSE_READ_GRACE: Duration = Duration::from_secs(1);
 
 struct StreamEvents {
     data: AsyncMutex<mpsc::Receiver<Http2StreamEvent>>,
+    /// One event peeked past while coalescing a trailing `End` into the
+    /// event ahead of it (see `stream_next_impl`). Only touched while the
+    /// `data` lock is held, so a plain mutex is sufficient.
+    pending: std::sync::Mutex<Option<Http2StreamEvent>>,
     terminal: watch::Receiver<Option<Http2StreamEvent>>,
 }
 
@@ -728,6 +736,21 @@ pub(crate) enum Http2SessionEvent {
     },
 }
 
+/// Stream payload that serializes via `serialize_bytes`, which `serde_v8`
+/// materializes as a single `Uint8Array` backed by one copy of the bytes —
+/// instead of a JS array of individual numbers for every byte.
+#[derive(Clone, Debug)]
+pub(crate) struct JsDataBytes(pub(crate) Bytes);
+
+impl Serialize for JsDataBytes {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Http2StreamEvent {
@@ -735,16 +758,22 @@ pub(crate) enum Http2StreamEvent {
         status: u16,
         headers: Vec<(String, String)>,
         informational: bool,
+        /// The immediately following queued event was `End`; it has been
+        /// consumed and folded into this event (see `stream_next_impl`).
+        end: bool,
     },
     Response {
         status: u16,
         headers: Vec<(String, String)>,
+        end: bool,
     },
     Data {
-        data: Vec<u8>,
+        data: JsDataBytes,
+        end: bool,
     },
     Trailers {
         headers: Vec<(String, String)>,
+        end: bool,
     },
     End,
     Reset {
@@ -759,6 +788,14 @@ pub(crate) enum Http2StreamEvent {
 
 enum StreamCommand {
     Respond(Response<()>, bool, Option<u64>),
+    /// Fused single-shot response: head, body bytes, and END_STREAM in one
+    /// host op instead of respond + reserve + write + end.
+    RespondEnd {
+        head: Response<()>,
+        body: Vec<u8>,
+        budget: OwnedSemaphorePermit,
+        expected_length: Option<u64>,
+    },
     /// 1xx informational response; the final response follows on the same
     /// stream (RFC 9113 §8.1, `h2::server::SendResponse::send_informational`).
     Informational(Response<()>),
@@ -1237,7 +1274,9 @@ async fn drive_send(
             command = commands.recv() => match command {
                 // A late 1xx after the final head is a protocol misuse; ignore
                 // it rather than poisoning a response already in flight.
-                Some(StreamCommand::Informational(_)) | Some(StreamCommand::Respond(..)) => {}
+                Some(StreamCommand::Informational(_))
+                | Some(StreamCommand::Respond(..))
+                | Some(StreamCommand::RespondEnd { .. }) => {}
                 Some(StreamCommand::Write { data, budget }) => {
                     if let Some(expected) = config.expected_length
                         && sent + data.len() as u64 > expected
@@ -1495,6 +1534,7 @@ async fn drive_recv(
                             status,
                             headers,
                             informational: true,
+                            end: false,
                         };
                         if !emit_stream_event(&events, event, &mut cancel, &mut session_cancel).await {
                             mark_stream_done(&state, false, true);
@@ -1566,7 +1606,11 @@ async fn drive_recv(
     };
     if !emit_stream_event(
         &events,
-        Http2StreamEvent::Response { status, headers },
+        Http2StreamEvent::Response {
+            status,
+            headers,
+            end: false,
+        },
         &mut cancel,
         &mut session_cancel,
     )
@@ -1609,7 +1653,10 @@ async fn drive_body(
                         }
                         let mut sent_ok = true;
                         for slice in chunk.chunks(MAX_HTTP2_DATA_EVENT) {
-                            let event = Http2StreamEvent::Data { data: slice.to_vec() };
+                            let event = Http2StreamEvent::Data {
+                                data: JsDataBytes(Bytes::copy_from_slice(slice)),
+                                end: false,
+                            };
                             if !emit_stream_event(&events, event, &mut cancel, &mut session_cancel).await {
                                 sent_ok = false;
                                 break;
@@ -1684,7 +1731,10 @@ async fn drive_body(
             if !headers.is_empty()
                 && !emit_stream_event(
                     &events,
-                    Http2StreamEvent::Trailers { headers },
+                    Http2StreamEvent::Trailers {
+                        headers,
+                        end: false,
+                    },
                     &mut cancel,
                     &mut session_cancel,
                 )
@@ -2495,19 +2545,28 @@ pub(crate) async fn op_node_http2_request(
     let (state, command_rx, event_tx) =
         register_stream(&inner, &entry, stream_id, stream_permit, None)?;
     let stream_cancel_rx = state.cancel.subscribe();
-    tokio::spawn(drive_send(
-        send_stream,
-        command_rx,
-        event_tx.clone(),
-        Arc::clone(&state),
-        stream_cancel_rx.clone(),
-        entry.cancel.subscribe(),
-        SendConfig {
-            end_stream,
-            expected_length: content_length,
-            server: false,
-        },
-    ));
+    if end_stream {
+        // Bodyless request: the HEADERS frame already carried END_STREAM,
+        // so a send driver would only mark the stream done and exit. Do
+        // that inline instead of spawning a Tokio task per request.
+        mark_stream_done(&state, true, false);
+        drop(send_stream);
+        drop(command_rx);
+    } else {
+        tokio::spawn(drive_send(
+            send_stream,
+            command_rx,
+            event_tx.clone(),
+            Arc::clone(&state),
+            stream_cancel_rx.clone(),
+            entry.cancel.subscribe(),
+            SendConfig {
+                end_stream,
+                expected_length: content_length,
+                server: false,
+            },
+        ));
+    }
     tokio::spawn(drive_recv(
         response,
         event_tx,
@@ -2538,6 +2597,7 @@ fn register_stream(
     let (terminal_tx, terminal_rx) = watch::channel(None);
     let events = Arc::new(StreamEvents {
         data: AsyncMutex::new(event_rx),
+        pending: std::sync::Mutex::new(None),
         terminal: terminal_rx,
     });
     let consume: ConsumeRef = Arc::new(std::sync::Mutex::new(ConsumeState {
@@ -2618,6 +2678,32 @@ fn stream_events(
     Ok((events, server))
 }
 
+/// Releases receive credit for `bytes` already handed to JS. Used when a
+/// `Data` event is delivered with its trailing `End` folded in: the bytes
+/// are in JS hands now, so the follow-up `stream_consume` op is redundant
+/// (the JS pump skips its acknowledgement for such a prepaid final chunk).
+fn release_delivered_bytes(inner: &Arc<Http2Inner>, session_id: u32, stream_id: u32, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let consume = inner
+        .streams_consume
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(session_id, stream_id)).cloned());
+    let Some(consume) = consume else { return };
+    if let Ok(mut state) = consume.lock() {
+        let remaining = state.received.saturating_sub(state.released);
+        let take = bytes.min(remaining);
+        if take > 0
+            && let Some(mut flow) = state.flow.clone()
+            && flow.release_capacity(take as usize).is_ok()
+        {
+            state.released += take;
+        }
+    }
+}
+
 async fn stream_next_impl(
     inner: &Arc<Http2Inner>,
     session_id: u32,
@@ -2625,16 +2711,57 @@ async fn stream_next_impl(
 ) -> Result<Http2StreamEvent, Http2OpError> {
     let (events, server) = stream_events(inner, session_id, stream_id)?;
     let mut receiver = events.data.lock().await;
-    let event = receiver.recv().await.ok_or_else(|| {
-        http2_err(
-            "ERR_HTTP2_STREAM_CANCEL",
-            "HTTP/2 stream event queue terminated without an explicit END_STREAM",
-        )
-    })?;
+    let mut event = match events.pending.lock().ok().and_then(|mut slot| slot.take()) {
+        Some(event) => event,
+        None => receiver.recv().await.ok_or_else(|| {
+            http2_err(
+                "ERR_HTTP2_STREAM_CANCEL",
+                "HTTP/2 stream event queue terminated without an explicit END_STREAM",
+            )
+        })?,
+    };
+    // Coalesce a trailing `End` sitting directly behind this event: small
+    // responses are `Response, Data, End`, and folding the `End` saves a
+    // whole `stream_next` op round trip per request. A non-`End` successor
+    // is stashed in the one-slot pending box for the next call.
+    let mut coalesced_end = false;
+    if matches!(
+        event,
+        Http2StreamEvent::Headers { .. }
+            | Http2StreamEvent::Response { .. }
+            | Http2StreamEvent::Data { .. }
+            | Http2StreamEvent::Trailers { .. }
+    ) {
+        match receiver.try_recv() {
+            Ok(Http2StreamEvent::End) => coalesced_end = true,
+            Ok(next) => {
+                if let Ok(mut slot) = events.pending.lock() {
+                    *slot = Some(next);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if coalesced_end {
+        let data_len = match &mut event {
+            Http2StreamEvent::Headers { end, .. }
+            | Http2StreamEvent::Response { end, .. }
+            | Http2StreamEvent::Trailers { end, .. } => {
+                *end = true;
+                0
+            }
+            Http2StreamEvent::Data { data, end } => {
+                *end = true;
+                data.0.len() as u64
+            }
+            _ => 0,
+        };
+        release_delivered_bytes(inner, session_id, stream_id, data_len);
+    }
     if (matches!(
         event,
         Http2StreamEvent::Reset { .. } | Http2StreamEvent::Error { .. }
-    ) || (!server && matches!(event, Http2StreamEvent::End)))
+    ) || (!server && (coalesced_end || matches!(event, Http2StreamEvent::End))))
         && let Ok(mut finished) = inner.finished_streams.lock()
     {
         finished.remove(&(session_id, stream_id));
@@ -2934,13 +3061,15 @@ pub(crate) async fn op_node_http2_stream_consume(
     Ok(())
 }
 
-#[op2]
-pub(crate) async fn op_node_http2_stream_release(
-    state: Rc<RefCell<OpState>>,
+/// Synchronous teardown: removing the finished-stream bookkeeping touches
+/// only mutexes, so no Promise or Tokio poll is needed per stream close.
+#[op2(fast)]
+pub(crate) fn op_node_http2_stream_release(
+    state: &mut OpState,
     session_id: u32,
     stream_id: u32,
 ) -> Result<(), Http2OpError> {
-    let inner = http2_state(&state);
+    let inner = Arc::clone(&state.borrow::<NodeHttp2State>().inner);
     if let Ok(session) = session_entry(&inner, session_id)
         && let Ok(entry) = stream_entry(&session, stream_id)
     {
@@ -3647,6 +3776,104 @@ async fn drive_response(
                 }
                 return;
             }
+            Some(StreamCommand::RespondEnd {
+                head,
+                body,
+                budget,
+                expected_length,
+            }) => {
+                match respond.send_response(head, false) {
+                    Ok(mut send) => {
+                        let mut ok = true;
+                        if expected_length.is_some_and(|expected| expected != body.len() as u64) {
+                            send.send_reset(h2::Reason::PROTOCOL_ERROR);
+                            emit_terminal_and_cancel(
+                                &events,
+                                &state,
+                                length_error(true, "length does not match content-length"),
+                                &mut cancel,
+                                &mut session_cancel,
+                            )
+                            .await;
+                            ok = false;
+                        }
+                        if ok && !body.is_empty() {
+                            match send_all(&mut send, &body, &mut cancel, &mut session_cancel).await
+                            {
+                                SendOutcome::Sent => drop(budget),
+                                SendOutcome::Cancelled => {
+                                    reset_cancelled_send(
+                                        &mut send,
+                                        &state,
+                                        &cancel,
+                                        &session_cancel,
+                                    );
+                                    ok = false;
+                                }
+                                SendOutcome::Closed => {
+                                    watch_response_reset(
+                                        &mut send,
+                                        &events,
+                                        &state,
+                                        &mut cancel,
+                                        &mut session_cancel,
+                                    )
+                                    .await;
+                                    ok = false;
+                                }
+                                SendOutcome::Error(error) => {
+                                    emit_terminal_and_cancel(
+                                        &events,
+                                        &state,
+                                        reset_event(&error),
+                                        &mut cancel,
+                                        &mut session_cancel,
+                                    )
+                                    .await;
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if ok {
+                            match send.send_data(Bytes::new(), true) {
+                                Ok(()) => {
+                                    watch_response_reset(
+                                        &mut send,
+                                        &events,
+                                        &state,
+                                        &mut cancel,
+                                        &mut session_cancel,
+                                    )
+                                    .await;
+                                }
+                                Err(error) => {
+                                    emit_terminal_and_cancel(
+                                        &events,
+                                        &state,
+                                        reset_event(&error),
+                                        &mut cancel,
+                                        &mut session_cancel,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        mark_stream_done(&state, true, false);
+                    }
+                    Err(err) => {
+                        emit_terminal_and_cancel(
+                            &events,
+                            &state,
+                            reset_event(&err),
+                            &mut cancel,
+                            &mut session_cancel,
+                        )
+                        .await;
+                        mark_stream_done(&state, true, false);
+                    }
+                }
+                return;
+            }
             _ => {
                 mark_stream_done(&state, true, false);
                 return;
@@ -3847,6 +4074,10 @@ fn validate_trailer_names(headers: &HeaderMap) -> Result<(), Http2OpError> {
     Ok(())
 }
 
+/// Sends a response head, optionally fused with a single-shot body:
+/// passing `body` (even empty) makes this one op carry head + bytes +
+/// END_STREAM, collapsing respond + reserve + write + end into a single
+/// crossing. Omitting it preserves the plain head-only respond.
 #[op2]
 pub(crate) fn op_node_http2_server_respond(
     state: &mut OpState,
@@ -3855,6 +4086,7 @@ pub(crate) fn op_node_http2_server_respond(
     status: u16,
     #[serde] pairs: Vec<(String, String)>,
     end_stream: bool,
+    #[buffer] body: Option<JsBuffer>,
 ) -> Result<(), Http2OpError> {
     let inner = &state.borrow::<NodeHttp2State>().inner;
     let session = session_entry(inner, session_id)?;
@@ -3878,6 +4110,42 @@ pub(crate) fn op_node_http2_server_respond(
             "ERR_HTTP2_STREAM_ERROR",
             "An ended response must not declare a nonzero content-length",
         ));
+    }
+    if let Some(body) = body {
+        let len = body.len();
+        if len > MAX_HTTP2_WRITE_CHUNK {
+            return Err(http2_err(
+                "ERR_OUT_OF_RANGE",
+                "HTTP/2 write chunk exceeds 16 MiB limit",
+            ));
+        }
+        if !exempt && declared_length.is_some_and(|declared| declared != len as u64) {
+            return Err(http2_err(
+                "ERR_HTTP2_STREAM_ERROR",
+                "response body length does not match content-length",
+            ));
+        }
+        // Charge the isolate-wide write budget before copying the payload,
+        // exactly like the reserve/write path, so a fused body can never
+        // bypass `MAX_HTTP2_WRITE_BUDGET`.
+        let permit = Arc::clone(&inner.write_budget)
+            .try_acquire_many_owned(len as u32)
+            .map_err(|_| http2_err("ENOBUFS", "HTTP/2 write budget exhausted"))?;
+        let data = body.to_vec();
+        return entry
+            .commands
+            .try_send(StreamCommand::RespondEnd {
+                head: response,
+                body: data,
+                budget: permit,
+                expected_length,
+            })
+            .map_err(|_| {
+                http2_err(
+                    "ERR_HTTP2_INVALID_STREAM",
+                    "HTTP/2 response is no longer available",
+                )
+            });
     }
     entry
         .commands
@@ -4136,6 +4404,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel(1);
         let events = Arc::new(StreamEvents {
             data: AsyncMutex::new(rx),
+            pending: std::sync::Mutex::new(None),
             terminal: watch::channel(None).1,
         });
         let mut finished = HashMap::new();

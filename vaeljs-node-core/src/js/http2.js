@@ -2018,6 +2018,10 @@
                     nativeClosed: false,
                     sendFinished: false,
                     recvEnded: false,
+                    pendingRespond: null,
+                    nativeEnded: false,
+                    pendingEnd: false,
+                    prepaidConsume: 0,
                     pumping: false,
                     paused: false,
                     restart: false,
@@ -2072,8 +2076,17 @@
                 const state = h2StreamStateOf(this);
                 const session = state.session;
                 if (state.sid === 0 || session === null || session.destroyed) return;
-                const count = bytes >>> 0;
+                let count = bytes >>> 0;
                 if (count === 0) return;
+                // The native side already released credit for a final chunk
+                // delivered with its END_STREAM folded in; do not spend a
+                // second `stream_consume` op acknowledging the same bytes.
+                if (state.prepaidConsume > 0) {
+                    const skip = Math.min(state.prepaidConsume, count);
+                    state.prepaidConsume -= skip;
+                    count -= skip;
+                    if (count === 0) return;
+                }
                 // Fire-and-forget: errors mean the stream/session already ended.
                 try {
                     ignoreRejection(trackSessionOp(session,
@@ -2179,9 +2192,14 @@
                     // Clean finish or an already-terminal remote reset: drop the
                     // native consume/finished bookkeeping without another RST.
                     try {
-                        ignoreRejection(trackSessionOp(session,
-                            host.http2StreamRelease(sessionId, state.sid),
-                        ));
+                        // The V8 op is synchronous (returns undefined); only
+                        // promise-returning hosts need rejection tracking.
+                        const released = host.http2StreamRelease(sessionId, state.sid);
+                        if (released !== null
+                            && (typeof released === "object" || typeof released === "function")
+                            && typeof released.then === "function") {
+                            ignoreRejection(trackSessionOp(session, released));
+                        }
                     } catch {}
                 }
                 if (session) {
@@ -2323,6 +2341,15 @@
                 const state = h2StreamStateOf(this);
                 const session = state.session;
                 while (!this.destroyed && !state.paused) {
+                    if (state.pendingEnd) {
+                        // A final chunk was pushed into a full readable
+                        // buffer with END_STREAM folded into its event;
+                        // deliver EOF now that the pump resumed.
+                        state.pendingEnd = false;
+                        state.recvEnded = true;
+                        if (!this.readableEnded) this.push(null);
+                        return;
+                    }
                     let event;
                     try {
                         event = await awaitIntrinsic(trackSessionOp(session,
@@ -2370,8 +2397,15 @@
                         this.emit("response", headers);
                     } else if (event.type === "data") {
                         const chunk = Buffer.from(event.data);
+                        if (event.end) state.prepaidConsume = chunk.byteLength;
                         if (!this.push(chunk)) {
                             state.paused = true;
+                            if (event.end) state.pendingEnd = true;
+                            return;
+                        }
+                        if (event.end) {
+                            state.recvEnded = true;
+                            if (!this.readableEnded) this.push(null);
                             return;
                         }
                     } else if (event.type === "trailers") {
@@ -2386,6 +2420,13 @@
                         return;
                     } else {
                         throw new Error("unknown HTTP/2 stream event type: " + String(event.type));
+                    }
+                    // Headers/response/trailers events may carry the final
+                    // END_STREAM folded in by the native side.
+                    if (event.end) {
+                        state.recvEnded = true;
+                        if (!this.readableEnded) this.push(null);
+                        return;
                     }
                 }
             }
@@ -2608,6 +2649,37 @@
             return collector.pairs;
         }
 
+        // Flushes a deferred `respond()` head through the plain respond op.
+        // Throws synchronously like the host op; callers route the error
+        // through their write/final callbacks.
+        function flushPendingRespond(stream) {
+            const state = h2StreamStateOf(stream);
+            const pending = state.pendingRespond;
+            if (pending === null || pending === undefined) return false;
+            state.pendingRespond = null;
+            host.http2ServerRespond(
+                h2SessionStateOf(state.session).id, state.sid, pending.status, pending.pairs, false,
+            );
+            return true;
+        }
+
+        // Fused single-shot response: the deferred head plus `bytes` plus
+        // END_STREAM in one host op (the host charges the write budget
+        // before copying). Returns false when no head is outstanding.
+        function tryFusedRespond(stream, state, bytes) {
+            const pending = state.pendingRespond;
+            if (pending === null || pending === undefined) return false;
+            host.http2ServerRespond(
+                h2SessionStateOf(state.session).id, state.sid, pending.status, pending.pairs, false,
+                bytes,
+            );
+            state.pendingRespond = null;
+            state.nativeEnded = true;
+            state.endStream = true;
+            state.sendFinished = true;
+            return true;
+        }
+
         class ServerHttp2Stream extends Http2Stream {
             constructor() {
                 super({ autoDestroy: true, allowHalfOpen: true, decodeStrings: false });
@@ -2632,9 +2704,49 @@
                     throw h2Error("ERR_HTTP2_STATUS_INVALID", "HTTP/2 response status must be between 200 and 599");
                 }
                 const pairs = responsePairs(headers);
+                // Mirror the host op's content-length validation here so
+                // `respond()` keeps throwing synchronously for malformed
+                // values even when the head itself is deferred (below).
+                {
+                    let seenLength = false;
+                    for (let i = 0; i < pairs.length; i++) {
+                        if (pairs[i][0] !== "content-length") continue;
+                        if (seenLength) {
+                            throw h2Error("ERR_HTTP2_HEADER_SINGLE_VALUE", "The \"content-length\" header must only have a single value");
+                        }
+                        seenLength = true;
+                        const value = pairs[i][1];
+                        let invalidLength = value === "";
+                        for (let j = 0; j < value.length; j++) {
+                            const code = value.charCodeAt(j);
+                            if (code < 48 || code > 57) invalidLength = true;
+                        }
+                        if (invalidLength) {
+                            throw h2Error("ERR_HTTP2_INVALID_HEADER_VALUE", "Invalid content-length value");
+                        }
+                    }
+                }
                 const bodyless = state.method === "HEAD" || status === 204 || status === 205 || status === 304;
                 const endStream = ownOpt(options, "endStream") === true || bodyless;
-                host.http2ServerRespond(h2SessionStateOf(state.session).id, state.sid, status, pairs, endStream);
+                if (endStream) {
+                    host.http2ServerRespond(h2SessionStateOf(state.session).id, state.sid, status, pairs, endStream);
+                    state.pendingRespond = null;
+                } else {
+                    // Defer the head by one microtask turn so a same-turn
+                    // `stream.end(body)` can fuse head+body+END_STREAM into
+                    // a single host op. `_write`/`_final`/`sendTrailers`
+                    // flush it synchronously whenever they run first.
+                    state.pendingRespond = { status, pairs };
+                    scheduleMicrotask(() => {
+                        if (state.pendingRespond !== null && !this.destroyed && state.session) {
+                            try {
+                                flushPendingRespond(this);
+                            } catch (error) {
+                                this.destroy(error);
+                            }
+                        }
+                    });
+                }
                 state.responded = true;
                 state.endStream = endStream;
                 state.bodyless = bodyless;
@@ -2642,6 +2754,43 @@
                 this.sentHeaders = headersFromPairs(pairs);
                 this.sentHeaders[":status"] = status;
                 if (endStream && !this.writableEnded) this.end();
+            }
+
+            end(chunk, encoding, callback) {
+                const state = h2StreamStateOf(this);
+                let cb = callback;
+                let enc = encoding;
+                let data = chunk;
+                if (typeof data === "function") {
+                    cb = data;
+                    data = undefined;
+                    enc = undefined;
+                } else if (typeof enc === "function") {
+                    cb = enc;
+                    enc = undefined;
+                }
+                // Single-shot fast path: a deferred head plus this final
+                // chunk fuse into one host op. Any failure before the host
+                // call queues anything falls back to the regular
+                // write/final path below, which flushes the head first.
+                // Never fuse while earlier writes are queued/corked:
+                // the fused body would overtake them on the wire (e.g.
+                // `respond(); cork(); write('a'); end('b')`).
+                if (state.pendingRespond !== null && !state.waitForTrailers
+                    && !this.writableCorked && !(this.writableLength > 0)
+                    && !state.bodyless && !this.destroyed && !state.nativeEnded) {
+                    try {
+                        const bytes = data === undefined || data === null
+                            ? new Uint8Array(0)
+                            : h2WriteBytes(data, enc, h2WriteByteLength(data, enc));
+                        if (tryFusedRespond(this, state, bytes)) {
+                            return super.end(cb);
+                        }
+                    } catch {}
+                }
+                if (data === undefined) return super.end(cb);
+                if (enc === undefined) return super.end(data, cb);
+                return super.end(data, enc, cb);
             }
 
             additionalHeaders(headers = {}, callback) {
@@ -2906,6 +3055,7 @@
                     throw h2Error("ERR_HTTP2_TRAILERS_NOT_READY", "Wait for the wantTrailers event");
                 }
                 const pairs = responsePairs(headers, true);
+                flushPendingRespond(this);
                 state.trailersSent = true;
                 finishServerStream(this, pairs);
             }
@@ -2916,6 +3066,7 @@
                 try {
                     length = h2WriteByteLength(chunk, encoding);
                     if (!state.responded) this.respond();
+                    else if (state.pendingRespond !== null) flushPendingRespond(this);
                 } catch (error) {
                     callback(error);
                     return;
@@ -2932,6 +3083,21 @@
                 const state = h2StreamStateOf(this);
                 try {
                     if (!state.responded) this.respond();
+                    if (state.nativeEnded) {
+                        // The fused `end()` fast path already queued the
+                        // head, body, and END_STREAM in one host op.
+                        state.sendFinished = true;
+                        callback();
+                        return;
+                    }
+                    if (state.pendingRespond !== null) {
+                        if (!state.waitForTrailers
+                            && tryFusedRespond(this, state, new Uint8Array(0))) {
+                            callback();
+                            return;
+                        }
+                        flushPendingRespond(this);
+                    }
                 } catch (error) {
                     callback(error);
                     return;

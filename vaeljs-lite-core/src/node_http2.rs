@@ -667,6 +667,16 @@ enum Command {
         pairs: Vec<(String, String)>,
         end_stream: bool,
     },
+    /// Fused single-shot response (head + body + END_STREAM in one host op).
+    /// `reservation` is the write-budget id charged at the host boundary
+    /// (0 for an empty body).
+    RespondEnd {
+        stream: u32,
+        status: u16,
+        pairs: Vec<(String, String)>,
+        body: Vec<u8>,
+        reservation: u32,
+    },
     Informational {
         op: OpId,
         stream: u32,
@@ -697,7 +707,7 @@ impl Command {
             | Self::Release { op, .. }
             | Self::Informational { op, .. }
             | Self::Trailers { op, .. } => *op,
-            Self::Respond { .. } => return None,
+            Self::Respond { .. } | Self::RespondEnd { .. } => return None,
         })
     }
 
@@ -753,6 +763,19 @@ impl Command {
                 status,
                 pairs,
                 end_stream,
+            },
+            Self::RespondEnd {
+                stream,
+                status,
+                pairs,
+                body,
+                reservation,
+            } => Self::RespondEnd {
+                stream,
+                status,
+                pairs,
+                body,
+                reservation,
             },
             Self::Informational {
                 stream,
@@ -1746,6 +1769,12 @@ struct Driver {
     transport: Transport,
     started: Instant,
     pending: HashMap<u32, VecDeque<PendingWrite>>,
+    /// Streams whose `Release` arrived while flow control still blocked
+    /// queued writes: the slot/bookkeeping removal is deferred until
+    /// `finish_pending` drains the queue (sending END_STREAM) instead of
+    /// dropping those writes. Maps stream id to the release op to settle
+    /// once the deferred release actually runs.
+    release_pending: HashMap<u32, OpId>,
     received: HashMap<u32, u64>,
     input: Vec<u8>,
     deferred: VecDeque<DeferredRequest>,
@@ -2229,9 +2258,68 @@ impl Driver {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .release(write.budget);
-                settle(&self.state.queue, write.op, Err(error.clone()));
+                if write.op != 0 {
+                    settle(&self.state.queue, write.op, Err(error.clone()));
+                }
             }
         }
+        // The writes are gone (dropped on a terminal error), so a release
+        // deferred behind them can finally run instead of stranding its
+        // op and stream slot. `perform_release` re-enters here with the
+        // entry already removed and no queue left, so this cannot loop.
+        if let Some(op) = self.release_pending.remove(&stream) {
+            self.perform_release(stream, op);
+        }
+    }
+
+    /// Whether no writes remain queued for `stream`.
+    fn pending_empty(&self, stream: u32) -> bool {
+        self.pending
+            .get(&stream)
+            .is_none_or(|queue| queue.is_empty())
+    }
+
+    /// The `Command::Release` body, run either immediately (queue already
+    /// drained) or deferred from `finish_pending`/`drop_pending_stream`
+    /// once a flow-control-blocked queue has emptied. Retires the stream
+    /// slot and settles any parked next/terminal waiters cleanly.
+    fn perform_release(&mut self, stream: u32, op: OpId) {
+        let queue = Arc::clone(&self.state.queue);
+        let remaining = self.received.remove(&stream).unwrap_or(0);
+        if remaining > 0 {
+            self.connection.release(stream, remaining as usize);
+        }
+        self.connection.stream_finished(stream);
+        let (next_op, terminal_op) = {
+            let mut state = self.session.lock();
+            let slot = state.streams.get_mut(&stream);
+            let parked = slot.map(|slot| {
+                slot.events.clear();
+                slot.terminal = None;
+                slot.cleaned = true;
+                slot.finished = true;
+                (slot.next_op.take(), slot.terminal_op.take())
+            });
+            // Releasing a stream retires its slot. Without this a
+            // long-lived session permanently fills the 4096 entry map
+            // after enough sequential requests.
+            state.streams.remove(&stream);
+            parked.unwrap_or((None, None))
+        };
+        self.drop_pending_stream(
+            stream,
+            &H2Err::new("ERR_HTTP2_STREAM_CANCEL", "HTTP/2 stream was released"),
+        );
+        // A released stream has no further events: settle any parked
+        // next/terminal waiters with a clean end-of-stream instead of
+        // dropping their ops unsettled with the slot.
+        if let Some(next) = next_op {
+            settle(&queue, next, Ok(Out::Null));
+        }
+        if let Some(terminal) = terminal_op {
+            settle(&queue, terminal, Ok(Out::Null));
+        }
+        settle(&queue, op, Ok(Out::Void));
     }
 
     fn drain_write_waiters(&mut self) {
@@ -2509,7 +2597,31 @@ impl Driver {
                     });
             }
             Command::StreamClose { op, stream, code } => {
-                self.connection.reset(stream, ErrorCode(code));
+                // An explicit close supersedes any release deferred
+                // behind blocked writes: take ownership of that op here
+                // (settled below) so the flush cannot retire the slot
+                // via `perform_release` before the RST decision.
+                let deferred_release_op = self.release_pending.remove(&stream);
+                // A fused RespondEnd queued just before this close (the
+                // JS stream's autoDestroy fires as soon as the writable
+                // finishes) must reach the wire first: flushing here
+                // sends its body + END_STREAM in command order instead
+                // of letting `drop_pending_stream` below silently lose
+                // it, which left the peer waiting forever.
+                self.flush_writes();
+                // Preserve the pre-W2-2 explicit-reset semantics: only a
+                // stream whose BOTH halves already ended cleanly skips
+                // the RST. A finished send half alone must not suppress
+                // it while the peer's half is still open.
+                let cleanly_ended = self
+                    .session
+                    .lock()
+                    .streams
+                    .get(&stream)
+                    .is_some_and(|slot| slot.clean_done());
+                if !cleanly_ended {
+                    self.connection.reset(stream, ErrorCode(code));
+                }
                 self.drop_pending_stream(
                     stream,
                     &H2Err::new("ERR_HTTP2_STREAM_CANCEL", "HTTP/2 stream was closed"),
@@ -2540,6 +2652,9 @@ impl Driver {
                 // takes the Release path in JS, so leaving the slot in the
                 // bounded map permanently consumed one of MAX_STREAMS.
                 self.session.lock().streams.remove(&stream);
+                if let Some(release_op) = deferred_release_op {
+                    settle(&queue, release_op, Ok(Out::Void));
+                }
                 settle(&queue, op, Ok(Out::Void));
             }
             Command::Consume { op, stream, bytes } => {
@@ -2550,41 +2665,32 @@ impl Driver {
                 settle(&queue, op, Ok(Out::Void));
             }
             Command::Release { op, stream } => {
-                let remaining = self.received.remove(&stream).unwrap_or(0);
-                if remaining > 0 {
-                    self.connection.release(stream, remaining as usize);
+                // Same ordering hazard as StreamClose: a fused
+                // RespondEnd queued moments earlier (JS autoDestroy on
+                // clean finish releases the stream immediately) is
+                // still sitting in `pending` because `flush_writes`
+                // only runs after the whole command batch drains.
+                // Flush first so the body + END_STREAM are sent, but
+                // flow control may still block part of the queue: then
+                // defer the release (`release_pending`, completed by
+                // `finish_pending` once the queue drains and END_STREAM
+                // is sent) instead of dropping the pending writes and
+                // retiring the stream underneath them.
+                self.flush_writes();
+                if !self.pending_empty(stream) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.release_pending.entry(stream)
+                    {
+                        entry.insert(op);
+                    } else {
+                        // Duplicate release while one is already
+                        // deferred: this op is satisfied by the same
+                        // eventual cleanup.
+                        settle(&queue, op, Ok(Out::Void));
+                    }
+                    return;
                 }
-                self.connection.stream_finished(stream);
-                let (next_op, terminal_op) = {
-                    let mut state = self.session.lock();
-                    let slot = state.streams.get_mut(&stream);
-                    let parked = slot.map(|slot| {
-                        slot.events.clear();
-                        slot.terminal = None;
-                        slot.cleaned = true;
-                        slot.finished = true;
-                        (slot.next_op.take(), slot.terminal_op.take())
-                    });
-                    // Releasing a stream retires its slot. Without this a
-                    // long-lived session permanently fills the 4096 entry map
-                    // after enough sequential requests.
-                    state.streams.remove(&stream);
-                    parked.unwrap_or((None, None))
-                };
-                self.drop_pending_stream(
-                    stream,
-                    &H2Err::new("ERR_HTTP2_STREAM_CANCEL", "HTTP/2 stream was released"),
-                );
-                // A released stream has no further events: settle any parked
-                // next/terminal waiters with a clean end-of-stream instead of
-                // dropping their ops unsettled with the slot.
-                if let Some(next) = next_op {
-                    settle(&queue, next, Ok(Out::Null));
-                }
-                if let Some(terminal) = terminal_op {
-                    settle(&queue, terminal, Ok(Out::Null));
-                }
-                settle(&queue, op, Ok(Out::Void));
+                self.perform_release(stream, op);
             }
             Command::Respond {
                 stream,
@@ -2605,6 +2711,70 @@ impl Driver {
                     );
                 } else if end_stream {
                     self.mark_send_end(stream);
+                }
+            }
+            Command::RespondEnd {
+                stream,
+                status,
+                pairs,
+                body,
+                reservation,
+            } => {
+                let fields = pair_refs(&pairs);
+                match self
+                    .connection
+                    .send_response(stream, status, &fields, false)
+                {
+                    Err(error) => {
+                        if reservation != 0 {
+                            let _ = self
+                                .state
+                                .budget
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .cancel(self.session.id, stream, reservation);
+                        }
+                        let error = simoom_error(error);
+                        self.stream_event(
+                            stream,
+                            json!({"type": "error", "code": error.code, "message": error.message}),
+                            true,
+                        );
+                    }
+                    Ok(()) => {
+                        let budget = if reservation != 0 {
+                            let committed = {
+                                self.state
+                                    .budget
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .commit(self.session.id, stream, reservation)
+                            };
+                            match committed {
+                                Ok(budget) => budget,
+                                Err(error) => {
+                                    self.stream_event(
+                                        stream,
+                                        json!({"type": "error", "code": error.code, "message": error.message}),
+                                        true,
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        self.pending
+                            .entry(stream)
+                            .or_default()
+                            .push_back(PendingWrite {
+                                bytes: body,
+                                offset: 0,
+                                end: true,
+                                op: 0,
+                                budget,
+                            });
+                    }
                 }
             }
             Command::Informational {
@@ -2768,7 +2938,19 @@ impl Driver {
                             .get(&stream)
                             .and_then(|queue| queue.front())
                             .is_none_or(|front| front.offset >= front.bytes.len());
-                        if done_now {
+                        // A fused RespondEnd write carries `end: true` with
+                        // its body bytes: popping it here with `false`
+                        // would drop END_STREAM entirely (the peer sees
+                        // data but never `end`). Leave it queued — the
+                        // next loop turn sees it empty and sends the
+                        // terminating empty DATA frame via the `end`
+                        // branch above.
+                        let wants_end = self
+                            .pending
+                            .get(&stream)
+                            .and_then(|queue| queue.front())
+                            .is_some_and(|front| front.end);
+                        if done_now && !wants_end {
                             let done = self.pending.get_mut(&stream).and_then(VecDeque::pop_front);
                             if let Some(done) = done {
                                 self.finish_pending(stream, done, false);
@@ -2794,7 +2976,27 @@ impl Driver {
         if end {
             self.mark_send_end(stream);
         }
-        settle(&self.state.queue, done.op, Ok(Out::Void));
+        if done.op != 0 {
+            settle(&self.state.queue, done.op, Ok(Out::Void));
+        }
+        // A release deferred behind these writes runs now that the queue
+        // has drained AND END_STREAM is sent: for an `end` write the
+        // terminating DATA frame precedes this call (`mark_send_end`
+        // above recorded it), and a plain write finishing after the
+        // send half already ended carries no queued terminator either.
+        let ended = end
+            || self
+                .session
+                .lock()
+                .streams
+                .get(&stream)
+                .is_some_and(|slot| slot.send_done);
+        if ended
+            && self.pending_empty(stream)
+            && let Some(op) = self.release_pending.remove(&stream)
+        {
+            self.perform_release(stream, op);
+        }
     }
 
     fn reject_deferred(&mut self, error: H2Err) {
@@ -3478,6 +3680,12 @@ impl Driver {
                 pending_ops.push(write.op);
             }
         }
+        // Releases deferred behind writes that never drained: the
+        // session is over, so settle them cleanly like other teardown
+        // ops instead of stranding them.
+        for (_, op) in self.release_pending.drain() {
+            settle(&queue, op, Ok(Out::Void));
+        }
         self.state
             .budget
             .lock()
@@ -3762,6 +3970,7 @@ fn spawn_server_session(
         transport,
         started: Instant::now(),
         pending: HashMap::new(),
+        release_pending: HashMap::new(),
         received: HashMap::new(),
         input: Vec::new(),
         deferred: VecDeque::new(),
@@ -4270,6 +4479,7 @@ fn host_connect<'js>(
                     transport,
                     started: Instant::now(),
                     pending: HashMap::new(),
+                    release_pending: HashMap::new(),
                     received: HashMap::new(),
                     input: Vec::new(),
                     deferred: VecDeque::new(),
@@ -5472,11 +5682,48 @@ fn host_server_respond<'js>(
         .get(4)
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
+    // Optional fused body (arg 5): present (even when empty) means this one
+    // call carries head + body + END_STREAM instead of respond + reserve +
+    // write + end on separate commands.
+    let body: Option<Vec<u8>> = match args.get(5) {
+        None => None,
+        Some(value) if value.is_undefined() || value.is_null() => None,
+        Some(_) => Some(
+            Args(ctx, args)
+                .bytes(5, MAX_WRITE_CHUNK)
+                .map_err(|error| throw(ctx, error))?,
+        ),
+    };
+    let fused_length_check =
+        |pairs: &[(String, String)], method: Option<&str>| -> Result<(), H2Err> {
+            let Some(body) = &body else { return Ok(()) };
+            let exempt = method.is_some_and(|method| {
+                method.eq_ignore_ascii_case("HEAD")
+                    || (method.eq_ignore_ascii_case("CONNECT") && (200..300).contains(&status))
+            });
+            if exempt {
+                return Ok(());
+            }
+            for (name, value) in pairs {
+                if name.eq_ignore_ascii_case("content-length")
+                    && value
+                        .parse::<u64>()
+                        .is_ok_and(|declared| declared != body.len() as u64)
+                {
+                    return Err(H2Err::new(
+                        "ERR_HTTP2_STREAM_ERROR",
+                        "response body length does not match content-length",
+                    ));
+                }
+            }
+            Ok(())
+        };
     let session = match session_of(&runtime.state, session_id) {
         Ok(session) => session,
         Err(_) => {
-            validate_response_content_length(status, &pairs, end_stream, None)
+            validate_response_content_length(status, &pairs, end_stream && body.is_none(), None)
                 .map_err(|error| throw(ctx, error))?;
+            fused_length_check(&pairs, None).map_err(|error| throw(ctx, error))?;
             return Ok(Value::new_undefined(ctx.clone()));
         }
     };
@@ -5487,8 +5734,61 @@ fn host_server_respond<'js>(
             .get(&stream_id)
             .and_then(|slot| slot.method.clone())
     };
-    validate_response_content_length(status, &pairs, end_stream, method.as_deref())
-        .map_err(|error| throw(ctx, error))?;
+    validate_response_content_length(
+        status,
+        &pairs,
+        end_stream && body.is_none(),
+        method.as_deref(),
+    )
+    .map_err(|error| throw(ctx, error))?;
+    fused_length_check(&pairs, method.as_deref()).map_err(|error| throw(ctx, error))?;
+    if let Some(body) = body {
+        if end_stream {
+            return Err(throw(
+                ctx,
+                H2Err::new(
+                    "ERR_HTTP2_STREAM_ERROR",
+                    "A fused response body must not also set endStream",
+                ),
+            ));
+        }
+        // Charge the write budget synchronously at the host boundary,
+        // exactly like a reserve, before the driver copies/queues bytes.
+        let reservation = if body.is_empty() {
+            0
+        } else {
+            runtime
+                .state
+                .budget
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserve(session_id, stream_id, body.len())
+                .map_err(|error| throw(ctx, error))?
+        };
+        {
+            let mut state = session.lock();
+            if state.finished {
+                if reservation != 0 {
+                    let _ = runtime
+                        .state
+                        .budget
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .cancel(session_id, stream_id, reservation);
+                }
+                return Ok(Value::new_undefined(ctx.clone()));
+            }
+            state.commands.push_back(Command::RespondEnd {
+                stream: stream_id,
+                status,
+                pairs,
+                body,
+                reservation,
+            });
+        }
+        session.wake_driver();
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
     {
         let mut state = session.lock();
         if state.finished {
@@ -5986,6 +6286,7 @@ mod tests {
             transport,
             started: Instant::now(),
             pending: HashMap::new(),
+            release_pending: HashMap::new(),
             received: HashMap::new(),
             input: Vec::new(),
             deferred: VecDeque::new(),
