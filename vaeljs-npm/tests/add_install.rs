@@ -17,8 +17,9 @@ use flate2::write::GzEncoder;
 use sha2::{Digest, Sha512};
 use vaeljs_npm::{
     AddOptions, InstallFailure, InstallOptions, LOCKFILE_VERSION_V2, Lockfile, NpmRegistry,
-    PackageName, Packument, PackumentDist, PackumentVersion, ResolverError, add_packages,
-    add_packages_with_github, install_project, install_project_with_github, sha256_hex,
+    PackageName, Packument, PackumentDist, PackumentVersion, RemoveOptions, ResolverError,
+    add_packages, add_packages_with_github, install_project, install_project_with_github,
+    remove_packages, sha256_hex,
 };
 
 struct MockRegistry {
@@ -1637,4 +1638,257 @@ fn online_add_cannot_overwrite_transitively_reachable_locked_dependency_integrit
     );
     let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
     assert!(!manifest.contains("trans-second"), "{manifest}");
+}
+
+fn remove_opts(dir: &Path, cache: &Path, packages: &[&str]) -> RemoveOptions {
+    RemoveOptions {
+        cwd: dir.to_path_buf(),
+        config: None,
+        offline: false,
+        auto_install_peers: true,
+        packages: packages.iter().map(|s| (*s).to_owned()).collect(),
+        cache_root: cache.to_path_buf(),
+    }
+}
+
+fn lock_has_pkg(lock: &Lockfile, name_version_prefix: &str) -> bool {
+    lock.packages
+        .keys()
+        .any(|key| key.starts_with(name_version_prefix))
+}
+
+fn peer_registry() -> MockRegistry {
+    let mut registry = MockRegistry::new();
+    registry.publish_version(
+        "rm-host",
+        "1.5.0",
+        r#"{"name":"rm-host","version":"1.5.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const host = true;\n")],
+    );
+    registry.publish_version(
+        "rm-leaf",
+        "1.0.0",
+        r#"{"name":"rm-leaf","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const leaf = true;\n")],
+    );
+    registry.publish_version(
+        "rm-consumer",
+        "1.0.0",
+        r#"{"name":"rm-consumer","version":"1.0.0","type":"module","main":"index.js","dependencies":{"rm-leaf":"1.0.0"},"peerDependencies":{"rm-host":"^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    registry.publish_version(
+        "rm-consumer-b",
+        "1.0.0",
+        r#"{"name":"rm-consumer-b","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"rm-host":"^1.0.0"}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+    registry.publish_version(
+        "keeper",
+        "2.0.0",
+        r#"{"name":"keeper","version":"2.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const keep = true;\n")],
+    );
+    registry
+}
+
+#[test]
+fn remove_prunes_orphaned_peer_and_transitive_preserving_comments() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    fs::write(
+        dir.join("vael.jsonc"),
+        "{\n  // keep this comment\n  \"name\": \"@app/demo\",\n  \"imports\": {}\n}\n",
+    )
+    .unwrap();
+    let registry = peer_registry();
+    add_packages(
+        &AddOptions {
+            package_name: None,
+            ..add_opts(&dir, &cache, &["npm:rm-consumer@1.0.0", "npm:keeper@2.0.0"])
+        },
+        Some(&registry),
+    )
+    .unwrap();
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock_has_pkg(&lock, "rm-host@1.5.0"), "{lock:?}");
+    assert!(lock_has_pkg(&lock, "rm-leaf@1.0.0"), "{lock:?}");
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(
+        !manifest.contains("rm-host"),
+        "peer must stay undeclared: {manifest}"
+    );
+
+    let report = remove_packages(
+        &remove_opts(&dir, &cache, &["rm-consumer"]),
+        Some(&registry),
+    )
+    .expect("remove by bare name");
+    assert!(
+        report.stdout.contains("removed rm-consumer"),
+        "{}",
+        report.stdout
+    );
+    let manifest = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(manifest.contains("// keep this comment"), "{manifest}");
+    assert!(!manifest.contains("rm-consumer"), "{manifest}");
+    assert!(manifest.contains("\"keeper\""), "{manifest}");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(!lock_has_pkg(&lock, "rm-consumer@1.0.0"), "{lock:?}");
+    assert!(
+        !lock_has_pkg(&lock, "rm-host@1.5.0"),
+        "orphaned peer kept: {lock:?}"
+    );
+    assert!(
+        !lock_has_pkg(&lock, "rm-leaf@1.0.0"),
+        "orphaned transitive kept: {lock:?}"
+    );
+    assert!(
+        !lock.specifiers.contains_key("rm-consumer@1.0.0"),
+        "{lock:?}"
+    );
+    assert!(lock_has_pkg(&lock, "keeper@2.0.0"), "{lock:?}");
+}
+
+#[test]
+fn remove_keeps_shared_auto_peer_and_explicit_peer() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let registry = peer_registry();
+
+    // Shared auto-installed peer: removing one consumer keeps the peer the
+    // other remaining consumer needs.
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    add_packages(
+        &add_opts(
+            &shared,
+            &cache,
+            &["npm:rm-consumer@1.0.0", "npm:rm-consumer-b@1.0.0"],
+        ),
+        Some(&registry),
+    )
+    .unwrap();
+    remove_packages(
+        &remove_opts(&shared, &cache, &["npm:rm-consumer"]),
+        Some(&registry),
+    )
+    .expect("remove by npm: specifier");
+    let lock = Lockfile::read_from_path(&shared.join("vael.lock")).unwrap();
+    assert!(lock_has_pkg(&lock, "rm-consumer-b@1.0.0"), "{lock:?}");
+    assert!(
+        lock_has_pkg(&lock, "rm-host@1.5.0"),
+        "shared peer pruned: {lock:?}"
+    );
+    assert!(
+        !lock_has_pkg(&lock, "rm-leaf@1.0.0"),
+        "orphan kept: {lock:?}"
+    );
+
+    // Explicit peer: declaring the host keeps it after the consumer goes.
+    let explicit = root.path().join("explicit");
+    fs::create_dir(&explicit).unwrap();
+    add_packages(
+        &add_opts(
+            &explicit,
+            &cache,
+            &["npm:rm-host@1.5.0", "npm:rm-consumer@1.0.0"],
+        ),
+        Some(&registry),
+    )
+    .unwrap();
+    remove_packages(
+        &remove_opts(&explicit, &cache, &["rm-consumer"]),
+        Some(&registry),
+    )
+    .unwrap();
+    let manifest = fs::read_to_string(explicit.join("vael.jsonc")).unwrap();
+    assert!(manifest.contains("\"rm-host\""), "{manifest}");
+    let lock = Lockfile::read_from_path(&explicit.join("vael.lock")).unwrap();
+    assert!(
+        lock_has_pkg(&lock, "rm-host@1.5.0"),
+        "explicit peer pruned: {lock:?}"
+    );
+}
+
+#[test]
+fn remove_missing_or_empty_fails_without_writes_and_no_peer_keeps_locked_peer() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    let registry = peer_registry();
+    add_packages(
+        &add_opts(&dir, &cache, &["npm:rm-consumer@1.0.0", "npm:keeper@2.0.0"]),
+        Some(&registry),
+    )
+    .unwrap();
+    let manifest_before = fs::read(dir.join("vael.jsonc")).unwrap();
+    let lock_before = fs::read(dir.join("vael.lock")).unwrap();
+
+    let err = remove_packages(&remove_opts(&dir, &cache, &["nope"]), Some(&registry)).unwrap_err();
+    assert!(matches!(err, InstallFailure::Usage(_)), "{err}");
+    assert!(err.to_string().contains("nope"), "{err}");
+    assert!(err.to_string().contains("not present"), "{err}");
+    assert_eq!(fs::read(dir.join("vael.jsonc")).unwrap(), manifest_before);
+    assert_eq!(fs::read(dir.join("vael.lock")).unwrap(), lock_before);
+
+    let err = remove_packages(&remove_opts(&dir, &cache, &[]), Some(&registry)).unwrap_err();
+    assert!(err.to_string().contains("at least one package"), "{err}");
+
+    // `--no-peer` remove of an unrelated package still binds the remaining
+    // consumer's already-locked auto peer and keeps it.
+    let mut strict = remove_opts(&dir, &cache, &["keeper"]);
+    strict.auto_install_peers = false;
+    remove_packages(&strict, Some(&registry)).expect("--no-peer remove with locked peer");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock_has_pkg(&lock, "rm-consumer@1.0.0"), "{lock:?}");
+    assert!(lock_has_pkg(&lock, "rm-host@1.5.0"), "{lock:?}");
+    assert!(!lock_has_pkg(&lock, "keeper@2.0.0"), "{lock:?}");
+}
+
+#[test]
+fn remove_from_package_json_by_npm_specifier_empties_the_lockfile() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    fs::write(
+        dir.join("package.json"),
+        "{\n  \"name\": \"pkg\",\n  \"license\": \"MIT\"\n}\n",
+    )
+    .unwrap();
+    let mut registry = MockRegistry::new();
+    registry.publish(
+        "left-pad",
+        "1.2.3",
+        r#"{"name":"left-pad","version":"1.2.3","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const value = 1;\n")],
+    );
+    add_packages(
+        &AddOptions {
+            package_name: None,
+            ..add_opts(&dir, &cache, &["npm:left-pad@1.2.3"])
+        },
+        Some(&registry),
+    )
+    .unwrap();
+    let report = remove_packages(
+        &remove_opts(&dir, &cache, &["npm:left-pad"]),
+        Some(&registry),
+    )
+    .expect("remove from package.json dependencies");
+    assert!(
+        report.stdout.contains("removed left-pad"),
+        "{}",
+        report.stdout
+    );
+    let text = fs::read_to_string(dir.join("package.json")).unwrap();
+    assert!(text.contains("\"license\": \"MIT\""), "{text}");
+    assert!(!text.contains("left-pad"), "{text}");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.is_empty(), "{lock:?}");
+    assert!(lock.specifiers.is_empty(), "{lock:?}");
 }

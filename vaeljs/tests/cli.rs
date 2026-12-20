@@ -1958,8 +1958,9 @@ fn expected_help() -> String {
 
     #[cfg(feature = "npm")]
     let add_install_lines = concat!(
-        "  add <specifier>... — add a package and update vael.lock\n",
-        "  install — cache declared dependencies (does not prune)\n",
+        "  add <specifier>... — add a package and update vael.lock (alias: a)\n",
+        "  install — cache declared dependencies (does not prune; alias: i)\n",
+        "  remove <package>... — remove a package and prune vael.lock (alias: rm)\n",
     );
     #[cfg(not(feature = "npm"))]
     let add_install_lines = "";
@@ -6258,6 +6259,155 @@ test("ancestor vael.jsonc all four external schemes", () => {
     }
 
     #[test]
+    fn remove_aliases_prune_offline_under_deny_net_env_and_reject_runtime_flags() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let (hello_sri, hello_tree) = seed_package(
+            &cas,
+            r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 7;\n")],
+        );
+        let (other_sri, other_tree) = seed_package(
+            &cas,
+            r#"{"name":"other-vael","version":"2.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 9;\n")],
+        );
+        let mut lock = Lockfile::new();
+        for (name, version, sri, tree) in [
+            (
+                "hello-vael",
+                "1.0.0",
+                hello_sri.as_str(),
+                hello_tree.as_str(),
+            ),
+            (
+                "other-vael",
+                "2.0.0",
+                other_sri.as_str(),
+                other_tree.as_str(),
+            ),
+        ] {
+            let spec = format!("{name}@{version}");
+            lock.specifiers.insert(spec.clone(), spec.clone());
+            lock.packages.insert(
+                spec,
+                LockedPackage {
+                    version: version.to_owned(),
+                    integrity: sri.to_owned(),
+                    tree_sha256: Some(tree.to_owned()),
+                    tarball_url: format!(
+                        "https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"
+                    ),
+                    dependencies: BTreeMap::new(),
+                },
+            );
+        }
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let work = project.path("demo");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            work.join("vael.jsonc"),
+            "{\n  // keep this comment\n  \"name\": \"@app/demo\",\n  \"permissions\": { \"deny\": [ { \"domain\": \"net\" } ] },\n  \"imports\": {\n    \"hello-vael\": \"npm:hello-vael@1.0.0\",\n    \"other-vael\": \"npm:other-vael@2.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&work.join("vael.lock")).unwrap();
+        let run = |args: &[&str]| {
+            npm_cmd(&work, cache_str, home_str)
+                .env("VAELJS_DENY_ALL", "1")
+                .env("VAELJS_DENY_NET", "1")
+                .args(args)
+                .output()
+                .expect("spawn vjs")
+        };
+
+        // `i` and `a` aliases behave exactly like install/add.
+        let installed = run(&["i", "--offline"]);
+        assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+        let added = run(&["a", "--offline", "other-vael@2.0.0"]);
+        assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+        assert!(stdout(&added).contains("added other-vael -> npm:other-vael@2.0.0 (2.0.0)"));
+
+        // `rm` under deny-net env: bare name, `--no-peer` accepted, hello
+        // pruned from manifest and lock, comment and other-vael survive.
+        let removed = run(&["rm", "--offline", "--no-peer", "hello-vael"]);
+        assert_eq!(removed.status.code(), Some(0), "{}", stderr(&removed));
+        assert!(
+            stdout(&removed).contains("removed hello-vael"),
+            "{}",
+            stdout(&removed)
+        );
+        let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
+        assert!(manifest.contains("// keep this comment"), "{manifest}");
+        assert!(!manifest.contains("hello-vael"), "{manifest}");
+        assert!(manifest.contains("\"other-vael\""), "{manifest}");
+        let lock = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        assert!(
+            !lock
+                .packages
+                .keys()
+                .any(|key| key.starts_with("hello-vael@")),
+            "{lock:?}"
+        );
+        assert!(
+            lock.packages
+                .keys()
+                .any(|key| key.starts_with("other-vael@")),
+            "{lock:?}"
+        );
+
+        // `remove` by full npm: specifier empties the lockfile.
+        let removed = run(&["remove", "--offline", "npm:other-vael@2.0.0"]);
+        assert_eq!(removed.status.code(), Some(0), "{}", stderr(&removed));
+        let lock = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        assert!(lock.packages.is_empty(), "{lock:?}");
+
+        // Loud failures: no names, and a name that is not declared.
+        let empty = run(&["remove", "--offline"]);
+        assert_eq!(empty.status.code(), Some(2), "{}", stderr(&empty));
+        assert!(
+            stderr(&empty).contains("at least one package"),
+            "{}",
+            stderr(&empty)
+        );
+        let ghost = run(&["rm", "--offline", "ghost-pkg"]);
+        assert_eq!(ghost.status.code(), Some(2), "{}", stderr(&ghost));
+        assert!(stderr(&ghost).contains("ghost-pkg"), "{}", stderr(&ghost));
+        assert!(stderr(&ghost).contains("not present"), "{}", stderr(&ghost));
+
+        // Runtime permission flags and --node-globals stay rejected, both
+        // before and after the subcommand.
+        for args in [
+            &["--allow-env=read", "rm", "other-vael"][..],
+            &["--node-globals", "remove", "other-vael"][..],
+            &["remove", "--deny-net", "other-vael"][..],
+            &["remove", "--node-globals", "other-vael"][..],
+        ] {
+            let out = run(args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        }
+
+        for help_args in [&["remove", "--help"][..], &["rm", "--help"][..]] {
+            let help = run_args(help_args);
+            assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+            assert!(
+                stdout(&help).contains("prune vael.lock"),
+                "{}",
+                stdout(&help)
+            );
+        }
+        let alias_help = run_args(&["a", "--help"]);
+        assert_eq!(alias_help.status.code(), Some(0), "{}", stderr(&alias_help));
+        assert!(
+            stdout(&alias_help).contains("alias for `add`"),
+            "{}",
+            stdout(&alias_help)
+        );
+    }
+
+    #[test]
     fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
         let xdg_cache = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
@@ -8013,7 +8163,10 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     #[cfg(feature = "npm")]
     {
         assert!(text.contains("add <specifier>... — add a package and update vael.lock"));
-        assert!(text.contains("install — cache declared dependencies (does not prune)"));
+        assert!(text.contains("install — cache declared dependencies (does not prune; alias: i)"));
+        assert!(
+            text.contains("remove <package>... — remove a package and prune vael.lock (alias: rm)")
+        );
     }
     #[cfg(not(feature = "npm"))]
     {

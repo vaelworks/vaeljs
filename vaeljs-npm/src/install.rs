@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vaeljs_manifest::{
     DiscoveredManifest, GithubPackageSpecifier, MANIFEST_FILE_NAME, MANIFEST_FILE_NAMES,
     MANIFEST_JSON_FILE_NAME, Manifest, NormalizedSpecifier, PackageName as ManifestPackageName,
-    discover_manifest, edit_string_member,
+    discover_manifest, edit_string_member, remove_string_member,
 };
 use vaeljs_remote::jsr::{PackageId as JsrPackageId, Specifier as JsrSpecifier};
 
@@ -162,6 +162,43 @@ impl Default for InstallOptions {
             frozen_lockfile: false,
             offline: false,
             auto_install_peers: true,
+            cache_root: PathBuf::new(),
+        }
+    }
+}
+
+/// Arguments for [`remove_packages`].
+///
+/// `auto_install_peers` defaults to `true` via [`Default`]; set it to
+/// `false` (`--no-peer`) so re-resolving the remaining manifest does not
+/// auto-install a missing required peer.
+pub struct RemoveOptions {
+    /// Directory the command was run from.
+    pub cwd: PathBuf,
+    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
+    pub config: Option<PathBuf>,
+    /// Resolve only from `vael.lock` and the CAS (the pruned `vael.lock` is
+    /// still written).
+    pub offline: bool,
+    /// Auto-install missing required `peerDependencies` of the remaining
+    /// packages (default `true`).
+    pub auto_install_peers: bool,
+    /// Package names, import keys, or specifiers to remove, in order. Each
+    /// may be a bare import key or package name (`lodash`, `@scope/pkg`), an
+    /// `npm:` specifier, a `jsr:` specifier, or a `github:` / `gh:` specifier.
+    pub packages: Vec<String>,
+    /// CAS root (`$XDG_CACHE_HOME/vaeljs/packages`).
+    pub cache_root: PathBuf,
+}
+
+impl Default for RemoveOptions {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::new(),
+            config: None,
+            offline: false,
+            auto_install_peers: true,
+            packages: Vec::new(),
             cache_root: PathBuf::new(),
         }
     }
@@ -697,6 +734,649 @@ where
     })
 }
 
+/// Removes packages from the manifest and rewrites `vael.lock` without them.
+///
+/// `jsr:` packages fail because this entry point has no JSR registry. Use
+/// [`remove_packages_with_jsr`] or [`remove_packages_with_clients`].
+/// Package-form `github:` fails because this entry point has no GitHub client.
+/// Use [`remove_packages_with_clients`].
+pub fn remove_packages<R: NpmRegistry + ?Sized>(
+    options: &RemoveOptions,
+    registry: Option<&R>,
+) -> Result<InstallReport, InstallFailure> {
+    remove_packages_with_clients(options, registry, None, None::<&dyn GithubPackageClient>)
+}
+
+/// Removes packages, including `jsr:` entries, from the manifest.
+///
+/// Package-form `github:` fails because this entry point has no GitHub client.
+/// Use [`remove_packages_with_clients`] when one command mixes `jsr:` and
+/// `github:`.
+pub fn remove_packages_with_jsr<R: NpmRegistry + ?Sized>(
+    options: &RemoveOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
+) -> Result<InstallReport, InstallFailure> {
+    remove_packages_with_clients(options, registry, jsr, None::<&dyn GithubPackageClient>)
+}
+
+/// Removes packages, using `github` only when a remaining package-form
+/// `github:` import must be re-resolved.
+///
+/// `jsr:` fails because this entry point has no JSR registry. Use
+/// [`remove_packages_with_clients`] when the project mixes ecosystems.
+pub fn remove_packages_with_github<R, G>(
+    options: &RemoveOptions,
+    registry: Option<&R>,
+    github: Option<&G>,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
+    remove_packages_with_clients(options, registry, None, github)
+}
+
+/// Removes packages from the manifest, re-resolves what remains, and rewrites
+/// `vael.lock` pruned to the remaining graph.
+///
+/// Each name in [`RemoveOptions::packages`] may be a bare import key or
+/// package name, an `npm:` specifier (with or without a range), a `jsr:`
+/// specifier, or a `github:` / `gh:` specifier. Every name must match a
+/// manifest entry; a name that matches nothing fails without writing either
+/// file, as does any resolution failure for a remaining package. The edited
+/// manifest keeps its comments and formatting (see
+/// [`vaeljs_manifest::remove_string_member`]).
+///
+/// Re-resolution replays the surviving `vael.lock` pins and the CAS. The
+/// rewritten lockfile keeps only packages reachable from the remaining
+/// declarations (`dependencies`, `devDependencies`, `optionalDependencies`,
+/// and `peerDependencies` edges alike), so orphaned transitive dependencies
+/// and orphaned auto-installed peers are pruned, while a peer still needed by
+/// another remaining package — or explicitly declared — is kept. With nothing
+/// remaining, an empty version-2 lockfile is written.
+pub fn remove_packages_with_clients<R, G>(
+    options: &RemoveOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
+    github: Option<&G>,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
+    remove_packages_with_clients_and_policy(
+        options,
+        registry,
+        jsr,
+        github,
+        &LifecyclePolicy::default(),
+    )
+}
+
+/// Like [`remove_packages_with_clients`], with an explicit npm-only hook policy
+/// auditing the re-resolved remaining graph.
+pub fn remove_packages_with_clients_and_policy<R, G>(
+    options: &RemoveOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
+    github: Option<&G>,
+    policy: &LifecyclePolicy,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
+    if options.packages.is_empty() {
+        return Err(usage("`remove` requires at least one package"));
+    }
+    for token in &options.packages {
+        if token.is_empty()
+            || token.len() > 2048
+            || token
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(usage("package name is empty or invalid"));
+        }
+    }
+    let target = select_remove_target(options)?;
+    let (edited_text, removed) = plan_remove(&target, &options.packages)?;
+    let target_path = manifest_path(&target).to_path_buf();
+    let target_snapshot = manifest_snapshot(&target).map(<[u8]>::to_vec);
+    let install_options = InstallOptions {
+        cwd: options.cwd.clone(),
+        config: options.config.clone(),
+        frozen_lockfile: false,
+        offline: options.offline,
+        auto_install_peers: options.auto_install_peers,
+        cache_root: options.cache_root.clone(),
+    };
+    let mut overrides = TextOverrides::new();
+    overrides.insert(target_path.clone(), edited_text.clone());
+    let loaded = load_install_inputs_with_overrides(&install_options, &overrides)?;
+    policy.reject_non_npm(loaded.has_other_sources)?;
+    let cas = CasStore::new(&options.cache_root);
+    let lock_dir = loaded.layout.lock_dir.clone();
+    let lock_path = lock_dir.join(LOCKFILE_NAME);
+    let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
+    let offline = options.offline;
+    let jsr_client = if offline { None } else { jsr };
+    let github_client = if offline { None } else { github };
+    let mut github_adds = install_github_imports(
+        &loaded.github,
+        &mut lockfile,
+        &cas,
+        github_client,
+        offline,
+        false,
+    )?;
+    let mut requests = loaded.requests.clone();
+    for add in &github_adds {
+        for (name, range) in &add.npm_dependencies {
+            let spec = crate::resolver::parse_dependency_spec(name, range)
+                .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+            requests.push(NpmRootRequest {
+                name: spec.fetch_name,
+                constraint: spec.constraint,
+                optional: false,
+            });
+        }
+    }
+    let graph = if requests.is_empty() {
+        ResolvedNpmGraph::new(registry_origin_of(registry), cas.clone())
+            .map_err(|err| InstallFailure::Runtime(err.to_string()))?
+    } else {
+        let (graph, _) = resolve_lock_requests(
+            &requests,
+            &mut lockfile,
+            &cas,
+            registry,
+            LockRequestOptions {
+                registry_origin: registry_origin_of(registry),
+                frozen_lockfile: false,
+                offline,
+                limits: NpmLimits::default(),
+                platform: &TargetPlatform::current(),
+                npmrc: None,
+                registry_origin_overridden: false,
+                audit: policy.audits_scripts(),
+                auto_install_peers: options.auto_install_peers,
+                auto_peer_pins: BTreeMap::new(),
+                declared_peer_pins: BTreeMap::new(),
+            },
+        )
+        .map_err(|err| map_resolve_error(err, false))?;
+        graph
+    };
+    let _jsr_modified = resolve_install_jsr(
+        &loaded.jsr,
+        jsr_client,
+        &cas,
+        &mut lockfile,
+        registry,
+        offline,
+        false,
+        options.auto_install_peers,
+    )
+    .map_err(|err| map_jsr_error(err, false))?;
+    fill_github_npm_keys(&mut github_adds, &lockfile)?;
+    record_github_adds(&mut lockfile, &github_adds)?;
+    policy.audit(&graph)?;
+    let warnings = audit_warnings(&graph, &github_adds);
+    prune_lockfile(&mut lockfile, &requests, &loaded.jsr, &loaded.github);
+    lockfile.version = LOCKFILE_VERSION_V2;
+    let lock_json = lockfile
+        .to_json_pretty()
+        .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+    let stdout = removed_lines(&removed);
+    // Snapshots of every input file as found on disk, before resolution.
+    let mut rechecks: Vec<(PathBuf, Option<Vec<u8>>)> =
+        vec![(lock_path.clone(), lock_bytes.clone())];
+    rechecks.push((target_path.clone(), target_snapshot.clone()));
+    for (path, text) in &loaded.vael_files {
+        if !paths_match(path, &target_path) {
+            rechecks.push((path.clone(), Some(text.as_bytes().to_vec())));
+        }
+    }
+    if !paths_match(&loaded.layout.package_json, &target_path) {
+        rechecks.push((
+            loaded.layout.package_json.clone(),
+            loaded
+                .package_file
+                .as_ref()
+                .map(|text| text.as_bytes().to_vec()),
+        ));
+    }
+    let lock_changes = Some(lock_json.as_bytes()) != lock_bytes.as_deref();
+    let recheck = move || {
+        for (path, expected) in &rechecks {
+            ensure_unchanged(path, expected.as_deref())?;
+        }
+        Ok(())
+    };
+    let _lock = project_write_guard(
+        &options.cache_root,
+        &lock_dir,
+        policy,
+        None,
+        &graph,
+        lock_changes,
+        recheck,
+    )?;
+    // Manifest first (atomically, via `write_if_unchanged` inside
+    // `write_remove_manifest`), then the pruned lockfile. If the lockfile
+    // write fails, restore the original manifest bytes so the two files
+    // stay in sync. If that rollback also fails, report both failures:
+    // the manifest may be in a partial state (edited manifest with the
+    // unpruned lockfile) until it is repaired or the remove is retried.
+    let manifest_changed = target_snapshot.as_deref() != Some(edited_text.as_bytes());
+    write_remove_manifest(&target, &edited_text)?;
+    if lock_changes
+        && let Err(err) = write_if_unchanged(&lock_path, lock_bytes.as_deref(), &lock_json)
+    {
+        if manifest_changed
+            && let Some(original) = target_snapshot.as_deref()
+            && let Ok(original) = std::str::from_utf8(original)
+            && let Err(rollback_err) =
+                write_if_unchanged(&target_path, Some(edited_text.as_bytes()), original)
+        {
+            return Err(InstallFailure::Runtime(format!(
+                "failed to write vael.lock ({err}); failed to restore the manifest to its \
+                 original contents ({rollback_err}) — the manifest may be in a partial state"
+            )));
+        }
+        return Err(err);
+    }
+    Ok(InstallReport {
+        stdout,
+        stderr: warnings,
+    })
+}
+
+struct RemovedEntry {
+    key: String,
+    old_value: String,
+}
+
+/// The existing manifest `remove` edits. Unlike `add`, there is nothing to
+/// create: without an existing manifest this is a usage error.
+fn select_remove_target(options: &RemoveOptions) -> Result<ManifestTarget, InstallFailure> {
+    let shim = AddOptions {
+        cwd: options.cwd.clone(),
+        config: options.config.clone(),
+        name: None,
+        package_name: None,
+        dev: false,
+        offline: options.offline,
+        auto_install_peers: options.auto_install_peers,
+        specifiers: Vec::new(),
+        cache_root: options.cache_root.clone(),
+    };
+    match select_add_target(&shim)? {
+        target @ (ManifestTarget::Vael { .. } | ManifestTarget::PackageJson { .. }) => Ok(target),
+        ManifestTarget::CreateVael { .. } => Err(usage(
+            "`remove` requires an existing vael.jsonc, vael.json, or package.json manifest",
+        )),
+    }
+}
+
+/// One removable manifest entry: an import key (vael) or a dependency-section
+/// key (`package.json`), with the section it lives in for `package.json`.
+struct RemoveCandidate {
+    key: String,
+    section: Option<&'static str>,
+    old_value: String,
+    npm_name: Option<String>,
+    jsr_package: Option<String>,
+    github_owner_repo: Option<String>,
+}
+
+fn remove_candidates(target: &ManifestTarget) -> Result<Vec<RemoveCandidate>, InstallFailure> {
+    let mut out = Vec::new();
+    match target {
+        ManifestTarget::Vael { text, .. } => {
+            let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+            for (key, spec) in manifest.imports.iter() {
+                let (npm_name, jsr_package, github_owner_repo) = match spec {
+                    NormalizedSpecifier::Npm(npm) => (Some(npm.name().to_owned()), None, None),
+                    NormalizedSpecifier::Jsr(jsr) => {
+                        (None, Some(format!("@{}/{}", jsr.scope(), jsr.name())), None)
+                    }
+                    NormalizedSpecifier::GithubPackage(package) => (
+                        None,
+                        None,
+                        Some(format!("{}/{}", package.owner(), package.repo())),
+                    ),
+                    _ => (None, None, None),
+                };
+                out.push(RemoveCandidate {
+                    key: key.to_owned(),
+                    section: None,
+                    old_value: spec.canonical(),
+                    npm_name,
+                    jsr_package,
+                    github_owner_repo,
+                });
+            }
+        }
+        ManifestTarget::PackageJson { text, .. } => {
+            let pkg = PackageJson::parse_str(text).map_err(|err| usage(err.to_string()))?;
+            for (section, deps) in [
+                ("dependencies", &pkg.dependencies),
+                ("devDependencies", &pkg.dev_dependencies),
+                ("optionalDependencies", &pkg.optional_dependencies),
+            ] {
+                for (key, range) in deps {
+                    let npm_name = crate::resolver::parse_dependency_spec(key, range)
+                        .map(|spec| spec.fetch_name.to_string())
+                        .ok()
+                        .or_else(|| Some(key.clone()));
+                    out.push(RemoveCandidate {
+                        key: key.clone(),
+                        section: Some(section),
+                        old_value: range.clone(),
+                        npm_name,
+                        jsr_package: None,
+                        github_owner_repo: None,
+                    });
+                }
+            }
+        }
+        ManifestTarget::CreateVael { .. } => {
+            return Err(usage(
+                "`remove` requires an existing vael.jsonc, vael.json, or package.json manifest",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The package name a token denotes, when it parses as one: `npm:lodash`,
+/// `npm:@scope/pkg@^2`, `lodash`, or `@scope/pkg@^2` all yield a name.
+fn token_npm_name(token: &str) -> Option<String> {
+    let bare = token.strip_prefix("npm:").unwrap_or(token);
+    if bare.contains(':') {
+        return None;
+    }
+    let parsed = NpmSpecifier::parse(&format!("npm:{bare}")).ok()?;
+    if parsed.subpath().is_some() {
+        return None;
+    }
+    Some(parsed.name().to_string())
+}
+
+/// The `@scope/name` a `jsr:` token (or bare scoped name) denotes.
+fn token_jsr_package(token: &str) -> Option<String> {
+    let rest = token.strip_prefix("jsr:")?;
+    let after_scope = rest.strip_prefix('@')?;
+    let (scope, tail) = after_scope.split_once('/')?;
+    let name_end = tail.find('@').unwrap_or(tail.len());
+    let name = &tail[..name_end];
+    let name = name.split('/').next()?;
+    if scope.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("@{scope}/{name}"))
+}
+
+/// The `owner/repo` a `github:` / `gh:` token denotes.
+fn token_github_owner_repo(token: &str) -> Option<String> {
+    let rest = token
+        .strip_prefix("github:")
+        .or_else(|| token.strip_prefix("gh:"))?;
+    let repo = rest.split('@').next().unwrap_or(rest);
+    let mut parts = repo.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if owner.is_empty() || name.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+fn canonical_github_form(token: &str) -> String {
+    match token.strip_prefix("gh:") {
+        Some(rest) => format!("github:{rest}"),
+        None => token.to_owned(),
+    }
+}
+
+/// Whether a `package.json` dependency value is a parsed package specifier
+/// (`npm:` / `jsr:` / `github:` / `gh:`) rather than a raw version range
+/// (`latest`, `^1.0.0`, …). Only specifier values may exact-match a token.
+fn is_package_specifier_value(value: &str) -> bool {
+    value.starts_with("npm:")
+        || value.starts_with("jsr:")
+        || value.starts_with("github:")
+        || value.starts_with("gh:")
+}
+
+/// Resolves every token to candidate entries and computes the edited text.
+///
+/// Exact import-key or canonical-specifier matches win; otherwise a token
+/// matches by package name (`npm:` name, JSR package, or GitHub
+/// `owner/repo`), removing every entry naming that package. A `package.json`
+/// dependency's raw version range (`latest`, `^1.0.0`, …) never exact-matches
+/// a token — only its key or a parsed package specifier does. Any token with
+/// no match fails before anything is computed for writing.
+fn plan_remove(
+    target: &ManifestTarget,
+    tokens: &[String],
+) -> Result<(String, Vec<RemovedEntry>), InstallFailure> {
+    let candidates = remove_candidates(target)?;
+    let mut chosen: Vec<usize> = Vec::new();
+    for token in tokens {
+        let canonical_token = canonical_github_form(token);
+        let exact: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate.key == *token
+                    || (candidate.section.is_none()
+                        || is_package_specifier_value(&candidate.old_value))
+                        && canonical_github_form(&candidate.old_value) == canonical_token
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let matched = if !exact.is_empty() {
+            exact
+        } else {
+            let npm_name = token_npm_name(token);
+            let jsr_package = token_jsr_package(token);
+            let github_repo = token_github_owner_repo(token);
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| {
+                    (npm_name.is_some() && npm_name == candidate.npm_name)
+                        || (jsr_package.is_some() && jsr_package == candidate.jsr_package)
+                        || candidate
+                            .jsr_package
+                            .as_deref()
+                            .is_some_and(|jsr| jsr == token)
+                        || (github_repo.is_some() && github_repo == candidate.github_owner_repo)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<usize>>()
+        };
+        if matched.is_empty() {
+            return Err(usage(format!(
+                "`remove`: `{token}` is not present in the manifest; nothing was removed"
+            )));
+        }
+        for index in matched {
+            if !chosen.contains(&index) {
+                chosen.push(index);
+            }
+        }
+    }
+    chosen.sort_unstable();
+    let removed: Vec<RemovedEntry> = chosen
+        .iter()
+        .map(|&index| RemovedEntry {
+            key: candidates[index].key.clone(),
+            old_value: candidates[index].old_value.clone(),
+        })
+        .collect();
+    let allow_comments = match target {
+        ManifestTarget::Vael { path, .. } => manifest_allows_comments(path),
+        _ => false,
+    };
+    let text = match target {
+        ManifestTarget::Vael { text, .. } | ManifestTarget::PackageJson { text, .. } => text,
+        ManifestTarget::CreateVael { .. } => unreachable!("select_remove_target rejects creation"),
+    };
+    let mut current = text.clone();
+    for &index in &chosen {
+        let candidate = &candidates[index];
+        current = match candidate.section {
+            Some(section) => {
+                remove_string_member(&current, &[section], &candidate.key, allow_comments)
+            }
+            None => remove_string_member(&current, &["imports"], &candidate.key, allow_comments),
+        }
+        .map_err(|err| usage(err.to_string()))?;
+    }
+    match target {
+        ManifestTarget::Vael { .. } => {
+            Manifest::parse(&current).map_err(|err| usage(err.to_string()))?;
+        }
+        ManifestTarget::PackageJson { .. } => {
+            PackageJson::parse_str(&current).map_err(|err| usage(err.to_string()))?;
+        }
+        ManifestTarget::CreateVael { .. } => {}
+    }
+    Ok((current, removed))
+}
+
+fn write_remove_manifest(target: &ManifestTarget, edited: &str) -> Result<(), InstallFailure> {
+    let (path, snapshot) = match target {
+        ManifestTarget::Vael { path, text } | ManifestTarget::PackageJson { path, text } => {
+            (path, Some(text.as_bytes()))
+        }
+        ManifestTarget::CreateVael { .. } => {
+            return Err(usage(
+                "`remove` requires an existing vael.jsonc, vael.json, or package.json manifest",
+            ));
+        }
+    };
+    if snapshot.is_some_and(|bytes| edited.as_bytes() == bytes) {
+        return Ok(());
+    }
+    write_if_unchanged(path, snapshot, edited)
+}
+
+fn removed_lines(removed: &[RemovedEntry]) -> String {
+    let mut out = String::new();
+    for entry in removed {
+        out.push_str(&format!("removed {} -> {}\n", entry.key, entry.old_value));
+    }
+    out
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Prunes every lockfile section to the packages reachable from the remaining
+/// declarations, walking `dependencies` edges (which include bound
+/// `peerDependencies` and resolved optional edges) plus the npm edges of
+/// JSR/GitHub packages.
+fn prune_lockfile(
+    lockfile: &mut Lockfile,
+    requests: &[NpmRootRequest],
+    jsr_requests: &[JsrRequest],
+    github_specs: &[GithubPackageSpecifier],
+) {
+    let mut npm_reachable: BTreeSet<String> = BTreeSet::new();
+    let mut jsr_reachable: BTreeSet<String> = BTreeSet::new();
+    let mut github_reachable: BTreeSet<String> = BTreeSet::new();
+    let mut npm_stack: Vec<String> = Vec::new();
+    let mut jsr_stack: Vec<String> = Vec::new();
+    let mut github_stack: Vec<String> = Vec::new();
+    for request in requests {
+        let spec_key = format!("{}@{}", request.name, request.constraint);
+        if let Some(pkg_key) = lockfile.specifiers.get(&spec_key) {
+            npm_stack.push(pkg_key.clone());
+        }
+    }
+    for request in jsr_requests {
+        // Seed only from this request's resolved specifier (`package@token`,
+        // the key the JSR resolver records), never from every locked version
+        // of the package — otherwise obsolete locked versions survive.
+        if let Some(token) = request.explicit.as_deref() {
+            let spec_key = format!("{}@{token}", request.package);
+            if let Some(pkg_key) = lockfile.jsr.specifiers.get(&spec_key) {
+                jsr_stack.push(pkg_key.clone());
+            }
+        }
+    }
+    for spec in github_specs {
+        if let Some(pkg_key) = lockfile.github.specifiers.get(&spec.lock_key()) {
+            github_stack.push(pkg_key.clone());
+        }
+    }
+    // One drain loop: JSR/GitHub edges feed the npm (and each other's)
+    // stacks, so no ecosystem finishes before another can extend it.
+    while !npm_stack.is_empty() || !jsr_stack.is_empty() || !github_stack.is_empty() {
+        while let Some(pkg_key) = npm_stack.pop() {
+            if !npm_reachable.insert(pkg_key.clone()) {
+                continue;
+            }
+            if let Some(pkg) = lockfile.packages.get(&pkg_key) {
+                npm_stack.extend(pkg.dependencies.values().cloned());
+            }
+        }
+        while let Some(pkg_key) = jsr_stack.pop() {
+            if !jsr_reachable.insert(pkg_key.clone()) {
+                continue;
+            }
+            if let Some(pkg) = lockfile.jsr.packages.get(&pkg_key) {
+                jsr_stack.extend(pkg.dependencies.jsr.values().cloned());
+                npm_stack.extend(pkg.dependencies.npm.values().cloned());
+            }
+        }
+        while let Some(pkg_key) = github_stack.pop() {
+            if !github_reachable.insert(pkg_key.clone()) {
+                continue;
+            }
+            if let Some(pkg) = lockfile.github.packages.get(&pkg_key) {
+                jsr_stack.extend(pkg.dependencies.jsr.values().cloned());
+                npm_stack.extend(pkg.dependencies.npm.values().cloned());
+            }
+        }
+    }
+    lockfile
+        .packages
+        .retain(|key, _| npm_reachable.contains(key));
+    lockfile
+        .specifiers
+        .retain(|_, pkg_key| npm_reachable.contains(pkg_key));
+    lockfile
+        .jsr
+        .packages
+        .retain(|key, _| jsr_reachable.contains(key));
+    lockfile
+        .jsr
+        .specifiers
+        .retain(|_, pkg_key| jsr_reachable.contains(pkg_key));
+    lockfile
+        .github
+        .packages
+        .retain(|key, _| github_reachable.contains(key));
+    lockfile
+        .github
+        .specifiers
+        .retain(|_, pkg_key| github_reachable.contains(pkg_key));
+}
+
 struct SignedSnapshot<'a> {
     path: PathBuf,
     sidecar: Vec<u8>,
@@ -775,7 +1455,32 @@ struct InstallLayout {
     package_json: PathBuf,
 }
 
+/// In-memory text overrides for manifest files, keyed by path. `remove`
+/// resolves the post-edit project without writing the edited manifest first,
+/// so a resolution failure leaves every project file untouched.
+type TextOverrides = BTreeMap<PathBuf, String>;
+
+fn override_text(overrides: &TextOverrides, path: &Path) -> Option<String> {
+    if let Some(text) = overrides.get(path) {
+        return Some(text.clone());
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    overrides.iter().find_map(|(key, text)| {
+        fs::canonicalize(key)
+            .ok()
+            .filter(|candidate| candidate == &canonical)
+            .map(|_| text.clone())
+    })
+}
+
 fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, InstallFailure> {
+    load_install_inputs_with_overrides(options, &TextOverrides::new())
+}
+
+fn load_install_inputs_with_overrides(
+    options: &InstallOptions,
+    overrides: &TextOverrides,
+) -> Result<InstallInputs, InstallFailure> {
     let layout = resolve_install_layout(options)?;
     let mut vael_requests: Vec<(PathBuf, String, String, String)> = Vec::new();
     let mut jsr_requests = Vec::new();
@@ -785,7 +1490,10 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
     let mut has_other_sources = false;
     let mut vael_files = Vec::with_capacity(layout.vael_paths.len());
     for path in &layout.vael_paths {
-        let text = read_text(path, true)?;
+        let text = match override_text(overrides, path) {
+            Some(text) => text,
+            None => read_text(path, true)?,
+        };
         let manifest = Manifest::parse(&text).map_err(|err| usage(err.to_string()))?;
         for (key, spec) in manifest.imports.iter() {
             match spec {
@@ -836,7 +1544,10 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
         vael_files.push((path.clone(), text));
     }
     let mut package_requests: Vec<(String, String, bool)> = Vec::new();
-    let package_file = read_optional_package_json(&layout.package_json)?;
+    let package_file = match override_text(overrides, &layout.package_json) {
+        Some(text) => Some(text),
+        None => read_optional_package_json(&layout.package_json)?,
+    };
     if let Some(text) = &package_file {
         let pkg = PackageJson::parse_str(text).map_err(|err| usage(err.to_string()))?;
         push_package_deps(&mut package_requests, &pkg.dependencies, false)?;
@@ -2806,8 +3517,10 @@ fn github_update_lines(adds: &[GithubAdd]) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::ManifestTarget;
     use super::acquire_project_lock;
     use super::path_bytes;
+    use super::plan_remove;
     use super::sha256_hex;
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -2843,5 +3556,25 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn remove_does_not_match_a_raw_package_json_version_range() {
+        let target = ManifestTarget::PackageJson {
+            path: std::path::PathBuf::from("package.json"),
+            text:
+                "{\n  \"name\": \"pkg\",\n  \"dependencies\": {\n    \"foo\": \"latest\"\n  }\n}\n"
+                    .to_owned(),
+        };
+        // `latest` is foo's version range, not a key or package specifier.
+        let err = plan_remove(&target, &["latest".to_owned()])
+            .err()
+            .expect("`latest` must not match");
+        assert!(err.to_string().contains("not present"), "{err}");
+        // Removing by dependency key still works.
+        let (edited, removed) = plan_remove(&target, &["foo".to_owned()]).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].key, "foo");
+        assert!(!edited.contains("\"foo\""), "{edited}");
     }
 }

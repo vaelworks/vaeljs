@@ -78,6 +78,7 @@ pub use discovery::DiscoveredManifest;
 pub use discovery::MAX_DISCOVERY_DEPTH;
 pub use discovery::{discover_manifest, discover_manifest_with_options};
 pub use edit::edit_string_member;
+pub use edit::remove_string_member;
 pub use entry::{EntryConfig, EntryDiscovery, LoadedConfig};
 pub use error::Error;
 pub use manifest::DbConfig;

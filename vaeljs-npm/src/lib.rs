@@ -83,10 +83,12 @@ pub use github_install::{
     resolve_locked_github_import, scan_static_specifiers,
 };
 pub use install::{
-    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages,
+    AddOptions, InstallFailure, InstallOptions, InstallReport, RemoveOptions, add_packages,
     add_packages_with_clients, add_packages_with_clients_and_policy, add_packages_with_github,
     add_packages_with_jsr, install_project, install_project_with_clients,
     install_project_with_clients_and_policy, install_project_with_github, install_project_with_jsr,
+    remove_packages, remove_packages_with_clients, remove_packages_with_clients_and_policy,
+    remove_packages_with_github, remove_packages_with_jsr,
 };
 pub use jsr_install::{
     JsrFetchError, JsrRegistry, JsrRequest, JsrResolveOutput, PendingNpmLink, RemoteJsrRegistry,

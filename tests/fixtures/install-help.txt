@@ -18,6 +18,7 @@ Options:
 `install` does not prune vael.lock and does not write the manifest.
 Hooks are ignored by default. Signed allow requires an existing vael.lock v2
 and a detached vael.scripts.lock. Nothing creates node_modules.
+`i` is an alias for `install`.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/

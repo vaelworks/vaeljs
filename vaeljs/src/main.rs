@@ -259,10 +259,16 @@ fn main() -> ExitCode {
             print!("{}", add_install_cli::install_help(&prog_name));
             ExitCode::SUCCESS
         }
+        Command::RemoveHelp => {
+            print!("{}", add_install_cli::remove_help(&prog_name));
+            ExitCode::SUCCESS
+        }
         #[cfg(feature = "npm")]
         Command::Add(args) => add_install_cli::run_add(&prog_name, &args),
         #[cfg(feature = "npm")]
         Command::Install(args) => add_install_cli::run_install(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Remove(args) => add_install_cli::run_remove(&prog_name, &args),
         #[cfg(feature = "vael-db")]
         Command::Db { command, env } => {
             // Help pages are not executing commands and must not mutate the environment.
@@ -481,12 +487,17 @@ enum Command {
     AddHelp,
     /// `install -h` / `install --help`.
     InstallHelp,
+    /// `remove -h` / `remove --help` (alias `rm`).
+    RemoveHelp,
     /// Add packages and update `vael.lock`.
     #[cfg(feature = "npm")]
     Add(add_install_cli::AddArgs),
     /// Cache declared dependencies into `vael.lock`.
     #[cfg(feature = "npm")]
     Install(add_install_cli::InstallArgs),
+    /// Remove packages and prune `vael.lock`.
+    #[cfg(feature = "npm")]
+    Remove(add_install_cli::RemoveArgs),
     Repl {
         allow_remote: AllowRemote,
         config: ConfigChoice,
@@ -1651,11 +1662,14 @@ fn parse_args_with_local_root(
     }
 
     if let Some(option) = first.to_str() {
-        if add_prefix.is_set() && option != "add" {
+        if add_prefix.is_set() && !matches!(option, "add" | "a") {
             return Err(
                 "`--dev`, `--name`, and `--package-name` are only valid on add".to_string(),
             );
         }
+        // Bare `a`/`i`/`rm` are subcommand aliases (add/install/remove); an
+        // extensionless local script with one of those names can be invoked
+        // via `./rm` or `-- rm` instead.
         match option {
             "-h" | "--help" if rest.len() == 1 => return Ok(Command::Help),
             "-V" | "--version" if rest.len() == 1 => return Ok(Command::Version),
@@ -1747,7 +1761,7 @@ fn parse_args_with_local_root(
                     permissions,
                 );
             }
-            "add" => {
+            "add" | "a" => {
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::AddHelp);
                 }
@@ -1767,7 +1781,7 @@ fn parse_args_with_local_root(
                         .map(Command::Add);
                 }
             }
-            "install" => {
+            "install" | "i" => {
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::InstallHelp);
                 }
@@ -1796,6 +1810,28 @@ fn parse_args_with_local_root(
                         npm.auto_install_peers,
                     )
                     .map(Command::Install);
+                }
+            }
+            "remove" | "rm" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::RemoveHelp);
+                }
+                permissions.reject_on("remove")?;
+                reject_node_globals_flag("remove", node_globals)?;
+                if npm.allow_native {
+                    return Err("`remove` does not accept `--allow-native`".to_string());
+                }
+                #[cfg(not(feature = "npm"))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`remove` requires `vaeljs` built with the `npm` feature".to_string()
+                    );
+                }
+                #[cfg(feature = "npm")]
+                {
+                    return add_install_cli::parse_remove_args(&rest[1..], config, npm)
+                        .map(Command::Remove);
                 }
             }
             "lsp" => {
@@ -3143,8 +3179,9 @@ fn help(prog_name: &str) -> String {
 
     #[cfg(feature = "npm")]
     let add_install_lines = concat!(
-        "  add <specifier>... — add a package and update vael.lock\n",
-        "  install — cache declared dependencies (does not prune)\n",
+        "  add <specifier>... — add a package and update vael.lock (alias: a)\n",
+        "  install — cache declared dependencies (does not prune; alias: i)\n",
+        "  remove <package>... — remove a package and prune vael.lock (alias: rm)\n",
     );
     #[cfg(not(feature = "npm"))]
     let add_install_lines = "";
@@ -4411,6 +4448,13 @@ mod tests {
         );
         assert_eq!(
             parse_args(args(&["install", "npm:foo"])).unwrap_err(),
+            super::add_install_cli::install_positionals()
+        );
+        assert_eq!(parse_args(args(&["a", "--help"])), Ok(Command::AddHelp));
+        assert_eq!(parse_args(args(&["i", "--help"])), Ok(Command::InstallHelp));
+        assert_eq!(parse_args(args(&["rm", "--help"])), Ok(Command::RemoveHelp));
+        assert_eq!(
+            parse_args(args(&["i", "npm:foo"])).unwrap_err(),
             super::add_install_cli::install_positionals()
         );
     }

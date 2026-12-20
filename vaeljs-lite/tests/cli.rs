@@ -2640,7 +2640,10 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     #[cfg(all(feature = "remote", feature = "npm"))]
     {
         assert!(text.contains("add <specifier>... — add a package and update vael.lock"));
-        assert!(text.contains("install — cache declared dependencies (does not prune)"));
+        assert!(text.contains("install — cache declared dependencies (does not prune; alias: i)"));
+        assert!(
+            text.contains("remove <package>... — remove a package and prune vael.lock (alias: rm)")
+        );
     }
     #[cfg(not(all(feature = "remote", feature = "npm")))]
     {
@@ -3522,6 +3525,197 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     let frozen_add = spawn(&work, &["add", "--frozen-lockfile", "npm:hello-vael@1.0.0"]);
     assert_eq!(frozen_add.status.code(), Some(2), "{}", stderr(&frozen_add));
     assert!(stderr(&frozen_add).contains("--frozen-lockfile"));
+}
+
+#[test]
+#[cfg(all(feature = "remote", feature = "npm"))]
+fn remove_aliases_prune_offline_under_deny_net_env_and_reject_runtime_flags() {
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use vaeljs_npm::{
+        CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
+    };
+
+    fn seed(cas_root: &std::path::Path, name: &str, version: &str, body: &str) -> (String, String) {
+        use sha2::Digest as _;
+        let pkg_json = format!(
+            r#"{{"name":"{name}","version":"{version}","type":"module","exports":"./index.mjs"}}"#
+        );
+        let mut tar = Vec::new();
+        for (rel, contents) in [("package.json", pkg_json.as_str()), ("index.mjs", body)] {
+            let entry = format!("package/{rel}");
+            let bytes = contents.as_bytes();
+            let mut header = [0u8; 512];
+            header[..entry.len()].copy_from_slice(entry.as_bytes());
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            header[124..136].copy_from_slice(format!("{:011o}\0", bytes.len()).as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(bytes);
+            let pad = (512 - (bytes.len() % 512)) % 512;
+            tar.resize(tar.len() + pad, 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar).unwrap();
+        let tgz = gz.finish().unwrap();
+        let sri = format!(
+            "sha512-{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                sha2::Sha512::digest(&tgz)
+            )
+        );
+        let tree = TarballIngestor::new(CasStore::new(cas_root), NpmLimits::default())
+            .ingest(DEFAULT_REGISTRY_ORIGIN, &sri, &tgz)
+            .expect("ingest package")
+            .tree_sha256;
+        (sri, tree)
+    }
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let cache = root.path().join("cache");
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let cas_root = cache.join("vaeljs").join("packages");
+    let (hello_sri, hello_tree) = seed(
+        &cas_root,
+        "hello-vael",
+        "1.0.0",
+        "export const value = 7;\n",
+    );
+    let (other_sri, other_tree) = seed(
+        &cas_root,
+        "other-vael",
+        "2.0.0",
+        "export const value = 9;\n",
+    );
+    let mut lock = Lockfile::new();
+    for (name, version, sri, tree) in [
+        ("hello-vael", "1.0.0", hello_sri, hello_tree),
+        ("other-vael", "2.0.0", other_sri, other_tree),
+    ] {
+        let spec = format!("{name}@{version}");
+        lock.specifiers.insert(spec.clone(), spec.clone());
+        lock.packages.insert(
+            spec,
+            LockedPackage {
+                version: version.to_owned(),
+                integrity: sri,
+                tree_sha256: Some(tree),
+                tarball_url: format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+                dependencies: BTreeMap::new(),
+            },
+        );
+    }
+    let cache_str = cache.to_str().expect("utf-8");
+    let home_str = home.to_str().expect("utf-8");
+    let work = root.path().join("demo");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(
+        work.join("vael.jsonc"),
+        "{\n  // keep this comment\n  \"name\": \"@app/demo\",\n  \"permissions\": { \"deny\": [ { \"domain\": \"net\" } ] },\n  \"imports\": {\n    \"hello-vael\": \"npm:hello-vael@1.0.0\",\n    \"other-vael\": \"npm:other-vael@2.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    lock.write_atomic(&work.join("vael.lock")).unwrap();
+
+    let spawn = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+            .current_dir(&work)
+            .args(args)
+            .env("XDG_CACHE_HOME", cache_str)
+            .env("HOME", home_str)
+            .env("VAELJS_DENY_ALL", "1")
+            .env("VAELJS_DENY_NET", "1")
+            .env_remove("VAEL_NPM_REGISTRY")
+            .env_remove("VAELJS_ALLOW_REMOTE")
+            .output()
+            .expect("spawn vjs-lite")
+    };
+
+    let installed = spawn(&["i", "--offline"]);
+    assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+    let added = spawn(&["a", "--offline", "other-vael@2.0.0"]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    assert!(stdout(&added).contains("added other-vael -> npm:other-vael@2.0.0 (2.0.0)"));
+
+    let removed = spawn(&["rm", "--offline", "--no-peer", "hello-vael"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", stderr(&removed));
+    assert!(
+        stdout(&removed).contains("removed hello-vael"),
+        "{}",
+        stdout(&removed)
+    );
+    let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
+    assert!(manifest.contains("// keep this comment"), "{manifest}");
+    assert!(!manifest.contains("hello-vael"), "{manifest}");
+    assert!(manifest.contains("\"other-vael\""), "{manifest}");
+    let lock = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+    assert!(
+        !lock
+            .packages
+            .keys()
+            .any(|key| key.starts_with("hello-vael@")),
+        "{lock:?}"
+    );
+    assert!(
+        lock.packages
+            .keys()
+            .any(|key| key.starts_with("other-vael@")),
+        "{lock:?}"
+    );
+
+    let removed = spawn(&["remove", "--offline", "npm:other-vael@2.0.0"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", stderr(&removed));
+    let lock = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+    assert!(lock.packages.is_empty(), "{lock:?}");
+
+    let empty = spawn(&["remove", "--offline"]);
+    assert_eq!(empty.status.code(), Some(2), "{}", stderr(&empty));
+    assert!(
+        stderr(&empty).contains("at least one package"),
+        "{}",
+        stderr(&empty)
+    );
+    let ghost = spawn(&["rm", "--offline", "ghost-pkg"]);
+    assert_eq!(ghost.status.code(), Some(2), "{}", stderr(&ghost));
+    assert!(stderr(&ghost).contains("ghost-pkg"), "{}", stderr(&ghost));
+    assert!(stderr(&ghost).contains("not present"), "{}", stderr(&ghost));
+
+    for args in [
+        &["--allow-env=read", "rm", "other-vael"][..],
+        &["--node-globals", "remove", "other-vael"][..],
+        &["remove", "--deny-net", "other-vael"][..],
+        &["remove", "--node-globals", "other-vael"][..],
+    ] {
+        let out = spawn(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+    }
+
+    for help_args in [&["remove", "--help"][..], &["rm", "--help"][..]] {
+        let help = run(&[help_args[0].as_ref(), help_args[1].as_ref()]);
+        assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+        assert!(
+            stdout(&help).contains("prune vael.lock"),
+            "{}",
+            stdout(&help)
+        );
+    }
+    let alias_help = run(&["a".as_ref(), "--help".as_ref()]);
+    assert_eq!(alias_help.status.code(), Some(0), "{}", stderr(&alias_help));
+    assert!(
+        stdout(&alias_help).contains("alias for `add`"),
+        "{}",
+        stdout(&alias_help)
+    );
 }
 
 #[test]

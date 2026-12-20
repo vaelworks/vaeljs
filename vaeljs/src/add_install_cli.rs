@@ -71,6 +71,20 @@ pub(crate) struct InstallArgs {
     pub auto_install_peers: bool,
 }
 
+/// Parsed `remove` arguments.
+#[cfg(feature = "npm")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RemoveArgs {
+    /// Manifest selection. `--no-config` is rejected.
+    pub config: ConfigChoice,
+    /// Resolve only from `vael.lock` and the CAS.
+    pub offline: bool,
+    /// Auto-install missing required peers (`--no-peer` sets `false`).
+    pub auto_install_peers: bool,
+    /// Package names or specifiers to remove, in order.
+    pub packages: Vec<String>,
+}
+
 /// Flags that may appear before the `add` subcommand.
 #[derive(Default)]
 pub(crate) struct AddPrefix {
@@ -115,6 +129,7 @@ A bare name (`is-number`, `pkg@1.2.3`, `@scope/pkg@^2`) is an `npm:` package.
 Hooks are ignored by default. Bare `add --allow-scripts a` selects all hooks
 in the graph added by `a`. Use `--allow-scripts=a,@org/b@1.2.3` to select packages.
 Nothing creates node_modules.
+`a` is an alias for `add`.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
@@ -146,6 +161,37 @@ Options:
 `install` does not prune vael.lock and does not write the manifest.
 Hooks are ignored by default. Signed allow requires an existing vael.lock v2
 and a detached vael.scripts.lock. Nothing creates node_modules.
+`i` is an alias for `install`.
+Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
+
+Docs: https://vaeljs.com/cli/commands/
+"
+    )
+}
+
+/// Help text for `remove -h` / `remove --help` (alias `rm`).
+pub(crate) fn remove_help(prog_name: &str) -> String {
+    format!(
+        "\
+{prog_name} remove
+Remove packages from the manifest and prune vael.lock.
+Alias: `{prog_name} rm`.
+
+Usage:
+  {prog_name} remove [options] <package>...
+
+Options:
+  --config <path>      edit vael.jsonc, vael.json, or package.json
+  --offline            use only vael.lock and the cache
+  --no-peer            do not auto-install missing peer dependencies of the remaining packages
+  -h, --help           show this help
+
+Each package may be an import key or package name (`lodash`, `@scope/pkg`), an
+`npm:` specifier, a `jsr:` specifier, or a `github:` specifier. Removing a
+package rewrites vael.lock from what remains, so orphaned transitive
+dependencies and orphaned auto-installed peerDependencies are pruned, while
+peers still needed by another remaining package -- or explicitly declared --
+are kept. Nothing creates node_modules.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
@@ -390,6 +436,126 @@ pub(crate) fn parse_install_args(
     })
 }
 
+/// Parses arguments after the `remove` subcommand.
+#[cfg(feature = "npm")]
+pub(crate) fn parse_remove_args(
+    args: &[OsString],
+    mut config: ConfigChoice,
+    npm: NpmFlags,
+) -> Result<RemoveArgs, String> {
+    if npm.frozen_lockfile {
+        return Err(
+            "`remove` updates vael.lock; --frozen-lockfile is only valid on install".to_owned(),
+        );
+    }
+    if matches!(config, ConfigChoice::Disabled) {
+        return Err("`remove` requires a manifest target".to_owned());
+    }
+    if !npm.enabled {
+        return Err("`remove` cannot be combined with `--no-npm`".to_owned());
+    }
+    let mut offline = npm.offline;
+    let mut auto_install_peers = npm.auto_install_peers;
+    let mut packages = Vec::new();
+    let mut after_double_dash = false;
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let Some(value) = arg.to_str() else {
+            return Err("remove arguments must be valid UTF-8".to_owned());
+        };
+        if !after_double_dash && value == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && matches!(value, "--allow-remote" | "--no-allow-remote") {
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--offline" {
+            offline = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--no-peer" {
+            auto_install_peers = false;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--frozen-lockfile" {
+            return Err(
+                "`remove` updates vael.lock; --frozen-lockfile is only valid on install".to_owned(),
+            );
+        }
+        if !after_double_dash && value == "--no-config" {
+            return Err("`remove` requires a manifest target".to_owned());
+        }
+        if !after_double_dash && value == "--no-npm" {
+            return Err("`remove` cannot be combined with `--no-npm`".to_owned());
+        }
+        if !after_double_dash && value == "--config" {
+            let path = args
+                .get(index + 1)
+                .ok_or_else(|| "`--config` requires a path".to_owned())?;
+            config.set_explicit(PathBuf::from(path))?;
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(path) = value.strip_prefix("--config=") {
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_owned());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && (value == "--allow-native" || value.starts_with("--allow-native="))
+        {
+            return Err("`remove` does not accept `--allow-native`".to_owned());
+        }
+        if !after_double_dash && value.starts_with('-') {
+            return Err(format!("unknown option `{value}`"));
+        }
+        validate_remove_token(value)?;
+        packages.push(value.to_owned());
+        index += 1;
+    }
+    if packages.is_empty() {
+        return Err("`remove` requires at least one package".to_owned());
+    }
+    Ok(RemoveArgs {
+        config,
+        offline,
+        auto_install_peers,
+        packages,
+    })
+}
+
+/// Validates one `remove` argument without rewriting it: bare import keys and
+/// package names pass through to the manifest lookup unchanged, while an
+/// explicit scheme must be one `add` accepts. The argument is not echoed.
+#[cfg(feature = "npm")]
+fn validate_remove_token(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err("package name is empty or too long".to_owned());
+    }
+    if raw
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err("package name contains whitespace or a control character".to_owned());
+    }
+    if let Some(scheme) = explicit_scheme(raw)?
+        && !matches!(scheme, "npm" | "jsr" | "github" | "gh")
+    {
+        return Err(
+            "remove does not accept this scheme; use `npm:`, `jsr:`, `github:`, or `gh:`"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Turns one `add` argument into a specifier `vaeljs-npm` can parse.
 ///
 /// A token with no `:` before the first `/` is an npm package name, optionally
@@ -508,6 +674,15 @@ pub(crate) fn run_install(prog_name: &str, args: &InstallArgs) -> ExitCode {
     }
 }
 
+/// Runs `remove` and prints the report.
+#[cfg(feature = "npm")]
+pub(crate) fn run_remove(prog_name: &str, args: &RemoveArgs) -> ExitCode {
+    match execute_remove(args) {
+        Ok(report) => print_report(&report),
+        Err(err) => fail(prog_name, err),
+    }
+}
+
 #[cfg(feature = "npm")]
 fn print_report(report: &vaeljs_npm::InstallReport) -> ExitCode {
     print!("{}", report.stdout);
@@ -586,6 +761,36 @@ fn execute_install(
             .map(|jsr| jsr as &dyn vaeljs_npm::JsrRegistry),
         built.github.as_ref(),
         &args.policy,
+    )
+}
+
+#[cfg(feature = "npm")]
+fn execute_remove(
+    args: &RemoveArgs,
+) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::InstallFailure> {
+    let cwd = std::env::current_dir().map_err(|_| {
+        vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
+    })?;
+    let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    let built = build_clients(&cwd, args.offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    vaeljs_npm::remove_packages_with_clients(
+        &vaeljs_npm::RemoveOptions {
+            auto_install_peers: args.auto_install_peers,
+            cwd,
+            config: match &args.config {
+                ConfigChoice::Explicit(path) => Some(path.clone()),
+                ConfigChoice::Auto | ConfigChoice::Disabled => None,
+            },
+            offline: args.offline,
+            packages: args.packages.clone(),
+            cache_root,
+        },
+        Some(built.npm.as_ref()),
+        built
+            .jsr
+            .as_ref()
+            .map(|jsr| jsr as &dyn vaeljs_npm::JsrRegistry),
+        built.github.as_ref(),
     )
 }
 

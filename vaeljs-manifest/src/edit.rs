@@ -103,6 +103,154 @@ pub fn edit_string_member(
     Ok(edited)
 }
 
+/// Removes one member from the object at `key_path`, preserving all other bytes.
+///
+/// `key_path` selects the object to edit (`["imports"]` for `vael.jsonc`,
+/// `["dependencies"]` for `package.json`, and so on) and `key` is the member
+/// inside that object. When the member occupies its own line, the whole line
+/// (indent and newline) is removed. When it is the last member and has no
+/// comma of its own, the preceding member's comma is removed too, so plain
+/// JSON (`package.json`) stays valid; a comment between that comma and the
+/// removed member is kept. A comment between the removed member's value and
+/// its trailing comma is also kept (only the member and the comma byte are
+/// deleted). Comments and unrelated blocks elsewhere stay byte-identical.
+///
+/// # Examples
+///
+/// ```
+/// use vaeljs_manifest::remove_string_member;
+///
+/// let text = "{\n  \"imports\": {\n    \"keep\": \"npm:keep@1\" /* keep */ ,\n    \"drop\": \"npm:drop@1\"\n  }\n}\n";
+/// let edited = remove_string_member(text, &["imports"], "keep", true).unwrap();
+/// assert!(edited.contains("/* keep */"), "{edited}");
+/// assert!(!edited.contains("\"keep\""), "{edited}");
+/// assert!(edited.contains("\"drop\""), "{edited}");
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidField`] naming the target object when the member
+/// (or its parent object) is absent, plus the same syntax errors as
+/// [`edit_string_member`].
+pub fn remove_string_member(
+    text: &str,
+    key_path: &[&str],
+    key: &str,
+    allow_comments: bool,
+) -> Result<String, Error> {
+    let limit = if allow_comments {
+        MAX_JSONC_BYTES.min(MAX_MANIFEST_BYTES)
+    } else {
+        MAX_PACKAGE_JSON_BYTES
+    };
+    if text.len() > limit {
+        return Err(Error::ManifestTooLarge { limit });
+    }
+    let mut scanner = Scanner {
+        text,
+        bytes: text.as_bytes(),
+        position: if text.starts_with('\u{feff}') { 3 } else { 0 },
+        allow_comments,
+        saw_trailing_comma: false,
+        depth: 0,
+    };
+    scanner.skip_trivia()?;
+    if scanner.position >= scanner.bytes.len() {
+        return Err(scanner.syntax(scanner.position, "the document contains no JSON value"));
+    }
+    let root = scanner.parse_value()?;
+    scanner.skip_trivia()?;
+    if scanner.position != scanner.bytes.len() {
+        return Err(scanner.syntax(
+            scanner.position,
+            "unexpected content after the top-level value",
+        ));
+    }
+    let ValueSpan::Object(root_object) = root else {
+        return Err(scanner.syntax(0, "the top-level value must be an object"));
+    };
+    let label = path_label(key_path);
+    let Located::Object(object) = locate_object(text, &root_object, key_path)? else {
+        return Err(Error::InvalidField {
+            field: label,
+            reason: format!("`{label}` entry is not present; refusing to remove it"),
+        });
+    };
+    let Some(index) = object.members.iter().position(|member| member.key == key) else {
+        return Err(Error::InvalidField {
+            field: label,
+            reason: format!("`{label}` entry is not present; refusing to remove it"),
+        });
+    };
+    let member = &object.members[index];
+    let bytes = text.as_bytes();
+    // Start of the member: the whole line when only indent precedes it.
+    let line_start = text[..member.key_quote]
+        .rfind('\n')
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let prefix = &text[line_start..member.key_quote];
+    let own_line = prefix.chars().all(|ch| ch == ' ' || ch == '\t');
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    // A last member without its own comma leaves the previous comma behind;
+    // remove that single byte (keeping any intervening comment).
+    if member.comma.is_none()
+        && index > 0
+        && let Some(prev_comma) = object.members[index - 1].comma
+    {
+        ranges.push(prev_comma..prev_comma + 1);
+    }
+    let start = if own_line {
+        line_start
+    } else {
+        member.key_quote
+    };
+    // Delete the member only up to its value, and the trailing comma as a
+    // separate single-byte range, so any comment between the value and the
+    // comma (`"a": "1" /* keep */ ,`) is preserved instead of being swept
+    // into one `start..comma + 1` range.
+    ranges.push(start..member.value_span.end);
+    let after = if let Some(comma) = member.comma {
+        ranges.push(comma..comma + 1);
+        comma + 1
+    } else {
+        member.value_span.end
+    };
+    if own_line {
+        // Swallow following blanks and the newline when nothing but blanks
+        // precedes it, so no empty line is left behind.
+        let mut probe = after;
+        while bytes
+            .get(probe)
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            probe += 1;
+        }
+        if bytes.get(probe) == Some(&b'\r') && bytes.get(probe + 1) == Some(&b'\n') {
+            ranges.push(after..probe + 2);
+        } else if bytes.get(probe) == Some(&b'\n') {
+            ranges.push(after..probe + 1);
+        }
+    } else if member.comma.is_some() {
+        let mut probe = after;
+        while bytes
+            .get(probe)
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            probe += 1;
+        }
+        if probe > after {
+            ranges.push(after..probe);
+        }
+    }
+    ranges.sort_by_key(|range| std::cmp::Reverse(range.start));
+    let mut edited = text.to_owned();
+    for range in ranges {
+        edited = splice(&edited, range, "");
+    }
+    Ok(edited)
+}
+
 struct EditRequest<'a> {
     text: &'a str,
     key: &'a str,
@@ -986,6 +1134,76 @@ mod tests {
         );
         let edited = edit_string_member(&text, &["imports"], "x", "y", true).unwrap();
         assert!(edited.contains("\"x\": \"y\""), "{edited}");
+    }
+
+    #[test]
+    fn remove_member_deletes_its_whole_line_and_preserves_comments() {
+        let edited = remove_string_member(FIXTURE, &["imports"], "kept", true).unwrap();
+        assert!(!edited.contains("\"kept\""));
+        assert!(edited.contains("// keep this comment"), "{edited}");
+        assert!(edited.contains("\"db\""), "{edited}");
+        let reparsed = crate::jsonc::parse(&edited).unwrap();
+        assert!(reparsed["imports"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_preserves_comment_between_value_and_trailing_comma() {
+        let text = "{\n  \"imports\": {\n    \"remove-me\": \"npm:x@1\" /* keep me */ ,\n    \"kept\": \"npm:y@1\"\n  }\n}\n";
+        let edited = remove_string_member(text, &["imports"], "remove-me", true).unwrap();
+        assert!(edited.contains("/* keep me */"), "{edited}");
+        assert!(!edited.contains("remove-me"), "{edited}");
+        assert!(edited.contains("\"kept\""), "{edited}");
+        let reparsed = crate::jsonc::parse(&edited).unwrap();
+        assert_eq!(reparsed["imports"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_last_member_also_removes_the_preceding_comma_in_plain_json() {
+        let text =
+            "{\n  \"dependencies\": {\n    \"aaa\": \"1.0.0\",\n    \"bbb\": \"2.0.0\"\n  }\n}\n";
+        let edited = remove_string_member(text, &["dependencies"], "bbb", false).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&edited).unwrap();
+        assert_eq!(value["dependencies"].as_object().unwrap().len(), 1);
+        assert!(value["dependencies"].get("aaa").is_some());
+    }
+
+    #[test]
+    fn remove_first_and_only_members_stay_valid() {
+        let text =
+            "{\n  \"dependencies\": {\n    \"aaa\": \"1.0.0\",\n    \"bbb\": \"2.0.0\"\n  }\n}\n";
+        let edited = remove_string_member(text, &["dependencies"], "aaa", false).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&edited).unwrap();
+        assert!(value["dependencies"].get("bbb").is_some());
+        let edited = remove_string_member(&edited, &["dependencies"], "bbb", false).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&edited).unwrap();
+        assert!(value["dependencies"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_missing_member_is_an_invalid_field_error() {
+        let err = remove_string_member(FIXTURE, &["imports"], "nope", true).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::InvalidField {
+                    field: "imports",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        let err = remove_string_member("{\n  \"name\": \"x\"\n}\n", &["imports"], "nope", true)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::InvalidField {
+                    field: "imports",
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[test]
