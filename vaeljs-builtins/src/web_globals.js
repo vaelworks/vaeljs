@@ -303,10 +303,12 @@ function installWebGlobals(nodeModules) {
         }
     }
     defineGlobal("fetch", readExport(webBag, "fetch"), true);
-    // Lazy (W2-4): `channels.js` (62 KB) loads on first access only.
-    defineLazyGlobal("MessageChannel", () => readExport(webBag, "MessageChannel"), false);
-    defineLazyGlobal("MessagePort", () => readExport(webBag, "MessagePort"), false);
-    defineLazyGlobal("BroadcastChannel", () => readExport(webBag, "BroadcastChannel"), false);
+    // Eager (reverting W2-4 lazy `channels.js`): these must be plain
+    // data descriptors from bootstrap, and `channels.js` must capture
+    // its intrinsics before any user code can poison globals.
+    defineGlobal("MessageChannel", readExport(webBag, "MessageChannel"), false);
+    defineGlobal("MessagePort", readExport(webBag, "MessagePort"), false);
+    defineGlobal("BroadcastChannel", readExport(webBag, "BroadcastChannel"), false);
     // Private port-brand callback exposed from `channels.js` on the
     // private web bag: the `MessageEvent` constructor validates `source`
     // and every entry of `ports` through it (a WeakMap brand check),

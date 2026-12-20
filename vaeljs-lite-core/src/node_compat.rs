@@ -1605,8 +1605,8 @@ pub(super) struct NodeCompatState {
     pub(super) url: Persistent<Object<'static>>,
     pub(super) crypto: Persistent<Object<'static>>,
     pub(super) events: Persistent<Object<'static>>,
-    pub(super) util: RefCell<Option<Persistent<Object<'static>>>>,
-    pub(super) util_types: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) util: Persistent<Object<'static>>,
+    pub(super) util_types: Persistent<Object<'static>>,
     pub(super) assert: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) assert_strict: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
@@ -15253,8 +15253,8 @@ pub(super) fn install<'js>(
         url: get_mod("node:url")?,
         crypto: get_mod("node:crypto")?,
         events: get_mod("node:events")?,
-        util: RefCell::new(None),
-        util_types: RefCell::new(None),
+        util: get_mod("node:util")?,
+        util_types: get_mod("node:util/types")?,
         assert: RefCell::new(None),
         assert_strict: RefCell::new(None),
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
@@ -15852,7 +15852,7 @@ node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
 node_module_def!(NodeEventsModule, EVENTS_EXPORTS, events);
-lazy_node_module_def!(NodeUtilModule, "node:util", UTIL_EXPORTS, util);
+node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
 pub(super) struct NodeSysModule;
 
 impl RawNodeModule for NodeSysModule {
@@ -15865,16 +15865,11 @@ impl RawNodeModule for NodeSysModule {
         if let Ok(get_builtin) = process_get_builtin(ctx) {
             let _: Value<'_> = get_builtin.call(("node:sys",))?;
         }
-        let obj = resolve_lazy_module(ctx, "node:sys", |s| &s.util)?;
+        let obj = resolve_module(ctx, "node:sys", |s| &s.util)?;
         export_module_obj(ctx, def, UTIL_EXPORTS, obj)
     }
 }
-lazy_node_module_def!(
-    NodeUtilTypesModule,
-    "node:util/types",
-    UTIL_TYPES_EXPORTS,
-    util_types
-);
+node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
 lazy_node_module_def!(NodeAssertModule, "node:assert", ASSERT_EXPORTS, assert);
 lazy_node_module_def!(
     NodeAssertStrictModule,

@@ -3822,11 +3822,28 @@ impl Runtime {
                 return Err(error);
             }
             let shim_result = (|| -> Result<(), Error> {
-                let console_code = if use_startup_snapshot {
+                // The snapshot console script is equivalent only to the
+                // genuine production shim. A caller-supplied shim (the
+                // `with_shims` test hook) must run verbatim so its error
+                // surfaces instead of being silently replaced; the
+                // baked installer global is then deleted explicitly so
+                // it cannot leak into guest code.
+                let use_snapshot_console =
+                    use_startup_snapshot && AsRef::<str>::as_ref(&console) == console_shim();
+                let console_code = if use_snapshot_console {
                     deno_core::ModuleCodeString::from_static(SNAPSHOT_CONSOLE_SCRIPT)
                 } else {
                     console
                 };
+                if use_startup_snapshot && !use_snapshot_console {
+                    js.execute_script(
+                        "<vaeljs:console-snapshot-cleanup>",
+                        deno_core::ModuleCodeString::from_static(
+                            "delete globalThis.__vaelSnapConsoleInstaller;",
+                        ),
+                    )
+                    .map_err(|error| Error::Core(error.into()))?;
+                }
                 js.execute_script("<vaeljs:console>", console_code)
                     .map_err(|error| Error::Core(error.into()))?;
                 publish_promise_hooks_carrier(js, &promise_hooks_carrier)?;

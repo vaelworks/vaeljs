@@ -56,8 +56,23 @@
     const dvByteOffsetOf = getter(DataView.prototype, "byteOffset");
     const dvByteLengthOf = getter(DataView.prototype, "byteLength");
     const abByteLengthOf = getter(ArrayBuffer.prototype, "byteLength");
-    const sabByteLengthOf = typeof SharedArrayBuffer === "function"
+    // `let`, not `const`: this IIFE also evaluates inside the V8
+    // snapshot creator at build time, where the `SharedArrayBuffer`
+    // global is absent, so the capture is retried by
+    // `captureSabByteLengthOf` when the installer runs in the real
+    // runtime realm (still bootstrap, before any user code).
+    let sabByteLengthOf = typeof SharedArrayBuffer === "function"
         ? getter(SharedArrayBuffer.prototype, "byteLength") : null;
+
+    function captureSabByteLengthOf() {
+        if (sabByteLengthOf !== null) return;
+        if (typeof SharedArrayBuffer !== "function") return;
+        try {
+            sabByteLengthOf = getter(SharedArrayBuffer.prototype, "byteLength");
+        } catch {
+            sabByteLengthOf = null;
+        }
+    }
 
     function ownOpt(obj, key) {
         return hasOwn(obj, key) ? obj[key] : undefined;
@@ -127,6 +142,7 @@
     });
 
     function installWebPlatform(host, allowCrypto) {
+        captureSabByteLengthOf();
         const encoding = createTextEncoding(host.encodeUtf8, host.decodeUtf8, host.maxTextDecodeBytes);
         defineGlobal("TextEncoder", encoding.TextEncoder);
         defineGlobal("TextDecoder", encoding.TextDecoder);

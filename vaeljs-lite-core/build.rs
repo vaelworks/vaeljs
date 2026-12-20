@@ -51,9 +51,7 @@ const LAZY_GROUPS: &[&str] = &[
     "dns",
     "http",
     "http2",
-    "util",
     "perf_hooks",
-    "channels",
     "web_websocket",
     "quic",
 ];
@@ -109,7 +107,12 @@ fn compile_expr(
             },
             allow_shared_array_buffer: true,
             strip_source: true,
-            strip_debug: true,
+            // Keep debug info: stripped bytecode loses function
+            // filenames, and QuickJS then rejects dynamic `import()`
+            // from precompiled factories (e.g. `node:test`'s
+            // `run({files})` loader) with "no function filename for
+            // import()".
+            strip_debug: false,
             ..Default::default()
         })
         .map_err(|err| format!("{name}: write failed: {err}"))?;
@@ -120,6 +123,12 @@ fn compile_expr(
 
 #[cfg(feature = "precompiled-bytecode")]
 fn generate() -> Result<(), String> {
+    // The factory/installer sources live in sibling crates; without
+    // these directives Cargo would not rerun this script (and stale
+    // bytecode would be served) when they change.
+    println!("cargo:rerun-if-changed=../vaeljs-node-core/src");
+    println!("cargo:rerun-if-changed=../vaeljs-builtins/src");
+    println!("cargo:rerun-if-changed=build.rs");
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let runtime = rquickjs::Runtime::new().map_err(|err| err.to_string())?;
     let context = rquickjs::Context::full(&runtime).map_err(|err| err.to_string())?;

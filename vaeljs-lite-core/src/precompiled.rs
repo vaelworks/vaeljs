@@ -148,9 +148,7 @@ fn lazy_group_qbc(group: &str) -> Option<&'static [u8]> {
         "dns" => include_bytes!(concat!(env!("OUT_DIR"), "/lazy_dns.qbc")),
         "http" => include_bytes!(concat!(env!("OUT_DIR"), "/lazy_http.qbc")),
         "http2" => include_bytes!(concat!(env!("OUT_DIR"), "/lazy_http2.qbc")),
-        "util" => include_bytes!(concat!(env!("OUT_DIR"), "/lazy_util.qbc")),
         "perf_hooks" => include_bytes!(concat!(env!("OUT_DIR"), "/lazy_perf_hooks.qbc")),
-        "channels" => include_bytes!(concat!(env!("OUT_DIR"), "/lazy_channels.qbc")),
         "web_websocket" => {
             include_bytes!(concat!(env!("OUT_DIR"), "/lazy_web_websocket.qbc"))
         }

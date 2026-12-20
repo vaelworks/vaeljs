@@ -263,5 +263,9 @@ fn generate(target: &str) -> Result<(), String> {
     }
     println!("cargo:rerun-if-changed=snapshot_stubs.rs");
     println!("cargo:rerun-if-changed=src");
+    // The baked factory sources live in sibling crates; rerun (instead
+    // of serving a stale snapshot) when they change.
+    println!("cargo:rerun-if-changed=../vaeljs-node-core/src");
+    println!("cargo:rerun-if-changed=../vaeljs-builtins/src");
     Ok(())
 }

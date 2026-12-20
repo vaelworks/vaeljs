@@ -41,7 +41,12 @@
 //! this order (duplicates removed): `$VAEL_EXTRA_CA_CERTS`,
 //! `$NODE_EXTRA_CA_CERTS`, then `$SSL_CERT_FILE` when not already the
 //! OpenSSL primary. Explicit extra files are strict: a missing,
-//! symlinked, oversized, or certificate-free file fails resolution.
+//! oversized, or certificate-free file fails resolution. Symlinks are
+//! rejected for `VAEL_EXTRA_CA_CERTS` / `NODE_EXTRA_CA_CERTS`, but
+//! `SSL_CERT_FILE` may be a regular-file symlink (the standard OS
+//! layout, e.g. `/usr/lib/ssl/cert.pem` ->
+//! `/etc/ssl/certs/ca-certificates.crt` on Ubuntu): the opened handle
+//! must still be a regular file within the byte cap.
 //! Non-explicit system/OpenSSL directory entries that cannot be read are
 //! skipped with the failure recorded as a warning where the base store
 //! still resolves.
@@ -340,8 +345,14 @@ pub fn resolve(
     for (name, path) in &extra_vars {
         // Cap inside the parser at the remaining extra allowance so an
         // oversized bundle fails without parsing unbounded blocks first.
+        // `SSL_CERT_FILE` may point at an OS symlink to a regular PEM
+        // bundle (Ubuntu's `/usr/lib/ssl/cert.pem`); the other extra-CA
+        // variables keep rejecting symlinks. Either way the bounded
+        // loader enforces `O_NONBLOCK`, post-open regular-file type,
+        // the byte cap, and trust-anchor validation.
+        let reject_symlinks = *name != "SSL_CERT_FILE";
         let remaining = MAX_EXTRA_CERTS.saturating_sub(extra_count);
-        let loaded = load_ca_file_capped(path, MAX_CA_FILE_BYTES, true, remaining)
+        let loaded = load_ca_file_capped(path, MAX_CA_FILE_BYTES, reject_symlinks, remaining)
             .map_err(|error| format!("{name}: {error}"))?;
         if loaded.is_empty() {
             return Err(format!(
@@ -1087,5 +1098,49 @@ C4VtXvut6OuPmBxyXTdS1f+LPSuEGW+9fliWfg9bBBvVabDB0oA=
         );
         let error = resolve(CaStoreMode::Bundled, &lookup(&map)).unwrap_err();
         assert!(error.contains("symbolic link"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssl_cert_file_symlink_to_regular_pem_is_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = write_cert_file(dir.path(), "ca-certificates.crt", &fake_pem());
+        let link = dir.path().join("cert.pem");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        // Bundled mode: `SSL_CERT_FILE` is an extra-CA variable here.
+        let mut map = HashMap::new();
+        map.insert("SSL_CERT_FILE".to_owned(), OsString::from(link.as_os_str()));
+        let resolved = resolve(CaStoreMode::Bundled, &lookup(&map)).expect("bundled resolve");
+        assert_eq!(resolved.certs().len(), bundled_certs().len() + 1);
+        // OpenSSL mode: `SSL_CERT_FILE` is the primary store.
+        let certs_dir = dir.path().join("certs");
+        std::fs::create_dir_all(&certs_dir).expect("certs dir");
+        map.insert(
+            "SSL_CERT_DIR".to_owned(),
+            OsString::from(certs_dir.as_os_str()),
+        );
+        let resolved = resolve(CaStoreMode::OpenSsl, &lookup(&map)).expect("openssl resolve");
+        assert_eq!(resolved.certs().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssl_cert_file_symlink_to_non_file_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_dir = dir.path().join("certs-target");
+        std::fs::create_dir_all(&target_dir).expect("target dir");
+        let link = dir.path().join("cert.pem");
+        std::os::unix::fs::symlink(&target_dir, &link).expect("symlink");
+        let mut map = HashMap::new();
+        map.insert("SSL_CERT_FILE".to_owned(), OsString::from(link.as_os_str()));
+        let error = resolve(CaStoreMode::Bundled, &lookup(&map)).unwrap_err();
+        assert!(error.contains("SSL_CERT_FILE"), "{error}");
+        let certs_dir = dir.path().join("empty-certs");
+        std::fs::create_dir_all(&certs_dir).expect("certs dir");
+        map.insert(
+            "SSL_CERT_DIR".to_owned(),
+            OsString::from(certs_dir.as_os_str()),
+        );
+        assert!(resolve(CaStoreMode::OpenSsl, &lookup(&map)).is_err());
     }
 }

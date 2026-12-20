@@ -957,18 +957,30 @@ mod tests {
             }
         }
         let get = env_from;
+        // Absolute roots differ by platform: `/data` is not absolute on
+        // Windows (no drive letter), so use drive-letter roots there.
+        #[cfg(windows)]
+        let (data_root, home_root, local_root) = (r"C:\data", r"C:\home\u", r"C:\local");
+        #[cfg(not(windows))]
+        let (data_root, home_root, local_root) = ("/data", "/home/u", "/local");
         assert_eq!(
-            links_file_path_from_env(&get(&[("XDG_DATA_HOME", "/data"), ("HOME", "/home/u")])),
-            Some(PathBuf::from("/data/vaeljs/links.json"))
+            links_file_path_from_env(&get(&[("XDG_DATA_HOME", data_root), ("HOME", home_root),])),
+            Some(PathBuf::from(data_root).join("vaeljs").join("links.json"))
         );
         // Relative XDG is ignored (XDG spec); falls back to HOME.
         assert_eq!(
-            links_file_path_from_env(&get(&[("XDG_DATA_HOME", "rel"), ("HOME", "/home/u")])),
-            Some(PathBuf::from("/home/u/.local/share/vaeljs/links.json"))
+            links_file_path_from_env(&get(&[("XDG_DATA_HOME", "rel"), ("HOME", home_root),])),
+            Some(
+                PathBuf::from(home_root)
+                    .join(".local")
+                    .join("share")
+                    .join("vaeljs")
+                    .join("links.json")
+            )
         );
         assert_eq!(
-            links_file_path_from_env(&get(&[("LOCALAPPDATA", "/local")])),
-            Some(PathBuf::from("/local/vaeljs/links.json"))
+            links_file_path_from_env(&get(&[("LOCALAPPDATA", local_root)])),
+            Some(PathBuf::from(local_root).join("vaeljs").join("links.json"))
         );
         assert_eq!(links_file_path_from_env(&get(&[])), None);
         let _: &dyn Fn(&str) -> Option<OsString> = &get(&[]);
@@ -1284,8 +1296,20 @@ mod tests {
             original
         );
         // Updating an existing `file:` link idempotently is allowed.
-        let existing_file = "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"dep-pkg\": \"file:///elsewhere/index.js\"\n  }\n}\n";
-        write(&consumer, "vael.jsonc", existing_file);
+        // Build the URL via `Url::from_file_path` so it is a valid local
+        // `file:` URL on Windows too (`file:///elsewhere/index.js` has
+        // no drive letter and fails `to_file_path()` there).
+        #[cfg(windows)]
+        let elsewhere = PathBuf::from(r"C:\elsewhere\index.js");
+        #[cfg(not(windows))]
+        let elsewhere = PathBuf::from("/elsewhere/index.js");
+        let elsewhere_url = url::Url::from_file_path(&elsewhere)
+            .expect("elsewhere path converts to a file URL")
+            .to_string();
+        let existing_file = format!(
+            "{{\n  \"name\": \"@app/demo\",\n  \"imports\": {{\n    \"dep-pkg\": \"{elsewhere_url}\"\n  }}\n}}\n"
+        );
+        write(&consumer, "vael.jsonc", &existing_file);
         link_packages(&LinkOptions {
             cwd: consumer.clone(),
             config: None,

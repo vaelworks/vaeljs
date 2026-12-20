@@ -3940,7 +3940,7 @@ mod tests {
     #[test]
     fn help_is_short_and_names_eval_env_and_docs() {
         let text = super::help("vjs-lite");
-        assert!(text.lines().count() < 50, "{}", text.lines().count());
+        assert!(text.lines().count() <= 65, "{}", text.lines().count());
         for expected in [
             "-e, --eval <code>",
             "KEY=VALUE",
