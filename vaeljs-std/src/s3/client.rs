@@ -503,10 +503,21 @@ impl S3Client {
     ) -> ureq::Agent {
         #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let global_roots = crate::tls_roots::global_roots();
+        let root_certs = if global_roots.is_default_bundled() {
+            ureq::tls::RootCerts::WebPki
+        } else {
+            let certs: Vec<ureq::tls::Certificate<'static>> = global_roots
+                .certs()
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                .collect();
+            ureq::tls::RootCerts::new_with_certs(&certs)
+        };
         let tls_config = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .unversioned_rustls_crypto_provider(provider)
-            .root_certs(ureq::tls::RootCerts::WebPki)
+            .root_certs(root_certs)
             .build();
         let config = ureq::config::Config::builder()
             .https_only(!self.config.allow_insecure_http)

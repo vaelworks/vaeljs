@@ -250,7 +250,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "shlex 1.3.0",
  "syn 2.0.119",
 ]
@@ -1086,7 +1086,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "679f59d1f0011fd82f0f3f76dbd9e8f2919cafd2dedfc1c15acd4452e5a331a2"
 dependencies = [
  "num-bigint",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "swc_atoms",
  "swc_common",
  "swc_ecma_ast",
@@ -1581,7 +1581,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "new_debug_unreachable",
  "once_cell",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "triomphe",
 ]
@@ -1868,9 +1868,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.25"
+version = "0.3.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
 dependencies = [
  "rustversion",
 ]
@@ -1916,9 +1916,9 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -2239,9 +2239,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "186d85192bbcc91b4cd45c689382326345c5875c45fea7c257fae8a52573d4cf"
+checksum = "f5f03787719f3352354b5f15f86537d80b23d2ab6c1b63720f0eff6fbe2aebb8"
 dependencies = [
  "futures-core",
  "neotales-resilience",
@@ -2249,9 +2249,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-sqlite"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "655a2b6df1ca92896846e10bb5098ff4d74531c2a99a84a44b140eb3b6dcf433"
+checksum = "d0c2c6c04ee54cb2f6371393b2afd367d36e1d34167c16e8e603c0f4a8aac1e1"
 dependencies = [
  "neotales-dbapi",
  "rusqlite",
@@ -2332,9 +2332,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e0ca184dd17099ad524ac2d8a5b2a9a76a8390607845836655d3e8b02d59f5"
+checksum = "de6916978e128779790d17e401cc04fce98c3e9fb2c418a749acee9dacf27a05"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -2343,9 +2343,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-sqlite"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce81692a39ff19cbe48a1d8ab04a8d7d3cf5d40cf67bf4a23a3dad867a2f9db"
+checksum = "b2fe2e97afb35ded467ac5edf18967dd87cf5b16d2f8186a8f61d86a8a02d950"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -2911,7 +2911,7 @@ dependencies = [
  "rand 0.10.5",
  "rand_pcg",
  "ring",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -3098,9 +3098,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -3276,7 +3276,7 @@ dependencies = [
  "log",
  "new_debug_unreachable",
  "precomputed-hash",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "servo_arc",
  "smallvec",
 ]
@@ -3512,7 +3512,7 @@ dependencies = [
  "data-encoding",
  "debugid",
  "if_chain",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "unicode-id-start",
@@ -3649,7 +3649,7 @@ dependencies = [
  "allocator-api2",
  "bumpalo",
  "hashbrown 0.14.5",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -3677,7 +3677,7 @@ dependencies = [
  "from_variant",
  "num-bigint",
  "once_cell",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "siphasher",
  "swc_atoms",
@@ -3726,7 +3726,7 @@ dependencies = [
  "num-bigint",
  "once_cell",
  "phf 0.11.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "string_enum",
  "swc_atoms",
@@ -3748,7 +3748,7 @@ dependencies = [
  "num-bigint",
  "once_cell",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_allocator",
  "swc_atoms",
@@ -3791,7 +3791,7 @@ dependencies = [
  "bitflags",
  "either",
  "num-bigint",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "seq-macro",
  "serde",
  "smallvec",
@@ -3813,7 +3813,7 @@ dependencies = [
  "either",
  "num-bigint",
  "phf 0.11.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "seq-macro",
  "serde",
  "stacker",
@@ -3834,7 +3834,7 @@ dependencies = [
  "once_cell",
  "par-core",
  "phf 0.11.3",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_atoms",
  "swc_common",
@@ -3855,7 +3855,7 @@ dependencies = [
  "bytes-str",
  "indexmap",
  "once_cell",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "sha1 0.10.7",
  "string_enum",
@@ -3877,7 +3877,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ec0a0850a03db3a20d2950f8217f27edab0cab6bf941a4f5d15ec944fab88c2"
 dependencies = [
  "bytes-str",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "swc_atoms",
  "swc_common",
@@ -3900,7 +3900,7 @@ dependencies = [
  "num_cpus",
  "once_cell",
  "par-core",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "swc_atoms",
  "swc_common",
  "swc_ecma_ast",
@@ -3957,7 +3957,7 @@ dependencies = [
  "data-encoding",
  "debugid",
  "if_chain",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "unicode-id-start",
@@ -4295,9 +4295,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -4669,6 +4669,7 @@ dependencies = [
  "ureq",
  "url",
  "vaeljs-manifest",
+ "vaeljs-std",
  "webpki-root-certs",
 ]
 
@@ -4718,6 +4719,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "saphyr",
  "scrypt",
  "serde",
@@ -4729,6 +4731,7 @@ dependencies = [
  "ureq",
  "url",
  "vaeljs-builtins",
+ "webpki-root-certs",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
@@ -5325,9 +5328,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

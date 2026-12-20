@@ -34,7 +34,7 @@ crc32fast.workspace = true
 flate2.workspace = true
 webpki-root-certs.workspace = true
 vaeljs-builtins = { workspace = true, features = ["web-intrinsics", "web-url"] }
-vaeljs-std = { workspace = true, features = ["crypto", "fs", "os", "unix"] }
+vaeljs-std = { workspace = true, features = ["crypto", "fs", "os", "unix", "tls-roots"] }
 thiserror.workspace = true
 idna.workspace = true
 url.workspace = true

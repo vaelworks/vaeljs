@@ -644,9 +644,9 @@ pub fn client_config_with_migration(
                 })?;
             }
         }
-        _ => roots
-            .roots
-            .extend_from_slice(webpki_roots::TLS_SERVER_ROOTS),
+        _ => {
+            let _ = roots.add_parsable_certificates(vaeljs_std::tls_roots::global_root_certs());
+        }
     }
     let builder = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])

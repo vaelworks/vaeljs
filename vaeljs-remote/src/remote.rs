@@ -3990,19 +3990,26 @@ impl UreqTransport {
         let builder = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .unversioned_rustls_crypto_provider(provider);
-        if extra.is_empty() {
+        // Base store is the process-wide resolved roots (bundled Mozilla
+        // by default; `--use-system-ca` / `--use-openssl-ca` / extra-CA
+        // env vars when the CLI resolved them). Per-caller extras (the
+        // trusted `~/.npmrc` `cafile`) are appended on top, deduplicated.
+        let global = vaeljs_std::tls_roots::global_roots();
+        if extra.is_empty() && global.is_default_bundled() {
             builder.root_certs(ureq::tls::RootCerts::WebPki).build()
         } else {
-            let mut certs: Vec<ureq::tls::Certificate<'static>> =
-                webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                    .iter()
-                    .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
-                    .collect();
-            certs.extend(
-                extra
-                    .iter()
-                    .map(|der| ureq::tls::Certificate::from_der(der).to_owned()),
-            );
+            let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            let mut certs: Vec<ureq::tls::Certificate<'static>> = Vec::new();
+            for cert in global.certs() {
+                if seen.insert(cert.as_ref().to_vec()) {
+                    certs.push(ureq::tls::Certificate::from_der(cert.as_ref()).to_owned());
+                }
+            }
+            for der in extra {
+                if seen.insert(der.clone()) {
+                    certs.push(ureq::tls::Certificate::from_der(der).to_owned());
+                }
+            }
             builder
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
                 .build()

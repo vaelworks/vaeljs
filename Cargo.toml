@@ -240,6 +240,11 @@ unicode-width = "0.2.3"
 # Stay on the 0.23 line. `0.24.0-dev.*` is a prerelease, not a compatible bump.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
+# Pure X.509 trust-anchor DER parsing for `vaeljs-std::tls_roots` explicit
+# CA validation. Already in the lock graph via `rustls`/`webpki-roots`;
+# `default-features = false` (no ring/aws-lc provider) keeps the
+# `tls-roots` feature engine- and provider-free and wasm32-clean.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"
 # Real Mozilla root CA certificates in DER/PEM form for `tls.rootCertificates`.

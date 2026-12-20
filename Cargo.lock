@@ -5544,6 +5544,7 @@ dependencies = [
  "url",
  "vaeljs-manifest",
  "vaeljs-module-policy",
+ "vaeljs-std",
  "webpki-root-certs",
 ]
 
@@ -5605,6 +5606,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "saphyr",
  "scrypt",
  "serde",
@@ -5620,6 +5622,7 @@ dependencies = [
  "url",
  "vaeljs-builtins",
  "vaeljs-module-policy",
+ "webpki-root-certs",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",

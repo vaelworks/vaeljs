@@ -42,6 +42,10 @@
 #[cfg(all(feature = "archive", unix, not(target_arch = "wasm32")))]
 mod archive_pin;
 
+#[cfg(any(feature = "env-file", feature = "tls-roots"))]
+#[forbid(unsafe_code)]
+pub(crate) mod bounded_file;
+
 #[cfg(feature = "archive")]
 #[forbid(unsafe_code)]
 pub mod archive;
@@ -70,6 +74,10 @@ pub mod dotenv;
 // applies everywhere else.
 #[cfg_attr(target_arch = "wasm32", forbid(unsafe_code))]
 pub mod env;
+
+#[cfg(feature = "env-file")]
+#[forbid(unsafe_code)]
+pub mod env_file;
 
 #[cfg(feature = "exec")]
 pub mod exec;
@@ -129,6 +137,10 @@ pub mod repl;
 #[cfg(feature = "platform-facades")]
 #[forbid(unsafe_code)]
 pub mod os_facades;
+
+#[cfg(feature = "tls-roots")]
+#[forbid(unsafe_code)]
+pub mod tls_roots;
 
 #[cfg(all(feature = "otel", not(target_arch = "wasm32")))]
 #[forbid(unsafe_code)]

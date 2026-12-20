@@ -83,6 +83,10 @@ fn main() -> ExitCode {
     let prog_name = program_name_from_arg0(args.next().as_deref(), DEFAULT_PROG_NAME);
     let raw_args: Vec<OsString> = args.collect();
     let dispatch_args = initial_dispatch_args(&raw_args, std::io::stdin().is_terminal());
+    let (dispatch_args, startup) = match extract_startup_flags(&dispatch_args) {
+        Ok(split) => split,
+        Err(message) => return startup_failure(&prog_name, &message),
+    };
     let command = match parse_args(dispatch_args) {
         Ok(command) => command,
         Err(message) => return startup_parse_failure(&prog_name, &raw_args, &message),
@@ -109,6 +113,9 @@ fn main() -> ExitCode {
             env,
             permissions,
         } => {
+            if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                return startup_failure(&prog_name, &message);
+            }
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
@@ -141,6 +148,9 @@ fn main() -> ExitCode {
             env,
             permissions,
         } => {
+            if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                return startup_failure(&prog_name, &message);
+            }
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
@@ -162,7 +172,13 @@ fn main() -> ExitCode {
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
-        Command::Types { profile, out_dir } => run_types(&prog_name, profile, out_dir.as_deref()),
+        Command::Types { profile, out_dir } => {
+            if startup.present() {
+                startup_failure(&prog_name, &startup.reject_message("types"))
+            } else {
+                run_types(&prog_name, profile, out_dir.as_deref())
+            }
+        }
         Command::TypesHelp => {
             print!("{}", types_help(&prog_name));
             ExitCode::SUCCESS
@@ -191,6 +207,9 @@ fn main() -> ExitCode {
             shell,
             permissions,
         } => {
+            if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                return startup_failure(&prog_name, &message);
+            }
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
@@ -218,6 +237,9 @@ fn main() -> ExitCode {
             project,
             env,
         } => {
+            if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                return startup_failure(&prog_name, &message);
+            }
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
@@ -230,6 +252,9 @@ fn main() -> ExitCode {
             )
         }
         Command::LspParseWorker { env } => {
+            if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                return startup_failure(&prog_name, &message);
+            }
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
@@ -243,14 +268,25 @@ fn main() -> ExitCode {
             print!("{}", tasks_cli::tasks_help(&prog_name));
             ExitCode::SUCCESS
         }
-        Command::TasksList { config } => tasks_cli::list_tasks(&prog_name, &config),
+        Command::TasksList { config } => {
+            if startup.present() {
+                startup_failure(&prog_name, &startup.reject_message("tasks"))
+            } else {
+                tasks_cli::list_tasks(&prog_name, &config)
+            }
+        }
         Command::TasksRun {
             from_subcommand,
             name,
             args,
             config,
             env,
-        } => tasks_cli::run_tasks(&prog_name, &config, &name, &args, &env, from_subcommand),
+        } => {
+            if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                return startup_failure(&prog_name, &message);
+            }
+            tasks_cli::run_tasks(&prog_name, &config, &name, &args, &env, from_subcommand)
+        }
         Command::AddHelp => {
             print!("{}", add_install_cli::add_help(&prog_name));
             ExitCode::SUCCESS
@@ -288,23 +324,86 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         #[cfg(feature = "npm")]
-        Command::Add(args) => add_install_cli::run_add(&prog_name, &args),
+        Command::Add(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_add(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Install(args) => add_install_cli::run_install(&prog_name, &args),
+        Command::Install(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_install(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Remove(args) => add_install_cli::run_remove(&prog_name, &args),
+        Command::Remove(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_remove(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Outdated(args) => add_install_cli::run_outdated(&prog_name, &args),
+        Command::Outdated(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_outdated(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Audit(args) => add_install_cli::run_audit(&prog_name, &args),
+        Command::Audit(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_audit(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Dedupe(args) => add_install_cli::run_dedupe(&prog_name, &args),
+        Command::Dedupe(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_dedupe(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Prune(args) => add_install_cli::run_prune(&prog_name, &args),
+        Command::Prune(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_prune(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Link(args) => add_install_cli::run_link(&prog_name, &args),
+        Command::Link(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_link(&prog_name, &args)
+        }
         #[cfg(feature = "npm")]
-        Command::Unlink(args) => add_install_cli::run_unlink(&prog_name, &args),
+        Command::Unlink(args) => {
+            if let Err(message) =
+                apply_startup_env_and_ca(&prog_name, &startup, &startup.inline_env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            add_install_cli::run_unlink(&prog_name, &args)
+        }
         #[cfg(feature = "vael-db")]
         Command::Db { command, env } => {
             // Help pages are not executing commands and must not mutate the environment.
@@ -313,9 +412,13 @@ fn main() -> ExitCode {
                 db_cli::DbCommand::DbHelp
                     | db_cli::DbCommand::MigrateHelp
                     | db_cli::DbCommand::SubcommandHelp(_)
-            ) && let Err(message) = apply_inline_env(&env)
-            {
-                return startup_failure(&prog_name, &message);
+            ) {
+                if let Err(message) = apply_startup_env_and_ca(&prog_name, &startup, &env) {
+                    return startup_failure(&prog_name, &message);
+                }
+                if let Err(message) = apply_inline_env(&env) {
+                    return startup_failure(&prog_name, &message);
+                }
             }
             db_cli::run_db_command(&prog_name, command)
         }
@@ -1265,6 +1368,204 @@ fn apply_inline_env(assignments: &[(String, String)]) -> Result<(), String> {
             }
             other => format!("cannot set environment variable `{key}`: {other}"),
         })?;
+    }
+    Ok(())
+}
+
+/// Startup-only `--env-file` / `--use-*-ca` flags extracted from the option
+/// prefix (before the script, `-e`, or subcommand), Node.js/Bun-style.
+///
+/// Extraction runs once in `main` before the usual parser, which keeps the
+/// parser (and its exhaustive tests) unchanged: the filtered argument list
+/// is exactly what the parser would have seen without these flags, plus the
+/// extracted settings. Anything after the first script/subcommand token is
+/// left untouched, so script arguments named `--env-file` are unaffected.
+#[derive(Debug, Default)]
+struct StartupFlags {
+    /// `--env-file` / `--env-file-if-exists` occurrences in CLI order.
+    env_files: Vec<vaeljs_std::env_file::EnvFileSpec>,
+    /// Last `--use-bundled-ca` / `--use-system-ca` / `--use-openssl-ca`.
+    ca_mode: Option<vaeljs_std::tls_roots::CaStoreMode>,
+    /// Inline `KEY=VALUE` assignments seen in the prefix (a copy of what
+    /// the parser also collects where it keeps them; commands whose
+    /// parser drops the prefix assignments, such as `add`, still get
+    /// them applied for env-file precedence and CA resolution).
+    inline_env: Vec<(String, String)>,
+}
+
+impl StartupFlags {
+    /// Whether any startup flag was given.
+    fn present(&self) -> bool {
+        !self.env_files.is_empty() || self.ca_mode.is_some()
+    }
+
+    /// Startup-error message for a command these flags do not apply to.
+    fn reject_message(&self, command: &str) -> String {
+        format!(
+            "`{command}` does not accept `--env-file`, `--env-file-if-exists`, or CA store flags (`--use-bundled-ca`, `--use-system-ca`, `--use-openssl-ca`)"
+        )
+    }
+}
+
+/// Splits prefix `--env-file[=path]` / `--env-file-if-exists[=path]` and
+/// `--use-bundled-ca` / `--use-system-ca` / `--use-openssl-ca` flags out of
+/// `args`, returning the remaining arguments in order.
+fn extract_startup_flags(args: &[OsString]) -> Result<(Vec<OsString>, StartupFlags), String> {
+    use vaeljs_std::env_file::EnvFileSpec;
+    use vaeljs_std::tls_roots::CaStoreMode;
+    let mut out: Vec<OsString> = Vec::with_capacity(args.len());
+    let mut flags = StartupFlags::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = &args[index];
+        let Some(text) = argument.to_str() else {
+            out.extend_from_slice(&args[index..]);
+            break;
+        };
+        // `--env-file` / `--env-file-if-exists`, separate-value form.
+        if matches!(text, "--env-file" | "--env-file-if-exists") {
+            let required = text == "--env-file";
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("`{text}` requires a path"))?;
+            if value.is_empty() {
+                return Err(format!("`{text}` requires a non-empty path"));
+            }
+            flags.env_files.push(EnvFileSpec {
+                path: PathBuf::from(value),
+                required,
+            });
+            index += 2;
+            continue;
+        }
+        if let Some(path) = text.strip_prefix("--env-file-if-exists=") {
+            if path.is_empty() {
+                return Err("`--env-file-if-exists` requires a non-empty path".to_string());
+            }
+            flags.env_files.push(EnvFileSpec {
+                path: PathBuf::from(path),
+                required: false,
+            });
+            index += 1;
+            continue;
+        }
+        if let Some(path) = text.strip_prefix("--env-file=") {
+            if path.is_empty() {
+                return Err("`--env-file` requires a non-empty path".to_string());
+            }
+            flags.env_files.push(EnvFileSpec {
+                path: PathBuf::from(path),
+                required: true,
+            });
+            index += 1;
+            continue;
+        }
+        match text {
+            "--use-bundled-ca" => flags.ca_mode = Some(CaStoreMode::Bundled),
+            "--use-system-ca" => flags.ca_mode = Some(CaStoreMode::System),
+            "--use-openssl-ca" => flags.ca_mode = Some(CaStoreMode::OpenSsl),
+            _ => {}
+        }
+        if matches!(
+            text,
+            "--use-bundled-ca" | "--use-system-ca" | "--use-openssl-ca"
+        ) {
+            index += 1;
+            continue;
+        }
+        // Value-taking prefix options: copy flag and value verbatim.
+        if matches!(
+            text,
+            "--config" | "--local-cjs-root" | "--name" | "--package-name"
+        ) {
+            out.push(argument.clone());
+            if let Some(value) = args.get(index + 1) {
+                out.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        // `-e`/`--eval`: after the code, everything is script args (or a
+        // parser error), so the prefix ends here.
+        if matches!(text, "-e" | "--eval") {
+            out.push(argument.clone());
+            if let Some(value) = args.get(index + 1) {
+                out.push(value.clone());
+                out.extend_from_slice(&args[index + 2..]);
+            }
+            break;
+        }
+        if text == "--" {
+            out.extend_from_slice(&args[index..]);
+            break;
+        }
+        if is_runtime_option_flag(text)
+            || matches!(text, "--dev" | "-D")
+            || text.starts_with("--name=")
+            || text.starts_with("--package-name=")
+        {
+            out.push(argument.clone());
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') {
+            // Unknown flag, help, or version: the parser decides.
+            out.extend_from_slice(&args[index..]);
+            break;
+        }
+        match inline_env_assignment(text) {
+            Ok(Some(assignment)) => {
+                flags.inline_env.push(assignment);
+                out.push(argument.clone());
+                index += 1;
+                continue;
+            }
+            // Subcommand, script path, or a malformed assignment the
+            // parser will reject: the prefix ends here.
+            _ => {
+                out.extend_from_slice(&args[index..]);
+                break;
+            }
+        }
+    }
+    Ok((out, flags))
+}
+
+/// Applies `--env-file` values, then inline assignments, then resolves the
+/// process-wide TLS root store — so `VAEL_EXTRA_CA_CERTS`,
+/// `NODE_EXTRA_CA_CERTS`, and `SSL_CERT_FILE` set from any of those sources
+/// are honored. Must run on the main thread before any runtime or TLS
+/// consumer starts, exactly like [`apply_inline_env`].
+///
+/// Precedence: inline `KEY=VALUE` > existing process environment >
+/// `--env-file` (a later file overrides an earlier one).
+fn apply_startup_env_and_ca(
+    prog_name: &str,
+    flags: &StartupFlags,
+    inline: &[(String, String)],
+) -> Result<(), String> {
+    use std::collections::HashSet;
+    let process_keys: HashSet<String> = std::env::vars_os()
+        .filter_map(|(key, _)| key.to_str().map(ToOwned::to_owned))
+        .collect();
+    let inline_keys: HashSet<String> = inline.iter().map(|(key, _)| key.clone()).collect();
+    let pairs =
+        vaeljs_std::env_file::load_env_files(&flags.env_files, &process_keys, &inline_keys)?;
+    apply_inline_env(&pairs)?;
+    // Inline wins over both the process environment and env files, and
+    // must be visible before CA environment resolution below. Callers
+    // re-apply their parsed assignments afterwards (idempotent).
+    apply_inline_env(inline)?;
+    let resolved = vaeljs_std::tls_roots::init_global(vaeljs_std::tls_roots::CaConfig {
+        mode: flags.ca_mode.unwrap_or_default(),
+    })?;
+    for warning in resolved.warnings() {
+        eprintln!(
+            "{prog_name}: warning: {}",
+            vaeljs_std::repl::sanitize_terminal_text(warning)
+        );
     }
     Ok(())
 }
@@ -3429,9 +3730,10 @@ Options:
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
+  --env-file <path>    load dotenv vars (repeatable; precedence: inline KEY=VALUE > existing process env > --env-file (later file overrides earlier); missing exits 2, --env-file-if-exists skips)
+  --use-bundled-ca/--use-system-ca/--use-openssl-ca  CA root store (bundled Mozilla by default; openssl honors SSL_CERT_FILE/SSL_CERT_DIR in pure Rust; VAEL_EXTRA_CA_CERTS/NODE_EXTRA_CA_CERTS/SSL_CERT_FILE appended)
   -h, --help           show this help
-  -V, --version        show the version
-  --                   end option parsing
+  -V, --version        show the version (-- ends option parsing)
 Examples:
   {prog_name} ./app.vts
   {prog_name} MY_VAR=test ./script.vjs

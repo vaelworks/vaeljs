@@ -2532,8 +2532,33 @@ fn header_value_to_string(value: &ureq::http::HeaderValue) -> String {
     String::from_utf8_lossy(value.as_bytes()).into_owned()
 }
 
+/// ureq root certs for the process-wide store, or `None` when the store
+/// is exactly the bundled Mozilla set (the `RootCerts::WebPki` fast path).
+fn global_root_certs() -> Option<ureq::tls::RootCerts> {
+    let global = crate::tls_roots::global_roots();
+    if global.is_default_bundled() {
+        return None;
+    }
+    let certs: Vec<ureq::tls::Certificate<'static>> = global
+        .certs()
+        .iter()
+        .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+        .collect();
+    Some(ureq::tls::RootCerts::new_with_certs(&certs))
+}
+
 fn default_tls_config() -> ureq::tls::TlsConfig {
     static TLS: std::sync::OnceLock<ureq::tls::TlsConfig> = std::sync::OnceLock::new();
+    if let Some(roots) = global_root_certs() {
+        // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        return ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(provider)
+            .root_certs(roots)
+            .build();
+    }
     TLS.get_or_init(|| {
         // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
         #[allow(deprecated)]
@@ -3399,7 +3424,7 @@ fn rustls_config_from_paths(
             });
         }
     } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let _ = roots.add_parsable_certificates(crate::tls_roots::global_root_certs());
     }
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -3476,6 +3501,8 @@ fn tls_config_for(
             });
         }
         builder = builder.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
+    } else if let Some(roots) = global_root_certs() {
+        builder = builder.root_certs(roots);
     } else {
         builder = builder.root_certs(ureq::tls::RootCerts::WebPki);
     }

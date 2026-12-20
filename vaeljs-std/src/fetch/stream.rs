@@ -1414,11 +1414,24 @@ fn build_body_reader(
 }
 
 fn shared_tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let root_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
+    // Keyed by the resolved store's identity so a CLI `--use-system-ca` /
+    // `--use-openssl-ca` / extra-CA resolution is honored even if a config
+    // was built before it was installed, while the common bundled case
+    // keeps one cached config.
+    type TlsConfigCache = Mutex<Option<(usize, Arc<rustls::ClientConfig>)>>;
+    static CACHE: OnceLock<TlsConfigCache> = OnceLock::new();
+    let global = crate::tls_roots::global_roots();
+    let key = Arc::as_ptr(&global) as usize;
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, config)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Arc::clone(config);
+    }
+    let config = {
+        let mut root_store = rustls::RootCertStore::empty();
+        let _ = root_store.add_parsable_certificates(global.certs().iter().cloned());
         // `ClientConfig::builder_with_provider` below is not deprecated;
         // spell the ring provider explicitly, as the other VaelJS TLS
         // configs do. (`ring::default_provider` itself is deprecated since
@@ -1433,7 +1446,11 @@ fn shared_tls_config() -> Arc<rustls::ClientConfig> {
             .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(cfg)
-    }))
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, Arc::clone(&config)));
+    }
+    config
 }
 
 fn tls_server_name(url: &Url) -> Result<rustls_pki_types::ServerName<'static>, FetchError> {
@@ -1494,7 +1511,7 @@ fn stream_tls_config(
             });
         }
     } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let _ = roots.add_parsable_certificates(crate::tls_roots::global_root_certs());
     }
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

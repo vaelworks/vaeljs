@@ -521,21 +521,33 @@ impl Write for HttpStream {
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let root_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring provider supports the safe default protocol versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    }))
+    // Keyed by the resolved store's identity (see fetch's shared config).
+    type TlsConfigCache = Mutex<Option<(usize, Arc<rustls::ClientConfig>)>>;
+    static CACHE: OnceLock<TlsConfigCache> = OnceLock::new();
+    let global = crate::tls_roots::global_roots();
+    let key = Arc::as_ptr(&global) as usize;
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, config)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Arc::clone(config);
+    }
+    let mut root_store = rustls::RootCertStore::empty();
+    let _ = root_store.add_parsable_certificates(global.certs().iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports the safe default protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(cfg);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, Arc::clone(&config)));
+    }
+    config
 }
 
 fn server_name(host: &str, signal: Signal) -> Result<ServerName<'static>, OtelError> {

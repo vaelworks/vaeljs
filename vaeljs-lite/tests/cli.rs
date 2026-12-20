@@ -81,6 +81,10 @@ fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
         "VAELJS_DENY_SYS",
         "VAELJS_PERMISSIONS",
         "VAELJS_POLICY",
+        "VAEL_EXTRA_CA_CERTS",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
     ] {
         command.env_remove(name);
     }
@@ -5722,5 +5726,479 @@ fn link_and_unlink_local_package_end_to_end() {
             .expect("spawn link help");
         assert!(help.status.success(), "{help_cmd}: {}", stderr(&help));
         assert!(stdout(&help).contains(help_cmd), "{}", stdout(&help));
+    }
+}
+
+/// `--env-file` / CA-store coverage: startup flag extraction, dotenv
+/// precedence, and live loopback TLS against a self-signed server whose
+/// certificate is trusted only through the extra-CA mechanisms.
+mod ca_envfile_startup {
+    use super::*;
+    use std::net::TcpListener;
+    use std::process::Output;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Minimal stand-in for the vjs suite's `Project` helper.
+    struct Project {
+        dir: tempfile::TempDir,
+    }
+
+    impl Project {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().expect("temp dir"),
+            }
+        }
+
+        fn path(&self, relative: &str) -> std::path::PathBuf {
+            self.dir.path().join(relative)
+        }
+
+        fn write(&self, relative: &str, source: &str) -> std::path::PathBuf {
+            let path = self.path(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(&path, source).expect("write source");
+            path
+        }
+    }
+
+    /// Builds a binary command with ambient CA/permission variables
+    /// removed and `envs` applied.
+    fn ca_test_command(envs: &[(&str, &str)]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
+        for name in [
+            "VAELJS_ALLOW_REMOTE",
+            "VAELJS_NODE_GLOBALS",
+            "VAELJS_ALLOW_ALL",
+            "VAELJS_DENY_ALL",
+            "VAELJS_ALLOW_FS",
+            "VAELJS_ALLOW_ENV",
+            "VAELJS_ALLOW_NET",
+            "VAELJS_ALLOW_RUN",
+            "VAELJS_ALLOW_FFI",
+            "VAELJS_ALLOW_NATIVE",
+            "VAELJS_ALLOW_SYS",
+            "VAELJS_DENY_FS",
+            "VAELJS_DENY_ENV",
+            "VAELJS_DENY_NET",
+            "VAELJS_DENY_RUN",
+            "VAELJS_DENY_FFI",
+            "VAELJS_DENY_NATIVE",
+            "VAELJS_DENY_SYS",
+            "VAELJS_PERMISSIONS",
+            "VAELJS_POLICY",
+            "VAEL_EXTRA_CA_CERTS",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ] {
+            command.env_remove(name);
+        }
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command
+    }
+
+    fn ca_test_run(envs: &[(&str, &str)], args: &[&str]) -> Output {
+        let mut command = ca_test_command(envs);
+        command
+            .args(args)
+            .output()
+            .expect("spawn CLI for CA/env-file test")
+    }
+
+    /// Loopback HTTPS server presenting one self-signed certificate for
+    /// 127.0.0.1. The same PEM is the trust anchor handed to the CLI via
+    /// `VAEL_EXTRA_CA_CERTS` / `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` /
+    /// `SSL_CERT_DIR` / `--env-file`.
+    struct CaTlsServer {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for CaTlsServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn start_ca_tls_server() -> (CaTlsServer, String) {
+        use std::io::{Read as _, Write as _};
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+            .expect("self-signed cert");
+        let cert_pem = certified.cert.pem();
+        let config = {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ServerConfig::builder_with_provider(provider)
+        }
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(
+                certified.cert.der().to_vec(),
+            )],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                certified.signing_key.serialize_der(),
+            )),
+        )
+        .expect("server config");
+        let config = Arc::new(config);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind TLS server");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(tcp) = stream else { continue };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                let Ok(connection) = rustls::ServerConnection::new(config.clone()) else {
+                    continue;
+                };
+                let mut tls = rustls::StreamOwned::new(connection, tcp);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 65_536 {
+                    match tls.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let header = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 9\r\nconnection: close\r\n\r\nhello-tls";
+                let _ = tls.write_all(header.as_bytes());
+                let _ = tls.flush();
+            }
+        });
+        (
+            CaTlsServer {
+                port,
+                stop,
+                handle: Some(handle),
+            },
+            cert_pem,
+        )
+    }
+
+    const SHOW_ENV_SCRIPT: &str = r#"
+import { get } from "vael:os/env";
+console.log([get("AAA"), get("BBB"), get("PROC"), get("INLINE_ONLY")].map((v) => v ?? "unset").join("|"));
+"#;
+
+    const FETCH_SCRIPT: &str = r#"
+try {
+  const response = await fetch(process.argv[2]);
+  console.log("FETCH_OK", await response.text());
+} catch {
+  console.log("FETCH_FAIL");
+}
+"#;
+
+    const HTTPS_SCRIPT: &str = r#"
+import https from "node:https";
+https.get(process.argv[2], (res) => {
+  let body = "";
+  res.on("data", (chunk) => { body += chunk; });
+  res.on("end", () => console.log("HTTPS_OK", body.trim()));
+}).on("error", () => console.log("HTTPS_FAIL"));
+"#;
+
+    #[test]
+    fn env_file_precedence_missing_and_invalid() {
+        let project = Project::new();
+        let script = project.write("show.mjs", SHOW_ENV_SCRIPT);
+        let one = project.write("one.env", "AAA=fromfile\nBBB=fileb\nPROC=fileval\n");
+        let two = project.write("two.env", "BBB=second\n");
+        let script = script.to_str().expect("utf8 script path");
+        let one = one.to_str().expect("utf8 env path");
+        let two = two.to_str().expect("utf8 env path");
+
+        // Existing process env wins over files; inline wins over both;
+        // the later file overrides the earlier for unset keys.
+        let output = ca_test_run(
+            &[("PROC", "processval")],
+            &[
+                "--env-file",
+                one,
+                &format!("--env-file={two}"),
+                "BBB=inlineval",
+                "INLINE_ONLY=x",
+                "--allow-all",
+                script,
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "fromfile|inlineval|processval|x\n");
+
+        // Missing required file fails loudly with exit 2.
+        let missing = project.path("absent.env");
+        let missing = missing.to_str().expect("utf8 missing path");
+        let output = ca_test_run(&[], &["--env-file", missing, "--allow-all", script]);
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(stderr(&output).contains("not found"), "{}", stderr(&output));
+
+        // Missing optional file is skipped silently.
+        let output = ca_test_run(
+            &[],
+            &["--env-file-if-exists", missing, "--allow-all", script],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "unset|unset|unset|unset\n");
+
+        // Invalid syntax still fails for the optional form.
+        let bad = project.write("bad.env", "A=\"unterminated\n");
+        let bad = bad.to_str().expect("utf8 bad path");
+        let output = ca_test_run(
+            &[],
+            &[
+                &format!("--env-file-if-exists={bad}"),
+                "--allow-all",
+                script,
+            ],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(
+            stderr(&output).contains("parse error"),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn env_file_rejects_privileged_keys() {
+        let project = Project::new();
+        let script = project.write("show.mjs", SHOW_ENV_SCRIPT);
+        let script = script.to_str().expect("utf8 script path");
+        for (name, line, key) in [
+            ("allow.env", "VAELJS_ALLOW_ALL=1\n", "VAELJS_ALLOW_ALL"),
+            ("home.env", "HOME=/evil\n", "HOME"),
+            (
+                "lower.env",
+                "vaeljs_permissions=all\n",
+                "vaeljs_permissions",
+            ),
+        ] {
+            let env_path = project.write(name, line);
+            let env_path = env_path.to_str().expect("utf8 env path");
+            let output = ca_test_run(&[], &["--env-file", env_path, "--allow-all", script]);
+            assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+            assert!(stderr(&output).contains(key), "{}", stderr(&output));
+            assert!(
+                stderr(&output).contains("not allowed in --env-file"),
+                "{}",
+                stderr(&output)
+            );
+            assert!(!stderr(&output).contains("/evil"), "{}", stderr(&output));
+        }
+        // CA-trust keys remain allowed from an env file.
+        let ca_env = project.write("caok.env", "VAEL_EXTRA_CA_CERTS=/nonexistent/ca.pem\n");
+        let ca_env = ca_env.to_str().expect("utf8 env path");
+        let output = ca_test_run(&[], &["--env-file", ca_env, "--allow-all", script]);
+        // Reaches CA resolution, which then fails on the missing CA file
+        // (proving the key itself was accepted from the env file).
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(
+            stderr(&output).contains("VAEL_EXTRA_CA_CERTS"),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn tls_extra_ca_env_vars_enable_fetch_and_https() {
+        let (server, cert_pem) = start_ca_tls_server();
+        let project = Project::new();
+        let ca_path = project.path("ca.pem");
+        fs::write(&ca_path, &cert_pem).expect("write CA pem");
+        let ca = ca_path.to_str().expect("utf8 ca path");
+        let url = format!("https://127.0.0.1:{}/body.txt", server.port);
+        let fetch_script = project.write("fetch.mjs", FETCH_SCRIPT);
+        let fetch_script = fetch_script.to_str().expect("utf8 fetch path");
+        let https_script = project.write("https.mjs", HTTPS_SCRIPT);
+        let https_script = https_script.to_str().expect("utf8 https path");
+        let base: &[&str] = &["--node-globals", "--allow-all"];
+
+        let with_base = |script: &str| -> Vec<String> {
+            base.iter()
+                .map(|s| s.to_string())
+                .chain([script.to_string(), url.clone()])
+                .collect()
+        };
+        let run_refs = |envs: &[(&str, &str)], args: &[String]| {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            ca_test_run(envs, &refs)
+        };
+
+        // No extra CA anywhere: both transports fail the handshake.
+        let output = run_refs(&[], &with_base(fetch_script));
+        assert!(
+            stdout(&output).contains("FETCH_FAIL"),
+            "{}",
+            stdout(&output)
+        );
+        let output = run_refs(&[], &with_base(https_script));
+        assert!(
+            stdout(&output).contains("HTTPS_FAIL"),
+            "{}",
+            stdout(&output)
+        );
+
+        for var in [
+            "VAEL_EXTRA_CA_CERTS",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+        ] {
+            let output = run_refs(&[(var, ca)], &with_base(fetch_script));
+            assert!(
+                stdout(&output).contains("FETCH_OK hello-tls"),
+                "{var}: {} {}",
+                stdout(&output),
+                stderr(&output)
+            );
+        }
+        let output = run_refs(&[("VAEL_EXTRA_CA_CERTS", ca)], &with_base(https_script));
+        assert!(
+            stdout(&output).contains("HTTPS_OK hello-tls"),
+            "{}",
+            stdout(&output)
+        );
+        let output = run_refs(&[("NODE_EXTRA_CA_CERTS", ca)], &with_base(https_script));
+        assert!(
+            stdout(&output).contains("HTTPS_OK hello-tls"),
+            "{}",
+            stdout(&output)
+        );
+    }
+
+    #[test]
+    fn tls_ca_store_modes() {
+        let (server, cert_pem) = start_ca_tls_server();
+        let project = Project::new();
+        let ca_path = project.path("ca.pem");
+        fs::write(&ca_path, &cert_pem).expect("write CA pem");
+        let ca = ca_path.to_str().expect("utf8 ca path");
+        let certs_dir = project.path("certsdir");
+        fs::create_dir_all(&certs_dir).expect("certs dir");
+        fs::write(certs_dir.join("ca.pem"), &cert_pem).expect("write dir CA pem");
+        let certs_dir = certs_dir.to_str().expect("utf8 certs dir");
+        let url = format!("https://127.0.0.1:{}/body.txt", server.port);
+        let fetch_script = project.write("fetch.mjs", FETCH_SCRIPT);
+        let fetch_script = fetch_script.to_str().expect("utf8 fetch path");
+
+        let run_fetch = |envs: &[(&str, &str)], mode_flags: &[&str]| -> Output {
+            let mut args: Vec<&str> = mode_flags.to_vec();
+            args.extend(["--node-globals", "--allow-all", fetch_script, &url]);
+            ca_test_run(envs, &args)
+        };
+
+        // Bundled (default) and system bases still append extra anchors.
+        // System mode fails loudly on macOS/Windows (native store not wired).
+        let mut base_flags = vec!["--use-bundled-ca"];
+        #[cfg(not(any(target_os = "macos", windows)))]
+        base_flags.push("--use-system-ca");
+        for flag in base_flags {
+            let output = run_fetch(&[("VAEL_EXTRA_CA_CERTS", ca)], &[flag]);
+            assert!(
+                stdout(&output).contains("FETCH_OK hello-tls"),
+                "{flag}: {} {}",
+                stdout(&output),
+                stderr(&output)
+            );
+        }
+        // OpenSSL mode: SSL_CERT_FILE is the primary store.
+        let output = run_fetch(&[("SSL_CERT_FILE", ca)], &["--use-openssl-ca"]);
+        assert!(
+            stdout(&output).contains("FETCH_OK hello-tls"),
+            "{}",
+            stdout(&output)
+        );
+        // OpenSSL mode: SSL_CERT_DIR regular files are loaded.
+        let output = run_fetch(&[("SSL_CERT_DIR", certs_dir)], &["--use-openssl-ca"]);
+        assert!(
+            stdout(&output).contains("FETCH_OK hello-tls"),
+            "{}",
+            stdout(&output)
+        );
+        // OpenSSL mode with an unreadable SSL_CERT_FILE fails startup.
+        let output = run_fetch(
+            &[("SSL_CERT_FILE", "/nonexistent/vael-ca-test.pem")],
+            &["--use-openssl-ca"],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+        // Last mode flag wins: bundled re-selected, SSL_CERT_FILE appends.
+        let output = run_fetch(
+            &[("SSL_CERT_FILE", ca)],
+            &["--use-openssl-ca", "--use-bundled-ca"],
+        );
+        assert!(
+            stdout(&output).contains("FETCH_OK hello-tls"),
+            "{}",
+            stdout(&output)
+        );
+        // A bogus explicit extra CA fails startup in bundled mode too.
+        let output = run_fetch(
+            &[("VAEL_EXTRA_CA_CERTS", "/nonexistent/vael-ca-test.pem")],
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    }
+
+    #[test]
+    fn env_file_and_inline_env_supply_extra_ca() {
+        let (server, cert_pem) = start_ca_tls_server();
+        let project = Project::new();
+        let ca_path = project.path("ca.pem");
+        fs::write(&ca_path, &cert_pem).expect("write CA pem");
+        let ca = ca_path.to_str().expect("utf8 ca path");
+        let env_path = project.write("ca.env", &format!("VAEL_EXTRA_CA_CERTS={ca}\n"));
+        let env_file = env_path.to_str().expect("utf8 env path");
+        let url = format!("https://127.0.0.1:{}/body.txt", server.port);
+        let fetch_script = project.write("fetch.mjs", FETCH_SCRIPT);
+        let fetch_script = fetch_script.to_str().expect("utf8 fetch path");
+
+        // Via --env-file (applied before CA resolution).
+        let output = ca_test_run(
+            &[],
+            &[
+                "--env-file",
+                env_file,
+                "--node-globals",
+                "--allow-all",
+                fetch_script,
+                &url,
+            ],
+        );
+        assert!(
+            stdout(&output).contains("FETCH_OK hello-tls"),
+            "{} {}",
+            stdout(&output),
+            stderr(&output)
+        );
+
+        // Via an inline KEY=VALUE assignment.
+        let inline = format!("VAEL_EXTRA_CA_CERTS={ca}");
+        let output = ca_test_run(
+            &[],
+            &[&inline, "--node-globals", "--allow-all", fetch_script, &url],
+        );
+        assert!(
+            stdout(&output).contains("FETCH_OK hello-tls"),
+            "{} {}",
+            stdout(&output),
+            stderr(&output)
+        );
     }
 }

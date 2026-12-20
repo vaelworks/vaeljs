@@ -3175,7 +3175,7 @@ fn build_tls_client_config_with_outcome(
                 .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid CA cert"))?;
         }
     } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let _ = roots.add_parsable_certificates(vaeljs_std::tls_roots::global_root_certs());
     }
     let native_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
@@ -3902,7 +3902,8 @@ fn build_tls_server_config_inner(
             // `authorized` is re-derived at completion from the inner
             // verifier retained in `server_auth` (C1).
             let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let _ =
+                root_store.add_parsable_certificates(vaeljs_std::tls_roots::global_root_certs());
             let inner_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(root_store),
                 Arc::clone(&provider),

@@ -731,13 +731,9 @@ impl<'a> Material<'a> {
                 roots.add(cert).map_err(|_| BAD_CERT.throw(&opts.0))?;
             }
         } else {
-            self.charge(
-                &opts.0,
-                webpki_roots::TLS_SERVER_ROOTS.len()
-                    * std::mem::size_of_val(&webpki_roots::TLS_SERVER_ROOTS[0]),
-                false,
-            )?;
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let global = vaeljs_std::tls_roots::global_root_certs();
+            self.charge(&opts.0, global.iter().map(|cert| cert.len()).sum(), false)?;
+            let _ = roots.add_parsable_certificates(global);
         }
         Ok(roots)
     }
@@ -965,13 +961,9 @@ impl Client {
                     }
                 }
                 None => {
-                    material.charge(
-                        ctx,
-                        webpki_roots::TLS_SERVER_ROOTS.len()
-                            * std::mem::size_of_val(&webpki_roots::TLS_SERVER_ROOTS[0]),
-                        false,
-                    )?;
-                    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                    let global = vaeljs_std::tls_roots::global_root_certs();
+                    material.charge(ctx, global.iter().map(|cert| cert.len()).sum(), false)?;
+                    let _ = store.add_parsable_certificates(global);
                 }
             }
             Arc::new(store)
@@ -1070,7 +1062,7 @@ impl Server {
                 // NTLS-02: no client CA configured — accept any presented
                 // certificate for the handshake; re-verify at completion.
                 let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let _ = roots.add_parsable_certificates(vaeljs_std::tls_roots::global_root_certs());
                 let inner = rustls::server::WebPkiClientVerifier::builder_with_provider(
                     Arc::new(roots),
                     provider.clone(),

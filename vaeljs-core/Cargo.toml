@@ -144,6 +144,7 @@ vael-otel = ["vael-log", "vael-trace", "vael-metrics", "vaeljs-builtins/vael-ote
 # `RuntimeOptions::with_node_compat(false)`.
 node-compat = [
     "dep:vaeljs-node-core",
+    "vaeljs-std/tls-roots",
     "dep:serde",
     "dep:serde_json",
     "dep:rustls",

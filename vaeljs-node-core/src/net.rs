@@ -31,9 +31,13 @@ pub fn certificate_der_to_pem(der: &[u8]) -> String {
     pem
 }
 
-/// Returns the real Mozilla WebPKI root certificates as PEM blocks.
+/// Returns the process-wide TLS root certificates as PEM blocks: the
+/// bundled Mozilla store by default, or the resolved
+/// `--use-system-ca` / `--use-openssl-ca` / extra-CA store when the CLI
+/// (or lazily, the environment) resolved one.
 pub fn tls_root_certificates_pem() -> Vec<String> {
-    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+    vaeljs_std::tls_roots::global_roots()
+        .certs()
         .iter()
         .map(|cert| certificate_der_to_pem(cert.as_ref()))
         .collect()

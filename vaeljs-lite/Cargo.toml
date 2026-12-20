@@ -152,7 +152,7 @@ vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
 # Process-environment writes for inline `KEY=VALUE` arguments, via the
 # validated host boundary in `vaeljs-std::env::process` (neotales-env 0.1
 # removed its process writers). No Tokio.
-vaeljs-std = { workspace = true, features = ["env", "repl"] }
+vaeljs-std = { workspace = true, features = ["env", "repl", "env-file", "tls-roots"] }
 # Task commands. Not used by the manifest crate or the embeddable runtime.
 # `exec` and `args` are direct so the workspace 0.1.x requirements
 # constrain the published requirements of `neotales-exec-script`.
