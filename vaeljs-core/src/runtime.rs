@@ -182,6 +182,19 @@ fn console_shim() -> &'static str {
 #[cfg(vaeljs_startup_snapshot)]
 static STARTUP_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/startup-snapshot.bin"));
 
+/// V8 initializes its read-only heap process-globally from the first
+/// isolate's snapshot blob. Restoring the Vael startup snapshot after an
+/// isolate was already created from deno_core's embedded snapshot reads
+/// ref indices past the embedded table and aborts in the deserializer
+/// (`vector[] index out of bounds`). Once any runtime in this process
+/// uses the embedded snapshot, every later runtime must too (the reverse
+/// order is safe). Creation is serialized through
+/// `STARTUP_SNAPSHOT_CREATION_LOCK` so the first blob wins race-free.
+#[cfg(vaeljs_startup_snapshot)]
+static EMBEDDED_SNAPSHOT_CLAIMED: AtomicBool = AtomicBool::new(false);
+#[cfg(vaeljs_startup_snapshot)]
+static STARTUP_SNAPSHOT_CREATION_LOCK: Mutex<()> = Mutex::new(());
+
 /// Console-shim variant for snapshot runtimes: identical host construction
 /// to [`console_shim`], but the installer function comes from the startup
 /// snapshot instead of embedded source. The baked global is deleted by
@@ -3558,14 +3571,24 @@ impl Runtime {
         // extension. Any other runtime shape falls back to source
         // evaluation. Permissions and every other runtime option are
         // applied after snapshot restore, never baked in.
+        // `snapshot_creation_guard` serializes the blob decision with the
+        // `JsRuntime::try_new` below (released right after it): V8's
+        // first-blob-wins snapshot init must not race two different blobs
+        // (see `EMBEDDED_SNAPSHOT_CLAIMED`).
+        #[cfg(vaeljs_startup_snapshot)]
+        let snapshot_creation_guard = STARTUP_SNAPSHOT_CREATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         #[cfg(vaeljs_startup_snapshot)]
         let startup_snapshot: Option<&'static [u8]> = if node_compat
             && host_config.memory_limit.is_none()
             && !cfg!(feature = "test-support")
             && !cfg!(feature = "native-addons")
+            && !EMBEDDED_SNAPSHOT_CLAIMED.load(Ordering::SeqCst)
         {
             Some(STARTUP_SNAPSHOT)
         } else {
+            EMBEDDED_SNAPSHOT_CLAIMED.store(true, Ordering::SeqCst);
             None
         };
         #[cfg(not(vaeljs_startup_snapshot))]
@@ -3613,6 +3636,8 @@ impl Runtime {
                 result.map_err(Error::Core)
             }
         };
+        #[cfg(vaeljs_startup_snapshot)]
+        drop(snapshot_creation_guard);
         let js = match js_result {
             Ok(js) => js,
             Err(error) => {

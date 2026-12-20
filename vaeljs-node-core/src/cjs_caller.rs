@@ -26,8 +26,11 @@ pub fn public_caller(name: Option<String>) -> String {
 /// Returns whether `name` is a VaelJS bootstrap frame that may be skipped.
 ///
 /// Only `<vaeljs:*>` (including `<vaeljs:node>` and `<vaeljs:npm-cjs>`),
-/// `vael-npm-cjs:*`, and `node:` builtin wrappers. Eval, `<input>`, and empty
-/// names are not internal: skipping them would treat the caller of `eval` /
+/// `vael-npm-cjs:*`, `vaeljs-precompiled/*` (the module names Lite's
+/// build-time QuickJS bytecode declares for its factory/lazy-group
+/// bundles; `strip_debug: false` keeps those names on frames), and
+/// `node:` builtin wrappers. Eval, `<input>`, and empty names are not
+/// internal: skipping them would treat the caller of `eval` /
 /// `new Function` as the owner.
 #[must_use]
 pub fn is_internal_frame(name: &str) -> bool {
@@ -39,6 +42,9 @@ pub fn is_internal_frame(name: &str) -> bool {
         return true;
     }
     if name == "vael-npm-cjs:runtime" || name.starts_with("vael-npm-cjs:") {
+        return true;
+    }
+    if name.starts_with("vaeljs-precompiled/") {
         return true;
     }
     name.starts_with("node:")
@@ -199,6 +205,22 @@ mod tests {
         assert!(is_internal_caller_frame("eval_script"));
         assert!(is_internal_caller_frame("vael-npm-cjs:runtime"));
         assert!(is_internal_caller_frame("node:module"));
+        // Lite precompiled-bytecode frames (build.rs declares each bundle
+        // as `vaeljs-precompiled/<name>.js`): skipped like `<vaeljs:*>`,
+        // so the real user caller behind `createRequireFn` is found.
+        assert!(is_internal_caller_frame(
+            "vaeljs-precompiled/lazy_module.js"
+        ));
+        let precompiled = "\
+    at makeError (eval_script:380:37)\n\
+    at gateOrThrow (eval_script:1163:17)\n\
+    at createRequireForParent (eval_script:1193:34)\n\
+    at createRequireFn (vaeljs-precompiled/lazy_module.js:180:38)\n\
+    at <anonymous> (file:///tmp/project/main.mjs:6:34)\n";
+        assert_eq!(
+            first_external_caller(precompiled).as_deref(),
+            Some("file:///tmp/project/main.mjs")
+        );
         assert!(is_internal_frame("<vaeljs:npm-cjs>"));
         assert!(!is_internal_caller_frame(
             "npm://registry.npmjs.org/pkg-a/1.0.0/0/index.mjs"

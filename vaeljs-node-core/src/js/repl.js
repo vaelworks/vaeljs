@@ -1002,6 +1002,7 @@
                 const line = lines[index];
                 if (stringIndexOf(line, "(<anonymous>:") !== -1
                     || stringIndexOf(line, "(<vaeljs:") !== -1
+                    || stringIndexOf(line, "(vaeljs-precompiled/") !== -1
                     || stringIndexOf(line, "(eval_script:") !== -1
                     || stringIndexOf(line, "eval_script:") !== -1
                     || stringIndexOf(line, "(vael-vm:") !== -1

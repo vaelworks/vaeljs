@@ -1946,7 +1946,12 @@ fn is_bare_node_candidate(specifier: &str) -> bool {
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 fn is_untrusted_eval_referrer(referrer: &str) -> bool {
-    matches!(referrer, "" | "<input>" | "eval_script") || referrer.starts_with("<vaeljs:")
+    // `vaeljs-precompiled/*` is the module name Lite's build-time bytecode
+    // declares for factory bundles; like `<vaeljs:*>` source-evaluated
+    // bootstrap, it carries no trustworthy referrer identity.
+    matches!(referrer, "" | "<input>" | "eval_script")
+        || referrer.starts_with("<vaeljs:")
+        || referrer.starts_with("vaeljs-precompiled/")
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

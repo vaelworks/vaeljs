@@ -5734,10 +5734,14 @@ fn link_and_unlink_local_package_end_to_end() {
 /// certificate is trusted only through the extra-CA mechanisms.
 mod ca_envfile_startup {
     use super::*;
+    #[cfg(feature = "node-compat")]
     use std::net::TcpListener;
     use std::process::Output;
+    #[cfg(feature = "node-compat")]
     use std::sync::Arc;
+    #[cfg(feature = "node-compat")]
     use std::thread;
+    #[cfg(feature = "node-compat")]
     use std::time::Duration;
 
     /// Minimal stand-in for the vjs suite's `Project` helper.
@@ -5816,12 +5820,14 @@ mod ca_envfile_startup {
     /// 127.0.0.1. The same PEM is the trust anchor handed to the CLI via
     /// `VAEL_EXTRA_CA_CERTS` / `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` /
     /// `SSL_CERT_DIR` / `--env-file`.
+    #[cfg(feature = "node-compat")]
     struct CaTlsServer {
         port: u16,
         stop: Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
+    #[cfg(feature = "node-compat")]
     impl Drop for CaTlsServer {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5832,6 +5838,7 @@ mod ca_envfile_startup {
         }
     }
 
+    #[cfg(feature = "node-compat")]
     fn start_ca_tls_server() -> (CaTlsServer, String) {
         use std::io::{Read as _, Write as _};
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
@@ -5898,6 +5905,7 @@ import { get } from "vael:os/env";
 console.log([get("AAA"), get("BBB"), get("PROC"), get("INLINE_ONLY")].map((v) => v ?? "unset").join("|"));
 "#;
 
+    #[cfg(feature = "node-compat")]
     const FETCH_SCRIPT: &str = r#"
 try {
   const response = await fetch(process.argv[2]);
@@ -5907,6 +5915,7 @@ try {
 }
 "#;
 
+    #[cfg(feature = "node-compat")]
     const HTTPS_SCRIPT: &str = r#"
 import https from "node:https";
 https.get(process.argv[2], (res) => {
@@ -5916,6 +5925,10 @@ https.get(process.argv[2], (res) => {
 }).on("error", () => console.log("HTTPS_FAIL"));
 "#;
 
+    // The script imports `vael:os/env`, which a `--no-default-features`
+    // build without `vael-env` cannot resolve (same gating as the
+    // `vael:os/env` eval example in `expected_help` above).
+    #[cfg(feature = "vael-env")]
     #[test]
     fn env_file_precedence_missing_and_invalid() {
         let project = Project::new();
@@ -6017,6 +6030,9 @@ https.get(process.argv[2], (res) => {
         );
     }
 
+    // `--node-globals` and `node:https` need a `node-compat` build; a
+    // `--no-default-features` build rejects `--node-globals` at startup.
+    #[cfg(feature = "node-compat")]
     #[test]
     fn tls_extra_ca_env_vars_enable_fetch_and_https() {
         let (server, cert_pem) = start_ca_tls_server();
@@ -6083,6 +6099,7 @@ https.get(process.argv[2], (res) => {
         );
     }
 
+    #[cfg(feature = "node-compat")]
     #[test]
     fn tls_ca_store_modes() {
         let (server, cert_pem) = start_ca_tls_server();
@@ -6156,6 +6173,7 @@ https.get(process.argv[2], (res) => {
         assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
     }
 
+    #[cfg(feature = "node-compat")]
     #[test]
     fn env_file_and_inline_env_supply_extra_ca() {
         let (server, cert_pem) = start_ca_tls_server();
