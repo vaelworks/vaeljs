@@ -501,9 +501,9 @@ jobs:
             exit 1
           fi
           mbx build --locked -p vaeljs --bin vjs
-          ./target/debug/vjs test "${shared_tests[@]}"
-          VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs
-          ./target/debug/vjs test examples/webapp/app.test.ts
+          ./target/debug/vjs --allow-all test "${shared_tests[@]}"
+          VJS_BIN=./target/debug/vjs ./target/debug/vjs --allow-all tests/node_compat/run.mjs
+          ./target/debug/vjs --allow-all test examples/webapp/app.test.ts
 
   test-v8-features:
     name: Test V8 Runtime (features + N-API)
@@ -1226,9 +1226,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
-          ./target/debug/vjs-lite test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs-lite eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 4 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
-          VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs
+          ./target/debug/vjs-lite --allow-all test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 4 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite --allow-all tests/node_compat/run.mjs
 
   test-lite-tokio-db:
     name: Test Lite Tokio and DB
@@ -2542,8 +2542,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p vaeljs --bin vjs
-          ./target/debug/vjs test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs --allow-all test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
 
   test-win-lite-shared:
     name: Windows Lite Tests (shared + neutral)
@@ -2756,8 +2756,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
-          ./target/debug/vjs-lite test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs-lite eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs-lite --allow-all test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
 
   test-macos-v8-default:
     name: macOS V8 Tests (default)
@@ -2931,8 +2931,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p vaeljs --bin vjs
-          ./target/debug/vjs test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs --allow-all test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
 
   test-macos-lite-core:
     name: macOS Lite Tests (Lite + FFI)
@@ -3076,8 +3076,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
-          ./target/debug/vjs-lite test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs-lite eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs-lite --allow-all test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
 
   ci-summary:
     name: CI Gate

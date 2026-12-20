@@ -123,6 +123,7 @@ fn config_rewritten_input(state: &OpState, input: &str) -> CheckedConfigInput {
         .get_mut("sources")
         .and_then(|v| v.as_array_mut())
         .ok_or_else(config_invalid_envelope)?;
+    #[allow(unused_mut)]
     let mut checked_files: std::collections::BTreeMap<String, Vec<u8>> =
         std::collections::BTreeMap::new();
     let mut checked_paths: Vec<String> = Vec::new();
@@ -205,6 +206,7 @@ fn config_rewritten_input(state: &OpState, input: &str) -> CheckedConfigInput {
                     // envelope.
                     Err(err) => return Err(config_read_error_envelope(&err)),
                 }
+                obj.insert(key.to_owned(), serde_json::Value::String(resolved_text));
             }
             #[cfg(not(unix))]
             {
@@ -214,7 +216,6 @@ fn config_rewritten_input(state: &OpState, input: &str) -> CheckedConfigInput {
                 let _ = (&resolved_text, cap, optional, &checked_files);
                 return Err(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
             }
-            obj.insert(key.to_owned(), serde_json::Value::String(resolved_text));
         }
     }
     let files = if has_file_source {
@@ -259,6 +260,7 @@ fn config_invalid_envelope() -> String {
 /// symlink/policy refusals stay permission denials, over-cap reads
 /// are parse-family errors, and missing/other I/O failures mirror
 /// the loader's unavailable-source mapping (Rev #6).
+#[cfg(unix)]
 fn config_read_error_envelope(err: &vaeljs_std::fs::FsError) -> String {
     use vaeljs_std::fs::FsErrorCode;
     match err.code() {

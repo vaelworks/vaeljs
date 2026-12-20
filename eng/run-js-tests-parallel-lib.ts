@@ -9,7 +9,7 @@
 // Partitions all discovered test files into N bins with greedy
 // Longest-Processing-Time-First (LPT) scheduling (heaviest file first, each
 // file assigned to the currently lightest bin), runs one
-// `<binary> test <files...>` process per bin concurrently with an isolated
+// `<binary> --allow-all test <files...>` process per bin concurrently with an isolated
 // TEMP/TMP/TMPDIR per worker, buffers each worker's output, then prints it
 // with per-worker elapsed time. Exits non-zero if any worker fails or times
 // out.
@@ -27,7 +27,7 @@
 // --extra, so a broken `*.test.js` or `*.test.ts` glob fails immediately
 // instead of silently dropping that half of the suite.
 //
-// Worker execution uses `vael:exec` `exec(binary, ["test", ...files],
+// Worker execution uses `vael:exec` `exec(binary, ["--allow-all", "test", ...files],
 // { env, timeoutMs })`. neotales-exec puts each worker in its own process
 // group / Windows Job Object and kills the whole tree on timeout, so a
 // descendant still holding stdout open can never hang the runner's pipes.
@@ -361,7 +361,7 @@ export function printPlan(
 }
 
 /**
- * Run all bins concurrently, one `exec(binary, ["test", ...files], ...)`
+ * Run all bins concurrently, one `exec(binary, ["--allow-all", "test", ...files], ...)`
  * per bin. `vael:exec` kills the whole process tree on timeout (process
  * group / Windows Job Object), so pipes never hang on a descendant.
  * Per-worker temp dirs are created here and removed in `finally`.
@@ -388,7 +388,7 @@ export async function runWorkers(
           };
         }
         try {
-          const out = await exec(binary, ["test", ...files], {
+          const out = await exec(binary, ["--allow-all", "test", ...files], {
             env: { TEMP: temp, TMP: temp, TMPDIR: temp },
             timeoutMs,
             maxOutputBytes: 64 * 1024 * 1024,

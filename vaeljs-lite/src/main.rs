@@ -3419,11 +3419,12 @@ mod tests {
     #[test]
     fn help_is_short_and_names_eval_env_and_docs() {
         let text = super::help("vjs-lite");
-        assert!(text.lines().count() < 46, "{}", text.lines().count());
+        assert!(text.lines().count() < 50, "{}", text.lines().count());
         for expected in [
             "-e, --eval <code>",
             "KEY=VALUE",
             "https://vaeljs.com/cli/commands/",
+            "--allow-all/--deny-all",
             "vjs-lite ./app.vts",
             "tasks [name] [args...]",
         ] {
@@ -3432,7 +3433,7 @@ mod tests {
         #[cfg(feature = "vael-env")]
         assert!(
             text.contains(
-                "vjs-lite MY_VAR=test -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\""
+                "vjs-lite MY_VAR=test --allow-all -e \"import { get } from 'vael:os/env'; console.log(get('MY_VAR'));\""
             ),
             "{text}"
         );

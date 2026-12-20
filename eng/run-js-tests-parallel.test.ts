@@ -512,7 +512,7 @@ test("main: one empty glob among several is exit 2 even with --extra present", a
 async function runEntrypoint(args: string[]): Promise<{ code: number | null; output: string }> {
   const entrypoint = join(process.cwd(), "eng", "run-js-tests-parallel.ts");
   try {
-    const out = await exec(ENGINE, [entrypoint, ...args], { timeoutMs: 60000 });
+    const out = await exec(ENGINE, ["--allow-all", entrypoint, ...args], { timeoutMs: 60000 });
     return { code: out.code, output: out.text() + out.errorText() };
   } catch (err) {
     const rec = err as {

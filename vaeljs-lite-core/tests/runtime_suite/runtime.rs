@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use vaeljs_lite_core::{Error, Runtime};
+use vaeljs_lite_core::{Error, Runtime, RuntimeOptions};
 
 fn write(dir: &tempfile::TempDir, name: &str, source: &str) -> std::path::PathBuf {
     let path = dir.path().join(name);

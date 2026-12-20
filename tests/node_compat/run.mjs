@@ -290,7 +290,7 @@ function runSingleTest(binPath, testKey, entry) {
     let result;
     try {
         mkdirSync(cwd, { recursive: true });
-        const args = [...(entry.flags ?? []), ...(entry.mode === "vael-test" ? ["test", absTestPath] : [absTestPath])];
+        const args = ["--allow-all", ...(entry.flags ?? []), ...(entry.mode === "vael-test" ? ["test", absTestPath] : [absTestPath])];
         let out;
         try {
             out = execSync([binPath, ...args], {

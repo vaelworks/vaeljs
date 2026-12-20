@@ -22,7 +22,7 @@ fn runs_compiled_addons() {
     fixture::fixtures(dir.path());
     let output = Command::new(VJS)
         .current_dir(dir.path())
-        .args(["--allow-native", "exercise.mjs"])
+        .args(["--allow-all", "--allow-native", "exercise.mjs"])
         .output()
         .unwrap();
     assert!(
@@ -101,6 +101,7 @@ fn final_component_symlink_is_rejected() {
     let output = Command::new(VJS)
         .current_dir(dir.path())
         .args([
+            "--allow-all",
             "--allow-native",
             "-e",
             "import p from 'node:process'; try { p.dlopen({ exports: {} }, './link.node') } catch (e) { console.log(e.code) }",
@@ -145,7 +146,7 @@ fn vm_frames_cannot_dlopen_even_when_allowed() {
     );
     let output = Command::new(VJS)
         .current_dir(dir.path())
-        .args(["--allow-native", "-e", &code])
+        .args(["--allow-all", "--allow-native", "-e", &code])
         .output()
         .unwrap();
     assert_eq!(
@@ -191,7 +192,7 @@ fn deferred_dlopen_from_vm_is_denied() {
     );
     let output = Command::new(VJS)
         .current_dir(dir.path())
-        .args(["--allow-native", "-e", &code])
+        .args(["--allow-all", "--allow-native", "-e", &code])
         .output()
         .unwrap();
     assert_eq!(
@@ -339,6 +340,7 @@ mod npm_deferred {
         let output = Command::new(VJS)
             .current_dir(project.path())
             .args([
+                "--allow-all",
                 "--allow-native",
                 "--frozen-lockfile",
                 "--offline",
@@ -381,6 +383,7 @@ fn denied_before_dlopen_and_invalid_modules_get_specific_errors() {
     };
     run(
         &[
+            "--allow-all",
             "-e",
             "import p from 'node:process'; try { p.dlopen({ exports: {} }, './not-present.node') } catch (e) { console.log(e.code) }",
         ],
@@ -388,6 +391,7 @@ fn denied_before_dlopen_and_invalid_modules_get_specific_errors() {
     );
     run(
         &[
+            "--allow-all",
             "--allow-native",
             "-e",
             "import p from 'node:process'; try { p.dlopen({ exports: {} }, './invalid.node') } catch (e) { console.log(e.code) }",
@@ -396,6 +400,7 @@ fn denied_before_dlopen_and_invalid_modules_get_specific_errors() {
     );
     run(
         &[
+            "--allow-all",
             "--allow-native",
             "-e",
             "import p from 'node:process'; try { p.dlopen({ exports: {} }, './too_new.node') } catch (e) { console.log(e.code) }",
@@ -404,6 +409,7 @@ fn denied_before_dlopen_and_invalid_modules_get_specific_errors() {
     );
     run(
         &[
+            "--allow-all",
             "--allow-native",
             "-e",
             "import p from 'node:process'; try { p.dlopen({ exports: {} }, './throws.node') } catch (e) { console.log(e.code) }",

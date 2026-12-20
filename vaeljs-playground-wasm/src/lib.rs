@@ -216,7 +216,7 @@ fn snapshot_utf8_files(runtime: &Runtime) -> (BTreeMap<String, String>, Vec<Stri
 #[wasm_bindgen]
 pub fn playground_info() -> String {
     let stdout = Arc::new(Mutex::new(CappedBuffer::new(MAX_STREAM_BYTES)));
-    let opts = RuntimeOptions::new()
+    let opts = RuntimeOptions::allow_all()
         .with_virtual_fs(BTreeMap::new())
         .with_stdout(Arc::clone(&stdout));
     let modules: Vec<String> = match Runtime::with_options(opts) {
@@ -294,7 +294,7 @@ pub fn run_playground(request_json: &str) -> String {
     let stdout_buf = Arc::new(Mutex::new(CappedBuffer::new(MAX_STREAM_BYTES)));
     let stderr_buf = Arc::new(Mutex::new(CappedBuffer::new(MAX_STREAM_BYTES)));
 
-    let options = RuntimeOptions::new()
+    let options = RuntimeOptions::allow_all()
         .with_stdout(Arc::clone(&stdout_buf))
         .with_stderr(Arc::clone(&stderr_buf))
         .with_force_tty(req.color)

@@ -5269,7 +5269,6 @@ dependencies = [
  "tokio-rustls",
  "url",
  "vaeljs-builtins",
- "vaeljs-core",
  "vaeljs-dbapi",
  "vaeljs-dts",
  "vaeljs-ffi",

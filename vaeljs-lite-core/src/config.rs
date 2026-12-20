@@ -180,6 +180,7 @@ fn config_rewritten_input(
         .ok_or_else(config_invalid_envelope)?;
     let mut has_file_path = false;
     let mut checked_paths: Vec<String> = Vec::new();
+    #[allow(unused_mut)]
     let mut checked_files: std::collections::BTreeMap<String, Vec<u8>> =
         std::collections::BTreeMap::new();
     for source in sources.iter_mut() {
@@ -258,13 +259,13 @@ fn config_rewritten_input(
                     // their own codes (Rev #6).
                     Err(err) => return Err(config_read_error_envelope(&err)),
                 }
+                obj.insert(key.to_owned(), serde_json::Value::String(resolved_text));
             }
             #[cfg(not(unix))]
             {
                 let _ = (&resolved_text, cap, optional, &checked_files);
                 return Err(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
             }
-            obj.insert(key.to_owned(), serde_json::Value::String(resolved_text));
         }
     }
     if virtual_files && has_file_path {
@@ -293,6 +294,7 @@ fn config_invalid_envelope() -> String {
 }
 
 /// Maps a checked-read failure to its loader-family envelope (Rev #6).
+#[cfg(unix)]
 fn config_read_error_envelope(err: &vaeljs_std::fs::FsError) -> String {
     use vaeljs_std::fs::FsErrorCode;
     match err.code() {

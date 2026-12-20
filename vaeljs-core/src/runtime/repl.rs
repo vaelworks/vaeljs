@@ -1260,7 +1260,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(base.join("data.json"), "{\"v\":7}\n").unwrap();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(crate::RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
 
         assert_eq!(
             value_text(

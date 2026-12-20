@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vaeljs_lite_core::permissions::{
-    PermissionDetail, PermissionEngine, PermissionPolicy, parse_cli_permission_flag,
+    PermissionEngine, PermissionPolicy, parse_cli_permission_flag,
 };
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
@@ -317,7 +317,9 @@ fn static_deny_and_rust_hook_veto_win_over_js_allow() {
         .with_revocation(true)
         .with_hook(
             |event: &vaeljs_lite_core::permissions::PermissionEvent| match &event.detail {
-                PermissionDetail::Env { key, .. } if key == "VAEL_POLVM_RUSTVETO" => {
+                vaeljs_lite_core::permissions::PermissionDetail::Env { key, .. }
+                    if key == "VAEL_POLVM_RUSTVETO" =>
+                {
                     vaeljs_lite_core::permissions::PermissionDecision::Deny { reason: None }
                 }
                 _ => vaeljs_lite_core::permissions::PermissionDecision::Allow,

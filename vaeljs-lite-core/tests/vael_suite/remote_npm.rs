@@ -5,7 +5,7 @@
 #[cfg(not(feature = "remote"))]
 #[test]
 fn remote_and_npm_are_disabled_when_features_are_off() {
-    use vaeljs_lite_core::Runtime;
+    use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
     for spec in [
         "https://example.test/mod.js",

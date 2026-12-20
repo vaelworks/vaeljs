@@ -5,7 +5,6 @@
 use std::sync::{Arc, Mutex};
 
 use vaeljs_lite_core::Runtime;
-#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 use vaeljs_lite_core::RuntimeOptions;
 
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]

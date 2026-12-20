@@ -2652,6 +2652,7 @@ impl SharedEnvStore {
         feature = "vael-metrics",
         feature = "vael-trace"
     ))]
+    #[allow(dead_code)]
     pub(super) fn process_get(&self, key: &str) -> Option<String> {
         if !process_env_snapshot_key_valid(key) {
             return None;

@@ -19,6 +19,7 @@ use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 /// Canonical tempdir root (verbatim prefix stripped); see the
 /// `permissions.rs` suites for the rationale.
+#[allow(dead_code)]
 fn canonical_temp_root(dir: &tempfile::TempDir) -> PathBuf {
     let canonical = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
     let Some(text) = canonical.to_str() else {
@@ -44,6 +45,7 @@ fn canonical_temp_root(dir: &tempfile::TempDir) -> PathBuf {
     canonical
 }
 
+#[allow(dead_code)]
 fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
     let mut policy = PermissionPolicy::deny_all();
     for flag in flags {
@@ -55,6 +57,7 @@ fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
         .build()
 }
 
+#[allow(dead_code)]
 fn run_scoped(source: &str, flags: &[String], base: &Path) {
     let engine = scoped_engine(flags, base);
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -69,14 +72,17 @@ fn run_scoped(source: &str, flags: &[String], base: &Path) {
         .expect("permission script succeeds");
 }
 
+#[allow(dead_code)]
 fn checked_fs_ok() -> &'static str {
     if cfg!(unix) { "true" } else { "false" }
 }
 
+#[allow(dead_code)]
 fn is_windows() -> &'static str {
     if cfg!(windows) { "true" } else { "false" }
 }
 
+#[allow(dead_code)]
 fn make_fixture() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = canonical_temp_root(&dir);
@@ -96,6 +102,7 @@ fn make_fixture() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+#[allow(dead_code)]
 fn grant_flags(root: &Path) -> Vec<String> {
     vec![
         format!(
@@ -112,6 +119,7 @@ fn grant_flags(root: &Path) -> Vec<String> {
     ]
 }
 
+#[allow(dead_code)]
 const DENY_ALL_SCRIPT: &str = r#"
 import * as nfs from "node:fs";
 const ROOT = __ROOT__;
@@ -216,6 +224,7 @@ throwsCode(() => tmpl.render('{{ .key | env }}', { key: "VAEL_PERM_TMPL" }), "VA
 anyThrow(() => tmpl.render('{{ getHostByName "localhost" }}', {}), "template DNS helper unavailable");
 "#;
 
+#[allow(dead_code)]
 const GRANTED_SCRIPT: &str = r#"
 import * as nfs from "node:fs";
 const ROOT = __ROOT__;
@@ -453,6 +462,7 @@ fn db_file_backed_sqlite_and_migrate_dir_fail_closed_in_checked_mode() {
 /// path (and every intermediate parent), not the raw archive name:
 /// extracting `sub/vael.jsonc` with `stripComponents: 1` writes
 /// `<dest>/vael.jsonc`, so a path-specific deny there must reject.
+#[allow(dead_code)]
 const ARCHIVE_STRIP_SCRIPT: &str = r#"
 import * as nfs from "node:fs";
 const ROOT = __ROOT__;
@@ -522,6 +532,7 @@ fn archive_strip_components_authorizes_effective_path() {
 /// A retained `keyFilePath` must be re-authorized (`fs:read`) on
 /// every later use: after revoking read on the key file, bound
 /// saves and even pure `toBytesSync` must deny (P6-05).
+#[allow(dead_code)]
 const KEEPASS_REVOKED_KEY_SCRIPT: &str = r#"
 import * as nfs from "node:fs";
 const ROOT = __ROOT__;

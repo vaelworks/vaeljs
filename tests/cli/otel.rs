@@ -263,7 +263,7 @@ fn run_cli_with_config(
     let script = dir.path().join("otel-e2e.js");
     fs::write(&script, collector_source(config)).expect("write collector script");
     let mut command = clean_command();
-    command.current_dir(dir.path()).arg(&script);
+    command.current_dir(dir.path()).arg("--allow-all").arg(&script);
     for (name, value) in env {
         command.env(name, value);
     }
@@ -954,6 +954,7 @@ fn providers_js_suite_passes_on_real_binary() {
     let suite = repo_root.join("tests/js/otel/providers.test.js");
     let output = clean_command()
         .current_dir(repo_root)
+        .arg("--allow-all")
         .arg("test")
         .arg(&suite)
         .output()

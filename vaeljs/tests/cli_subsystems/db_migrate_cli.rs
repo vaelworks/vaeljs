@@ -105,7 +105,10 @@ console.log(JSON.stringify(rows));
         sql_json = serde_json::to_string(sql).unwrap(),
     );
     fs::write(&script, script_with_vars).expect("write sqlite helper");
-    let out = run_vjs(cwd, &["--no-config", script.to_str().unwrap()]);
+    let out = run_vjs(
+        cwd,
+        &["--allow-all", "--no-config", script.to_str().unwrap()],
+    );
     let _ = fs::remove_file(&script);
     assert_eq!(
         out.status.code(),

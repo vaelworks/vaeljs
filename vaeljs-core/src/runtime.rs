@@ -1213,6 +1213,7 @@ impl WorkerEnvStore {
         feature = "vael-trace",
         feature = "vael-otel"
     ))]
+    #[allow(dead_code)]
     pub(crate) fn process_get(&self, key: &str) -> Option<String> {
         if !process_env_snapshot_key_valid(key) {
             return None;

@@ -1030,8 +1030,10 @@ mod tests {
 
     #[test]
     fn cafile_absolute_path_is_stored_and_relative_without_base_is_rejected() {
-        let cfg = NpmrcConfig::parse("cafile=/etc/vael-ca.pem\n", &|_| None).expect("parse");
-        assert_eq!(cfg.cafile(), Some(std::path::Path::new("/etc/vael-ca.pem")));
+        let ca_path = std::env::temp_dir().join("vael-ca.pem");
+        let input = format!("cafile={}\n", ca_path.display());
+        let cfg = NpmrcConfig::parse(&input, &|_| None).expect("parse");
+        assert_eq!(cfg.cafile(), Some(ca_path.as_path()));
         assert!(cfg.ca_certs_pem().is_err(), "missing cafile fails closed");
         let err = NpmrcConfig::parse("cafile=ca.pem\n", &|_| None).unwrap_err();
         assert!(matches!(err, NpmrcError::InvalidSyntax { .. }), "{err}");
@@ -1053,14 +1055,13 @@ mod tests {
         // Merge isolation: a project config never overwrites the
         // user `~/.npmrc` cafile, and the registry provenance tracks
         // whichever source supplied the effective default registry.
-        let mut merged = NpmrcConfig::parse_with_policy(
-            "registry=https://user.example.com/\ncafile=/etc/user-ca.pem\n",
-            &|_| None,
-            true,
-            None,
-            true,
-        )
-        .expect("user parse");
+        let user_ca = std::env::temp_dir().join("user-ca.pem");
+        let user_input = format!(
+            "registry=https://user.example.com/\ncafile={}\n",
+            user_ca.display()
+        );
+        let mut merged = NpmrcConfig::parse_with_policy(&user_input, &|_| None, true, None, true)
+            .expect("user parse");
         assert!(merged.cafile_from_user_config());
         assert!(merged.default_registry_from_user_config());
         let project_cfg = NpmrcConfig::parse_with_policy(
@@ -1074,7 +1075,7 @@ mod tests {
         merged.merge_from(project_cfg);
         assert_eq!(
             merged.cafile(),
-            Some(std::path::Path::new("/etc/user-ca.pem")),
+            Some(user_ca.as_path()),
             "project cafile must not overwrite user cafile"
         );
         assert!(merged.cafile_from_user_config());

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 #[cfg(not(feature = "npm"))]
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
 
 fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
     let path = root.join(relative);

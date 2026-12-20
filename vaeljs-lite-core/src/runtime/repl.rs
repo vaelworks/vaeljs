@@ -787,6 +787,7 @@ fn install_helper(runtime: &Runtime) -> Result<(HelperRoots, Vec<String>), Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RuntimeOptions;
     use std::path::Path;
     use vaeljs_module_policy::repl::{JoinMode, SyntaxMode, parse_completion_context};
 
@@ -828,7 +829,10 @@ mod tests {
     fn live_closures_const_errors_destructuring_and_slots() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
 
         assert_eq!(
             value_text(
@@ -846,7 +850,10 @@ mod tests {
         // `_` holds the successful value 43; destructuring from _ should be 43.
         let _ = Session::metadata(&session);
 
-        let mut fresh = Runtime::new().unwrap().into_repl().unwrap();
+        let mut fresh = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
         assert_eq!(
             value_text(
                 &mut fresh,
@@ -939,7 +946,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(base.join("data.json"), "{\"v\":7}\n").unwrap();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
 
         assert_eq!(
             value_text(
@@ -1033,7 +1043,10 @@ mod tests {
     fn completion_does_not_invoke_getters_or_proxy_traps() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
 
         let _ = value_text(
             &mut session,
@@ -1098,7 +1111,10 @@ mod tests {
     fn completion_formatting_bounds_and_poisoned_prototypes() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
         let _ = value_text(
             &mut session,
             base,
@@ -1183,7 +1199,10 @@ mod tests {
     fn poisoned_descriptors_split_huge_indexed_and_bigint_are_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
         let _ = value_text(
             &mut session,
             base,
@@ -1242,7 +1261,10 @@ mod tests {
             "export function then(resolve, reject) { globalThis.__thenCalls++; resolve({ get x() { globalThis.__thenGetter++; return 1; } }); }\nexport const x = 1;\n",
         )
         .unwrap();
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
         let _ = value_text(
             &mut session,
             base,
@@ -1274,7 +1296,10 @@ mod tests {
         fn interrupted_turn(source: &str) -> ReplSession {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().to_path_buf();
-            let mut session = Runtime::new().unwrap().into_repl().unwrap();
+            let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+                .unwrap()
+                .into_repl()
+                .unwrap();
             let handle = session.interrupt_handle();
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
@@ -1345,11 +1370,14 @@ mod tests {
     fn consumed_runtime_and_idle_interrupt_are_rejected_or_inert() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let mut runtime = Runtime::new().unwrap();
+        let mut runtime = Runtime::with_options(RuntimeOptions::allow_all()).unwrap();
         runtime.run_source("one.js", "1 + 1").unwrap();
         assert!(matches!(runtime.into_repl(), Err(Error::RuntimeConsumed)));
 
-        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let mut session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
         let handle = session.interrupt_handle();
         handle.interrupt();
         assert_eq!(value_text(&mut session, base, "1 + 2"), "3");
@@ -1358,7 +1386,10 @@ mod tests {
     #[test]
     fn probe_join_mode_is_reachable() {
         let dir = tempfile::tempdir().unwrap();
-        let session = Runtime::new().unwrap().into_repl().unwrap();
+        let session = Runtime::with_options(RuntimeOptions::allow_all())
+            .unwrap()
+            .into_repl()
+            .unwrap();
         match session.prepare("\"abc", origin(dir.path())) {
             Probe::More(cont) => assert_eq!(cont.join, JoinMode::WithoutNewline),
             other => panic!("{other:?}"),

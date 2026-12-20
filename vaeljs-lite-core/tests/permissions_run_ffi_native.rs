@@ -76,6 +76,7 @@ fn ffi_strlen_library() -> PathBuf {
 /// JS expression opening the `strlen` probe library: `null` (self
 /// image) on Unix, the JSON-escaped absolute `ucrtbase.dll` path on
 /// Windows.
+#[allow(dead_code)]
 fn ffi_open_arg() -> String {
     #[cfg(windows)]
     {
@@ -94,6 +95,7 @@ fn ffi_open_arg() -> String {
 
 /// Permission target naming the probe library image:
 /// `image:self` on Unix, `lib:<canonical ucrtbase.dll>` on Windows.
+#[allow(dead_code)]
 fn ffi_lib_target() -> String {
     #[cfg(windows)]
     {
@@ -108,6 +110,7 @@ fn ffi_lib_target() -> String {
 /// Extra flags a path-based probe open needs on Windows: `fs:read` on
 /// the exact `ucrtbase.dll` (path opens are fs-authorized in checked
 /// mode). Empty on Unix, where the self image needs no fs grant.
+#[allow(dead_code)]
 fn ffi_lib_extra_flags() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -150,6 +153,7 @@ fn run_scoped(source: &str, flags: &[String], base: &Path) {
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn canonical_bin(name: &str) -> PathBuf {
     for candidate in [
         PathBuf::from("/bin").join(name),
@@ -163,6 +167,7 @@ fn canonical_bin(name: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn bin_flag(verb: &str, name: &str) -> String {
     format!("--allow-run={verb}@bin:{}", canonical_bin(name).display())
 }
@@ -170,6 +175,7 @@ fn bin_flag(verb: &str, name: &str) -> String {
 /// Grants shared by the unix spawn tests: executable reads under
 /// `/usr`, the temp root tree, and the ambient env probes.
 #[cfg(unix)]
+#[allow(dead_code)]
 fn base_flags(root: &Path) -> Vec<String> {
     let mut flags = vec![
         "--allow-fs=read,list@tree:/usr".to_owned(),

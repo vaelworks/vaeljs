@@ -9064,8 +9064,11 @@ fn default_invocation_is_deny_by_default_and_allow_all_unaffected() {
 /// trusted entry file) keeps `console.*` and entry loading working,
 /// while `vael:os/env`, `vael:fs` reads of other files, and `fetch`
 /// deny by default. `--allow-all` opts back into unrestricted access.
+/// Unix-only: checked host-fs resolution fails closed on Windows
+/// (see `resolve_checked_host_path`), so the baseline cannot be
+/// exercised there yet.
 #[test]
-#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+#[cfg(all(unix, feature = "vael-env", feature = "node-compat"))]
 fn cli_default_baseline_allows_console_and_entry_but_denies_ambient_io() {
     let project = Project::new();
     project.write("sibling.txt", "sibling-secret\n");
@@ -9221,7 +9224,7 @@ fn cli_deny_sys_and_deny_all_remove_the_console_baseline() {
 /// other env/fs effect still denies. An explicit
 /// `--deny-sys=stdout,stderr` still removes the console baseline.
 #[test]
-#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+#[cfg(all(unix, feature = "vael-env", feature = "node-compat"))]
 fn cli_scoped_grant_keeps_console_and_entry_baseline() {
     let project = Project::new();
     project.write("sibling.txt", "sibling-secret\n");
@@ -9553,6 +9556,7 @@ fn policy_cli_overrides_non_utf8_policy_env() {
     assert!(contains_line(&out, "private:secretval"), "{out}");
 }
 
+#[cfg(unix)]
 #[test]
 fn non_utf8_permission_env_fails_closed() {
     use std::os::unix::ffi::OsStringExt;
