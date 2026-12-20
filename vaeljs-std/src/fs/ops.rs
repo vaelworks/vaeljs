@@ -170,12 +170,16 @@ pub(crate) fn open_with_creation_gate(
     create: bool,
     create_new: bool,
     extra_flags: u32,
-) -> io::Result<File> {
+) -> io::Result<(File, bool)> {
     #[cfg(not(unix))]
     let _ = extra_flags;
     if create_new {
         let _gate = super::creation_gate();
-        return open.open(path);
+        // `O_CREAT | O_EXCL` succeeded: the inode was just created by
+        // this open, so it cannot be a FIFO/device/symlink (any existing
+        // inode fails with `EEXIST`). Callers may skip the regular-file
+        // `fstat`/`ftruncate`/`fcntl` preparation for this branch.
+        return open.open(path).map(|file| (file, true));
     }
     let mut existing = open.clone();
     existing.create(false).create_new(false);
@@ -189,7 +193,8 @@ pub(crate) fn open_with_creation_gate(
         retries += 1;
         match existing.open(path) {
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {}
-            result => return result,
+            Ok(file) => return Ok((file, false)),
+            Err(err) => return Err(err),
         }
         let result = {
             let _gate = super::creation_gate();
@@ -223,14 +228,18 @@ pub(crate) fn open_with_creation_gate(
                             // Keep O_NONBLOCK until the caller’s regular-file
                             // fstat gate clears it. Clearing it here would let
                             // a FIFO block before that check.
-                            Ok(file) => return Ok(file),
+                            Ok(file) => return Ok((file, false)),
                         }
                     }
                     #[cfg(not(unix))]
-                    return open.open(path);
+                    return open.open(path).map(|file| (file, false));
                 }
             }
-            result => return result,
+            // `O_CREAT | O_EXCL` just created this inode: brand-new
+            // regular file, created_new = true (see the direct
+            // `create_new` branch above).
+            Ok(file) => return Ok((file, true)),
+            Err(err) => return Err(err),
         }
     }
 }
@@ -1357,7 +1366,7 @@ pub fn write_file_with_creation_mode(
     #[cfg(not(unix))]
     let _ = mode;
 
-    let mut file = open_with_creation_gate(
+    let (mut file, created_new) = open_with_creation_gate(
         &open_opts,
         path,
         options.create,
@@ -1365,11 +1374,21 @@ pub fn write_file_with_creation_mode(
         extra_flags,
     )
     .map_err(|err| map_open_file_error(path, err))?;
+    // FS-5 (Wave 3): a just-created inode (`O_CREAT | O_EXCL`) is a
+    // brand-new regular file by construction — skip the redundant
+    // `fstat`, `ftruncate(0)` on a 0-byte file, and `fcntl` clear of
+    // the internally-added `O_NONBLOCK` (the descriptor is closed
+    // right after the write). Pre-existing files keep the full
+    // FIFO/device rejection + truncate preparation unchanged.
+    #[cfg(not(unix))]
+    let _ = created_new;
     #[cfg(unix)]
-    require_regular_then_prepare(
-        &file,
-        options.truncate && !options.append && !options.create_new,
-    )?;
+    if !created_new {
+        require_regular_then_prepare(
+            &file,
+            options.truncate && !options.append && !options.create_new,
+        )?;
+    }
     file.write_all(bytes.as_ref()).map_err(map_io_error)?;
     Ok(())
 }

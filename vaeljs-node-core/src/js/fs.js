@@ -446,7 +446,13 @@
         if (needRead) gateFsPath(path, "read");
         if (needWrite) gateFsPath(path, "write");
     }
-    if (fsPermissionGate !== null) {
+    // Wave 3: on the sealed fast path (`fsPermissionFastPath`), skip
+    // wrapping every host op in a gate closure entirely — `gateFsPath`
+    // would no-op anyway, and every Rust op re-checks the same sealed
+    // snapshot. Checked mode (any `--allow-read`/`--deny-*` policy)
+    // keeps every wrapper below; npm-virtual routing above stays
+    // active in both modes.
+    if (fsPermissionGate !== null && !fsPermissionFastPath) {
         const singlePathGates = [
             ["ReadFile", ["read"]],
             ["Exists", ["read"]],
@@ -874,10 +880,21 @@
         }
     }
 
+    // Shared frozen defaults (Wave 3): the `undefined`/`null` options
+    // shapes are read-only downstream, so one frozen constant serves
+    // every default `writeFileSync`/`readFileSync` call with zero
+    // per-call allocation.
+    const defaultWriteFileOptions = objectFreeze({
+        encoding: "utf8", mode: 0o666, signal: null,
+        ...parseWriteFlag(undefined, false),
+    });
+    const defaultAppendFileOptions = objectFreeze({
+        encoding: "utf8", mode: 0o666, signal: null,
+        ...parseWriteFlag(undefined, true),
+    });
     function writeOptions(options, defaultAppend) {
         if (options === undefined || options === null) {
-            const parsed = parseWriteFlag(undefined, defaultAppend);
-            return { encoding: "utf8", mode: 0o666, signal: null, ...parsed };
+            return defaultAppend ? defaultAppendFileOptions : defaultWriteFileOptions;
         }
         if (typeof options === "string") {
             const parsed = parseWriteFlag(undefined, defaultAppend);
@@ -895,9 +912,12 @@
         throw new makeTypeError("options must be a string or an object");
     }
 
+    const defaultReadFileOptions = objectFreeze({
+        encoding: null, flag: undefined, mode: 0o666, signal: null,
+    });
     function parseReadFileOptions(options) {
         if (options === undefined || options === null) {
-            return { encoding: null, flag: undefined, mode: 0o666, signal: null };
+            return defaultReadFileOptions;
         }
         if (typeof options === "string") {
             return { encoding: normalizeEncoding(options), flag: undefined, mode: 0o666, signal: null };
@@ -1161,113 +1181,191 @@
         ? new bootProtos.typedArrayCtors.Float64Array(15)
         : null;
 
-    class Stats {
-        constructor(raw, bigint = false) {
-            // NFS-20: with `{ bigint: true }` every numeric field (and the
-            // `*Ms`/`*Ns` time fields) is a BigInt, matching Node's
-            // `BigIntStats`; the Date fields stay Dates.
-            const num = (key) => {
-                const value = ownOpt(raw, key) ?? 0;
-                return bigint ? BigIntCtor(value) : value;
-            };
-            // Node's property order: dev, mode, nlink, uid, gid, rdev,
-            // blksize, ino, size, blocks, then the time fields.
-            defineStatProp(this, "dev", num("dev"));
-            defineStatProp(this, "mode", num("mode"));
-            defineStatProp(this, "nlink", num("nlink"));
-            defineStatProp(this, "uid", num("uid"));
-            defineStatProp(this, "gid", num("gid"));
-            defineStatProp(this, "rdev", num("rdev"));
-            defineStatProp(this, "blksize", num("blksize"));
-            defineStatProp(this, "ino", num("ino"));
-            defineStatProp(this, "size", num("size"));
-            defineStatProp(this, "blocks", num("blocks"));
-            const times = ["atime", "mtime", "ctime", "birthtime"];
+    // Wave 3: `Stats` carries direct own data fields (declared as
+    // class fields, which use Define semantics and are therefore
+    // immune to polluted `Object.prototype` setters) in Node's
+    // 14-property order — zero `Object.defineProperty` calls and zero
+    // `Date` allocations per `statSync`. The four `Date` fields are
+    // lazy prototype accessors (defined below) that materialize an
+    // own cached `Date` on first access, exactly like Node.
+    //
+    // The `is*` predicates live on a shared `StatsBase` prototype
+    // (as in Node, where `Stats` and `BigIntStats` both inherit them
+    // but neither is an instance of the other) and read the *current*
+    // `this.mode` through the `S_IFMT` mask (61440 = 0o170000), so
+    // mutating `stats.mode` changes predicate results. Both number
+    // (`Stats`) and bigint (`BigIntStats`) modes are handled.
+    class StatsBase {
+        isFile() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 32768n : (mode & 61440) === 32768; }
+        isDirectory() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 16384n : (mode & 61440) === 16384; }
+        isSymbolicLink() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 40960n : (mode & 61440) === 40960; }
+        isFIFO() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 4096n : (mode & 61440) === 4096; }
+        isSocket() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 49152n : (mode & 61440) === 49152; }
+        isBlockDevice() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 24576n : (mode & 61440) === 24576; }
+        isCharacterDevice() { const mode = this.mode; return typeof mode === "bigint" ? (mode & 61440n) === 8192n : (mode & 61440) === 8192; }
+    }
+
+    // DTO constructor shared by `Stats` / `BigIntStats` (NFS-20: with
+    // `{ bigint: true }` every numeric field, and the `*Ms`/`*Ns`
+    // time fields, is a BigInt; the Date fields stay Dates).
+    function initStatsFromRaw(self, raw, bigint) {
+        const num = (key) => {
+            const value = ownOpt(raw, key) ?? 0;
+            return bigint ? BigIntCtor(value) : value;
+        };
+        // Node's property order: dev, mode, nlink, uid, gid, rdev,
+        // blksize, ino, size, blocks, then the time fields.
+        self.dev = num("dev");
+        self.mode = num("mode");
+        self.nlink = num("nlink");
+        self.uid = num("uid");
+        self.gid = num("gid");
+        self.rdev = num("rdev");
+        self.blksize = num("blksize");
+        self.ino = num("ino");
+        self.size = num("size");
+        self.blocks = num("blocks");
+        const times = ["atime", "mtime", "ctime", "birthtime"];
+        for (let i = 0; i < times.length; i++) {
+            const key = times[i];
+            const ms = ownOpt(raw, `${key}Ms`) ?? 0;
+            self[`${key}Ms`] = bigint ? BigIntCtor(mathTrunc(ms)) : ms;
+        }
+        if (bigint) {
+            // Node ordering: all four `*Ms` fields, then all four
+            // `*Ns` fields. This path is not a hot path, so it
+            // keeps `defineStatProp` for the extra own fields.
             for (let i = 0; i < times.length; i++) {
                 const key = times[i];
                 const ms = ownOpt(raw, `${key}Ms`) ?? 0;
-                if (bigint) {
-                    defineStatProp(this, `${key}Ms`, BigIntCtor(mathTrunc(ms)));
-                    const nsRaw = ownOpt(raw, `${key}Ns`);
-                    const ns = nsRaw !== undefined && nsRaw !== null
-                        ? BigIntCtor(nsRaw)
-                        : BigIntCtor(mathTrunc(ms)) * 1000000n;
-                    defineStatProp(this, `${key}Ns`, ns);
-                } else {
-                    defineStatProp(this, `${key}Ms`, ms);
-                }
-                defineStatProp(this, key, new Date(ms));
-            }
-            const kinds = ["isFile", "isDirectory", "isSymbolicLink", "isFIFO", "isSocket", "isBlockDevice", "isCharacterDevice"];
-            for (let i = 0; i < kinds.length; i++) {
-                const key = kinds[i];
-                defineStatProp(this, `_${key}`, Boolean(ownOpt(raw, key)));
+                const nsRaw = ownOpt(raw, `${key}Ns`);
+                const ns = nsRaw !== undefined && nsRaw !== null
+                    ? BigIntCtor(nsRaw)
+                    : BigIntCtor(mathTrunc(ms)) * 1000000n;
+                defineStatProp(self, `${key}Ns`, ns);
             }
         }
-        isFile() { return this._isFile; }
-        isDirectory() { return this._isDirectory; }
-        isSymbolicLink() { return this._isSymbolicLink; }
-        isFIFO() { return this._isFIFO; }
-        isSocket() { return this._isSocket; }
-        isBlockDevice() { return this._isBlockDevice; }
-        isCharacterDevice() { return this._isCharacterDevice; }
     }
 
-    // Flat-buffer constructor (FS-4): `flat` is the 15-slot scratch
-    // layout the Rust ops fill (`[flags, dev, mode, nlink, uid,
+    class Stats extends StatsBase {
+        dev;
+        mode;
+        nlink;
+        uid;
+        gid;
+        rdev;
+        blksize;
+        ino;
+        size;
+        blocks;
+        atimeMs;
+        mtimeMs;
+        ctimeMs;
+        birthtimeMs;
+        constructor(raw, flatFlags = undefined) {
+            super();
+            if (flatFlags !== undefined) {
+                // Flat fast path (FS-4/Wave 3): `raw` is the 15-slot
+                // layout `[flags, dev, ..., birthtimeMs]` (reused
+                // scratch or the async `Vec<f64>` array). Slot reads
+                // and field assignments run synchronously with no
+                // guest re-entry, so the scratch cannot be mixed.
+                // (`flatFlags` is now only the flat-path sentinel;
+                // the predicates derive from `mode` directly.)
+                this.dev = raw[1];
+                this.mode = raw[2];
+                this.nlink = raw[3];
+                this.uid = raw[4];
+                this.gid = raw[5];
+                this.rdev = raw[6];
+                this.blksize = raw[7];
+                this.ino = raw[8];
+                this.size = raw[9];
+                this.blocks = raw[10];
+                this.atimeMs = raw[11];
+                this.mtimeMs = raw[12];
+                this.ctimeMs = raw[13];
+                this.birthtimeMs = raw[14];
+                return;
+            }
+            initStatsFromRaw(this, raw, false);
+        }
+    }
+
+    // Distinct from `Stats` (not a subclass), mirroring Node: bigint
+    // results are `instanceof BigIntStats`, not `instanceof Stats`.
+    // Not exported on `fs` (Node exports only `Stats`); reachable via
+    // a result's `constructor`. Shares `StatsBase` methods and the
+    // lazy `Date` accessors below.
+    class BigIntStats extends StatsBase {
+        dev;
+        mode;
+        nlink;
+        uid;
+        gid;
+        rdev;
+        blksize;
+        ino;
+        size;
+        blocks;
+        atimeMs;
+        mtimeMs;
+        ctimeMs;
+        birthtimeMs;
+        constructor(raw) {
+            super();
+            initStatsFromRaw(this, raw, true);
+        }
+    }
+
+    function makeStats(raw, bigint) {
+        return bigint ? new BigIntStats(raw) : new Stats(raw);
+    }
+
+    // Lazy `Date` accessors on both prototypes (Node shape:
+    // enumerable + configurable, get + set, same getter/setter
+    // functions on each). First access defines an own cached data
+    // property from the current `*Ms` value, so `s.mtime ===
+    // s.mtime`, mutations through the returned `Date` are visible,
+    // `delete s.mtime` re-derives from `mtimeMs`, and assignment
+    // stores the raw value (leaving `*Ms` untouched).
+    function defineStatsDate(prop, msProp) {
+        const descriptor = {
+            __proto__: null,
+            enumerable: true,
+            configurable: true,
+            get() {
+                const rawMs = this[msProp];
+                const ms = typeof rawMs === "bigint" ? Number(rawMs) : (rawMs ?? 0);
+                const date = new PrimDate(ms);
+                if (this !== Stats.prototype && this !== BigIntStats.prototype) defineStatProp(this, prop, date);
+                return date;
+            },
+            set(value) {
+                if (this !== Stats.prototype && this !== BigIntStats.prototype) defineStatProp(this, prop, value);
+            },
+        };
+        objectDefineProperty(Stats.prototype, prop, descriptor);
+        objectDefineProperty(BigIntStats.prototype, prop, descriptor);
+    }
+    defineStatsDate("atime", "atimeMs");
+    defineStatsDate("mtime", "mtimeMs");
+    defineStatsDate("ctime", "ctimeMs");
+    defineStatsDate("birthtime", "birthtimeMs");
+
+    // Flat-buffer constructor (FS-4/Wave 3): `flat` is the 15-slot
+    // scratch layout the Rust ops fill (`[flags, dev, mode, nlink, uid,
     // gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs,
-    // ctimeMs, birthtimeMs]`). Produces exactly the non-bigint
-    // own-property shape/order of the DTO constructor above. Private
-    // to this closure (never a mutable static on `Stats`); every slot
-    // is copied into a local before any `PrimDate` construction so a
-    // re-entrant `statSync` reusing `statScratch` cannot mix two
-    // files' metadata into one result.
+    // ctimeMs, birthtimeMs]`). The `Stats` flat branch copies every
+    // slot synchronously during construction (no guest code, no
+    // `Date` construction), so a re-entrant `statSync` reusing
+    // `statScratch` cannot mix two files' metadata into one result.
     function statsFromFlat(flat) {
-        const flags = flat[0];
-        const dev = flat[1];
-        const mode = flat[2];
-        const nlink = flat[3];
-        const uid = flat[4];
-        const gid = flat[5];
-        const rdev = flat[6];
-        const blksize = flat[7];
-        const ino = flat[8];
-        const size = flat[9];
-        const blocks = flat[10];
-        const atimeMs = flat[11];
-        const mtimeMs = flat[12];
-        const ctimeMs = flat[13];
-        const birthtimeMs = flat[14];
-        const self = objectCreate(Stats.prototype);
-        defineStatProp(self, "dev", dev);
-        defineStatProp(self, "mode", mode);
-        defineStatProp(self, "nlink", nlink);
-        defineStatProp(self, "uid", uid);
-        defineStatProp(self, "gid", gid);
-        defineStatProp(self, "rdev", rdev);
-        defineStatProp(self, "blksize", blksize);
-        defineStatProp(self, "ino", ino);
-        defineStatProp(self, "size", size);
-        defineStatProp(self, "blocks", blocks);
-        defineStatProp(self, "atimeMs", atimeMs);
-        defineStatProp(self, "atime", new PrimDate(atimeMs));
-        defineStatProp(self, "mtimeMs", mtimeMs);
-        defineStatProp(self, "mtime", new PrimDate(mtimeMs));
-        defineStatProp(self, "ctimeMs", ctimeMs);
-        defineStatProp(self, "ctime", new PrimDate(ctimeMs));
-        defineStatProp(self, "birthtimeMs", birthtimeMs);
-        defineStatProp(self, "birthtime", new PrimDate(birthtimeMs));
-        defineStatProp(self, "_isFile", (flags & 1) !== 0);
-        defineStatProp(self, "_isDirectory", (flags & 2) !== 0);
-        defineStatProp(self, "_isSymbolicLink", (flags & 4) !== 0);
-        defineStatProp(self, "_isFIFO", (flags & 8) !== 0);
-        defineStatProp(self, "_isSocket", (flags & 16) !== 0);
-        defineStatProp(self, "_isBlockDevice", (flags & 32) !== 0);
-        defineStatProp(self, "_isCharacterDevice", (flags & 64) !== 0);
-        return self;
+        return new Stats(flat, flat[0]);
     }
 
     shieldFsResult(Stats.prototype);
+    shieldFsResult(BigIntStats.prototype);
 
     class Dirent {
         constructor(raw, parentPath) {
@@ -1830,12 +1928,20 @@
             try { host.fsCloseSync(fd); } catch {}
             throw makeNodeError(makeError, "EBADF", "EBADF: bad file descriptor, write");
         }
+        // Primitive options fast path (Wave 3/FS-5): pack
+        // create/createNew/truncate into one mask integer instead
+        // of allocating an options DTO object per call.
+        let flagsMask = 0;
+        if (opts.create) flagsMask |= 1;
+        if (opts.createNew) flagsMask |= 2;
+        if (opts.truncate) flagsMask |= 4;
         host.fsWriteFileSync(
             resolved,
             fsToBytes(data, opts.encoding),
             opts.append,
             opts.mode,
-            { __proto__: null, create: opts.create, createNew: opts.createNew, truncate: opts.truncate, openFlags: opts.openFlags ?? 0 },
+            flagsMask,
+            opts.openFlags ?? 0,
         );
     }
 
@@ -1856,7 +1962,7 @@
                 host.fsStatSyncFlat(resolved, follow, statScratch);
                 return statsFromFlat(statScratch);
             }
-            return new Stats(host.fsStatSync(resolved, follow), parsed.bigint);
+            return makeStats(host.fsStatSync(resolved, follow), parsed.bigint);
         } catch (err) {
             if (!parsed.throwIfNoEntry && isNoEntryError(err)) return undefined;
             throw err;
@@ -2920,8 +3026,8 @@
             }
             const changed = comparable(currRaw) !== comparable(record.prevRaw);
             if (changed) {
-                const curr = new Stats(currRaw ?? {}, record.bigint);
-                const prev = new Stats(record.prevRaw ?? {}, record.bigint);
+                const curr = makeStats(currRaw ?? {}, record.bigint);
+                const prev = makeStats(record.prevRaw ?? {}, record.bigint);
                 record.prevRaw = currRaw;
                 try {
                     watcher.emit("change", curr, prev);
@@ -2962,7 +3068,7 @@
         scheduleMicrotask(() => {
             if (!record.active || record.stopped || record.prevRaw !== null) return;
             const watcher = record.watcher;
-            const stats = new Stats({}, record.bigint);
+            const stats = makeStats({}, record.bigint);
             try {
                 callback(stats, stats);
             } catch (err) {
@@ -3027,7 +3133,7 @@
         const bytes = opts.flag !== undefined && opts.flag !== null && !isNpmFsPath(resolved)
             ? readFileWithFlagSync(resolved, opts.flag, opts.mode)
             : host.fsReadFileSync(resolved);
-        return opts.encoding === null ? toBuffer(bytes) : host.bufferEncode(bytes, opts.encoding);
+        return opts.encoding === null ? toBufferFast(bytes) : host.bufferEncode(bytes, opts.encoding);
     }
 
     function writeFileSyncImpl(path, data, options) {
@@ -3202,7 +3308,7 @@
         },
         fstatSync(fd, options) {
             const parsed = parseFd(fd);
-            return new Stats(host.fsFstatSync(parsed), parseStatOptions(options).bigint);
+            return makeStats(host.fsFstatSync(parsed), parseStatOptions(options).bigint);
         },
         fsyncSync(fd) {
             host.fsFsyncSync(parseFd(fd));
@@ -3500,7 +3606,7 @@
                         pos += parts[i].length;
                     }
                 }
-                return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
+                return enc === null ? toBufferFast(bytes) : host.bufferEncode(bytes, enc);
             }
             async writeFile(data, options) {
                 this._ensureOpen();
@@ -3523,7 +3629,7 @@
             }
             async stat(options) {
                 this._ensureOpen();
-                return new Stats(await host.fsFstatAsync(this._fd), parseStatOptions(options).bigint);
+                return makeStats(await host.fsFstatAsync(this._fd), parseStatOptions(options).bigint);
             }
             async chown(uid, gid) {
                 this._ensureOpen();
@@ -3963,12 +4069,17 @@
                 try { await host.fsCloseAsync(fd); } catch {}
                 throw makeNodeError(makeError, "EBADF", "EBADF: bad file descriptor, write");
             }
+            let flagsMask = 0;
+            if (opts.create) flagsMask |= 1;
+            if (opts.createNew) flagsMask |= 2;
+            if (opts.truncate) flagsMask |= 4;
             await raceAbort(opts.signal, host.fsWriteFileAsync(
                 resolved,
                 fsToBytes(data, opts.encoding),
                 opts.append,
                 opts.mode,
-                { __proto__: null, create: opts.create, createNew: opts.createNew, truncate: opts.truncate, openFlags: opts.openFlags ?? 0 },
+                flagsMask,
+                opts.openFlags ?? 0,
             ));
         }
 
@@ -3986,7 +4097,7 @@
                 } else {
                     bytes = await raceAbort(opts.signal, host.fsReadFileAsync(filename));
                 }
-                return opts.encoding === null ? toBuffer(bytes) : host.bufferEncode(bytes, opts.encoding);
+                return opts.encoding === null ? toBufferFast(bytes) : host.bufferEncode(bytes, opts.encoding);
             } finally {
                 releaseReadFileSlot();
             }
@@ -4005,7 +4116,7 @@
                     && !isNpmFsPath(resolved)) {
                     return statsFromFlat(await host.fsStatAsyncFlat(resolved, follow));
                 }
-                return new Stats(await host.fsStatAsync(resolved, follow), parsed.bigint);
+                return makeStats(await host.fsStatAsync(resolved, follow), parsed.bigint);
             } catch (err) {
                 if (!parsed.throwIfNoEntry && isNoEntryError(err)) return undefined;
                 throw err;
@@ -4018,6 +4129,16 @@
         readdirAsyncImpl = async function readdirAsyncImpl(path, options) {
             const resolved = toFsPath(path);
             const flags = readdirFlags(options);
+            // Name-only fast path (Wave 3): mirror `readdirSyncImpl`
+            // on the async op — plain `Vec<String>` with no per-entry
+            // DTOs or `parent_path` clones. The Rust `AsyncFsResult`
+            // shield (own `then: undefined`) already protects the
+            // returned array, as on the lite host.
+            if (!flags.withFileTypes && !flags.recursive && flags.encoding === "utf8"
+                && typeof host.fsReaddirNamesAsync === "function"
+                && !isNpmFsPath(resolved)) {
+                return await host.fsReaddirNamesAsync(resolved);
+            }
             const entries = flags.recursive
                 ? await host.fsReaddirRecursiveAsync(resolved)
                 : await host.fsReaddirAsync(resolved);
@@ -5308,7 +5429,7 @@
         requireFsCallback(shifted.callback);
         fd = callbackFd(fd);
         const statOptions = parseStatOptions(shifted.middle);
-        dispatchFsResult(shifted.callback, () => host.fsFstatSync(fd), () => host.fsFstatAsync(fd), (raw) => new Stats(raw, statOptions.bigint));
+        dispatchFsResult(shifted.callback, () => host.fsFstatSync(fd), () => host.fsFstatAsync(fd), (raw) => makeStats(raw, statOptions.bigint));
     };
     fsSyncFields.fsync = function fsync(fd, callback) {
         requireFsCallback(callback);

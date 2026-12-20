@@ -1486,13 +1486,22 @@ struct RecursiveDirEntryDto {
     is_symbolic_link: bool,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct WriteFileOptsDto {
-    create: Option<bool>,
-    create_new: Option<bool>,
-    truncate: Option<bool>,
-    open_flags: Option<u32>,
+/// Primitive write-options mask bits (Wave 3 / FS-5): the JS layer
+/// packs `create`/`createNew`/`truncate` into one `u32` plus a
+/// separate primitive `open_flags`, avoiding per-call serde object
+/// deserialization on the `writeFileSync` hot path.
+const WRITE_OPT_CREATE: u32 = 1;
+const WRITE_OPT_CREATE_NEW: u32 = 2;
+const WRITE_OPT_TRUNCATE: u32 = 4;
+
+fn write_options_from_mask(mask: u32, open_flags: u32, append: bool) -> WriteOptions {
+    WriteOptions {
+        create: mask & WRITE_OPT_CREATE != 0,
+        create_new: mask & WRITE_OPT_CREATE_NEW != 0,
+        append,
+        truncate: mask & WRITE_OPT_TRUNCATE != 0,
+        open_flags,
+    }
 }
 
 /// Result of `mkstemp`: the registered virtual descriptor and its path.
@@ -5707,7 +5716,7 @@ fn op_node_fs_read_file_sync(
     }
 }
 
-#[op2]
+#[op2(fast)]
 fn op_node_fs_write_file_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
@@ -5715,7 +5724,8 @@ fn op_node_fs_write_file_sync<'s, 'i>(
     data: v8::Local<'s, v8::Value>,
     append: bool,
     mode: u32,
-    #[serde] opts: WriteFileOptsDto,
+    flags_mask: u32,
+    open_flags: u32,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
     let resolved = snap.check(
@@ -5724,13 +5734,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         false,
     )?;
 
-    let opts = WriteOptions {
-        create: opts.create.unwrap_or(true),
-        create_new: opts.create_new.unwrap_or(false),
-        append,
-        truncate: opts.truncate.unwrap_or(true),
-        open_flags: opts.open_flags.unwrap_or(0),
-    };
+    let opts = write_options_from_mask(flags_mask, open_flags, append);
     // Zero-copy borrow (FS-2): keep the backing store alive on the stack
     // and write straight from the guest slice — no 16 MiB alloc + page
     // faults + memcpy for large buffers. No JavaScript runs while the
@@ -6845,7 +6849,8 @@ async fn op_node_fs_write_file_async(
     #[buffer(copy)] bytes: Vec<u8>,
     append: bool,
     mode: u32,
-    #[serde] opts: WriteFileOptsDto,
+    flags_mask: u32,
+    open_flags: u32,
 ) -> Result<(), NodeOpError> {
     let snap = {
         let guard = state.borrow();
@@ -6858,13 +6863,7 @@ async fn op_node_fs_write_file_async(
     )?;
     let checked = snap.checked;
     run_blocking(move || {
-        let opts = WriteOptions {
-            create: opts.create.unwrap_or(true),
-            create_new: opts.create_new.unwrap_or(false),
-            append,
-            truncate: opts.truncate.unwrap_or(true),
-            open_flags: opts.open_flags.unwrap_or(0),
-        };
+        let opts = write_options_from_mask(flags_mask, open_flags, append);
         if checked {
             write_file_checked_nofollow(&resolved, &bytes, opts, mode).map_err(NodeOpError::from_fs)
         } else {
@@ -6929,6 +6928,50 @@ async fn op_node_fs_readdir_async(
             map_readdir_entries(&resolved_text)
         };
         entries.map(|entries| AsyncFsResult(filter_dir_entries(&snap, entries)))
+    })
+    .await
+}
+
+/// Name-only async `readdir` (Wave 3): mirrors
+/// `op_node_fs_readdir_names_sync` off the isolate thread, returning
+/// plain `Vec<String>` instead of `DirEntryDto` objects. Deliberately
+/// no `#[serde]`: the `AsyncFsResult` `ToV8` shield (own
+/// `then: undefined`) must apply, as in `op_node_fs_readdir_async`.
+#[op2]
+#[scoped]
+async fn op_node_fs_readdir_names_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<AsyncFsResult<Vec<String>>, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let checked = snap.checked;
+    run_blocking(move || {
+        let entries = if checked {
+            read_dir_checked_nofollow(std::path::Path::new(&resolved_text))
+        } else {
+            read_dir(&resolved_text)
+        }
+        .map_err(NodeOpError::from_fs)?;
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if checked {
+                let child = std::path::Path::new(&resolved_text).join(&entry.name);
+                if !snap.visible(&child.to_string_lossy(), entry.is_directory) {
+                    continue;
+                }
+            }
+            names.push(entry.name);
+        }
+        Ok(AsyncFsResult(names))
     })
     .await
 }
@@ -11892,6 +11935,7 @@ deno_core::extension!(
         op_node_fs_write_file_async,
         op_node_fs_stat_async,
         op_node_fs_readdir_async,
+        op_node_fs_readdir_names_async,
         op_node_fs_readdir_recursive_async,
         op_node_fs_utimes_async,
         op_node_fs_mkdir_async,
@@ -14463,9 +14507,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool, use_snapshot: bool) -> &'stat
         fsChmodSync: ops.op_node_fs_chmod_sync,
         fsCpSync: ops.op_node_fs_cp_sync,
         fsReadFileAsync: ops.op_node_fs_read_file_async,
-        fsWriteFileAsync: (path, data, append, mode, opts) => ops.op_node_fs_write_file_async(path, rejectSab(data), append, mode, opts),
+        fsWriteFileAsync: (path, data, append, mode, flagsMask, openFlags) => ops.op_node_fs_write_file_async(path, rejectSab(data), append, mode, flagsMask, openFlags),
         fsStatAsync: ops.op_node_fs_stat_async,
         fsReaddirAsync: ops.op_node_fs_readdir_async,
+        fsReaddirNamesAsync: ops.op_node_fs_readdir_names_async,
         fsReaddirRecursiveAsync: ops.op_node_fs_readdir_recursive_async,
         fsUtimesAsync: ops.op_node_fs_utimes_async,
         fsMkdirAsync: ops.op_node_fs_mkdir_async,

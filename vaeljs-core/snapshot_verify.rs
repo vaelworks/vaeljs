@@ -60,7 +60,7 @@ const EXTENSION_OP_COUNTS: &[(&str, usize)] = &[
     ("vaeljs_platform_gate", 3),
     ("vaeljs_win32", 139),
     ("vaeljs_win32_pe", 7),
-    ("vaeljs_node_compat", 374),
+    ("vaeljs_node_compat", 375),
     ("vaeljs_node_quic", 17),
     ("vaeljs_node_sqlite", 6),
     ("vaeljs_node_npm_fs", 5),

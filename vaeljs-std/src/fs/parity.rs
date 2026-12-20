@@ -697,8 +697,9 @@ pub fn write_file_cancellable(
         open.mode(options.mode.unwrap_or(0o666));
         open.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
-    let mut file = ops::open_with_creation_gate(&open, path, options.create, options.create_new, 0)
-        .map_err(|e| ops::map_open_file_error(path, e))?;
+    let (mut file, _created_new) =
+        ops::open_with_creation_gate(&open, path, options.create, options.create_new, 0)
+            .map_err(|e| ops::map_open_file_error(path, e))?;
     ops::require_regular_then_prepare(&file, !options.append && !options.create_new)?;
     if let Some(mode) = options.mode {
         set_mode(&file, mode)?;

@@ -2951,6 +2951,21 @@
         return new Buffer(u8.buffer, u8.byteOffset, u8.byteLength);
     }
 
+    // Fast path for fresh native-returned Uint8Arrays (Wave 3): a
+    // host result always has `byteOffset === 0` and an exact,
+    // unshared backing buffer, so wrapping it as a Buffer needs no
+    // constructor dispatch (`throwIfOutOfBoundsView` + `typeof`
+    // ladder in `BufferImpl`). `reflectConstruct` with
+    // `BufferImpl` as newTarget is exactly the ArrayBuffer branch
+    // of the `BufferImpl` constructor. Any other view (subarray
+    // with offset, existing Buffer) falls back to `toBuffer`.
+    function toBufferFast(u8) {
+        if (taByteOffsetOf(u8) === 0) {
+            return reflectConstruct(BufferImpl, [taBufferOf(u8), 0, taByteLengthOf(u8)], BufferImpl);
+        }
+        return toBuffer(u8);
+    }
+
     const blobState = new makeWeakMap();
 
     // Table-free empty part table for empty `Blob.slice()` results:

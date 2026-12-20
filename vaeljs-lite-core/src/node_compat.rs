@@ -5163,27 +5163,22 @@ fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray
     TypedArray::<u8>::new(ctx, bytes)
 }
 
-fn parse_write_file_flags(ctx: &Ctx<'_>, flags: Opt<Value<'_>>) -> Result<(bool, bool, bool, u32)> {
-    let (mut create, mut create_new, mut truncate, mut open_flags) = (true, false, true, 0u32);
-    if let Some(value) = flags.0
-        && value.is_object()
-    {
-        let obj = value.as_object().ok_or(rquickjs::Error::Unknown)?;
-        if let Some(v) = obj.get::<_, Option<bool>>("create")? {
-            create = v;
-        }
-        if let Some(v) = obj.get::<_, Option<bool>>("createNew")? {
-            create_new = v;
-        }
-        if let Some(v) = obj.get::<_, Option<bool>>("truncate")? {
-            truncate = v;
-        }
-        if let Some(v) = obj.get::<_, Option<u32>>("openFlags")? {
-            open_flags = v;
-        }
+/// Primitive write-options mask (Wave 3 / FS-5), shared layout with
+/// the V8 ops: bit 0 = create, bit 1 = createNew, bit 2 = truncate;
+/// `open_flags` travels as a separate primitive. Decoding replaces
+/// the per-call JS object property reads on the hot path.
+const WRITE_OPT_CREATE: u32 = 1;
+const WRITE_OPT_CREATE_NEW: u32 = 2;
+const WRITE_OPT_TRUNCATE: u32 = 4;
+
+fn write_options_from_mask(mask: u32, open_flags: u32, append: bool) -> WriteOptions {
+    WriteOptions {
+        create: mask & WRITE_OPT_CREATE != 0,
+        create_new: mask & WRITE_OPT_CREATE_NEW != 0,
+        append,
+        truncate: mask & WRITE_OPT_TRUNCATE != 0,
+        open_flags,
     }
-    let _ = ctx;
-    Ok((create, create_new, truncate, open_flags))
 }
 
 fn host_fs_write_file_sync<'js>(
@@ -5192,7 +5187,8 @@ fn host_fs_write_file_sync<'js>(
     data: Value<'js>,
     append: bool,
     mode: u32,
-    flags: Opt<Value<'js>>,
+    flags_mask: u32,
+    open_flags: u32,
 ) -> Result<()> {
     let (path_buf, fast_path) = lite_fs_check_and_fast(
         &ctx,
@@ -5201,15 +5197,7 @@ fn host_fs_write_file_sync<'js>(
         false,
     )?;
 
-    // Flag parsing may run JS getters, so it stays before the borrow.
-    let (create, create_new, truncate, open_flags) = parse_write_file_flags(&ctx, flags)?;
-    let opts = WriteOptions {
-        create,
-        create_new,
-        append,
-        truncate,
-        open_flags,
-    };
+    let opts = write_options_from_mask(flags_mask, open_flags, append);
     // Zero-copy borrow (FS-2): write straight from the guest slice
     // inside the closure; the pure-Rust `FsError` crosses the borrow
     // out and becomes a JS error only after it ends.
@@ -8297,6 +8285,7 @@ fn host_fs_npm_read_async<'js>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn host_fs_write_file_async<'js>(
     ctx: Ctx<'js>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
@@ -8304,10 +8293,10 @@ fn host_fs_write_file_async<'js>(
     data: Value<'js>,
     append: bool,
     mode: u32,
-    flags: Opt<Value<'js>>,
+    flags_mask: u32,
+    open_flags: u32,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
-        let (create, create_new, truncate, open_flags) = parse_write_file_flags(ctx, flags)?;
         let bytes = read_bytes(ctx, &data, "data must be a Uint8Array")?;
         let resolved = lite_fs_check(
             ctx,
@@ -8320,13 +8309,7 @@ fn host_fs_write_file_async<'js>(
             ctx,
             reactor,
             move || {
-                let write_options = WriteOptions {
-                    create,
-                    create_new,
-                    append,
-                    truncate,
-                    open_flags,
-                };
+                let write_options = write_options_from_mask(flags_mask, open_flags, append);
                 if checked {
                     write_file_checked_nofollow(&resolved, &bytes, write_options, mode)
                 } else {
@@ -8500,6 +8483,61 @@ fn host_fs_readdir_async<'js>(
         |ctx, res| match res {
             Ok((entries, path)) => {
                 resolve_dir_entries(ctx, dir_entries_to_js(ctx, entries, &path)?)
+            }
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+/// Name-only async `readdir` (Wave 3): mirrors
+/// `host_fs_readdir_names_sync` on the reactor worker, returning a
+/// plain string array instead of per-entry DTO objects.
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_readdir_names_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    let (resolved, fast_path) = lite_fs_check_and_fast(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let snap = if fast_path {
+        None
+    } else {
+        Some(crate::perm_state::snapshot(&ctx))
+    };
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || {
+            let entries = if fast_path {
+                read_dir(&resolved_text)
+            } else {
+                read_dir_checked_nofollow(&resolved)
+            }?;
+            let mut names = Vec::with_capacity(entries.len());
+            for entry in entries {
+                if let Some(snap) = snap.as_ref() {
+                    let child = std::path::Path::new(&resolved_text).join(&entry.name);
+                    if !lite_entry_visible(snap, &child.to_string_lossy(), entry.is_directory) {
+                        continue;
+                    }
+                }
+                names.push(entry.name);
+            }
+            Ok::<_, FsError>(names)
+        },
+        |ctx, res| match res {
+            Ok(names) => {
+                let arr = Array::new(ctx.clone())?;
+                for (idx, name) in names.into_iter().enumerate() {
+                    arr.set(idx, name)?;
+                }
+                resolve_dir_entries(ctx, arr)
             }
             Err(err) => fs_error_outcome(ctx, err),
         },
@@ -14444,8 +14482,9 @@ pub(super) fn install<'js>(
              data: Value<'js>,
              append: bool,
              mode: u32,
-             flags: Opt<Value<'js>>| {
-                host_fs_write_file_async(ctx, r, path, data, append, mode, flags)
+             flags_mask: u32,
+             open_flags: u32| {
+                host_fs_write_file_async(ctx, r, path, data, append, mode, flags_mask, open_flags)
             }
         );
         bind_reactor!("fsStatAsync", |ctx, r, path: String, follow: bool| {
@@ -14456,6 +14495,9 @@ pub(super) fn install<'js>(
         });
         bind_reactor!("fsReaddirAsync", |ctx, r, path: String| {
             host_fs_readdir_async(ctx, r, path)
+        });
+        bind_reactor!("fsReaddirNamesAsync", |ctx, r, path: String| {
+            host_fs_readdir_names_async(ctx, r, path)
         });
         bind_reactor!("fsReaddirRecursiveAsync", |ctx, r, path: String| {
             host_fs_readdir_recursive_async(ctx, r, path)

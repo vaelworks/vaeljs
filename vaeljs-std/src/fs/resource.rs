@@ -200,8 +200,12 @@ impl FileResourceTable {
             // the worker before the regular-file gate runs.
             open.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
-        let file = ops::open_with_creation_gate(&open, path, options.create, options.create_new, 0)
-            .map_err(|e| ops::map_open_file_error(path, e))?;
+        // The descriptor is retained for later I/O, so the
+        // regular-file preparation below runs unconditionally (it
+        // also clears the internal `O_NONBLOCK`).
+        let (file, _created_new) =
+            ops::open_with_creation_gate(&open, path, options.create, options.create_new, 0)
+                .map_err(|e| ops::map_open_file_error(path, e))?;
         #[cfg(unix)]
         ops::require_regular_then_prepare(&file, options.truncate)?;
         #[cfg(not(unix))]
