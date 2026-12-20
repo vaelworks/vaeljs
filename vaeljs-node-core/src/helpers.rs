@@ -387,13 +387,19 @@ macro_rules! lazy_group_factory {
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,
-        formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
-        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual, innerDeepEqual,
+        formatArgTypeReceived, getOwnPropertyDescriptor, getPrototypeOf,
+        hasOwn, installLegacyCallable,
+        webFetchExports, vaelMessageEventHolder, vaelEventTargetListenersHolder,
+        captureCreationContextRun, numberCoerce, BigIntCtor, dateNow,
+        arrayPrototype, webCrypto, keyObjectMaterial,
+        makeInt32Array, throwIfOutOfBoundsView, encodeStringToBytes, getBlobStateRaw, isDetachedBuffer,
+        bootNumberParseFloat, bootAbortControllerCtor, bootAbortSignalCtor,
+        resolvedStructuredClone, resolvedDOMException, _ensureGroup, wrapAsyncCallback,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, osSignals, ownOpt, inheritedOpt, pathMod,
-        processMod, promiseThen, bootPromiseThen, bootArraySort, bootArraySlice, numberToString, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, bootPromiseThen, bootArraySort, bootArraySlice, numberToString, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, scheduleNextTick, applyTtyWriteStreamSurface, ttyWriteCursorTo, ttyWriteMoveCursor,
         ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
         setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -405,18 +411,17 @@ macro_rules! lazy_group_factory {
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, toZlibBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
         typedArrayIndexOf, typedArrayLastIndexOf, stringFromCodePoint, nonSharedView, getBlobBytes,
-        validateNonNegInt, weakMapGet, weakMapSet,
+        validateNonNegInt, weakMapGet, weakMapSet, copyUint8ArrayExact,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView, bootQueueMicrotask, bootSetHas, reflectConstruct,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         _runBuiltinSync, _bootBufferIsBuffer, _getBuiltin,
         bootstrapConsole,
         bootstrapConsoleMethods,
-        bootUrlHrefGet, bootUrlProtocolGet,
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
-        BigInt, TextDecoder, textDecoderDecode, queueMicrotask
+        BigInt, textDecoderDecode, queueMicrotask
     } = deps;
     const isBuiltinBlockedFn = typeof _isBuiltinBlocked === "function" ? _isBuiltinBlocked : null;
 "#,
@@ -477,21 +482,13 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     "\n",
     include_str!("js/url.js"),
     "\n",
-    include_str!("js/util.js"),
-    "\n",
     include_str!("js/timers.js"),
     "\n",
     STREAM_WEB_JS,
     "\n",
-    include_str!("js/perf_hooks.js"),
-    "\n",
     include_str!("js/async_hooks.js"),
     "\n",
     include_str!("js/web_fetch.js"),
-    "\n",
-    include_str!("js/web_websocket.js"),
-    "\n",
-    include_str!("js/channels.js"),
     "\n",
     r#"
     const hasOwnIntrinsic = Object.hasOwn;
@@ -526,11 +523,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     coreModules["node:url"] = urlMod;
     coreModules["node:crypto"] = cryptoMod;
     coreModules["node:events"] = eventsMod;
-    coreModules["node:util"] = utilMod;
-    coreModules["node:sys"] = utilMod;
-    coreModules["node:util/types"] = utilTypesMod;
     coreModules["node:stream/web"] = streamWebMod;
-    coreModules["node:perf_hooks"] = perfHooksMod;
     coreModules["node:async_hooks"] = asyncHooksMod;
     if (hasTimers) {
         coreModules["node:timers"] = timersMod;
@@ -538,6 +531,12 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     }
 
     const lazySpecToGroup = objectCreate(null);
+    // Cold heavy modules deferred to lazy groups (W2-4): constructed on
+    // first import / first global access, never at boot.
+    lazySpecToGroup["node:util"] = "util";
+    lazySpecToGroup["node:sys"] = "util";
+    lazySpecToGroup["node:util/types"] = "util";
+    lazySpecToGroup["node:perf_hooks"] = "perf_hooks";
     lazySpecToGroup["node:fs"] = "fs";
     if (hasFsPromises) {
         lazySpecToGroup["node:fs/promises"] = "fs";
@@ -597,10 +596,12 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     const NativeSymbolCtor = Symbol;
     const bootObjectFacade = objectFreeze({
         __proto__: null,
+        assign: Object.assign,
         create: objectCreate,
         defineProperty: objectDefineProperty,
         freeze: objectFreeze,
         getOwnPropertyDescriptor,
+        getOwnPropertyNames: Object.getOwnPropertyNames,
         getOwnPropertySymbols: Object.getOwnPropertySymbols,
         hasOwn: Object.hasOwn,
         is: Object.is,
@@ -612,8 +613,14 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         __proto__: null,
         ceil: Math.ceil,
         floor: Math.floor,
+        LN2: Math.LN2,
+        log: Math.log,
         max: Math.max,
         min: Math.min,
+        pow: Math.pow,
+        random: Math.random,
+        round: Math.round,
+        sqrt: Math.sqrt,
     });
     const bootJsonFacade = objectFreeze({
         __proto__: null,
@@ -647,6 +654,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         sym.asyncDispose = NativeSymbolCtor.asyncDispose;
         sym.asyncIterator = NativeSymbolCtor.asyncIterator;
         sym.dispose = NativeSymbolCtor.dispose;
+        sym.prototype = NativeSymbolCtor.prototype;
         sym.for = NativeSymbolCtor.for.bind(NativeSymbolCtor);
         sym.iterator = NativeSymbolCtor.iterator;
         sym.toStringTag = NativeSymbolCtor.toStringTag;
@@ -723,13 +731,13 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,
-        formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
-        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual, innerDeepEqual,
+        formatArgTypeReceived, getOwnPropertyDescriptor, getPrototypeOf,
+        hasOwn, installLegacyCallable,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, mathMin, mathMax, mathFloor, symbolIterator, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectFromEntries, objectKeys, objectSetPrototypeOf, osMeta, osMod, osSignals, ownOpt, inheritedOpt, pathMod,
-        processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, bootArraySlice, numberToString, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, nativeDlopen, promiseThen: bootPromiseThen, bootPromiseThen, bootArraySort, bootArraySlice, numberToString, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, scheduleNextTick, applyTtyWriteStreamSurface, ttyWriteCursorTo, ttyWriteMoveCursor,
         ttyWriteClearLine, ttyWriteClearScreenDown, bootBufferFrom,
         setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -741,10 +749,23 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, toZlibBytes, typedArrayProto, typedArraySet, typedArraySubarray, typedArrayFill, uint8ViewSlice,
         typedArrayIndexOf, typedArrayLastIndexOf, stringFromCodePoint, nonSharedView, getBlobBytes,
-        validateNonNegInt, weakMapGet, weakMapSet,
+        validateNonNegInt, weakMapGet, weakMapSet, copyUint8ArrayExact,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView, bootQueueMicrotask, bootSetHas, reflectConstruct,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
+        webFetchExports, vaelMessageEventHolder, vaelEventTargetListenersHolder,
+        captureCreationContextRun, numberCoerce, BigIntCtor, dateNow,
+        jsonParse, jsonStringify, arrayPrototype, webCrypto, keyObjectMaterial,
+        makeInt32Array, throwIfOutOfBoundsView, encodeStringToBytes, getBlobStateRaw, isDetachedBuffer,
+        bootNumberParseFloat, bootAbortControllerCtor, bootAbortSignalCtor,
+        get resolvedStructuredClone() { return resolvedStructuredClone; },
+        get resolvedDOMException() { return resolvedDOMException; },
+        get wrapAsyncCallback() { return wrapAsyncCallback; },
+        _ensureGroup: (groupName) => ensureGroup(groupName),
+        get _channels() {
+            ensureGroup("channels");
+            return loadedInternals["channels"]._channels;
+        },
         _runBuiltinSync: runBuiltinSync,
         _bootBufferIsBuffer: Buffer.isBuffer,
         Object: bootObjectFacade,
@@ -774,7 +795,15 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         SharedArrayBuffer: typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined,
         BigInt: bootProtos.NativeBigInt,
         queueMicrotask: bootQueueMicrotask,
-        _channels,
+        copyUint8ArrayExact,
+        // Internal (blocklist-bypassing) util access for lazy groups
+        // that consumed factory-scope util helpers before W2-4; guest
+        // `node:util` imports still honour `blocked_builtins`.
+        _getUtilInternal: () => {
+            ensureGroup("util");
+            return loadedModules["node:util"];
+        },
+        web,
         _isRealAbortSignal: (signal) => {
             try {
                 return isRealAbortSignal(signal);
@@ -851,6 +880,21 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         return undefined;
     }
 
+    // Blocklist predicate mirroring `getBuiltinModuleFn`'s checks, without
+    // resolving (and thus lazy-loading) the module: the web-globals
+    // installer uses it to leave no `performance` accessor behind when
+    // `node:perf_hooks` is blocked (NPERF-02), while still deferring the
+    // group load to first access when it is not.
+    function isBlockedBuiltinFn(specifier) {
+        if (typeof specifier !== "string") return false;
+        if (isBlockedBuiltin(specifier)) return true;
+        if (isBlockedNodeBuiltin(specifier)) return true;
+        if (isBuiltinBlocked(specifier)) return true;
+        if (specifier === "node:sys" && isBlockedNodeBuiltin("node:util")) return true;
+        return false;
+    }
+    getBuiltinModuleFn.__vaelIsBlockedBuiltin = isBlockedBuiltinFn;
+
     processMod.getBuiltinModule = getBuiltinModuleFn;
 
     const result = {
@@ -863,11 +907,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         "node:url": urlMod,
         "node:crypto": cryptoMod,
         "node:events": eventsMod,
-        "node:util": utilMod,
-        "node:sys": utilMod,
-        "node:util/types": utilTypesMod,
         "node:stream/web": streamWebMod,
-        "node:perf_hooks": perfHooksMod,
         "node:async_hooks": asyncHooksMod,
     };
     if (hasTimers) {
@@ -882,10 +922,20 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Response: webFetchExports.Response,
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
-        bindWebSocket: webSocketExports.bindWebSocket,
+        // Lazy (W2-4): reading these bag entries constructs the cold
+        // `web_websocket` / `channels` groups on first access only.
+        // `installWebGlobals` itself defers reading them behind lazy
+        // global getters, so boot never triggers the load.
+        get bindWebSocket() {
+            ensureGroup("web_websocket");
+            return loadedInternals["web_websocket"].bindWebSocket;
+        },
             eventTargetListenersHolder: vaelEventTargetListenersHolder,
             messageEventHolder: vaelMessageEventHolder,
-            isMessagePortBrand: _channels.isMessagePortBrand,
+            isMessagePortBrand: (value) => {
+                ensureGroup("channels");
+                return loadedInternals["channels"]._channels.isMessagePortBrand(value);
+            },
         inspectWebResponseBody: webFetchExports.inspectWebResponseBody,
         bindDOMException: (ctor) => {
             bindNodeDomException(ctor);
@@ -900,9 +950,18 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         getFileState,
         createBlobFromPrivateBytes,
         createFileFromPrivateBytes,
-        MessageChannel: _channels.MessageChannel,
-        MessagePort: _channels.MessagePort,
-        BroadcastChannel: _channels.BroadcastChannel,
+        get MessageChannel() {
+            ensureGroup("channels");
+            return loadedInternals["channels"]._channels.MessageChannel;
+        },
+        get MessagePort() {
+            ensureGroup("channels");
+            return loadedInternals["channels"]._channels.MessagePort;
+        },
+        get BroadcastChannel() {
+            ensureGroup("channels");
+            return loadedInternals["channels"]._channels.BroadcastChannel;
+        },
     });
     objectDefineProperty(result, "__vaelWebGlobals", {
         value: webGlobalsBag,
@@ -912,6 +971,12 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     });
     objectDefineProperty(result, "__vaelGetBuiltin", {
         value: getBuiltinModuleFn,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    objectDefineProperty(result, "__vaelIsBlockedBuiltin", {
+        value: isBlockedBuiltinFn,
         enumerable: false,
         configurable: true,
         writable: false,
@@ -963,7 +1028,10 @@ const LAZY_GROUP_STREAM_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_FS_SOURCE: &str = lazy_group_factory!(
-    r#"    const __vaelGetStreamBindings = () => ({
+    r#"    const TextDecoder = deps.TextDecoder;
+    const bootUrlHrefGet = deps.bootUrlHrefGet;
+    const bootUrlProtocolGet = deps.bootUrlProtocolGet;
+    const __vaelGetStreamBindings = () => ({
         Readable: deps._getBuiltin("node:stream").Readable,
         Writable: deps._getBuiltin("node:stream").Writable,
         kReadableState: deps._getInternal("stream").kReadableState,
@@ -998,13 +1066,13 @@ const LAZY_GROUP_STRING_DECODER_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_ASSERT_SOURCE: &str = lazy_group_factory!(
-    "",
+    r#"    const { inspect: inspectFn, isDeepStrictEqual, isDeepLooseEqual, innerDeepEqual } = deps._getUtilInternal();"#,
     include_str!("js/assert.js"),
     r#"{ modules: { "node:assert": assertCallable, "node:assert/strict": assertStrictCallable } }"#
 );
 
 const LAZY_GROUP_CONSOLE_SOURCE: &str = lazy_group_factory!(
-    "",
+    r#"    const { inspect: inspectFn, formatWithOptions } = deps._getUtilInternal();"#,
     include_str!("js/console.js"),
     r#"{ modules: { "node:console": nodeConsoleExport } }"#
 );
@@ -1037,6 +1105,7 @@ const LAZY_GROUP_CONSTANTS_SOURCE: &str = lazy_group_factory!(
 
 const LAZY_GROUP_MODULE_SOURCE: &str = lazy_group_factory!(
     r#"    const nativeDlopen = deps.nativeDlopen;
+    const setForEach = deps.setForEach;
     // Capture node:fs once (NMOD-17): repeated `findPackageJSON` calls
     // must not re-resolve the builtin through `_getBuiltin` per stat.
     const fsMod = (() => {
@@ -1088,7 +1157,8 @@ const LAZY_GROUP_TEST_REPORTERS_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_TEST_SOURCE: &str = lazy_group_factory!(
-    r#"const assertStrictCallable = deps._getBuiltin("node:assert/strict");
+    r#"const { isDeepStrictEqual } = deps._getUtilInternal();
+       const assertStrictCallable = deps._getBuiltin("node:assert/strict");
        const nodeTestNewController = deps._newAbortController;
        const nodeTestAsyncHooksMod = deps._getBuiltin("node:async_hooks");
        const testReportersMod = deps._getBuiltin("node:test/reporters");"#,
@@ -1109,13 +1179,14 @@ const LAZY_GROUP_FFI_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_SEA_SOURCE: &str = lazy_group_factory!(
-    "",
+    r#"    const TextDecoder = deps.TextDecoder;"#,
     include_str!("js/sea.js"),
     r#"{ modules: { "node:sea": seaMod } }"#
 );
 
 const LAZY_GROUP_REPL_SOURCE: &str = lazy_group_factory!(
-    "",
+    r#"    const { inspect: inspectFn } = deps._getUtilInternal();
+    const promiseThen = deps.promiseThen;"#,
     include_str!("js/repl.js"),
     r#"{ modules: { "node:repl": replMod } }"#
 );
@@ -1200,7 +1271,7 @@ const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_QUIC_SOURCE: &str = lazy_group_factory!(
-    "",
+    r#"    const setForEach = deps.setForEach;"#,
     include_str!("js/quic.js"),
     r#"{ modules: { "node:quic": quicMod } }"#
 );
@@ -1217,6 +1288,34 @@ const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
     const unrefOpPromise = host.unrefOpPromise;"#,
     include_str!("js/http2.js"),
     r#"{ modules: (() => { const m = {}; if (http2Mod !== null) m["node:http2"] = http2Mod; return m; })() }"#
+);
+
+const LAZY_GROUP_UTIL_SOURCE: &str = lazy_group_factory!(
+    r#"    const web = deps.web;
+    const jsonParse = deps.jsonParse;
+    const jsonStringify = deps.jsonStringify;"#,
+    include_str!("js/util.js"),
+    r#"{ modules: { "node:util": utilMod, "node:sys": utilMod, "node:util/types": utilTypesMod } }"#
+);
+
+const LAZY_GROUP_PERF_HOOKS_SOURCE: &str = lazy_group_factory!(
+    r#"    const jsonParse = deps.jsonParse;
+    const jsonStringify = deps.jsonStringify;"#,
+    include_str!("js/perf_hooks.js"),
+    r#"{ modules: { "node:perf_hooks": perfHooksMod } }"#
+);
+
+const LAZY_GROUP_CHANNELS_SOURCE: &str = lazy_group_factory!(
+    r#"    const ensureGroup = deps._ensureGroup;"#,
+    include_str!("js/channels.js"),
+    r#"{ modules: {}, internal: { _channels } }"#
+);
+
+const LAZY_GROUP_WEB_WEBSOCKET_SOURCE: &str = lazy_group_factory!(
+    r#"    const getBuiltinModuleFn = deps._getBuiltin;
+    const web = deps.web;"#,
+    include_str!("js/web_websocket.js"),
+    r#"{ modules: {}, internal: { bindWebSocket: webSocketExports.bindWebSocket } }"#
 );
 
 /// Returns the static factory source for a lazy `node:*` module group, or
@@ -1252,6 +1351,10 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "dns" => Some(LAZY_GROUP_DNS_SOURCE),
         "http" => Some(LAZY_GROUP_HTTP_SOURCE),
         "http2" => Some(LAZY_GROUP_HTTP2_SOURCE),
+        "util" => Some(LAZY_GROUP_UTIL_SOURCE),
+        "perf_hooks" => Some(LAZY_GROUP_PERF_HOOKS_SOURCE),
+        "channels" => Some(LAZY_GROUP_CHANNELS_SOURCE),
+        "web_websocket" => Some(LAZY_GROUP_WEB_WEBSOCKET_SOURCE),
         "quic" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_QUIC_SOURCE),
         _ => None,
     }
@@ -2151,6 +2254,8 @@ mod tests {
         assert!(!core.contains("globalThis"));
 
         let shared_groups = [
+            "util",
+            "perf_hooks",
             "stream",
             "fs",
             "child_process",

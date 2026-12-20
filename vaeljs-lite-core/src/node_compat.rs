@@ -1605,8 +1605,8 @@ pub(super) struct NodeCompatState {
     pub(super) url: Persistent<Object<'static>>,
     pub(super) crypto: Persistent<Object<'static>>,
     pub(super) events: Persistent<Object<'static>>,
-    pub(super) util: Persistent<Object<'static>>,
-    pub(super) util_types: Persistent<Object<'static>>,
+    pub(super) util: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) util_types: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) assert: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) assert_strict: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
@@ -1621,7 +1621,7 @@ pub(super) struct NodeCompatState {
     pub(super) querystring: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) zlib: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) diagnostics_channel: RefCell<Option<Persistent<Object<'static>>>>,
-    pub(super) perf_hooks: Persistent<Object<'static>>,
+    pub(super) perf_hooks: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) net: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -15249,8 +15249,8 @@ pub(super) fn install<'js>(
         url: get_mod("node:url")?,
         crypto: get_mod("node:crypto")?,
         events: get_mod("node:events")?,
-        util: get_mod("node:util")?,
-        util_types: get_mod("node:util/types")?,
+        util: RefCell::new(None),
+        util_types: RefCell::new(None),
         assert: RefCell::new(None),
         assert_strict: RefCell::new(None),
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
@@ -15265,7 +15265,7 @@ pub(super) fn install<'js>(
         querystring: RefCell::new(None),
         zlib: RefCell::new(None),
         diagnostics_channel: RefCell::new(None),
-        perf_hooks: get_mod("node:perf_hooks")?,
+        perf_hooks: RefCell::new(None),
         #[cfg(not(target_arch = "wasm32"))]
         net: RefCell::new(None),
         #[cfg(not(target_arch = "wasm32"))]
@@ -15481,9 +15481,10 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     root.set("node:url", state.url.clone().restore(ctx)?)?;
     // Blocklist-aware builtin lookup so the web-globals installer can gate
     // the `performance` surface on `node:perf_hooks` not being blocked
-    // (NPERF-02).
+    // (NPERF-02). The installer resolves `node:perf_hooks` through this
+    // lookup lazily on first performance access (W2-4), so no eager
+    // `node:perf_hooks` entry is placed on the root.
     root.set("__vaelGetBuiltin", state.get_builtin.clone().restore(ctx)?)?;
-    root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
     root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     root.set("node:timers", state.timers.clone().restore(ctx)?)?;
@@ -15845,7 +15846,7 @@ node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
 node_module_def!(NodeEventsModule, EVENTS_EXPORTS, events);
-node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
+lazy_node_module_def!(NodeUtilModule, "node:util", UTIL_EXPORTS, util);
 pub(super) struct NodeSysModule;
 
 impl RawNodeModule for NodeSysModule {
@@ -15858,11 +15859,16 @@ impl RawNodeModule for NodeSysModule {
         if let Ok(get_builtin) = process_get_builtin(ctx) {
             let _: Value<'_> = get_builtin.call(("node:sys",))?;
         }
-        let obj = resolve_module(ctx, "", |s| &s.util)?;
+        let obj = resolve_lazy_module(ctx, "node:sys", |s| &s.util)?;
         export_module_obj(ctx, def, UTIL_EXPORTS, obj)
     }
 }
-node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
+lazy_node_module_def!(
+    NodeUtilTypesModule,
+    "node:util/types",
+    UTIL_TYPES_EXPORTS,
+    util_types
+);
 lazy_node_module_def!(NodeAssertModule, "node:assert", ASSERT_EXPORTS, assert);
 lazy_node_module_def!(
     NodeAssertStrictModule,
@@ -15911,7 +15917,12 @@ lazy_node_module_def!(
     DIAGNOSTICS_CHANNEL_EXPORTS,
     diagnostics_channel
 );
-node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
+lazy_node_module_def!(
+    NodePerfHooksModule,
+    "node:perf_hooks",
+    PERF_HOOKS_EXPORTS,
+    perf_hooks
+);
 #[cfg(not(target_arch = "wasm32"))]
 lazy_node_module_def!(NodeNetModule, "node:net", NET_EXPORTS, net);
 #[cfg(not(target_arch = "wasm32"))]

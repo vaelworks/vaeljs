@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use deno_core::{JsRuntime, op2, v8};
 use deno_error::{AdditionalProperties, JsErrorBox, JsErrorClass, PropertyValue};
 use vaeljs_builtins::web_intrinsics::{
-    MAX_TEXT_DECODE_BYTES, MAX_TEXT_ENCODE_BYTES, WEB_PLATFORM_JS,
+    MAX_TEXT_DECODE_BYTES, MAX_TEXT_ENCODE_BYTES, URL_PATTERN_JS, WEB_PLATFORM_JS,
 };
 use vaeljs_builtins::web_url::{
     MAX_URL_BYTES, ParsedUrl, UrlComponent, WebUrlError, parse_url, update_url,
@@ -289,6 +289,15 @@ fn op_web_verify_hmac(
     Ok(hmac_state(scope, algorithm, key, data)?.verify(&tag))
 }
 
+/// Lazily-fetched `url_pattern.js` source (W2-4): returned to the
+/// platform installer on first `URLPattern` access only, so the 123 KB
+/// factory is neither parsed nor compiled at cold startup.
+#[op2]
+#[string]
+fn op_web_url_pattern_source() -> &'static str {
+    URL_PATTERN_JS
+}
+
 deno_core::extension!(
     vaeljs_web_platform,
     ops = [
@@ -300,6 +309,7 @@ deno_core::extension!(
         op_web_digest,
         op_web_hmac,
         op_web_verify_hmac,
+        op_web_url_pattern_source,
     ],
 );
 
@@ -317,6 +327,7 @@ pub(super) fn bootstrap(allow_crypto: bool) -> &'static str {
                 maxTextDecodeBytes: {MAX_TEXT_DECODE_BYTES},
                 urlParse: ops.op_web_url_parse,
                 urlUpdate: ops.op_web_url_update,
+                urlPatternSource: ops.op_web_url_pattern_source,
                 randomBytes: ops.op_web_random_bytes,
                 digest: ops.op_web_digest,
                 hmac: ops.op_web_hmac,

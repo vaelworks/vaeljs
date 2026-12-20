@@ -7,11 +7,17 @@ use rquickjs::{Ctx, Function, Object, Result, TypedArray, Value, qjs};
 
 use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
 
-/// Reuse Web implementations without installing their intrinsics as globals.
-fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let streams: Object = ctx.eval(format!(
-        "{}{}\nreturn streamWebMod; }})()",
-        r#"(function() {
+/// Cached private streams source (built once per process; the private
+/// fallback runs only when no genuine Web globals installed the fs
+/// signal hooks, e.g. `--no-node-compat`).
+fn private_streams_source() -> &'static str {
+    use std::sync::OnceLock;
+    static SOURCE: OnceLock<&'static str> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        Box::leak(
+            format!(
+                "{}{}\nreturn streamWebMod; }})()",
+                r#"(function() {
         const fnCallBind = fn => Function.prototype.call.bind(fn);
         const makeTypeError = TypeError, makeRangeError = RangeError, makeError = Error;
         const makeWeakMap = WeakMap, makeSet = Set;
@@ -27,11 +33,26 @@ fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             const error = new Ctor(message); defineDataProp(error, "code", code); return error;
         };
         "#,
-        STREAM_WEB_JS,
-    ))?;
+                STREAM_WEB_JS,
+            )
+            .into_boxed_str(),
+        )
+    })
+}
+
+/// Cached Web-globals factory source (see [`private_streams_source`]).
+fn web_globals_factory_source() -> &'static str {
+    use std::sync::OnceLock;
+    static SOURCE: OnceLock<&'static str> = OnceLock::new();
+    SOURCE.get_or_init(|| Box::leak(format!("(globalThis => ({WEB_GLOBALS_JS}))").into_boxed_str()))
+}
+
+/// Reuse Web implementations without installing their intrinsics as globals.
+fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let streams: Object = ctx.eval(private_streams_source())?;
     // The shared installer writes to its lexical globalThis. It can still
     // read the realm's built-in constructors without publishing Web globals.
-    let factory: Function = ctx.eval(format!("(globalThis => ({WEB_GLOBALS_JS}))"))?;
+    let factory: Function = ctx.eval(web_globals_factory_source())?;
     let modules = crate::native::new_null_proto_object(ctx)?;
     modules.set("node:stream/web", streams)?;
     let bridge: Function = ctx.eval(

@@ -3623,7 +3623,10 @@
     // -------------------------------------------------------------------------
     // node:url
     // -------------------------------------------------------------------------
-    const { URL, URLSearchParams, URLPattern } = web.url;
+    // `URLPattern` is intentionally not destructured here (W2-4): it is
+    // a lazy getter on `urlMod` (see `js/url.js`) so reading `web.url`
+    // at boot never loads `url_pattern.js`.
+    const { URL, URLSearchParams } = web.url;
 
     // SEC-R4-L2: now that `URL` is initialized, capture its brand
     // getters (see the TDZ note at their `null` declarations above).
@@ -3689,7 +3692,6 @@
         pathToFileURL,
         URL,
         URLSearchParams,
-        URLPattern,
     };
 
     // -------------------------------------------------------------------------

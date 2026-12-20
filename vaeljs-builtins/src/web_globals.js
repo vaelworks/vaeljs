@@ -123,6 +123,97 @@ function installWebGlobals(nodeModules) {
         });
     }
 
+    // Lazy global (W2-4): accessor that loads the real binding on first
+    // access only, then self-replaces with the exact data descriptor
+    // `defineGlobal` would have installed (writable + configurable,
+    // enumerable as given). Assignment before first access stores the
+    // assigned value without triggering the load. A load that yields
+    // `undefined` (blocked/absent backing module) removes the property,
+    // mirroring `defineGlobal`'s early return.
+    function defineLazyGlobal(name, load, enumerable) {
+        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
+        if (existing && existing.configurable === false) {
+            return;
+        }
+        let loaded = false;
+        let cached;
+        Object.defineProperty(globalThis, name, {
+            __proto__: null,
+            enumerable: enumerable,
+            configurable: true,
+            get: function getLazyGlobal() {
+                if (!loaded) {
+                    loaded = true;
+                    try {
+                        cached = load();
+                    } catch (_err) {
+                        cached = undefined;
+                    }
+                    try {
+                        if (cached === undefined) {
+                            delete globalThis[name];
+                        } else {
+                            Object.defineProperty(globalThis, name, {
+                                __proto__: null,
+                                value: cached,
+                                writable: true,
+                                enumerable: enumerable,
+                                configurable: true,
+                            });
+                        }
+                    } catch (_err) {}
+                }
+                return cached;
+            },
+            set: function setLazyGlobal(next) {
+                loaded = true;
+                cached = next;
+                try {
+                    Object.defineProperty(globalThis, name, {
+                        __proto__: null,
+                        value: next,
+                        writable: true,
+                        enumerable: enumerable,
+                        configurable: true,
+                    });
+                } catch (_err) {}
+            },
+        });
+    }
+
+    // Lazy replaceable global (W2-4): same accessor shape as
+    // `defineReplaceable` (get/set, configurable), but the backing
+    // value loads on first get; a set before any get stores the
+    // override without loading.
+    function defineLazyReplaceable(name, load, enumerable) {
+        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
+        if (existing && existing.configurable === false) {
+            return;
+        }
+        let loaded = false;
+        let current;
+        Object.defineProperty(globalThis, name, {
+            __proto__: null,
+            enumerable: enumerable,
+            configurable: true,
+            get: function getLazyValue() {
+                if (!loaded) {
+                    loaded = true;
+                    try {
+                        current = load();
+                    } catch (_err) {
+                        current = undefined;
+                    }
+                }
+                return current;
+            },
+            set: function setLazyValue(next) {
+                loaded = true;
+                current = next;
+            },
+        });
+    }
+
     function readModule(key) {
         if (nodeModules === null || nodeModules === undefined) {
             return undefined;
@@ -212,9 +303,10 @@ function installWebGlobals(nodeModules) {
         }
     }
     defineGlobal("fetch", readExport(webBag, "fetch"), true);
-    defineGlobal("MessageChannel", readExport(webBag, "MessageChannel"), false);
-    defineGlobal("MessagePort", readExport(webBag, "MessagePort"), false);
-    defineGlobal("BroadcastChannel", readExport(webBag, "BroadcastChannel"), false);
+    // Lazy (W2-4): `channels.js` (62 KB) loads on first access only.
+    defineLazyGlobal("MessageChannel", () => readExport(webBag, "MessageChannel"), false);
+    defineLazyGlobal("MessagePort", () => readExport(webBag, "MessagePort"), false);
+    defineLazyGlobal("BroadcastChannel", () => readExport(webBag, "BroadcastChannel"), false);
     // Private port-brand callback exposed from `channels.js` on the
     // private web bag: the `MessageEvent` constructor validates `source`
     // and every entry of `ports` through it (a WeakMap brand check),
@@ -236,6 +328,13 @@ function installWebGlobals(nodeModules) {
     // blocking `node:timers` (which also blocks `node:timers/promises`)
     // must not leak `globalThis.setTimeout`/`setInterval`.
     const getBuiltinForGlobals = readModule("__vaelGetBuiltin");
+    // Boot-captured blocklist predicate (attached to the resolver by the
+    // host factory, and also handed over directly where the bag carries
+    // it): answers "is this specifier blocked?" without resolving it, so
+    // the lazy `node:perf_hooks` group is not loaded just to decide
+    // whether its globals may be installed at all.
+    const isBlockedBuiltinForGlobals = readModule("__vaelIsBlockedBuiltin")
+        ?? (typeof getBuiltinForGlobals === "function" ? getBuiltinForGlobals.__vaelIsBlockedBuiltin : undefined);
     let timersMod = readModule("node:timers");
     if (typeof getBuiltinForGlobals === "function") {
         timersMod = getBuiltinForGlobals("node:timers") ?? undefined;
@@ -247,18 +346,45 @@ function installWebGlobals(nodeModules) {
     installExport(timersMod, "setInterval", true);
     installExport(timersMod, "clearInterval", true);
 
-    let perfMod = readModule("node:perf_hooks");
-    if (typeof getBuiltinForGlobals === "function") {
-        perfMod = getBuiltinForGlobals("node:perf_hooks") ?? undefined;
+    // Lazy (W2-4): `perf_hooks.js` (70 KB) loads on first access to any
+    // performance binding; the blocklist check inside
+    // `getBuiltinForGlobals` still runs before the group loads.
+    let perfModLoaded = false;
+    let perfModCache;
+    function loadPerfMod() {
+        if (!perfModLoaded) {
+            perfModLoaded = true;
+            let mod = readModule("node:perf_hooks");
+            if (typeof getBuiltinForGlobals === "function") {
+                mod = getBuiltinForGlobals("node:perf_hooks") ?? undefined;
+            }
+            perfModCache = mod;
+        }
+        return perfModCache;
     }
-    defineReplaceable("performance", readExport(perfMod, "performance"), true);
-    installExport(perfMod, "Performance", false);
-    installExport(perfMod, "PerformanceEntry", false);
-    installExport(perfMod, "PerformanceMark", false);
-    installExport(perfMod, "PerformanceMeasure", false);
-    installExport(perfMod, "PerformanceObserver", false);
-    installExport(perfMod, "PerformanceObserverEntryList", false);
-    installExport(perfMod, "PerformanceResourceTiming", false);
+    // NPERF-02: check the blocklist BEFORE installing any performance
+    // accessor. When `node:perf_hooks` is blocked no `performance` /
+    // `Performance*` property may exist on `globalThis` at all (`in`
+    // must be false), not merely an accessor yielding `undefined`.
+    // Without the boot-captured predicate, resolve through
+    // `__vaelGetBuiltin` instead (its blocklist check runs before any
+    // lazy group loads); `loadPerfMod` re-checks on first access.
+    let perfHooksBlocked = false;
+    if (typeof isBlockedBuiltinForGlobals === "function") {
+        perfHooksBlocked = isBlockedBuiltinForGlobals("node:perf_hooks") === true;
+    } else if (typeof getBuiltinForGlobals === "function") {
+        perfHooksBlocked = getBuiltinForGlobals("node:perf_hooks") === undefined;
+    }
+    if (!perfHooksBlocked) {
+        defineLazyReplaceable("performance", () => readExport(loadPerfMod(), "performance"), true);
+        defineLazyGlobal("Performance", () => readExport(loadPerfMod(), "Performance"), false);
+        defineLazyGlobal("PerformanceEntry", () => readExport(loadPerfMod(), "PerformanceEntry"), false);
+        defineLazyGlobal("PerformanceMark", () => readExport(loadPerfMod(), "PerformanceMark"), false);
+        defineLazyGlobal("PerformanceMeasure", () => readExport(loadPerfMod(), "PerformanceMeasure"), false);
+        defineLazyGlobal("PerformanceObserver", () => readExport(loadPerfMod(), "PerformanceObserver"), false);
+        defineLazyGlobal("PerformanceObserverEntryList", () => readExport(loadPerfMod(), "PerformanceObserverEntryList"), false);
+        defineLazyGlobal("PerformanceResourceTiming", () => readExport(loadPerfMod(), "PerformanceResourceTiming"), false);
+    }
 
     const streamWebMod = readModule("node:stream/web");
     installExport(streamWebMod, "ReadableStream", false);
@@ -279,7 +405,10 @@ function installWebGlobals(nodeModules) {
     // `URLPattern` is natively installed by the web-platform layer (like
     // the WHATWG URL constructors); re-exporting the `node:url` binding
     // here keeps the node-compat tier's global identical to the module.
-    installExport(readModule("node:url"), "URLPattern", false);
+    // Lazy (W2-4): reading `node:url`'s URLPattern loads `url_pattern.js`
+    // on first access only (the web-platform layer installs the same
+    // lazy binding; both self-replace with the identical constructor).
+    defineLazyGlobal("URLPattern", () => readExport(readModule("node:url"), "URLPattern"), false);
 
     if (typeof globalThis.queueMicrotask !== "function") {
         defineGlobal(
@@ -1880,11 +2009,15 @@ function installWebGlobals(nodeModules) {
     // `node:net` / `node:tls` / `node:crypto`) once this installer hands it
     // the realm's `EventTarget` and event constructors; the frozen private
     // bag carries only the one-time binder, never the class itself.
-    const bindWebSocket = readExport(webBag, "bindWebSocket");
-    let WebSocketCtor = null;
-    if (typeof bindWebSocket === "function") {
+    // Lazy (W2-4): `web_websocket.js` (91 KB) loads and binds on first
+    // access to the `WebSocket` global only.
+    defineLazyGlobal("WebSocket", () => {
+        const bindWebSocket = readExport(webBag, "bindWebSocket");
+        if (typeof bindWebSocket !== "function") {
+            return undefined;
+        }
         try {
-            WebSocketCtor = bindWebSocket({
+            return bindWebSocket({
                 __proto__: null,
                 EventTarget: EventTarget,
                 Event: Event,
@@ -1894,10 +2027,9 @@ function installWebGlobals(nodeModules) {
                 DOMException: DomExceptionCtor,
             });
         } catch (_err) {
-            WebSocketCtor = null;
+            return undefined;
         }
-    }
-    defineGlobal("WebSocket", WebSocketCtor === null ? undefined : WebSocketCtor, false);
+    }, false);
 
     const STRUCTURED_CLONE_MAX_DEPTH = 100;
     const STRUCTURED_CLONE_MAX_NODES = 65536;

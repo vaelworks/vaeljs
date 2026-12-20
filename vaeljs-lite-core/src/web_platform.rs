@@ -3,7 +3,7 @@
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray, Value};
 use vaeljs_builtins::web_intrinsics::{
-    MAX_TEXT_DECODE_BYTES, MAX_TEXT_ENCODE_BYTES, WEB_PLATFORM_JS,
+    MAX_TEXT_DECODE_BYTES, MAX_TEXT_ENCODE_BYTES, URL_PATTERN_JS, WEB_PLATFORM_JS,
 };
 use vaeljs_builtins::web_url::{MAX_URL_BYTES, ParsedUrl, UrlComponent, parse_url, update_url};
 
@@ -225,6 +225,12 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, allowed: bool) -> Result<Object<'js>>
     host.set("maxTextDecodeBytes", MAX_TEXT_DECODE_BYTES)?;
     host.set("urlParse", Function::new(ctx.clone(), url_parse)?)?;
     host.set("urlUpdate", Function::new(ctx.clone(), url_update)?)?;
+    // Lazily-fetched `url_pattern.js` source (W2-4): the closure body
+    // runs only on first `URLPattern` access.
+    host.set(
+        "urlPatternSource",
+        Function::new(ctx.clone(), || URL_PATTERN_JS)?,
+    )?;
     let allow_crypto = allowed && cfg!(any(feature = "node-compat", feature = "vael-crypto"));
     #[cfg(any(feature = "node-compat", feature = "vael-crypto"))]
     if allow_crypto {

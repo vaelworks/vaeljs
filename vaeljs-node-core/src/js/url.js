@@ -850,7 +850,30 @@
         return base.resolveObject(relative);
     }
 
-    urlMod.URLPattern = web !== null && web !== undefined && web.url ? web.url.URLPattern : undefined;
+    // Lazy (W2-4): first read loads `url_pattern.js` via the web
+    // platform's lazy URLPattern; the getter then self-replaces with a
+    // plain data property (best effort once `urlMod` is frozen below).
+    Object.defineProperty(urlMod, "URLPattern", {
+        __proto__: null, enumerable: true, configurable: true,
+        get() {
+            const ctor = web !== null && web !== undefined && web.url ? web.url.URLPattern : undefined;
+            try {
+                Object.defineProperty(urlMod, "URLPattern", {
+                    __proto__: null, value: ctor,
+                    writable: true, enumerable: true, configurable: true,
+                });
+            } catch {}
+            return ctor;
+        },
+        set(next) {
+            try {
+                Object.defineProperty(urlMod, "URLPattern", {
+                    __proto__: null, value: next,
+                    writable: true, enumerable: true, configurable: true,
+                });
+            } catch {}
+        },
+    });
     urlMod.parse = parseUrl;
     urlMod.format = formatUrl;
     urlMod.resolve = resolveUrl;

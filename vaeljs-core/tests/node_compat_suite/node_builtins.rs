@@ -336,6 +336,12 @@ fn perf_hooks_block_removes_global_performance() {
         .run_source(
             "blocked-perf.mjs",
             r#"
+if ('performance' in globalThis) {
+    throw new Error("performance property leaked past node:perf_hooks block");
+}
+if ('PerformanceObserver' in globalThis) {
+    throw new Error("PerformanceObserver property leaked past node:perf_hooks block");
+}
 if (globalThis.performance !== undefined) {
     throw new Error("performance global leaked past node:perf_hooks block");
 }

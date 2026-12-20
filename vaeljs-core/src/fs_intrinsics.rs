@@ -269,11 +269,36 @@ pub(crate) const HOST_JS: &str = r#"(() => {
     return host;
 })()"#;
 
-pub(crate) fn configure_js() -> String {
-    use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
-    [
-        r#"(() => {
+/// Small always-evaluated configurator. The 234 KB private-Web fallback
+/// (used only when the genuine Web globals were not installed, e.g.
+/// `--no-node-compat`) lives in [`private_web_js`] and is evaluated by
+/// the runtime only in that case, so the default startup path never
+/// parses it.
+pub(crate) fn configure_js() -> &'static str {
+    r#"(() => {
     globalThis.__vaelFsConfigure(() => {
+        const factory = globalThis.__vaelFsPrivateWeb;
+        if (typeof factory !== "function") {
+            throw new TypeError("Vael fs intrinsics unavailable");
+        }
+        return factory();
+    });
+    delete globalThis.__vaelFsConfigure;
+    delete globalThis.__vaelFsSignalHooks;
+    delete globalThis.__vaelFsPrivateWeb;
+})()"#
+}
+
+/// Private-namespace Web fallback (234 KB), evaluated only when the
+/// realm has no genuine Web globals / fs signal hooks. Built once and
+/// cached for the process lifetime.
+pub(crate) fn private_web_js() -> &'static str {
+    use std::sync::OnceLock;
+    use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
+    static SCRIPT: OnceLock<&'static str> = OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let source: Box<str> = [
+        r#"globalThis.__vaelFsPrivateWeb = () => {
         // The shared installer writes only into this lexical namespace.
         const globalThis = Object.create(null);
         const fnCallBind = fn => Function.prototype.call.bind(fn);
@@ -318,10 +343,11 @@ pub(crate) fn configure_js() -> String {
         globalThis.signalState = signalState;
         globalThis.subscribe = subscribe;
         return globalThis;
-    });
-    delete globalThis.__vaelFsConfigure;
-    delete globalThis.__vaelFsSignalHooks;
-})()"#,
-    ]
-    .concat()
+    };
+"#,
+            ]
+            .concat()
+            .into_boxed_str();
+        Box::leak(source)
+    })
 }

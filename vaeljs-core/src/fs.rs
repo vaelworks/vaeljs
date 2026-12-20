@@ -13,7 +13,7 @@ mod dispatch;
 use dispatch::{Backend, Output, Permit, Request};
 #[path = "fs_intrinsics.rs"]
 mod intrinsics;
-pub(crate) use intrinsics::{HOST_JS, configure_js};
+pub(crate) use intrinsics::{HOST_JS, configure_js, private_web_js};
 
 pub(crate) fn is_worker() -> bool {
     crate::runtime::is_worker()

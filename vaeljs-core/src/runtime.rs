@@ -3902,6 +3902,16 @@ impl Runtime {
             #[cfg(not(feature = "node-compat"))]
             let _ = node_globals;
             let scrub_web_globals = !cfg!(feature = "node-compat") || !node_compat;
+            // The genuine Web globals (node-compat path) already handed
+            // the fs signal hooks + streams to `__vaelFsConfigure` via
+            // `__vaelFsSignalHooks`, so the 234 KB private-namespace
+            // fallback must not even be parsed. Evaluate it only when
+            // Web globals are absent (`--no-node-compat` / minimal
+            // embedder builds), where fs still needs private hooks.
+            if scrub_web_globals {
+                js.execute_script("<vaeljs:fs-private-web>", crate::fs::private_web_js())
+                    .map_err(|error| Error::Core(error.into()))?;
+            }
             js.execute_script("<vaeljs:fs-intrinsics>", crate::fs::configure_js())
                 .map_err(|error| Error::Core(error.into()))?;
             #[cfg(feature = "vael-http")]

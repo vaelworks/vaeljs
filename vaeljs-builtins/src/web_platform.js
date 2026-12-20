@@ -6,8 +6,10 @@
     const objectKeys = Object.keys;
     const objectPrototype = Object.prototype;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const objectGetPrototypeOf = Object.getPrototypeOf;
     const arrayIsArray = Array.isArray;
     const symbolIterator = Symbol.iterator;
+    const symbolToStringTag = Symbol.toStringTag;
     const makeUint8Array = Uint8Array;
     const makeUint16Array = Uint16Array;
     const makeWeakMap = WeakMap;
@@ -15,6 +17,8 @@
     const makeTypeError = TypeError;
     const makeRangeError = RangeError;
     const makeError = Error;
+    const makeBoolean = Boolean;
+    const makeInt32Array = Int32Array;
     const numberIsInteger = Number.isInteger;
     const mathTrunc = Math.trunc;
     const reflectApplyIntrinsic = Reflect.apply;
@@ -35,6 +39,8 @@
     const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
     const stringCodePointAt = fnCallBind(String.prototype.codePointAt);
     const stringFromCharCode = String.fromCharCode;
+    const stringFromCodePoint = String.fromCodePoint;
+    const stringLastIndexOf = fnCallBind(String.prototype.lastIndexOf);
     const arrayJoin = fnCallBind(Array.prototype.join);
     const stringifyCryptoJson = JSON.stringify;
 
@@ -101,6 +107,25 @@
         objectDefineProperty(globalThis, name, { __proto__: null, value, writable: true, configurable: true });
     }
 
+    // W2-4: `url_pattern.js` (123 KB) is no longer part of this bundle.
+    // It is fetched from the host on first URLPattern access and
+    // evaluated with the realm's pristine indirect eval (captured here,
+    // before guest code can replace the global `eval`). The factory
+    // receives bootstrap-captured intrinsics via `urlPatternCaps`, so
+    // guest poisoning of `Object`/`Reflect`/`Function.prototype`
+    // before first access cannot hijack construction.
+    const indirectEval = (0, eval);
+    const urlPatternCaps = objectFreeze({
+        __proto__: null,
+        fnCallBind, makeTypeError, makeRangeError, getOwnPropertyDescriptor,
+        objectDefineProperty, objectCreate, objectGetPrototypeOf, hasOwn,
+        weakMapGet, weakMapSet, stringCoerce, stringSlice,
+        stringToLowerCase, stringToUpperCase, stringCharCodeAt,
+        stringCodePointAt, stringFromCodePoint, stringLastIndexOf,
+        makeWeakMap, makeBoolean, makeInt32Array, symbolToStringTag,
+        objectPrototype, defineDataProp,
+    });
+
     function installWebPlatform(host, allowCrypto) {
         const encoding = createTextEncoding(host.encodeUtf8, host.decodeUtf8, host.maxTextDecodeBytes);
         defineGlobal("TextEncoder", encoding.TextEncoder);
@@ -112,13 +137,30 @@
         let bindObjectUrlHooks;
         if (host.urlParse && host.urlUpdate) {
             const createdUrl = createUrl(host.urlParse, host.urlUpdate);
-            const createdUrlPattern = createUrlPattern(createdUrl.URL);
-            url = objectFreeze({
-                __proto__: null,
-                URL: createdUrl.URL,
-                URLSearchParams: createdUrl.URLSearchParams,
-                URLPattern: createdUrlPattern.URLPattern,
+            // Lazy URLPattern (W2-4): source + factory materialize on
+            // first access, whichever surface (global / `url` object /
+            // `node:url` re-export) is touched first.
+            let cachedUrlPatternFactory = null;
+            let cachedUrlPatternCtor = null;
+            function loadUrlPattern() {
+                if (cachedUrlPatternCtor !== null) return cachedUrlPatternCtor;
+                if (typeof host.urlPatternSource !== "function") return undefined;
+                if (cachedUrlPatternFactory === null) {
+                    const src = host.urlPatternSource();
+                    if (typeof src !== "string" || src.length === 0) return undefined;
+                    cachedUrlPatternFactory = indirectEval("(" + src + ")");
+                }
+                cachedUrlPatternCtor = cachedUrlPatternFactory(createdUrl.URL, urlPatternCaps).URLPattern;
+                return cachedUrlPatternCtor;
+            }
+            url = objectCreate(null);
+            defineDataProp(url, "URL", createdUrl.URL);
+            defineDataProp(url, "URLSearchParams", createdUrl.URLSearchParams);
+            objectDefineProperty(url, "URLPattern", {
+                __proto__: null, enumerable: true, configurable: true,
+                get() { return loadUrlPattern(); },
             });
+            objectFreeze(url);
             getSearchParamsEntries = createdUrl.getSearchParamsEntries;
             // Private object-URL registry hooks: only the trusted
             // `node:buffer` factory (which owns the Blob brand) binds
@@ -127,7 +169,47 @@
             bindObjectUrlHooks = createdUrl.bindObjectUrlHooks;
             defineGlobal("URL", url.URL);
             defineGlobal("URLSearchParams", url.URLSearchParams);
-            defineGlobal("URLPattern", url.URLPattern);
+            // Lazy global: accessor until first access, then the exact
+            // data descriptor `defineGlobal` would install (writable,
+            // non-enumerable, configurable). Assignment before first
+            // access stores the value without loading the source.
+            {
+                const existingPattern = getOwnPropertyDescriptor(globalThis, "URLPattern");
+                if (!existingPattern || existingPattern.configurable !== false) {
+                    let patternLoaded = false;
+                    let patternCached;
+                    objectDefineProperty(globalThis, "URLPattern", {
+                        __proto__: null, enumerable: false, configurable: true,
+                        get() {
+                            if (!patternLoaded) {
+                                patternLoaded = true;
+                                patternCached = loadUrlPattern();
+                                try {
+                                    if (patternCached === undefined) {
+                                        delete globalThis.URLPattern;
+                                    } else {
+                                        objectDefineProperty(globalThis, "URLPattern", {
+                                            __proto__: null, value: patternCached,
+                                            writable: true, enumerable: false, configurable: true,
+                                        });
+                                    }
+                                } catch (_err) {}
+                            }
+                            return patternCached;
+                        },
+                        set(next) {
+                            patternLoaded = true;
+                            patternCached = next;
+                            try {
+                                objectDefineProperty(globalThis, "URLPattern", {
+                                    __proto__: null, value: next,
+                                    writable: true, enumerable: false, configurable: true,
+                                });
+                            } catch (_err) {}
+                        },
+                    });
+                }
+            }
         }
 
         return {

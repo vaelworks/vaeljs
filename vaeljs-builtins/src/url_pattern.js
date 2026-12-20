@@ -4,13 +4,35 @@
     // parsed into parts, translated to a small graph program, and matched
     // with a Pike-style priority simulation whose work is linear in the
     // input length times the (bounded) program size.
-    function createUrlPattern(URLCtor) {
-        const upFromCodePoint = String.fromCodePoint;
-        const upBoolean = Boolean;
-        const upGetPrototypeOf = Object.getPrototypeOf;
-        const upStringLastIndexOf = fnCallBind(String.prototype.lastIndexOf);
-        const upInt32Array = Int32Array;
-        const upSymbolToStringTag = Symbol.toStringTag;
+    function createUrlPattern(URLCtor, caps) {
+        // W2-4: this file is evaluated lazily on first URLPattern access,
+        // so the pristine bootstrap intrinsics arrive via `caps`
+        // (captured by `web_platform.js` before any guest code runs).
+        // The live-global fallbacks serve standalone harnesses only.
+        const fnCallBind = caps && caps.fnCallBind ? caps.fnCallBind : (fn) => Reflect.apply(Function.prototype.bind, Function.prototype.call, [fn]);
+        const makeTypeError = caps && caps.makeTypeError ? caps.makeTypeError : TypeError;
+        const makeRangeError = caps && caps.makeRangeError ? caps.makeRangeError : RangeError;
+        const getOwnPropertyDescriptor = caps && caps.getOwnPropertyDescriptor ? caps.getOwnPropertyDescriptor : Object.getOwnPropertyDescriptor;
+        const objectDefineProperty = caps && caps.objectDefineProperty ? caps.objectDefineProperty : Object.defineProperty;
+        const objectCreate = caps && caps.objectCreate ? caps.objectCreate : Object.create;
+        const hasOwn = caps && caps.hasOwn ? caps.hasOwn : fnCallBind(Object.prototype.hasOwnProperty);
+        const weakMapGet = caps && caps.weakMapGet ? caps.weakMapGet : fnCallBind(WeakMap.prototype.get);
+        const weakMapSet = caps && caps.weakMapSet ? caps.weakMapSet : fnCallBind(WeakMap.prototype.set);
+        const stringCoerce = caps && caps.stringCoerce ? caps.stringCoerce : String;
+        const stringSlice = caps && caps.stringSlice ? caps.stringSlice : fnCallBind(String.prototype.slice);
+        const stringToLowerCase = caps && caps.stringToLowerCase ? caps.stringToLowerCase : fnCallBind(String.prototype.toLowerCase);
+        const stringToUpperCase = caps && caps.stringToUpperCase ? caps.stringToUpperCase : fnCallBind(String.prototype.toUpperCase);
+        const stringCharCodeAt = caps && caps.stringCharCodeAt ? caps.stringCharCodeAt : fnCallBind(String.prototype.charCodeAt);
+        const stringCodePointAt = caps && caps.stringCodePointAt ? caps.stringCodePointAt : fnCallBind(String.prototype.codePointAt);
+        const makeWeakMap = caps && caps.makeWeakMap ? caps.makeWeakMap : WeakMap;
+        const objectPrototype = caps && caps.objectPrototype ? caps.objectPrototype : Object.prototype;
+        const defineDataProp = caps && caps.defineDataProp ? caps.defineDataProp : (obj, name, value) => objectDefineProperty(obj, name, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+        const upFromCodePoint = caps && caps.stringFromCodePoint ? caps.stringFromCodePoint : String.fromCodePoint;
+        const upBoolean = caps && caps.makeBoolean ? caps.makeBoolean : Boolean;
+        const upGetPrototypeOf = caps && caps.objectGetPrototypeOf ? caps.objectGetPrototypeOf : Object.getPrototypeOf;
+        const upStringLastIndexOf = caps && caps.stringLastIndexOf ? caps.stringLastIndexOf : fnCallBind(String.prototype.lastIndexOf);
+        const upInt32Array = caps && caps.makeInt32Array ? caps.makeInt32Array : Int32Array;
+        const upSymbolToStringTag = caps && caps.symbolToStringTag ? caps.symbolToStringTag : Symbol.toStringTag;
 
         const UP_MAX_PATTERN_LENGTH = 8192;
         const UP_MAX_INPUT_LENGTH = 65536;
