@@ -800,18 +800,29 @@ await rejectsCode(() => nfsp.open(ROOT + "/secret/b.txt", "r"), "ERR_ACCESS_DENI
 
 // --- watch: create denied outside tree; poll denied after revoke -----------
 throwsCode(() => nfs.watch(ROOT + "/secret", {}), "ERR_ACCESS_DENIED", "node watch create denied");
-// `fs.watch` is policy-checked but not a `vaeljs-std` checked op: off
-// Linux it uses the polling-snapshot fallback, so in-tree creation and
-// the post-revoke poll denial behave the same on Windows.
-const watcher = nfs.watch(ROOT + "/in", { recursive: false });
-const watchErrPromise = new Promise((resolve) => watcher.on("error", resolve));
-Vael.permissions.revokeSync({ domain: "fs", verb: "watch", target: "tree:" + ROOT + "/in" });
-const watchErr = await Promise.race([
-  watchErrPromise,
-  new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
-]);
-assert(watchErr && watchErr.code === "ERR_ACCESS_DENIED", "watch denied after revoke, got: " + (watchErr && watchErr.code));
-watcher.close();
+// Grant proof before the Windows fail-closed branch: watch inside the
+// granted in tree queries as granted, so the creation denial below is
+// not vacuous.
+assert(Vael.permissions.querySync({ domain: "fs", verb: "watch", target: "path:" + ROOT + "/in" }).state === "granted", "watch: watch granted for in tree");
+if (CHECKED_FS_OK) {
+  // `fs.watch` is policy-checked but not a `vaeljs-std` checked op: off
+  // Linux it uses the polling-snapshot fallback, so in-tree creation and
+  // the post-revoke poll denial behave as asserted below.
+  const watcher = nfs.watch(ROOT + "/in", { recursive: false });
+  const watchErrPromise = new Promise((resolve) => watcher.on("error", resolve));
+  Vael.permissions.revokeSync({ domain: "fs", verb: "watch", target: "tree:" + ROOT + "/in" });
+  const watchErr = await Promise.race([
+    watchErrPromise,
+    new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+  ]);
+  assert(watchErr && watchErr.code === "ERR_ACCESS_DENIED", "watch denied after revoke, got: " + (watchErr && watchErr.code));
+  watcher.close();
+} else {
+  // Windows checked host-FS paths fail closed for `fs.watch` too:
+  // in-tree creation throws `ERR_ACCESS_DENIED` (`Permission denied:
+  // fs:watch`) instead of reaching the revoke poll in the branch above.
+  throwsCode(() => nfs.watch(ROOT + "/in", { recursive: false }), "ERR_ACCESS_DENIED", "node watch windows fail-closed");
+}
 
 // --- retained fd + promises handle writes denied after revoke --------------
 // Grant proof before the Windows fail-closed branch: the out tree exact
