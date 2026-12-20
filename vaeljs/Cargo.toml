@@ -119,7 +119,7 @@ npm = ["vaeljs-core/npm", "dep:vaeljs-npm", "dep:vaeljs-remote", "dep:url"]
 vaeljs-napi = { workspace = true, optional = true }
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
-vaeljs-core = { workspace = true, default-features = false, features = ["vael-chars", "vael-slices", "vael-strings", "repl"] }
+vaeljs-core = { workspace = true, default-features = false, features = ["vael-chars", "vael-slices", "vael-strings", "repl", "startup-snapshot"] }
 vaeljs-dbapi = { workspace = true, optional = true }
 vaeljs-dts.workspace = true
 vaeljs-lsp.workspace = true

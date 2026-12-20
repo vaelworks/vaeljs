@@ -806,8 +806,11 @@ pub(super) fn attach_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()>
         Function::new(ctx.clone(), host_cancel_timer)?,
     )?;
     define_own_prop(ctx, host, "otelOps", otel_ops)?;
-    let install_otel: Function<'js> =
-        ctx.eval(vaeljs_builtins::telemetry::OTEL_INSTALLER_SOURCE)?;
+    let install_otel: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_OTEL_QBC,
+        vaeljs_builtins::telemetry::OTEL_INSTALLER_SOURCE,
+    )?;
     define_own_prop(ctx, host, "installOtel", install_otel)?;
     Ok(())
 }

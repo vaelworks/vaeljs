@@ -19,7 +19,11 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["repl", "intl-segmenter", "vael-ansi", "vael-archive", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-s3", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
+default = ["precompiled-bytecode", "repl", "intl-segmenter", "vael-ansi", "vael-archive", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-s3", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
+# Build-time QuickJS bytecode for the static boot bundles in
+# `vaeljs-lite-core` (W2-5). Transparent optimization with source-eval
+# fallback; opt-outable with `--no-default-features`.
+precompiled-bytecode = ["vaeljs-lite-core/precompiled-bytecode"]
 # Enables the interactive REPL shell in `vaeljs-lite-core` and `vaeljs-std`.
 repl = ["vaeljs-lite-core/repl", "vaeljs-std/repl"]
 # Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

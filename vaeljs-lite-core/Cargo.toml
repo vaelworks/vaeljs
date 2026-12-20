@@ -28,12 +28,18 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "typescript", "remote", "npm"]
+default = ["precompiled-bytecode", "timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "typescript", "remote", "npm"]
 # Pure-Rust `Intl.Segmenter` (UAX #29 grapheme/word/sentence boundaries) on
 # `globalThis.Intl`. No ICU/CLDR data and no C dependency; works on `wasm32`.
 # `--no-default-features` leaves `Intl` untouched (QuickJS has no built-in
 # `Intl`, so no global is installed at all).
 intl-segmenter = ["dep:unicode-segmentation"]
+# Build-time QuickJS bytecode for the static boot bundles (W2-5 Phase B).
+# Enabled by default; `build.rs` only emits blobs when `HOST == TARGET`
+# and the target is not `wasm32`, and the runtime falls back to source
+# evaluation whenever no blob is present or fails to load. Disabling it
+# (or `--no-default-features`) keeps the source-eval startup path.
+precompiled-bytecode = ["dep:rquickjs", "dep:vaeljs-builtins", "dep:vaeljs-node-core"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -298,6 +304,19 @@ vaeljs-dbapi = { workspace = true, default-features = false, features = ["sqlite
 vaeljs-sqlite = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+
+[build-dependencies]
+# Build-time bytecode generation (W2-5): the same trusted source crates the
+# runtime already depends on; no new external crates. Optional so they are
+# compiled for the host only when `precompiled-bytecode` is enabled;
+# `--no-default-features` builds (and the wasm playground, which never
+# enables it) keep them out of the graph. They keep the normal dependency
+# names: Cargo rejects the same package under two different names in one
+# crate, which a `build_*` rename would cause since all three are also
+# normal dependencies.
+rquickjs = { package = "vaeljs-rquickjs-core", version = "=0.0.0-alpha.0", default-features = false, features = ["loader", "std"], optional = true }
+vaeljs-builtins = { workspace = true, optional = true, features = ["ansi", "assert", "concurrency", "error", "fmt", "fs", "path", "resilience", "results", "slices", "stdio", "test", "vael-log", "web-intrinsics", "web-url"] }
+vaeljs-node-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64.workspace = true

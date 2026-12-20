@@ -236,7 +236,8 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, allowed: bool) -> Result<Object<'js>>
     if allow_crypto {
         install_crypto_ops(ctx, &host)?;
     }
-    let install: Function = ctx.eval(WEB_PLATFORM_JS)?;
+    let install: Function =
+        crate::precompiled::eval_expr(ctx, crate::precompiled::WEB_PLATFORM_QBC, WEB_PLATFORM_JS)?;
     install.call((host, allow_crypto))
 }
 

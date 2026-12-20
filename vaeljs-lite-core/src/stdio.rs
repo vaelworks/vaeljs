@@ -396,7 +396,8 @@ pub(super) fn install<'js>(
             response(&ctx, outcome, None)
         })?,
     )?;
-    let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
+    let factory: Function<'js> =
+        crate::precompiled::eval_expr(ctx, crate::precompiled::VAEL_STDIO_QBC, FACTORY_SOURCE)?;
     factory.call((host, MAX_BYTES))
 }
 

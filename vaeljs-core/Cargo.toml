@@ -24,7 +24,7 @@ native-addons = ["node-compat", "dep:vaeljs-napi"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-darwin-plist", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "vael-win32-pe", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
+default = ["startup-snapshot", "vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-darwin-plist", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "vael-win32-pe", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -177,6 +177,16 @@ repl = ["vaeljs-module-policy/repl", "vaeljs-builtins/repl"]
 # Test-only fault injection for the peer-close reply branch. Never enabled by a
 # normal build; `vaeljs` enables it only for its own dev/test targets.
 test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]
+# V8 startup snapshot (W2-5 Phase B): `build.rs` pre-bakes the extension
+# ops table and the policy-free JS factory definitions into a
+# `deno_core` startup snapshot, loaded via
+# `RuntimeOptions::startup_snapshot`. Enabled by default; only generated
+# for the canonical CLI feature profiles on native `HOST == TARGET`
+# builds. Permissions, policy hooks, environment, and every other runtime
+# option are applied strictly after snapshot restore. Any other feature
+# matrix (including `--no-default-features`) falls back to source
+# evaluation at runtime.
+startup-snapshot = ["dep:deno_core", "dep:vaeljs-builtins", "dep:vaeljs-node-core"]
 
 [dependencies]
 vaeljs-napi = { workspace = true, optional = true }
@@ -214,6 +224,17 @@ tokio-rustls = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[build-dependencies]
+# Build-time V8 startup snapshot generation (W2-5): reuses the crates the
+# runtime already depends on; no new external crates. Optional so they are
+# compiled for the host only when `startup-snapshot` is enabled;
+# `--no-default-features` builds keep them out of the graph. They keep the
+# normal dependency names: Cargo rejects the same package under two
+# different names in one crate.
+deno_core = { workspace = true, optional = true }
+vaeljs-builtins = { workspace = true, optional = true, features = ["console", "web-intrinsics", "web-url"] }
+vaeljs-node-core = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vaeljs-ffi = { workspace = true, optional = true }

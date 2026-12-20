@@ -116,6 +116,7 @@
 #[cfg(feature = "npm")]
 mod github_pkg_loader;
 mod loader;
+mod precompiled;
 mod reactor;
 mod runtime;
 mod web_platform;

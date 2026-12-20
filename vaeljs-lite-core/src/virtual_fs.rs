@@ -1510,7 +1510,11 @@ pub(super) fn host<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
         Function::new(ctx.clone(), |_: Value, _: Value| {})?,
     )?;
     host.set("isWindows", false)?;
-    let path_factory: Function = ctx.eval(vaeljs_builtins::fs::PATH_FACTORY_SOURCE)?;
+    let path_factory: Function = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_PATH_FACTORY_QBC,
+        vaeljs_builtins::fs::PATH_FACTORY_SOURCE,
+    )?;
     let path_host = crate::native::new_null_proto_object(ctx)?;
     path_host.set("isWindows", false)?;
     path_host.set("readCwd", Function::new(ctx.clone(), || "/")?)?;

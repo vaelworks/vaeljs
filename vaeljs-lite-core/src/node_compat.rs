@@ -15181,11 +15181,15 @@ pub(super) fn install<'js>(
                     &format!("unknown or unsupported node module group: {group}"),
                 ));
             };
-            ctx.eval(src)
+            crate::precompiled::eval_lazy_group(&ctx, &group, src)
         },
     )?;
     let root: Object<'js> = {
-        let factory: Function<'js> = ctx.eval(vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE)?;
+        let factory: Function<'js> = crate::precompiled::eval_expr(
+            ctx,
+            crate::precompiled::NODE_FACTORY_QBC,
+            vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
+        )?;
         let web = crate::web_platform::install(ctx, allow_web_crypto)?;
         factory.call((host, load_group, web))?
     };
@@ -15492,7 +15496,8 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let factory_src = WEB_GLOBALS_SCRIPT.get_or_init(|| {
         Box::leak(format!("({})", vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE).into_boxed_str())
     });
-    let factory: Function = ctx.eval(*factory_src)?;
+    let factory: Function =
+        crate::precompiled::eval_expr(ctx, crate::precompiled::WEB_GLOBALS_QBC, factory_src)?;
     let _: Value = factory.call((root,))?;
     Ok(())
 }
@@ -15519,7 +15524,8 @@ pub(super) fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let factory_src = NODE_GLOBALS_SCRIPT.get_or_init(|| {
         Box::leak(format!("({})", vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE).into_boxed_str())
     });
-    let factory: Function = ctx.eval(*factory_src)?;
+    let factory: Function =
+        crate::precompiled::eval_expr(ctx, crate::precompiled::NODE_GLOBALS_QBC, factory_src)?;
     let _: Value = factory.call((root,))?;
     Ok(())
 }

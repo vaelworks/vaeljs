@@ -524,6 +524,9 @@ mod resilience_clock;
 mod runtime;
 #[cfg(feature = "vael-os-facades")]
 mod secret_wipe;
+#[cfg(test)]
+#[path = "../snapshot_verify.rs"]
+mod snapshot_verify;
 mod ssh;
 mod stdio;
 #[cfg(feature = "vael-strings")]

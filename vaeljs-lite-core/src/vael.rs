@@ -2862,7 +2862,11 @@ fn build_ansi<'js>(
     force_tty: Option<bool>,
     in_virtual_fs: bool,
 ) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::ansi::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_ANSI_QBC,
+        vaeljs_builtins::ansi::INSTALLER_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(
         ctx,
@@ -2915,7 +2919,11 @@ fn build_fmt<'js>(
     force_tty: Option<bool>,
     in_virtual_fs: bool,
 ) -> Result<FmtObjects<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::fmt::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_FMT_QBC,
+        vaeljs_builtins::fmt::INSTALLER_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     let write_sink = stdout.cloned();
     crate::native::define_own_prop(
@@ -3004,7 +3012,11 @@ fn build_fmt<'js>(
 
 #[cfg(feature = "vael-assert")]
 fn build_assert<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::assert::FACTORY_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_ASSERT_QBC,
+        vaeljs_builtins::assert::FACTORY_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(
         ctx,
@@ -3024,7 +3036,11 @@ fn build_assert<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
 
 #[cfg(feature = "vael-path")]
 fn build_path<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::path::FACTORY_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_PATH_QBC,
+        vaeljs_builtins::path::FACTORY_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(ctx, &host, "isWindows", vaeljs_builtins::path::is_windows())?;
     crate::native::define_own_prop(
@@ -3051,13 +3067,21 @@ fn path_read_cwd<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
 
 #[cfg(feature = "vael-error")]
 fn build_error<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::error::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_ERROR_QBC,
+        vaeljs_builtins::error::INSTALLER_SOURCE,
+    )?;
     factory.call(())
 }
 
 #[cfg(feature = "vael-results")]
 fn build_results<'js>(ctx: &Ctx<'js>, error: Option<&Object<'js>>) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::results::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_RESULTS_QBC,
+        vaeljs_builtins::results::INSTALLER_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(
         ctx,
@@ -3094,7 +3118,11 @@ fn build_concurrency<'js>(
         RefCell<crate::reactor::HostReactor>,
     >,
 ) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::concurrency::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_CONCURRENCY_QBC,
+        vaeljs_builtins::concurrency::INSTALLER_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(
         ctx,
@@ -3202,7 +3230,11 @@ fn build_resilience<'js>(
     results: Option<&Object<'js>>,
     concurrency: Option<&Object<'js>>,
 ) -> Result<ResilienceObjects<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::resilience::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_RESILIENCE_QBC,
+        vaeljs_builtins::resilience::INSTALLER_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(
         ctx,
@@ -3270,7 +3302,11 @@ fn build_resilience<'js>(
 
 #[cfg(feature = "vael-slices")]
 fn build_slices<'js>(ctx: &Ctx<'js>, chars: Option<&Object<'js>>) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::slices::FACTORY_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_SLICES_QBC,
+        vaeljs_builtins::slices::FACTORY_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     let (to_upper, to_lower) = match chars {
         Some(chars) => (
@@ -3299,7 +3335,11 @@ fn build_test<'js>(
         RefCell<crate::reactor::HostReactor>,
     >,
 ) -> Result<(Object<'js>, Function<'js>)> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::test::FACTORY_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_TEST_QBC,
+        vaeljs_builtins::test::FACTORY_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     crate::native::define_own_prop(
         ctx,
@@ -3692,7 +3732,11 @@ struct TelemetryBundle<'js> {
 
 #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
 fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
-    let factory: Function<'js> = ctx.eval(vaeljs_builtins::telemetry::INSTALLER_SOURCE)?;
+    let factory: Function<'js> = crate::precompiled::eval_expr(
+        ctx,
+        crate::precompiled::VAEL_TELEMETRY_QBC,
+        vaeljs_builtins::telemetry::INSTALLER_SOURCE,
+    )?;
     let host = crate::native::new_null_proto_object(ctx)?;
     let (
         stdout_sink,

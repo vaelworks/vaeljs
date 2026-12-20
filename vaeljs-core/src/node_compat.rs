@@ -13617,15 +13617,24 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
-fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
+fn build_v8_node_bootstrap(allow_web_crypto: bool, use_snapshot: bool) -> &'static str {
     static BOOTSTRAP: OnceLock<&'static str> = OnceLock::new();
     static WITHOUT_WEB_CRYPTO: OnceLock<&'static str> = OnceLock::new();
-    (if allow_web_crypto { &BOOTSTRAP } else { &WITHOUT_WEB_CRYPTO }).get_or_init(|| {
+    static SNAPSHOT: OnceLock<&'static str> = OnceLock::new();
+    static SNAPSHOT_WITHOUT_WEB_CRYPTO: OnceLock<&'static str> = OnceLock::new();
+    let cell = match (allow_web_crypto, use_snapshot) {
+        (true, false) => &BOOTSTRAP,
+        (false, false) => &WITHOUT_WEB_CRYPTO,
+        (true, true) => &SNAPSHOT,
+        (false, true) => &SNAPSHOT_WITHOUT_WEB_CRYPTO,
+    };
+    cell.get_or_init(|| {
         let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
         Box::leak(
             format!(
                 r#"((promiseHooks) => {{
     const ops = Deno.core.ops;
+    {snap_prelude}
     const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];
     const ffiEnabled = globalThis.__vaelFfiEnabled === true;
     const __vaelFsPermissionFastPath = globalThis.__vaelFsPermissionFastPath === true;
@@ -14956,8 +14965,21 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 }})
 "#,
                 navigator_user_agent = concat!("VaelJS/", env!("CARGO_PKG_VERSION")),
-                factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
-                web_platform = crate::web_platform::bootstrap(allow_web_crypto),
+                snap_prelude = if use_snapshot {
+                    "const __vaelSnapFactory = globalThis.__vaelSnapNodeFactory;\n    const __vaelSnapWebPlatformFn = globalThis.__vaelSnapWebPlatform;\n    delete globalThis.__vaelSnapNodeFactory;\n    delete globalThis.__vaelSnapWebPlatform;"
+                } else {
+                    ""
+                },
+                factory = if use_snapshot {
+                    "__vaelSnapFactory"
+                } else {
+                    vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE
+                },
+                web_platform = if use_snapshot {
+                    crate::web_platform::bootstrap_snapshot(allow_web_crypto)
+                } else {
+                    crate::web_platform::bootstrap(allow_web_crypto)
+                },
                 cjs_hook = "",
                 quic_enabled = cfg!(all(
                     feature = "node-quic",
@@ -15098,6 +15120,7 @@ pub(crate) fn install(
     blocked_builtins: &[String],
     sea_assets: Option<Arc<SeaAssets>>,
     promise_hooks: &v8::Global<v8::Value>,
+    use_snapshot: bool,
 ) -> Result<(), String> {
     js.op_state()
         .borrow_mut()
@@ -15159,7 +15182,10 @@ pub(crate) fn install(
     )
     .map_err(|err| err.to_string())?;
     let factory_val = js
-        .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
+        .execute_script(
+            "<vaeljs:node>",
+            build_v8_node_bootstrap(allow_web_crypto, use_snapshot),
+        )
         .map_err(|err| err.to_string())?;
     let modules_val = {
         let context = js.main_context();

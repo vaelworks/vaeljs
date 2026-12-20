@@ -338,6 +338,36 @@ pub(super) fn bootstrap(allow_crypto: bool) -> &'static str {
     })
 }
 
+/// Snapshot variant of [`bootstrap`]: the Web platform installer function
+/// is passed in from the startup snapshot (captured by the node
+/// bootstrap wrapper as `__vaelSnapWebPlatformFn`) instead of embedding
+/// source. The host ops object and `allow_crypto` are still constructed
+/// at runtime, so crypto policy is applied strictly post-snapshot.
+/// Callers must only use this when the snapshot global is present.
+#[cfg(feature = "node-compat")]
+pub(super) fn bootstrap_snapshot(allow_crypto: bool) -> &'static str {
+    static ENABLED: OnceLock<String> = OnceLock::new();
+    static DENIED: OnceLock<String> = OnceLock::new();
+    (if allow_crypto { &ENABLED } else { &DENIED }).get_or_init(|| {
+        format!(
+            r#"((ops) => __vaelSnapWebPlatformFn({{
+                __proto__: null,
+                encodeUtf8: ops.op_web_encode_utf8,
+                decodeUtf8: ops.op_web_decode_utf8,
+                maxTextDecodeBytes: {MAX_TEXT_DECODE_BYTES},
+                urlParse: ops.op_web_url_parse,
+                urlUpdate: ops.op_web_url_update,
+                urlPatternSource: ops.op_web_url_pattern_source,
+                randomBytes: ops.op_web_random_bytes,
+                digest: ops.op_web_digest,
+                hmac: ops.op_web_hmac,
+                verifyHmac: ops.op_web_verify_hmac,
+                maxHmacKeyBytes: {MAX_HMAC_KEY_BYTES},
+            }}, {allow_crypto}))(Deno.core.ops)"#,
+        )
+    })
+}
+
 pub(super) fn install(js: &mut JsRuntime, allow_crypto: bool) -> Result<(), String> {
     static ENABLED: OnceLock<String> = OnceLock::new();
     static DENIED: OnceLock<String> = OnceLock::new();
