@@ -139,6 +139,13 @@ pub struct SpawnOptions {
     pub groups: Option<Vec<u32>>,
     /// `argv[0]` for the child (Unix only; `None` uses the program path).
     pub argv0: Option<String>,
+    /// Pre-resolved executable recorded by the permission authorizer
+    /// path: when set, this exact path is executed instead of
+    /// resolving `program` again, so the authorized executable and
+    /// the executed executable can never diverge. `None` in normal
+    /// (unfiltered) spawns, which resolve via
+    /// [`resolve_program_for_spawn`].
+    pub pre_resolved_program: Option<PathBuf>,
 }
 
 impl Default for SpawnOptions {
@@ -157,6 +164,7 @@ impl Default for SpawnOptions {
             gid: None,
             groups: None,
             argv0: None,
+            pre_resolved_program: None,
         }
     }
 }
@@ -281,6 +289,185 @@ impl Drop for ChildBufferReservation {
             }
         }
     }
+}
+
+/// Resolved spawn plan handed to a [`ChildProcessPermissionAuthorizer`].
+#[derive(Clone, Debug)]
+pub struct ChildSpawnPlan {
+    /// Program spelling as supplied by the caller.
+    pub program: String,
+    /// Resolved absolute executable path, when resolution succeeded.
+    pub resolved: Option<PathBuf>,
+    /// Number of literal arguments.
+    pub argc: u32,
+    /// Child working directory, when configured.
+    pub cwd: Option<PathBuf>,
+    /// Whether a shell interpreter would interpret the command.
+    pub shell: bool,
+    /// Whether the child inherits ambient environment variables.
+    pub inherited_env: bool,
+}
+
+/// Synchronous permission hook for `node:child_process` spawning.
+///
+/// Implementations return the canonical denied `domain:verb` name;
+/// it is carried as the [`NodeCoreError::PermissionDenied`] source
+/// message so engine adapters can surface `ERR_ACCESS_DENIED`
+/// without echoing target values.
+pub trait ChildProcessPermissionAuthorizer: Send + Sync {
+    /// Authorizes one spawn plan before any process is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns the denied `domain:verb` name when the spawn must not
+    /// proceed.
+    fn authorize_spawn(&self, plan: &ChildSpawnPlan) -> Result<(), String>;
+
+    /// Authorizes one guest-requested signal delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns the denied verb name (normally `"run:kill"`).
+    fn authorize_kill(&self, pid: u32, signal: &str) -> Result<(), String>;
+
+    /// Whether ambient variable `key` may be inherited by a child.
+    fn inherit_env_allowed(&self, key: &str) -> bool {
+        let _ = key;
+        true
+    }
+}
+
+fn policy_denied_error(verb: &str) -> NodeCoreError {
+    NodeCoreError::PermissionDenied {
+        source: io::Error::new(io::ErrorKind::PermissionDenied, verb.to_owned()),
+    }
+}
+
+fn canonical_absolute(path: PathBuf) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(&path) {
+        let text = canonical.to_string_lossy();
+        for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+            if let Some(rest) = text.strip_prefix(verbatim) {
+                return PathBuf::from(format!("{unc}{rest}"));
+            }
+        }
+        for verbatim in [r"\\?\", "//?/"] {
+            if let Some(rest) = text.strip_prefix(verbatim) {
+                if rest.len() >= 3
+                    && rest.as_bytes()[0].is_ascii_alphabetic()
+                    && rest.as_bytes()[1] == b':'
+                    && matches!(rest.as_bytes()[2], b'\\' | b'/')
+                {
+                    return PathBuf::from(rest);
+                }
+                return canonical;
+            }
+        }
+        return canonical;
+    }
+    path
+}
+
+/// Resolves `program` to the absolute path an authorizer should check.
+///
+/// Uses the exact single resolution rule as spawning
+/// ([`resolve_program_for_spawn`]) against the supplied options'
+/// final environment and cwd, then canonicalizes for selector
+/// matching. On Unix the `PATH` lookup is case-sensitive, treats
+/// empty segments as the child cwd, resolves relative entries
+/// against the child cwd, requires a regular file with an execute
+/// bit, and never falls back to a default PATH when the effective
+/// environment has no `PATH`.
+#[must_use]
+pub fn resolved_program_for_authorizer(program: &str, opts: &SpawnOptions) -> Option<PathBuf> {
+    let resolved = resolve_program_for_spawn(program, opts).ok()?;
+    Some(canonical_resolved_for_authorizer(resolved, opts))
+}
+
+fn canonical_resolved_for_authorizer(resolved: PathBuf, opts: &SpawnOptions) -> PathBuf {
+    let absolute = if resolved.is_absolute() {
+        resolved
+    } else {
+        let base = opts
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join(resolved)
+    };
+    canonical_absolute(absolute)
+}
+
+/// Builds the authorization plan for one `spawn_sync` call.
+#[must_use]
+pub fn child_spawn_plan(program: &str, args: &[String], opts: &SpawnOptions) -> ChildSpawnPlan {
+    child_spawn_plan_with_resolution(program, args, opts).0
+}
+
+/// Builds the authorization plan and returns the single resolution it
+/// was derived from.
+///
+/// The program is resolved exactly ONCE against the supplied options'
+/// final environment and cwd: the returned plan carries the
+/// canonicalized form of that result for selector matching, and the
+/// returned [`Result`] carries the raw resolved path the spawner must
+/// execute verbatim (recorded as
+/// [`SpawnOptions::pre_resolved_program`]) so the authorized
+/// executable and the executed executable can never diverge. Callers
+/// must authorize the plan first and then propagate a resolution
+/// error (`?`) instead of substituting `None`, which would trigger a
+/// fresh resolution at spawn time.
+pub fn child_spawn_plan_with_resolution(
+    program: &str,
+    args: &[String],
+    opts: &SpawnOptions,
+) -> (ChildSpawnPlan, Result<PathBuf, NodeCoreError>) {
+    let resolved = resolve_program_for_spawn(program, opts);
+    let plan = ChildSpawnPlan {
+        program: program.to_owned(),
+        resolved: resolved
+            .as_ref()
+            .ok()
+            .map(|path| canonical_resolved_for_authorizer(path.clone(), opts)),
+        argc: u32::try_from(args.len()).unwrap_or(u32::MAX),
+        cwd: opts.cwd.clone(),
+        shell: false,
+        inherited_env: !opts.clear_env,
+    };
+    (plan, resolved)
+}
+
+/// Returns a sanitized copy of `opts`: when the environment is
+/// inherited (`clear_env == false`), the ambient block (explicit
+/// `env` list or the host environment) is filtered through
+/// `auth::inherit_env_allowed`.
+#[must_use]
+pub fn sanitize_child_env(
+    opts: &SpawnOptions,
+    auth: &dyn ChildProcessPermissionAuthorizer,
+) -> SpawnOptions {
+    if opts.clear_env {
+        return opts.clone();
+    }
+    let mut sanitized = opts.clone();
+    sanitized.clear_env = true;
+    sanitized.env = Some(match &opts.env {
+        Some(env) => env
+            .iter()
+            .filter(|(key, _)| auth.inherit_env_allowed(key))
+            .cloned()
+            .collect(),
+        None => std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let key = key.to_str()?.to_owned();
+                if !auth.inherit_env_allowed(&key) {
+                    return None;
+                }
+                Some((key, value.to_str()?.to_owned()))
+            })
+            .collect(),
+    });
+    sanitized
 }
 
 /// Spawns `program` directly with `args` (never via a shell) and waits for completion.
@@ -645,6 +832,52 @@ pub fn spawn_sync_with_budget(
     ))
 }
 
+/// Like [`spawn_sync`], but authorizes the spawn plan and sanitizes
+/// the inherited environment through `auth` before any process is
+/// created.
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::PermissionDenied`] (source message is the
+/// denied verb) when the authorizer vetoes the spawn, plus every
+/// error [`spawn_sync`] can return.
+pub fn spawn_sync_with_authorizer(
+    program: &str,
+    args: &[String],
+    opts: &SpawnOptions,
+    auth: &dyn ChildProcessPermissionAuthorizer,
+) -> Result<SpawnOutput, NodeCoreError> {
+    Ok(spawn_sync_with_budget_and_authorizer(program, args, opts, None, auth)?.0)
+}
+
+/// Like [`spawn_sync_with_budget`], but authorizes the spawn plan
+/// and sanitizes the inherited environment through `auth` first.
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::PermissionDenied`] (source message is the
+/// denied verb) when the authorizer vetoes the spawn, plus every
+/// error [`spawn_sync_with_budget`] can return.
+pub fn spawn_sync_with_budget_and_authorizer(
+    program: &str,
+    args: &[String],
+    opts: &SpawnOptions,
+    budget: Option<&Arc<AtomicUsize>>,
+    auth: &dyn ChildProcessPermissionAuthorizer,
+) -> Result<(SpawnOutput, ChildBufferReservation), NodeCoreError> {
+    validate_spawn_inputs(program, args, opts)?;
+    // Single-pass resolution: filter the environment FIRST, resolve
+    // the program once against that final environment and the child
+    // cwd, authorize that exact executable, and record the resolved
+    // path so the spawner executes precisely what was authorized.
+    let mut sanitized = sanitize_child_env(opts, auth);
+    let (plan, resolved) = child_spawn_plan_with_resolution(program, args, &sanitized);
+    auth.authorize_spawn(&plan)
+        .map_err(|verb| policy_denied_error(&verb))?;
+    sanitized.pre_resolved_program = Some(resolved?);
+    spawn_sync_with_budget(program, args, &sanitized, budget)
+}
+
 /// Rejects empty or NUL-containing program names, arguments, working directories,
 /// and environment keys before a child is spawned.
 ///
@@ -754,6 +987,45 @@ fn is_bare_program_name(program: &str) -> bool {
 
 /// SEC-H3: Windows strips trailing spaces/dots from file names, so
 /// `evil.cmd.`, `evil.bat ` and `PATHEXT=".BAT ;.CMD."` must be treated
+/// Effective environment value for `target` on Unix: explicit `env`
+/// entries win (exact case-sensitive key); a cleared environment has
+/// no value; otherwise the host environment supplies it (matching
+/// child inheritance when neither is configured).
+#[cfg(not(windows))]
+fn effective_env_value_unix(opts: &SpawnOptions, target: &str) -> Option<String> {
+    if let Some(env) = &opts.env {
+        let mut found = None;
+        for (key, value) in env {
+            if key == target {
+                found = Some(value.clone());
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    if opts.clear_env {
+        None
+    } else {
+        std::env::var(target).ok()
+    }
+}
+
+/// True iff `path` is a regular file with at least one execute bit.
+#[cfg(not(windows))]
+fn is_executable_unix_file(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    }
+}
+
 /// as batch files exactly like `evil.cmd` / `.BAT` / `.CMD`.
 #[cfg(any(windows, test))]
 fn strip_trailing_space_dot(value: &str) -> &str {
@@ -857,9 +1129,14 @@ fn resolve_bare_program_in_path(
 ///
 /// On Windows, a bare name is looked up in absolute `PATH` entries. When
 /// [`SpawnOptions::clear_env`] is set, `PATH` and `PATHEXT` come only from
-/// [`SpawnOptions::env`] and are not inherited from the host. On other
-/// platforms the name is returned unchanged so the operating system performs
-/// `PATH` lookup.
+/// [`SpawnOptions::env`] and are not inherited from the host. On Unix the
+/// name is resolved against the effective `PATH` only (case-sensitive
+/// `PATH` key): empty segments mean the child cwd, relative entries
+/// resolve against the child cwd, and only regular files with an execute
+/// bit match. When the effective environment has no `PATH`, resolution
+/// fails closed with `NotFound` instead of falling back to a host default
+/// PATH. A pre-resolved program recorded by the permission authorizer
+/// ([`SpawnOptions::pre_resolved_program`]) is returned verbatim.
 ///
 /// # Example
 ///
@@ -883,6 +1160,9 @@ pub fn resolve_program_for_spawn(
             return Err(NodeCoreError::InvalidInput {
                 reason: "batch files (.bat/.cmd) are not supported without a shell",
             });
+        }
+        if let Some(pre_resolved) = &opts.pre_resolved_program {
+            return Ok(pre_resolved.clone());
         }
         if !is_bare_program_name(program) {
             let resolved = PathBuf::from(program);
@@ -933,8 +1213,64 @@ pub fn resolve_program_for_spawn(
     }
     #[cfg(not(windows))]
     {
-        let _ = opts;
-        Ok(PathBuf::from(program))
+        if let Some(pre_resolved) = &opts.pre_resolved_program {
+            return Ok(pre_resolved.clone());
+        }
+        let cwd_base = opts
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cwd_abs = if cwd_base.is_absolute() {
+            cwd_base
+        } else {
+            std::env::current_dir()
+                .map(|base| base.join(&cwd_base))
+                .unwrap_or(cwd_base)
+        };
+        if program.contains('/') {
+            let path = PathBuf::from(program);
+            return Ok(if path.is_absolute() {
+                path
+            } else {
+                cwd_abs.join(path)
+            });
+        }
+        // Bare name: case-sensitive `PATH` lookup in the effective
+        // environment only. No host-default PATH fallback.
+        let path_var = effective_env_value_unix(opts, "PATH");
+        let Some(path_var) = path_var else {
+            return Err(NodeCoreError::NotFound {
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "executable not found on configured PATH",
+                ),
+            });
+        };
+        for dir_str in path_var.split(':') {
+            // POSIX: an empty segment means the child cwd; relative
+            // entries resolve against the child cwd.
+            let dir = if dir_str.is_empty() {
+                cwd_abs.clone()
+            } else {
+                let dir = PathBuf::from(dir_str);
+                if dir.is_absolute() {
+                    dir
+                } else {
+                    cwd_abs.join(dir)
+                }
+            };
+            let candidate = dir.join(program);
+            if is_executable_unix_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(NodeCoreError::NotFound {
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                "executable not found on configured PATH",
+            ),
+        })
     }
 }
 

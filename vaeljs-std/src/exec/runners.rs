@@ -143,6 +143,17 @@ impl ScriptRunner {
         }
     }
 
+    /// Whether this runner interprets its input through a shell
+    /// (`sh`, `bash`, `pwsh`, `powershell`, `cmd`), so execution
+    /// requires `run:shell` in addition to `run:spawn`.
+    #[must_use]
+    pub const fn is_shell(self) -> bool {
+        matches!(
+            self,
+            Self::Sh | Self::Bash | Self::Pwsh | Self::Powershell | Self::Cmd
+        )
+    }
+
     /// Whether `shell_args` may be supplied for this runner.
     ///
     /// Only `Sh | Bash | Pwsh | Powershell | Cmd | Deno` accept shell args;
@@ -1214,7 +1225,20 @@ pub fn apply_prepared(prepared: &PreparedRunnerCommand, base: CommandSpec) -> Co
     spec
 }
 
-fn apply_prepared_checked(
+/// The effective spec a prepared runner command will execute under:
+/// `base` with its program replaced by the runner's interpreter
+/// (Python re-resolved against `base`'s effective `PATH`) and its
+/// args replaced by the prepared argv. Any pre-resolved program
+/// recorded on `base` is dropped, since the interpreter differs.
+///
+/// Permission-checked engines authorize this exact spec (recording
+/// its resolved interpreter) before materializing temp scripts or
+/// spawning, so authorization and execution cannot diverge.
+///
+/// # Errors
+///
+/// Propagates Python interpreter lookup I/O errors.
+pub fn apply_prepared_checked(
     prepared: &PreparedRunnerCommand,
     base: &CommandSpec,
 ) -> Result<CommandSpec, ExecError> {
@@ -1225,6 +1249,35 @@ fn apply_prepared_checked(
         prepared.program.clone()
     };
     spec.args = prepared.args.clone();
+    spec.resolved_program = None;
+    Ok(spec)
+}
+
+/// Builds the authorization-only spec for a runner invocation BEFORE
+/// any temp script is materialized or filesystem probe runs: `base`
+/// (already env-filtered by checked-mode authorization) with its
+/// program replaced by the interpreter the prepared command will
+/// run — the bare runner name, or the Python interpreter resolved
+/// against `base`'s final effective `PATH` and cwd. The returned
+/// spec carries no args yet; engines authorize it with
+/// `run:shell` as appropriate, then prepare, then re-authorize the
+/// exact prepared spec from [`apply_prepared_checked`].
+///
+/// # Errors
+///
+/// Propagates Python interpreter lookup I/O errors.
+pub fn planned_runner_spec(
+    runner: ScriptRunner,
+    base: &CommandSpec,
+) -> Result<CommandSpec, ExecError> {
+    let mut spec = base.clone();
+    spec.program = if runner == ScriptRunner::Python {
+        python_program_for_spec(base)?
+    } else {
+        bare_program(runner)
+    };
+    spec.args.clear();
+    spec.resolved_program = None;
     Ok(spec)
 }
 

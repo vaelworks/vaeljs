@@ -278,6 +278,11 @@ pub(super) fn install<'js>(
                 let pointer = value_to_u64(&ctx, &pointer, "pointer")?;
                 let length = checked_usize(&ctx, length, "length")?;
                 if length == 0 {
+                    // Zero-copy views alias native memory: require the
+                    // embedder switch AND `ffi:memory` even when empty.
+                    array_buffer_runtime
+                        .authorize_memory()
+                        .map_err(|error| throw_ffi(&ctx, error))?;
                     // Match Node v26: an empty transfer is a valid empty
                     // ArrayBuffer even when the pointer is null.
                     return ArrayBuffer::new(ctx, Vec::<u8>::new());
@@ -288,6 +293,9 @@ pub(super) fn install<'js>(
                         .map_err(|error| throw_ffi(&ctx, error))?;
                     return ArrayBuffer::new(ctx, bytes);
                 }
+                array_buffer_runtime
+                    .authorize_memory()
+                    .map_err(|error| throw_ffi(&ctx, error))?;
                 if pointer == 0 {
                     return Err(throw_ffi(&ctx, FfiError::InvalidPointer));
                 }
@@ -345,6 +353,26 @@ pub(super) fn install<'js>(
                 raw_pointer_runtime
                     .check_access()
                     .map_err(|error| throw_ffi(&ctx, error))?;
+                {
+                    let snap = crate::perm_state::snapshot(&ctx);
+                    crate::perm_state::check_ffi_snapshot(
+                        &snap,
+                        vaeljs_module_policy::permissions::FfiVerb::Memory,
+                        vaeljs_module_policy::permissions::Image::Raw,
+                        None,
+                        None,
+                        "node:ffi",
+                        "getRawPointer",
+                    )
+                    .map_err(|denied| {
+                        throw_with_code(
+                            &ctx,
+                            None,
+                            Some("ERR_ACCESS_DENIED"),
+                            &format!("Permission denied: {}", denied.verb.name()),
+                        )
+                    })?;
+                }
                 // `Object::is_array_buffer` uses `JS_GetArrayBuffer` and leaves a
                 // pending QuickJS exception for non-ArrayBuffer objects, so check
                 // typed arrays first and clear the probe exception on failure.
@@ -449,6 +477,9 @@ pub(super) fn install<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, pointer: Value<'js>| -> Result<()> {
                 let pointer = value_to_u64(&ctx, &pointer, "pointer")?;
+                check_runtime
+                    .check_callback_check()
+                    .map_err(|error| throw_ffi(&ctx, error))?;
                 if check_runtime.callback_ref_count(pointer).is_none() {
                     return Err(throw_with_code(
                         &ctx,

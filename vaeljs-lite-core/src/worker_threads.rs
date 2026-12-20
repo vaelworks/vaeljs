@@ -1032,19 +1032,101 @@ where
 ///
 /// `Runtime` is single-shot, so call this at most once per runtime.
 pub fn run_entry(runtime: &mut crate::Runtime, entry: &WorkerEntry) -> WorkerExit {
-    let max_entry = vaeljs_node_core::worker_threads::MAX_WORKER_ENTRY_BYTES;
-    let result = match entry {
-        WorkerEntry::Eval(source) => runtime.run_source("<worker:eval>", source),
-        WorkerEntry::File(path) => runtime.run_bounded_file(Path::new(path), max_entry),
-        WorkerEntry::FileUrl(url) => match vaeljs_node_core::url::file_url_to_path(url) {
-            Ok(path) => runtime.run_bounded_file(Path::new(&path), max_entry),
-            Err(error) => {
+    // Re-authorize inside the worker thread right before loading the
+    // entry, against the inherited live permission engine: a parent
+    // revocation between spawn authorization and thread start must
+    // block execution, and file entries fail closed whenever the
+    // canonical path cannot be resolved or `fs:read` denies it.
+    // The verified canonical entry path from the in-thread re-check,
+    // handed directly to the loader below in checked mode: executing
+    // the raw entry spelling would re-resolve it against the live OS
+    // cwd (`process.chdir` may have moved it) and canonicalize a
+    // second time, diverging from the path that was just checked.
+    let mut verified_entry: Option<std::path::PathBuf> = None;
+    if let Some(snap) = runtime.permission_snapshot()
+        && !snap.fast_path
+    {
+        use vaeljs_module_policy::permissions::EntryKind;
+        let (kind, entry_path): (EntryKind, Option<String>) = match entry {
+            WorkerEntry::Eval(_) => (EntryKind::Eval, None),
+            WorkerEntry::File(path) => (EntryKind::File, Some(path.clone())),
+            WorkerEntry::FileUrl(url) => {
+                let path = vaeljs_node_core::url::file_url_to_path(url)
+                    .ok()
+                    .map(|path| path.to_string_lossy().into_owned());
+                (EntryKind::FileUrl, path)
+            }
+            WorkerEntry::DataUrl(_) => (EntryKind::Data, None),
+            WorkerEntry::Remote(_) => (EntryKind::Remote, None),
+            WorkerEntry::Npm(_) => (EntryKind::Npm, None),
+        };
+        if let Err(denied) = crate::perm_state::check_run_worker_snapshot(
+            &snap,
+            kind,
+            "node:worker_threads",
+            "spawn",
+        ) {
+            return WorkerExit::Uncaught {
+                name: "Error".to_owned(),
+                message: truncate_diagnostic(
+                    &format!("Permission denied: {}", denied.verb.name()),
+                    MAX_ERROR_MESSAGE_BYTES,
+                ),
+                stack: None,
+            };
+        }
+        let is_file_entry = matches!(entry, WorkerEntry::File(_) | WorkerEntry::FileUrl(_));
+        if is_file_entry {
+            let resolved = entry_path.as_deref().and_then(|path| {
+                crate::perm_state::canonical_absolute_path(&snap.cwd, Path::new(path))
+            });
+            let allowed = resolved.as_deref().is_some_and(|resolved| {
+                crate::perm_state::check_fs_canonical_snapshot(
+                    &snap,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    resolved,
+                    "node:worker_threads",
+                    "spawn",
+                )
+                .is_ok()
+            });
+            if allowed {
+                verified_entry.clone_from(&resolved);
+            }
+            if !allowed {
                 return WorkerExit::Uncaught {
-                    name: "TypeError".to_owned(),
-                    message: truncate_diagnostic(&error.to_string(), MAX_ERROR_MESSAGE_BYTES),
+                    name: "Error".to_owned(),
+                    message: truncate_diagnostic(
+                        "Permission denied: fs:read",
+                        MAX_ERROR_MESSAGE_BYTES,
+                    ),
                     stack: None,
                 };
             }
+        }
+    }
+    let max_entry = vaeljs_node_core::worker_threads::MAX_WORKER_ENTRY_BYTES;
+    let result = match entry {
+        WorkerEntry::Eval(source) => runtime.run_source("<worker:eval>", source),
+        // In checked mode `verified_entry` is the canonical path the
+        // in-thread re-check just authorized; load exactly that file
+        // instead of re-resolving the raw spelling.
+        WorkerEntry::File(path) => match &verified_entry {
+            Some(canonical) => runtime.run_bounded_canonical_file(canonical, max_entry),
+            None => runtime.run_bounded_file(Path::new(path), max_entry),
+        },
+        WorkerEntry::FileUrl(url) => match &verified_entry {
+            Some(canonical) => runtime.run_bounded_canonical_file(canonical, max_entry),
+            None => match vaeljs_node_core::url::file_url_to_path(url) {
+                Ok(path) => runtime.run_bounded_file(Path::new(&path), max_entry),
+                Err(error) => {
+                    return WorkerExit::Uncaught {
+                        name: "TypeError".to_owned(),
+                        message: truncate_diagnostic(&error.to_string(), MAX_ERROR_MESSAGE_BYTES),
+                        stack: None,
+                    };
+                }
+            },
         },
         WorkerEntry::DataUrl(url) => match decode_data_url(url) {
             Ok(source) => runtime.run_source("<worker:data>", &source),
@@ -3589,6 +3671,19 @@ fn host_worker_spawn<'js>(
             &error.to_string(),
         ));
     }
+    // Checked mode: denied env vars never leak into the worker's
+    // process-env snapshot (including SHARE_ENV snapshots).
+    let process_env: HashMap<String, String> = {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if snap.fast_path {
+            process_env
+        } else {
+            process_env
+                .into_iter()
+                .filter(|(key, _)| crate::perm_state::env_inherit_allowed_snapshot(&snap, key))
+                .collect()
+        }
+    };
 
     let entry_val: Value<'js> = options.get("entry")?;
     let entry_spec = read_bounded_js_string(
@@ -3740,6 +3835,67 @@ fn host_worker_spawn<'js>(
             ));
         }
     };
+
+    // Checked mode: `run:worker` on the entry kind gates creation
+    // before any thread starts; the child inherits the parent engine
+    // overlay through `WorkerPolicy` and can never widen it.
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path {
+            use vaeljs_module_policy::permissions::EntryKind;
+            let (kind, entry_path) = match &entry {
+                WorkerEntry::Eval(_) => (EntryKind::Eval, None),
+                WorkerEntry::File(path) => (EntryKind::File, Some(path.clone())),
+                WorkerEntry::FileUrl(url) => {
+                    let path = vaeljs_node_core::url::file_url_to_path(url)
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned());
+                    (EntryKind::FileUrl, path)
+                }
+                WorkerEntry::DataUrl(_) => (EntryKind::Data, None),
+                WorkerEntry::Remote(_) => (EntryKind::Remote, None),
+                WorkerEntry::Npm(_) => (EntryKind::Npm, None),
+            };
+            crate::perm_state::check_run_worker_snapshot(
+                &snap,
+                kind,
+                "node:worker_threads",
+                "spawn",
+            )
+            .map_err(|denied| {
+                super::node_compat::throw_with_code(
+                    &ctx,
+                    None,
+                    Some("ERR_ACCESS_DENIED"),
+                    &format!("Permission denied: {}", denied.verb.name()),
+                )
+            })?;
+            if let Some(path) = &entry_path {
+                let allowed = crate::perm_state::canonical_absolute_path(
+                    &snap.cwd,
+                    std::path::Path::new(path),
+                )
+                .is_some_and(|resolved| {
+                    crate::perm_state::check_fs_canonical_snapshot(
+                        &snap,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &resolved,
+                        "node:worker_threads",
+                        "spawn",
+                    )
+                    .is_ok()
+                });
+                if !allowed {
+                    return Err(super::node_compat::throw_with_code(
+                        &ctx,
+                        None,
+                        Some("ERR_ACCESS_DENIED"),
+                        "Permission denied: fs:read",
+                    ));
+                }
+            }
+        }
+    }
 
     // NWT-02: worker process.argv is [execPath, entry, ...options.argv],
     // never the parent process's command line.

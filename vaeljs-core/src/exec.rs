@@ -35,15 +35,16 @@ use deno_error::JsErrorBox;
 use tokio::sync::Mutex as AsyncMutex;
 use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, FileLock, LockMode, LockOptions,
-    MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync, expand_env_path,
-    is_executable_file, run_sync, spawn, split_command_line, which, which_all, which_all_with_path,
+    MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, authorize_spec_with_shell, env_var,
+    exec_sync, exec_sync_with_authorizer, expand_env_path_with, is_executable_file, run_sync,
+    run_sync_with_authorizer, spawn, split_command_line, which, which_all, which_all_with_path,
     which_with_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use vaeljs_std::exec::{
     PreparedRunnerCommand, RunnerInputKind, ScriptExecution, ScriptOptions, ScriptRunner,
-    exec_prepared_sync, exec_script, exec_script_file, parse_script,
-    prepare_runner_command_with_spec, preview_runner_command, run_prepared_sync, spawn_prepared,
+    apply_prepared_checked, exec_script, exec_script_file, parse_script, planned_runner_spec,
+    prepare_runner_command_with_spec, preview_runner_command,
 };
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -314,7 +315,17 @@ fn apply_runtime_env(_state: &OpState, spec: CommandSpec) -> Result<CommandSpec,
 fn script_env_base(state: &OpState) -> Option<BTreeMap<String, String>> {
     state
         .try_borrow::<crate::runtime::WorkerEnvStore>()
-        .map(|store| store.entries_snapshot().into_iter().collect())
+        .map(|store| {
+            let entries = store.entries_snapshot();
+            // Checked mode: denied ambient vars never reach script runners.
+            match crate::perm_state::checked_engine_for_state(state) {
+                Some((engine, _)) => entries
+                    .into_iter()
+                    .filter(|(key, _)| crate::perm_state::env_inherit_allowed(&engine, key))
+                    .collect(),
+                None => entries.into_iter().collect(),
+            }
+        })
 }
 
 #[cfg(not(any(
@@ -329,6 +340,238 @@ fn script_env_base(state: &OpState) -> Option<BTreeMap<String, String>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn script_env_base(_state: &OpState) -> Option<BTreeMap<String, String>> {
     None
+}
+
+/// Authorizes `spec` against the runtime permission gate (checked
+/// mode only) and sanitizes its inherited environment. On the sealed
+/// fast path the spec passes through untouched.
+fn checked_spec(state: &OpState, spec: &CommandSpec) -> Result<CommandSpec, ExecBindingError> {
+    match crate::perm_state::exec_authorizer_from_state(state, "vael:exec") {
+        Some(auth) => {
+            vaeljs_std::exec::authorize_spec(spec, auth.as_ref()).map_err(ExecBindingError::from)
+        }
+        None => Ok(spec.clone()),
+    }
+}
+
+/// `vael:exec/script` fails closed in checked mode with
+/// `run:shell`: the opaque script backend cannot yet mediate
+/// per-command, redirection, or file checks (§7.4 release rule), so
+/// no script execution runs at all unless the runtime is on the
+/// sealed unrestricted fast path. A missing permission state fails
+/// closed via the deny-all fallback engine.
+fn script_checked_denied(state: &OpState) -> Option<ExecBindingError> {
+    crate::perm_state::checked_engine_for_state(state).map(|_| {
+        ExecBindingError::from(ExecError::PolicyDenied {
+            permission: "run:shell",
+        })
+    })
+}
+
+/// Permission-gated environment lookup for `PathFinder`/`which`:
+/// fast path reads the host environment; checked mode requires
+/// `env:read` for the key and reads the runtime env store (never
+/// ambient host variables the store does not carry).
+fn checked_env_var(state: &OpState, name: &str) -> Option<String> {
+    match crate::perm_state::checked_engine_for_state(state) {
+        None => env_var(name),
+        Some((engine, _)) => {
+            if !crate::perm_state::env_inherit_allowed(&engine, name) {
+                return None;
+            }
+            match store_env_value(state, name) {
+                Some(value) => value,
+                None => env_var(name),
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn store_env_value(state: &OpState, name: &str) -> Option<Option<String>> {
+    let store = state.try_borrow::<crate::runtime::WorkerEnvStore>()?;
+    Some(
+        store
+            .entries_snapshot()
+            .into_iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value),
+    )
+}
+
+#[cfg(not(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+)))]
+fn store_env_value(_state: &OpState, _name: &str) -> Option<Option<String>> {
+    None
+}
+
+/// `fs:read` check for one already-resolved host path (which /
+/// is-executable probes). Denied paths are never probed.
+fn checked_fs_readable(
+    engine: &vaeljs_module_policy::permissions::PermissionEngine,
+    cwd: &Path,
+    path: &Path,
+) -> bool {
+    match crate::perm_state::canonical_absolute_path(cwd, path) {
+        Some(resolved) => crate::perm_state::check_fs_canonical(
+            engine,
+            cwd,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &resolved,
+            "vael:exec",
+            "which",
+        )
+        .is_ok(),
+        None => false,
+    }
+}
+
+/// Whether `name` is an explicit path-like executable name (contains
+/// a path separator, or a Windows drive prefix) rather than a bare
+/// program name to be searched on `PATH`.
+#[cfg(windows)]
+fn is_path_like_which_name(name: &str) -> bool {
+    name.contains('/') || name.contains('\\') || name.as_bytes().get(1) == Some(&b':')
+}
+
+/// See [`is_path_like_which_name`].
+#[cfg(not(windows))]
+fn is_path_like_which_name(name: &str) -> bool {
+    name.contains('/')
+}
+
+/// Absolutizes one `PATH`/`prepend` directory against the startup cwd
+/// (empty segments mean the startup cwd itself), so the directory
+/// handed to `which` is exactly the directory checked with `fs:read`
+/// instead of a relative spelling `which` would probe against the
+/// live OS cwd.
+fn absolutize_which_dir(cwd: &Path, dir: &Path) -> std::path::PathBuf {
+    if dir.as_os_str().is_empty() {
+        cwd.to_path_buf()
+    } else if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cwd.join(dir)
+    }
+}
+
+/// Filters `which` search inputs in checked mode: `PATH`/`PATHEXT`
+/// require `env:read`, and only directories passing `fs:read` are
+/// searched, so denied directories are never probed. Relative and
+/// empty entries are absolutized against `cwd` (the startup cwd)
+/// before the check and the absolutized directories are what gets
+/// searched. When every `PATH` directory is denied the result is
+/// `None` — a distinct empty search — never `Some("")`, which Unix
+/// `which` would turn into a probe of the live current directory.
+fn filter_which_inputs(
+    engine: &vaeljs_module_policy::permissions::PermissionEngine,
+    cwd: &Path,
+    prepend: Option<&std::ffi::OsStr>,
+    path_var: Option<String>,
+    pathext_var: Option<String>,
+) -> (Option<OsString>, Option<String>, Option<String>) {
+    let filtered_prepend = prepend.and_then(|dir| {
+        let absolute = absolutize_which_dir(cwd, Path::new(dir));
+        checked_fs_readable(engine, cwd, &absolute).then(|| absolute.as_os_str().to_owned())
+    });
+    let filtered_path = if crate::perm_state::env_inherit_allowed(engine, "PATH") {
+        path_var.and_then(|raw| {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let dirs: Vec<String> = raw
+                .split(sep)
+                .filter_map(|dir| {
+                    let absolute = absolutize_which_dir(cwd, Path::new(dir));
+                    checked_fs_readable(engine, cwd, &absolute)
+                        .then(|| absolute.to_string_lossy().into_owned())
+                })
+                .collect();
+            if dirs.is_empty() {
+                None
+            } else {
+                Some(dirs.join(&sep.to_string()))
+            }
+        })
+    } else {
+        None
+    };
+    let filtered_pathext =
+        if pathext_var.is_some() && !crate::perm_state::env_inherit_allowed(engine, "PATHEXT") {
+            None
+        } else {
+            pathext_var
+        };
+    (filtered_prepend, filtered_path, filtered_pathext)
+}
+
+/// Filters a runner spec's inherited environment WITHOUT authorizing
+/// the placeholder runner program named by the JS-side spec (for
+/// example `"python"`, where the planned interpreter may select
+/// `python3` instead). Runner ops call this first, then authorize the
+/// planned spec ([`authorize_runner_planned`]) and the exact prepared
+/// spec ([`authorize_runner_exact`]); the placeholder is never
+/// authorized, so a policy permitting the actual interpreter is not
+/// falsely rejected. Fast path returns the spec untouched.
+#[cfg(not(target_arch = "wasm32"))]
+fn runner_filtered_spec(state: &OpState, spec: &CommandSpec) -> CommandSpec {
+    match crate::perm_state::exec_authorizer_from_state(state, "vael:exec") {
+        Some(auth) => spec
+            .clone()
+            .without_resolved_program()
+            .with_filtered_inherited_env(|key| auth.inherit_env_allowed(key)),
+        None => spec.clone(),
+    }
+}
+
+/// Authorizes the planned runner interpreter (with `run:shell` for
+/// shell runners) BEFORE any temp-script disk write or filesystem
+/// probe in `prepare_from_descriptor`. Fast path is a no-op.
+#[cfg(not(target_arch = "wasm32"))]
+fn authorize_runner_planned(
+    auth: Option<&Arc<dyn vaeljs_std::exec::ExecPermissionAuthorizer>>,
+    runner: ScriptRunner,
+    spec: &CommandSpec,
+) -> Result<(), ExecBindingError> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    let planned = planned_runner_spec(runner, spec).map_err(ExecBindingError::from)?;
+    authorize_spec_with_shell(&planned, auth.as_ref(), runner.is_shell())
+        .map_err(ExecBindingError::from)?;
+    Ok(())
+}
+
+/// Authorizes the exact prepared runner command (interpreter +
+/// final filtered env + cwd) and returns the effective spec with
+/// its resolved interpreter recorded for spawn.
+#[cfg(not(target_arch = "wasm32"))]
+fn authorize_runner_exact(
+    auth: Option<&Arc<dyn vaeljs_std::exec::ExecPermissionAuthorizer>>,
+    prepared: &PreparedRunnerCommand,
+    spec: &CommandSpec,
+) -> Result<CommandSpec, ExecBindingError> {
+    let exact = apply_prepared_checked(prepared, spec).map_err(ExecBindingError::from)?;
+    match auth {
+        Some(auth) => {
+            authorize_spec_with_shell(&exact, auth.as_ref(), prepared.runner().is_shell())
+                .map_err(ExecBindingError::from)
+        }
+        None => Ok(exact),
+    }
 }
 
 /// PATH/PATHEXT snapshot from the runtime env store for `which` lookups,
@@ -378,14 +621,35 @@ fn which_with_runtime_env(
     name: &str,
     prepend: Option<&std::ffi::OsStr>,
 ) -> Result<Option<std::path::PathBuf>, ExecError> {
-    match runtime_which_path_env(state) {
-        Some((path, pathext)) => which_with_path(
-            name,
-            prepend,
-            path.as_deref().map(std::ffi::OsStr::new),
-            pathext.as_deref().map(std::ffi::OsStr::new),
-        ),
-        None => which(name, prepend),
+    match crate::perm_state::checked_engine_for_state(state) {
+        None => match runtime_which_path_env(state) {
+            Some((path, pathext)) => which_with_path(
+                name,
+                prepend,
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            ),
+            None => which(name, prepend),
+        },
+        Some((engine, cwd)) => {
+            // Explicit path-like names are probed directly by `which`,
+            // bypassing PATH directory filtering, so gate them on
+            // `fs:read` here before any filesystem probe.
+            if is_path_like_which_name(name) && !checked_fs_readable(&engine, &cwd, Path::new(name))
+            {
+                return Ok(None);
+            }
+            let (path, pathext) = runtime_which_path_env(state)
+                .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+            let (prepend, path, pathext) =
+                filter_which_inputs(&engine, &cwd, prepend, path, pathext);
+            which_with_path(
+                name,
+                prepend.as_deref(),
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            )
+        }
     }
 }
 
@@ -394,14 +658,35 @@ fn which_all_with_runtime_env(
     name: &str,
     prepend: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<std::path::PathBuf>, ExecError> {
-    match runtime_which_path_env(state) {
-        Some((path, pathext)) => which_all_with_path(
-            name,
-            prepend,
-            path.as_deref().map(std::ffi::OsStr::new),
-            pathext.as_deref().map(std::ffi::OsStr::new),
-        ),
-        None => which_all(name, prepend),
+    match crate::perm_state::checked_engine_for_state(state) {
+        None => match runtime_which_path_env(state) {
+            Some((path, pathext)) => which_all_with_path(
+                name,
+                prepend,
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            ),
+            None => which_all(name, prepend),
+        },
+        Some((engine, cwd)) => {
+            // Explicit path-like names are probed directly by `which`,
+            // bypassing PATH directory filtering, so gate them on
+            // `fs:read` here before any filesystem probe.
+            if is_path_like_which_name(name) && !checked_fs_readable(&engine, &cwd, Path::new(name))
+            {
+                return Ok(Vec::new());
+            }
+            let (path, pathext) = runtime_which_path_env(state)
+                .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+            let (prepend, path, pathext) =
+                filter_which_inputs(&engine, &cwd, prepend, path, pathext);
+            which_all_with_path(
+                name,
+                prepend.as_deref(),
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            )
+        }
     }
 }
 
@@ -2253,20 +2538,24 @@ fn op_vael_exec_parse_path_finder_options<'s>(
 }
 
 #[op2(fast)]
-fn op_vael_exec_is_executable_file(#[string] path: String) -> bool {
-    is_executable_file(Path::new(&path))
+fn op_vael_exec_is_executable_file(state: &OpState, #[string] path: String) -> bool {
+    let path = Path::new(&path);
+    match crate::perm_state::checked_engine_for_state(state) {
+        None => is_executable_file(path),
+        Some((engine, cwd)) => checked_fs_readable(&engine, &cwd, path) && is_executable_file(path),
+    }
 }
 
 #[op2]
 #[string]
-fn op_vael_exec_env_var(#[string] name: String) -> Option<String> {
-    env_var(&name)
+fn op_vael_exec_env_var(state: &OpState, #[string] name: String) -> Option<String> {
+    checked_env_var(state, &name)
 }
 
 #[op2]
 #[string]
-fn op_vael_exec_expand_env_path(#[string] template: String) -> Option<String> {
-    expand_env_path(&template)
+fn op_vael_exec_expand_env_path(state: &OpState, #[string] template: String) -> Option<String> {
+    expand_env_path_with(&template, |name| checked_env_var(state, name))
 }
 
 #[op2]
@@ -2290,14 +2579,16 @@ fn op_vael_exec_output_sync<'s>(
     spec_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let spec =
-        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
-            Ok(s) => s,
-            Err(err) => {
-                set_failure(scope, obj, &err);
-                return obj.into();
-            }
-        };
+    let spec = match parse_command_spec_obj(scope, spec_val)
+        .and_then(|s| apply_runtime_env(state, s))
+        .and_then(|s| checked_spec(state, &s))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
     let program = spec.program().to_owned();
     match exec_sync(&spec) {
         Ok(out) => match command_output_to_v8(scope, out) {
@@ -2323,13 +2614,19 @@ async fn op_vael_exec_output_async(
 ) -> ExecOpOutcome {
     let spec = match spec.0.and_then(|s| {
         let borrowed = state.borrow();
-        apply_runtime_env(&borrowed, s)
+        apply_runtime_env(&borrowed, s).and_then(|s| checked_spec(&borrowed, &s))
     }) {
         Ok(s) => s,
         Err(err) => return ExecOpOutcome::Err(err),
     };
     let program = spec.program().to_owned();
-    let join = match spawn_blocking_work(&state, move || exec_sync(&spec)) {
+    // Re-authorize inside the blocking worker right before spawn, so
+    // a revocation between queueing and execution blocks the spawn.
+    let auth = crate::perm_state::exec_authorizer_from_state(&state.borrow(), "vael:exec");
+    let join = match spawn_blocking_work(&state, move || match &auth {
+        Some(auth) => exec_sync_with_authorizer(&spec, auth.as_ref()),
+        None => exec_sync(&spec),
+    }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
     };
@@ -2350,14 +2647,16 @@ fn op_vael_exec_status_sync<'s>(
     spec_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let spec =
-        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
-            Ok(s) => s,
-            Err(err) => {
-                set_failure(scope, obj, &err);
-                return obj.into();
-            }
-        };
+    let spec = match parse_command_spec_obj(scope, spec_val)
+        .and_then(|s| apply_runtime_env(state, s))
+        .and_then(|s| checked_spec(state, &s))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
     let program = spec.program().to_owned();
     match run_sync(&spec) {
         Ok(status) => {
@@ -2381,13 +2680,18 @@ async fn op_vael_exec_status_async(
 ) -> ExecOpOutcome {
     let spec = match spec.0.and_then(|s| {
         let borrowed = state.borrow();
-        apply_runtime_env(&borrowed, s)
+        apply_runtime_env(&borrowed, s).and_then(|s| checked_spec(&borrowed, &s))
     }) {
         Ok(s) => s,
         Err(err) => return ExecOpOutcome::Err(err),
     };
     let program = spec.program().to_owned();
-    let join = match spawn_blocking_work(&state, move || run_sync(&spec)) {
+    // Re-authorize inside the blocking worker right before spawn.
+    let auth = crate::perm_state::exec_authorizer_from_state(&state.borrow(), "vael:exec");
+    let join = match spawn_blocking_work(&state, move || match &auth {
+        Some(auth) => run_sync_with_authorizer(&spec, auth.as_ref()),
+        None => run_sync(&spec),
+    }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
     };
@@ -2432,14 +2736,16 @@ fn op_vael_exec_spawn<'s>(
     spec_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let spec =
-        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
-            Ok(s) => s,
-            Err(err) => {
-                set_failure(scope, obj, &err);
-                return obj.into();
-            }
-        };
+    let spec = match parse_command_spec_obj(scope, spec_val)
+        .and_then(|s| apply_runtime_env(state, s))
+        .and_then(|s| checked_spec(state, &s))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
 
     let counts = state
         .try_borrow::<ExecState>()
@@ -3028,6 +3334,34 @@ fn op_vael_exec_child_kill<'s>(
         }
     };
 
+    // Checked mode: guest-requested signals need `run:kill` on the
+    // child's pid. Mandatory cleanup paths (dispose/timeout) bypass
+    // this op entirely and stay unconditional.
+    if let Some((engine, _cwd)) = crate::perm_state::checked_engine_for_state(state) {
+        let pid = inner
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|child| child.pid())
+            .unwrap_or(0);
+        if let Err(denied) = crate::perm_state::check_run_kill(
+            &engine,
+            pid,
+            Some(signal.as_str()),
+            "vael:exec",
+            "kill",
+        ) {
+            set_failure(
+                scope,
+                obj,
+                &ExecBindingError::from(ExecError::PolicyDenied {
+                    permission: denied.verb.name(),
+                }),
+            );
+            return obj.into();
+        }
+    }
     let mut guard = inner
         .child
         .lock()
@@ -4223,6 +4557,11 @@ fn op_vael_exec_script_output_sync<'s>(
             return obj.into();
         }
     };
+    // §7.4 opaque backend release rule: fail closed in checked mode.
+    if let Some(err) = script_checked_denied(state) {
+        set_failure(scope, obj, &err);
+        return obj.into();
+    }
     if !descriptor.options.clear_env {
         descriptor.options.env_base = script_env_base(state);
     }
@@ -4323,6 +4662,12 @@ async fn op_vael_exec_script_output_async(
         Ok(d) => d,
         Err(err) => return ExecOpOutcome::Err(err),
     };
+    {
+        let borrowed = state.borrow();
+        if let Some(err) = script_checked_denied(&borrowed) {
+            return ExecOpOutcome::Err(err);
+        }
+    }
     let (cancel_flag, in_flight_slot) = {
         let borrowed = state.borrow();
         if !descriptor.options.clear_env {
@@ -4575,14 +4920,21 @@ fn op_vael_exec_runner_output_sync<'s>(
             return obj.into();
         }
     };
-    let spec =
-        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
-            Ok(s) => s,
-            Err(err) => {
-                set_failure(scope, obj, &err);
-                return obj.into();
-            }
-        };
+    let spec = match parse_command_spec_obj(scope, spec_val)
+        .and_then(|s| apply_runtime_env(state, s))
+        .map(|s| runner_filtered_spec(state, &s))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let auth = crate::perm_state::exec_authorizer_from_state(state, "vael:exec");
+    if let Err(err) = authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec) {
+        set_failure(scope, obj, &err);
+        return obj.into();
+    }
     let prepared = match prepare_from_descriptor(&descriptor, &spec) {
         Ok(p) => p,
         Err(err) => {
@@ -4590,7 +4942,14 @@ fn op_vael_exec_runner_output_sync<'s>(
             return obj.into();
         }
     };
-    match exec_prepared_sync(&prepared, &spec) {
+    let exact = match authorize_runner_exact(auth.as_ref(), &prepared, &spec) {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    match exec_sync(&exact) {
         Ok(out) => match command_output_to_v8(scope, out) {
             Ok(val) => {
                 set_bool(scope, obj, "ok", true);
@@ -4620,16 +4979,29 @@ async fn op_vael_exec_runner_output_async(
     };
     let spec = match spec.0.and_then(|s| {
         let borrowed = state.borrow();
-        apply_runtime_env(&borrowed, s)
+        apply_runtime_env(&borrowed, s).map(|s| runner_filtered_spec(&borrowed, &s))
     }) {
         Ok(s) => s,
         Err(err) => return ExecOpOutcome::Err(err),
     };
+    let auth = crate::perm_state::exec_authorizer_from_state(&state.borrow(), "vael:exec");
     let join = match spawn_blocking_work(&state, move || {
+        authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec)?;
         let prepared = prepare_from_descriptor(&descriptor, &spec)?;
-        let program = prepared.program();
-        exec_prepared_sync(&prepared, &spec)
-            .map_err(|err| ExecBindingError::exec(err, Some(program), true))
+        let exact = authorize_runner_exact(auth.as_ref(), &prepared, &spec)?;
+        // Re-authorize the already-authorized `exact` spec right
+        // before spawn, PRESERVING its pinned `resolved_program`:
+        // authorize and execute that exact file, never a fresh
+        // re-resolution the worker thread could diverge on.
+        let exact = match &auth {
+            Some(auth) => {
+                authorize_spec_with_shell(&exact, auth.as_ref(), prepared.runner().is_shell())
+                    .map_err(ExecBindingError::from)?
+            }
+            None => exact,
+        };
+        let program = exact.program().to_owned();
+        exec_sync(&exact).map_err(|err| ExecBindingError::exec(err, Some(program), true))
         // `prepared` drops when this closure returns.
     }) {
         Ok(h) => h,
@@ -4661,14 +5033,21 @@ fn op_vael_exec_runner_status_sync<'s>(
             return obj.into();
         }
     };
-    let spec =
-        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
-            Ok(s) => s,
-            Err(err) => {
-                set_failure(scope, obj, &err);
-                return obj.into();
-            }
-        };
+    let spec = match parse_command_spec_obj(scope, spec_val)
+        .and_then(|s| apply_runtime_env(state, s))
+        .map(|s| runner_filtered_spec(state, &s))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let auth = crate::perm_state::exec_authorizer_from_state(state, "vael:exec");
+    if let Err(err) = authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec) {
+        set_failure(scope, obj, &err);
+        return obj.into();
+    }
     let prepared = match prepare_from_descriptor(&descriptor, &spec) {
         Ok(p) => p,
         Err(err) => {
@@ -4676,7 +5055,14 @@ fn op_vael_exec_runner_status_sync<'s>(
             return obj.into();
         }
     };
-    match run_prepared_sync(&prepared, &spec) {
+    let exact = match authorize_runner_exact(auth.as_ref(), &prepared, &spec) {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    match run_sync(&exact) {
         Ok(status) => {
             set_bool(scope, obj, "ok", true);
             let val = command_status_to_v8(scope, &status);
@@ -4704,16 +5090,29 @@ async fn op_vael_exec_runner_status_async(
     };
     let spec = match spec.0.and_then(|s| {
         let borrowed = state.borrow();
-        apply_runtime_env(&borrowed, s)
+        apply_runtime_env(&borrowed, s).map(|s| runner_filtered_spec(&borrowed, &s))
     }) {
         Ok(s) => s,
         Err(err) => return ExecOpOutcome::Err(err),
     };
+    let auth = crate::perm_state::exec_authorizer_from_state(&state.borrow(), "vael:exec");
     let join = match spawn_blocking_work(&state, move || {
+        authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec)?;
         let prepared = prepare_from_descriptor(&descriptor, &spec)?;
-        let program = prepared.program();
-        run_prepared_sync(&prepared, &spec)
-            .map_err(|err| ExecBindingError::exec(err, Some(program), true))
+        let exact = authorize_runner_exact(auth.as_ref(), &prepared, &spec)?;
+        // Re-authorize the already-authorized `exact` spec right
+        // before spawn, PRESERVING its pinned `resolved_program`:
+        // authorize and execute that exact file, never a fresh
+        // re-resolution the worker thread could diverge on.
+        let exact = match &auth {
+            Some(auth) => {
+                authorize_spec_with_shell(&exact, auth.as_ref(), prepared.runner().is_shell())
+                    .map_err(ExecBindingError::from)?
+            }
+            None => exact,
+        };
+        let program = exact.program().to_owned();
+        run_sync(&exact).map_err(|err| ExecBindingError::exec(err, Some(program), true))
     }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
@@ -4744,14 +5143,16 @@ fn op_vael_exec_runner_spawn<'s>(
             return obj.into();
         }
     };
-    let spec =
-        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
-            Ok(s) => s,
-            Err(err) => {
-                set_failure(scope, obj, &err);
-                return obj.into();
-            }
-        };
+    let spec = match parse_command_spec_obj(scope, spec_val)
+        .and_then(|s| apply_runtime_env(state, s))
+        .map(|s| runner_filtered_spec(state, &s))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
     // The open-children bound is charged BEFORE materializing any runner
     // temp script, so a rejected spawn never touches the filesystem.
     let counts = state
@@ -4768,6 +5169,12 @@ fn op_vael_exec_runner_spawn<'s>(
         );
         return obj.into();
     }
+    let auth = crate::perm_state::exec_authorizer_from_state(state, "vael:exec");
+    if let Err(err) = authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec) {
+        counts.open_children.fetch_sub(1, Ordering::Relaxed);
+        set_failure(scope, obj, &err);
+        return obj.into();
+    }
     let prepared = match prepare_from_descriptor(&descriptor, &spec) {
         Ok(p) => p,
         Err(err) => {
@@ -4776,7 +5183,16 @@ fn op_vael_exec_runner_spawn<'s>(
             return obj.into();
         }
     };
-    let (mut spawned, guard) = match spawn_prepared(prepared, &spec) {
+    let exact = match authorize_runner_exact(auth.as_ref(), &prepared, &spec) {
+        Ok(s) => s,
+        Err(err) => {
+            counts.open_children.fetch_sub(1, Ordering::Relaxed);
+            set_failure(scope, obj, &err);
+            return obj.into();
+        }
+    };
+    let guard = prepared;
+    let (mut spawned, guard) = match spawn(&exact).map(|child| (child, guard)) {
         Ok(pair) => pair,
         Err(err) => {
             counts.open_children.fetch_sub(1, Ordering::Relaxed);
@@ -4867,18 +5283,40 @@ async fn op_vael_exec_which_async(
         Ok(p) => p,
         Err(err) => return ExecOpOutcome::Err(err),
     };
-    let path_snapshot = {
+    let (checked, path_snapshot) = {
         let borrowed = state.borrow();
-        runtime_which_path_env(&borrowed)
+        (
+            crate::perm_state::checked_engine_for_state(&borrowed),
+            runtime_which_path_env(&borrowed),
+        )
     };
-    let join = match spawn_blocking_work(&state, move || match &path_snapshot {
-        Some((path, pathext)) => which_with_path(
-            &name,
-            prepend.as_deref(),
-            path.as_deref().map(std::ffi::OsStr::new),
-            pathext.as_deref().map(std::ffi::OsStr::new),
-        ),
-        None => which(&name, prepend.as_deref()),
+    let join = match spawn_blocking_work(&state, move || match &checked {
+        Some((engine, cwd)) => {
+            if is_path_like_which_name(&name) && !checked_fs_readable(engine, cwd, Path::new(&name))
+            {
+                return Ok(None);
+            }
+            let (path, pathext) = path_snapshot
+                .clone()
+                .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+            let (prepend, path, pathext) =
+                filter_which_inputs(engine, cwd, prepend.as_deref(), path, pathext);
+            which_with_path(
+                &name,
+                prepend.as_deref(),
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            )
+        }
+        None => match &path_snapshot {
+            Some((path, pathext)) => which_with_path(
+                &name,
+                prepend.as_deref(),
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            ),
+            None => which(&name, prepend.as_deref()),
+        },
     }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
@@ -4939,18 +5377,40 @@ async fn op_vael_exec_which_all_async(
         Ok(p) => p,
         Err(err) => return ExecOpOutcome::Err(err),
     };
-    let path_snapshot = {
+    let (checked, path_snapshot) = {
         let borrowed = state.borrow();
-        runtime_which_path_env(&borrowed)
+        (
+            crate::perm_state::checked_engine_for_state(&borrowed),
+            runtime_which_path_env(&borrowed),
+        )
     };
-    let join = match spawn_blocking_work(&state, move || match &path_snapshot {
-        Some((path, pathext)) => which_all_with_path(
-            &name,
-            prepend.as_deref(),
-            path.as_deref().map(std::ffi::OsStr::new),
-            pathext.as_deref().map(std::ffi::OsStr::new),
-        ),
-        None => which_all(&name, prepend.as_deref()),
+    let join = match spawn_blocking_work(&state, move || match &checked {
+        Some((engine, cwd)) => {
+            if is_path_like_which_name(&name) && !checked_fs_readable(engine, cwd, Path::new(&name))
+            {
+                return Ok(Vec::new());
+            }
+            let (path, pathext) = path_snapshot
+                .clone()
+                .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+            let (prepend, path, pathext) =
+                filter_which_inputs(engine, cwd, prepend.as_deref(), path, pathext);
+            which_all_with_path(
+                &name,
+                prepend.as_deref(),
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            )
+        }
+        None => match &path_snapshot {
+            Some((path, pathext)) => which_all_with_path(
+                &name,
+                prepend.as_deref(),
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            ),
+            None => which_all(&name, prepend.as_deref()),
+        },
     }) {
         Ok(h) => h,
         Err(err) => return ExecOpOutcome::Err(err),
@@ -5015,7 +5475,11 @@ fn op_vael_exec_lock_sync<'s>(
         return obj.into();
     }
 
-    match FileLock::acquire(&path, &opts) {
+    let lock_result = match crate::perm_state::exec_authorizer_from_state(state, "vael:exec") {
+        Some(auth) => FileLock::acquire_with_authorizer(&path, &opts, auth.as_ref()),
+        None => FileLock::acquire(&path, &opts),
+    };
+    match lock_result {
         Ok(lock) => {
             let mode = lock_mode_str(lock.mode());
             let rid = state.resource_table.add(FileLockResource {
@@ -5061,7 +5525,11 @@ async fn op_vael_exec_lock_async(
         ));
     }
 
-    let join = match spawn_blocking_work(&state, move || FileLock::acquire(&path, &opts)) {
+    let auth = crate::perm_state::exec_authorizer_from_state(&state.borrow(), "vael:exec");
+    let join = match spawn_blocking_work(&state, move || match &auth {
+        Some(auth) => FileLock::acquire_with_authorizer(&path, &opts, auth.as_ref()),
+        None => FileLock::acquire(&path, &opts),
+    }) {
         Ok(h) => h,
         Err(err) => {
             counts.open_locks.fetch_sub(1, Ordering::Relaxed);

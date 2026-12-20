@@ -220,6 +220,11 @@ vaeljs-sqlite = { workspace = true, optional = true }
 libc.workspace = true
 
 [dev-dependencies]
+# Self dev-dependency: enables the native-addon bridge for this
+# package's integration tests (the `napi` suite and the Phase 5A
+# `permissions_run_ffi_native` native-load cases) without turning it
+# on for library consumers.
+vaeljs-core = { path = ".", features = ["native-addons"] }
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 flate2.workspace = true
 vaeljs-dts.workspace = true

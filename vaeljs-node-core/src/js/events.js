@@ -2464,7 +2464,7 @@
             if (typeof msg === "string") {
                 const codes = [
                     "ERR_NATIVE_DENIED", "ERR_NATIVE_PATH", "ERR_NATIVE_LOAD",
-                    "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI",
+                    "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI", "ERR_ACCESS_DENIED",
                 ];
                 for (let index = 0; index < codes.length; index += 1) {
                     const code = codes[index];

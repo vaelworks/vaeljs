@@ -18,11 +18,11 @@ use std::sync::Arc;
 use deno_core::OpState;
 #[cfg(feature = "node-compat")]
 use vaeljs_module_policy::permissions::CanonicalVfsPath;
-use vaeljs_module_policy::permissions::SysVerb;
 use vaeljs_module_policy::permissions::{
     CanonicalPath, FileRole, FsVerb, Mode, Namespace, PermissionDenied, PermissionDetail,
     PermissionEngine, PermissionEvent, Phase, Verb,
 };
+use vaeljs_module_policy::permissions::{EntryKind, FfiVerb, Image, NativeVerb, RunVerb, SysVerb};
 #[cfg(any(
     feature = "vael-env",
     feature = "node-compat",
@@ -133,7 +133,22 @@ pub(crate) fn engine_from_state(state: &OpState) -> Arc<PermissionEngine> {
     }
 }
 
-fn fallback_engine() -> Arc<PermissionEngine> {
+/// Returns `(engine, startup_cwd)` when checked mode applies, or
+/// `None` on the sealed unrestricted fast path. A missing
+/// `PermissionRuntimeState` fails closed with the deny-all fallback
+/// engine (never silently unrestricted).
+#[allow(dead_code)]
+pub(crate) fn checked_engine_for_state(
+    state: &OpState,
+) -> Option<(Arc<PermissionEngine>, PathBuf)> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => Some((Arc::clone(&perm.engine), perm.startup_cwd_owned())),
+        None => Some((fallback_engine(), startup_cwd())),
+    }
+}
+
+pub(crate) fn fallback_engine() -> Arc<PermissionEngine> {
     static ENGINE: std::sync::OnceLock<Arc<PermissionEngine>> = std::sync::OnceLock::new();
     Arc::clone(ENGINE.get_or_init(|| Arc::new(PermissionEngine::deny_all())))
 }
@@ -1702,6 +1717,621 @@ pub(crate) fn download_precommit_from_state(
             }))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Run / FFI / native permission checks (Phase 5A)
+//
+// Every process spawn, signal delivery, worker creation, FFI effect
+// and native addon load is authorized in Rust at the effect boundary
+// before the OS operation starts. Callers skip these helpers entirely
+// on the sealed unrestricted fast path. Denials carry only the
+// canonical `domain:verb` name — never target values.
+// ---------------------------------------------------------------------------
+
+fn run_denied(verb: RunVerb, operation: &str) -> PermissionDenied {
+    PermissionDenied {
+        verb: Verb::Run(verb),
+        by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+        operation: operation.to_owned(),
+    }
+}
+
+/// Canonical absolute spelling of `path` (joined against `base` when
+/// relative, `canonicalize`d when it exists, Windows verbatim prefix
+/// stripped). Returns `None` for NUL-containing or `..`-traversing
+/// spellings, which checked mode rejects outright.
+#[allow(dead_code)]
+pub(crate) fn canonical_absolute_path(base: &Path, path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        if !matches!(component, Component::CurDir) {
+            normalized.push(component.as_os_str());
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized = absolute;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&normalized) {
+        return Some(strip_windows_verbatim_prefix(&canonical));
+    }
+    Some(normalized)
+}
+
+/// Resolves a guest program spelling to the canonical absolute
+/// executable an authorizer should check: path-like spellings anchor
+/// at the child cwd (or startup cwd); bare names search the supplied
+/// `PATH`/`PATHEXT` (runtime env store first, host fallback).
+#[allow(dead_code)]
+#[cfg(feature = "vael-exec")]
+pub(crate) fn resolve_executable_checked(
+    base: &Path,
+    program: &str,
+    cwd: Option<&Path>,
+    path_var: Option<&str>,
+    pathext_var: Option<&str>,
+) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('\0') {
+        return None;
+    }
+    let path_like =
+        program.contains('/') || program.contains('\\') || Path::new(program).is_absolute();
+    if path_like {
+        let anchor = cwd.unwrap_or(base);
+        return canonical_absolute_path(anchor, Path::new(program));
+    }
+    let prepend = cwd.map(|path| path.as_os_str());
+    let found = vaeljs_std::exec::which_with_path(
+        program,
+        prepend,
+        path_var.map(std::ffi::OsStr::new),
+        pathext_var.map(std::ffi::OsStr::new),
+    )
+    .ok()
+    .flatten()?;
+    canonical_absolute_path(base, &found)
+}
+
+/// Checks one resolved host path (`fs:read`/`fs:write`/…) without the
+/// checked-open symlink walk: the path is already canonicalized by
+/// the caller (executable/library resolution), and the policy check
+/// itself is what gates the effect.
+#[allow(dead_code)]
+pub(crate) fn check_fs_canonical(
+    engine: &PermissionEngine,
+    base: &Path,
+    verb: FsVerb,
+    canonical_abs: &Path,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let text = canonical_abs.to_string_lossy().into_owned();
+    let canonical = match CanonicalPath::resolve(&text, base) {
+        Ok(canonical) => canonical.as_str().to_owned(),
+        Err(_) => {
+            return Err(PermissionDenied {
+                verb: Verb::Fs(verb),
+                by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+                operation: operation.to_owned(),
+            });
+        }
+    };
+    check_fs_resolved(engine, verb, Namespace::Host, &canonical, origin, operation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_event(
+    verb: RunVerb,
+    executable: Option<String>,
+    argc: u32,
+    cwd: Option<String>,
+    shell: bool,
+    inherited_env: bool,
+    pid: Option<u32>,
+    signal: Option<String>,
+    entry: Option<EntryKind>,
+    origin: &str,
+    operation: &str,
+) -> PermissionEvent {
+    event_at(
+        origin,
+        operation,
+        Phase::Use,
+        PermissionDetail::Run {
+            verb,
+            executable,
+            argc,
+            cwd,
+            shell,
+            inherited_env,
+            pid,
+            signal,
+            entry,
+        },
+    )
+}
+
+/// Authorizes one spawn: `run:spawn` on the resolved executable,
+/// `run:shell` additionally for shell modes, `fs:read` on the
+/// executable itself and on an explicit child cwd. An unresolved
+/// executable fails closed in checked mode.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_run_spawn(
+    engine: &PermissionEngine,
+    base: &Path,
+    resolved: Option<&Path>,
+    argc: u32,
+    cwd: Option<&Path>,
+    shell: bool,
+    inherited_env: bool,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let Some(resolved) = resolved else {
+        return Err(run_denied(RunVerb::Spawn, operation));
+    };
+    let executable = resolved.to_string_lossy().into_owned();
+    let cwd_text = cwd.map(|path| path.to_string_lossy().into_owned());
+    engine.evaluate(&run_event(
+        RunVerb::Spawn,
+        Some(executable.clone()),
+        argc,
+        cwd_text.clone(),
+        shell,
+        inherited_env,
+        None,
+        None,
+        None,
+        origin,
+        operation,
+    ))?;
+    if shell {
+        engine.evaluate(&run_event(
+            RunVerb::Shell,
+            Some(executable),
+            argc,
+            cwd_text,
+            true,
+            inherited_env,
+            None,
+            None,
+            None,
+            origin,
+            operation,
+        ))?;
+    }
+    check_fs_canonical(engine, base, FsVerb::Read, resolved, origin, operation)?;
+    if let Some(cwd) = cwd {
+        let cwd_abs = canonical_absolute_path(base, cwd).ok_or_else(|| PermissionDenied {
+            verb: Verb::Fs(FsVerb::Read),
+            by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+            operation: operation.to_owned(),
+        })?;
+        check_fs_canonical(engine, base, FsVerb::Read, &cwd_abs, origin, operation)?;
+    }
+    Ok(())
+}
+
+/// Authorizes one guest-requested signal delivery (`run:kill`).
+#[allow(dead_code)]
+pub(crate) fn check_run_kill(
+    engine: &PermissionEngine,
+    pid: u32,
+    signal: Option<&str>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if pid == 0 {
+        return Err(run_denied(RunVerb::Kill, operation));
+    }
+    engine.evaluate(&run_event(
+        RunVerb::Kill,
+        None,
+        0,
+        None,
+        false,
+        false,
+        Some(pid),
+        signal.map(ToOwned::to_owned),
+        None,
+        origin,
+        operation,
+    ))
+}
+
+/// Authorizes one worker creation (`run:worker` on the entry kind).
+#[allow(dead_code)]
+pub(crate) fn check_run_worker(
+    engine: &PermissionEngine,
+    entry: EntryKind,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    engine.evaluate(&run_event(
+        RunVerb::Worker,
+        None,
+        0,
+        None,
+        false,
+        false,
+        None,
+        None,
+        Some(entry),
+        origin,
+        operation,
+    ))
+}
+
+/// Whether ambient variable `key` may be inherited by a child process
+/// or worker (checked `env:read` with the `Inherit` purpose).
+#[allow(dead_code)]
+pub(crate) fn env_inherit_allowed(engine: &PermissionEngine, key: &str) -> bool {
+    use vaeljs_module_policy::permissions::{EnvPurpose, EnvStore, EnvVerb};
+    let event = event(
+        "process",
+        "inherit",
+        PermissionDetail::Env {
+            verb: EnvVerb::Read,
+            key: key.to_owned(),
+            store: EnvStore::Process,
+            purpose: EnvPurpose::Inherit,
+        },
+    );
+    engine.evaluate(&event).is_ok()
+}
+
+/// Authorizes one FFI effect. For library images the canonical
+/// absolute path is required (already resolved by the caller).
+#[allow(dead_code)]
+pub(crate) fn check_ffi(
+    engine: &PermissionEngine,
+    verb: FfiVerb,
+    image: Image,
+    path: Option<String>,
+    symbol: Option<String>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let event = event_at(
+        origin,
+        operation,
+        Phase::Use,
+        PermissionDetail::Ffi {
+            verb,
+            image,
+            path,
+            symbol,
+        },
+    );
+    engine.evaluate(&event)
+}
+
+/// Authorizes one native addon load (`native:load` on the canonical
+/// absolute `.node` path).
+#[allow(dead_code)]
+pub(crate) fn check_native_load(
+    engine: &PermissionEngine,
+    base: &Path,
+    canonical_abs: &Path,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    let text = canonical_abs.to_string_lossy().into_owned();
+    let canonical = match CanonicalPath::resolve(&text, base) {
+        Ok(canonical) => canonical.as_str().to_owned(),
+        Err(_) => {
+            return Err(PermissionDenied {
+                verb: Verb::Native(NativeVerb::Load),
+                by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+                operation: operation.to_owned(),
+            });
+        }
+    };
+    let event = event_at(
+        origin,
+        operation,
+        Phase::Use,
+        PermissionDetail::Native {
+            verb: NativeVerb::Load,
+            path: canonical,
+        },
+    );
+    engine.evaluate(&event)
+}
+
+/// [`vaeljs_std::exec::ExecPermissionAuthorizer`] backed by one
+/// runtime's permission engine. Installed on `vael:exec` specs
+/// whenever the runtime is not on the sealed fast path; denials
+/// carry only the canonical verb name.
+#[allow(dead_code)]
+#[cfg(feature = "vael-exec")]
+pub(crate) struct EngineExecAuthorizer {
+    engine: Arc<PermissionEngine>,
+    cwd: PathBuf,
+    origin: &'static str,
+}
+
+#[allow(dead_code)]
+#[cfg(feature = "vael-exec")]
+impl EngineExecAuthorizer {
+    fn deny(&self, verb: &str) -> String {
+        verb.to_owned()
+    }
+}
+
+#[cfg(feature = "vael-exec")]
+impl vaeljs_std::exec::ExecPermissionAuthorizer for EngineExecAuthorizer {
+    fn authorize_spawn(&self, plan: &vaeljs_std::exec::ExecSpawnPlan) -> Result<(), String> {
+        check_run_spawn(
+            &self.engine,
+            &self.cwd,
+            plan.resolved.as_deref(),
+            plan.argc,
+            plan.cwd.as_deref(),
+            plan.shell,
+            plan.inherited_env,
+            self.origin,
+            "spawn",
+        )
+        .map_err(|denied| self.deny(denied.verb.name()))
+    }
+
+    fn authorize_kill(&self, pid: u32, signal: &str) -> Result<(), String> {
+        check_run_kill(&self.engine, pid, Some(signal), self.origin, "kill")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_lock(&self, path: &Path, needs_write: bool) -> Result<(), String> {
+        let verb = if needs_write {
+            FsVerb::Write
+        } else {
+            FsVerb::Read
+        };
+        let resolved =
+            resolve_checked_host_path(&self.cwd, &path.to_string_lossy(), verb, false, "lockFile")
+                .map_err(|denied| denied.verb.name().to_owned())?;
+        check_fs_canonical(
+            &self.engine,
+            &self.cwd,
+            verb,
+            &resolved,
+            self.origin,
+            "lockFile",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn inherit_env_allowed(&self, key: &str) -> bool {
+        env_inherit_allowed(&self.engine, key)
+    }
+}
+
+/// Builds the `vael:exec` authorizer from an `OpState`: `None` on the
+/// sealed fast path, otherwise engine-backed (closed fallback when
+/// missing).
+#[allow(dead_code)]
+#[cfg(feature = "vael-exec")]
+pub(crate) fn exec_authorizer_from_state(
+    state: &OpState,
+    origin: &'static str,
+) -> Option<Arc<dyn vaeljs_std::exec::ExecPermissionAuthorizer>> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => Some(Arc::new(EngineExecAuthorizer {
+            engine: Arc::clone(&perm.engine),
+            cwd: perm.startup_cwd_owned(),
+            origin,
+        })),
+        None => Some(Arc::new(EngineExecAuthorizer {
+            engine: fallback_engine(),
+            cwd: startup_cwd(),
+            origin,
+        })),
+    }
+}
+
+/// [`vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer`]
+/// backed by one runtime's permission engine (`node:child_process`).
+#[allow(dead_code)]
+#[cfg(feature = "node-compat")]
+pub(crate) struct EngineChildAuthorizer {
+    engine: Arc<PermissionEngine>,
+    cwd: PathBuf,
+}
+
+#[cfg(feature = "node-compat")]
+impl vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer for EngineChildAuthorizer {
+    fn authorize_spawn(
+        &self,
+        plan: &vaeljs_node_core::child_process::ChildSpawnPlan,
+    ) -> Result<(), String> {
+        check_run_spawn(
+            &self.engine,
+            &self.cwd,
+            plan.resolved.as_deref(),
+            plan.argc,
+            plan.cwd.as_deref(),
+            plan.shell,
+            plan.inherited_env,
+            "node:child_process",
+            "spawn",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_kill(&self, pid: u32, signal: &str) -> Result<(), String> {
+        check_run_kill(
+            &self.engine,
+            pid,
+            Some(signal),
+            "node:child_process",
+            "kill",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn inherit_env_allowed(&self, key: &str) -> bool {
+        env_inherit_allowed(&self.engine, key)
+    }
+}
+
+/// Builds the `node:child_process` authorizer from an `OpState`:
+/// `None` on the sealed fast path.
+#[allow(dead_code)]
+#[cfg(feature = "node-compat")]
+pub(crate) fn child_authorizer_from_state(
+    state: &OpState,
+) -> Option<Arc<dyn vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer>> {
+    match state.try_borrow::<PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => None,
+        Some(perm) => Some(Arc::new(EngineChildAuthorizer {
+            engine: Arc::clone(&perm.engine),
+            cwd: perm.startup_cwd_owned(),
+        })),
+        None => Some(Arc::new(EngineChildAuthorizer {
+            engine: fallback_engine(),
+            cwd: startup_cwd(),
+        })),
+    }
+}
+
+/// [`vaeljs_ffi::FfiPermissionAuthorizer`] backed by one runtime's
+/// permission engine (`node:ffi`). Library opens additionally require
+/// `fs:read` on the canonical library path.
+#[allow(dead_code)]
+pub(crate) struct EngineFfiAuthorizer {
+    engine: Arc<PermissionEngine>,
+    cwd: PathBuf,
+}
+
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+impl vaeljs_ffi::FfiPermissionAuthorizer for EngineFfiAuthorizer {
+    fn authorize(&self, request: &vaeljs_ffi::FfiPermissionRequest) -> Result<(), String> {
+        let verb = match request.verb {
+            "open" => FfiVerb::Open,
+            "symbol" => FfiVerb::Symbol,
+            "call" => FfiVerb::Call,
+            "callback" => FfiVerb::Callback,
+            _ => FfiVerb::Memory,
+        };
+        // Path-based libraries arrive with the canonical `PathBuf`
+        // captured once at `open`; authorize that exact identity
+        // directly and never re-canonicalize/re-resolve it against
+        // the filesystem on later `symbol`/`call` checks (a path
+        // replaced after `open` must not redirect policy). Bare
+        // sonames authorize as the soname itself with no `fs:read`
+        // check on a bogus cwd-joined spelling: the loader, not the
+        // cwd, resolves them.
+        let (image, canonical_path) = match &request.image {
+            vaeljs_ffi::FfiImageKind::Path(path) => {
+                if verb == FfiVerb::Open {
+                    check_fs_canonical(
+                        &self.engine,
+                        &self.cwd,
+                        FsVerb::Read,
+                        path,
+                        "node:ffi",
+                        "open",
+                    )
+                    .map_err(|denied| denied.verb.name().to_owned())?;
+                }
+                (Image::Library, Some(path.to_string_lossy().into_owned()))
+            }
+            vaeljs_ffi::FfiImageKind::Soname(soname) => (Image::Library, Some(soname.clone())),
+            vaeljs_ffi::FfiImageKind::SelfImage => (Image::SelfImage, None),
+            vaeljs_ffi::FfiImageKind::Raw => (Image::Raw, None),
+        };
+        check_ffi(
+            &self.engine,
+            verb,
+            image,
+            canonical_path,
+            request.symbol.clone(),
+            "node:ffi",
+            request.verb,
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+/// Builds the `node:ffi` authorizer directly from a permission
+/// engine: `None` on the sealed fast path.
+#[allow(dead_code)]
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+pub(crate) fn ffi_authorizer_from_engine(
+    engine: &Arc<PermissionEngine>,
+) -> Option<Arc<dyn vaeljs_ffi::FfiPermissionAuthorizer>> {
+    if engine.is_unrestricted_fast_path() {
+        return None;
+    }
+    Some(Arc::new(EngineFfiAuthorizer {
+        engine: Arc::clone(engine),
+        cwd: startup_cwd(),
+    }))
+}
+
+/// [`vaeljs_napi::NativePermissionAuthorizer`] backed by one
+/// runtime's permission engine. A load requires `native:load` and
+/// `fs:read` on the canonical `.node` path.
+#[allow(dead_code)]
+#[cfg(feature = "native-addons")]
+pub(crate) struct EngineNativeAuthorizer {
+    engine: Arc<PermissionEngine>,
+    cwd: PathBuf,
+}
+
+#[cfg(feature = "native-addons")]
+impl vaeljs_napi::NativePermissionAuthorizer for EngineNativeAuthorizer {
+    fn authorize_native_load(&self, path: &Path) -> Result<(), String> {
+        let resolved =
+            canonical_absolute_path(&self.cwd, path).ok_or_else(|| "native:load".to_owned())?;
+        check_fs_canonical(
+            &self.engine,
+            &self.cwd,
+            FsVerb::Read,
+            &resolved,
+            "node:process",
+            "dlopen",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())?;
+        check_native_load(&self.engine, &self.cwd, &resolved, "node:process", "dlopen")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+/// Builds the native-addon authorizer directly from a permission
+/// engine: `None` on the sealed fast path.
+#[allow(dead_code)]
+#[cfg(feature = "native-addons")]
+pub(crate) fn native_authorizer_from_engine(
+    engine: &Arc<PermissionEngine>,
+) -> Option<Arc<dyn vaeljs_napi::NativePermissionAuthorizer>> {
+    if engine.is_unrestricted_fast_path() {
+        return None;
+    }
+    Some(Arc::new(EngineNativeAuthorizer {
+        engine: Arc::clone(engine),
+        cwd: startup_cwd(),
+    }))
 }
 
 #[cfg(test)]

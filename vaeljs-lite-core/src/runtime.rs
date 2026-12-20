@@ -3362,6 +3362,15 @@ impl Runtime {
         Ok(())
     }
 
+    /// The installed permission snapshot for this runtime's context
+    /// (worker-thread entry re-authorization), when a context exists.
+    #[allow(dead_code)]
+    pub(crate) fn permission_snapshot(&self) -> Option<crate::perm_state::PermSnapshot> {
+        self.context
+            .as_ref()
+            .map(|ctx| ctx.with(|inner| crate::perm_state::snapshot(&inner)))
+    }
+
     fn check_ready_for_single_shot(&self) -> Result<(), Error> {
         if self.oom_flag.load(Ordering::Acquire) {
             return Err(Error::MemoryLimitExceeded);
@@ -3656,9 +3665,32 @@ impl Runtime {
         path: impl AsRef<Path>,
         max_bytes: usize,
     ) -> Result<(), Error> {
+        let path = path.as_ref();
+        let absolute = std::path::absolute(path).map_err(|source| Error::Entry {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let canonical = std::fs::canonicalize(&absolute).map_err(|source| Error::Entry {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        self.run_bounded_canonical_file(&canonical, max_bytes)
+    }
+
+    /// Runs a worker entrypoint from an already-verified canonical
+    /// path, without resolving the raw entry spelling against the
+    /// live OS cwd or canonicalizing a second time. Checked-mode
+    /// worker spawns hand the exact path their in-thread re-check
+    /// authorized straight to this entry point.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn run_bounded_canonical_file(
+        &mut self,
+        canonical: &Path,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
-        let path = path.as_ref();
+        let path = canonical;
         #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some() {
             return Err(Error::UnsupportedEntry {
@@ -3678,14 +3710,6 @@ impl Runtime {
                     .to_string(),
             });
         }
-        let absolute = std::path::absolute(path).map_err(|source| Error::Entry {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let canonical = std::fs::canonicalize(&absolute).map_err(|source| Error::Entry {
-            path: path.to_path_buf(),
-            source,
-        })?;
         let module = canonical
             .to_str()
             .ok_or_else(|| Error::UnsupportedEntry {
@@ -3693,7 +3717,7 @@ impl Runtime {
                 reason: "the canonical path is not valid UTF-8".to_string(),
             })?
             .to_owned();
-        let bytes = vaeljs_node_core::fs::read_regular_file(&canonical, max_bytes).map_err(
+        let bytes = vaeljs_node_core::fs::read_regular_file(canonical, max_bytes).map_err(
             |err| match err {
                 vaeljs_node_core::fs::FsError::NotFound { source }
                 | vaeljs_node_core::fs::FsError::PermissionDenied { source }
@@ -3719,7 +3743,7 @@ impl Runtime {
         )?;
         #[cfg(feature = "typescript")]
         let specifier = if format == ModuleFormat::TypeScript {
-            Some(crate::loader::path_to_file_url(&canonical).map_err(|()| {
+            Some(crate::loader::path_to_file_url(canonical).map_err(|()| {
                 Error::UnsupportedEntry {
                     path: path.to_path_buf(),
                     reason: "the path cannot be represented as a file URL; use a UTF-8 path"

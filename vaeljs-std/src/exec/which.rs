@@ -102,6 +102,18 @@ pub fn env_var(name: &str) -> Option<String> {
 /// untouched.
 #[must_use]
 pub fn expand_env_path(template: &str) -> Option<String> {
+    expand_env_path_with(template, env_var)
+}
+
+/// Like [`expand_env_path`], but resolves every `${VAR}` / `%VAR%`
+/// placeholder through `lookup` instead of the host environment, so
+/// permission-checked runtimes can gate each referenced variable
+/// (denied or unset variables yield `None`, never a partial expansion).
+#[must_use]
+pub fn expand_env_path_with(
+    template: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     if template.contains('\0') {
         return None;
     }
@@ -114,7 +126,7 @@ pub fn expand_env_path(template: &str) -> Option<String> {
             if let Some(rel_end) = rest.find('}') {
                 let name = &rest[..rel_end];
                 if !name.is_empty() && !name.contains('$') && !name.contains('{') {
-                    let val = env_var(name)?;
+                    let val = lookup(name)?;
                     if val.is_empty() {
                         return None;
                     }
@@ -132,7 +144,7 @@ pub fn expand_env_path(template: &str) -> Option<String> {
             if let Some(rel_end) = rest.find('%') {
                 let name = &rest[..rel_end];
                 if !name.is_empty() {
-                    let val = env_var(name)?;
+                    let val = lookup(name)?;
                     if val.is_empty() {
                         return None;
                     }
@@ -315,9 +327,12 @@ fn collect_unix_matches(
         let Some(source_str) = raw_source.to_str() else {
             // Fall back to `split_paths` if non-UTF-8 entries exist.
             for dir in std::env::split_paths(raw_source) {
-                if dir.as_os_str().is_empty() {
-                    continue;
-                }
+                // POSIX: an empty PATH segment means the child cwd.
+                let dir = if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir
+                };
                 let candidate = probe_unix_candidate(&dir, name, cwd);
                 if is_unix_executable_file(&candidate) && !results.contains(&candidate) {
                     results.push(candidate);
@@ -329,10 +344,13 @@ fn collect_unix_matches(
             continue;
         };
         for dir_str in source_str.split(':') {
-            if dir_str.is_empty() {
-                continue;
-            }
-            let candidate = probe_unix_candidate(Path::new(dir_str), name, cwd);
+            // POSIX: an empty PATH segment means the child cwd.
+            let dir: &Path = if dir_str.is_empty() {
+                Path::new(".")
+            } else {
+                Path::new(dir_str)
+            };
+            let candidate = probe_unix_candidate(dir, name, cwd);
             if is_unix_executable_file(&candidate) && !results.contains(&candidate) {
                 results.push(candidate);
                 if stop_at_first {
@@ -558,9 +576,12 @@ pub(crate) fn which_in_path(
             return Ok(None);
         };
         for dir in std::env::split_paths(path_var) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
+            // POSIX: an empty PATH segment means the child cwd.
+            let dir = if dir.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                dir
+            };
             let candidate = probe_unix_candidate(&dir, name, cwd);
             match std::fs::metadata(&candidate) {
                 Ok(meta) => {

@@ -289,6 +289,8 @@ struct WorkerRuntimeRole {
     /// never widen rights beyond its parent, and a parent `revokeSync`
     /// narrows this worker immediately.
     permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    /// Parent runtime startup-cwd anchor for relative entry paths.
+    startup_cwd: std::path::PathBuf,
     /// Parent runtime stdout/stderr sinks so worker console/stdio output stays
     /// inside embedder capture.
     stdout: Option<crate::host_bridge::OutputSink>,
@@ -695,6 +697,7 @@ pub fn spawn_worker(
         Vec::new(),
         None,
         std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
+        crate::perm_state::startup_cwd_fallback(),
     )
 }
 
@@ -733,6 +736,7 @@ pub fn spawn_worker_with_policy(
         Vec::new(),
         None,
         std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
+        crate::perm_state::startup_cwd_fallback(),
     )
 }
 
@@ -773,6 +777,7 @@ fn spawn_worker_inner(
     exec_argv: Vec<String>,
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    startup_cwd: std::path::PathBuf,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -833,6 +838,7 @@ fn spawn_worker_inner(
                 ffi_allowed,
                 sea_assets,
                 permissions,
+                startup_cwd,
                 stdout,
                 stderr,
                 force_tty,
@@ -1053,7 +1059,55 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
         thread_id: role.thread_id,
     });
 
-    let run_result = run_entry(&mut runtime, &options.entry);
+    // Re-authorize inside the worker thread right before loading the
+    // entry: a parent revocation (or symlink swap) between spawn
+    // authorization and thread start must block execution. The role
+    // engine is the live parent-shared Arc (overlay), so revocations
+    // apply immediately.
+    // The verified canonical entry path from the in-thread re-check,
+    // handed directly to the loader below in checked mode: executing
+    // the raw entry spelling would re-resolve it against the live OS
+    // cwd (`process.chdir` may have moved it) and canonicalize a
+    // second time, diverging from the path that was just checked.
+    let mut verified_entry: Option<std::path::PathBuf> = None;
+    if !role.permissions.is_unrestricted_fast_path() {
+        let (kind, entry_path) = worker_entry_kind_path(&options.entry);
+        crate::perm_state::check_run_worker(
+            &role.permissions,
+            kind,
+            "node:worker_threads",
+            "spawn",
+        )
+        .map_err(|denied| RunFailure::new(format!("Permission denied: {}", denied.verb.name())))?;
+        let is_file_entry = matches!(
+            options.entry,
+            WorkerEntry::File(_) | WorkerEntry::FileUrl(_)
+        );
+        if is_file_entry {
+            let resolved = entry_path.as_deref().and_then(|path| {
+                crate::perm_state::canonical_absolute_path(
+                    &role.startup_cwd,
+                    std::path::Path::new(path),
+                )
+            });
+            let allowed = resolved.as_deref().is_some_and(|resolved| {
+                crate::perm_state::check_fs_canonical(
+                    &role.permissions,
+                    &role.startup_cwd,
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    resolved,
+                    "node:worker_threads",
+                    "spawn",
+                )
+                .is_ok()
+            });
+            if !allowed {
+                return Err(RunFailure::new("Permission denied: fs:read"));
+            }
+            verified_entry = resolved;
+        }
+    }
+    let run_result = run_entry(&mut runtime, &options.entry, verified_entry.as_deref());
     let exit_code = runtime.exit_code().unwrap_or(0);
     if role.termination.is_terminated() {
         // Intentional termination: no error event, exit code 1.
@@ -1080,22 +1134,56 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
     }
 }
 
+/// Maps a worker entry to its permission `EntryKind` and, for file
+/// transports, the filesystem path to authorize.
+fn worker_entry_kind_path(
+    entry: &WorkerEntry,
+) -> (vaeljs_module_policy::permissions::EntryKind, Option<String>) {
+    use vaeljs_module_policy::permissions::EntryKind;
+    match entry {
+        WorkerEntry::Eval(_) => (EntryKind::Eval, None),
+        WorkerEntry::File(path) => (EntryKind::File, Some(path.clone())),
+        WorkerEntry::FileUrl(url) => {
+            let path = vaeljs_node_core::url::file_url_to_path(url)
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned());
+            (EntryKind::FileUrl, path)
+        }
+        WorkerEntry::DataUrl(_) => (EntryKind::Data, None),
+        WorkerEntry::Remote(_) => (EntryKind::Remote, None),
+        WorkerEntry::Npm(_) => (EntryKind::Npm, None),
+    }
+}
+
 fn run_local_worker_file(runtime: &mut Runtime, path: &std::path::Path) -> Result<(), RunFailure> {
     let absolute = std::path::absolute(path)
         .map_err(|err| RunFailure::new(format!("invalid worker entrypoint: {err}")))?;
-    let bytes =
-        vaeljs_std::fs::read_regular_file(&absolute, MAX_WORKER_ENTRY_BYTES).map_err(|err| {
-            match err {
-                vaeljs_std::fs::FsError::IsADirectory { .. }
-                | vaeljs_std::fs::FsError::InvalidArgument { .. } => {
-                    RunFailure::new("worker entrypoint must be a regular file")
-                }
-                other => RunFailure::new(format!("cannot read worker entrypoint: {other}")),
+    // Read the canonicalized file, never a swapped symlink target
+    // for the raw spelling.
+    let absolute = std::fs::canonicalize(&absolute)
+        .map_err(|err| RunFailure::new(format!("invalid worker entrypoint: {err}")))?;
+    run_local_worker_file_canonical(runtime, &absolute)
+}
+
+/// Runs a worker entrypoint from an already-verified canonical path,
+/// without resolving the raw entry spelling against the live OS cwd
+/// or canonicalizing a second time.
+fn run_local_worker_file_canonical(
+    runtime: &mut Runtime,
+    absolute: &std::path::Path,
+) -> Result<(), RunFailure> {
+    let bytes = vaeljs_std::fs::read_regular_file(absolute, MAX_WORKER_ENTRY_BYTES).map_err(
+        |err| match err {
+            vaeljs_std::fs::FsError::IsADirectory { .. }
+            | vaeljs_std::fs::FsError::InvalidArgument { .. } => {
+                RunFailure::new("worker entrypoint must be a regular file")
             }
-        })?;
+            other => RunFailure::new(format!("cannot read worker entrypoint: {other}")),
+        },
+    )?;
     let source = String::from_utf8(bytes)
         .map_err(|_| RunFailure::new("worker entrypoint is not valid UTF-8"))?;
-    let specifier = Url::from_file_path(&absolute).map_err(|()| {
+    let specifier = Url::from_file_path(absolute).map_err(|()| {
         RunFailure::new("worker entrypoint path cannot be represented as file URL")
     })?;
     runtime
@@ -1103,17 +1191,30 @@ fn run_local_worker_file(runtime: &mut Runtime, path: &std::path::Path) -> Resul
         .map_err(RunFailure::from)
 }
 
-fn run_entry(runtime: &mut Runtime, entry: &WorkerEntry) -> Result<(), RunFailure> {
+fn run_entry(
+    runtime: &mut Runtime,
+    entry: &WorkerEntry,
+    verified_file: Option<&std::path::Path>,
+) -> Result<(), RunFailure> {
     match entry {
         WorkerEntry::Eval(source) => runtime
             .run_source("<vaeljs:worker-eval>.mjs", source)
             .map_err(RunFailure::from),
-        WorkerEntry::File(path) => run_local_worker_file(runtime, std::path::Path::new(path)),
-        WorkerEntry::FileUrl(url) => {
-            let path = vaeljs_node_core::url::file_url_to_path(url)
-                .map_err(|err| RunFailure::new(err.to_string()))?;
-            run_local_worker_file(runtime, std::path::Path::new(&path))
-        }
+        // In checked mode `verified_file` is the canonical path the
+        // in-thread re-check just authorized; load exactly that file
+        // instead of re-resolving the raw spelling.
+        WorkerEntry::File(path) => match verified_file {
+            Some(canonical) => run_local_worker_file_canonical(runtime, canonical),
+            None => run_local_worker_file(runtime, std::path::Path::new(path)),
+        },
+        WorkerEntry::FileUrl(url) => match verified_file {
+            Some(canonical) => run_local_worker_file_canonical(runtime, canonical),
+            None => {
+                let path = vaeljs_node_core::url::file_url_to_path(url)
+                    .map_err(|err| RunFailure::new(err.to_string()))?;
+                run_local_worker_file(runtime, std::path::Path::new(&path))
+            }
+        },
         WorkerEntry::DataUrl(url) => {
             let source = decode_data_url(url)?;
             runtime
@@ -1930,6 +2031,58 @@ fn op_vael_worker_spawn<'s, 'i>(
             );
         }
     };
+    // Checked mode: `run:worker` on the entry kind gates creation
+    // before any thread starts; file entries also need `fs:read`.
+    // The child inherits the parent engine overlay below and can
+    // never widen it.
+    {
+        let borrowed = state.borrow();
+        if let Some((engine, cwd)) = crate::perm_state::checked_engine_for_state(&borrowed) {
+            let (kind, entry_path) = worker_entry_kind_path(&entry);
+            if let Err(denied) =
+                crate::perm_state::check_run_worker(&engine, kind, "node:worker_threads", "spawn")
+            {
+                return bridge_error_object(
+                    scope,
+                    "Error",
+                    Some("ERR_ACCESS_DENIED"),
+                    "Error",
+                    &format!("Permission denied: {}", denied.verb.name()),
+                );
+            }
+            // File entries FAIL CLOSED: an unresolvable path
+            // (including any `..` spelling) or a denied `fs:read`
+            // rejects the spawn — never skip the check.
+            let is_file_entry = matches!(entry, WorkerEntry::File(_) | WorkerEntry::FileUrl(_));
+            if is_file_entry {
+                let allowed = entry_path
+                    .as_deref()
+                    .and_then(|path| {
+                        crate::perm_state::canonical_absolute_path(&cwd, std::path::Path::new(path))
+                    })
+                    .is_some_and(|resolved| {
+                        crate::perm_state::check_fs_canonical(
+                            &engine,
+                            &cwd,
+                            vaeljs_module_policy::permissions::FsVerb::Read,
+                            &resolved,
+                            "node:worker_threads",
+                            "spawn",
+                        )
+                        .is_ok()
+                    });
+                if !allowed {
+                    return bridge_error_object(
+                        scope,
+                        "Error",
+                        Some("ERR_ACCESS_DENIED"),
+                        "Error",
+                        "Permission denied: fs:read",
+                    );
+                }
+            }
+        }
+    }
     let captured_transfers = match capture_transfer_list(scope, transfer_list) {
         Ok(list) => list,
         Err(err) => return bridge_clone_error(scope, err),
@@ -2080,13 +2233,34 @@ fn op_vael_worker_spawn<'s, 'i>(
         host_enabled,
         depth,
     };
+    // Checked mode: denied env vars never leak into the worker's
+    // process-env snapshot.
+    let filtered_worker_env: HashMap<String, String> = {
+        let borrowed = state.borrow();
+        match crate::perm_state::checked_engine_for_state(&borrowed) {
+            Some((engine, _cwd)) => descriptor
+                .env
+                .iter()
+                .filter(|(key, _)| crate::perm_state::env_inherit_allowed(&engine, key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            None => descriptor.env.clone(),
+        }
+    };
+    let startup_cwd = {
+        let borrowed = state.borrow();
+        match borrowed.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+            Some(perm) => perm.startup_cwd_owned(),
+            None => crate::perm_state::startup_cwd_fallback(),
+        }
+    };
     match spawn_worker_inner(
         &budget,
         group,
         options,
         entry_policy,
         environment,
-        descriptor.env,
+        filtered_worker_env,
         blocked_builtins,
         web_fetch_tree_budget,
         ffi_allowed,
@@ -2097,6 +2271,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         worker_exec_argv,
         sea_assets,
         permissions,
+        startup_cwd,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();

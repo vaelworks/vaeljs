@@ -364,7 +364,10 @@ fn worker_inherits_parent_engine_and_parent_revoke_narrows_child() {
     let dir = tempfile::tempdir().expect("temp dir");
     // SAFETY: disjoint VAEL_PERM_* test keys, set before runtime creation.
     unsafe { std::env::set_var("VAEL_PERM_W_X", "wxval") };
-    let flags = vec!["--allow-env=read@key:VAEL_PERM_W_X".to_owned()];
+    let flags = vec![
+        "--allow-env=read@key:VAEL_PERM_W_X".to_owned(),
+        "--allow-run=worker@entry:eval".to_owned(),
+    ];
     run_scoped(
         r#"
         import { Worker } from "node:worker_threads";

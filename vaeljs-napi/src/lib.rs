@@ -398,8 +398,28 @@ impl RefTracker {
     }
 }
 
+/// Synchronous permission hook for native addon loads.
+///
+/// Engines install an implementation backed by their permission gate
+/// whenever the runtime is not on the sealed unrestricted fast path.
+/// It is consulted in `op_vael_native_open` *before*
+/// `open_verified_addon` (including cache hits) and only after the
+/// embedder `allowed` switch, so `--allow-all` can never bypass
+/// `with_allow_native(false)`.
+pub trait NativePermissionAuthorizer: Send + Sync {
+    /// Authorizes loading the addon at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the denied canonical verb name (for example
+    /// `"native:load"` or `"fs:read"`).
+    fn authorize_native_load(&self, path: &Path) -> Result<(), String>;
+}
+
 pub(crate) struct NapiState {
     allowed: bool,
+    /// Optional permission authorizer (checked mode only).
+    authorizer: Option<std::sync::Arc<dyn NativePermissionAuthorizer>>,
     closing: bool,
     /// Directory that confines [`op_vael_native_open`] paths when the CLI (or
     /// an embedder) opts into a local CommonJS root. `None` keeps the older
@@ -725,11 +745,16 @@ fn owner_callback(scope: &mut v8::PinScope, env: *mut Env, callback: impl FnOnce
 
 deno_core::extension!(vaeljs_native_addons,
     ops = [op_vael_native_open],
-    options = { allowed: bool, local_cjs_root: Option<PathBuf> },
+    options = {
+        allowed: bool,
+        local_cjs_root: Option<PathBuf>,
+        authorizer: Option<std::sync::Arc<dyn NativePermissionAuthorizer>>
+    },
     state = |state, options| {
         retain_exports();
         state.put(NapiState {
             allowed: options.allowed,
+            authorizer: options.authorizer,
             closing: false,
             local_cjs_root: options.local_cjs_root,
             ref_tracker: Rc::default(),
@@ -756,14 +781,26 @@ deno_core::extension!(vaeljs_native_addons,
 ///   this crate's build script (`DEP_VAELJS_NODE_API_EXPORT_FLAG`); see
 ///   `README.md`.
 pub fn extension(allowed: bool, local_cjs_root: Option<PathBuf>) -> deno_core::Extension {
-    vaeljs_native_addons::init(allowed, local_cjs_root)
+    vaeljs_native_addons::init(allowed, local_cjs_root, None)
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error, deno_error::JsError)]
+/// Builds the Node-API bridge extension with a permission authorizer
+/// consulted before every addon load (checked mode).
+pub fn extension_with_authorizer(
+    allowed: bool,
+    local_cjs_root: Option<PathBuf>,
+    authorizer: Option<std::sync::Arc<dyn NativePermissionAuthorizer>>,
+) -> deno_core::Extension {
+    vaeljs_native_addons::init(allowed, local_cjs_root, authorizer)
+}
+
+#[derive(Clone, Debug, thiserror::Error, deno_error::JsError)]
 #[class(generic)]
 enum LoadError {
     #[error("ERR_NATIVE_DENIED: native addons require explicit host authorization")]
     Denied,
+    #[error("ERR_ACCESS_DENIED: permission denied: {0}")]
+    PermissionDenied(String),
     #[error("ERR_NATIVE_PATH: expected an existing local .node regular file")]
     InvalidPath,
     #[error("ERR_NATIVE_LOAD: the OS refused to open the native addon")]
@@ -1194,7 +1231,7 @@ fn image(addon: VerifiedAddon) -> Result<napi_addon_register_func, LoadError> {
             images.remove(&key);
         }
     }
-    loaded.init
+    loaded.init.clone()
 }
 
 fn load_image(load_path: &Path) -> Result<napi_addon_register_func, LoadError> {
@@ -1254,7 +1291,7 @@ fn op_vael_native_open<'s>(
     async_hooks_after: v8::Local<'s, v8::Function>,
     async_hooks_destroy: v8::Local<'s, v8::Function>,
 ) -> Result<v8::Local<'s, v8::Value>, LoadError> {
-    let (sender, finalizer_sender, refs, tracker, local_cjs_root, next_async_id) = {
+    let (sender, finalizer_sender, refs, tracker, local_cjs_root, next_async_id, authorizer) = {
         let state = state.borrow();
         let napi = state.borrow::<NapiState>();
         if !napi.allowed || napi.closing {
@@ -1267,15 +1304,38 @@ fn op_vael_native_open<'s>(
             state.external_ops_tracker.clone(),
             napi.local_cjs_root.clone(),
             napi.next_async_id.clone(),
+            napi.authorizer.clone(),
         )
     };
     // Native loading is a local-file grant. Only a trusted local `file://`
     // frame may reach it: remote packages, `node:vm` scripts, eval, and
     // deferred callbacks that lost their local frame all fail closed.
+    // This runs BEFORE any filesystem probe or permission check, so
+    // non-local callers learn nothing about native-load policy.
     if !native_call_is_local(scope, local_cjs_root.as_deref()) {
         return Err(LoadError::Denied);
     }
+    // Open and pin the addon through the single canonicalize+open
+    // step, then authorize that exact verified canonical identity
+    // (`addon.key.path`, bound to the pinned fd/metadata) before any
+    // cache hit in `image()` can be reused — so a parent-directory
+    // symlink swap between authorization and load cannot substitute
+    // a different `.node` file than the one checked.
+    // Policy denial on the requested spelling surfaces first (so a
+    // missing file under a denying policy reports ACCESS_DENIED, not
+    // a path error); the authoritative re-authorization below on the
+    // verified canonical identity is what gates the load.
+    if let Some(authorizer) = &authorizer {
+        authorizer
+            .authorize_native_load(Path::new(filename))
+            .map_err(LoadError::PermissionDenied)?;
+    }
     let addon = open_verified_addon(Path::new(filename), local_cjs_root.as_deref())?;
+    if let Some(authorizer) = &authorizer {
+        authorizer
+            .authorize_native_load(&addon.key.path)
+            .map_err(LoadError::PermissionDenied)?;
+    }
     let init = image(addon)?;
 
     let context = scope.get_current_context();

@@ -3308,7 +3308,7 @@ impl Runtime {
                 }
             }));
             #[cfg(feature = "native-addons")]
-            extensions.push(vaeljs_napi::extension(
+            extensions.push(vaeljs_napi::extension_with_authorizer(
                 host_config.allow_native,
                 // Canonicalize (L1): a relative or symlinked
                 // `local_cjs_root` must match canonical CJS origin
@@ -3317,6 +3317,7 @@ impl Runtime {
                     .local_cjs_root
                     .clone()
                     .map(|root| root.canonicalize().unwrap_or(root)),
+                crate::perm_state::native_authorizer_from_engine(&host_config.permissions),
             ));
             #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
             extensions.push(crate::node_quic::vaeljs_node_quic::init());

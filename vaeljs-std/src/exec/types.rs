@@ -138,6 +138,10 @@ pub struct CommandSpec {
     pub(crate) kill_signal: Signal,
     pub(crate) kill_grace: Duration,
     pub(crate) max_output_bytes: usize,
+    /// Pre-resolved absolute executable chosen by the permission
+    /// authorizer (single-pass resolution: the exact path that was
+    /// authorized is the path executed). `None` outside checked mode.
+    pub(crate) resolved_program: Option<PathBuf>,
 }
 
 impl CommandSpec {
@@ -171,6 +175,7 @@ impl CommandSpec {
             kill_signal: Signal::SigTerm,
             kill_grace: DEFAULT_KILL_GRACE,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            resolved_program: None,
         })
     }
 
@@ -482,6 +487,69 @@ impl CommandSpec {
                 .map(|(_, v)| std::ffi::OsString::from(v));
         }
         std::env::var_os(target)
+    }
+
+    /// Returns a copy with the pre-resolved executable recorded (the
+    /// single-pass authorized path the spawner must execute verbatim).
+    #[must_use]
+    pub fn with_resolved_program(mut self, resolved: Option<PathBuf>) -> Self {
+        self.resolved_program = resolved;
+        self
+    }
+
+    /// The pre-resolved executable recorded by the permission
+    /// authorizer, when one was authorized.
+    #[must_use]
+    pub fn resolved_program(&self) -> Option<&Path> {
+        self.resolved_program.as_deref()
+    }
+
+    /// Clears any recorded pre-resolved executable (used when the
+    /// program spelling changes, e.g. a prepared runner command).
+    #[must_use]
+    pub fn without_resolved_program(mut self) -> Self {
+        self.resolved_program = None;
+        self
+    }
+
+    /// The configured inherited environment block, when one is set.
+    #[must_use]
+    pub fn env_base_entries(&self) -> Option<&BTreeMap<String, String>> {
+        self.env_base.as_ref()
+    }
+
+    /// Returns a copy whose *inherited* environment (the `env_base`
+    /// block, or the host process environment when no block is set
+    /// and the environment is not cleared) contains only variables
+    /// for which `allowed` returns `true`.
+    ///
+    /// Explicit guest `env`/`env_remove` operations are preserved:
+    /// they are guest-supplied data, not ambient inheritance. When the
+    /// environment is already cleared there is nothing to filter.
+    #[must_use]
+    pub fn with_filtered_inherited_env(mut self, allowed: impl Fn(&str) -> bool) -> Self {
+        if self.clear_env {
+            return self;
+        }
+        let inherited: BTreeMap<String, String> = match &self.env_base {
+            Some(base) => base.clone(),
+            None => std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    let key = key.to_str()?.to_owned();
+                    let value = value.to_str()?.to_owned();
+                    Some((key, value))
+                })
+                .collect(),
+        };
+        let filtered: BTreeMap<String, String> = inherited
+            .into_iter()
+            .filter(|(key, _)| allowed(key))
+            .collect();
+        // `env_base` alone makes `build_command` clear the ambient
+        // block first; `clear_env` stays false so
+        // `effective_env_value` still resolves through the base.
+        self.env_base = Some(filtered);
+        self
     }
 }
 

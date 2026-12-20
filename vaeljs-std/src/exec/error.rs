@@ -41,6 +41,8 @@ pub enum ExecErrorCode {
     LockTimeout,
     /// Underlying operating-system I/O error.
     Io,
+    /// A permission authorizer vetoed the operation before it ran.
+    PolicyDenied,
 }
 
 impl ExecErrorCode {
@@ -59,6 +61,7 @@ impl ExecErrorCode {
             Self::LockWouldBlock => "VAEL_EXEC_LOCK_WOULD_BLOCK",
             Self::LockTimeout => "VAEL_EXEC_LOCK_TIMEOUT",
             Self::Io => "VAEL_EXEC_IO",
+            Self::PolicyDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 }
@@ -150,6 +153,13 @@ pub enum ExecError {
         #[source]
         source: io::Error,
     },
+    /// A permission authorizer vetoed the operation (canonical verb
+    /// name only; never a target value).
+    #[error("permission denied: {permission}")]
+    PolicyDenied {
+        /// Canonical denied verb (for example `"run:spawn"`).
+        permission: &'static str,
+    },
 }
 
 impl ExecError {
@@ -168,6 +178,7 @@ impl ExecError {
             Self::LockWouldBlock => ExecErrorCode::LockWouldBlock,
             Self::LockTimeout => ExecErrorCode::LockTimeout,
             Self::Io { .. } => ExecErrorCode::Io,
+            Self::PolicyDenied { .. } => ExecErrorCode::PolicyDenied,
         }
     }
 }

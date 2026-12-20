@@ -51,6 +51,7 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod authorizer;
 pub mod callback;
 pub mod error;
 pub mod library;
@@ -58,6 +59,7 @@ pub mod memory;
 pub mod runtime;
 pub mod types;
 
+pub use authorizer::{FfiImageKind, FfiPermissionAuthorizer, FfiPermissionRequest};
 pub use callback::{MAX_ACTIVE_CALLBACKS, MAX_RETAINED_CALLBACKS};
 pub use error::{FfiError, Result};
 pub use library::{MAX_LIBRARY_PATH_BYTES, MAX_OPEN_LIBRARIES, MAX_SYMBOL_NAME_BYTES};

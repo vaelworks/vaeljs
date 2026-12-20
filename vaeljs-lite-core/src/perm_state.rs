@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 use rquickjs::Ctx;
 use vaeljs_module_policy::permissions::{
-    CanonicalPath, CanonicalVfsPath, EnvPurpose, EnvStore, EnvVerb, FileRole, FsVerb, Mode,
-    Namespace, NetVerb, PermissionDenied, PermissionDetail, PermissionDomain, PermissionEngine,
-    PermissionError, PermissionEvent, PermissionState, Phase, SysVerb, Transport, Verb,
+    CanonicalPath, CanonicalVfsPath, EntryKind, EnvPurpose, EnvStore, EnvVerb, FfiVerb, FileRole,
+    FsVerb, Image, Mode, Namespace, NetVerb, PermissionDenied, PermissionDetail, PermissionDomain,
+    PermissionEngine, PermissionError, PermissionEvent, PermissionState, Phase, RunVerb, SysVerb,
+    Transport, Verb,
 };
 
 /// A cloned snapshot of the permission-relevant runtime state.
@@ -115,6 +116,17 @@ pub(crate) fn snapshot_from_node_state(ctx: &Ctx<'_>) -> Option<PermSnapshot> {
     #[cfg(not(feature = "node-compat"))]
     {
         None
+    }
+}
+
+/// Builds a snapshot directly from a live engine + cwd anchor
+/// (worker-thread re-authorization, where no JS context exists).
+pub(crate) fn snapshot_from_engine(engine: &Arc<PermissionEngine>, cwd: PathBuf) -> PermSnapshot {
+    let fast_path = engine.is_unrestricted_fast_path();
+    PermSnapshot {
+        engine: Arc::clone(engine),
+        cwd: if fast_path { PathBuf::new() } else { cwd },
+        fast_path,
     }
 }
 
@@ -1415,6 +1427,446 @@ pub(crate) fn download_precommit_from_snapshot(
         }
         Ok(())
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Run / FFI permission checks (Phase 5A)
+//
+// Mirror of the V8 helpers in `vaeljs-core/src/perm_state.rs`: every
+// spawn, signal, worker creation and FFI effect is authorized in
+// Rust before the OS operation starts. Snapshot helpers
+// short-circuit on the sealed `allow_all` fast path.
+// ---------------------------------------------------------------------------
+
+fn run_denied_snap(verb: RunVerb, operation: &str) -> PermissionDenied {
+    PermissionDenied {
+        verb: Verb::Run(verb),
+        by: vaeljs_module_policy::permissions::DecisionBy::Rules,
+        operation: operation.to_owned(),
+    }
+}
+
+/// Canonical absolute spelling of `path` against `base`; `None` for
+/// empty, NUL-containing, or `..`-traversing spellings.
+pub(crate) fn canonical_absolute_path(base: &Path, path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.to_string_lossy().contains('\0') {
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        if !matches!(component, Component::CurDir) {
+            normalized.push(component.as_os_str());
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized = absolute;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&normalized) {
+        return Some(strip_windows_verbatim_prefix(&canonical));
+    }
+    Some(normalized)
+}
+
+/// Checks one already-canonicalized host path without the
+/// checked-open symlink walk.
+pub(crate) fn check_fs_canonical_snapshot(
+    snap: &PermSnapshot,
+    verb: FsVerb,
+    canonical_abs: &Path,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let text = canonical_abs.to_string_lossy().into_owned();
+    let canonical = match CanonicalPath::resolve(&text, &snap.cwd) {
+        Ok(canonical) => canonical.as_str().to_owned(),
+        Err(_) => return Err(denied(verb, operation)),
+    };
+    check_fs_resolved(snap, verb, Namespace::Host, &canonical, origin, operation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_event_snap(
+    verb: RunVerb,
+    executable: Option<String>,
+    argc: u32,
+    cwd: Option<String>,
+    shell: bool,
+    inherited_env: bool,
+    pid: Option<u32>,
+    signal: Option<String>,
+    entry: Option<EntryKind>,
+    origin: &str,
+    operation: &str,
+) -> PermissionEvent {
+    net_event_at(
+        origin,
+        operation,
+        Phase::Use,
+        PermissionDetail::Run {
+            verb,
+            executable,
+            argc,
+            cwd,
+            shell,
+            inherited_env,
+            pid,
+            signal,
+            entry,
+        },
+    )
+}
+
+/// Authorizes one spawn (`run:spawn`, `run:shell`, `fs:read` on the
+/// executable and explicit cwd). Unresolved executables fail closed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_run_spawn_snapshot(
+    snap: &PermSnapshot,
+    resolved: Option<&Path>,
+    argc: u32,
+    cwd: Option<&Path>,
+    shell: bool,
+    inherited_env: bool,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let Some(resolved) = resolved else {
+        return Err(run_denied_snap(RunVerb::Spawn, operation));
+    };
+    let executable = resolved.to_string_lossy().into_owned();
+    let cwd_text = cwd.map(|path| path.to_string_lossy().into_owned());
+    snap.engine.evaluate(&run_event_snap(
+        RunVerb::Spawn,
+        Some(executable.clone()),
+        argc,
+        cwd_text.clone(),
+        shell,
+        inherited_env,
+        None,
+        None,
+        None,
+        origin,
+        operation,
+    ))?;
+    if shell {
+        snap.engine.evaluate(&run_event_snap(
+            RunVerb::Shell,
+            Some(executable),
+            argc,
+            cwd_text,
+            true,
+            inherited_env,
+            None,
+            None,
+            None,
+            origin,
+            operation,
+        ))?;
+    }
+    check_fs_canonical_snapshot(snap, FsVerb::Read, resolved, origin, operation)?;
+    if let Some(cwd) = cwd {
+        let cwd_abs = canonical_absolute_path(&snap.cwd, cwd)
+            .ok_or_else(|| denied(FsVerb::Read, operation))?;
+        check_fs_canonical_snapshot(snap, FsVerb::Read, &cwd_abs, origin, operation)?;
+    }
+    Ok(())
+}
+
+/// Authorizes one guest-requested signal (`run:kill`).
+pub(crate) fn check_run_kill_snapshot(
+    snap: &PermSnapshot,
+    pid: u32,
+    signal: Option<&str>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    if pid == 0 {
+        return Err(run_denied_snap(RunVerb::Kill, operation));
+    }
+    snap.engine.evaluate(&run_event_snap(
+        RunVerb::Kill,
+        None,
+        0,
+        None,
+        false,
+        false,
+        Some(pid),
+        signal.map(ToOwned::to_owned),
+        None,
+        origin,
+        operation,
+    ))
+}
+
+/// Authorizes one worker creation (`run:worker`).
+pub(crate) fn check_run_worker_snapshot(
+    snap: &PermSnapshot,
+    entry: EntryKind,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    snap.engine.evaluate(&run_event_snap(
+        RunVerb::Worker,
+        None,
+        0,
+        None,
+        false,
+        false,
+        None,
+        None,
+        Some(entry),
+        origin,
+        operation,
+    ))
+}
+
+/// Whether ambient variable `key` may be inherited by a child/worker.
+pub(crate) fn env_inherit_allowed_snapshot(snap: &PermSnapshot, key: &str) -> bool {
+    if snap.fast_path {
+        return true;
+    }
+    let event = event(
+        "process",
+        "inherit",
+        PermissionDetail::Env {
+            verb: EnvVerb::Read,
+            key: key.to_owned(),
+            store: EnvStore::Process,
+            purpose: EnvPurpose::Inherit,
+        },
+    );
+    snap.engine.evaluate(&event).is_ok()
+}
+
+/// Authorizes one FFI effect.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_ffi_snapshot(
+    snap: &PermSnapshot,
+    verb: FfiVerb,
+    image: Image,
+    path: Option<String>,
+    symbol: Option<String>,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let event = net_event_at(
+        origin,
+        operation,
+        Phase::Use,
+        PermissionDetail::Ffi {
+            verb,
+            image,
+            path,
+            symbol,
+        },
+    );
+    snap.engine.evaluate(&event)
+}
+
+/// [`vaeljs_std::exec::ExecPermissionAuthorizer`] backed by one
+/// runtime's permission snapshot (`vael:exec`).
+#[cfg(feature = "vael-exec")]
+pub(crate) struct EngineExecAuthorizer {
+    snap: PermSnapshot,
+    origin: &'static str,
+}
+
+#[cfg(feature = "vael-exec")]
+impl vaeljs_std::exec::ExecPermissionAuthorizer for EngineExecAuthorizer {
+    fn authorize_spawn(&self, plan: &vaeljs_std::exec::ExecSpawnPlan) -> Result<(), String> {
+        check_run_spawn_snapshot(
+            &self.snap,
+            plan.resolved.as_deref(),
+            plan.argc,
+            plan.cwd.as_deref(),
+            plan.shell,
+            plan.inherited_env,
+            self.origin,
+            "spawn",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_kill(&self, pid: u32, signal: &str) -> Result<(), String> {
+        check_run_kill_snapshot(&self.snap, pid, Some(signal), self.origin, "kill")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_lock(&self, path: &Path, needs_write: bool) -> Result<(), String> {
+        let verb = if needs_write {
+            FsVerb::Write
+        } else {
+            FsVerb::Read
+        };
+        let resolved = resolve_checked_host_path(
+            &self.snap.cwd,
+            &path.to_string_lossy(),
+            verb,
+            false,
+            "lockFile",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())?;
+        check_fs_canonical_snapshot(&self.snap, verb, &resolved, self.origin, "lockFile")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn inherit_env_allowed(&self, key: &str) -> bool {
+        env_inherit_allowed_snapshot(&self.snap, key)
+    }
+}
+
+/// Builds the `vael:exec` authorizer from a snapshot: `None` on the
+/// sealed fast path.
+#[cfg(feature = "vael-exec")]
+pub(crate) fn exec_authorizer_from_snapshot(
+    snap: &PermSnapshot,
+    origin: &'static str,
+) -> Option<Arc<dyn vaeljs_std::exec::ExecPermissionAuthorizer>> {
+    if snap.fast_path {
+        return None;
+    }
+    Some(Arc::new(EngineExecAuthorizer {
+        snap: snap.clone(),
+        origin,
+    }))
+}
+
+/// [`vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer`]
+/// backed by one runtime's permission snapshot.
+#[cfg(feature = "node-compat")]
+pub(crate) struct EngineChildAuthorizer {
+    snap: PermSnapshot,
+}
+
+#[cfg(feature = "node-compat")]
+impl vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer for EngineChildAuthorizer {
+    fn authorize_spawn(
+        &self,
+        plan: &vaeljs_node_core::child_process::ChildSpawnPlan,
+    ) -> Result<(), String> {
+        check_run_spawn_snapshot(
+            &self.snap,
+            plan.resolved.as_deref(),
+            plan.argc,
+            plan.cwd.as_deref(),
+            plan.shell,
+            plan.inherited_env,
+            "node:child_process",
+            "spawn",
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn authorize_kill(&self, pid: u32, signal: &str) -> Result<(), String> {
+        check_run_kill_snapshot(&self.snap, pid, Some(signal), "node:child_process", "kill")
+            .map_err(|denied| denied.verb.name().to_owned())
+    }
+
+    fn inherit_env_allowed(&self, key: &str) -> bool {
+        env_inherit_allowed_snapshot(&self.snap, key)
+    }
+}
+
+/// Builds the `node:child_process` authorizer from a snapshot:
+/// `None` on the sealed fast path.
+#[cfg(feature = "node-compat")]
+pub(crate) fn child_authorizer_from_snapshot(
+    snap: &PermSnapshot,
+) -> Option<Arc<dyn vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer>> {
+    if snap.fast_path {
+        return None;
+    }
+    Some(Arc::new(EngineChildAuthorizer { snap: snap.clone() }))
+}
+
+/// [`vaeljs_ffi::FfiPermissionAuthorizer`] backed by one runtime's
+/// permission snapshot (`node:ffi`).
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+pub(crate) struct EngineFfiAuthorizer {
+    snap: PermSnapshot,
+}
+
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+impl vaeljs_ffi::FfiPermissionAuthorizer for EngineFfiAuthorizer {
+    fn authorize(&self, request: &vaeljs_ffi::FfiPermissionRequest) -> Result<(), String> {
+        let verb = match request.verb {
+            "open" => FfiVerb::Open,
+            "symbol" => FfiVerb::Symbol,
+            "call" => FfiVerb::Call,
+            "callback" => FfiVerb::Callback,
+            _ => FfiVerb::Memory,
+        };
+        // Path-based libraries arrive with the canonical `PathBuf`
+        // captured once at `open`; authorize that exact identity
+        // directly and never re-canonicalize/re-resolve it against
+        // the filesystem on later `symbol`/`call` checks (a path
+        // replaced after `open` must not redirect policy). Bare
+        // sonames authorize as the soname itself with no `fs:read`
+        // check on a bogus cwd-joined spelling: the loader, not the
+        // cwd, resolves them.
+        let (image, canonical_path) = match &request.image {
+            vaeljs_ffi::FfiImageKind::Path(path) => {
+                if verb == FfiVerb::Open {
+                    check_fs_canonical_snapshot(&self.snap, FsVerb::Read, path, "node:ffi", "open")
+                        .map_err(|denied| denied.verb.name().to_owned())?;
+                }
+                (Image::Library, Some(path.to_string_lossy().into_owned()))
+            }
+            vaeljs_ffi::FfiImageKind::Soname(soname) => (Image::Library, Some(soname.clone())),
+            vaeljs_ffi::FfiImageKind::SelfImage => (Image::SelfImage, None),
+            vaeljs_ffi::FfiImageKind::Raw => (Image::Raw, None),
+        };
+        check_ffi_snapshot(
+            &self.snap,
+            verb,
+            image,
+            canonical_path,
+            request.symbol.clone(),
+            "node:ffi",
+            request.verb,
+        )
+        .map_err(|denied| denied.verb.name().to_owned())
+    }
+}
+
+/// Builds the `node:ffi` authorizer from a snapshot: `None` on the
+/// sealed fast path.
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+pub(crate) fn ffi_authorizer_from_snapshot(
+    snap: &PermSnapshot,
+) -> Option<Arc<dyn vaeljs_ffi::FfiPermissionAuthorizer>> {
+    if snap.fast_path {
+        return None;
+    }
+    Some(Arc::new(EngineFfiAuthorizer { snap: snap.clone() }))
 }
 
 #[cfg(test)]

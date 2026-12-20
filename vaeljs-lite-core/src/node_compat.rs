@@ -42,7 +42,7 @@ use vaeljs_node_core::buffer::{
 };
 use vaeljs_node_core::child_process::{
     ChildBufferReservation, DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput,
-    StdioMode, spawn_sync, spawn_sync_with_budget,
+    StdioMode, spawn_sync, spawn_sync_with_budget, spawn_sync_with_budget_and_authorizer,
 };
 use vaeljs_node_core::crypto::Zeroizing;
 use vaeljs_node_core::crypto::cipher::{
@@ -3525,7 +3525,74 @@ fn host_process_umask(ctx: Ctx<'_>, mask: Opt<Option<f64>>) -> Result<u32> {
     process_umask_for_role_fn(is_worker, mask).map_err(|err| throw_errno_error(&ctx, err, "umask"))
 }
 
+/// Canonical spelling of the signal actually being delivered, for
+/// `run:kill` authorization: known signals by name, anything else
+/// (including the `0` probe) as its numeric string — never
+/// collapsed to a different signal.
+fn signal_check_name(signal: i32) -> String {
+    if signal == 0 {
+        return "0".to_owned();
+    }
+    use vaeljs_std::os::signals::Signal;
+    for known in [
+        Signal::SigHup,
+        Signal::SigInt,
+        Signal::SigQuit,
+        Signal::SigIll,
+        Signal::SigTrap,
+        Signal::SigAbrt,
+        Signal::SigBus,
+        Signal::SigFpe,
+        Signal::SigKill,
+        Signal::SigUsr1,
+        Signal::SigSegv,
+        Signal::SigUsr2,
+        Signal::SigPipe,
+        Signal::SigAlrm,
+        Signal::SigTerm,
+        Signal::SigChld,
+        Signal::SigCont,
+        Signal::SigStop,
+        Signal::SigTstp,
+        Signal::SigTtin,
+        Signal::SigTtou,
+        Signal::SigUrg,
+        Signal::SigXcpu,
+        Signal::SigXfsz,
+        Signal::SigVtalrm,
+        Signal::SigProf,
+        Signal::SigWinch,
+        Signal::SigBreak,
+    ] {
+        if known.number() == Some(signal) {
+            return known.as_str().to_owned();
+        }
+    }
+    signal.to_string()
+}
+
 fn host_process_kill(ctx: Ctx<'_>, pid: i32, signal: i32) -> Result<bool> {
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path {
+            let signal_name = signal_check_name(signal);
+            crate::perm_state::check_run_kill_snapshot(
+                &snap,
+                u32::try_from(pid).unwrap_or(0),
+                Some(&signal_name),
+                "node:process",
+                "kill",
+            )
+            .map_err(|denied| {
+                throw_with_code(
+                    &ctx,
+                    None,
+                    Some("ERR_ACCESS_DENIED"),
+                    &format!("Permission denied: {}", denied.verb.name()),
+                )
+            })?;
+        }
+    }
     process_kill_fn(pid, signal)
         .map(|_| true)
         .map_err(|err| throw_errno_error(&ctx, err, "kill"))
@@ -5700,6 +5767,25 @@ fn spawn_outcome_to_js<'js>(
     }
 }
 
+/// Returns the denied verb when `err` is an authorizer veto carried
+/// as a `PermissionDenied` source message.
+fn lite_policy_denied_verb(err: &NodeCoreError) -> Option<&'static str> {
+    let NodeCoreError::PermissionDenied { source } = err else {
+        return None;
+    };
+    match source.to_string().as_str() {
+        "run:spawn" => Some("run:spawn"),
+        "run:shell" => Some("run:shell"),
+        "run:kill" => Some("run:kill"),
+        "run:worker" => Some("run:worker"),
+        "fs:read" => Some("fs:read"),
+        "fs:write" => Some("fs:write"),
+        "fs:remove" => Some("fs:remove"),
+        "env:read" => Some("env:read"),
+        _ => None,
+    }
+}
+
 fn host_child_spawn_sync<'js>(
     ctx: Ctx<'js>,
     command: String,
@@ -5707,7 +5793,26 @@ fn host_child_spawn_sync<'js>(
     opts_obj: Object<'js>,
 ) -> Result<Object<'js>> {
     let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
-    let outcome = spawn_sync(&command, &args_vec, &spawn_opts);
+    let snap = crate::perm_state::snapshot(&ctx);
+    let outcome = match crate::perm_state::child_authorizer_from_snapshot(&snap) {
+        Some(auth) => vaeljs_node_core::child_process::spawn_sync_with_authorizer(
+            &command,
+            &args_vec,
+            &spawn_opts,
+            auth.as_ref(),
+        ),
+        None => spawn_sync(&command, &args_vec, &spawn_opts),
+    };
+    if let Err(err) = &outcome
+        && let Some(verb) = lite_policy_denied_verb(err)
+    {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            &format!("Permission denied: {verb}"),
+        ));
+    }
     match spawn_outcome_to_js(&ctx, outcome)? {
         Ok(obj) => Ok(obj),
         Err(err) => Err(throw_core_error(&ctx, err)),
@@ -9585,7 +9690,33 @@ fn host_child_spawn<'js>(
     args: Array<'js>,
     opts_obj: Object<'js>,
 ) -> Result<Object<'js>> {
-    let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    let (args_vec, mut spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if let Some(auth) = crate::perm_state::child_authorizer_from_snapshot(&snap) {
+            // Filter the environment FIRST, then resolve+authorize
+            // the exact executable against the final env, and record
+            // the resolved path so `start` executes precisely it.
+            spawn_opts =
+                vaeljs_node_core::child_process::sanitize_child_env(&spawn_opts, auth.as_ref());
+            let (plan, resolved) =
+                vaeljs_node_core::child_process::child_spawn_plan_with_resolution(
+                    &command,
+                    &args_vec,
+                    &spawn_opts,
+                );
+            if let Err(verb) = auth.authorize_spawn(&plan) {
+                return Err(throw_with_code(
+                    &ctx,
+                    None,
+                    Some("ERR_ACCESS_DENIED"),
+                    &format!("Permission denied: {verb}"),
+                ));
+            }
+            spawn_opts.pre_resolved_program =
+                Some(resolved.map_err(|err| throw_core_error(&ctx, err))?);
+        }
+    }
     let started = {
         let mut guard = table.lock().unwrap_or_else(|err| err.into_inner());
         guard.start(&command, &args_vec, &spawn_opts)
@@ -9758,6 +9889,32 @@ fn host_child_kill<'js>(
     let signal = signal
         .as_ref()
         .and_then(|value| value.as_string().and_then(|text| text.to_string().ok()));
+    {
+        let snap = crate::perm_state::snapshot(ctx);
+        if !snap.fast_path {
+            let pid = table
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(child_id)
+                .map(|child| child.pid())
+                .unwrap_or(0);
+            crate::perm_state::check_run_kill_snapshot(
+                &snap,
+                pid,
+                signal.as_deref(),
+                "node:child_process",
+                "kill",
+            )
+            .map_err(|denied| {
+                throw_with_code(
+                    ctx,
+                    None,
+                    Some("ERR_ACCESS_DENIED"),
+                    &format!("Permission denied: {}", denied.verb.name()),
+                )
+            })?;
+        }
+    }
     table
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -9823,7 +9980,26 @@ fn host_child_exec_file_async<'js>(
     args: Array<'js>,
     opts_obj: Object<'js>,
 ) -> Result<Value<'js>> {
-    let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    let (args_vec, mut spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    let auth = {
+        let snap = crate::perm_state::snapshot(&ctx);
+        crate::perm_state::child_authorizer_from_snapshot(&snap)
+    };
+    if let Some(auth_ref) = &auth {
+        let plan =
+            vaeljs_node_core::child_process::child_spawn_plan(&command, &args_vec, &spawn_opts);
+        if let Err(verb) = auth_ref.authorize_spawn(&plan) {
+            let val = make_error_value(
+                &ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                &format!("Permission denied: {verb}"),
+            )?;
+            return rejected_promise(&ctx, val);
+        }
+        spawn_opts =
+            vaeljs_node_core::child_process::sanitize_child_env(&spawn_opts, auth_ref.as_ref());
+    }
     // NCP-05: run the (potentially long-lived) child on a dedicated
     // thread that posts its completion, NOT on the shared worker pool —
     // a fan-out of `execFile` calls previously pinned every pool worker
@@ -9849,21 +10025,50 @@ fn host_child_exec_file_async<'js>(
     let completions = reactor_ref.completions_handle();
     let (op_id, promise) = reactor_ref.create_promise(&ctx, false, None)?;
     drop(reactor_ref);
+    let thread_auth = auth.clone();
     let spawned = std::thread::Builder::new()
         .name("vael-lite-execfile".to_owned())
         .spawn(move || {
             let _exec_guard = exec_guard;
+            // Re-authorize inside the worker thread right before
+            // spawn, so a revocation between queueing and execution
+            // blocks the spawn (the authorizer holds the live engine).
             let (outcome, reservation): (
                 std::result::Result<SpawnOutput, NodeCoreError>,
                 ChildBufferReservation,
-            ) = match spawn_sync_with_budget(&command, &args_vec, &spawn_opts, Some(&budget)) {
-                Ok((out, reservation)) => (Ok(out), reservation),
-                Err(err) => (Err(err), ChildBufferReservation::empty()),
+            ) = match &thread_auth {
+                Some(auth) => match spawn_sync_with_budget_and_authorizer(
+                    &command,
+                    &args_vec,
+                    &spawn_opts,
+                    Some(&budget),
+                    auth.as_ref(),
+                ) {
+                    Ok((out, reservation)) => (Ok(out), reservation),
+                    Err(err) => (Err(err), ChildBufferReservation::empty()),
+                },
+                None => {
+                    match spawn_sync_with_budget(&command, &args_vec, &spawn_opts, Some(&budget)) {
+                        Ok((out, reservation)) => (Ok(out), reservation),
+                        Err(err) => (Err(err), ChildBufferReservation::empty()),
+                    }
+                }
             };
             completions.push_resolve(
                 op_id,
                 Box::new(move |ctx| {
                     let _reservation = reservation;
+                    if let Err(err) = &outcome
+                        && let Some(verb) = lite_policy_denied_verb(err)
+                    {
+                        let val = make_error_value(
+                            ctx,
+                            None,
+                            Some("ERR_ACCESS_DENIED"),
+                            &format!("Permission denied: {verb}"),
+                        )?;
+                        return Ok(crate::reactor::JsOutcome::Reject(val));
+                    }
                     match spawn_outcome_to_js(ctx, outcome)? {
                         Ok(obj) => Ok(crate::reactor::JsOutcome::Resolve(obj.into_value())),
                         Err(err) => core_error_outcome(ctx, err),
@@ -12348,7 +12553,14 @@ pub(super) fn install<'js>(
     #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
     let ffi_enabled = false;
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-    let ffi_runtime = Rc::new(vaeljs_ffi::FfiRuntime::new(ffi_allowed));
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    let ffi_authorizer =
+        crate::perm_state::ffi_authorizer_from_snapshot(&crate::perm_state::snapshot(ctx));
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    let ffi_runtime = Rc::new(vaeljs_ffi::FfiRuntime::new_with_authorizer(
+        ffi_allowed,
+        ffi_authorizer,
+    ));
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
     if ffi_enabled {
         crate::node_ffi::install(ctx, &host, reactor, &ffi_runtime)?;

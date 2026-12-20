@@ -71,8 +71,21 @@ impl FfiRefTable {
 
 /// Installs the per-isolate FFI state. Called after `node_compat::install`.
 pub(crate) fn configure(js: &mut JsRuntime, allow: bool) {
+    // Checked mode: install the permission authorizer inside the
+    // FFI runtime (after the embedder `allow` switch, which still
+    // dominates). Fast path installs none (zero added work).
+    let authorizer = {
+        let op_state = js.op_state();
+        let borrowed = op_state.borrow();
+        match borrowed.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+            Some(perm) => crate::perm_state::ffi_authorizer_from_engine(&perm.engine),
+            None => {
+                crate::perm_state::ffi_authorizer_from_engine(&crate::perm_state::fallback_engine())
+            }
+        }
+    };
     let state = FfiState {
-        runtime: Rc::new(FfiRuntime::new(allow)),
+        runtime: Rc::new(FfiRuntime::new_with_authorizer(allow, authorizer)),
         refs: Rc::new(RefCell::new(FfiRefTable::default())),
         signatures: Rc::new(RefCell::new(HashMap::new())),
     };
@@ -557,7 +570,11 @@ pub(crate) fn op_node_ffi_to_array_buffer<'s, 'i>(
 ) -> Result<v8::Local<'s, v8::ArrayBuffer>, NodeOpError> {
     let length = checked_usize(length, "length")?;
     let runtime = runtime(state)?;
+    // Zero-copy views are live read/write aliases of native memory:
+    // they require the embedder switch AND `ffi:memory` exactly like
+    // the copying path, including for empty transfers.
     if length == 0 {
+        runtime.authorize_memory().map_err(op_error)?;
         // Match Node v26: an empty transfer produces an empty ArrayBuffer even
         // for the null pointer.
         return Ok(v8::ArrayBuffer::new(scope, 0));
@@ -567,6 +584,7 @@ pub(crate) fn op_node_ffi_to_array_buffer<'s, 'i>(
         let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
         Ok(v8::ArrayBuffer::with_backing_store(scope, &store))
     } else {
+        runtime.authorize_memory().map_err(op_error)?;
         if pointer == 0 {
             return Err(op_error(FfiError::InvalidPointer));
         }
@@ -600,6 +618,24 @@ pub(crate) fn op_node_ffi_get_raw_pointer<'s, 'i>(
     // Raw heap addresses must never leak to code paths that `--allow-remote`
     // and `with_allow_ffi(false)` are supposed to confine.
     runtime(state)?.check_access().map_err(op_error)?;
+    if let Some((engine, _cwd)) = crate::perm_state::checked_engine_for_state(state) {
+        crate::perm_state::check_ffi(
+            &engine,
+            vaeljs_module_policy::permissions::FfiVerb::Memory,
+            vaeljs_module_policy::permissions::Image::Raw,
+            None,
+            None,
+            "node:ffi",
+            "getRawPointer",
+        )
+        .map_err(|denied| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        })?;
+    }
     let pointer = if source.is_array_buffer() {
         source
             .cast::<v8::ArrayBuffer>()
@@ -798,6 +834,7 @@ pub(crate) fn op_node_ffi_callback_check(
     #[bigint] pointer: u64,
 ) -> Result<(), NodeOpError> {
     let runtime = runtime(state)?;
+    runtime.check_callback_check().map_err(op_error)?;
     if runtime.callback_ref_count(pointer).is_none() {
         return Err(NodeOpError::new(
             "TypeError",

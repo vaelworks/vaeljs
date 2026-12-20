@@ -3683,6 +3683,7 @@ dependencies = [
 name = "vaeljs-ffi"
 version = "0.0.0-alpha.25"
 dependencies = [
+ "libc",
  "libffi",
  "libloading",
 ]

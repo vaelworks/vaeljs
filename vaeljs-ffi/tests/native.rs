@@ -555,6 +555,110 @@ fn char_reads_follow_platform_signedness() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn find_system_library(soname: &str) -> std::path::PathBuf {
+    if let Ok(output) = std::process::Command::new("ldconfig").arg("-p").output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if line.trim_start().starts_with(&format!("{soname} "))
+                && let Some((_, path)) = line.rsplit_once(" => ")
+            {
+                let candidate = std::path::PathBuf::from(path.trim());
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    for dir in [
+        "/lib64",
+        "/usr/lib64",
+        "/lib",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ] {
+        let candidate = std::path::Path::new(dir).join(soname);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    panic!("system library {soname} not found via ldconfig or standard library directories");
+}
+
+/// Linux regression (fd + pinned load): two distinct libraries loaded
+/// sequentially by canonical path must keep distinct handles and
+/// distinct symbols, and must both close cleanly. The pinned fd of
+/// the first load is retained for its whole lifetime, so its fd
+/// number cannot be reused by the second load's `open()` and then
+/// mis-named through `/proc/self/fd/<fd>`.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_pinned_loads_two_distinct_libraries_by_canonical_path() {
+    let runtime = FfiRuntime::new(true);
+    let libm_path = std::fs::canonicalize(find_system_library("libm.so.6")).expect("libm path");
+    let libz_path = std::fs::canonicalize(find_system_library("libz.so.1")).expect("libz path");
+    assert_ne!(libm_path, libz_path);
+
+    let libm = runtime
+        .open(Some(libm_path.to_str().expect("libm path is UTF-8")))
+        .expect("load libm by canonical path");
+    let libz = runtime
+        .open(Some(libz_path.to_str().expect("libz path is UTF-8")))
+        .expect("load libz by canonical path");
+    assert_ne!(libm, libz);
+
+    let cos = runtime.symbol(libm, "cos").expect("cos on libm");
+    let zlib_version = runtime
+        .symbol(libz, "zlibVersion")
+        .expect("zlibVersion on libz");
+    assert_ne!(cos, 0);
+    assert_ne!(zlib_version, 0);
+    assert_ne!(cos, zlib_version);
+
+    // The symbol from the first handle must still belong to libm even
+    // after libz was loaded through (potentially) the fd the first
+    // load would have vacated under the old drop-after-dlopen bug.
+    let value = runtime
+        .call(
+            &signature(&[FfiType::Double], FfiType::Double),
+            cos,
+            &[FfiArg::F64(0.0)],
+        )
+        .expect("cos(0) call");
+    assert!(matches!(value, FfiValue::F64(v) if (v - 1.0).abs() < 1e-12));
+
+    let version_pointer = runtime
+        .call(&signature(&[], FfiType::Pointer), zlib_version, &[])
+        .expect("zlibVersion call");
+    let FfiValue::Pointer(version_address) = version_pointer else {
+        panic!("zlibVersion must return a pointer");
+    };
+    let version = runtime
+        .to_string(version_address, 32)
+        .expect("zlibVersion string")
+        .expect("zlibVersion is non-null");
+    assert!(
+        version.chars().next().is_some_and(|c| c.is_ascii_digit()),
+        "zlibVersion string starts with a digit: {version}"
+    );
+
+    runtime.close(libm).expect("close libm");
+    runtime.close(libz).expect("close libz");
+    assert!(matches!(
+        runtime.symbol(libm, "cos"),
+        Err(FfiError::LibraryClosed)
+    ));
+    assert!(matches!(
+        runtime.symbol(libz, "zlibVersion"),
+        Err(FfiError::LibraryClosed)
+    ));
+}
+
 #[test]
 fn uint64_scalar_writes_use_the_full_width() {
     let runtime = FfiRuntime::new(true);

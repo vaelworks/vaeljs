@@ -29,6 +29,51 @@ use crate::exec::types::{
 
 const READ_CHUNK_CAP: usize = 64 * 1024;
 
+/// Like [`exec_sync`], but authorizes the spawn plan and sanitizes the
+/// inherited environment through `auth` before any process is created.
+///
+/// # Errors
+///
+/// Returns [`ExecError::PolicyDenied`] when the authorizer vetoes the
+/// spawn, plus every error [`exec_sync`] can return.
+pub fn exec_sync_with_authorizer(
+    spec: &CommandSpec,
+    auth: &dyn crate::exec::ExecPermissionAuthorizer,
+) -> Result<CommandOutput, ExecError> {
+    let spec = crate::exec::authorize_spec(spec, auth)?;
+    exec_sync(&spec)
+}
+
+/// Like [`run_sync`], but authorizes the spawn plan and sanitizes the
+/// inherited environment through `auth` before any process is created.
+///
+/// # Errors
+///
+/// Returns [`ExecError::PolicyDenied`] when the authorizer vetoes the
+/// spawn, plus every error [`run_sync`] can return.
+pub fn run_sync_with_authorizer(
+    spec: &CommandSpec,
+    auth: &dyn crate::exec::ExecPermissionAuthorizer,
+) -> Result<CommandStatus, ExecError> {
+    let spec = crate::exec::authorize_spec(spec, auth)?;
+    run_sync(&spec)
+}
+
+/// Like [`spawn`], but authorizes the spawn plan and sanitizes the
+/// inherited environment through `auth` before any process is created.
+///
+/// # Errors
+///
+/// Returns [`ExecError::PolicyDenied`] when the authorizer vetoes the
+/// spawn, plus every error [`spawn`] can return.
+pub fn spawn_with_authorizer(
+    spec: &CommandSpec,
+    auth: &dyn crate::exec::ExecPermissionAuthorizer,
+) -> Result<SpawnedChild, ExecError> {
+    let spec = crate::exec::authorize_spec(spec, auth)?;
+    spawn(&spec)
+}
+
 /// Executes `spec` synchronously, capturing `stdout` and `stderr` concurrently.
 ///
 /// Defaults unspecified `stdout`/`stderr` to [`StdioMode::Piped`] and unspecified
@@ -564,6 +609,30 @@ impl SpawnedChild {
     /// On Windows, [`Signal::SigTerm`] and [`Signal::SigKill`] terminate the job,
     /// while other signals fail with [`crate::exec::ExecErrorCode::UnsupportedSignal`].
     pub fn kill(&mut self, signal: Signal) -> Result<(), ExecError> {
+        self.signal_tree(signal)
+    }
+
+    /// Like [`Self::kill`], but authorizes the signal delivery through
+    /// `auth` first (`run:kill`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::PolicyDenied`] when the authorizer vetoes
+    /// the signal; the child is left running in that case.
+    pub fn kill_with_authorizer(
+        &mut self,
+        signal: Signal,
+        auth: &dyn crate::exec::ExecPermissionAuthorizer,
+    ) -> Result<(), ExecError> {
+        auth.authorize_kill(self.pid(), signal.as_str())
+            .map_err(|verb| {
+                let permission: &'static str = if verb == "run:kill" {
+                    "run:kill"
+                } else {
+                    "run:spawn"
+                };
+                ExecError::PolicyDenied { permission }
+            })?;
         self.signal_tree(signal)
     }
 
@@ -1622,11 +1691,35 @@ fn build_command(spec: &CommandSpec) -> Result<Command, ExecError> {
     Ok(cmd)
 }
 
-fn resolve_program_for_spawn(spec: &CommandSpec) -> Result<PathBuf, ExecError> {
+/// The single program-resolution rule shared by authorization and
+/// spawning: a pre-resolved program recorded by the authorizer wins
+/// verbatim (authorize exactly what executes); otherwise the program
+/// is resolved against the spec's final effective environment and cwd.
+pub(crate) fn resolve_program_for_spawn(spec: &CommandSpec) -> Result<PathBuf, ExecError> {
+    if let Some(resolved) = spec.resolved_program() {
+        return Ok(resolved.to_path_buf());
+    }
+    resolve_program_for_spawn_fresh(spec)
+}
+
+fn resolve_program_for_spawn_fresh(spec: &CommandSpec) -> Result<PathBuf, ExecError> {
     #[cfg(windows)]
     {
         if !crate::exec::which::is_bare_program_name_win(&spec.program) {
-            return Ok(PathBuf::from(&spec.program));
+            // As on Unix: relative path-like spellings resolve
+            // against the effective child cwd so authorization and
+            // execution name the exact same file.
+            let path = PathBuf::from(&spec.program);
+            if path.is_absolute() {
+                return Ok(path);
+            }
+            let base = spec
+                .cwd
+                .as_deref()
+                .map(absolutize_cwd)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            return Ok(base.join(path));
         }
         let env_lookup = |target: &str| -> Option<std::ffi::OsString> {
             let mut removed = false;
@@ -1708,7 +1801,24 @@ fn resolve_program_for_spawn(spec: &CommandSpec) -> Result<PathBuf, ExecError> {
             std::env::var_os(target)
         };
         if spec.program.contains('/') {
-            return Ok(PathBuf::from(&spec.program));
+            // Path-like spellings (`./tool`, `sub/tool`) resolve
+            // against the effective CHILD cwd (`spec.cwd` when set,
+            // otherwise the host cwd) — never the bare relative
+            // spelling — so the executable authorized here is exactly
+            // the file the spawner executes when the child cwd
+            // differs from the host cwd. The absolutized result is
+            // what the authorizer records as `resolved_program`.
+            let path = PathBuf::from(&spec.program);
+            if path.is_absolute() {
+                return Ok(path);
+            }
+            let base = spec
+                .cwd
+                .as_deref()
+                .map(absolutize_cwd)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            return Ok(base.join(path));
         }
         let path_var = env_lookup("PATH");
         let effective_cwd = spec.cwd.as_deref().map(absolutize_cwd);

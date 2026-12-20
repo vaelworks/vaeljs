@@ -890,6 +890,16 @@ impl LiveChild {
         }
     }
 
+    /// OS pid of the live child (0 when already reaped).
+    pub(crate) fn pid(&self) -> u32 {
+        self.child
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|child| child.id())
+            .unwrap_or(0)
+    }
+
     fn kill_signal_snapshot(&self) -> Option<&'static str> {
         *self
             .kill_signal

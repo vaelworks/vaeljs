@@ -40,6 +40,7 @@
 //! lock.unlock().unwrap();
 //! ```
 
+mod authorizer;
 mod contain;
 mod error;
 mod lock;
@@ -52,6 +53,9 @@ mod split;
 mod types;
 mod which;
 
+pub use authorizer::{
+    ExecPermissionAuthorizer, ExecSpawnPlan, authorize_spec, authorize_spec_with_shell, spawn_plan,
+};
 #[cfg(feature = "env")]
 pub(crate) use contain::lock_process_spawn;
 pub use contain::{
@@ -61,12 +65,16 @@ pub use contain::{
 };
 pub use error::{ExecError, ExecErrorCode};
 pub use lock::{FileLock, LockMode, LockOptions};
-pub use process::{SpawnedChild, TerminationGuard, exec_sync, run_sync, spawn};
+pub use process::{
+    SpawnedChild, TerminationGuard, exec_sync, exec_sync_with_authorizer, run_sync,
+    run_sync_with_authorizer, spawn, spawn_with_authorizer,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runners::{
     MAX_RUNNER_ARGS, MAX_RUNNER_SOURCE_BYTES, MAX_RUNNER_TOTAL_ARGV_BYTES, PreparedRunnerCommand,
-    RunnerInputKind, ScriptRunner, apply_prepared, exec_prepared_sync, prepare_runner_command,
-    prepare_runner_command_with_spec, preview_runner_command, run_prepared_sync, spawn_prepared,
+    RunnerInputKind, ScriptRunner, apply_prepared, apply_prepared_checked, exec_prepared_sync,
+    planned_runner_spec, prepare_runner_command, prepare_runner_command_with_spec,
+    preview_runner_command, run_prepared_sync, spawn_prepared,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use script::{
@@ -79,8 +87,8 @@ pub use types::{
     MAX_OUTPUT_BYTES, Signal, StdioMode,
 };
 pub use which::{
-    env_var, expand_env_path, is_executable_file, which, which_all, which_all_with_path,
-    which_with_path,
+    env_var, expand_env_path, expand_env_path_with, is_executable_file, which, which_all,
+    which_all_with_path, which_with_path,
 };
 
 /// The canonical `vael:exec` import specifier and module registry key.

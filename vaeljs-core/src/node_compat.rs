@@ -3160,8 +3160,76 @@ fn op_node_process_umask(
     process_umask_for_role_fn(is_worker, mask).map_err(|err| errno_op_error(err, "umask"))
 }
 
+/// Canonical spelling of the signal actually being delivered, for
+/// `run:kill` authorization: known signals by name, anything else
+/// (including the `0` existence probe) as its numeric string —
+/// never collapsed to a different signal.
+fn signal_check_name(signal: i32) -> String {
+    if signal == 0 {
+        return "0".to_owned();
+    }
+    use vaeljs_std::os::signals::Signal;
+    for known in [
+        Signal::SigHup,
+        Signal::SigInt,
+        Signal::SigQuit,
+        Signal::SigIll,
+        Signal::SigTrap,
+        Signal::SigAbrt,
+        Signal::SigBus,
+        Signal::SigFpe,
+        Signal::SigKill,
+        Signal::SigUsr1,
+        Signal::SigSegv,
+        Signal::SigUsr2,
+        Signal::SigPipe,
+        Signal::SigAlrm,
+        Signal::SigTerm,
+        Signal::SigChld,
+        Signal::SigCont,
+        Signal::SigStop,
+        Signal::SigTstp,
+        Signal::SigTtin,
+        Signal::SigTtou,
+        Signal::SigUrg,
+        Signal::SigXcpu,
+        Signal::SigXfsz,
+        Signal::SigVtalrm,
+        Signal::SigProf,
+        Signal::SigWinch,
+        Signal::SigBreak,
+    ] {
+        if known.number() == Some(signal) {
+            return known.as_str().to_owned();
+        }
+    }
+    signal.to_string()
+}
+
 #[op2(fast)]
-fn op_node_process_kill(#[smi] pid: i32, #[smi] signal: i32) -> Result<(), NodeOpError> {
+fn op_node_process_kill(
+    state: &OpState,
+    #[smi] pid: i32,
+    #[smi] signal: i32,
+) -> Result<(), NodeOpError> {
+    if let Some((engine, _cwd)) = crate::perm_state::checked_engine_for_state(state) {
+        let signal_name = signal_check_name(signal);
+        let pid_u32 = u32::try_from(pid).unwrap_or(0);
+        crate::perm_state::check_run_kill(
+            &engine,
+            pid_u32,
+            Some(&signal_name),
+            "node:process",
+            "kill",
+        )
+        .map_err(|denied| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        })?;
+    }
     process_kill_fn(pid, signal).map_err(|err| errno_op_error(err, "kill"))
 }
 
@@ -7544,6 +7612,7 @@ fn build_spawn_options(dto: SpawnOptsDto, stdin: Option<Vec<u8>>) -> SpawnOption
         gid: dto.gid,
         groups: dto.groups,
         argv0: dto.argv0,
+        pre_resolved_program: None,
     }
 }
 
@@ -7575,17 +7644,61 @@ fn validate_child_limits(args: &[String], opts: &SpawnOptsDto) -> Result<(), Nod
     Ok(())
 }
 
+/// Returns the denied verb when `err` is an authorizer veto carried
+/// as a `PermissionDenied` source message (never an OS error echo).
+fn policy_denied_verb(err: &NodeCoreError) -> Option<&'static str> {
+    let NodeCoreError::PermissionDenied { source } = err else {
+        return None;
+    };
+    match source.to_string().as_str() {
+        "run:spawn" => Some("run:spawn"),
+        "run:shell" => Some("run:shell"),
+        "run:kill" => Some("run:kill"),
+        "run:worker" => Some("run:worker"),
+        "fs:read" => Some("fs:read"),
+        "fs:write" => Some("fs:write"),
+        "fs:remove" => Some("fs:remove"),
+        "env:read" => Some("env:read"),
+        _ => None,
+    }
+}
+
 fn spawn_impl(
     cmd: &str,
     args: &[String],
     opts: &SpawnOptions,
     budget: Option<Arc<AtomicUsize>>,
+    auth: Option<Arc<dyn vaeljs_node_core::child_process::ChildProcessPermissionAuthorizer>>,
 ) -> (Result<SpawnResultDto, NodeOpError>, ChildBufferReservation) {
     // R3-H2: when a shared budget is supplied, readers charge ACTUAL
     // retained bytes against the same 64 MiB counter streaming pipes
     // use; the reservation stays alive in the caller until the DTO has
     // been built for JS conversion.
-    match spawn_sync_with_budget(cmd, args, opts, budget.as_ref()) {
+    let spawn_result = match &auth {
+        Some(auth) => vaeljs_node_core::child_process::spawn_sync_with_budget_and_authorizer(
+            cmd,
+            args,
+            opts,
+            budget.as_ref(),
+            auth.as_ref(),
+        ),
+        None => spawn_sync_with_budget(cmd, args, opts, budget.as_ref()),
+    };
+    // Checked mode: an authorizer veto surfaces as ERR_ACCESS_DENIED
+    // (sync throw / async rejection), never as a spawn result DTO.
+    if let Err(err) = &spawn_result
+        && let Some(verb) = policy_denied_verb(err)
+    {
+        return (
+            Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {verb}"),
+            )),
+            ChildBufferReservation::empty(),
+        );
+    }
+    match spawn_result {
         Ok((out, reservation)) => {
             // NCP-16: truncated output is an ENOBUFS failure with
             // `status: null` — never a silent status-0 success. Shared
@@ -7674,7 +7787,8 @@ fn op_node_child_spawn_sync<'s, 'i>(
     let spawn_opts = build_spawn_options(opts, stdin);
     // Synchronous spawn: no shared-budget charge (single-threaded JS;
     // per-child max_buffer still caps each stream).
-    spawn_impl(&command, &args, &spawn_opts, None).0
+    let auth = crate::perm_state::child_authorizer_from_state(state);
+    spawn_impl(&command, &args, &spawn_opts, None, auth).0
 }
 
 #[op2]
@@ -7712,8 +7826,10 @@ async fn op_node_child_exec_file_async(
     let _exec_guard = exec_guard;
     let stdin = if has_input { Some(input) } else { None };
     let spawn_opts = build_spawn_options(opts, stdin);
+    let auth = crate::perm_state::child_authorizer_from_state(&state.borrow());
     let (outcome, _reservation) =
-        run_blocking(move || Ok(spawn_impl(&command, &args, &spawn_opts, Some(budget)))).await?;
+        run_blocking(move || Ok(spawn_impl(&command, &args, &spawn_opts, Some(budget), auth)))
+            .await?;
     outcome
 }
 
@@ -7757,7 +7873,27 @@ fn op_node_child_spawn(
     #[serde] opts: SpawnOptsDto,
 ) -> Result<ChildSpawnHandleDto, NodeOpError> {
     validate_child_limits(&args, &opts)?;
-    let spawn_opts = build_spawn_options(opts, None);
+    let mut spawn_opts = build_spawn_options(opts, None);
+    if let Some(auth) = crate::perm_state::child_authorizer_from_state(state) {
+        // Filter the environment FIRST, then resolve+authorize the
+        // exact executable against the final env, and record the
+        // resolved path so `start` executes precisely that path.
+        spawn_opts =
+            vaeljs_node_core::child_process::sanitize_child_env(&spawn_opts, auth.as_ref());
+        let (plan, resolved) = vaeljs_node_core::child_process::child_spawn_plan_with_resolution(
+            &command,
+            &args,
+            &spawn_opts,
+        );
+        if let Err(verb) = auth.authorize_spawn(&plan) {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {verb}"),
+            ));
+        }
+        spawn_opts.pre_resolved_program = Some(resolved.map_err(NodeOpError::from_core)?);
+    }
     match state
         .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
         .start(&command, &args, &spawn_opts)
@@ -7894,6 +8030,30 @@ fn op_node_child_kill(
     #[smi] id: u32,
     #[string] signal: Option<String>,
 ) -> Result<bool, NodeOpError> {
+    // Checked mode: guest-requested kills need `run:kill` on the
+    // child's pid, evaluated against the live engine (post-revoke
+    // denials apply). Internal teardown paths bypass this op.
+    if let Some((engine, _cwd)) = crate::perm_state::checked_engine_for_state(state) {
+        let pid = state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+            .map(|child| child.pid())
+            .unwrap_or(0);
+        crate::perm_state::check_run_kill(
+            &engine,
+            pid,
+            signal.as_deref(),
+            "node:child_process",
+            "kill",
+        )
+        .map_err(|denied| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        })?;
+    }
     state
         .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
         .kill(id, signal.as_deref())

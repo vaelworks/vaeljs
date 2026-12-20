@@ -91,6 +91,35 @@ pub struct FileLock {
 }
 
 impl FileLock {
+    /// Like [`Self::acquire`], but authorizes the lock path through
+    /// `auth` before any file is touched. Exclusive locks open the
+    /// target read-write, so they (like creating locks) require
+    /// `fs:write` even when `create` is false; shared locks require
+    /// `fs:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::PolicyDenied`] when the authorizer vetoes
+    /// the lock, plus every error [`Self::acquire`] can return.
+    pub fn acquire_with_authorizer(
+        path: &Path,
+        opts: &LockOptions,
+        auth: &dyn crate::exec::ExecPermissionAuthorizer,
+    ) -> Result<Self, ExecError> {
+        auth.authorize_lock(path, opts.create || opts.mode == LockMode::Exclusive)
+            .map_err(|verb| {
+                let permission: &'static str = if verb == "fs:read" {
+                    "fs:read"
+                } else if verb == "fs:remove" {
+                    "fs:remove"
+                } else {
+                    "fs:write"
+                };
+                ExecError::PolicyDenied { permission }
+            })?;
+        Self::acquire(path, opts)
+    }
+
     /// Opens `path` (rejecting symbolic links) and acquires an OS advisory lock
     /// according to `opts`.
     ///

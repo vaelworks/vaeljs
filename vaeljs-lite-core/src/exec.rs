@@ -34,15 +34,16 @@ use rquickjs::{
 };
 use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, ExecErrorCode, FileLock, LockMode,
-    LockOptions, MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync,
-    expand_env_path, is_executable_file, run_sync, spawn, split_command_line, which, which_all,
+    LockOptions, MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, authorize_spec_with_shell,
+    env_var, exec_sync, exec_sync_with_authorizer, expand_env_path_with, is_executable_file,
+    run_sync, run_sync_with_authorizer, spawn, split_command_line, which, which_all,
     which_all_with_path, which_with_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use vaeljs_std::exec::{
     PreparedRunnerCommand, RunnerInputKind, ScriptExecution, ScriptOptions, ScriptRunner,
-    exec_prepared_sync, exec_script, exec_script_file, parse_script,
-    prepare_runner_command_with_spec, preview_runner_command, run_prepared_sync, spawn_prepared,
+    apply_prepared_checked, exec_script, exec_script_file, parse_script, planned_runner_spec,
+    prepare_runner_command_with_spec, preview_runner_command,
 };
 
 use crate::native::{
@@ -2098,7 +2099,9 @@ fn host_is_executable_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
     let Ok(Ok(s)) = read_strict_string(&ctx, val, "path must be a string", "invalid path") else {
         return Ok(false);
     };
-    Ok(is_executable_file(Path::new(&s)))
+    let snap = crate::perm_state::snapshot(&ctx);
+    let path = Path::new(&s);
+    Ok(checked_fs_readable(&snap, path) && is_executable_file(path))
 }
 
 fn host_env_var<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -2108,7 +2111,7 @@ fn host_env_var<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
     let Ok(Ok(s)) = read_strict_string(&ctx, val, "name must be a string", "invalid name") else {
         return Ok(Value::new_null(ctx));
     };
-    match env_var(&s) {
+    match checked_env_var(&ctx, &s) {
         Some(v) => Ok(JsString::from_str(ctx, &v)?.into_value()),
         None => Ok(Value::new_null(ctx)),
     }
@@ -2122,7 +2125,7 @@ fn host_expand_env_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
     else {
         return Ok(Value::new_null(ctx));
     };
-    match expand_env_path(&s) {
+    match expand_env_path_with(&s, |name| checked_env_var(&ctx, name)) {
         Some(v) => Ok(JsString::from_str(ctx, &v)?.into_value()),
         None => Ok(Value::new_null(ctx)),
     }
@@ -2624,6 +2627,224 @@ fn apply_runtime_env<'js>(
     Ok(spec)
 }
 
+/// Authorizes `spec` against the runtime permission gate (checked
+/// mode only) and sanitizes its inherited environment. On the sealed
+/// fast path the spec passes through untouched.
+fn checked_spec(ctx: &Ctx<'_>, spec: &CommandSpec) -> std::result::Result<CommandSpec, ExecError> {
+    let snap = crate::perm_state::snapshot(ctx);
+    match crate::perm_state::exec_authorizer_from_snapshot(&snap, "vael:exec") {
+        Some(auth) => vaeljs_std::exec::authorize_spec(spec, auth.as_ref()),
+        None => Ok(spec.clone()),
+    }
+}
+
+/// `vael:exec/script` fails closed in checked mode with
+/// `run:shell`: the opaque script backend cannot yet mediate
+/// per-command, redirection, or file checks (§7.4 release rule).
+#[cfg(not(target_arch = "wasm32"))]
+fn script_checked_denied(ctx: &Ctx<'_>) -> Option<ExecError> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        None
+    } else {
+        Some(ExecError::PolicyDenied {
+            permission: "run:shell",
+        })
+    }
+}
+
+/// Permission-gated environment lookup for `PathFinder`/`which`:
+/// the runtime env store is authoritative when present; checked
+/// mode additionally requires `env:read` for the key.
+fn checked_env_var(ctx: &Ctx<'_>, name: &str) -> Option<String> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if !snap.fast_path
+        && crate::perm_state::check_env_snapshot(
+            &snap,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            name,
+            "vael:exec",
+            "envVar",
+        )
+        .is_err()
+    {
+        return None;
+    }
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        return state
+            .env_store
+            .borrow()
+            .entries_snapshot()
+            .into_iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value);
+    }
+    env_var(name)
+}
+
+/// `fs:read` check for one resolved host path (which probes).
+fn checked_fs_readable(snap: &crate::perm_state::PermSnapshot, path: &Path) -> bool {
+    if snap.fast_path {
+        return true;
+    }
+    match crate::perm_state::canonical_absolute_path(&snap.cwd, path) {
+        Some(resolved) => crate::perm_state::check_fs_canonical_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &resolved,
+            "vael:exec",
+            "which",
+        )
+        .is_ok(),
+        None => false,
+    }
+}
+
+/// Whether `name` is an explicit path-like executable name (contains
+/// a path separator, or a Windows drive prefix) rather than a bare
+/// program name to be searched on `PATH`.
+#[cfg(windows)]
+fn is_path_like_which_name(name: &str) -> bool {
+    name.contains('/') || name.contains('\\') || name.as_bytes().get(1) == Some(&b':')
+}
+
+/// See [`is_path_like_which_name`].
+#[cfg(not(windows))]
+fn is_path_like_which_name(name: &str) -> bool {
+    name.contains('/')
+}
+
+/// Absolutizes one `PATH`/`prepend` directory against the startup cwd
+/// (empty segments mean the startup cwd itself), so the directory
+/// handed to `which` is exactly the directory checked with `fs:read`
+/// instead of a relative spelling `which` would probe against the
+/// live OS cwd.
+fn absolutize_which_dir(cwd: &Path, dir: &Path) -> std::path::PathBuf {
+    if dir.as_os_str().is_empty() {
+        cwd.to_path_buf()
+    } else if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cwd.join(dir)
+    }
+}
+
+/// Filters `which` search inputs in checked mode: `PATH`/`PATHEXT`
+/// require `env:read`, and only directories passing `fs:read` are
+/// searched, so denied directories are never probed. Relative and
+/// empty entries are absolutized against the startup cwd before the
+/// check and the absolutized directories are what gets searched.
+/// When every `PATH` directory is denied the result is `None` — a
+/// distinct empty search — never `Some("")`, which Unix `which`
+/// would turn into a probe of the live current directory.
+fn filter_which_inputs(
+    snap: &crate::perm_state::PermSnapshot,
+    prepend: Option<&std::ffi::OsStr>,
+    path_var: Option<String>,
+    pathext_var: Option<String>,
+) -> (Option<std::ffi::OsString>, Option<String>, Option<String>) {
+    if snap.fast_path {
+        return (prepend.map(ToOwned::to_owned), path_var, pathext_var);
+    }
+    let env_readable = |key: &str| {
+        crate::perm_state::check_env_snapshot(
+            snap,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            key,
+            "vael:exec",
+            "which",
+        )
+        .is_ok()
+    };
+    let filtered_prepend = prepend.and_then(|dir| {
+        let absolute = absolutize_which_dir(&snap.cwd, Path::new(dir));
+        checked_fs_readable(snap, &absolute).then(|| absolute.as_os_str().to_owned())
+    });
+    let filtered_path = if env_readable("PATH") {
+        path_var.and_then(|raw| {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let dirs: Vec<String> = raw
+                .split(sep)
+                .filter_map(|dir| {
+                    let absolute = absolutize_which_dir(&snap.cwd, Path::new(dir));
+                    checked_fs_readable(snap, &absolute)
+                        .then(|| absolute.to_string_lossy().into_owned())
+                })
+                .collect();
+            if dirs.is_empty() {
+                None
+            } else {
+                Some(dirs.join(&sep.to_string()))
+            }
+        })
+    } else {
+        None
+    };
+    let filtered_pathext = if pathext_var.is_some() && !env_readable("PATHEXT") {
+        None
+    } else {
+        pathext_var
+    };
+    (filtered_prepend, filtered_path, filtered_pathext)
+}
+
+/// Filters a runner spec's inherited environment WITHOUT authorizing
+/// the placeholder runner program named by the JS-side spec (for
+/// example `"python"`, where the planned interpreter may select
+/// `python3` instead). Runner ops call this first, then authorize the
+/// planned spec ([`authorize_runner_planned`]) and the exact prepared
+/// spec ([`authorize_runner_exact`]); the placeholder is never
+/// authorized, so a policy permitting the actual interpreter is not
+/// falsely rejected. Fast path returns the spec untouched.
+#[cfg(not(target_arch = "wasm32"))]
+fn runner_filtered_spec(
+    ctx: &Ctx<'_>,
+    spec: &CommandSpec,
+) -> std::result::Result<CommandSpec, ExecError> {
+    let snap = crate::perm_state::snapshot(ctx);
+    match crate::perm_state::exec_authorizer_from_snapshot(&snap, "vael:exec") {
+        Some(auth) => Ok(spec
+            .clone()
+            .without_resolved_program()
+            .with_filtered_inherited_env(|key| auth.inherit_env_allowed(key))),
+        None => Ok(spec.clone()),
+    }
+}
+
+/// Authorizes the planned runner interpreter (with `run:shell` for
+/// shell runners) BEFORE any temp-script disk write or filesystem
+/// probe in `prepare_from_descriptor`. Fast path is a no-op.
+#[cfg(not(target_arch = "wasm32"))]
+fn authorize_runner_planned(
+    auth: Option<&Arc<dyn vaeljs_std::exec::ExecPermissionAuthorizer>>,
+    runner: ScriptRunner,
+    spec: &CommandSpec,
+) -> std::result::Result<(), ExecError> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    let planned = planned_runner_spec(runner, spec)?;
+    authorize_spec_with_shell(&planned, auth.as_ref(), runner.is_shell())?;
+    Ok(())
+}
+
+/// Authorizes the exact prepared runner command and returns the
+/// effective spec with its resolved interpreter recorded for spawn.
+#[cfg(not(target_arch = "wasm32"))]
+fn authorize_runner_exact(
+    auth: Option<&Arc<dyn vaeljs_std::exec::ExecPermissionAuthorizer>>,
+    prepared: &PreparedRunnerCommand,
+    spec: &CommandSpec,
+) -> std::result::Result<CommandSpec, ExecError> {
+    let exact = apply_prepared_checked(prepared, spec)?;
+    match auth {
+        Some(auth) => {
+            authorize_spec_with_shell(&exact, auth.as_ref(), prepared.runner().is_shell())
+        }
+        None => Ok(exact),
+    }
+}
+
 /// Worker-env snapshot for `vael:exec/script`, mirroring
 /// [`apply_runtime_env`] on `Command`: the runner is seeded from this block
 /// alone and never reads the ambient host process environment.
@@ -2638,14 +2859,21 @@ fn apply_runtime_env<'js>(
     feature = "vael-trace"
 ))]
 fn script_env_base<'js>(ctx: &Ctx<'js>) -> Option<BTreeMap<String, String>> {
-    ctx.userdata::<crate::vael::VaelState>().map(|state| {
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        let snap = crate::perm_state::snapshot(ctx);
         state
             .env_store
             .borrow()
             .entries_snapshot()
             .into_iter()
-            .collect()
-    })
+            .filter(|(key, _)| crate::perm_state::env_inherit_allowed_snapshot(&snap, key))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<BTreeMap<String, String>>()
+            .into()
+    } else {
+        None
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2666,7 +2894,10 @@ fn host_exec_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "execSync requires a spec"));
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+    let spec = match build_spec_from_js(&ctx, spec_val)?
+        .and_then(|s| apply_runtime_env(&ctx, s))
+        .and_then(|s| checked_spec(&ctx, &s))
+    {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -2682,15 +2913,24 @@ fn host_exec_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         let Some(spec_val) = args.0.first() else {
             return Err(Exception::throw_type(ctx, "execAsync requires a spec"));
         };
-        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        let spec = match build_spec_from_js(ctx, spec_val)?
+            .and_then(|s| apply_runtime_env(ctx, s))
+            .and_then(|s| checked_spec(ctx, &s))
         {
             Ok(s) => s,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let auth = crate::perm_state::exec_authorizer_from_snapshot(
+            &crate::perm_state::snapshot(ctx),
+            "vael:exec",
+        );
         dispatch_exec_worker(
             ctx,
             None,
-            move || exec_sync(&spec),
+            move || match &auth {
+                Some(auth) => exec_sync_with_authorizer(&spec, auth.as_ref()),
+                None => exec_sync(&spec),
+            },
             |ctx, res| match res {
                 Ok(out) => command_output_to_js(ctx, out),
                 Err(e) => error_object(ctx, &e),
@@ -2703,7 +2943,10 @@ fn host_run_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "runSync requires a spec"));
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+    let spec = match build_spec_from_js(&ctx, spec_val)?
+        .and_then(|s| apply_runtime_env(&ctx, s))
+        .and_then(|s| checked_spec(&ctx, &s))
+    {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -2719,15 +2962,24 @@ fn host_run_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         let Some(spec_val) = args.0.first() else {
             return Err(Exception::throw_type(ctx, "runAsync requires a spec"));
         };
-        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        let spec = match build_spec_from_js(ctx, spec_val)?
+            .and_then(|s| apply_runtime_env(ctx, s))
+            .and_then(|s| checked_spec(ctx, &s))
         {
             Ok(s) => s,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let auth = crate::perm_state::exec_authorizer_from_snapshot(
+            &crate::perm_state::snapshot(ctx),
+            "vael:exec",
+        );
         dispatch_exec_worker(
             ctx,
             None,
-            move || run_sync(&spec),
+            move || match &auth {
+                Some(auth) => run_sync_with_authorizer(&spec, auth.as_ref()),
+                None => run_sync(&spec),
+            },
             |ctx, res| match res {
                 Ok(status) => command_status_to_js(ctx, status),
                 Err(e) => error_object(ctx, &e),
@@ -2767,7 +3019,10 @@ fn host_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "spawn requires a spec"));
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+    let spec = match build_spec_from_js(&ctx, spec_val)?
+        .and_then(|s| apply_runtime_env(&ctx, s))
+        .and_then(|s| checked_spec(&ctx, &s))
+    {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -3258,6 +3513,34 @@ fn host_child_kill<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
+    // Checked mode: guest-requested kills need `run:kill` on the
+    // child's pid; cleanup paths bypass this host fn.
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path {
+            let pid = inner
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|child| child.pid())
+                .unwrap_or(0);
+            if let Err(denied) = crate::perm_state::check_run_kill_snapshot(
+                &snap,
+                pid,
+                Some(signal.as_str()),
+                "vael:exec",
+                "kill",
+            ) {
+                return error_object(
+                    &ctx,
+                    &ExecError::PolicyDenied {
+                        permission: denied.verb.name(),
+                    },
+                );
+            }
+        }
+    }
     cancel_all_slots(&inner);
     let mut guard = inner
         .child
@@ -4606,6 +4889,9 @@ fn host_script_output_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
         Ok(d) => d,
         Err(e) => return error_object(&ctx, &e),
     };
+    if let Some(err) = script_checked_denied(&ctx) {
+        return error_object(&ctx, &err);
+    }
     if !descriptor.options.clear_env {
         descriptor.options.env_base = script_env_base(&ctx);
     }
@@ -4625,6 +4911,9 @@ fn host_script_output_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Resul
             Ok(d) => d,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        if let Some(err) = script_checked_denied(ctx) {
+            return resolved_promise(ctx, error_object(ctx, &err)?.into_value());
+        }
         if !descriptor.options.clear_env {
             descriptor.options.env_base = script_env_base(ctx);
         }
@@ -4849,15 +5138,29 @@ fn host_runner_output_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
         Ok(d) => d,
         Err(e) => return error_object(&ctx, &e),
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+    let spec = match build_spec_from_js(&ctx, spec_val)?
+        .and_then(|s| apply_runtime_env(&ctx, s))
+        .and_then(|s| runner_filtered_spec(&ctx, &s))
+    {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
+    let auth = crate::perm_state::exec_authorizer_from_snapshot(
+        &crate::perm_state::snapshot(&ctx),
+        "vael:exec",
+    );
+    if let Err(e) = authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec) {
+        return error_object(&ctx, &e);
+    }
     let prepared = match prepare_from_descriptor(&descriptor, &spec) {
         Ok(p) => p,
         Err(e) => return error_object(&ctx, &e),
     };
-    match exec_prepared_sync(&prepared, &spec) {
+    let exact = match authorize_runner_exact(auth.as_ref(), &prepared, &spec) {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    match exec_sync(&exact) {
         Ok(out) => command_output_to_js(&ctx, out),
         Err(e) => error_object(&ctx, &e),
     }
@@ -4876,17 +5179,38 @@ fn host_runner_output_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Resul
             Ok(d) => d,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
-        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        let spec = match build_spec_from_js(ctx, spec_val)?
+            .and_then(|s| apply_runtime_env(ctx, s))
+            .and_then(|s| runner_filtered_spec(ctx, &s))
         {
             Ok(s) => s,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let auth = crate::perm_state::exec_authorizer_from_snapshot(
+            &crate::perm_state::snapshot(ctx),
+            "vael:exec",
+        );
         dispatch_exec_worker(
             ctx,
             None,
             move || {
+                authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec)?;
                 let prepared = prepare_from_descriptor(&descriptor, &spec)?;
-                exec_prepared_sync(&prepared, &spec)
+                let exact = authorize_runner_exact(auth.as_ref(), &prepared, &spec)?;
+                // Re-authorize the already-authorized `exact` spec
+                // right before spawn, PRESERVING its pinned
+                // `resolved_program`: authorize and execute that
+                // exact file, never a fresh re-resolution the worker
+                // thread could diverge on.
+                let exact = match &auth {
+                    Some(auth) => authorize_spec_with_shell(
+                        &exact,
+                        auth.as_ref(),
+                        prepared.runner().is_shell(),
+                    )?,
+                    None => exact,
+                };
+                exec_sync(&exact)
             },
             |ctx, res| match res {
                 Ok(out) => command_output_to_js(ctx, out),
@@ -4908,15 +5232,29 @@ fn host_runner_status_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
         Ok(d) => d,
         Err(e) => return error_object(&ctx, &e),
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+    let spec = match build_spec_from_js(&ctx, spec_val)?
+        .and_then(|s| apply_runtime_env(&ctx, s))
+        .and_then(|s| runner_filtered_spec(&ctx, &s))
+    {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
+    let auth = crate::perm_state::exec_authorizer_from_snapshot(
+        &crate::perm_state::snapshot(&ctx),
+        "vael:exec",
+    );
+    if let Err(e) = authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec) {
+        return error_object(&ctx, &e);
+    }
     let prepared = match prepare_from_descriptor(&descriptor, &spec) {
         Ok(p) => p,
         Err(e) => return error_object(&ctx, &e),
     };
-    match run_prepared_sync(&prepared, &spec) {
+    let exact = match authorize_runner_exact(auth.as_ref(), &prepared, &spec) {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    match run_sync(&exact) {
         Ok(status) => command_status_to_js(&ctx, status),
         Err(e) => error_object(&ctx, &e),
     }
@@ -4935,17 +5273,38 @@ fn host_runner_status_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Resul
             Ok(d) => d,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
-        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        let spec = match build_spec_from_js(ctx, spec_val)?
+            .and_then(|s| apply_runtime_env(ctx, s))
+            .and_then(|s| runner_filtered_spec(ctx, &s))
         {
             Ok(s) => s,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
+        let auth = crate::perm_state::exec_authorizer_from_snapshot(
+            &crate::perm_state::snapshot(ctx),
+            "vael:exec",
+        );
         dispatch_exec_worker(
             ctx,
             None,
             move || {
+                authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec)?;
                 let prepared = prepare_from_descriptor(&descriptor, &spec)?;
-                run_prepared_sync(&prepared, &spec)
+                let exact = authorize_runner_exact(auth.as_ref(), &prepared, &spec)?;
+                // Re-authorize the already-authorized `exact` spec
+                // right before spawn, PRESERVING its pinned
+                // `resolved_program`: authorize and execute that
+                // exact file, never a fresh re-resolution the worker
+                // thread could diverge on.
+                let exact = match &auth {
+                    Some(auth) => authorize_spec_with_shell(
+                        &exact,
+                        auth.as_ref(),
+                        prepared.runner().is_shell(),
+                    )?,
+                    None => exact,
+                };
+                run_sync(&exact)
             },
             |ctx, res| match res {
                 Ok(status) => command_status_to_js(ctx, status),
@@ -4967,7 +5326,10 @@ fn host_runner_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
         Ok(d) => d,
         Err(e) => return error_object(&ctx, &e),
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
+    let spec = match build_spec_from_js(&ctx, spec_val)?
+        .and_then(|s| apply_runtime_env(&ctx, s))
+        .and_then(|s| runner_filtered_spec(&ctx, &s))
+    {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -4985,15 +5347,27 @@ fn host_runner_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
             );
         }
     }
+    let auth = crate::perm_state::exec_authorizer_from_snapshot(
+        &crate::perm_state::snapshot(&ctx),
+        "vael:exec",
+    );
+    if let Err(e) = authorize_runner_planned(auth.as_ref(), descriptor.runner, &spec) {
+        return error_object(&ctx, &e);
+    }
     let prepared = match prepare_from_descriptor(&descriptor, &spec) {
         Ok(p) => p,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let exact = match authorize_runner_exact(auth.as_ref(), &prepared, &spec) {
+        Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
     let max_output_bytes = spec.get_max_output_bytes();
     let timeout = spec.get_timeout();
     let kill_signal = spec.get_kill_signal();
     let kill_grace = spec.get_kill_grace();
-    let (mut spawned, guard) = match spawn_prepared(prepared, &spec) {
+    let guard = prepared;
+    let (mut spawned, guard) = match spawn(&exact).map(|child| (child, guard)) {
         Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -5080,15 +5454,33 @@ fn which_with_runtime_env(
     name: &str,
     prepend: Option<&std::ffi::OsStr>,
 ) -> std::result::Result<Option<std::path::PathBuf>, ExecError> {
-    match runtime_which_snapshot(ctx) {
-        Some((path, pathext)) => which_with_path(
-            name,
-            prepend,
-            path.as_deref().map(std::ffi::OsStr::new),
-            pathext.as_deref().map(std::ffi::OsStr::new),
-        ),
-        None => which(name, prepend),
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return match runtime_which_snapshot(ctx) {
+            Some((path, pathext)) => which_with_path(
+                name,
+                prepend,
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            ),
+            None => which(name, prepend),
+        };
     }
+    // Explicit path-like names are probed directly by `which`,
+    // bypassing PATH directory filtering, so gate them on `fs:read`
+    // here before any filesystem probe.
+    if is_path_like_which_name(name) && !checked_fs_readable(&snap, Path::new(name)) {
+        return Ok(None);
+    }
+    let (path, pathext) = runtime_which_snapshot(ctx)
+        .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+    let (prepend, path, pathext) = filter_which_inputs(&snap, prepend, path, pathext);
+    which_with_path(
+        name,
+        prepend.as_deref(),
+        path.as_deref().map(std::ffi::OsStr::new),
+        pathext.as_deref().map(std::ffi::OsStr::new),
+    )
 }
 
 fn which_all_with_runtime_env(
@@ -5096,15 +5488,33 @@ fn which_all_with_runtime_env(
     name: &str,
     prepend: Option<&std::ffi::OsStr>,
 ) -> std::result::Result<Vec<std::path::PathBuf>, ExecError> {
-    match runtime_which_snapshot(ctx) {
-        Some((path, pathext)) => which_all_with_path(
-            name,
-            prepend,
-            path.as_deref().map(std::ffi::OsStr::new),
-            pathext.as_deref().map(std::ffi::OsStr::new),
-        ),
-        None => which_all(name, prepend),
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return match runtime_which_snapshot(ctx) {
+            Some((path, pathext)) => which_all_with_path(
+                name,
+                prepend,
+                path.as_deref().map(std::ffi::OsStr::new),
+                pathext.as_deref().map(std::ffi::OsStr::new),
+            ),
+            None => which_all(name, prepend),
+        };
     }
+    // Explicit path-like names are probed directly by `which`,
+    // bypassing PATH directory filtering, so gate them on `fs:read`
+    // here before any filesystem probe.
+    if is_path_like_which_name(name) && !checked_fs_readable(&snap, Path::new(name)) {
+        return Ok(Vec::new());
+    }
+    let (path, pathext) = runtime_which_snapshot(ctx)
+        .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+    let (prepend, path, pathext) = filter_which_inputs(&snap, prepend, path, pathext);
+    which_all_with_path(
+        name,
+        prepend.as_deref(),
+        path.as_deref().map(std::ffi::OsStr::new),
+        pathext.as_deref().map(std::ffi::OsStr::new),
+    )
 }
 
 fn host_which_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
@@ -5138,17 +5548,36 @@ fn host_which_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
         let path_snapshot = runtime_which_snapshot(ctx);
+        let snap = crate::perm_state::snapshot(ctx);
         dispatch_exec_worker(
             ctx,
             None,
-            move || match &path_snapshot {
-                Some((path, pathext)) => which_with_path(
+            move || {
+                if snap.fast_path {
+                    return match &path_snapshot {
+                        Some((path, pathext)) => which_with_path(
+                            &name,
+                            prepend.as_deref(),
+                            path.as_deref().map(std::ffi::OsStr::new),
+                            pathext.as_deref().map(std::ffi::OsStr::new),
+                        ),
+                        None => which(&name, prepend.as_deref()),
+                    };
+                }
+                if is_path_like_which_name(&name) && !checked_fs_readable(&snap, Path::new(&name)) {
+                    return Ok(None);
+                }
+                let (path, pathext) = path_snapshot
+                    .clone()
+                    .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+                let (prepend, path, pathext) =
+                    filter_which_inputs(&snap, prepend.as_deref(), path, pathext);
+                which_with_path(
                     &name,
                     prepend.as_deref(),
                     path.as_deref().map(std::ffi::OsStr::new),
                     pathext.as_deref().map(std::ffi::OsStr::new),
-                ),
-                None => which(&name, prepend.as_deref()),
+                )
             },
             |ctx, res| match res {
                 Ok(found) => {
@@ -5208,17 +5637,36 @@ fn host_which_all_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
         let path_snapshot = runtime_which_snapshot(ctx);
+        let snap = crate::perm_state::snapshot(ctx);
         dispatch_exec_worker(
             ctx,
             None,
-            move || match &path_snapshot {
-                Some((path, pathext)) => which_all_with_path(
+            move || {
+                if snap.fast_path {
+                    return match &path_snapshot {
+                        Some((path, pathext)) => which_all_with_path(
+                            &name,
+                            prepend.as_deref(),
+                            path.as_deref().map(std::ffi::OsStr::new),
+                            pathext.as_deref().map(std::ffi::OsStr::new),
+                        ),
+                        None => which_all(&name, prepend.as_deref()),
+                    };
+                }
+                if is_path_like_which_name(&name) && !checked_fs_readable(&snap, Path::new(&name)) {
+                    return Ok(Vec::new());
+                }
+                let (path, pathext) = path_snapshot
+                    .clone()
+                    .unwrap_or_else(|| (std::env::var("PATH").ok(), std::env::var("PATHEXT").ok()));
+                let (prepend, path, pathext) =
+                    filter_which_inputs(&snap, prepend.as_deref(), path, pathext);
+                which_all_with_path(
                     &name,
                     prepend.as_deref(),
                     path.as_deref().map(std::ffi::OsStr::new),
                     pathext.as_deref().map(std::ffi::OsStr::new),
-                ),
-                None => which_all(&name, prepend.as_deref()),
+                )
             },
             |ctx, res| match res {
                 Ok(found) => {
@@ -5452,7 +5900,16 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
         }
     }
 
-    let lock = match FileLock::acquire(Path::new(&path_str), &lock_opts) {
+    let lock_result = match crate::perm_state::exec_authorizer_from_snapshot(
+        &crate::perm_state::snapshot(&ctx),
+        "vael:exec",
+    ) {
+        Some(auth) => {
+            FileLock::acquire_with_authorizer(Path::new(&path_str), &lock_opts, auth.as_ref())
+        }
+        None => FileLock::acquire(Path::new(&path_str), &lock_opts),
+    };
+    let lock = match lock_result {
         Ok(l) => l,
         Err(e) => return lock_error_object(&ctx, &e),
     };
@@ -5474,10 +5931,21 @@ fn host_lock_file_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
                 return resolved_promise(ctx, error_object(ctx, &lock_limit_err())?.into_value());
             }
         }
+        let auth = crate::perm_state::exec_authorizer_from_snapshot(
+            &crate::perm_state::snapshot(ctx),
+            "vael:exec",
+        );
         dispatch_exec_worker(
             ctx,
             None,
-            move || FileLock::acquire(Path::new(&path_str), &lock_opts),
+            move || match &auth {
+                Some(auth) => FileLock::acquire_with_authorizer(
+                    Path::new(&path_str),
+                    &lock_opts,
+                    auth.as_ref(),
+                ),
+                None => FileLock::acquire(Path::new(&path_str), &lock_opts),
+            },
             |ctx, res| match res {
                 Ok(lock) => lock_to_js_result(ctx, lock),
                 Err(e) => lock_error_object(ctx, &e),
