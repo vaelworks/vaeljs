@@ -519,27 +519,32 @@
                 state = { timer: null, intervalMs: 0, entries: [] };
                 weakMapSet(httpSweepStates, owner, state);
             }
-            let present = false;
-            for (let i = 0; i < state.entries.length; i++) {
-                if (state.entries[i] === entry) { present = true; break; }
+            // O(1) re-register: the owner back-pointer makes the common
+            // "already registered in this state" case scan-free.
+            if (entry._httpSweepOwner !== state) {
+                entry._httpSweepOwner = state;
+                state.entries.push(entry);
             }
-            if (!present) state.entries.push(entry);
             return httpSweepEnsureTimer(state, intervalMs);
         }
         function httpSweepUnregister(owner, entry) {
             const state = weakMapGet(httpSweepStates, owner);
             if (state === undefined || state === null) return;
-            for (let i = 0; i < state.entries.length; i++) {
-                if (state.entries[i] === entry) {
-                    state.entries.splice(i, 1);
-                    break;
+            if (entry._httpSweepOwner === state) {
+                entry._httpSweepOwner = null;
+                for (let i = 0; i < state.entries.length; i++) {
+                    if (state.entries[i] === entry) {
+                        state.entries.splice(i, 1);
+                        break;
+                    }
                 }
             }
-            if (state.entries.length === 0 && state.timer !== null) {
-                timersMod.clearInterval(state.timer);
-                state.timer = null;
-                state.intervalMs = 0;
-            }
+            // Do NOT clearInterval here: with c=16 keep-alive sockets all
+            // in flight, entries drain to 0 between bursts and the next
+            // response would pay clearInterval+setInterval+unref churn.
+            // The (unref'd, so it never pins process exit) interval stays
+            // armed until the next tick observes the empty set and tears
+            // itself down, or httpSweepStop runs on owner close/destroy.
         }
         function httpSweepStop(owner) {
             const state = weakMapGet(httpSweepStates, owner);
@@ -547,6 +552,9 @@
             if (state.timer !== null && timersMod !== null) timersMod.clearInterval(state.timer);
             state.timer = null;
             state.intervalMs = 0;
+            for (let i = 0; i < state.entries.length; i++) {
+                if (state.entries[i]._httpSweepOwner === state) state.entries[i]._httpSweepOwner = null;
+            }
             state.entries.length = 0;
         }
 
@@ -813,6 +821,13 @@
             511: "Network Authentication Required",
         });
 
+        // Pre-formatted default status lines ("HTTP/1.1 200 OK\r\n") for
+        // the common no-custom-statusMessage case, keyed by status code
+        // on a null-prototype object. Only consulted when
+        // `statusMessage === undefined`, i.e. the reason phrase comes
+        // from the frozen HTTP_STATUS_CODES map and needs no validation.
+        const httpStatusLineCache = objectCreate(null);
+
         function validateHeaderNameFn(name, label = "Header name") {
             if (!httpIsToken(name)) {
                 throw makeNodeError(
@@ -916,7 +931,9 @@
                     return pendingOverflow;
                 },
                 reset() {
-                    scratch = new makeUint8Array(256);
+                    // Reuse the scratch buffer across requests on this
+                    // connection (grown lazily by appendScratch); only the
+                    // logical length/state reset, never a fresh 256B alloc.
                     fast = null;
                     pendingChunks = [];
                     pendingBytes = 0;
@@ -1457,6 +1474,34 @@
             }
         }
 
+        // Closure-private validated-header snapshots, keyed by message
+        // instance in a WeakMap guest code cannot reach, forge, or mutate
+        // (unlike a publicly mutable property on the message).
+        const validatedHeadersMap = new makeWeakMap();
+        function httpValidatedHeadersFor(msg, create) {
+            let map = weakMapGet(validatedHeadersMap, msg);
+            if (map === undefined || map === null) {
+                if (!create) return null;
+                map = new makeMap();
+                weakMapSet(validatedHeadersMap, msg, map);
+            }
+            return map;
+        }
+
+        // Closure-private: never exposed on any prototype, so guest code
+        // cannot forge a validated snapshot for an unchecked header.
+        function markHeaderValidated(msg, lower, name, value) {
+            httpMapSet(httpValidatedHeadersFor(msg, true), lower, {
+                name,
+                value: arrayIsArray(value) ? httpArraySliceIntrinsic(value) : value,
+            });
+        }
+
+        function clearValidatedHeader(msg, lower) {
+            const validated = httpValidatedHeadersFor(msg, false);
+            if (validated !== null) httpMapDelete(validated, lower);
+        }
+
         class OutgoingMessage extends Writable {
             constructor() {
                 super({ autoDestroy: false });
@@ -1468,6 +1513,12 @@
                 this.shouldKeepAlive = true;
                 this._headers = new makeMap();
                 this._headerNames = new makeMap();
+                // Validated-header snapshots live only in the closure-private
+                // `validatedHeadersMap` above (lower-name -> {name, value}):
+                // _appendHeadersToHead may skip re-validation ONLY when the
+                // live name/value still exactly match the snapshot; any
+                // direct `_headers` / `_headerNames` mutation falls back to
+                // full validation.
                 this._trailers = new makeMap();
                 this._bodyWritten = false;
                 // Set when `end(chunk)` is the very next write, so the head,
@@ -1513,8 +1564,10 @@
                 validateHeaderNameFn(name);
                 const normalized = stringifyHeaderValueFn(name, value);
                 const lower = stringToLowerCase(name);
-                httpMapSet(this._headers, lower, arrayIsArray(normalized) ? httpArraySliceIntrinsic(normalized) : normalized);
+                const stored = arrayIsArray(normalized) ? httpArraySliceIntrinsic(normalized) : normalized;
+                httpMapSet(this._headers, lower, stored);
                 httpMapSet(this._headerNames, lower, name);
+                markHeaderValidated(this, lower, name, stored);
                 return this;
             }
 
@@ -1531,10 +1584,25 @@
                     httpMapSet(this._headers, lower, incoming.length === 1 ? incoming[0] : incoming);
                     httpMapSet(this._headerNames, lower, name);
                 } else {
-                    const arr = arrayIsArray(existing) ? httpArraySliceIntrinsic(existing) : [existing];
+                    // Re-validate the pre-existing name/value before combining
+                    // (and before marking the result validated): a direct
+                    // `_headers`/`_headerNames` mutation carrying CRLF must
+                    // throw ERR_INVALID_CHAR here, never be laundered into
+                    // a validated snapshot by this append. Use the freshly
+                    // stringified (primitive, validated) existing values.
+                    const existingName = httpMapGet(this._headerNames, lower) || name;
+                    validateHeaderNameFn(existingName);
+                    const existingSafe = stringifyHeaderValueFn(existingName, existing);
+                    const arr = arrayIsArray(existingSafe) ? httpArraySliceIntrinsic(existingSafe) : [existingSafe];
                     for (let i = 0; i < incoming.length; i++) arr.push(incoming[i]);
                     httpMapSet(this._headers, lower, arr);
                 }
+                markHeaderValidated(
+                    this,
+                    lower,
+                    httpMapGet(this._headerNames, lower) || name,
+                    httpMapGet(this._headers, lower),
+                );
                 return this;
             }
 
@@ -1643,6 +1711,7 @@
                 const lower = stringToLowerCase(stringCoerce(name));
                 httpMapDelete(this._headers, lower);
                 httpMapDelete(this._headerNames, lower);
+                clearValidatedHeader(this, lower);
             }
 
             _formatHeadersLines() {
@@ -1676,12 +1745,46 @@
             // header line is appended with its own trailing CRLF.
             _appendHeadersToHead(head) {
                 const iter = httpMapEntries(this._headers);
+                const validated = httpValidatedHeadersFor(this, false);
                 for (;;) {
                     const step = httpMapIterNext !== null ? httpMapIterNext(iter) : iter.next();
                     if (step.done) break;
                     const lower = step.value[0];
                     const val = step.value[1];
                     const name = httpMapGet(this._headerNames, lower) || lower;
+                    // Fast path: this exact name/value pair was already
+                    // validated (and stringified exactly once) by
+                    // setHeader/appendHeader/writeHead or an internal
+                    // _computeHead insert, and the live map entries still
+                    // match the snapshot element-for-element. Anything
+                    // else (direct `_headers` mutation, non-string
+                    // injection, forged names) falls through to the full
+                    // re-validation below and fails closed as before.
+                    let fastOk = false;
+                    if (validated !== null) {
+                        const rec = httpMapGet(validated, lower);
+                        if (rec && rec.name === name) {
+                            const snap = rec.value;
+                            if (arrayIsArray(val)) {
+                                if (arrayIsArray(snap) && snap.length === val.length) {
+                                    let same = true;
+                                    for (let i = 0; i < val.length; i++) {
+                                        if (val[i] !== snap[i]) { same = false; break; }
+                                    }
+                                    if (same) {
+                                        for (let i = 0; i < snap.length; i++) {
+                                            head += `${name}: ${snap[i]}\r\n`;
+                                        }
+                                        fastOk = true;
+                                    }
+                                }
+                            } else if (typeof val === "string" && val === snap) {
+                                head += `${name}: ${snap}\r\n`;
+                                fastOk = true;
+                            }
+                        }
+                    }
+                    if (fastOk) continue;
                     validateHeaderNameFn(name);
                     if (arrayIsArray(val)) {
                         for (let i = 0; i < val.length; i++) {
@@ -1896,8 +1999,24 @@
                         `Invalid status code: ${this.statusCode}`,
                     );
                 }
-                const reason = stringCoerce(this.statusMessage ?? HTTP_STATUS_CODES[statusNum] ?? "OK");
-                validateHeaderValueFn("statusMessage", reason);
+                // `statusMessage` is a public mutable field: a custom
+                // reason is re-validated on every serialization. The
+                // default (undefined) reason comes from the frozen map
+                // and reuses the pre-formatted cached status line.
+                let statusLine = null;
+                if (this.statusMessage === undefined) {
+                    statusLine = httpStatusLineCache[statusNum] || null;
+                    if (statusLine === null) {
+                        const reason = stringCoerce(HTTP_STATUS_CODES[statusNum] ?? "OK");
+                        validateHeaderValueFn("statusMessage", reason);
+                        statusLine = `HTTP/1.1 ${statusNum} ${reason}\r\n`;
+                        httpStatusLineCache[statusNum] = statusLine;
+                    }
+                } else {
+                    const reason = stringCoerce(this.statusMessage ?? HTTP_STATUS_CODES[statusNum] ?? "OK");
+                    validateHeaderValueFn("statusMessage", reason);
+                    statusLine = `HTTP/1.1 ${statusNum} ${reason}\r\n`;
+                }
                 if (!this.headersSent) {
                     this.headersSent = true;
                     const onHeadersSent = this._onHeadersSent;
@@ -1912,10 +2031,12 @@
                 if (this.sendDate && !this.hasHeader("date")) {
                     httpMapSet(this._headers, "date", httpDateString());
                     httpMapSet(this._headerNames, "date", "Date");
+                    markHeaderValidated(this, "date", "Date", httpMapGet(this._headers, "date"));
                 }
                 if (!this.hasHeader("connection")) {
                     httpMapSet(this._headers, "connection", this.shouldKeepAlive ? "keep-alive" : "close");
                     httpMapSet(this._headerNames, "connection", "Connection");
+                    markHeaderValidated(this, "connection", "Connection", httpMapGet(this._headers, "connection"));
                 } else if (httpConnectionHasToken(this.getHeader("connection"), "close")) {
                     this.shouldKeepAlive = false;
                 }
@@ -1923,18 +2044,19 @@
                     if (bodyLenHint !== undefined) {
                         httpMapSet(this._headers, "content-length", stringCoerce(bodyLenHint));
                         httpMapSet(this._headerNames, "content-length", "Content-Length");
+                        markHeaderValidated(this, "content-length", "Content-Length", httpMapGet(this._headers, "content-length"));
                         this.chunkedEncoding = false;
                     } else if (this.useChunkedEncodingByDefault) {
                         httpMapSet(this._headers, "transfer-encoding", "chunked");
                         httpMapSet(this._headerNames, "transfer-encoding", "Transfer-Encoding");
+                        markHeaderValidated(this, "transfer-encoding", "Transfer-Encoding", "chunked");
                         this.chunkedEncoding = true;
                     }
                 } else if (httpContains(stringToLowerCase(stringCoerce(this.getHeader("transfer-encoding") || "")), "chunked")) {
                     this.chunkedEncoding = true;
                 }
                 {
-                    let head = `HTTP/1.1 ${statusNum} ${reason}\r\n`;
-                    head = this._appendHeadersToHead(head);
+                    let head = this._appendHeadersToHead(statusLine);
                     return head + "\r\n";
                 }
             }
@@ -2151,6 +2273,123 @@
             }
         }
 
+        // Single persistent listener slot per pooled client socket.
+        // Exactly one set of data/end/error/close handlers is attached to
+        // a net.Socket for its whole pooled lifetime (created by Agent)
+        // and dispatches on `slot.mode`: "active" forwards to the current
+        // ClientRequest handlers, "idle" forwards to the idle-eviction
+        // callback, and any other mode ("transition"/"free") is a no-op.
+        // This replaces 4 attach + 4 detach ops in Agent._releaseSocket
+        // plus another 4-5 in ClientRequest._attachSocket on EVERY
+        // keep-alive request with O(1) field writes. Ownership transfer
+        // (client upgrade/CONNECT) explicitly detaches the persistent
+        // set via httpSocketSlotDetachPersist so the socket surfaces
+        // with zero HTTP listeners, exactly as before.
+        const httpSocketSlots = new makeWeakMap();
+        function httpSocketSlotFor(socket, agent) {
+            if (!socket || (typeof socket !== "object" && typeof socket !== "function")) return null;
+            let slot = weakMapGet(httpSocketSlots, socket);
+            if (slot) {
+                if (agent) slot.agent = agent;
+                return slot;
+            }
+            slot = {
+                agent: agent || null,
+                mode: "free",
+                req: null,
+                idleEvict: null,
+                idleName: null,
+                attached: false,
+                noDelaySet: false,
+                timeoutArmed: false,
+                timeoutValue: 0,
+                header: null,
+                onData: null,
+                onEnd: null,
+                onError: null,
+                onClose: null,
+            };
+            slot.onData = (chunk) => {
+                if (slot.mode === "active") {
+                    const r = slot.req;
+                    if (r) r.onData(chunk);
+                } else if (slot.mode === "idle") {
+                    const evict = slot.idleEvict;
+                    if (evict) evict();
+                }
+            };
+            slot.onEnd = () => {
+                if (slot.mode === "active") {
+                    const r = slot.req;
+                    if (r) r.onEnd();
+                } else if (slot.mode === "idle") {
+                    const evict = slot.idleEvict;
+                    if (evict) evict();
+                }
+            };
+            slot.onError = (err) => {
+                if (slot.mode === "active") {
+                    const r = slot.req;
+                    if (r) r.onError(err);
+                } else if (slot.mode === "idle") {
+                    const evict = slot.idleEvict;
+                    if (evict) evict();
+                }
+            };
+            slot.onClose = () => {
+                if (slot.mode === "active") {
+                    const r = slot.req;
+                    if (r) r.onClose();
+                } else if (slot.mode === "idle") {
+                    const evict = slot.idleEvict;
+                    if (evict) evict();
+                }
+            };
+            weakMapSet(httpSocketSlots, socket, slot);
+            if (typeof socket.on === "function") {
+                try {
+                    socket.on("data", slot.onData);
+                    socket.on("end", slot.onEnd);
+                    socket.on("error", slot.onError);
+                    socket.on("close", slot.onClose);
+                    slot.attached = true;
+                } catch {
+                    slot.attached = false;
+                }
+            }
+            return slot;
+        }
+        function httpSocketSlotDetachPersist(socket) {
+            if (!socket || (typeof socket !== "object" && typeof socket !== "function")) return;
+            const slot = weakMapGet(httpSocketSlots, socket);
+            if (!slot) return;
+            if (slot.attached && typeof socket.removeListener === "function") {
+                try {
+                    socket.removeListener("data", slot.onData);
+                    socket.removeListener("end", slot.onEnd);
+                    socket.removeListener("error", slot.onError);
+                    socket.removeListener("close", slot.onClose);
+                } catch { /* ignore teardown errors */ }
+            }
+            slot.attached = false;
+            slot.req = null;
+            slot.idleEvict = null;
+            slot.idleName = null;
+            slot.mode = "detached";
+            slot.header = null;
+            httpWeakMapDelete(httpSocketSlots, socket);
+        }
+        // Always clear the socket timeout when resetting a pooled socket:
+        // guest code may have armed one externally via socket.setTimeout()
+        // outside our slot bookkeeping, and it must never leak across reuse.
+        function httpSocketClearTimeout(socket, slot) {
+            if (slot) {
+                slot.timeoutArmed = false;
+                slot.timeoutValue = 0;
+            }
+            if (socket && typeof socket.setTimeout === "function") socket.setTimeout(0);
+        }
+
         class Agent extends EventEmitter {
             constructor(options = {}) {
                 super();
@@ -2251,7 +2490,30 @@
                     sock.setKeepAlive(true, this.keepAliveMsecs);
                 }
                 if (this.timeout !== undefined && typeof sock.setTimeout === "function") {
-                    sock.setTimeout(this.timeout);
+                    const slot = httpSocketSlotFor(sock, this);
+                    const timeoutMs = httpNumberCoerce(this.timeout);
+                    if (slot) {
+                        // Reapplied on every reuse (NHTTP-36) but only when
+                        // the armed value actually changed; a prior request
+                        // timeout cleared it back to 0 on release.
+                        if (slot.timeoutValue !== timeoutMs) {
+                            sock.setTimeout(this.timeout);
+                            slot.timeoutValue = timeoutMs;
+                            slot.timeoutArmed = timeoutMs > 0;
+                        }
+                    } else {
+                        sock.setTimeout(this.timeout);
+                    }
+                } else if (reused && typeof sock.setTimeout === "function") {
+                    // No agent timeout to arm on reuse: always clear any
+                    // externally set socket timeout so it cannot leak
+                    // across pooled reuse.
+                    sock.setTimeout(0);
+                    const slot = weakMapGet(httpSocketSlots, sock);
+                    if (slot) {
+                        slot.timeoutArmed = false;
+                        slot.timeoutValue = 0;
+                    }
                 }
             }
 
@@ -2406,7 +2668,12 @@
 
             _releaseSocket(name, socket) {
                 this._removeActiveSocket(name, socket);
-                if (typeof socket?.setTimeout === "function") {
+                const slot = socket ? httpSocketSlotFor(socket, this) : null;
+                if (slot) {
+                    // Always socket.setTimeout(0) on pooled reset, even if
+                    // our bookkeeping armed nothing (external timeouts).
+                    httpSocketClearTimeout(socket, slot);
+                } else if (typeof socket?.setTimeout === "function") {
                     socket.setTimeout(0);
                 }
                 const poolable = name !== null && name !== undefined && weakMapGet(this._socketPoolable, socket) !== false;
@@ -2417,6 +2684,10 @@
                         let idleTimer = null;
                         let idleEntry = null;
                         const evict = () => {
+                            // Persistent slot dispatch can re-enter via a
+                            // second event queued in the same turn; only the
+                            // first idle eviction may act.
+                            if (slot && slot.mode !== "idle") return;
                             this._detachIdleListeners(socket);
                             const idx = list.indexOf(socket);
                             if (idx !== -1) list.splice(idx, 1);
@@ -2424,15 +2695,30 @@
                             if (!socket.destroyed) socket.destroy();
                             this._processQueues();
                         };
-                        socket.on("data", evict);
-                        socket.on("end", evict);
-                        socket.on("error", evict);
-                        socket.on("close", evict);
+                        // O(1) idle arming: flip the persistent slot to
+                        // "idle" instead of attaching 4 socket listeners.
+                        if (slot) {
+                            slot.mode = "idle";
+                            slot.idleName = name;
+                            slot.idleEvict = evict;
+                            slot.req = null;
+                        } else {
+                            socket.on("data", evict);
+                            socket.on("end", evict);
+                            socket.on("error", evict);
+                            socket.on("close", evict);
+                        }
                         weakMapSet(this._idleCleanups, socket, () => {
-                            socket.removeListener("data", evict);
-                            socket.removeListener("end", evict);
-                            socket.removeListener("error", evict);
-                            socket.removeListener("close", evict);
+                            if (slot) {
+                                if (slot.idleEvict === evict) slot.idleEvict = null;
+                                if (slot.mode === "idle") slot.mode = "transition";
+                                slot.idleName = null;
+                            } else {
+                                socket.removeListener("data", evict);
+                                socket.removeListener("end", evict);
+                                socket.removeListener("error", evict);
+                                socket.removeListener("close", evict);
+                            }
                             if (idleTimer !== null && timersMod !== null) {
                                 timersMod.clearTimeout(idleTimer);
                                 idleTimer = null;
@@ -2475,6 +2761,12 @@
                         return true;
                     }
                 }
+                if (slot) {
+                    slot.mode = "free";
+                    slot.req = null;
+                    slot.idleEvict = null;
+                    slot.idleName = null;
+                }
                 if (socket && !socket.destroyed) {
                     socket.end();
                 }
@@ -2511,17 +2803,157 @@
 
         const globalHttpAgent = new Agent({ keepAlive: true });
 
+        // Fast path for simple absolute http(s) URL strings, avoiding
+        // `new URL()` (measured 3.7-9.6 us vs Node's 0.16 us) on every
+        // request. Returns { protocol, hostname, port, path } exactly as
+        // the `new URL` branch below would derive them, or null to fall
+        // back to `new URL` unchanged. The fast path is deliberately
+        // conservative: ANYTHING non-ASCII/control/space/backslash,
+        // credentials ('@'), IPv6 brackets, a '%' in the authority,
+        // multi-colon authorities, out-of-range ports, dot-segment or
+        // %2e paths, or path characters WHATWG URL would percent-encode
+        // (`" < > \` ^ { } |`) falls back. Hosts are restricted to
+        // [A-Za-z0-9.-] and lowercased exactly as URL does; fragments
+        // are stripped and a missing path becomes "/" (+query).
+        function parseSimpleHttpUrl(text) {
+            if (typeof text !== "string" || text.length === 0) return null;
+            for (let i = 0; i < text.length; i++) {
+                const code = bootStringCharCodeAt(text, i);
+                if (code < 33 || code > 126 || code === 92) return null;
+            }
+            const schemeEnd = stringIndexOf(text, "://");
+            if (schemeEnd !== 4 && schemeEnd !== 5) return null;
+            const scheme = stringToLowerCase(stringSlice(text, 0, schemeEnd));
+            if (scheme !== "http" && scheme !== "https") return null;
+            const authorityStart = schemeEnd + 3;
+            if (authorityStart >= text.length) return null;
+            let authorityEnd = text.length;
+            for (let i = authorityStart; i < text.length; i++) {
+                const code = bootStringCharCodeAt(text, i);
+                if (code === 47 || code === 63 || code === 35) { authorityEnd = i; break; }
+            }
+            const authority = stringSlice(text, authorityStart, authorityEnd);
+            if (authority.length === 0) return null;
+            if (stringIndexOf(authority, "@") !== -1) return null;
+            if (stringIndexOf(authority, "[") !== -1 || stringIndexOf(authority, "]") !== -1) return null;
+            if (stringIndexOf(authority, "%") !== -1) return null;
+            let hostPart = authority;
+            let portValue = undefined;
+            const colon = stringIndexOf(authority, ":");
+            if (colon !== -1) {
+                if (stringIndexOf(authority, ":", colon + 1) !== -1) return null;
+                hostPart = stringSlice(authority, 0, colon);
+                const portPart = stringSlice(authority, colon + 1);
+                if (portPart.length > 0) {
+                    if (!httpIsDigits(portPart)) return null;
+                    if (portPart.length > 5) return null;
+                    portValue = httpNumberCoerce(portPart);
+                    if (portValue > 65535) return null;
+                }
+            }
+            if (hostPart.length === 0) return null;
+            for (let i = 0; i < hostPart.length; i++) {
+                const code = bootStringCharCodeAt(hostPart, i);
+                const alnum = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+                if (!alnum && code !== 46 && code !== 45) return null;
+            }
+            // WHATWG numeric-host gate: a hostname's final label must start
+            // with an ASCII letter. Otherwise the host is numeric-looking
+            // and only an exact 4-octet dotted IPv4 (each octet 0..255, no
+            // leading zeros) may stay on the fast path; anything else
+            // (127.1, 999.999, 256.1.1.1, 01.2.3.4, trailing dot) falls
+            // back to `new URL()` for exact WHATWG IPv4 parsing.
+            {
+                let finalStart = 0;
+                for (let i = 0; i < hostPart.length; i++) {
+                    if (bootStringCharCodeAt(hostPart, i) === 46) finalStart = i + 1;
+                }
+                if (finalStart >= hostPart.length) return null;
+                const finalFirst = bootStringCharCodeAt(hostPart, finalStart);
+                const finalIsLetter = (finalFirst >= 65 && finalFirst <= 90) || (finalFirst >= 97 && finalFirst <= 122);
+                if (!finalIsLetter) {
+                    let octetCount = 0;
+                    let labelStart = 0;
+                    let isIpv4 = true;
+                    for (let i = 0; i <= hostPart.length; i++) {
+                        if (i !== hostPart.length && bootStringCharCodeAt(hostPart, i) !== 46) continue;
+                        const len = i - labelStart;
+                        if (len === 0 || len > 3) isIpv4 = false;
+                        else {
+                            if (len > 1 && bootStringCharCodeAt(hostPart, labelStart) === 48) isIpv4 = false;
+                            let val = 0;
+                            for (let j = labelStart; j < i; j++) {
+                                const c = bootStringCharCodeAt(hostPart, j);
+                                if (c < 48 || c > 57) { isIpv4 = false; break; }
+                                val = val * 10 + (c - 48);
+                            }
+                            if (val > 255) isIpv4 = false;
+                        }
+                        octetCount++;
+                        labelStart = i + 1;
+                    }
+                    if (!isIpv4 || octetCount !== 4) return null;
+                }
+            }
+            // WHATWG URL drops default ports (url.port === '' for http:80 /
+            // https:443); mirror that with `undefined` here, which the
+            // caller then resolves to the same numeric default port.
+            if ((scheme === "http" && portValue === 80) || (scheme === "https" && portValue === 443)) {
+                portValue = undefined;
+            }
+            let rawPath = "/";
+            if (authorityEnd < text.length) {
+                const term = bootStringCharCodeAt(text, authorityEnd);
+                if (term === 47) rawPath = stringSlice(text, authorityEnd);
+                else if (term === 63) rawPath = "/" + stringSlice(text, authorityEnd);
+            }
+            const hashIdx = stringIndexOf(rawPath, "#");
+            if (hashIdx !== -1) rawPath = stringSlice(rawPath, 0, hashIdx);
+            if (rawPath.length === 0) rawPath = "/";
+            // Any query falls back to `new URL()`: WHATWG query
+            // percent-encoding (e.g. a bare `'` or a trailing bare `?`)
+            // must match exactly, which the raw fast path cannot guarantee.
+            if (stringIndexOf(rawPath, "?") !== -1) return null;
+            const qIdx = stringIndexOf(rawPath, "?");
+            const pathOnly = qIdx === -1 ? rawPath : stringSlice(rawPath, 0, qIdx);
+            if (stringIndexOf(pathOnly, "/./") !== -1 || stringIndexOf(pathOnly, "/../") !== -1) return null;
+            if (pathOnly.length >= 2 && stringSlice(pathOnly, pathOnly.length - 2) === "/.") return null;
+            if (pathOnly.length >= 3 && stringSlice(pathOnly, pathOnly.length - 3) === "/..") return null;
+            for (let i = 0; i < pathOnly.length; i++) {
+                const code = bootStringCharCodeAt(pathOnly, i);
+                if (code === 34 || code === 60 || code === 62 || code === 96
+                    || code === 94 || code === 123 || code === 124 || code === 125) return null;
+                if (code === 37 && i + 2 < pathOnly.length
+                    && bootStringCharCodeAt(pathOnly, i + 1) === 50
+                    && (bootStringCharCodeAt(pathOnly, i + 2) === 101 || bootStringCharCodeAt(pathOnly, i + 2) === 69)) return null;
+            }
+            return {
+                protocol: scheme + ":",
+                hostname: stringToLowerCase(hostPart),
+                port: portValue,
+                path: rawPath,
+            };
+        }
+
         function parseHttpRequestArgs(urlOrOpts, optsOrCb, maybeCb, defaultProtocol, defaultPort, defaultAgent) {
             let options = objectCreate(null);
             let cb = null;
             if (typeof urlOrOpts === "string" || urlOrOpts instanceof URL) {
-                const u = urlOrOpts instanceof URL ? urlOrOpts : new URL(urlOrOpts);
-                options.protocol = u.protocol;
-                options.hostname = httpStripBrackets(u.hostname);
-                options.port = u.port ? httpNumberCoerce(u.port) : undefined;
-                options.path = u.pathname + u.search;
-                if (u.username || u.password) {
-                    options.auth = `${bootDecodeURIComponent(u.username)}:${bootDecodeURIComponent(u.password)}`;
+                const fastUrl = typeof urlOrOpts === "string" ? parseSimpleHttpUrl(urlOrOpts) : null;
+                if (fastUrl !== null) {
+                    options.protocol = fastUrl.protocol;
+                    options.hostname = fastUrl.hostname;
+                    options.port = fastUrl.port;
+                    options.path = fastUrl.path;
+                } else {
+                    const u = urlOrOpts instanceof URL ? urlOrOpts : new URL(urlOrOpts);
+                    options.protocol = u.protocol;
+                    options.hostname = httpStripBrackets(u.hostname);
+                    options.port = u.port ? httpNumberCoerce(u.port) : undefined;
+                    options.path = u.pathname + u.search;
+                    if (u.username || u.password) {
+                        options.auth = `${bootDecodeURIComponent(u.username)}:${bootDecodeURIComponent(u.password)}`;
+                    }
                 }
                 if (optsOrCb && typeof optsOrCb === "object") {
                     httpCopyOwnIntoNull(options, optsOrCb);
@@ -2782,8 +3214,43 @@
             }
 
             _attachSocket(socket) {
-                if (socket && typeof socket.setNoDelay === "function") socket.setNoDelay(true);
-                const header = createHeaderAccumulator({ maxHeaderSize: this._options.maxHeaderSize });
+                // Persistent slot: setNoDelay is applied once per socket
+                // lifetime (not per keep-alive request), and the header
+                // accumulator (with its scratch buffer) is reused across
+                // requests on this connection when the cap matches.
+                const slot = socket ? httpSocketSlotFor(socket, this._agent) : null;
+                if (slot && !slot.noDelaySet && typeof socket.setNoDelay === "function") {
+                    socket.setNoDelay(true);
+                    slot.noDelaySet = true;
+                } else if (!slot && socket && typeof socket.setNoDelay === "function") {
+                    socket.setNoDelay(true);
+                }
+                let slotHandlers = null;
+                const detachSocketSlot = () => {
+                    if (slot && slotHandlers !== null && slot.req === slotHandlers) {
+                        slot.req = null;
+                        if (slot.mode === "active") slot.mode = "transition";
+                    } else if (slotHandlers === null && socket && typeof socket.removeListener === "function") {
+                        // Direct-attach fallback path (no persistent slot).
+                        try {
+                            socket.removeListener("data", onData);
+                            socket.removeListener("end", onEnd);
+                            socket.removeListener("error", onError);
+                            socket.removeListener("close", onSocketClose);
+                        } catch { /* ignore teardown errors */ }
+                    }
+                };
+                const desiredHeaderCap = numberIsInteger(this._options.maxHeaderSize) && this._options.maxHeaderSize > 0
+                    ? mathMin(this._options.maxHeaderSize, 1024 * 1024)
+                    : HTTP_MAX_HEADER_SIZE;
+                let header;
+                if (slot && slot.header && slot.header.maxHeaderSize === desiredHeaderCap) {
+                    header = slot.header;
+                    header.reset();
+                } else {
+                    header = createHeaderAccumulator({ maxHeaderSize: this._options.maxHeaderSize });
+                    if (slot) slot.header = header;
+                }
                 let headersParsed = false;
                 let incoming = null;
                 let mode = "eof";
@@ -2803,7 +3270,12 @@
                         socket.removeListener("timeout", this._agentTimeoutHandler);
                         this._agentTimeoutHandler = null;
                     }
-                    if (typeof socket.setTimeout === "function") {
+                    // Always socket.setTimeout(0) when resetting for reuse:
+                    // an externally armed timeout must be cleared even when
+                    // no handler/bookkeeping flag was set.
+                    if (slot) {
+                        httpSocketClearTimeout(socket, slot);
+                    } else if (typeof socket.setTimeout === "function") {
                         socket.setTimeout(0);
                     }
                 };
@@ -2856,10 +3328,7 @@
                 const finishResponse = (hasTrailing = false) => {
                     if (finished) return;
                     finished = true;
-                    socket.removeListener("data", onData);
-                    socket.removeListener("end", onEnd);
-                    socket.removeListener("error", onError);
-                    socket.removeListener("close", onSocketClose);
+                    detachSocketSlot();
                     clearReqTimeout();
                     const resumePausedSocket = socketPausedForResponse;
                     pendingChunked = null;
@@ -2932,10 +3401,7 @@
                     }
                     if (!wasFinished) {
                         finished = true;
-                        socket.removeListener("data", onData);
-                        socket.removeListener("end", onEnd);
-                        socket.removeListener("error", onError);
-                        socket.removeListener("close", onSocketClose);
+                        detachSocketSlot();
                         clearReqTimeout();
                         pendingChunked = null;
                         socketPausedForResponse = false;
@@ -3026,10 +3492,8 @@
                                 upgradeIncoming.complete = true;
                                 headersParsed = true;
                                 finished = true;
-                                socket.removeListener("data", onData);
-                                socket.removeListener("end", onEnd);
-                                socket.removeListener("error", onError);
-                                socket.removeListener("close", onSocketClose);
+                                detachSocketSlot();
+                                httpSocketSlotDetachPersist(socket);
                                 clearReqTimeout();
                                 pendingChunked = null;
                                 socketPausedForResponse = false;
@@ -3084,10 +3548,8 @@
                                 connectIncoming.complete = true;
                                 headersParsed = true;
                                 finished = true;
-                                socket.removeListener("data", onData);
-                                socket.removeListener("end", onEnd);
-                                socket.removeListener("error", onError);
-                                socket.removeListener("close", onSocketClose);
+                                detachSocketSlot();
+                                httpSocketSlotDetachPersist(socket);
                                 clearReqTimeout();
                                 pendingChunked = null;
                                 socketPausedForResponse = false;
@@ -3116,10 +3578,7 @@
                             incoming[kResponseDestroy] = () => {
                                 if (finished) return;
                                 finished = true;
-                                socket.removeListener("data", onData);
-                                socket.removeListener("end", onEnd);
-                                socket.removeListener("error", onError);
-                                socket.removeListener("close", onSocketClose);
+                                detachSocketSlot();
                                 clearReqTimeout();
                                 pendingChunked = null;
                                 socketPausedForResponse = false;
@@ -3178,10 +3637,17 @@
                     }
                 };
 
-                socket.on("data", onData);
-                socket.on("end", onEnd);
-                socket.on("error", onError);
-                socket.on("close", onSocketClose);
+                if (slot && slot.attached) {
+                    slotHandlers = { onData, onEnd, onError, onClose: onSocketClose };
+                    slot.req = slotHandlers;
+                    slot.mode = "active";
+                    if (this._agent) slot.agent = this._agent;
+                } else {
+                    socket.on("data", onData);
+                    socket.on("end", onEnd);
+                    socket.on("error", onError);
+                    socket.on("close", onSocketClose);
+                }
             }
 
             _computeHead(bodyLenHint) {
@@ -3196,6 +3662,7 @@
                     const keep = this._agent && this._agent.keepAlive && this._agentKey !== null;
                     httpMapSet(this._headers, "connection", keep ? "keep-alive" : "close");
                     httpMapSet(this._headerNames, "connection", "Connection");
+                    markHeaderValidated(this, "connection", "Connection", httpMapGet(this._headers, "connection"));
                 }
                 if (this.method !== "GET" && this.method !== "HEAD"
                     && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
@@ -3203,10 +3670,12 @@
                         if (bodyLenHint > 0 || this.method === "POST" || this.method === "PUT" || this.method === "PATCH") {
                             httpMapSet(this._headers, "content-length", stringCoerce(bodyLenHint));
                             httpMapSet(this._headerNames, "content-length", "Content-Length");
+                            markHeaderValidated(this, "content-length", "Content-Length", httpMapGet(this._headers, "content-length"));
                         }
                     } else {
                         httpMapSet(this._headers, "transfer-encoding", "chunked");
                         httpMapSet(this._headerNames, "transfer-encoding", "Transfer-Encoding");
+                        markHeaderValidated(this, "transfer-encoding", "Transfer-Encoding", "chunked");
                         this.chunkedEncoding = true;
                     }
                 } else if (httpContains(stringToLowerCase(stringCoerce(this.getHeader("transfer-encoding") || "")), "chunked")) {
@@ -3418,12 +3887,21 @@
                     if (this._socketTimeoutHandler && typeof this.socket.removeListener === "function") {
                         this.socket.removeListener("timeout", this._socketTimeoutHandler);
                     }
+                    const slot = httpSocketSlotFor(this.socket, this._agent);
                     if (timeout > 0) {
                         this._socketTimeoutHandler = () => this.emit("timeout");
                         this.socket.setTimeout(timeout, this._socketTimeoutHandler);
+                        if (slot) {
+                            slot.timeoutArmed = true;
+                            slot.timeoutValue = httpNumberCoerce(timeout);
+                        }
                     } else {
                         this._socketTimeoutHandler = null;
                         this.socket.setTimeout(0);
+                        if (slot) {
+                            slot.timeoutArmed = false;
+                            slot.timeoutValue = 0;
+                        }
                     }
                 }
                 return this;
@@ -3432,6 +3910,8 @@
             setNoDelay(noDelay = true) {
                 if (this.socket && typeof this.socket.setNoDelay === "function") {
                     this.socket.setNoDelay(noDelay);
+                    const slot = httpSocketSlotFor(this.socket, this._agent);
+                    if (slot) slot.noDelaySet = Boolean(noDelay);
                 }
             }
 
