@@ -66,10 +66,261 @@
         function timerStateOf(handle) {
             let state = weakMapGet(timerPrivateState, handle);
             if (!state) {
-                state = { nativeId: null, publicId: null };
+                state = { nativeId: null, publicId: null, node: null, dueNode: null, wheelTimer: false };
                 weakMapSet(timerPrivateState, handle, state);
             }
             return state;
+        }
+
+        // W5-2: pure-JS coalesced timer wheel. Guest Timeout timers live
+        // in an indexed JS min-heap (deadline, seq); at most
+        // one native host timer (`host.timerSchedule`) is armed for the
+        // earliest live deadline. Per-request arm+clear churn (HTTP socket
+        // timeouts) therefore costs zero Rust timer ops in steady state:
+        // inserts only re-arm when they precede the current wake deadline,
+        // clears are pure JS unless the wake's ref state must flip (sole
+        // ref'd timer cleared / last ref dropped), and that flip is
+        // coalesced into one microtask so the common synchronous
+        // setTimeout()+unref() socket pattern performs no host call.
+        const wheelQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+        const wheelHrtimeMsFn = typeof host.processHrtimeMs === "function" ? host.processHrtimeMs : null;
+        const wheelHrtimeNanosFn = wheelHrtimeMsFn === null && typeof host.processHrtimeNanos === "function"
+            ? host.processHrtimeNanos
+            : null;
+        const NativeNumberForWheel = bootProtos.NativeNumber;
+        function wheelNowMs() {
+            if (wheelHrtimeMsFn !== null) return reflectApplyIntrinsic(wheelHrtimeMsFn, host, []);
+            if (wheelHrtimeNanosFn !== null) return NativeNumberForWheel(reflectApplyIntrinsic(wheelHrtimeNanosFn, host, [])) / 1e6;
+            return Date.now();
+        }
+        const wheelHeap = { __proto__: null };
+        let wheelHeapLen = 0;
+        let wheelSeq = 0;
+        let wheelRefCount = 0;
+        // NTIM-19/SEC-H5: preserve the old host-table active-timer cap
+        // (4096) in JS now that Timeout timers no longer allocate a
+        // native slot each; exceeding it throws ERR_OUT_OF_RANGE.
+        let wheelLiveCount = 0;
+        const WHEEL_MAX_LIVE_TIMERS = 4096;
+        let wheelWakeId = null;
+        let wheelWakeDeadline = 0;
+        let wheelWakeRef = false;
+        let wheelCheckPending = false;
+        let wheelNextPublicId = 0x40000000;
+        function wheelLess(a, b) {
+            return a.deadline < b.deadline || (a.deadline === b.deadline && a.seq < b.seq);
+        }
+        function wheelHeapSwap(i, j) {
+            const a = wheelHeap[i];
+            const b = wheelHeap[j];
+            wheelHeap[i] = b;
+            wheelHeap[j] = a;
+            a.heapIdx = j;
+            b.heapIdx = i;
+        }
+        function wheelSiftUp(i) {
+            while (i > 0) {
+                const parent = (i - 1) >> 1;
+                if (!wheelLess(wheelHeap[i], wheelHeap[parent])) break;
+                wheelHeapSwap(i, parent);
+                i = parent;
+            }
+        }
+        function wheelSiftDown(i) {
+            for (;;) {
+                const left = i * 2 + 1;
+                const right = left + 1;
+                let smallest = i;
+                if (left < wheelHeapLen && wheelLess(wheelHeap[left], wheelHeap[smallest])) smallest = left;
+                if (right < wheelHeapLen && wheelLess(wheelHeap[right], wheelHeap[smallest])) smallest = right;
+                if (smallest === i) break;
+                wheelHeapSwap(i, smallest);
+                i = smallest;
+            }
+        }
+        function wheelHeapPush(node) {
+            node.heapIdx = wheelHeapLen;
+            wheelHeap[wheelHeapLen] = node;
+            wheelHeapLen++;
+            wheelSiftUp(node.heapIdx);
+        }
+        function wheelHeapPop() {
+            const top = wheelHeap[0];
+            const last = wheelHeap[wheelHeapLen - 1];
+            wheelHeapLen--;
+            delete wheelHeap[wheelHeapLen];
+            if (top !== undefined) top.heapIdx = -1;
+            if (wheelHeapLen > 0) {
+                wheelHeap[0] = last;
+                last.heapIdx = 0;
+                wheelSiftDown(0);
+            }
+            return top;
+        }
+        function wheelHeapRemove(node) {
+            const idx = node.heapIdx;
+            if (idx < 0) return;
+            const last = wheelHeap[wheelHeapLen - 1];
+            wheelHeapLen--;
+            delete wheelHeap[wheelHeapLen];
+            node.heapIdx = -1;
+            if (idx !== wheelHeapLen) {
+                wheelHeap[idx] = last;
+                last.heapIdx = idx;
+                if (idx > 0 && wheelLess(last, wheelHeap[(idx - 1) >> 1])) wheelSiftUp(idx);
+                else wheelSiftDown(idx);
+            }
+        }
+        function wheelArmWake() {
+            if (wheelHeapLen === 0) return;
+            const deadline = wheelHeap[0].deadline;
+            let delay = deadline - wheelNowMs();
+            if (!(delay > 0)) delay = 0;
+            wheelWakeDeadline = deadline;
+            wheelWakeRef = wheelRefCount > 0;
+            wheelWakeId = host.timerSchedule(delay, false, wheelDrain);
+            if (!wheelWakeRef && typeof host.timerUnref === "function") host.timerUnref(wheelWakeId);
+        }
+        function wheelEnsureWakeRef() {
+            if (wheelHeapLen === 0) {
+                if (wheelWakeId !== null) {
+                    const id = wheelWakeId;
+                    wheelWakeId = null;
+                    wheelWakeDeadline = 0;
+                    wheelWakeRef = false;
+                    if (typeof host.timerCancel === "function") host.timerCancel(id);
+                }
+                return;
+            }
+            if (wheelWakeId === null) {
+                wheelArmWake();
+                return;
+            }
+            const wantRef = wheelRefCount > 0;
+            if (wantRef !== wheelWakeRef) {
+                wheelWakeRef = wantRef;
+                if (wantRef) {
+                    if (typeof host.timerRef === "function") host.timerRef(wheelWakeId);
+                } else if (typeof host.timerUnref === "function") host.timerUnref(wheelWakeId);
+            }
+        }
+        function wheelScheduleCheck() {
+            if (wheelWakeId === null) {
+                if (wheelHeapLen === 0) return;
+            } else if (wheelHeapLen === 0) {
+                // Sole wake must be cancelled so the loop can exit.
+            } else if ((wheelRefCount > 0) === wheelWakeRef) {
+                return;
+            }
+            if (wheelQueueMicrotask === null) {
+                wheelEnsureWakeRef();
+                return;
+            }
+            if (wheelCheckPending) return;
+            wheelCheckPending = true;
+            wheelQueueMicrotask(() => {
+                wheelCheckPending = false;
+                wheelEnsureWakeRef();
+            });
+        }
+        function wheelIsPending(state) {
+            return state.node !== null || state.dueNode !== null;
+        }
+        // Cancel the heap/due node of a Timeout (indexed heap removal).
+        // Returns nothing; ref accounting is pure JS.
+        function wheelCancelTimer(handle) {
+            const state = weakMapGet(timerPrivateState, handle);
+            if (!state || !state.wheelTimer) return;
+            if (!wheelIsPending(state)) return;
+            wheelLiveCount--;
+            if (handle._hasRef) wheelRefCount--;
+            if (state.node !== null) {
+                const node = state.node;
+                state.node = null;
+                node.cancelled = true;
+                wheelHeapRemove(node);
+            }
+            if (state.dueNode !== null) {
+                state.dueNode.cancelled = true;
+                state.dueNode = null;
+            }
+        }
+        function wheelDrain() {
+            wheelWakeId = null;
+            wheelWakeDeadline = 0;
+            wheelWakeRef = false;
+            const now = wheelNowMs();
+            const due = { __proto__: null };
+            let dueLen = 0;
+            for (;;) {
+                if (wheelHeapLen === 0) break;
+                const top = wheelHeap[0];
+                if (top.deadline > now) break;
+                wheelHeapPop();
+                const handle = top.handle;
+                const state = weakMapGet(timerPrivateState, handle);
+                if (!state || state.node !== top) continue;
+                state.node = null;
+                state.dueNode = top;
+                if (handle._isRepeat) {
+                    // Pre-schedule the next tick before invoking (period
+                    // anchored at this drain, like the old host backend).
+                    let nextDeadline = now + handle._delay;
+                    const node = {
+                        deadline: nextDeadline,
+                        seq: wheelSeq++,
+                        handle,
+                        cancelled: false,
+                        heapIdx: -1,
+                        invoke: top.invoke,
+                    };
+                    state.node = node;
+                    wheelHeapPush(node);
+                }
+                due[dueLen] = top;
+                dueLen++;
+            }
+            if (wheelHeapLen > 0) wheelArmWake();
+            let firstErr;
+            let hasErr = false;
+            for (let i = 0; i < dueLen; i++) {
+                const node = due[i];
+                delete due[i];
+                const handle = node.handle;
+                const state = weakMapGet(timerPrivateState, handle);
+                if (state && state.dueNode === node) state.dueNode = null;
+                if (node.cancelled) continue;
+                if (!handle._isRepeat) {
+                    wheelLiveCount--;
+                    handle._destroyed = true;
+                    unregisterKnownTimer(handle);
+                    if (handle._hasRef) wheelRefCount--;
+                    setTimerNativeId(handle, null);
+                }
+                try {
+                    node.invoke();
+                } catch (err) {
+                    // Unhandled throw (the invoke wrapper rethrows only
+                    // when no `uncaughtException` listener handled it):
+                    // stop a repeating interval like the old host backend,
+                    // keep firing the rest of the batch, rethrow after.
+                    if (handle._isRepeat) {
+                        wheelCancelTimer(handle);
+                        handle._destroyed = true;
+                        setTimerNativeId(handle, null);
+                    }
+                    if (!hasErr) {
+                        hasErr = true;
+                        firstErr = err;
+                    }
+                }
+            }
+            // One-shot ref counts drop at invoke time (after the next
+            // wake was armed above), so re-check the wake ref state:
+            // the last ref'd timer firing in this batch must unref (or
+            // cancel) the wake it just armed for the unref remainder.
+            wheelScheduleCheck();
+            if (hasErr) throw firstErr;
         }
         function getTimerNativeId(handle) {
             const state = weakMapGet(timerPrivateState, handle);
@@ -79,7 +330,14 @@
             timerStateOf(handle).nativeId = id;
         }
         function unrefTimerHandle(handle) {
+            const wasRef = handle._hasRef;
             handle._hasRef = false;
+            const state = weakMapGet(timerPrivateState, handle);
+            if (state && state.wheelTimer) {
+                if (wasRef && wheelIsPending(state)) wheelRefCount--;
+                wheelScheduleCheck();
+                return;
+            }
             const nativeId = getTimerNativeId(handle);
             if (nativeId !== null && typeof host.timerUnref === "function") {
                 host.timerUnref(nativeId);
@@ -131,41 +389,71 @@
 
             _schedule() {
                 if (this._destroyed || typeof this._callback !== "function") return;
+                if (wheelLiveCount >= WHEEL_MAX_LIVE_TIMERS) {
+                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "Maximum number of active timers exceeded");
+                }
+                wheelLiveCount++;
                 const cb = wrapAsyncCallback ? wrapAsyncCallback(this._callback) : this._callback;
                 const args = this._args;
-                const nativeId = host.timerSchedule(this._delay, this._isRepeat, () => {
-                    if (this._destroyed) return;
-                    if (!this._isRepeat) {
-                        this._destroyed = true;
-                        unregisterKnownTimer(this);
-                        setTimerNativeId(this, null);
-                    }
-                    try {
-                        reflectApplyIntrinsic(cb, undefined, args);
-                    } catch (err) {
-                        if (!reportTimerCallbackThrow(err)) throw err;
-                    }
-                });
-                setTimerNativeId(this, nativeId);
-                if (!this._hasRef && typeof host.timerUnref === "function") {
-                    host.timerUnref(nativeId);
+                const handle = this;
+                const state = timerStateOf(this);
+                state.wheelTimer = true;
+                const node = {
+                    deadline: wheelNowMs() + this._delay,
+                    seq: wheelSeq++,
+                    handle,
+                    cancelled: false,
+                    heapIdx: -1,
+                    invoke: () => {
+                        try {
+                            reflectApplyIntrinsic(cb, undefined, args);
+                        } catch (err) {
+                            if (!reportTimerCallbackThrow(err)) throw err;
+                        }
+                    },
+                };
+                state.node = node;
+                if (this._hasRef) wheelRefCount++;
+                // JS-allocated public id space (preserved across refresh
+                // via `publicId`); disjoint from host Immediate ids.
+                const publicNativeId = wheelNextPublicId;
+                wheelNextPublicId++;
+                if (wheelNextPublicId > 0x7fffffff) wheelNextPublicId = 0x40000000;
+                setTimerNativeId(this, publicNativeId);
+                wheelHeapPush(node);
+                if (wheelWakeId === null) {
+                    wheelArmWake();
+                } else if (wheelHeapLen > 0 && wheelHeap[0].deadline < wheelWakeDeadline) {
+                    if (typeof host.timerCancel === "function") host.timerCancel(wheelWakeId);
+                    wheelWakeId = null;
+                    wheelArmWake();
+                } else {
+                    wheelScheduleCheck();
                 }
             }
 
             ref() {
+                const wasRef = this._hasRef;
                 this._hasRef = true;
-                const nativeId = getTimerNativeId(this);
-                if (!this._destroyed && nativeId !== null && typeof host.timerRef === "function") {
-                    host.timerRef(nativeId);
+                if (!wasRef && !this._destroyed) {
+                    const state = weakMapGet(timerPrivateState, this);
+                    if (state && state.wheelTimer && wheelIsPending(state)) {
+                        wheelRefCount++;
+                        wheelScheduleCheck();
+                    }
                 }
                 return this;
             }
 
             unref() {
+                const wasRef = this._hasRef;
                 this._hasRef = false;
-                const nativeId = getTimerNativeId(this);
-                if (!this._destroyed && nativeId !== null && typeof host.timerUnref === "function") {
-                    host.timerUnref(nativeId);
+                if (wasRef && !this._destroyed) {
+                    const state = weakMapGet(timerPrivateState, this);
+                    if (state && state.wheelTimer && wheelIsPending(state)) {
+                        wheelRefCount--;
+                        wheelScheduleCheck();
+                    }
                 }
                 return this;
             }
@@ -179,16 +467,16 @@
                 // and `refresh()` is a no-op; after firing they are retained
                 // so the timer can be re-armed.
                 if (typeof this._callback !== "function") return this;
-                const nativeId = getTimerNativeId(this);
-                if (nativeId !== null) {
-                    // REV-3: preserve the previously registered public
-                    // numeric id (`knownTimersById` still maps it to this
-                    // handle); only the underlying native handle changes,
-                    // so `const id = +t; t.refresh(); clearTimeout(id)`
-                    // cancels the refreshed timer (Node v26.14.0).
-                    host.timerCancel(nativeId);
-                    setTimerNativeId(this, null);
-                }
+                // REV-3: preserve the previously registered public
+                // numeric id (`knownTimersById` still maps it to this
+                // handle); only the pending heap node is replaced, so
+                // `const id = +t; t.refresh(); clearTimeout(id)`
+                // cancels the refreshed timer (Node v26.14.0). Pure JS:
+                // remove the old node (ref accounting in
+                // wheelCancelTimer), then `_schedule` re-arms.
+                wheelCancelTimer(this);
+                setTimerNativeId(this, null);
+                wheelScheduleCheck();
                 this._destroyed = false;
                 this._schedule();
                 // R3-REV-2: when a fired timer unregistered its public
@@ -349,12 +637,13 @@
         function clearTimeoutFn(id) {
             if (id instanceof Timeout) {
                 unregisterKnownTimer(id);
-                const nativeId = getTimerNativeId(id);
+                // W5-2: O(log n) pure-JS heap removal (no Rust op);
+                // wheelScheduleCheck only flips/cancels the single wake
+                // when this was the sole ref'd timer (or the heap empties).
+                wheelCancelTimer(id);
                 id._destroyed = true;
-                if (nativeId !== null) {
-                    setTimerNativeId(id, null);
-                    host.timerCancel(nativeId);
-                }
+                setTimerNativeId(id, null);
+                wheelScheduleCheck();
                 // NTIM-08: release callback/args on clear (Node's cleanTimer
                 // on unenroll) so retained handles do not pin closures/args.
                 id._callback = null;
