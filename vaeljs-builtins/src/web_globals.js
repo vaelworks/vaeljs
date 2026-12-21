@@ -102,27 +102,6 @@ function installWebGlobals(nodeModules) {
         });
     }
 
-    function defineReplaceable(name, value, enumerable) {
-        if (value === undefined) {
-            return;
-        }
-        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
-        if (existing && existing.configurable === false) {
-            return;
-        }
-        let current = value;
-        Object.defineProperty(globalThis, name, {
-            configurable: true,
-            enumerable: enumerable,
-            get: function getValue() {
-                return current;
-            },
-            set: function setValue(next) {
-                current = next;
-            },
-        });
-    }
-
     // Lazy global (W2-4): accessor that loads the real binding on first
     // access only, then self-replaces with the exact data descriptor
     // `defineGlobal` would have installed (writable + configurable,
@@ -181,10 +160,9 @@ function installWebGlobals(nodeModules) {
         });
     }
 
-    // Lazy replaceable global (W2-4): same accessor shape as
-    // `defineReplaceable` (get/set, configurable), but the backing
-    // value loads on first get; a set before any get stores the
-    // override without loading.
+    // Lazy replaceable global (W2-4): get/set accessor shape
+    // (configurable), but the backing value loads on first get; a set
+    // before any get stores the override without loading.
     function defineLazyReplaceable(name, load, enumerable) {
         const existing = Object.getOwnPropertyDescriptor(globalThis, name);
         if (existing && existing.configurable === false) {

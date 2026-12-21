@@ -129,7 +129,9 @@
     // receives bootstrap-captured intrinsics via `urlPatternCaps`, so
     // guest poisoning of `Object`/`Reflect`/`Function.prototype`
     // before first access cannot hijack construction.
-    const indirectEval = (0, eval);
+    // Calling through this variable (not the `eval` identifier) makes
+    // the call an indirect eval, as with the `(0, eval)` idiom.
+    const indirectEval = eval;
     const urlPatternCaps = objectFreeze({
         __proto__: null,
         fnCallBind, makeTypeError, makeRangeError, getOwnPropertyDescriptor,

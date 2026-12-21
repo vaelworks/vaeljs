@@ -20,7 +20,6 @@ function createVaelHttp(deps) {
     const opDecodeUtf8 = ops.op_vael_http_decode_utf8;
     const opParseQuery = ops.op_vael_http_parse_query;
     const opListen = ops.op_vael_http_listen;
-    const opNextRequest = ops.op_vael_http_next_request;
     const opNextRequestData = ops.op_vael_http_next_request_data;
     const opTakeRequest = ops.op_vael_http_take_request;
     const opRespond = ops.op_vael_http_respond;
