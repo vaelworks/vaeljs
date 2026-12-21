@@ -82,7 +82,17 @@
         // ref'd timer cleared / last ref dropped), and that flip is
         // coalesced into one microtask so the common synchronous
         // setTimeout()+unref() socket pattern performs no host call.
-        const wheelQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+        // Boot-captured microtask/clock primitives only: the factory
+        // `bootQueueMicrotask` / `dateNow` dep bindings (and
+        // `bootProtos.dateNow`) are captured before guest code runs, so
+        // a guest replacing the live globals can never divert wheel
+        // scheduling or wakeup checks.
+        const wheelQueueMicrotask = typeof bootQueueMicrotask === "function"
+            ? bootQueueMicrotask
+            : (typeof queueMicrotask === "function" ? queueMicrotask : null);
+        const wheelDateNowFn = typeof bootProtos.dateNow === "function"
+            ? bootProtos.dateNow
+            : (typeof dateNow === "function" ? dateNow : null);
         const wheelHrtimeMsFn = typeof host.processHrtimeMs === "function" ? host.processHrtimeMs : null;
         const wheelHrtimeNanosFn = wheelHrtimeMsFn === null && typeof host.processHrtimeNanos === "function"
             ? host.processHrtimeNanos
@@ -91,7 +101,81 @@
         function wheelNowMs() {
             if (wheelHrtimeMsFn !== null) return reflectApplyIntrinsic(wheelHrtimeMsFn, host, []);
             if (wheelHrtimeNanosFn !== null) return NativeNumberForWheel(reflectApplyIntrinsic(wheelHrtimeNanosFn, host, [])) / 1e6;
-            return Date.now();
+            if (wheelDateNowFn !== null) return wheelDateNowFn();
+            return 0;
+        }
+        // The host async op behind `host.timerSchedule` attaches its
+        // internal promise reaction synchronously, consulting
+        // `Promise[Symbol.species]` and `Promise.prototype.constructor`
+        // (V8). A wake re-armed while guest code has poisoned either
+        // descriptor would throw and strand every live timer, so run
+        // host timer calls inside a species shield: install the
+        // factory-time boot descriptors for the synchronous call, then
+        // restore whatever guest descriptor was there. Best-effort: if
+        // a descriptor cannot be installed (non-configurable or an
+        // engine quirk), the call runs unshielded as before.
+        const wheelSpeciesSymbol = bootProtos.NativeSymbol.species;
+        let wheelBootSpeciesDesc = null;
+        try {
+            const bootSpeciesDesc = typeof wheelSpeciesSymbol === "symbol"
+                ? getOwnPropertyDescriptor(NativePromiseCtor, wheelSpeciesSymbol)
+                : undefined;
+            if (bootSpeciesDesc && typeof bootSpeciesDesc.get === "function") {
+                wheelBootSpeciesDesc = {
+                    __proto__: null,
+                    get: bootSpeciesDesc.get,
+                    set: undefined,
+                    enumerable: bootSpeciesDesc.enumerable === true,
+                    configurable: true,
+                };
+            }
+        } catch {}
+        const wheelBootCtorDesc = {
+            __proto__: null,
+            value: NativePromiseCtor,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        function wheelHostCall(thunk) {
+            let savedSpeciesDesc = null;
+            let savedCtorDesc = null;
+            let speciesInstalled = false;
+            let ctorInstalled = false;
+            try {
+                if (wheelBootSpeciesDesc !== null) {
+                    const curSpeciesDesc = getOwnPropertyDescriptor(NativePromiseCtor, wheelSpeciesSymbol);
+                    if (!curSpeciesDesc || curSpeciesDesc.configurable !== false) {
+                        savedSpeciesDesc = curSpeciesDesc === undefined ? false : curSpeciesDesc;
+                        objectDefineProperty(NativePromiseCtor, wheelSpeciesSymbol, wheelBootSpeciesDesc);
+                        speciesInstalled = true;
+                    }
+                }
+            } catch {}
+            try {
+                const curCtorDesc = getOwnPropertyDescriptor(NativePromiseCtor.prototype, "constructor");
+                if (!curCtorDesc || curCtorDesc.configurable !== false) {
+                    savedCtorDesc = curCtorDesc === undefined ? false : curCtorDesc;
+                    objectDefineProperty(NativePromiseCtor.prototype, "constructor", wheelBootCtorDesc);
+                    ctorInstalled = true;
+                }
+            } catch {}
+            try {
+                return thunk();
+            } finally {
+                if (speciesInstalled) {
+                    try {
+                        if (savedSpeciesDesc === false) delete NativePromiseCtor[wheelSpeciesSymbol];
+                        else if (savedSpeciesDesc) objectDefineProperty(NativePromiseCtor, wheelSpeciesSymbol, savedSpeciesDesc);
+                    } catch {}
+                }
+                if (ctorInstalled) {
+                    try {
+                        if (savedCtorDesc === false) delete NativePromiseCtor.prototype.constructor;
+                        else if (savedCtorDesc) objectDefineProperty(NativePromiseCtor.prototype, "constructor", savedCtorDesc);
+                    } catch {}
+                }
+            }
         }
         const wheelHeap = { __proto__: null };
         let wheelHeapLen = 0;
@@ -179,8 +263,12 @@
             if (!(delay > 0)) delay = 0;
             wheelWakeDeadline = deadline;
             wheelWakeRef = wheelRefCount > 0;
-            wheelWakeId = host.timerSchedule(delay, false, wheelDrain);
-            if (!wheelWakeRef && typeof host.timerUnref === "function") host.timerUnref(wheelWakeId);
+            const wakeRef = wheelWakeRef;
+            wheelWakeId = wheelHostCall(() => {
+                const id = host.timerSchedule(delay, false, wheelDrain);
+                if (!wakeRef && typeof host.timerUnref === "function") host.timerUnref(id);
+                return id;
+            });
         }
         function wheelEnsureWakeRef() {
             if (wheelHeapLen === 0) {
@@ -189,7 +277,7 @@
                     wheelWakeId = null;
                     wheelWakeDeadline = 0;
                     wheelWakeRef = false;
-                    if (typeof host.timerCancel === "function") host.timerCancel(id);
+                    if (typeof host.timerCancel === "function") wheelHostCall(() => host.timerCancel(id));
                 }
                 return;
             }
@@ -200,9 +288,10 @@
             const wantRef = wheelRefCount > 0;
             if (wantRef !== wheelWakeRef) {
                 wheelWakeRef = wantRef;
+                const wakeId = wheelWakeId;
                 if (wantRef) {
-                    if (typeof host.timerRef === "function") host.timerRef(wheelWakeId);
-                } else if (typeof host.timerUnref === "function") host.timerUnref(wheelWakeId);
+                    if (typeof host.timerRef === "function") wheelHostCall(() => host.timerRef(wakeId));
+                } else if (typeof host.timerUnref === "function") wheelHostCall(() => host.timerUnref(wakeId));
             }
         }
         function wheelScheduleCheck() {
@@ -281,7 +370,15 @@
                 due[dueLen] = top;
                 dueLen++;
             }
-            if (wheelHeapLen > 0) wheelArmWake();
+            // Arm the next wake before invoking callbacks (Node fires
+            // the batch in deadline order regardless), but a failed
+            // re-arm must never suppress the due callbacks: the
+            // post-batch `wheelScheduleCheck` retries the arm.
+            if (wheelHeapLen > 0) {
+                try {
+                    wheelArmWake();
+                } catch {}
+            }
             let firstErr;
             let hasErr = false;
             for (let i = 0; i < dueLen; i++) {
@@ -428,7 +525,8 @@
                 if (wheelWakeId === null) {
                     wheelArmWake();
                 } else if (wheelHeapLen > 0 && wheelHeap[0].deadline < wheelWakeDeadline) {
-                    if (typeof host.timerCancel === "function") host.timerCancel(wheelWakeId);
+                    const staleWakeId = wheelWakeId;
+                    if (typeof host.timerCancel === "function") wheelHostCall(() => host.timerCancel(staleWakeId));
                     wheelWakeId = null;
                     wheelArmWake();
                 } else {
@@ -942,47 +1040,48 @@
         // W5-2 follow-up: the coalesced wheel arms a single native wakeup
         // for every live Timeout, so the host active-work list (one
         // `t:<wakeId>` entry) cannot distinguish a second leaked timer
-        // from the first. Publish an internal reader (first build wins,
-        // non-writable/non-configurable, installed pre-guest during
-        // bootstrap like the `vael.internal.nodeTestResult` bridge) that
-        // `vael:test` merges into its leak snapshot: `wake` is the single
-        // native wakeup id to subtract, `ids` are the stable per-handle
-        // work ids of live ref'd wheel timers. This restores the exact
-        // pre-wheel identity semantics (clear A + start B is new work).
-        try {
-            const timerWorkIdsSymbol = Symbol.for("vael.internal.timerWorkIds");
-            if (globalThis[timerWorkIdsSymbol] === undefined) {
-                objectDefineProperty(globalThis, timerWorkIdsSymbol, {
-                    __proto__: null,
-                    value: () => {
-                        const ids = { __proto__: null };
-                        let count = 0;
-                        for (let i = 0; i < wheelHeapLen; i++) {
-                            const node = wheelHeap[i];
-                            if (!node || node.cancelled) continue;
-                            const handle = node.handle;
-                            if (!handle || !handle._hasRef) continue;
-                            const state = weakMapGet(timerPrivateState, handle);
-                            if (!state || state.node !== node || state.workId === null) continue;
-                            objectDefineProperty(ids, count, {
-                                __proto__: null, value: "w:" + state.workId,
-                                writable: true, enumerable: true, configurable: true,
-                            });
-                            count++;
-                        }
-                        ids.length = count;
-                        return { __proto__: null, wake: wheelWakeId, ids };
-                    },
-                    writable: false,
-                    enumerable: false,
-                    configurable: false,
+        // from the first. Hand an internal reader to the host (first
+        // build wins, non-writable/non-configurable, installed pre-guest
+        // during bootstrap like the `vael.internal.nodeTestResult`
+        // bridge) that `vael:test` merges into its leak snapshot: `wake`
+        // is the single native wakeup id to subtract, `ids` are the stable
+        // per-handle work ids of live ref'd wheel timers. This restores
+        // the exact pre-wheel identity semantics (clear A + start B is
+        // new work). The lazy core must not touch the global object
+        // itself, so publication is the host callback's job on both the
+        // V8 and Lite hosts. The reader is also attached to `timersMod`
+        // below (non-enumerable): on the V8 startup-snapshot path this
+        // factory ran at build time against stub hosts, whose
+        // delegating registration callback dropped the reader, so the
+        // runtime bootstrap re-registers it from `timersMod`.
+        const timerWorkIdsReader = () => {
+            const ids = { __proto__: null };
+            let count = 0;
+            for (let i = 0; i < wheelHeapLen; i++) {
+                const node = wheelHeap[i];
+                if (!node || node.cancelled) continue;
+                const handle = node.handle;
+                if (!handle || !handle._hasRef) continue;
+                const state = weakMapGet(timerPrivateState, handle);
+                if (!state || state.node !== node || state.workId === null) continue;
+                objectDefineProperty(ids, count, {
+                    __proto__: null, value: "w:" + state.workId,
+                    writable: true, enumerable: true, configurable: true,
                 });
+                count++;
+            }
+            ids.length = count;
+            return { __proto__: null, wake: wheelWakeId, ids };
+        };
+        try {
+            if (typeof host.registerTimerWorkIds === "function") {
+                host.registerTimerWorkIds(timerWorkIdsReader);
             }
         } catch {
             // Reader is best-effort: timers keep working without it.
         }
 
-        timersMod = Object.freeze({
+        timersMod = {
             setTimeout: setTimeoutFn,
             clearTimeout: clearTimeoutFn,
             setInterval: setIntervalFn,
@@ -990,5 +1089,13 @@
             setImmediate: setImmediateFn,
             clearImmediate: clearImmediateFn,
             promises: timersPromisesBlocked ? undefined : timersPromisesMod,
+        };
+        objectDefineProperty(timersMod, Symbol.for("vael.internal.timerWorkIds"), {
+            __proto__: null,
+            value: timerWorkIdsReader,
+            writable: false,
+            enumerable: false,
+            configurable: false,
         });
+        Object.freeze(timersMod);
     }

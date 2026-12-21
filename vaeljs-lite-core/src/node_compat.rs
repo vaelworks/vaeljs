@@ -13458,6 +13458,31 @@ pub(super) fn install<'js>(
             r#"() => { throw new Error("the `vael-test` feature is not enabled in this build"); }"#,
         )?,
     )?;
+    // The lazy node core must not touch the global object itself (see
+    // `lazy_core_and_group_sources_have_no_globals_and_cover_all_specifiers`),
+    // so the host publishes the wheel timer-work-ids reader that
+    // `node:timers` hands to this callback under
+    // `Symbol.for("vael.internal.timerWorkIds")` (first build wins,
+    // non-writable/non-configurable), mirroring the V8 bootstrap.
+    host.set(
+        "registerTimerWorkIds",
+        ctx.eval::<Function<'_>, _>(
+            r#"(reader) => {
+                try {
+                    const sym = Symbol.for("vael.internal.timerWorkIds");
+                    if (globalThis[sym] === undefined) {
+                        Object.defineProperty(globalThis, sym, {
+                            __proto__: null,
+                            value: reader,
+                            writable: false,
+                            enumerable: false,
+                            configurable: false,
+                        });
+                    }
+                } catch {}
+            }"#,
+        )?,
+    )?;
     let test_state = Rc::clone(&exit_state);
     host.set(
         "nodeTestManaged",

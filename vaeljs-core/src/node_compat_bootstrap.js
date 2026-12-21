@@ -1005,6 +1005,20 @@ function __vaelNodeBootstrap(promiseHooks__CONFIG_PARAM__) {
         zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),
         zlibStreamFlush: (id, kind) => ops.op_node_zlib_stream_flush(id, kind),
         zlibStreamDestroy: (id) => ops.op_node_zlib_stream_destroy(id),
+        registerTimerWorkIds: (reader) => {
+            try {
+                const sym = Symbol.for("vael.internal.timerWorkIds");
+                if (globalThis[sym] === undefined) {
+                    Object.defineProperty(globalThis, sym, {
+                        __proto__: null,
+                        value: reader,
+                        writable: false,
+                        enumerable: false,
+                        configurable: false,
+                    });
+                }
+            } catch {}
+        },
         timerSchedule: (delayMs, isRepeat, cb) => startTimer(delayMs, Boolean(isRepeat), cb),
         timerImmediate: (cb) => startImmediate(cb),
         timerCancel,
@@ -1320,6 +1334,23 @@ function __vaelNodeBootstrap(promiseHooks__CONFIG_PARAM__) {
     // (snapshot binder call when baked, source call otherwise).
     const __vaelWebPlatform = typeof __vaelSnapWebPlatformFn === "function" ? __WEB_PLATFORM_SNAP__ : __WEB_PLATFORM__;
     const root = (typeof __vaelSnapFactory === "function" ? __vaelSnapFactory : (__FACTORY__))(host, ops.op_node_load_lazy_group, __vaelWebPlatform);
+    // Publish the wheel timer-work-ids reader attached to `node:timers`
+    // by timers.js for `vael:test` leak detection. On the snapshot path
+    // the factory ran at build time against stub hosts, whose
+    // delegating `registerTimerWorkIds` dropped the reader; the
+    // prebuilt `timersMod` carries it, so (re-)register it here with
+    // the real host. First build wins, so the source path (already
+    // registered during factory construction) is unaffected.
+    try {
+        const timersForWorkIds = root["node:timers"];
+        const timerWorkIdsReader = timersForWorkIds
+            ? timersForWorkIds[Symbol.for("vael.internal.timerWorkIds")]
+            : undefined;
+        if (typeof timerWorkIdsReader === "function"
+            && typeof host.registerTimerWorkIds === "function") {
+            host.registerTimerWorkIds(timerWorkIdsReader);
+        }
+    } catch {}
     // W5-1: pristine EventEmitter pieces are captured via the
     // `host.__vaelOnEventsBuilt` callback registered above (fired by
     // `node:events` itself as it is built, before its exports reach
