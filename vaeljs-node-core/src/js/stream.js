@@ -691,7 +691,7 @@
         // not, so leftover bytes do not cancel an in-flight `_read`.
     }
 
-    class ReadableImpl extends Stream {
+    class ReadableImpl extends StreamImpl {
         constructor(options) {
             super();
             initReadableState(this, options);
@@ -1485,7 +1485,7 @@
         }
     }
 
-    class WritableImpl extends Stream {
+    class WritableImpl extends StreamImpl {
         constructor(options) {
             super();
             initWritableState(this, options);
@@ -1815,7 +1815,7 @@
     const writableUncorkImpl = WritableImpl.prototype.uncork;
     const writableSetDefaultEncodingImpl = WritableImpl.prototype.setDefaultEncoding;
 
-    class DuplexImpl extends Readable {
+    class DuplexImpl extends ReadableImpl {
         constructor(options) {
             super(options);
             const opts = options && typeof options === "object" ? options : null;
@@ -2118,7 +2118,7 @@
         };
     }
 
-    class TransformImpl extends Duplex {
+    class TransformImpl extends DuplexImpl {
         constructor(options) {
             super(options);
             initTransformHooks(this, options);

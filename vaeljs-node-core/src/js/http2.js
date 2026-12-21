@@ -56,37 +56,34 @@
             ? _bp.dateNow
             : Date.now;
 
-        function wmGet(map, key) {
-            return reflectApply(wmGetFn, map, [key]);
-        }
-
-        function wmSet(map, key, value) {
-            return reflectApply(wmSetFn, map, [key, value]);
-        }
-
-        function wmHas(map, key) {
-            return reflectApply(wmHasFn, map, [key]);
-        }
-
-        function wmDelete(map, key) {
-            return reflectApply(wmDeleteFn, map, [key]);
-        }
+        // Bound forms of the captured intrinsics (receiver as first
+        // argument): identical same-isolate tamper resistance to the
+        // Reflect.apply trampolines they replace, without allocating an
+        // argument array per call on this per-request hot path.
+        const wmGet = fnCallBind(wmGetFn);
+        const wmSet = fnCallBind(wmSetFn);
+        const wmHas = fnCallBind(wmHasFn);
+        const wmDelete = fnCallBind(wmDeleteFn);
+        const setAddBound = fnCallBind(setAddFn);
+        const setDeleteBound = fnCallBind(setDeleteFn);
+        const setHasBound = fnCallBind(setHasFn);
+        const setValuesBound = fnCallBind(setValuesFn);
 
         function setAdd(set, value) {
-            reflectApply(setAddFn, set, [value]);
+            setAddBound(set, value);
             return set;
         }
 
         function setDelete(set, value) {
-            return reflectApply(setDeleteFn, set, [value]);
+            return setDeleteBound(set, value);
         }
 
         function setHas(set, value) {
-            return reflectApply(setHasFn, set, [value]);
+            return setHasBound(set, value);
         }
 
         function setValues(set) {
-            return reflectApply(setValuesFn, set, []);
+            return setValuesBound(set);
         }
 
         // Sec L1: boot-captured Set size/clear and Map iteration, so a
@@ -189,8 +186,12 @@
 
         // Attaches a continuation through the captured intrinsic `then`, so a
         // guest tampering with `Promise.prototype.then` cannot intercept it.
+        // Bound form (receiver first), no per-call argument array.
+        const boundPromiseThen = _bp && typeof _bp.boundPromiseThen === "function"
+            ? _bp.boundPromiseThen
+            : fnCallBind(promiseThen);
         function thenIntrinsic(promise, onFulfilled, onRejected) {
-            return applyIntrinsic(promiseThen, promise, [onFulfilled, onRejected]);
+            return boundPromiseThen(promise, onFulfilled, onRejected);
         }
 
         function awaitIntrinsic(promise) {
@@ -2102,8 +2103,10 @@
                     pairs: H2_FROZEN_EMPTY,
                     sensitive: H2_FROZEN_EMPTY,
                     endStream: false,
-                    writes: new makeSet(),
-                    pendingWrites: [],
+                    // Lazily allocated on first body write (see Client
+                    // _write): bodyless streams never allocate either.
+                    writes: null,
+                    pendingWrites: H2_FROZEN_EMPTY,
                     endRequested: false,
                     finalCallback: null,
                     closeCode: null,
@@ -2273,16 +2276,18 @@
                 const state = h2StreamStateOf(this);
                 const session = state.session;
                 this._clearTimeout();
-                if (setSize(state.writes) > 0) {
-                    const pending = bootArrayFrom(state.writes);
-                    state.writes.clear();
-                    for (let i = 0; i < pending.length; i++) pending[i](h2DestroyedError());
-                } else {
-                    state.writes.clear();
+                if (state.writes) {
+                    if (setSize(state.writes) > 0) {
+                        const pending = bootArrayFrom(state.writes);
+                        state.writes.clear();
+                        for (let i = 0; i < pending.length; i++) pending[i](h2DestroyedError());
+                    } else {
+                        state.writes.clear();
+                    }
                 }
                 if (state.pendingWrites.length > 0) {
                     const queued = state.pendingWrites;
-                    state.pendingWrites = [];
+                    state.pendingWrites = H2_FROZEN_EMPTY;
                     for (let i = 0; i < queued.length; i++) queued[i][3](h2DestroyedError());
                 }
                 if (typeof state.finalCallback === "function") {
@@ -2367,13 +2372,14 @@
                     return;
                 }
                 let settled = false;
+                const writes = state.writes || (state.writes = new makeSet());
                 const done = (error) => {
                     if (settled) return;
                     settled = true;
-                    state.writes.delete(done);
+                    writes.delete(done);
                     callback(error);
                 };
-                state.writes.add(done);
+                writes.add(done);
                 if (this.destroyed) {
                     done(h2DestroyedError());
                     return;
@@ -2381,8 +2387,13 @@
                 if (state.sid === 0) {
                     // Hold the caller's chunk/encoding until attach. Validation
                     // happened above; the budget reservation and the single copy
-                    // happen later in `sendStreamWrite`.
-                    defineDataProp(state.pendingWrites, state.pendingWrites.length, [chunk, encoding, byteLen, done]);
+                    // happen later in `sendStreamWrite`. The shared frozen
+                    // empty list is replaced wholesale on first use.
+                    if (state.pendingWrites === H2_FROZEN_EMPTY) {
+                        state.pendingWrites = [[chunk, encoding, byteLen, done]];
+                    } else {
+                        defineDataProp(state.pendingWrites, state.pendingWrites.length, [chunk, encoding, byteLen, done]);
+                    }
                     return;
                 }
                 thenIntrinsic(
@@ -2491,9 +2502,14 @@
                     } else {
                         let result;
                         try {
-                            result = await awaitIntrinsic(trackSessionOp(session,
+                            // Plain await on the genuine native op promise:
+                            // the engine's await uses the intrinsic
+                            // PerformPromiseThen (never a guest-reachable
+                            // `.then`), saving one derived-promise turn per
+                            // pump iteration over the identity wrapper.
+                            result = await trackSessionOp(session,
                                 host.http2StreamNext(state.sessionId || h2SessionStateOf(session).id, state.sid),
-                            ));
+                            );
                         } catch (error) {
                             if (this.destroyed) return;
                             if (state.server && error?.code === "ERR_HTTP2_STREAM_CANCEL") return;
@@ -2751,7 +2767,7 @@
                 stream.end();
             }
             const pending = state.pendingWrites;
-            state.pendingWrites = [];
+            state.pendingWrites = H2_FROZEN_EMPTY;
             // Preserve write-before-end ordering: the native queue reserves
             // capacity, so a later end op could otherwise overtake a write.
             // The common attach (bodyless request, nothing written early)

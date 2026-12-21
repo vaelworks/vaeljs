@@ -1227,6 +1227,7 @@ enum SendOutcome {
 async fn send_all(
     send: &mut SendStream<Bytes>,
     data: Bytes,
+    end_stream: bool,
     cancel: &mut watch::Receiver<bool>,
     session_cancel: &mut watch::Receiver<bool>,
 ) -> SendOutcome {
@@ -1250,7 +1251,12 @@ async fn send_all(
             }
         }
         let take = capacity.min(data.len() - offset);
-        if let Err(error) = send.send_data(data.slice(offset..offset + take), false) {
+        // The final slice carries END_STREAM when the caller fused the
+        // stream end into this body (RespondEnd), saving a separate
+        // empty DATA frame on the wire.
+        let is_last = offset + take >= data.len();
+        if let Err(error) = send.send_data(data.slice(offset..offset + take), end_stream && is_last)
+        {
             return SendOutcome::Error(error);
         }
         offset += take;
@@ -1317,7 +1323,7 @@ async fn drive_send(
                         break;
                     }
                     let chunk_len = data.len() as u64;
-                    match send_all(&mut send, Bytes::from(data), &mut cancel, &mut session_cancel).await {
+                    match send_all(&mut send, Bytes::from(data), false, &mut cancel, &mut session_cancel).await {
                         SendOutcome::Sent => {
                             sent += chunk_len;
                             drop(budget);
@@ -2777,7 +2783,12 @@ async fn stream_next_impl(
     stream_id: u32,
 ) -> Result<Vec<Http2StreamEvent>, Http2OpError> {
     let (events, server) = stream_events(inner, session_id, stream_id)?;
-    let mut receiver = events.data.lock().await;
+    // Uncontended fast path: a single pump owns the receiver, so avoid
+    // building the lock future on the common case.
+    let mut receiver = match events.data.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => events.data.lock().await,
+    };
     let first = match events.pending.lock().ok().and_then(|mut slot| slot.take()) {
         Some(event) => event,
         None => receiver.recv().await.ok_or_else(|| {
@@ -3908,10 +3919,16 @@ async fn drive_response(
                             .await;
                             ok = false;
                         }
+                        // A non-empty fused body carries END_STREAM on its
+                        // final DATA frame, replacing the trailing empty
+                        // DATA frame below.
+                        let mut fused_end = false;
                         if ok && !body.is_empty() {
+                            fused_end = true;
                             match send_all(
                                 &mut send,
                                 Bytes::from(body),
+                                true,
                                 &mut cancel,
                                 &mut session_cancel,
                             )
@@ -3951,7 +3968,16 @@ async fn drive_response(
                                 }
                             }
                         }
-                        if ok {
+                        if ok && fused_end {
+                            watch_response_reset(
+                                &mut send,
+                                &events,
+                                &state,
+                                &mut cancel,
+                                &mut session_cancel,
+                            )
+                            .await;
+                        } else if ok {
                             match send.send_data(Bytes::new(), true) {
                                 Ok(()) => {
                                     watch_response_reset(
