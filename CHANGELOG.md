@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.28] - 2026-12-21
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.28` supersedes `v0.0.0-alpha.27` (which published all 18 crates to crates.io without GitHub Release binaries after release smoke tests caught a timer-wheel microtask-checkpoint regression), delivering the full `v0.0.0-alpha.26`/`v0.0.0-alpha.27` feature set and breaking changes together with the `node:timers` fix below. `latest.txt` remains at `v0.0.0-alpha.25` until the `v0.0.0-alpha.28` GitHub Release assets are live.
+
+### Fixed
+
+- **Timer wheel per-callback `nextTick` / microtask drain (`vaeljs-node-core/src/js/timers.js`):** Fire at most one due wheel timer per host event-loop wakeup—arming the next wake (`0 ms` when another timer is already due) and updating one-shot ref accounting before invoking the callback—so `process.nextTick` callbacks and Promise microtasks queued by a timer always drain before the next due timer executes.
+
 ## [0.0.0-alpha.27] - 2026-12-21
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.27` supersedes `v0.0.0-alpha.26` (which published all 18 crates to crates.io without GitHub Release binaries after release builds caught three CI workflow issues), delivering the full `v0.0.0-alpha.26` feature set and breaking changes (`Vael.permissions` Phases 3B & 4–7 with atomic deny-by-default cutover, Performance Waves 1–6, expanded package manager commands, CA/env-file flags, and HTTP/2 `ServeOptions`) together with the three release-pipeline fixes below. `latest.txt` remains at `v0.0.0-alpha.25` until the `v0.0.0-alpha.27` GitHub Release assets are live.
