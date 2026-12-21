@@ -1473,101 +1473,19 @@ fn named_exports(_url: &str, _source: &str, _follow: CjsReexportFollow<'_>) -> V
 /// The caller passes the capability token as the only argument. The token is
 /// captured by the host closures and is not stored on `globalThis` or returned.
 /// The node module map must already be on `globalThis.__vaelNativeNodeModules`.
+/// CJS runtime bootstrap template (`__FACTORY__` token), shared with
+/// `build.rs` snapshot baking (W4-1) so the baked variant can never
+/// drift from the source-evaluated one.
+const NPM_CJS_BOOTSTRAP_TEMPLATE: &str = include_str!("npm_cjs_bootstrap.js");
+
 pub(crate) fn runtime_bootstrap_source() -> String {
-    format!(
-        r#"(function (capabilityToken) {{
-  const root = globalThis.__vaelNativeNodeModules;
-  const processMod = root["node:process"];
-  const ops = Deno.core.ops;
-  // Capture the native builtin lookup once, before user code. The factory and
-  // `runtime.getBuiltinModule` must not re-read `process.getBuiltinModule` on
-  // every call: a guest mutation could otherwise authorize a non-builtin for
-  // the root require() or substitute a value another caller sees.
-  const builtinLookup = processMod.getBuiltinModule;
-  const reflectApply = Reflect.apply;
-  const getBuiltin = (id) => reflectApply(builtinLookup, processMod, [id]);
-  // Captured before deletion. User and npm code must not be able to call
-  // `Deno.core.ops.op_import_sync("vael:fs")` or `op_import_sync_with_source`.
-  const opImportSync = ops.op_import_sync;
-  for (const name of ["op_import_sync", "op_import_sync_with_source"]) {{
-    if (name in ops) {{
-      if (delete ops[name] !== true || typeof ops[name] !== "undefined" || name in ops) {{
-        throw new Error(`cannot delete Deno.core.ops.${{name}}`);
-      }}
-    }}
-  }}
-  const factory = {factory};
-  function throwCoded(result) {{
-    if (result && result.error === true) {{
-      const err = new Error(result.message || "cjs host error");
-      err.code = result.code || "ERR_UNSUPPORTED";
-      throw err;
-    }}
-    return result;
-  }}
-  const runtime = factory({{
-    resolveCjs(parent, spec) {{
-      return throwCoded(ops.op_npm_cjs_resolve(capabilityToken, parent, spec));
-    }},
-    requireEsm(id) {{
-      throwCoded(ops.op_npm_cjs_prepare_require_esm(capabilityToken, id));
-      try {{
-        return opImportSync(id);
-      }} catch (err) {{
-        if (err && typeof err === "object") {{
-          const text = String(err.message || err);
-          if (!err.code || err.code === "ERR_REQUIRE_ESM") {{
-            if (/while it is evaluating/.test(text) || /Cannot require\(\) ES Module .* in a cycle/i.test(text)) err.code = "ERR_REQUIRE_CYCLE";
-            else if (/top-level await|ERR_REQUIRE_ASYNC_MODULE/i.test(text)) {{
-              err.code = "ERR_REQUIRE_ASYNC_MODULE";
-            }} else if (!err.code) err.code = "ERR_REQUIRE_ESM";
-          }}
-        }}
-        throw err;
-      }} finally {{
-        ops.op_npm_cjs_finish_require_esm(capabilityToken);
-      }}
-    }},
-    loadCjsSource(id) {{
-      const loaded = throwCoded(ops.op_npm_cjs_load(capabilityToken, id));
-      if (!loaded || typeof loaded.source !== "string") {{
-        throw new Error("cjsHost.loadCjsSource must return a string");
-      }}
-      return loaded.source;
-    }},
-    npmFilePath(id) {{
-      return ops.op_node_url_file_to_path(id);
-    }},
-    canCreateRequire(filename) {{
-      // Caller comes from the native V8 stack inside the op, not this argument.
-      return ops.op_npm_cjs_can_create_require(capabilityToken, filename);
-    }},
-    evalFunctionWithFilename(params, body, filename) {{
-      // Compile-only (never executes) under the module origin; see
-      // `op_npm_cjs_eval_function`.
-      return ops.op_npm_cjs_eval_function(capabilityToken, params, body, filename);
-    }},
-    evictAuthorized(id) {{
-      ops.op_npm_cjs_evict_authorized(capabilityToken, id);
-    }},
-    isTrustedLocalCaller() {{
-      return ops.op_npm_cjs_is_trusted_local_caller(capabilityToken).allowed === true;
-    }},
-    allowFacade(url) {{
-      return ops.op_npm_cjs_allow_facade(capabilityToken, url);
-    }},
-  }}, getBuiltin);
-  runtime.getBuiltinModule = getBuiltin;
-  return runtime;
-}})"#,
-        factory = NPM_CJS_RUNTIME_SOURCE
-    )
+    NPM_CJS_BOOTSTRAP_TEMPLATE.replace("__FACTORY__", NPM_CJS_RUNTIME_SOURCE)
 }
 
 /// Builds the runtime, wires `createRequire`, and registers the locked module.
 ///
 /// `globalThis.__vaelNativeNodeModules` must still be installed.
-pub(crate) fn install_runtime(js: &mut JsRuntime) -> Result<(), String> {
+pub(crate) fn install_runtime(js: &mut JsRuntime, use_snapshot: bool) -> Result<(), String> {
     let token = {
         let state = js.op_state();
         let state = state.borrow();
@@ -1576,7 +1494,23 @@ pub(crate) fn install_runtime(js: &mut JsRuntime) -> Result<(), String> {
             .map(|policy| policy.capability_token.clone())
             .ok_or_else(|| "CommonJS policy is not installed".to_owned())?
     };
-    let runtime = js.execute_script("<vaeljs:npm-cjs>", runtime_bootstrap_script(&token));
+    // W4-1: on the snapshot path the bootstrap *function* (template
+    // + factory) is baked into the startup snapshot; only the
+    // per-runtime capability token is formatted here and passed in,
+    // strictly post-snapshot. The baked global is deleted by the
+    // fetch script before any guest code can observe it; the
+    // runtime object is still constructed eagerly with real ops.
+    let runtime = if use_snapshot {
+        let token_literal = vaeljs_module_policy::js_string_literal(&token);
+        js.execute_script(
+            "<vaeljs:npm-cjs>",
+            deno_core::ModuleCodeString::from(format!(
+                "(() => {{ const f = globalThis.__vaelSnapCjsBootstrap; delete globalThis.__vaelSnapCjsBootstrap; if (typeof f !== \"function\") throw new TypeError(\"snapshot CJS bootstrap missing\"); return f({token_literal}); }})()"
+            )),
+        )
+    } else {
+        js.execute_script("<vaeljs:npm-cjs>", runtime_bootstrap_script(&token))
+    };
     let runtime = runtime.map_err(|err| err.to_string())?;
     store_runtime(&mut js.op_state().borrow_mut(), runtime);
     wire_create_require(js)?;

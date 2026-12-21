@@ -175,6 +175,13 @@ const PROFILE_P1: &[&str] = &[
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(vaeljs_startup_snapshot)");
+    // Snapshot inputs outside the `src` rerun dir or re-parsed by
+    // `generate` must retrigger snapshot generation rather than
+    // leaving a stale snapshot in an incremental build.
+    println!("cargo:rerun-if-changed=../vaeljs-std/src/crypto/hash.rs");
+    println!("cargo:rerun-if-changed=src/node_compat_bootstrap.js");
+    println!("cargo:rerun-if-changed=src/npm_cjs_bootstrap.js");
+    println!("cargo:rerun-if-changed=src/web_platform.rs");
     if std::env::var_os("CARGO_FEATURE_NATIVE_ADDONS").is_some() {
         let flag = std::env::var("DEP_VAELJS_NODE_API_EXPORT_FLAG").expect("Node-API export flag");
         println!("cargo:rustc-link-arg-tests={flag}");
@@ -219,23 +226,24 @@ fn enabled_features() -> HashSet<String> {
     set
 }
 
-/// Extracts the canonical V8 host property names from
-/// `build_v8_node_bootstrap` in `src/node_compat.rs`: the keys of the
-/// `const host = {{ ... }}` literal (colon entries and shorthand
+/// Extracts the canonical V8 host property names from the
+/// `build_v8_node_bootstrap` template in
+/// `src/node_compat_bootstrap.js`: the keys of the
+/// `const host = { ... }` literal (colon entries and shorthand
 /// entries at the literal's 8-space indent), plus every
 /// `host.<name> = ...` assignment before `Object.freeze(host)` (the
 /// conditional `ffi*` block and the `createRequire` /
 /// `bootstrapConsole` fixups). Sorted and deduplicated.
 #[cfg(feature = "startup-snapshot")]
 fn v8_host_keys(manifest_dir: &Path) -> Result<Vec<String>, String> {
-    let source = std::fs::read_to_string(manifest_dir.join("src/node_compat.rs"))
-        .map_err(|err| format!("read node_compat.rs for host keys: {err}"))?;
+    let source = std::fs::read_to_string(manifest_dir.join("src/node_compat_bootstrap.js"))
+        .map_err(|err| format!("read node_compat_bootstrap.js for host keys: {err}"))?;
     let start = source
-        .find("const host = {{")
-        .ok_or_else(|| "V8 host object literal not found in node_compat.rs".to_owned())?;
+        .find("const host = {")
+        .ok_or_else(|| "V8 host object literal not found in node_compat_bootstrap.js".to_owned())?;
     let rest = &source[start..];
     let end = rest
-        .find("\n    }};\n")
+        .find("\n    };\n")
         .ok_or_else(|| "V8 host object literal terminator not found".to_owned())?;
     fn ident(text: &str) -> &str {
         let len = text
@@ -263,7 +271,7 @@ fn v8_host_keys(manifest_dir: &Path) -> Result<Vec<String>, String> {
     }
     let freeze = rest
         .find("Object.freeze(host)")
-        .ok_or_else(|| "Object.freeze(host) not found in node_compat.rs".to_owned())?;
+        .ok_or_else(|| "Object.freeze(host) not found in node_compat_bootstrap.js".to_owned())?;
     let mut scan = &rest[..freeze];
     while let Some(pos) = scan.find("host.") {
         let after = &scan[pos + "host.".len()..];
@@ -294,6 +302,180 @@ fn v8_host_keys(manifest_dir: &Path) -> Result<Vec<String>, String> {
         ));
     }
     Ok(keys)
+}
+
+/// Extracts the snapshot web-platform expression from
+/// `bootstrap_snapshot` in `src/web_platform.rs`, parameterizing
+/// the crypto flag as `__config.allowWebCrypto` for the baked
+/// node-bootstrap wrapper. The two numeric format placeholders are
+/// resolved from their defining constants; any drift is an error
+/// (snapshot skipped, source fallback) rather than a wrong bake.
+#[cfg(feature = "startup-snapshot")]
+fn snapshot_web_platform_expr(manifest_dir: &Path) -> Result<String, String> {
+    let source = std::fs::read_to_string(manifest_dir.join("src/web_platform.rs"))
+        .map_err(|err| format!("read web_platform.rs for snapshot platform expr: {err}"))?;
+    let start = source
+        .find("((ops) => __vaelSnapWebPlatformFn({{")
+        .ok_or_else(|| "bootstrap_snapshot expression not found in web_platform.rs".to_owned())?;
+    let end_marker = "}}, {allow_crypto}))(Deno.core.ops)";
+    let end = source[start..]
+        .find(end_marker)
+        .map(|offset| start + offset + end_marker.len())
+        .ok_or_else(|| "bootstrap_snapshot expression terminator not found".to_owned())?;
+    // `MAX_HMAC_KEY_BYTES` lives in vaeljs-std (not a build
+    // dependency): parse its simple `a * b` literal definition.
+    let hash_source =
+        std::fs::read_to_string(manifest_dir.join("../vaeljs-std/src/crypto/hash.rs"))
+            .map_err(|err| format!("read vaeljs-std crypto hash source: {err}"))?;
+    let hmac_decl = hash_source
+        .find("pub const MAX_HMAC_KEY_BYTES: usize = ")
+        .ok_or_else(|| "MAX_HMAC_KEY_BYTES definition not found".to_owned())?;
+    let hmac_expr = &hash_source[hmac_decl + "pub const MAX_HMAC_KEY_BYTES: usize = ".len()..];
+    let hmac_expr = &hmac_expr[..hmac_expr
+        .find(';')
+        .ok_or_else(|| "MAX_HMAC_KEY_BYTES terminator not found".to_owned())?];
+    let mut max_hmac_key_bytes: u64 = 1;
+    for part in hmac_expr.split('*') {
+        let value: u64 = part
+            .trim()
+            .replace('_', "")
+            .parse()
+            .map_err(|_| "MAX_HMAC_KEY_BYTES is not a simple product of literals".to_owned())?;
+        max_hmac_key_bytes = max_hmac_key_bytes
+            .checked_mul(value)
+            .ok_or_else(|| "MAX_HMAC_KEY_BYTES overflow".to_owned())?;
+    }
+    let segment = &source[start..end];
+    Ok(segment
+        .replace("{allow_crypto}", "\u{1}ALLOW_WEB_CRYPTO\u{2}")
+        .replace(
+            "{MAX_TEXT_DECODE_BYTES}",
+            &vaeljs_builtins::web_intrinsics::MAX_TEXT_DECODE_BYTES.to_string(),
+        )
+        .replace("{MAX_HMAC_KEY_BYTES}", &max_hmac_key_bytes.to_string())
+        .replace("{{", "{")
+        .replace("}}", "}")
+        .replace("\u{1}ALLOW_WEB_CRYPTO\u{2}", "__config.allowWebCrypto"))
+}
+
+/// Builds the snapshot variant of the V8 node bootstrap wrapper
+/// from the shared template (`src/node_compat_bootstrap.js`):
+/// signature gains a `__config` parameter (blocked builtins, ffi,
+/// fs-permission fast path, web-crypto — all applied post-snapshot
+/// by the runtime), the factory/web-platform become the snapshot
+/// binders, and every compile-time token is resolved from this
+/// build's feature/target configuration exactly as
+/// `build_v8_node_bootstrap` resolves them at runtime. Any
+/// leftover token is an error (snapshot skipped).
+#[cfg(feature = "startup-snapshot")]
+fn snapshot_node_bootstrap(manifest_dir: &Path) -> Result<String, String> {
+    let template = std::fs::read_to_string(manifest_dir.join("src/node_compat_bootstrap.js"))
+        .map_err(|err| format!("read node_compat_bootstrap.js: {err}"))?;
+    let web_platform = snapshot_web_platform_expr(manifest_dir)?;
+    let quic_enabled = cfg!(all(feature = "node-quic", not(target_arch = "wasm32")));
+    let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
+    // Mirrors `vaeljs_ffi::types::CHAR_UNSIGNED` (build host ==
+    // target here; snapshot generation refuses wasm targets).
+    let char_signed = if cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))) {
+        !cfg!(all(
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd"
+            ),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            )
+        ))
+    } else {
+        true
+    };
+    let user_agent = format!("{:?}", format!("VaelJS/{}", env!("CARGO_PKG_VERSION")));
+    let out = template
+        .replace("__CONFIG_PARAM__", ", __config")
+        .replace(
+            "__POLICY_LINES__",
+            "const blockedBuiltins = __config.blockedBuiltins || [];\n    const ffiEnabled = __config.ffiEnabled === true;\n    const __vaelFsPermissionFastPath = __config.fsPermissionFastPath === true;",
+        )
+        .replace(
+            "__SNAP_PRELUDE__",
+            "const __vaelSnapFactory = globalThis.__vaelSnapNodeFactory;\n    const __vaelSnapWebPlatformFn = globalThis.__vaelSnapWebPlatform;\n    delete globalThis.__vaelSnapNodeFactory;\n    delete globalThis.__vaelSnapWebPlatform;",
+        )
+        .replace(
+            "__WEB_FETCH_AVAILABLE__",
+            &web_fetch_available.to_string(),
+        )
+        .replace("__QUIC_ENABLED__", &quic_enabled.to_string())
+        .replace("__CHAR_SIGNED__", &char_signed.to_string())
+        .replace("__NAVIGATOR_USER_AGENT__", &user_agent)
+        .replace("__CJS_HOOK__", "")
+        .replace("__WEB_PLATFORM__", &web_platform)
+        .replace("__FACTORY__", "__vaelSnapFactory");
+    for token in [
+        "__CONFIG_PARAM__",
+        "__POLICY_LINES__",
+        "__SNAP_PRELUDE__",
+        "__WEB_FETCH_AVAILABLE__",
+        "__QUIC_ENABLED__",
+        "__CHAR_SIGNED__",
+        "__NAVIGATOR_USER_AGENT__",
+        "__CJS_HOOK__",
+        "__WEB_PLATFORM__",
+        "__FACTORY__",
+    ] {
+        if out.contains(token) {
+            return Err(format!("snapshot node bootstrap still contains {token}"));
+        }
+    }
+    if !out.starts_with("((promiseHooks, __config) => {") {
+        return Err("snapshot node bootstrap signature drifted".to_owned());
+    }
+    Ok(out)
+}
+
+/// Builds the baked Web-globals installer factory: the shared
+/// `WEB_GLOBALS_INSTALL_SOURCE` with the AbortSignal fs-hook
+/// injection extracted verbatim from `install_web_globals` in
+/// `src/node_compat.rs`, so the baked factory can never drift
+/// from the source-path installer.
+#[cfg(feature = "startup-snapshot")]
+fn snapshot_web_globals_factory(manifest_dir: &Path) -> Result<String, String> {
+    let compat = std::fs::read_to_string(manifest_dir.join("src/node_compat.rs"))
+        .map_err(|err| format!("read node_compat.rs for web-globals hook: {err}"))?;
+    let hook_start = compat
+        .find("r#\"globalThis.__vaelFsSignalHooks(")
+        .map(|offset| offset + "r#\"".len())
+        .ok_or_else(|| "fs signal hook injection not found in node_compat.rs".to_owned())?;
+    let hook_end = compat[hook_start..]
+        .find("\"#")
+        .map(|offset| hook_start + offset)
+        .ok_or_else(|| "fs signal hook injection terminator not found".to_owned())?;
+    let replacement = &compat[hook_start..hook_end];
+    let anchor = "class AbortSignal extends EventTarget {";
+    if !replacement.contains(anchor) {
+        return Err("fs signal hook injection lost its AbortSignal anchor".to_owned());
+    }
+    let factory = vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE;
+    if !factory.contains(anchor) {
+        return Err("WEB_GLOBALS_INSTALL_SOURCE lost its AbortSignal anchor".to_owned());
+    }
+    Ok(factory.replace(anchor, replacement))
+}
+
+/// Builds the baked CJS runtime bootstrap function from the
+/// shared template (`src/npm_cjs_bootstrap.js`) with the factory
+/// substituted. The capability token stays a runtime argument.
+#[cfg(feature = "startup-snapshot")]
+fn snapshot_cjs_bootstrap(manifest_dir: &Path) -> Result<String, String> {
+    let template = std::fs::read_to_string(manifest_dir.join("src/npm_cjs_bootstrap.js"))
+        .map_err(|err| format!("read npm_cjs_bootstrap.js: {err}"))?;
+    if !template.contains("__FACTORY__") {
+        return Err("npm_cjs_bootstrap.js lost its __FACTORY__ token".to_owned());
+    }
+    Ok(template.replace("__FACTORY__", vaeljs_node_core::NPM_CJS_RUNTIME_SOURCE))
 }
 
 #[cfg(feature = "startup-snapshot")]
@@ -365,6 +547,19 @@ fn generate(target: &str) -> Result<(), String> {
         .ok_or_else(|| "canonical vael shim does not end with an IIFE call".to_owned())?;
     warmup_src.push_str(";\nglobalThis.__vaelSnapBuiltinsFn = ");
     warmup_src.push_str(shim_fn);
+    // W4-1: bake the remaining per-boot parsed sources as
+    // define-only functions (never invoked here): the Web-globals
+    // installer (~107 KB), the V8 node bootstrap wrapper (~69 KB,
+    // parameterized by a runtime `__config` object), and the CJS
+    // runtime bootstrap (~57 KB factory). The runtime invokes each
+    // strictly post-snapshot with real ops/policy and deletes the
+    // baked global first, exactly like the shim/console above.
+    warmup_src.push_str(";\nglobalThis.__vaelSnapInstallWebGlobals = ");
+    warmup_src.push_str(&snapshot_web_globals_factory(&manifest_dir)?);
+    warmup_src.push_str(";\nglobalThis.__vaelSnapNodeBootstrap = ");
+    warmup_src.push_str(&snapshot_node_bootstrap(&manifest_dir)?);
+    warmup_src.push_str(";\nglobalThis.__vaelSnapCjsBootstrap = ");
+    warmup_src.push_str(&snapshot_cjs_bootstrap(&manifest_dir)?);
     warmup_src.push_str(
         r#";
 try {

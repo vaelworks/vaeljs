@@ -3819,48 +3819,26 @@ impl Runtime {
             });
         }
         let init_result = (|| -> Result<(), Error> {
-            // deno_core installs its native Wasm streaming hook even without
-            // deno_web, but that hook panics if the runtime did not register
-            // a JS handler. Reject both streaming APIs through its supported
-            // abort path; ordinary byte-buffer Wasm compilation is unchanged.
-            js.execute_script(
-                "<vaeljs:wasm-streaming>",
-                deno_core::ModuleCodeString::from_static(
-                    r#"(() => {
-                        const { setWasmStreamingCallback, abortWasmStreaming } = Deno.core;
-                        const TypeErrorCtor = TypeError;
-                        const define = Object.defineProperty;
-                        setWasmStreamingCallback((_source, rid) => {
-                            const error = new TypeErrorCtor("WebAssembly streaming is not supported");
-                            define(error, "code", { __proto__: null, value: "ERR_NOT_IMPLEMENTED" });
-                            abortWasmStreaming(rid, error);
-                        });
-                    })();"#,
-                ),
-            )
-            .map_err(|error| Error::Core(error.into()))?;
-            // Install the frozen promise-hook multiplexer before any guest or
-            // lazy module runs. The carrier is not published on globalThis:
-            // native hooks close over the adopted registry, and internal
-            // factories receive the same carrier object. A guest-planted
-            // `Symbol.for("vael.telemetry.promiseHooks")` is never consulted.
+            // W4-1: the Wasm-streaming rejection, the facade own-read
+            // lexical binding, and the promise-hook multiplexer are
+            // evaluated as ONE script (completion value = carrier)
+            // instead of three `execute_script` round-trips. Order
+            // and semantics are unchanged: deno_core installs its
+            // native Wasm streaming hook even without deno_web, but
+            // that hook panics if the runtime did not register a JS
+            // handler, so both streaming APIs are rejected through
+            // its supported abort path (ordinary byte-buffer Wasm
+            // compilation is unchanged); the frozen promise-hook
+            // multiplexer is installed before any guest or lazy
+            // module runs (carrier never published on globalThis;
+            // a guest-planted `Symbol.for("vael.telemetry.promiseHooks")`
+            // is never consulted); and `__vael_get_own` remains an
+            // immutable global lexical binding (not a globalThis
+            // property) shared by eager facades and the lazy node
+            // registry, with no guest `.call` lookup.
             let promise_hooks_carrier = js
-                .execute_script("<vaeljs:promise-hooks>", promise_hooks_bootstrap_source())
+                .execute_script("<vaeljs:early-bootstrap>", early_bootstrap_source())
                 .map_err(|error| Error::Core(error.into()))?;
-            // Immutable global lexical binding (not a globalThis property).
-            // Native eager facades and the private lazy node registry share
-            // this bootstrap own-read boundary; no guest .call lookup occurs.
-            js.execute_script(
-                "<vaeljs:facade-own-read>",
-                deno_core::ModuleCodeString::from_static(
-                    r#"const __vael_get_own = (() => {
-                        const apply = Reflect.apply;
-                        const hasOwn = Object.prototype.hasOwnProperty;
-                        return (m, key) => m != null && apply(hasOwn, m, [key]) ? m[key] : undefined;
-                    })();"#,
-                ),
-            )
-            .map_err(|error| Error::Core(error.into()))?;
             #[cfg(feature = "vael-chars")]
             crate::chars::install(js).map_err(Error::NativeBuiltins)?;
             #[cfg(feature = "vael-strings")]
@@ -4058,34 +4036,39 @@ impl Runtime {
                 js.execute_script("<vaeljs:fs-private-web>", crate::fs::private_web_js())
                     .map_err(|error| Error::Core(error.into()))?;
             }
-            js.execute_script("<vaeljs:fs-intrinsics>", crate::fs::configure_js())
-                .map_err(|error| Error::Core(error.into()))?;
+            // W4-1: fs-intrinsics + http-intrinsics + hide-deno +
+            // sink cleanup evaluate as ONE script (same order, same
+            // semantics) instead of four `execute_script` round-trips.
+            // `deno_core` and the builtin scripts close over
+            // `Deno.core` during install; user and npm code must not
+            // see a truthy `globalThis.Deno` without `args` —
+            // `supports-color` / `chalk` take that branch and crash
+            // on `argv.indexOf`. Under `--no-node-compat`, also
+            // remove Web globals like `queueMicrotask` that
+            // `deno_core` pre-installs. The sink deletions run
+            // UNCONDITIONALLY last — after every installer (web
+            // globals and node-compat alike) — so the temporary
+            // `__vaelHttpInspectSink` / `__vaelAbortSignalSink`
+            // setters can never exist in user code under any feature
+            // combination; by now they have delivered the pristine
+            // abort hooks into the vael.js private slot for
+            // `vael:fetch`.
+            let mut finalize = String::from(crate::fs::configure_js());
+            finalize.push_str(";\n");
             #[cfg(feature = "vael-http")]
-            js.execute_script("<vaeljs:http-intrinsics>", crate::http::configure_js())
+            {
+                finalize.push_str(crate::http::configure_js());
+                finalize.push_str(";\n");
+            }
+            finalize.push_str("(() => { \"use strict\";\n");
+            let hide = hide_deno_script(scrub_web_globals);
+            finalize.push_str(hide.strip_prefix("\"use strict\";\n").unwrap_or(hide));
+            finalize.push_str("\n})();\n");
+            finalize.push_str(
+                "try { delete globalThis.__vaelHttpInspectSink; } catch {}\ntry { delete globalThis.__vaelAbortSignalSink; } catch {}\ntry { delete globalThis.__vaelSnapNodeFactory; } catch {}\ntry { delete globalThis.__vaelSnapWebPlatform; } catch {}\ntry { delete globalThis.__vaelSnapConsoleInstaller; } catch {}\ntry { delete globalThis.__vaelSnapBuiltinsFn; } catch {}\ntry { delete globalThis.__vaelSnapInstallWebGlobals; } catch {}\ntry { delete globalThis.__vaelSnapNodeBootstrap; } catch {}\ntry { delete globalThis.__vaelSnapCjsBootstrap; } catch {}",
+            );
+            js.execute_script("<vaeljs:finalize>", finalize)
                 .map_err(|error| Error::Core(error.into()))?;
-            // `deno_core` and the builtin scripts close over `Deno.core` during
-            // install. User and npm code must not see a truthy `globalThis.Deno`
-            // without `args` — `supports-color` / `chalk` take that branch and
-            // crash on `argv.indexOf`. Under `--no-node-compat`, also remove
-            // Web globals like `queueMicrotask` that `deno_core` pre-installs.
-            hide_deno_namespace(js, scrub_web_globals)?;
-            // The web-globals installer hands the private
-            // `inspectWebResponseBody` helper to the vael.js
-            // bootstrap's private slot through the temporary
-            // `__vaelHttpInspectSink` setter (never through a
-            // the legacy global inspect carrier carrier,
-            // which must never exist at any point). Delete the sink
-            // UNCONDITIONALLY here — after every installer (web
-            // globals and node-compat alike) — so it can never exist
-            // in user code under any feature combination. The
-            // `__vaelAbortSignalSink` setter gets the same treatment:
-            // it has delivered the pristine abort hooks into the
-            // vael.js private slot for `vael:fetch` by now.
-            js.execute_script(
-                "<vaeljs:http-inspect-carrier-cleanup>",
-                "try { delete globalThis.__vaelHttpInspectSink; } catch {}\ntry { delete globalThis.__vaelAbortSignalSink; } catch {}",
-            )
-            .map_err(|error| Error::Core(error.into()))?;
             Ok(())
         })();
         if oom_flag.load(Ordering::Acquire) {
@@ -5030,7 +5013,7 @@ mod fs_lifecycle_tests {
 }
 
 /// Pre-loads every [`HostModule`]'s internal `"vael-host-native:*"` module
-/// before `hide_deno_namespace` removes `globalThis.Deno`, and registers all
+/// before the finalize script removes `globalThis.Deno`, and registers all
 /// `vael:*` embedder [`HostModule`]s into the `Vael` built-in registry so
 /// `Vael.getBuiltInModule` and `Vael.getBuiltInModulesList` match ESM `import`s.
 fn install_vael_host_modules(js: &mut JsRuntime, modules: &[HostModule]) -> Result<(), Error> {
@@ -5185,6 +5168,33 @@ fn remove_builtin_registry_hooks(js: &mut JsRuntime) {
 }
 
 const PROMISE_HOOKS_TEMP: &str = "__vaelPromiseHooksCarrier";
+
+/// Combined early-bootstrap script (W4-1): Wasm-streaming rejection,
+/// the `__vael_get_own` global lexical binding, then the promise-hook
+/// bootstrap. The carrier remains the script's completion value (the
+/// promise-hooks IIFE is the final statement).
+fn early_bootstrap_source() -> String {
+    let mut script = String::from(
+        r#"(() => {
+                        const { setWasmStreamingCallback, abortWasmStreaming } = Deno.core;
+                        const TypeErrorCtor = TypeError;
+                        const define = Object.defineProperty;
+                        setWasmStreamingCallback((_source, rid) => {
+                            const error = new TypeErrorCtor("WebAssembly streaming is not supported");
+                            define(error, "code", { __proto__: null, value: "ERR_NOT_IMPLEMENTED" });
+                            abortWasmStreaming(rid, error);
+                        });
+                    })();
+const __vael_get_own = (() => {
+                        const apply = Reflect.apply;
+                        const hasOwn = Object.prototype.hasOwnProperty;
+                        return (m, key) => m != null && apply(hasOwn, m, [key]) ? m[key] : undefined;
+                    })();
+"#,
+    );
+    script.push_str(&promise_hooks_bootstrap_source());
+    script
+}
 
 /// Bootstrap script that creates the private promise-hook carrier and, when
 /// `Deno.core.setPromiseHooks` exists, adopts the multiplexer into it.
@@ -5348,7 +5358,7 @@ fn clear_promise_hooks_carrier(js: &mut JsRuntime) {
 /// `Deno.core` before this runs, and vael builtins capture `Deno.core.ops` the
 /// same way. Event-loop polling and dynamic `import()` keep those closures, so
 /// removing the globals does not break `poll_event_loop`.
-fn hide_deno_namespace(js: &mut JsRuntime, scrub_web_globals: bool) -> Result<(), Error> {
+fn hide_deno_script(scrub_web_globals: bool) -> &'static str {
     #[cfg(feature = "test-support")]
     const TEST_SUPPORT_STASH: &str = r#"
   if (core && ops) {
@@ -5443,9 +5453,7 @@ fn hide_deno_namespace(js: &mut JsRuntime, scrub_web_globals: bool) -> Result<()
         )
     });
 
-    js.execute_script("<vaeljs:hide-deno>", script)
-        .map(|_| ())
-        .map_err(|error| Error::Core(error.into()))
+    script
 }
 
 /// Loads, evaluates, and runs one entry module on an existing isolate.
