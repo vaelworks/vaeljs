@@ -249,6 +249,29 @@ const SNAPSHOT_BUILTINS_SCRIPT: &str = r#"(() => {
     fn();
 })();"#;
 
+/// Snapshot variant of the early bootstrap (W6-1): the Wasm-streaming
+/// rejection and the `__vael_get_own` global lexical binding stay in
+/// this small runtime script (the lexical must be top-level), while
+/// the promise-hook multiplexer comes from the snapshot-baked
+/// `__vaelSnapEarlyFn` instead of being parsed per startup. The baked
+/// globals are deleted by the script itself; the completion value is
+/// the carrier, exactly as on the source path.
+const SNAPSHOT_EARLY_SCRIPT: &str = r#"(() => {
+                        const { setWasmStreamingCallback, abortWasmStreaming } = Deno.core;
+                        const TypeErrorCtor = TypeError;
+                        const define = Object.defineProperty;
+                        setWasmStreamingCallback((_source, rid) => {
+                            const error = new TypeErrorCtor("WebAssembly streaming is not supported");
+                            define(error, "code", { __proto__: null, value: "ERR_NOT_IMPLEMENTED" });
+                            abortWasmStreaming(rid, error);
+                        });
+                    })();
+const __vael_get_own = globalThis.__vaelSnapGetOwnFn;
+delete globalThis.__vaelSnapGetOwnFn;
+const __vaelSnapEarly = globalThis.__vaelSnapEarlyFn;
+delete globalThis.__vaelSnapEarlyFn;
+__vaelSnapEarly(true)"#;
+
 /// Tracks built-in ESM facade specifiers already evaluated in a [`JsRuntime`]
 /// so duplicate registrations fail before touching `ModuleMap`.
 #[derive(Default)]
@@ -3605,8 +3628,23 @@ impl Runtime {
         let startup_snapshot: Option<&'static [u8]> = None;
         let use_startup_snapshot = startup_snapshot.is_some();
         let effective_memory_limit = host_config.memory_limit.map(effective_v8_memory_limit);
-        let create_params = effective_memory_limit
-            .map(|effective_limit| v8::Isolate::create_params().heap_limits(0, effective_limit));
+        // W6-1: with no memory limit, start from a 48 MiB initial heap
+        // instead of V8's small default. The restored snapshot live set
+        // is large, and growing into it from a tiny heap costs several
+        // ineffective GCs during isolate creation (~0.3 ms). The max
+        // stays at the usual 64-bit ceiling; the memory-limit path is
+        // unchanged (initial 0, explicit limit).
+        let create_params = Some(match effective_memory_limit {
+            Some(effective_limit) => v8::Isolate::create_params().heap_limits(0, effective_limit),
+            None => v8::Isolate::create_params().heap_limits(
+                48 * 1024 * 1024,
+                if cfg!(target_pointer_width = "64") {
+                    4096 * 1024 * 1024
+                } else {
+                    1024 * 1024 * 1024
+                },
+            ),
+        });
         let js_result = {
             // Record the handle V8's delayed foreground tasks will
             // run on. Inside an async embedder (`run_file_async`) an
@@ -3836,8 +3874,13 @@ impl Runtime {
             // immutable global lexical binding (not a globalThis
             // property) shared by eager facades and the lazy node
             // registry, with no guest `.call` lookup.
+            let early_code: deno_core::ModuleCodeString = if use_startup_snapshot {
+                deno_core::ModuleCodeString::from_static(SNAPSHOT_EARLY_SCRIPT)
+            } else {
+                early_bootstrap_source().into()
+            };
             let promise_hooks_carrier = js
-                .execute_script("<vaeljs:early-bootstrap>", early_bootstrap_source())
+                .execute_script("<vaeljs:early-bootstrap>", early_code)
                 .map_err(|error| Error::Core(error.into()))?;
             #[cfg(feature = "vael-chars")]
             crate::chars::install(js).map_err(Error::NativeBuiltins)?;
@@ -4065,7 +4108,7 @@ impl Runtime {
             finalize.push_str(hide.strip_prefix("\"use strict\";\n").unwrap_or(hide));
             finalize.push_str("\n})();\n");
             finalize.push_str(
-                "try { delete globalThis.__vaelHttpInspectSink; } catch {}\ntry { delete globalThis.__vaelAbortSignalSink; } catch {}\ntry { delete globalThis.__vaelSnapNodeFactory; } catch {}\ntry { delete globalThis.__vaelSnapWebPlatform; } catch {}\ntry { delete globalThis.__vaelSnapConsoleInstaller; } catch {}\ntry { delete globalThis.__vaelSnapBuiltinsFn; } catch {}\ntry { delete globalThis.__vaelSnapInstallWebGlobals; } catch {}\ntry { delete globalThis.__vaelSnapNodeBootstrap; } catch {}\ntry { delete globalThis.__vaelSnapCjsBootstrap; } catch {}",
+                "try { delete globalThis.__vaelHttpInspectSink; } catch {}\ntry { delete globalThis.__vaelAbortSignalSink; } catch {}\ntry { delete globalThis.__vaelSnapNodeFactory; } catch {}\ntry { delete globalThis.__vaelSnapWebPlatform; } catch {}\ntry { delete globalThis.__vaelSnapConsoleInstaller; } catch {}\ntry { delete globalThis.__vaelSnapBuiltinsFn; } catch {}\ntry { delete globalThis.__vaelSnapInstallWebGlobals; } catch {}\ntry { delete globalThis.__vaelSnapNodeBootstrap; } catch {}\ntry { delete globalThis.__vaelSnapCjsBootstrap; } catch {}\ntry { delete globalThis.__vaelSnapEarlyFn; } catch {}\ntry { delete globalThis.__vaelSnapGetOwnFn; } catch {}\ntry { delete globalThis.__vaelSnapWebGlobalsState; } catch {}",
             );
             js.execute_script("<vaeljs:finalize>", finalize)
                 .map_err(|error| Error::Core(error.into()))?;
@@ -5202,121 +5245,14 @@ const __vael_get_own = (() => {
 /// The carrier is the script's completion value. It is not stored on
 /// `globalThis`.
 fn promise_hooks_bootstrap_source() -> String {
-    let mut script = String::from(
-        r#"(() => {
-            const carrier = "#,
-    );
-    script.push_str(vaeljs_builtins::PROMISE_HOOKS_CARRIER_SOURCE);
-    script.push_str(
-        r#";
-            const core = globalThis.Deno && globalThis.Deno.core;
-            const setPromiseHooks = core && core.setPromiseHooks;
-            if (typeof setPromiseHooks !== "function" || typeof carrier.adopt !== "function") {
-                return carrier;
-            }
-            const freeze = Object.freeze;
-            const create = Object.create;
-            const WeakMapCtor = WeakMap;
-            const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
-            const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
-            const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-            const subs = [];
-            const states = new WeakMapCtor();
-            let stackTop = null;
-            const registry = {
-                __proto__: null,
-                __vaelHookInstalled: true,
-                register(capture, restore, _isActive, resolve) {
-                    if (typeof capture !== "function" || typeof restore !== "function") return;
-                    arrayPush(subs, { __proto__: null, capture, restore, resolve });
-                },
-                __resolve(promise) {
-                    if (subs.length === 0) return;
-                    let m = null;
-                    try {
-                        m = weakMapGet(states, promise);
-                    } catch {
-                        m = null;
-                    }
-                    if (!m) return;
-                    for (let i = 0; i < subs.length; i += 1) {
-                        const resolve = subs[i].resolve;
-                        if (typeof resolve !== "function") continue;
-                        try {
-                            resolve(m[i]);
-                        } catch {
-                            // A failing subscriber must not block the others.
-                        }
-                    }
-                },
-                __init(promise) {
-                    if (subs.length === 0) return;
-                    const m = create(null);
-                    for (let i = 0; i < subs.length; i += 1) {
-                        try {
-                            m[i] = subs[i].capture();
-                        } catch {
-                            m[i] = undefined;
-                        }
-                    }
-                    try {
-                        weakMapSet(states, promise, m);
-                    } catch {
-                        // Non-object promises cannot carry context; ignore.
-                    }
-                },
-                __before(promise) {
-                    if (subs.length === 0) {
-                        stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
-                        return;
-                    }
-                    let m = null;
-                    try {
-                        m = weakMapGet(states, promise);
-                    } catch {
-                        m = null;
-                    }
-                    if (!m) {
-                        stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
-                        return;
-                    }
-                    const prevs = create(null);
-                    for (let i = 0; i < subs.length; i += 1) {
-                        try {
-                            prevs[i] = subs[i].restore(m[i]);
-                        } catch {
-                            prevs[i] = undefined;
-                        }
-                    }
-                    stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
-                },
-                __after() {
-                    const node = stackTop;
-                    if (!node) return;
-                    stackTop = node.prev;
-                    const prevs = node.prevs;
-                    if (!prevs) return;
-                    for (let i = node.count - 1; i >= 0; i -= 1) {
-                        try {
-                            subs[i].restore(prevs[i]);
-                        } catch {
-                            // Isolate a failing hook from the others.
-                        }
-                    }
-                },
-            };
-            freeze(registry);
-            carrier.adopt(registry);
-            setPromiseHooks(
-                (promise) => registry.__init(promise),
-                (promise) => registry.__before(promise),
-                () => registry.__after(),
-                (promise) => registry.__resolve(promise),
-            );
-            return carrier;
-        })()"#,
-    );
-    script
+    // W6-1: the registry body now lives in `vaeljs-builtins` so the
+    // startup snapshot can bake the identical code (see
+    // `SNAPSHOT_EARLY_SCRIPT`); the composed script is unchanged.
+    format!(
+        "(() => {{\n            const carrier = {};\n{}\n        }})()",
+        vaeljs_builtins::PROMISE_HOOKS_CARRIER_SOURCE,
+        vaeljs_builtins::PROMISE_HOOKS_REGISTRY_SOURCE,
+    )
 }
 
 /// Puts the bootstrap carrier on `globalThis` for the immediately following

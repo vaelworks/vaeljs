@@ -1,81 +1,90 @@
-function installFs(host) {
+function installFs(host, cap) {
     "use strict";
 
     // Bootstrap before user code. Host functions are trusted intrinsics, never
-    // obtained by reflecting on a caller-supplied object.
-    const freeze = Object.freeze;
-    const create = Object.create;
-    const descriptor = Object.getOwnPropertyDescriptor;
-    const prototype = Object.getPrototypeOf;
-    const keys = Reflect.ownKeys;
-    const objectPrototype = Object.prototype;
-    const own = Object.hasOwn;
-    const defineProperty = Object.defineProperty;
-    const defineProperties = Object.defineProperties;
-    const setPrototype = Object.setPrototypeOf;
-    const apply = Reflect.apply;
-    const NativeError = Error;
-    const NativeTypeError = TypeError;
-    const NativeRangeError = RangeError;
-    const NativeDate = Date;
-    const NativeRegExp = RegExp;
-    const NativePromise = Promise;
-    const NativeSet = Set;
-    const NativeWeakSet = WeakSet;
-    const NativeMap = Map;
-    const NativeString = String;
-    const jsonParse = JSON.parse;
-    const minimum = Math.min;
-    const absolute = Math.abs;
-    const promiseThen = Function.prototype.call.bind(Promise.prototype.then);
-    const promiseResolve = Promise.resolve.bind(Promise);
-    const dateTime = Function.prototype.call.bind(Date.prototype.getTime);
-    const regexSource = Function.prototype.call.bind(descriptor(RegExp.prototype, "source").get);
-    const regexExec = Function.prototype.call.bind(RegExp.prototype.exec);
-    const arrayIsArray = Array.isArray;
-    const safeInteger = Number.isSafeInteger;
-    const finite = Number.isFinite;
-    const Uint8 = Uint8Array;
-    const typedArrayByteLength = descriptor(prototype(Uint8.prototype), "byteLength").get;
-    const arrayBufferIsView = ArrayBuffer.isView;
+    // obtained by reflecting on a caller-supplied object. When `cap` is
+    // supplied (the V8 lazy `vael:fs` construction), every capture below
+    // comes from the pre-guest-captured bag instead of live globals, so
+    // construction after guest code ran cannot observe poisoned
+    // intrinsics. Without `cap` (Lite, constructed pre-guest) the live
+    // captures run exactly as before.
+    const freeze = cap ? cap.freeze : Object.freeze;
+    const create = cap ? cap.create : Object.create;
+    const descriptor = cap ? cap.descriptor : Object.getOwnPropertyDescriptor;
+    const prototype = cap ? cap.prototype : Object.getPrototypeOf;
+    const keys = cap ? cap.keys : Reflect.ownKeys;
+    const objectPrototype = cap ? cap.objectPrototype : Object.prototype;
+    const own = cap ? cap.own : Object.hasOwn;
+    const defineProperty = cap ? cap.defineProperty : Object.defineProperty;
+    const defineProperties = cap ? cap.defineProperties : Object.defineProperties;
+    const setPrototype = cap ? cap.setPrototype : Object.setPrototypeOf;
+    const apply = cap ? cap.apply : Reflect.apply;
+    const NativeError = cap ? cap.NativeError : Error;
+    const NativeTypeError = cap ? cap.NativeTypeError : TypeError;
+    const NativeRangeError = cap ? cap.NativeRangeError : RangeError;
+    const NativeDate = cap ? cap.NativeDate : Date;
+    const NativeRegExp = cap ? cap.NativeRegExp : RegExp;
+    const NativePromise = cap ? cap.NativePromise : Promise;
+    const NativeSet = cap ? cap.NativeSet : Set;
+    const NativeWeakSet = cap ? cap.NativeWeakSet : WeakSet;
+    const NativeWeakMap = cap ? cap.NativeWeakMap : WeakMap;
+    const NativeMap = cap ? cap.NativeMap : Map;
+    const NativeString = cap ? cap.NativeString : String;
+    const jsonParse = cap ? cap.jsonParse : JSON.parse;
+    const minimum = cap ? cap.minimum : Math.min;
+    const absolute = cap ? cap.absolute : Math.abs;
+    const promiseThen = cap ? cap.promiseThen : Function.prototype.call.bind(Promise.prototype.then);
+    const promiseResolve = cap ? cap.promiseResolve : Promise.resolve.bind(Promise);
+    const dateTime = cap ? cap.dateTime : Function.prototype.call.bind(Date.prototype.getTime);
+    const regexSource = cap ? cap.regexSource : Function.prototype.call.bind(descriptor(RegExp.prototype, "source").get);
+    const regexExec = cap ? cap.regexExec : Function.prototype.call.bind(RegExp.prototype.exec);
+    const arrayIsArray = cap ? cap.arrayIsArray : Array.isArray;
+    const safeInteger = cap ? cap.safeInteger : Number.isSafeInteger;
+    const finite = cap ? cap.finite : Number.isFinite;
+    const Uint8 = cap ? cap.Uint8 : Uint8Array;
+    const typedArrayByteLength = cap ? cap.typedArrayByteLength : descriptor(prototype(Uint8.prototype), "byteLength").get;
+    const arrayBufferIsView = cap ? cap.arrayBufferIsView : ArrayBuffer.isView;
     function byteLength(view) { return apply(typedArrayByteLength, view, []); }
-    const nativeSubarray = Function.prototype.call.bind(Uint8Array.prototype.subarray);
-    const byteSet = Function.prototype.call.bind(Uint8Array.prototype.set);
-    const weakHas = Function.prototype.call.bind(WeakSet.prototype.has);
-    const weakAdd = Function.prototype.call.bind(WeakSet.prototype.add);
-    const weakDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
-    const weakGet = Function.prototype.call.bind(WeakMap.prototype.get);
-    const weakSet = Function.prototype.call.bind(WeakMap.prototype.set);
-    const setHas = Function.prototype.call.bind(Set.prototype.has);
-    const setAdd = Function.prototype.call.bind(Set.prototype.add);
-    const setClear = Function.prototype.call.bind(Set.prototype.clear);
-    const mapSet = Function.prototype.call.bind(Map.prototype.set);
-    const mapValues = Function.prototype.call.bind(Map.prototype.values);
-    const mapIteratorNext = Function.prototype.call.bind(prototype(new Map().values()).next);
-    const includes = Function.prototype.call.bind(Array.prototype.includes);
-    const push = Function.prototype.call.bind(Array.prototype.push);
-    const pop = Function.prototype.call.bind(Array.prototype.pop);
-    const sort = Function.prototype.call.bind(Array.prototype.sort);
-    const arraySome = Function.prototype.call.bind(Array.prototype.some);
-    const arrayMap = Function.prototype.call.bind(Array.prototype.map);
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const objectToString = Function.prototype.call.bind(Object.prototype.toString);
-    const numberValueOf = Function.prototype.call.bind(Number.prototype.valueOf);
-    const booleanValueOf = Function.prototype.call.bind(Boolean.prototype.valueOf);
-    const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-    const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
-    const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-    const lower = Function.prototype.call.bind(String.prototype.toLowerCase);
-    const startsWith = Function.prototype.call.bind(String.prototype.startsWith);
-    const endsWith = Function.prototype.call.bind(String.prototype.endsWith);
-    const generator = prototype(prototype((function* () {})()));
-    const generatorNext = Function.prototype.call.bind(generator.next);
-    const generatorThrow = Function.prototype.call.bind(generator.throw);
-    const generatorReturn = Function.prototype.call.bind(generator.return);
-    const iteratorSymbol = Symbol.iterator;
-    const asyncIteratorSymbol = Symbol.asyncIterator;
-    const NativeFinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined;
-    const decodeUri = decodeURIComponent;
+    const nativeSubarray = cap ? cap.nativeSubarray : Function.prototype.call.bind(Uint8Array.prototype.subarray);
+    const byteSet = cap ? cap.byteSet : Function.prototype.call.bind(Uint8Array.prototype.set);
+    const weakHas = cap ? cap.weakHas : Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakAdd = cap ? cap.weakAdd : Function.prototype.call.bind(WeakSet.prototype.add);
+    const weakDelete = cap ? cap.weakDelete : Function.prototype.call.bind(WeakSet.prototype.delete);
+    const weakGet = cap ? cap.weakGet : Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakSet = cap ? cap.weakSet : Function.prototype.call.bind(WeakMap.prototype.set);
+    const setHas = cap ? cap.setHas : Function.prototype.call.bind(Set.prototype.has);
+    const setAdd = cap ? cap.setAdd : Function.prototype.call.bind(Set.prototype.add);
+    const setClear = cap ? cap.setClear : Function.prototype.call.bind(Set.prototype.clear);
+    const mapSet = cap ? cap.mapSet : Function.prototype.call.bind(Map.prototype.set);
+    const mapValues = cap ? cap.mapValues : Function.prototype.call.bind(Map.prototype.values);
+    const mapIteratorNext = cap ? cap.mapIteratorNext : Function.prototype.call.bind(prototype(new Map().values()).next);
+    const includes = cap ? cap.arrayIncludes : Function.prototype.call.bind(Array.prototype.includes);
+    const push = cap ? cap.push : Function.prototype.call.bind(Array.prototype.push);
+    const pop = cap ? cap.pop : Function.prototype.call.bind(Array.prototype.pop);
+    const sort = cap ? cap.sort : Function.prototype.call.bind(Array.prototype.sort);
+    const arraySome = cap ? cap.arraySome : Function.prototype.call.bind(Array.prototype.some);
+    const arrayMap = cap ? cap.arrayMap : Function.prototype.call.bind(Array.prototype.map);
+    const arrayJoin = cap ? cap.arrayJoin : Function.prototype.call.bind(Array.prototype.join);
+    const objectToString = cap ? cap.objectToString : Function.prototype.call.bind(Object.prototype.toString);
+    const numberValueOf = cap ? cap.numberValueOf : Function.prototype.call.bind(Number.prototype.valueOf);
+    const booleanValueOf = cap ? cap.booleanValueOf : Function.prototype.call.bind(Boolean.prototype.valueOf);
+    const stringSlice = cap ? cap.stringSlice : Function.prototype.call.bind(String.prototype.slice);
+    const stringIncludes = cap ? cap.stringIncludes : Function.prototype.call.bind(String.prototype.includes);
+    const stringSplit = cap ? cap.stringSplit : Function.prototype.call.bind(String.prototype.split);
+    const charCodeAt = cap ? cap.charCodeAt : Function.prototype.call.bind(String.prototype.charCodeAt);
+    const lower = cap ? cap.lower : Function.prototype.call.bind(String.prototype.toLowerCase);
+    const startsWith = cap ? cap.startsWith : Function.prototype.call.bind(String.prototype.startsWith);
+    const endsWith = cap ? cap.endsWith : Function.prototype.call.bind(String.prototype.endsWith);
+    const generator = cap ? cap.generator : prototype(prototype((function* () {})()));
+    const generatorNext = cap ? cap.generatorNext : Function.prototype.call.bind(generator.next);
+    const generatorThrow = cap ? cap.generatorThrow : Function.prototype.call.bind(generator.throw);
+    const generatorReturn = cap ? cap.generatorReturn : Function.prototype.call.bind(generator.return);
+    const iteratorSymbol = cap ? cap.iteratorSymbol : Symbol.iterator;
+    const asyncIteratorSymbol = cap ? cap.asyncIteratorSymbol : Symbol.asyncIterator;
+    const NativeFinalizationRegistry = cap ? cap.NativeFinalizationRegistry : (typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined);
+    const finalizationRegistryRegister = cap ? cap.finalizationRegistryRegister : (NativeFinalizationRegistry ? Function.prototype.call.bind(NativeFinalizationRegistry.prototype.register) : undefined);
+    const decodeUri = cap ? cap.decodeUri : decodeURIComponent;
+    const objectKeys = cap ? cap.objectKeys : Object.keys;
     function record(value) { return setPrototype(value, null); }
     function list() { return record([]); }
     function regexTest(pattern, value) { return regexExec(pattern, value) !== null; }
@@ -84,32 +93,37 @@ function installFs(host) {
         if (method === "throw") return generatorThrow(iterator, value);
         return generatorNext(iterator, value);
     }
-    const regexGetters = [];
-    for (const [name, flag] of [
-        ["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"],
-        ["dotAll", "s"], ["unicode", "u"], ["unicodeSets", "v"], ["sticky", "y"],
-    ]) {
-        const d = descriptor(NativeRegExp.prototype, name);
-        if (d) regexGetters.push([d.get, flag]);
+    const regexGetters = cap ? cap.regexGetters : [];
+    if (!cap) {
+        const regexFlagList = [
+            ["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"],
+            ["dotAll", "s"], ["unicode", "u"], ["unicodeSets", "v"], ["sticky", "y"],
+        ];
+        for (let ri = 0; ri < regexFlagList.length; ri++) {
+            const flagPair = regexFlagList[ri];
+            const d = descriptor(NativeRegExp.prototype, flagPair[0]);
+            if (d) push(regexGetters, [d.get, flagPair[1]]);
+        }
     }
-    const notFound = new WeakSet();
-    const alreadyExists = new WeakSet();
-    const walkErrors = new WeakSet();
-    const files = new WeakMap();
+    const notFound = new NativeWeakSet();
+    const alreadyExists = new NativeWeakSet();
+    const walkErrors = new NativeWeakSet();
+    const files = new NativeWeakMap();
     const requiredHooks = [
         "isProxy", "urlParts", "signalState", "subscribe", "bytes",
         "streamReader", "encode", "decode", "sync", "async", "resourceSync",
         "resourceAsync", "registerResource",
     ];
-    for (const key of requiredHooks) {
-        if (typeof host[key] !== "function") throw new NativeTypeError("Invalid fs host hook");
+    for (let hi = 0; hi < requiredHooks.length; hi++) {
+        if (typeof host[requiredHooks[hi]] !== "function") throw new NativeTypeError("Invalid fs host hook");
     }
     if (typeof host.isWindows !== "boolean" || typeof host.ReadableStream !== "function" ||
         typeof host.WritableStream !== "function" || typeof host.disposeSymbol !== "symbol" || !host.path) {
         throw new NativeTypeError("Invalid fs host intrinsics");
     }
-    for (const key of ["resolve", "normalize", "stripTrailing", "basename", "join", "isAbsolute", "parse"]) {
-        if (typeof host.path[key] !== "function") throw new NativeTypeError("Invalid fs path intrinsic");
+    const pathHookNames = ["resolve", "normalize", "stripTrailing", "basename", "join", "isAbsolute", "parse"];
+    for (let pi = 0; pi < pathHookNames.length; pi++) {
+        if (typeof host.path[pathHookNames[pi]] !== "function") throw new NativeTypeError("Invalid fs path intrinsic");
     }
     const isProxy = host.isProxy;
     const isOrdinaryObject = host.isOrdinaryObject;
@@ -166,11 +180,13 @@ function installFs(host) {
             dataError(this, "SubdirectoryMoveError", "VAEL_FS_INVALID_ARGUMENT");
         }
     }
-    const codes = new Set([
+    const codes = new NativeSet();
+    const codeNames = [
         "ABORTED", "ALREADY_EXISTS", "BAD_RESOURCE", "DIRECTORY_NOT_EMPTY",
         "INVALID_ARGUMENT", "INVALID_PATH", "INVALID_UTF8", "IO", "IS_A_DIRECTORY",
         "NOT_A_DIRECTORY", "NOT_FOUND", "PERMISSION_DENIED", "TOO_LARGE", "UNSUPPORTED",
-    ].map(code => "VAEL_FS_" + code));
+    ];
+    for (let ci2 = 0; ci2 < codeNames.length; ci2++) setAdd(codes, "VAEL_FS_" + codeNames[ci2]);
     class WalkError extends NativeError {
         constructor(cause, root) {
             arity(arguments, 2);
@@ -294,8 +310,10 @@ function installFs(host) {
         }
         return new NativeRegExp(source, flags);
     }
-    const boolKeys = new Set(("append create createNew sync overwrite preserveTimestamps recursive read write truncate " +
-        "includeFiles includeDirs includeSymlinks followSymlinks canonicalize includeDirs extended globstar caseInsensitive cbreak").split(" "));
+    const boolKeys = new NativeSet();
+    const boolKeyList = stringSplit("append create createNew sync overwrite preserveTimestamps recursive read write truncate " +
+        "includeFiles includeDirs includeSymlinks followSymlinks canonicalize includeDirs extended globstar caseInsensitive cbreak", " ");
+    for (let bi = 0; bi < boolKeyList.length; bi++) setAdd(boolKeys, boolKeyList[bi]);
     function options(value, allowed) {
         const result = create(null);
         if (value === undefined) return result;
@@ -402,9 +420,13 @@ function installFs(host) {
         writeTextFile: ["append", "create", "createNew", "mode", "signal", "maxBytes"],
         writeFileAtomic: ["sync", "overwrite", "mode", "signal"],
     };
-    Object.setPrototypeOf(schemas, null);
-    const twoPaths = new Set(["cp", "copyFile", "move", "link", "ensureLink", "ensureSymlink", "symlink", "rename"]);
-    const writeOps = new Set(["writeFile", "writeTextFile", "writeFileAtomic"]);
+    setPrototype(schemas, null);
+    const twoPaths = new NativeSet();
+    const twoPathList = ["cp", "copyFile", "move", "link", "ensureLink", "ensureSymlink", "symlink", "rename"];
+    for (let ti = 0; ti < twoPathList.length; ti++) setAdd(twoPaths, twoPathList[ti]);
+    const writeOps = new NativeSet();
+    const writeOpList = ["writeFile", "writeTextFile", "writeFileAtomic"];
+    for (let wi = 0; wi < writeOpList.length; wi++) setAdd(writeOps, writeOpList[wi]);
     function anchorNativePath(raw) {
         if (!host.isWindows) {
             if (startsWith(raw, "/")) return raw;
@@ -759,11 +781,13 @@ function installFs(host) {
         }
     }
     const filePrototype = create(null);
-    for (const op of ["read", "write", "readAt", "seek", "stat", "sync", "syncData", "truncate", "utimes", "lock", "unlock"]) {
-        defineProperty(filePrototype, op, { value: async function (...args) {
+    const fileOps = ["read", "write", "readAt", "seek", "stat", "sync", "syncData", "truncate", "utimes", "lock", "unlock"];
+    for (let foi = 0; foi < fileOps.length; foi++) {
+        const op = fileOps[foi];
+        defineProperty(filePrototype, op, { __proto__: null, value: async function (...args) {
             return resource(this, op, args, false);
         } });
-        defineProperty(filePrototype, op + "Sync", { value: function (...args) {
+        defineProperty(filePrototype, op + "Sync", { __proto__: null, value: function (...args) {
             return resource(this, op, args, true);
         } });
     }
@@ -780,15 +804,16 @@ function installFs(host) {
         }
     }
     defineProperties(filePrototype, {
-        close: { value: close },
-        readAll: { value: function (...args) { arity(args, 0); return readAllAsync(this); } },
-        readAllSync: { value: function (...args) { arity(args, 0); return readAllSync(this); } },
-        isTerminal: { value: function (...args) { return resource(this, "isTerminal", args, true); } },
-        setRaw: { value: function (mode, opts) {
+        __proto__: null,
+        close: { __proto__: null, value: close },
+        readAll: { __proto__: null, value: function (...args) { arity(args, 0); return readAllAsync(this); } },
+        readAllSync: { __proto__: null, value: function (...args) { arity(args, 0); return readAllSync(this); } },
+        isTerminal: { __proto__: null, value: function (...args) { return resource(this, "isTerminal", args, true); } },
+        setRaw: { __proto__: null, value: function (mode, opts) {
             state(this); arity(arguments, 1, 2); boolean(mode); options(opts, ["cbreak"]);
             throw failure("UNSUPPORTED");
         } },
-        readable: { get: function () {
+        readable: { __proto__: null, get: function () {
             const s = state(this, "reading", true);
             if (!s.readable) {
                 s.reading = true;
@@ -813,7 +838,7 @@ function installFs(host) {
             }
             return s.readable;
         } },
-        writable: { get: function () {
+        writable: { __proto__: null, get: function () {
             const s = state(this, "writing", true);
             if (!s.writable) {
                 s.writing = true;
@@ -837,8 +862,8 @@ function installFs(host) {
             return s.writable;
         } },
     });
-    if (typeof dispose === "symbol") defineProperty(filePrototype, dispose, { value: close });
-    if (asyncDispose !== null) defineProperty(filePrototype, asyncDispose, { value: asyncDisposeFile });
+    if (typeof dispose === "symbol") defineProperty(filePrototype, dispose, { __proto__: null, value: close });
+    if (asyncDispose !== null) defineProperty(filePrototype, asyncDispose, { __proto__: null, value: asyncDisposeFile });
     freeze(filePrototype);
     function file(token, opts) {
         const receiver = create(filePrototype);
@@ -1025,8 +1050,8 @@ function installFs(host) {
                 includeSymlinks: opts.includeSymlinks !== false,
             }) }];
         } catch (error) {
-            const message = error && error.message ? String(error.message) : "";
-            if (message.includes("Unexpected operation") || message.includes("unknown operation")) {
+            const message = error && error.message ? NativeString(error.message) : "";
+            if (stringIncludes(message, "Unexpected operation") || stringIncludes(message, "unknown operation")) {
                 yield* legacyWalkEffects(root, record({ ...opts, maxDepth }), prune, budget, missing, initialMeta);
                 return;
             }
@@ -1111,7 +1136,7 @@ function installFs(host) {
         const display = hasParentSegment(raw) ? pathOps.stripTrailing(raw) : pathOps.normalize(raw);
         yield* walkEffects({ path: display, lookup, nativeLookup: true }, opts, undefined, undefined, false, meta);
     }
-    const compileGlob = createFsGlob(failure, host.encode, host.isWindows);
+    const compileGlob = createFsGlob(failure, host.encode, host.isWindows, cap);
     function* globStart(args) {
         arity(args, 1, 2);
         let pattern = path(args[0]);
@@ -1226,7 +1251,7 @@ function installFs(host) {
             return() { return enqueue("return"); },
             [asyncIteratorSymbol]() { return this; },
         });
-        if (walkFinalizers) walkFinalizers.register(iterator, held);
+        if (walkFinalizers && finalizationRegistryRegister) finalizationRegistryRegister(walkFinalizers, iterator, held);
         return iterator;
     }
     const walkFinalizers = NativeFinalizationRegistry ? new NativeFinalizationRegistry((token) => {
@@ -1235,18 +1260,26 @@ function installFs(host) {
         catch { /* abandoned cursor close is best-effort */ return; }
         token.open = false;
     }) : null;
-    const api = { AlreadyExistsError, NotFoundError, SubdirectoryMoveError, WalkError };
+    const api = create(null);
+    api.AlreadyExistsError = AlreadyExistsError;
+    api.NotFoundError = NotFoundError;
+    api.SubdirectoryMoveError = SubdirectoryMoveError;
+    api.WalkError = WalkError;
     const operations = [
         "chmod", "chown", "copyFile", "cp", "create", "emptyDir", "ensureDir", "ensureFile",
         "ensureLink", "ensureSymlink", "isDir", "isFile", "link", "lstat", "mkdir", "mkdtemp",
         "mktemp", "move", "open", "readFile", "readTextFile", "readlink", "realpath", "rename",
         "rm", "stat", "symlink", "truncate", "utimes", "writeFile", "writeFileAtomic", "writeTextFile",
     ];
-    for (const op of operations) {
+    for (let opi = 0; opi < operations.length; opi++) {
+        const op = operations[opi];
         api[op] = function (...args) { return invokeAsync(op, args); };
         api[op + "Sync"] = function (...args) { return invokeSync(op, args); };
     }
-    for (const [name, factory] of [["readdir", readdirEffects], ["walk", walkStart], ["expandGlob", globStart]]) {
+    const iteratorFactories = [["readdir", readdirEffects], ["walk", walkStart], ["expandGlob", globStart]];
+    for (let ifi = 0; ifi < iteratorFactories.length; ifi++) {
+        const name = iteratorFactories[ifi][0];
+        const factory = iteratorFactories[ifi][1];
         api[name] = function (...args) { return asyncIterator(factory(args)); };
         api[name + "Sync"] = function (...args) { return syncIterator(factory(args)); };
     }
@@ -1442,7 +1475,7 @@ function installFs(host) {
             else if (code === 0x0a) escape = "\\n";
             else if (code === 0x0c) escape = "\\f";
             else if (code === 0x0d) escape = "\\r";
-            else if (code < 0x20) escape = "\\u00" + jsonHex4(code).slice(2);
+            else if (code < 0x20) escape = "\\u00" + stringSlice(jsonHex4(code), 2);
             else if (code >= 0xD800 && code <= 0xDFFF) {
                 const next = i + 1 < value.length ? charCodeAt(value, i + 1) : 0;
                 // A valid pair is one supplementary character. Consume both
@@ -1593,21 +1626,34 @@ function installFs(host) {
     api.isNotFoundError = isNotFoundError;
     api.isAlreadyExistsError = isAlreadyExistsError;
     api.isPermissionDeniedError = isPermissionDeniedError;
-    for (const name of ["cwd", "uid", "gid", "umask"]) api[name] = function (...args) {
-        arity(args, 0, name === "umask" ? 1 : 0);
-        return callSync(name, name === "umask" && args[0] !== undefined ? { mask: integer(args[0], 0o777) } : {});
-    };
-    const ordered = {};
-    for (const name of Object.keys(api).sort()) defineProperty(ordered, name, {
-        value: api[name], enumerable: true, writable: false, configurable: false,
-    });
+    const cwdNames = ["cwd", "uid", "gid", "umask"];
+    for (let ci = 0; ci < cwdNames.length; ci++) {
+        const name = cwdNames[ci];
+        api[name] = function (...args) {
+            arity(args, 0, name === "umask" ? 1 : 0);
+            return callSync(name, name === "umask" && args[0] !== undefined ? { mask: integer(args[0], 0o777) } : {});
+        };
+    }
+    const ordered = create(null);
+    const orderedNames = sort(objectKeys(api));
+    for (let oi = 0; oi < orderedNames.length; oi++) {
+        const name = orderedNames[oi];
+        defineProperty(ordered, name, {
+            __proto__: null,
+            value: api[name], enumerable: true, writable: false, configurable: false,
+        });
+    }
     // Each private generator has its own prototype. Pin the protocol there so
     // yield* never consults a polluted shared GeneratorPrototype.
-    for (const factory of [directory, readdirEffects, walkEffects, walkStart, globStart, finish]) {
+    const generatorFactories = [directory, readdirEffects, walkEffects, walkStart, globStart, finish];
+    for (let gi = 0; gi < generatorFactories.length; gi++) {
+        const factory = generatorFactories[gi];
         defineProperties(factory.prototype, {
-            next: { value: generator.next }, throw: { value: generator.throw },
-            return: { value: generator.return },
-            [iteratorSymbol]: { value: function () { return this; } },
+            __proto__: null,
+            next: { __proto__: null, value: function (value) { return generatorNext(this, value); } },
+            throw: { __proto__: null, value: function (value) { return generatorThrow(this, value); } },
+            return: { __proto__: null, value: function (value) { return generatorReturn(this, value); } },
+            [iteratorSymbol]: { __proto__: null, value: function () { return this; } },
         });
         freeze(factory.prototype);
     }

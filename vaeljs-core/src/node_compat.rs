@@ -14190,11 +14190,72 @@ fn register_vael_node_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result
 /// against the real runtime exactly as on the source path.
 fn install_web_globals(js: &mut JsRuntime, use_snapshot: bool) -> Result<(), String> {
     if use_snapshot {
+        // W6-1: the installer already ran at snapshot build time
+        // against the prebuilt root (see `build.rs`), so the genuine
+        // Web globals are present in the restored context. Reuse them
+        // only when this runtime's root IS the prebuilt root the
+        // installer ran against (the factory binder's gate already
+        // fell back for blocked builtins / disallowed crypto /
+        // caller-supplied console, returning a different root):
+        // deliver the retained fs signal hooks and http-inspect
+        // helper to the genuine shim sinks, strictly pre-guest.
+        // Otherwise roll the prebuilt globals back from the retained
+        // descriptors and run the baked installer against the real
+        // root exactly as before.
         return js
             .execute_script(
                 "<vaeljs:web-globals-snapshot>",
                 deno_core::ModuleCodeString::from(format!(
-                    r#"(() => {{ const f = globalThis.__vaelSnapInstallWebGlobals; delete globalThis.__vaelSnapInstallWebGlobals; if (typeof f !== "function") throw new TypeError("snapshot web-globals installer missing"); f(globalThis.{NODE_BOOTSTRAP_GLOBAL}); }})()"#
+                    r#"(() => {{
+                        const state = globalThis.__vaelSnapWebGlobalsState;
+                        delete globalThis.__vaelSnapWebGlobalsState;
+                        const f = globalThis.__vaelSnapInstallWebGlobals;
+                        delete globalThis.__vaelSnapInstallWebGlobals;
+                        const root = globalThis.{NODE_BOOTSTRAP_GLOBAL};
+                        if (state && state.root === root && typeof state.fsState === "function") {{
+                            globalThis.__vaelFsSignalHooks(state.fsState, state.fsSubscribe);
+                            if (typeof state.inspect === "function") {{
+                                const sink = globalThis.__vaelHttpInspectSink;
+                                if (typeof sink === "function") sink(state.inspect);
+                            }}
+                            return;
+                        }}
+                        if (state) {{
+                            // Roll back ONLY the exact keys the warmup
+                            // installer defined, and only while they still
+                            // hold the warmup-installed value: a key the
+                            // runtime bootstrap already replaced (URL,
+                            // TextEncoder, TextDecoder, ...) keeps the
+                            // real runtime binding. Never touch `console`
+                            // or any `__vaelSnap*` global. The installer
+                            // run below then installs every global from
+                            // the real root exactly as on the source path.
+                            const __rollbackExcluded = (__k) => __k === "console"
+                                || __k === "URL" || __k === "TextEncoder" || __k === "TextDecoder"
+                                || (typeof __k === "string" && __k.startsWith("__vaelSnap"));
+                            const __stillWarmup = (__k) => {{
+                                const __inst = state.installed ? state.installed[__k] : undefined;
+                                if (!__inst) return true;
+                                const __cur = Object.getOwnPropertyDescriptor(globalThis, __k);
+                                return !!__cur && __cur.value === __inst.value
+                                    && __cur.get === __inst.get && __cur.set === __inst.set;
+                            }};
+                            const __added = state.addedKeys || state.names || [];
+                            for (let __i = 0; __i < __added.length; __i++) {{
+                                const __k = __added[__i];
+                                if (__rollbackExcluded(__k) || !__stillWarmup(__k)) continue;
+                                try {{ delete globalThis[__k]; }} catch {{}}
+                            }}
+                            const __beforeKeys = state.before ? Reflect.ownKeys(state.before) : [];
+                            for (let __i = 0; __i < __beforeKeys.length; __i++) {{
+                                const __k = __beforeKeys[__i];
+                                if (__rollbackExcluded(__k) || __k === "URLPattern" || !__stillWarmup(__k)) continue;
+                                try {{ Object.defineProperty(globalThis, __k, state.before[__k]); }} catch {{}}
+                            }}
+                        }}
+                        if (typeof f !== "function") throw new TypeError("snapshot web-globals installer missing");
+                        f(root);
+                    }})()"#
                 )),
             )
             .map(|_| ())

@@ -2175,9 +2175,124 @@
         v7: uuidV7,
     });
 
+    // Pre-guest capture bag for the lazy `vael:fs` facade (W6-1): every
+    // intrinsic the facade factory binds at construction is captured here,
+    // while globals are still pristine, and handed to the facade through
+    // the frozen bootstrap bag at first `vael:fs` use. The facade itself
+    // is no longer executed eagerly (it cost ~0.7 ms of every startup);
+    // `fsHost.setApi(fs)` runs inside its lazy builder before any facade
+    // function can run.
+    const fsIntrinsics = (() => {
+        const descriptor = Object.getOwnPropertyDescriptor;
+        const prototype = Object.getPrototypeOf;
+        const call = Function.prototype.call;
+        const bind = (method) => call.bind(method);
+        const Uint8 = Uint8Array;
+        const generator = prototype(prototype((function* () {})()));
+        const regexGetters = [];
+        const regexFlagList = [
+            ["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"],
+            ["dotAll", "s"], ["unicode", "u"], ["unicodeSets", "v"], ["sticky", "y"],
+        ];
+        for (let ri = 0; ri < regexFlagList.length; ri++) {
+            const flagPair = regexFlagList[ri];
+            const d = descriptor(RegExp.prototype, flagPair[0]);
+            if (d) regexGetters[regexGetters.length] = [d.get, flagPair[1]];
+        }
+        Object.freeze(regexGetters);
+        return Object.freeze({
+            freeze: Object.freeze,
+            create: Object.create,
+            descriptor,
+            prototype,
+            keys: Reflect.ownKeys,
+            objectPrototype: Object.prototype,
+            own: Object.hasOwn,
+            defineProperty: Object.defineProperty,
+            defineProperties: Object.defineProperties,
+            setPrototype: Object.setPrototypeOf,
+            apply: Reflect.apply,
+            NativeError: Error,
+            NativeTypeError: TypeError,
+            NativeRangeError: RangeError,
+            NativeDate: Date,
+            NativeRegExp: RegExp,
+            NativePromise: Promise,
+            NativeSet: Set,
+            NativeWeakSet: WeakSet,
+            NativeWeakMap: WeakMap,
+            NativeMap: Map,
+            NativeString: String,
+            jsonParse: JSON.parse,
+            minimum: Math.min,
+            absolute: Math.abs,
+            promiseThen: bind(Promise.prototype.then),
+            promiseResolve: Promise.resolve.bind(Promise),
+            dateTime: bind(Date.prototype.getTime),
+            regexSource: bind(descriptor(RegExp.prototype, "source").get),
+            regexExec: bind(RegExp.prototype.exec),
+            arrayIsArray: Array.isArray,
+            safeInteger: Number.isSafeInteger,
+            finite: Number.isFinite,
+            Uint8,
+            typedArrayByteLength: descriptor(prototype(Uint8.prototype), "byteLength").get,
+            arrayBufferIsView: ArrayBuffer.isView,
+            nativeSubarray: bind(Uint8Array.prototype.subarray),
+            byteSet: bind(Uint8Array.prototype.set),
+            weakHas: bind(WeakSet.prototype.has),
+            weakAdd: bind(WeakSet.prototype.add),
+            weakDelete: bind(WeakSet.prototype.delete),
+            weakGet: bind(WeakMap.prototype.get),
+            weakSet: bind(WeakMap.prototype.set),
+            setHas: bind(Set.prototype.has),
+            setAdd: bind(Set.prototype.add),
+            setClear: bind(Set.prototype.clear),
+            mapSet: bind(Map.prototype.set),
+            mapValues: bind(Map.prototype.values),
+            mapIteratorNext: bind(prototype(new Map().values()).next),
+            arrayIncludes: bind(Array.prototype.includes),
+            push: bind(Array.prototype.push),
+            pop: bind(Array.prototype.pop),
+            sort: bind(Array.prototype.sort),
+            arraySome: bind(Array.prototype.some),
+            arrayMap: bind(Array.prototype.map),
+            arrayJoin: bind(Array.prototype.join),
+            objectToString: bind(Object.prototype.toString),
+            numberValueOf: bind(Number.prototype.valueOf),
+            booleanValueOf: bind(Boolean.prototype.valueOf),
+            stringSlice: bind(String.prototype.slice),
+            stringIncludes: bind(String.prototype.includes),
+            stringSplit: bind(String.prototype.split),
+            charCodeAt: bind(String.prototype.charCodeAt),
+            lower: bind(String.prototype.toLowerCase),
+            startsWith: bind(String.prototype.startsWith),
+            endsWith: bind(String.prototype.endsWith),
+            generator,
+            generatorNext: bind(generator.next),
+            generatorThrow: bind(generator.throw),
+            generatorReturn: bind(generator.return),
+            iteratorSymbol: Symbol.iterator,
+            asyncIteratorSymbol: Symbol.asyncIterator,
+            NativeFinalizationRegistry: typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined,
+            finalizationRegistryRegister: typeof FinalizationRegistry === "function"
+                ? bind(FinalizationRegistry.prototype.register)
+                : undefined,
+            regexGetters,
+            decodeUri: decodeURIComponent,
+            objectKeys: Object.keys,
+            fnCall: call,
+            reduce: bind(Array.prototype.reduce),
+            indexOf: bind(String.prototype.indexOf),
+            uppercase: bind(String.prototype.toUpperCase),
+            fromCharCode: String.fromCharCode,
+            mapHas: bind(Map.prototype.has),
+            mapGet: bind(Map.prototype.get),
+            setForEach: bind(Set.prototype.forEach),
+            setSize: bind(descriptor(Set.prototype, "size").get),
+        });
+    })();
+
     const fsHost = __VAEL_FS_HOST__;
-    const fs = (__VAEL_FS_FACADE__)(fsHost);
-    fsHost.setApi(fs);
 
     // The ssh module provides async-first and synchronous command execution and SFTP. Host
     // trust is mandatory and fail-closed: exactly one of `hostKey` or
@@ -4127,7 +4242,7 @@
         // __VAEL_FETCH_REGISTRY_ENTRY__
         // __VAEL_FMT_REGISTRY_ENTRIES__
         // __VAEL_FREEBSD_REGISTRY_ENTRIES__
-        ["vael:fs", fs],
+        ["vael:fs", null],
         ["vael:fs/acl", null],
         // __VAEL_HTML_REGISTRY_ENTRY__
         // __VAEL_HTTP_REGISTRY_ENTRY__
@@ -5077,6 +5192,8 @@
         uint8Slice,
         stringToLowerCase: lowerCase,
         os,
+        fsHost,
+        fsIntrinsics,
         mapGet,
         mapSet,
         mapDelete,
@@ -5253,6 +5370,7 @@
     registerLazy("path", ["vael:path"]);
     registerLazy("test", ["vael:test"]);
     registerLazy("fs_acl", ["vael:fs/acl"]);
+    registerLazy("fs", ["vael:fs"]);
     if (typeof registerEnabledLazyGroups === "function") {
         registerEnabledLazyGroups(registerLazy);
     }

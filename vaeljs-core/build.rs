@@ -551,6 +551,31 @@ fn generate(target: &str) -> Result<(), String> {
     warmup_src.push_str(&snapshot_node_bootstrap(&manifest_dir)?);
     warmup_src.push_str(";\nglobalThis.__vaelSnapCjsBootstrap = ");
     warmup_src.push_str(&snapshot_cjs_bootstrap(&manifest_dir)?);
+    // W6-1: bake the early-bootstrap promise-hooks multiplexer and the
+    // `__vael_get_own` helper as define-only functions. They are
+    // invoked strictly post-snapshot (pre-guest) by the runtime's
+    // snapshot early script, so every capture still happens against
+    // the real runtime; baking only removes the per-startup parse.
+    // The multiplexer is deliberately NOT invoked here: calling it
+    // would register build-time hooks with `setPromiseHooks` (which
+    // appends) in the snapshot.
+    warmup_src.push_str(";\nglobalThis.__vaelSnapEarlyFn = (register) => { const carrier = ");
+    warmup_src.push_str(vaeljs_builtins::PROMISE_HOOKS_CARRIER_SOURCE);
+    warmup_src.push_str(";\n");
+    // The build-time preparation call below must not register hooks:
+    // `setPromiseHooks` appends, so a build-time registration would
+    // persist in the snapshot alongside the runtime one.
+    let registry_source = vaeljs_builtins::PROMISE_HOOKS_REGISTRY_SOURCE.replace(
+        "\n            setPromiseHooks(\n",
+        "\n            if (register) setPromiseHooks(\n",
+    );
+    if registry_source == vaeljs_builtins::PROMISE_HOOKS_REGISTRY_SOURCE {
+        return Err("promise-hooks registry setPromiseHooks call anchor not found".to_owned());
+    }
+    warmup_src.push_str(&registry_source);
+    warmup_src.push_str(
+        "};\nglobalThis.__vaelSnapGetOwnFn = (() => { const apply = Reflect.apply; const hasOwn = Object.prototype.hasOwnProperty; return (m, key) => m != null && apply(hasOwn, m, [key]) ? m[key] : undefined; })()",
+    );
     warmup_src.push_str(
         r#";
 try {
@@ -623,11 +648,13 @@ try {
         urlParse: (input, base) => {
             const h = __webHostRef.current;
             if (h && typeof h.urlParse === "function") return h.urlParse(input, base);
+            if (!__inWarmup) throw new Error("snapshot host binding unavailable");
             const p = __parsed(); p.href = String(input); return p;
         },
         urlUpdate: (href, component, value) => {
             const h = __webHostRef.current;
             if (h && typeof h.urlUpdate === "function") return h.urlUpdate(href, component, value);
+            if (!__inWarmup) throw new Error("snapshot host binding unavailable");
             const p = __parsed(); p.href = String(href); return p;
         },
         urlPatternSource: __delegate(__webHostRef, "urlPatternSource"),
@@ -818,6 +845,138 @@ try {
         } catch (__e) {}
         return __prebuiltRoot;
     };
+    // W6-1: invoke the node bootstrap wrapper once against inert stub
+    // ops so V8 compiles its inner functions into the snapshot instead
+    // of lazy-parsing them on every cold start (~1 ms). The result is
+    // discarded: the runtime call is authoritative and rebinds every
+    // delegate (real host, loadGroup, web ops, console) before guest
+    // code runs. The two baked globals the wrapper deletes on entry
+    // are restored afterwards so the runtime call observes the same
+    // snapshot state as the define-only path did.
+    try {
+        const __snapFactorySave = globalThis.__vaelSnapNodeFactory;
+        const __snapWebSave = globalThis.__vaelSnapWebPlatform;
+        globalThis.__vaelSnapNodeBootstrap(__stubPromiseHooks, {
+            blockedBuiltins: [], ffiEnabled: false,
+            fsPermissionFastPath: false, allowWebCrypto: true,
+        });
+        globalThis.__vaelSnapNodeFactory = __snapFactorySave;
+        globalThis.__vaelSnapWebPlatform = __snapWebSave;
+    } catch (__e) {}
+    // W6-1: invoke the web-globals installer once against the
+    // prebuilt root so its classes/globals are constructed in the
+    // snapshot instead of on every cold start (~0.5 ms). The values
+    // installed are the prebuilt root's own core-module objects (the
+    // same objects the runtime binder returns), so identity is
+    // preserved. The fs signal hooks and http-inspect helper the
+    // installer hands out during that invocation are retained in
+    // `__vaelSnapWebGlobalsState` for the runtime to deliver to the
+    // genuine shim sinks pre-guest; the runtime uses the prebuilt
+    // globals only when its root is the prebuilt root (the binder
+    // gate: no blocked builtins, crypto allowed, genuine console),
+    // and otherwise rolls them back from the retained descriptors
+    // and re-runs the installer against the real root.
+    try {
+        const __snapWebState = {
+            __proto__: null,
+            root: __prebuiltRoot,
+            fsState: null,
+            fsSubscribe: null,
+            inspect: null,
+            names: [],
+            addedKeys: [],
+            before: Object.create(null),
+            installed: Object.create(null),
+        };
+        // Capture the full pre-invocation descriptor map locally
+        // BEFORE installing the stub sinks below, but retain on the
+        // state ONLY the keys the installer actually defines
+        // (`addedKeys` plus descriptor-changed keys in `before`):
+        // rollback must never restore `console`, a `__vaelSnap*`
+        // global, a stub sink, or a warmup-stub value for a key the
+        // runtime bootstrap already replaced with the real binding
+        // (`URL`/`TextEncoder`/`TextDecoder`/`URLPattern`). The
+        // retained `installed` descriptors let the runtime rollback
+        // delete/restore only values still identical to the warmup
+        // installer output, leaving runtime replacements untouched.
+        const __snapBeforeAll = Object.create(null);
+        for (const __k of Reflect.ownKeys(globalThis)) {
+            __snapBeforeAll[__k] = Object.getOwnPropertyDescriptor(globalThis, __k);
+        }
+        globalThis.__vaelSnapWebGlobalsState = __snapWebState;
+        globalThis.__vaelFsSignalHooks = (__s, __u) => {
+            __snapWebState.fsState = __s;
+            __snapWebState.fsSubscribe = __u;
+        };
+        globalThis.__vaelHttpInspectSink = (__fn) => { __snapWebState.inspect = __fn; };
+        try {
+            globalThis.__vaelSnapInstallWebGlobals(__prebuiltRoot);
+        } finally {
+            const __excluded = (__k) => __k === "console"
+                || __k === "__vaelSnapWebGlobalsState"
+                || __k === "__vaelFsSignalHooks"
+                || __k === "__vaelHttpInspectSink"
+                || (typeof __k === "string" && __k.startsWith("__vaelSnap"));
+            const __descDiffers = (__a, __b) => !__a || !__b
+                || __a.value !== __b.value || __a.get !== __b.get || __a.set !== __b.set
+                || __a.writable !== __b.writable || __a.enumerable !== __b.enumerable
+                || __a.configurable !== __b.configurable;
+            const __afterKeys = Reflect.ownKeys(globalThis);
+            __snapWebState.addedKeys = __afterKeys.filter(
+                (__k) => !Object.prototype.hasOwnProperty.call(__snapBeforeAll, __k) && !__excluded(__k),
+            );
+            __snapWebState.names = __snapWebState.addedKeys;
+            for (let __i = 0; __i < __afterKeys.length; __i++) {
+                const __k = __afterKeys[__i];
+                if (__excluded(__k)) continue;
+                const __cur = Object.getOwnPropertyDescriptor(globalThis, __k);
+                const __isAdded = !Object.prototype.hasOwnProperty.call(__snapBeforeAll, __k);
+                const __isModified = !__isAdded && __descDiffers(__snapBeforeAll[__k], __cur);
+                if (!__isAdded && !__isModified) continue;
+                __snapWebState.installed[__k] = __cur;
+                if (__isModified && __k !== "URL" && __k !== "TextEncoder"
+                    && __k !== "TextDecoder" && __k !== "URLPattern") {
+                    __snapWebState.before[__k] = __snapBeforeAll[__k];
+                }
+            }
+        }
+        delete globalThis.__vaelFsSignalHooks;
+        delete globalThis.__vaelHttpInspectSink;
+    } catch (__e) {}
+    // W6-1: invoke the builtins shim once against stub ops so V8
+    // compiles its inner functions into the snapshot instead of
+    // lazy-parsing them on every cold start. The non-configurable
+    // `Vael` definition is guarded (the runtime shim invocation is
+    // authoritative and installs it against real ops/policy), the
+    // native-entries globals are stubbed empty for the registry
+    // spread, and every global effect is rolled back afterwards.
+    try {
+        const __beforeDescs2 = Object.create(null);
+        for (const __k of Reflect.ownKeys(globalThis)) {
+            __beforeDescs2[__k] = Object.getOwnPropertyDescriptor(globalThis, __k);
+        }
+        globalThis.__vaelNativeBuiltins = [];
+        globalThis.__vaelNativeStrings = [];
+        const __realDefine = Object.defineProperty;
+        Object.defineProperty = function (target, key, desc) {
+            if (target === globalThis && key === "Vael") return target;
+            return __realDefine(target, key, desc);
+        };
+        try {
+            globalThis.__vaelSnapBuiltinsFn();
+        } catch (__e) {}
+        Object.defineProperty = __realDefine;
+        for (const __k of Reflect.ownKeys(globalThis)) {
+            if (!Object.prototype.hasOwnProperty.call(__beforeDescs2, __k)) {
+                try { delete globalThis[__k]; } catch (__e) {}
+            }
+        }
+        for (const __k of Reflect.ownKeys(__beforeDescs2)) {
+            try { Object.defineProperty(globalThis, __k, __beforeDescs2[__k]); } catch (__e) {}
+        }
+        delete globalThis.__vaelNativeBuiltins;
+        delete globalThis.__vaelNativeStrings;
+    } catch (__e) {}
     // Phase-A warmup is finished: delegating stubs must fail closed
     // from here on instead of returning the truthy stub object.
     __inWarmup = false;

@@ -422,7 +422,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         typedArrayToStringTag, typedArrayBufferGet, typedArrayByteOffsetGet,
         typedArrayByteLengthGet, typedArrayToStringTagGet, uint8Set, makeDate,
         dateGetTime, bootObjectGetPrototypeOf, bootStringCharCodeAt, bootPromisePrototypeConstructorDesc, bootPromiseSpeciesDesc, bootSymbolSpecies, bootReflectOwnKeys, bootObjectKeys, bootObjectHasOwn, uint8Slice, stringToLowerCase,
-        os, mapGet, mapSet, mapDelete,
+        os, fsHost, fsIntrinsics, mapGet, mapSet, mapDelete,
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
         weakSetAdd, weakSetHas, weakSetDelete, arrayIsArray, intrinsics,
         promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
@@ -446,8 +446,8 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         markExpandLimitError, isExpandLimitError, numberIsSafeInteger,
     }} = v;
     const makeBag = (src) => {{
-        const out = Object.create(null);
-        const keys = Object.keys(src);
+        const out = objectCreate(null);
+        const keys = objectKeysFn(src);
         for (let i = 0; i < keys.length; i += 1) {{
             const k = keys[i];
             out[k] = src[k];
@@ -486,6 +486,15 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         "fs_acl" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:fs/acl\": (\n{FS_ACL_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        // W6-1: `vael:fs` built lazily on first use. The facade factory
+        // receives the pre-guest-captured `fsIntrinsics` bag (built in
+        // the shim before any guest code) plus the trusted `fsHost`, so
+        // lazy construction reads zero live globals; `setApi` runs here,
+        // before any facade function can execute.
+        "fs" => Some(cached_lazy_vael!(format!(
+            "const fs = (\n{}\n)(fsHost, fsIntrinsics);\nfsHost.setApi(fs);\nreturn makeBag({{ __proto__: null, \"vael:fs\": fs }});",
+            vaeljs_builtins::fs::FACADE_JS
         ))),
         #[cfg(feature = "vael-archive")]
         "archive" => Some(cached_lazy_vael!(format!(

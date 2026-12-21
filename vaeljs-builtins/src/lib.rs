@@ -58,6 +58,16 @@
 /// and the native promise-hook callback, before guest code runs.
 pub const PROMISE_HOOKS_CARRIER_SOURCE: &str = include_str!("promise_hooks_carrier.js");
 
+/// Promise-hook multiplexer registry body shared by both engines (W6-1,
+/// extracted from the V8 early bootstrap so the startup snapshot can bake
+/// it). Evaluated in a scope where `carrier` (from
+/// [`PROMISE_HOOKS_CARRIER_SOURCE`]) is bound; adopts the frozen registry
+/// into the carrier, registers it with `Deno.core.setPromiseHooks` when
+/// available, and returns the carrier. All intrinsics are captured at
+/// evaluation time, which happens strictly before guest code on every
+/// path.
+pub const PROMISE_HOOKS_REGISTRY_SOURCE: &str = include_str!("promise_hooks_registry.js");
+
 /// The backend that implements a shared module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {

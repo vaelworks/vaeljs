@@ -18,36 +18,39 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
-function createFsGlob(failure, encode, windows) {
+function createFsGlob(failure, encode, windows, cap) {
     "use strict";
-    const call = Function.prototype.call;
-    const bind = method => call.bind(method);
-    const push = bind(Array.prototype.push);
-    const map = bind(Array.prototype.map);
-    const some = bind(Array.prototype.some);
-    const reduce = bind(Array.prototype.reduce);
-    const join = bind(Array.prototype.join);
-    const includes = bind(String.prototype.includes);
-    const slice = bind(String.prototype.slice);
-    const indexOf = bind(String.prototype.indexOf);
-    const startsWith = bind(String.prototype.startsWith);
-    const charCodeAt = bind(String.prototype.charCodeAt);
-    const typedByteLength = bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get);
-    const uppercase = bind(String.prototype.toUpperCase);
-    const fromCharCode = String.fromCharCode;
-    const regexExec = bind(RegExp.prototype.exec);
-    const hasOwn = Object.hasOwn;
-    const setPrototype = Object.setPrototypeOf;
+    // With `cap` (V8 lazy construction) every capture comes from the
+    // pre-guest bag passed through `installFs`; without it (Lite) the
+    // live captures below run exactly as before.
+    const call = cap ? cap.fnCall : Function.prototype.call;
+    const bind = cap ? null : method => call.bind(method);
+    const push = cap ? cap.push : bind(Array.prototype.push);
+    const map = cap ? cap.arrayMap : bind(Array.prototype.map);
+    const some = cap ? cap.arraySome : bind(Array.prototype.some);
+    const reduce = cap ? cap.reduce : bind(Array.prototype.reduce);
+    const join = cap ? cap.arrayJoin : bind(Array.prototype.join);
+    const includes = cap ? cap.stringIncludes : bind(String.prototype.includes);
+    const slice = cap ? cap.stringSlice : bind(String.prototype.slice);
+    const indexOf = cap ? cap.indexOf : bind(String.prototype.indexOf);
+    const startsWith = cap ? cap.startsWith : bind(String.prototype.startsWith);
+    const charCodeAt = cap ? cap.charCodeAt : bind(String.prototype.charCodeAt);
+    const typedByteLength = cap ? value => cap.apply(cap.typedArrayByteLength, value, []) : bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get);
+    const uppercase = cap ? cap.uppercase : bind(String.prototype.toUpperCase);
+    const fromCharCode = cap ? cap.fromCharCode : String.fromCharCode;
+    const regexExec = cap ? cap.regexExec : bind(RegExp.prototype.exec);
+    const hasOwn = cap ? cap.own : Object.hasOwn;
+    const setPrototype = cap ? cap.setPrototype : Object.setPrototypeOf;
     function list() { return setPrototype([], null); }
-    const NativeMap = Map;
-    const NativeSet = Set;
-    const mapHas = bind(Map.prototype.has);
-    const mapGet = bind(Map.prototype.get);
-    const mapSet = bind(Map.prototype.set);
-    const setHas = bind(Set.prototype.has);
-    const setAdd = bind(Set.prototype.add);
-    const setForEach = bind(Set.prototype.forEach);
-    const setSize = bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
+    const NativeMap = cap ? cap.NativeMap : Map;
+    const NativeSet = cap ? cap.NativeSet : Set;
+    const mapHas = cap ? cap.mapHas : bind(Map.prototype.has);
+    const mapGet = cap ? cap.mapGet : bind(Map.prototype.get);
+    const mapSet = cap ? cap.mapSet : bind(Map.prototype.set);
+    const setHas = cap ? cap.setHas : bind(Set.prototype.has);
+    const setAdd = cap ? cap.setAdd : bind(Set.prototype.add);
+    const setForEach = cap ? cap.setForEach : bind(Set.prototype.forEach);
+    const setSize = cap ? cap.setSize : bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
     function singleton(value) { const set = new NativeSet(); setAdd(set, value); return set; }
     function values(set) { const result = list(); setForEach(set, value => push(result, value)); return result; }
     function parts(path) {
