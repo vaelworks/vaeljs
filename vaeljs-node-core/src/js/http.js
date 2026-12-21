@@ -1572,7 +1572,7 @@
             }
         })();
         function httpTryDirectDeliver(msg, chunk) {
-            if (httpKReadableState === null) return false;
+            if (typeof httpKReadableState !== "symbol") return false;
             const rs = msg[httpKReadableState];
             if (!rs || rs.destroyed || rs.objectMode || rs.consume !== null) return false;
             if (rs.flowing !== true || rs.bufferLength !== 0 || rs.buffer.length - rs.bufferHead !== 0) return false;

@@ -1,4 +1,4 @@
-(function (capabilityToken) {
+function __vaelSnapCjsBootstrap(capabilityToken) {
   const root = globalThis.__vaelNativeNodeModules;
   const processMod = root["node:process"];
   const ops = Deno.core.ops;
@@ -82,4 +82,4 @@
   }, getBuiltin);
   runtime.getBuiltinModule = getBuiltin;
   return runtime;
-})
+}

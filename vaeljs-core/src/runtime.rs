@@ -6306,6 +6306,41 @@ if ({node_compat}) {{
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
+    fn local_cjs_warmup_spoofing_still_rejected() {
+        use super::{Runtime, RuntimeOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { createRequire } from "node:module";
+            function denied(label, action) {
+                try { action(); } catch (err) {
+                    if (err.code === "ERR_UNSUPPORTED") return;
+                    throw new Error(`${label}: expected ERR_UNSUPPORTED, got ${err.code}: ${err.message}`);
+                }
+                throw new Error(`${label}: createRequire succeeded`);
+            }
+            // Legitimate local-cjs-root caller works.
+            const load = createRequire(import.meta.url);
+            if (typeof load("node:path").join !== "function") throw new Error("legitimate caller rejected");
+            denied("eval", () =>
+                eval(`createRequire(${JSON.stringify(import.meta.url)})`));
+            denied("new Function", () =>
+                new Function("createRequire", "url", "return createRequire(url);")(createRequire, import.meta.url));
+            denied("sourceURL warmup", () =>
+                eval(`//# sourceURL=warmup\ncreateRequire(${JSON.stringify(import.meta.url)})`));
+        "#,
+        )
+        .unwrap();
+        Runtime::with_options(RuntimeOptions::allow_all().with_local_cjs_root(dir.path()))
+            .unwrap()
+            .run_file(&main)
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
     fn bare_blocked_builtin_name_blocks_all_layers() {
         // NMOD-22: `with_blocked_builtins(vec!["fs"])` (bare name) must
         // agree across ESM import, CJS require, getBuiltinModule, and

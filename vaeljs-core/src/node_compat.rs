@@ -13694,10 +13694,10 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
 /// Shared with `build.rs` snapshot baking: both paths generate the
 /// wrapper from this one template so the snapshot-baked variant can
 /// never drift from the source-evaluated one. Tokens:
-/// `__CONFIG_PARAM__`, `__POLICY_LINES__`, `__SNAP_PRELUDE__`,
+/// `__CONFIG_PARAM__`, `__POLICY_SOURCE__`,
 /// `__WEB_FETCH_AVAILABLE__`, `__QUIC_ENABLED__`, `__CHAR_SIGNED__`,
 /// `__NAVIGATOR_USER_AGENT__`, `__CJS_HOOK__`, `__WEB_PLATFORM__`,
-/// `__FACTORY__`.
+/// `__WEB_PLATFORM_SNAP__`, `__FACTORY__`.
 const NODE_BOOTSTRAP_TEMPLATE: &str = include_str!("node_compat_bootstrap.js");
 
 fn build_v8_node_bootstrap(allow_web_crypto: bool, use_snapshot: bool) -> &'static str {
@@ -13713,10 +13713,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool, use_snapshot: bool) -> &'stat
     };
     cell.get_or_init(|| {
         let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
-        let snap_prelude = if use_snapshot {
-            "const __vaelSnapFactory = globalThis.__vaelSnapNodeFactory;\n    const __vaelSnapWebPlatformFn = globalThis.__vaelSnapWebPlatform;\n    delete globalThis.__vaelSnapNodeFactory;\n    delete globalThis.__vaelSnapWebPlatform;"
+        let policy_source = if use_snapshot {
+            "__config"
         } else {
-            ""
+            "({ blockedBuiltins: globalThis.__vaelBlockedBuiltins, ffiEnabled: globalThis.__vaelFfiEnabled, fsPermissionFastPath: globalThis.__vaelFsPermissionFastPath })"
         };
         let factory = if use_snapshot {
             "__vaelSnapFactory"
@@ -13744,13 +13744,12 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool, use_snapshot: bool) -> &'stat
         };
         let navigator_user_agent = concat!("VaelJS/", env!("CARGO_PKG_VERSION"));
         Box::leak(
-            NODE_BOOTSTRAP_TEMPLATE
-                .replace("__CONFIG_PARAM__", "")
-                .replace(
-                    "__POLICY_LINES__",
-                    "const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];\n    const ffiEnabled = globalThis.__vaelFfiEnabled === true;\n    const __vaelFsPermissionFastPath = globalThis.__vaelFsPermissionFastPath === true;\n    delete globalThis.__vaelBlockedBuiltins;\n    delete globalThis.__vaelFfiEnabled;\n    delete globalThis.__vaelFsPermissionFastPath;",
-                )
-                .replace("__SNAP_PRELUDE__", snap_prelude)
+            format!(
+                "globalThis.__vaelNodeBootstrapFactory = {}",
+                NODE_BOOTSTRAP_TEMPLATE
+                    .replace("__CONFIG_PARAM__", "")
+                    .replace("__POLICY_SOURCE__", policy_source)
+            )
                 .replace(
                     "__WEB_FETCH_AVAILABLE__",
                     &web_fetch_available.to_string(),
@@ -13762,6 +13761,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool, use_snapshot: bool) -> &'stat
                     &format!("{navigator_user_agent:?}"),
                 )
                 .replace("__CJS_HOOK__", "")
+                .replace("__WEB_PLATFORM_SNAP__", web_platform)
                 .replace("__WEB_PLATFORM__", web_platform)
                 .replace("__FACTORY__", factory)
                 .into_boxed_str(),
@@ -13981,6 +13981,16 @@ pub(crate) fn install(
                 build_v8_node_bootstrap(allow_web_crypto, false),
             )
             .map_err(|err| err.to_string())?;
+        // `build_v8_node_bootstrap` parks the factory on a global so
+        // its completion value is the function; remove it before any
+        // guest code can observe it (the Rust handle above retains it).
+        js.execute_script(
+            "<vaeljs:node-factory-cleanup>",
+            deno_core::ModuleCodeString::from_static(
+                "delete globalThis.__vaelNodeBootstrapFactory;",
+            ),
+        )
+        .map_err(|err| err.to_string())?;
         (factory_val, None)
     };
     let modules_val = {

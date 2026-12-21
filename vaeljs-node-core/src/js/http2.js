@@ -15,13 +15,6 @@
         const H2_MAX_PACKED_SETTINGS_BYTES = 4096;
         const H2_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
         const H2_HEADER_VALUE_INVALID_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
-        const H2_FORBIDDEN_HEADERS = new makeSet([
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "transfer-encoding",
-            "upgrade",
-        ]);
         const H2_SENSITIVE_HEADERS = Symbol("sensitiveHeaders");
         const ZERO_PING_PAYLOAD = new Uint8Array(8);
         // Shared immutable empty list for stream/header state defaults:

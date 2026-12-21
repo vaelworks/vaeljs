@@ -396,33 +396,24 @@ fn snapshot_node_bootstrap(manifest_dir: &Path) -> Result<String, String> {
     let user_agent = format!("{:?}", format!("VaelJS/{}", env!("CARGO_PKG_VERSION")));
     let out = template
         .replace("__CONFIG_PARAM__", ", __config")
-        .replace(
-            "__POLICY_LINES__",
-            "const blockedBuiltins = __config.blockedBuiltins || [];\n    const ffiEnabled = __config.ffiEnabled === true;\n    const __vaelFsPermissionFastPath = __config.fsPermissionFastPath === true;",
-        )
-        .replace(
-            "__SNAP_PRELUDE__",
-            "const __vaelSnapFactory = globalThis.__vaelSnapNodeFactory;\n    const __vaelSnapWebPlatformFn = globalThis.__vaelSnapWebPlatform;\n    delete globalThis.__vaelSnapNodeFactory;\n    delete globalThis.__vaelSnapWebPlatform;",
-        )
-        .replace(
-            "__WEB_FETCH_AVAILABLE__",
-            &web_fetch_available.to_string(),
-        )
+        .replace("__POLICY_SOURCE__", "__config")
+        .replace("__WEB_FETCH_AVAILABLE__", &web_fetch_available.to_string())
         .replace("__QUIC_ENABLED__", &quic_enabled.to_string())
         .replace("__CHAR_SIGNED__", &char_signed.to_string())
         .replace("__NAVIGATOR_USER_AGENT__", &user_agent)
         .replace("__CJS_HOOK__", "")
+        .replace("__WEB_PLATFORM_SNAP__", &web_platform)
         .replace("__WEB_PLATFORM__", &web_platform)
         .replace("__FACTORY__", "__vaelSnapFactory");
     for token in [
         "__CONFIG_PARAM__",
-        "__POLICY_LINES__",
-        "__SNAP_PRELUDE__",
+        "__POLICY_SOURCE__",
         "__WEB_FETCH_AVAILABLE__",
         "__QUIC_ENABLED__",
         "__CHAR_SIGNED__",
         "__NAVIGATOR_USER_AGENT__",
         "__CJS_HOOK__",
+        "__WEB_PLATFORM_SNAP__",
         "__WEB_PLATFORM__",
         "__FACTORY__",
     ] {
@@ -430,7 +421,7 @@ fn snapshot_node_bootstrap(manifest_dir: &Path) -> Result<String, String> {
             return Err(format!("snapshot node bootstrap still contains {token}"));
         }
     }
-    if !out.starts_with("((promiseHooks, __config) => {") {
+    if !out.starts_with("function __vaelNodeBootstrap(promiseHooks, __config) {") {
         return Err("snapshot node bootstrap signature drifted".to_owned());
     }
     Ok(out)

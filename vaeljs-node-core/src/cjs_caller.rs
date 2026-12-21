@@ -31,7 +31,11 @@ pub fn public_caller(name: Option<String>) -> String {
 /// bundles; `strip_debug: false` keeps those names on frames), and
 /// `node:` builtin wrappers. Eval, `<input>`, and empty names are not
 /// internal: skipping them would treat the caller of `eval` /
-/// `new Function` as the owner.
+/// `new Function` as the owner. `warmup` is deliberately not internal
+/// here: this text-stack classification is shared with QuickJS, where
+/// a guest-supplied `warmup` frame must never be skipped. The V8-only
+/// walk handles snapshot-baked `warmup` frames separately, after its
+/// native `is_eval` rejection.
 #[must_use]
 pub fn is_internal_frame(name: &str) -> bool {
     let name = name.trim();
@@ -222,6 +226,17 @@ mod tests {
             Some("file:///tmp/project/main.mjs")
         );
         assert!(is_internal_frame("<vaeljs:npm-cjs>"));
+        // Shared/QuickJS text classification must never skip `warmup`:
+        // a guest could forge that name in a stack string. V8 handles
+        // snapshot-baked `warmup` frames in its native-frame walk only.
+        assert!(!is_internal_frame("warmup"));
+        assert!(!is_internal_caller_frame("warmup"));
+        let warmup = "\
+    at gateOrThrow (warmup:44730:19)\n\
+    at createRequireForParent (warmup:44761:22)\n\
+    at createRequire (<vaeljs:npm-cjs-create-require>:9:20)\n\
+    at <anonymous> (file:///tmp/main.mjs:3:26)\n";
+        assert_eq!(first_external_caller(warmup).as_deref(), Some("warmup"));
         assert!(!is_internal_caller_frame(
             "npm://registry.npmjs.org/pkg-a/1.0.0/0/index.mjs"
         ));

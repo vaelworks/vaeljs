@@ -1,7 +1,16 @@
-((promiseHooks__CONFIG_PARAM__) => {
+function __vaelNodeBootstrap(promiseHooks__CONFIG_PARAM__) {
     const ops = Deno.core.ops;
-    __SNAP_PRELUDE__
-    __POLICY_LINES__
+    const __vaelSnapFactory = globalThis.__vaelSnapNodeFactory;
+    const __vaelSnapWebPlatformFn = globalThis.__vaelSnapWebPlatform;
+    delete globalThis.__vaelSnapNodeFactory;
+    delete globalThis.__vaelSnapWebPlatform;
+    const __vaelPolicySource = __POLICY_SOURCE__;
+    const blockedBuiltins = __vaelPolicySource.blockedBuiltins || [];
+    const ffiEnabled = __vaelPolicySource.ffiEnabled === true;
+    const __vaelFsPermissionFastPath = __vaelPolicySource.fsPermissionFastPath === true;
+    delete globalThis.__vaelBlockedBuiltins;
+    delete globalThis.__vaelFfiEnabled;
+    delete globalThis.__vaelFsPermissionFastPath;
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
@@ -95,8 +104,7 @@
     const __vaelTaByteLength = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(taProto, "byteLength").get);
     const __vaelDvByteOffset = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get);
     const __vaelDvByteLength = fnCallBind(Function.prototype.call, Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get);
-    const weakMapGet = fnCallBind(Function.prototype.call, WeakMap.prototype.get);
-    const weakMapSet = fnCallBind(Function.prototype.call, WeakMap.prototype.set);
+
     // R3-M1: boot-captured Map/Set/Number primordials. Timer, watcher,
     // and child-ref tracking must NEVER invoke live `.get`/`.set`/
     // `.delete`/`.add`/Number.isInteger on user-mutable prototypes.
@@ -105,8 +113,6 @@
     const mapDelete = fnCallBind(Function.prototype.call, Map.prototype.delete);
     const setAdd = fnCallBind(Function.prototype.call, Set.prototype.add);
     const setDelete = fnCallBind(Function.prototype.call, Set.prototype.delete);
-    const setHas = fnCallBind(Function.prototype.call, Set.prototype.has);
-    const setClear = fnCallBind(Function.prototype.call, Set.prototype.clear);
     // R3-M2: boot-captured constructors + `Set.prototype.forEach` so
     // child-ref tracking and `childExecFileAsync` never invoke live
     // `Set`/`Number`/`Uint8Array` bindings or iterate a live Set.
@@ -341,18 +347,16 @@
             compactImmediateQueue();
             scheduleImmediateDrain();
         } catch (err) {
-            if (entry !== null) {
-                entry.cancelled = true;
-                if (counted) {
-                    activeImmediateCount--;
-                    refedImmediateCount--;
-                }
-                mapDelete(activeTimers, id);
+            // `entry` is assigned before any throwing call in the try
+            // block, so it is always non-null here.
+            entry.cancelled = true;
+            if (counted) {
+                activeImmediateCount--;
+                refedImmediateCount--;
             }
+            mapDelete(activeTimers, id);
             ops.op_node_timer_cancel(id);
-            if (entry !== null) {
-                try { compactImmediateQueue(); } catch {}
-            }
+            try { compactImmediateQueue(); } catch {}
             throw err;
         }
         return id;
@@ -1297,7 +1301,13 @@
         arrayPush: Array.prototype.push,
         stringSlice: String.prototype.slice,
     });
-    const root = (__FACTORY__)(host, ops.op_node_load_lazy_group, __WEB_PLATFORM__);
+    // Snapshot-baked binders were captured above (and their globals
+    // deleted); on the source path they are absent and the substituted
+    // factory/platform expressions below provide the real ones. Both
+    // platform branches resolve to the per-path binder expression
+    // (snapshot binder call when baked, source call otherwise).
+    const __vaelWebPlatform = typeof __vaelSnapWebPlatformFn === "function" ? __WEB_PLATFORM_SNAP__ : __WEB_PLATFORM__;
+    const root = (typeof __vaelSnapFactory === "function" ? __vaelSnapFactory : (__FACTORY__))(host, ops.op_node_load_lazy_group, __vaelWebPlatform);
     const eventsMod = root["node:events"];
     const eventEmitterCtor = eventsMod.EventEmitter;
     const wtEnv = Object.freeze({
@@ -1324,4 +1334,4 @@
         writable: false,
     });
     return root;
-})
+}

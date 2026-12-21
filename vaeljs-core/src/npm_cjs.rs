@@ -1236,6 +1236,15 @@ fn caller_url_from_stack(scope: &mut v8::PinScope<'_, '_>) -> Option<String> {
         if vaeljs_node_core::cjs_caller::is_internal_frame(&name) && !frame.is_eval() {
             continue;
         }
+        // V8-only: deno_core stamps snapshot-baked bootstrap frames
+        // (including the CJS runtime factory) with script name `warmup`.
+        // Safe here because the `is_eval` rejection above already ran and
+        // `get_script_name()` ignores `//# sourceURL=...` and `node:vm`
+        // prefixes scripts with `vael-vm:` (untrusted above), so only
+        // snapshot-baked frames reach this with `!is_eval`.
+        if !frame.is_eval() && name == "warmup" {
+            continue;
+        }
         return Some(name);
     }
     None
@@ -1520,7 +1529,7 @@ pub(crate) fn install_runtime(js: &mut JsRuntime, use_snapshot: bool) -> Result<
 
 fn runtime_bootstrap_script(token: &str) -> String {
     let token_literal = vaeljs_module_policy::js_string_literal(token);
-    format!("{}({token_literal})", runtime_bootstrap_source())
+    format!("({})({token_literal})", runtime_bootstrap_source())
 }
 
 #[cfg(feature = "npm")]
