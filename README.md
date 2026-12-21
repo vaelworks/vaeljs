@@ -133,6 +133,7 @@ Streams, timers, `performance`, `structuredClone`, `navigator`, extended
 WebCrypto, and more; `--node-globals`-only `global`/`process`/`Buffer`/
 `setImmediate`/`clearImmediate`) and the remaining `vjs` vs `vjs-lite`
 differences are in [`docs/wintertc-globals.md`](docs/wintertc-globals.md).
+Packages may also ship a WinterTC `"vael"` conditional export — including erasable TypeScript reachable from `npm:`/`gh:` imports on both engines — as documented in [WinterTC conditional exports (`"vael"`) and TypeScript in packages](docs/wintertc-globals.md#wintertc-conditional-exports-vael-and-typescript-in-packages).
 
 **Import attributes.** Both engines accept
 `import cfg from "./config.json" with { type: "json" }`,

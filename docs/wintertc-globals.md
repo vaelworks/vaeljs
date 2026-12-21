@@ -145,3 +145,80 @@ subcommand (the same words after the script are script arguments):
   they are applied before CA resolution; an explicitly named extra-CA file
   that is missing or invalid fails startup. The subcommands these flags do
   not apply to (`types` and `tasks`) reject them.
+
+## WinterTC conditional exports (`"vael"`) and TypeScript in packages
+
+VaelJS registers the WinterTC runtime condition `"vael"` for package
+`"exports"` and `"imports"` (`#...`) resolution on both `vjs` and `vjs-lite`
+(`vaeljs-npm/src/exports.rs`). Ship a VaelJS-native — possibly TypeScript —
+entry first, with a portable fallback for other runtimes:
+
+```json
+{
+  "type": "module",
+  "exports": {
+    ".": { "vael": "./src/mod.ts", "default": "./dist/mod.js" },
+    "./sub": {
+      "vael": { "types": "./types/vael.d.ts", "default": "./src/sub.ts" },
+      "bun": "./bun/sub.ts",
+      "deno": "./deno/sub.ts",
+      "node": "./dist/sub-node.js",
+      "import": "./dist/sub.js",
+      "default": "./dist/sub.js"
+    }
+  },
+  "imports": {
+    "#internal": { "vael": "./src/internal.ts", "default": "./dist/internal.js" }
+  }
+}
+```
+
+The active condition **sets** per operation are (verified in `exports.rs`,
+`vaeljs-npm/src/cjs_mode.rs`, and `GITHUB_EXPORT_CONDITIONS` in
+`vaeljs-npm/src/github_install.rs`):
+
+| Operation | Active conditions |
+| --- | --- |
+| ESM `import` with `--no-npm-cjs` (`EsmOnly`) | `vael`, `import`, `default` (`node` ignored) |
+| ESM `import` with confined npm CJS (`EsmWithCjs`) | `vael`, `node`, `import`, `default`; only on a miss (not an explicit `null`), retry `vael`, `node`, `require`, `default` |
+| CJS `require()` (`CjsRequire`) | `vael`, `node`, `require`, `default` (`import` never consulted) |
+| `"imports"` (`#...`) maps | The same per-mode set as `"exports"` for that import/require operation |
+| GitHub `gh:`/`github:` install from `package.json` | `vael`, `import`, `default`, frozen into the lockfile at install |
+
+These sets are membership sets, **not a priority list**: resolution walks the
+condition object in exact `package.json` JSON key order and the first active
+key wins, recursing into nested objects the same way, with an explicit `null`
+blocking fall-through (Node's `PACKAGE_TARGET_RESOLVE` rule). So in the example
+above `"vael"` wins — `"bun"`/`"deno"` are never active in any mode, and
+`"node"`/`"import"`/`"default"` come later — but if `"node"` were placed before
+`"vael"`, `"node"` would win for CJS-enabled ESM `import` and for `require()`
+(it is inactive, hence ignored, under `--no-npm-cjs` and for GitHub installs).
+`"types"` is never an active runtime condition: the nested
+`"types": "./types/vael.d.ts"` target is skipped at runtime (it is for type
+tooling only) and its sibling `"default"` is selected. Subpath exports
+(`./sub`) use the same per-mode conditional resolution.
+
+Running TypeScript from packages: ESM `import` of an `npm:` package or a
+package-form `gh:`/`github:` package resolves `.ts`, `.mts`, and `.vts` files
+to erasable TypeScript on both engines — `vaeljs-core/src/npm_cjs.rs` and
+`vaeljs-lite-core/src/npm_cjs.rs` classify them as
+`NpmLoadKind::Esm(ModuleFormat::TypeScript)` (`NpmBytes::TypeScript`), and each
+loader strips the types with the shared `vaeljs_module_policy::typescript`
+stripper before evaluation (GitHub files are likewise classified with
+`package_module_format` and loaded from the locked `github-pkg://` cache).
+Inside a package, `.mts`/`.vts` are always TypeScript, while `.ts` is only
+accepted when the nearest `package.json` declares `"type": "module"`.
+
+Boundaries:
+
+- **Erasable TypeScript only** — annotations, interfaces, type aliases,
+  generics, `as`/`satisfies`, `import type`, etc. are erased with no type
+  checking. Non-erasable constructs are rejected: `enum`, value `namespace`,
+  parameter properties (and `import = require(...)`, `export = ...`,
+  angle-bracket assertions).
+- No `.tsx`/`.jsx`, no `.cts`, and declaration files (`.d.ts`, `.d.mts`,
+  `.d.vts`, `.d.cts`) are not runnable modules.
+- CJS `require()` of a `.ts` file is not supported: strict `require()` uses
+  the `vael`/`node`/`require`/`default` set above and rejects an ESM
+  (including TypeScript) target with `ERR_REQUIRE_ESM` instead of falling
+  through — import the package with ESM `import` instead.
