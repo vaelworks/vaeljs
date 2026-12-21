@@ -385,7 +385,7 @@ fn discover_from_cwd() -> Result<Option<SelectedTasks>, String> {
     match discovered {
         Some(discovered) => Ok(Some(SelectedTasks {
             scripts: without_task_names(&discovered.manifest.tasks, scripts),
-            dir: discovered.dir,
+            dir: strip_windows_verbatim_prefix(&discovered.dir),
             tasks: discovered.manifest.tasks,
         })),
         None if scripts.is_empty() => Ok(None),
@@ -410,8 +410,10 @@ fn load_explicit(path: &Path) -> Result<SelectedTasks, String> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let dir = std::fs::canonicalize(parent)
-        .map_err(|_| "cannot resolve the manifest directory".to_string())?;
+    let dir = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(parent)
+            .map_err(|_| "cannot resolve the manifest directory".to_string())?,
+    );
     // The explicit file is the vael task source. A sibling package.json can
     // still supply names that file does not define.
     let scripts = read_package_scripts_if_present(&dir.join("package.json"), &dir)?;
@@ -422,13 +424,49 @@ fn load_explicit(path: &Path) -> Result<SelectedTasks, String> {
     })
 }
 
+/// Strips a Windows verbatim (`\\?\\`) prefix from a canonicalized path
+/// (`\\?\\UNC\\server\\share` becomes `\\\\server\\share`). Pure
+/// lexical transform, mirroring `strip_windows_verbatim_prefix` in
+/// `main.rs`. Windows `canonicalize` yields verbatim paths; passing one
+/// as a runner `current_dir` (or PATH entry) makes
+/// `neotales_exec::resolve_executable` / `CreateProcessW` fail on
+/// Windows, surfacing as `ScriptError::Exec` ("external command
+/// failed"). Lossless: non-UTF-8 paths are returned unchanged, and a
+/// plain (`\\?\\` / `//?/`) prefix is stripped only before a
+/// drive-absolute remainder (`[A-Za-z]:\\` or `[A-Za-z]:/`).
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            return PathBuf::from(format!("{unc}{rest}"));
+        }
+    }
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && matches!(rest.as_bytes()[2], b'\\' | b'/')
+            {
+                return PathBuf::from(rest);
+            }
+            return path.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
 fn resolve_cwds(
     manifest_dir: &Path,
     tasks: &TaskMap,
     schedule: &[TaskName],
 ) -> Result<Vec<PathBuf>, String> {
-    let root = std::fs::canonicalize(manifest_dir)
-        .map_err(|_| "cannot resolve the manifest directory".to_string())?;
+    let root = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(manifest_dir)
+            .map_err(|_| "cannot resolve the manifest directory".to_string())?,
+    );
     let mut cwds = Vec::with_capacity(schedule.len());
     for name in schedule {
         let Some(definition) = tasks.get(name.as_str()) else {
@@ -455,8 +493,10 @@ fn resolve_explicit_cwd(root: &Path, relative: &str) -> Result<PathBuf, String> 
     if !is_dir {
         return Err("task cwd is not a directory inside the manifest directory".to_string());
     }
-    let canonical = std::fs::canonicalize(&joined)
-        .map_err(|_| "task cwd escapes the manifest directory".to_string())?;
+    let canonical = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(&joined)
+            .map_err(|_| "task cwd escapes the manifest directory".to_string())?,
+    );
     if !canonical.starts_with(root) || canonical == root {
         return Err("task cwd escapes the manifest directory".to_string());
     }
@@ -471,7 +511,7 @@ struct InvocationEnv {
 fn invocation_env() -> InvocationEnv {
     match std::env::var_os("VAEL_BIN") {
         Some(value) if !value.is_empty() && !os_contains_nul(&value) => InvocationEnv {
-            path: prepended_path(Path::new(&value)),
+            path: prepended_path(&strip_windows_verbatim_prefix(Path::new(&value))),
             vael_bin: None,
         },
         Some(value) if os_contains_nul(&value) => InvocationEnv {
@@ -482,10 +522,20 @@ fn invocation_env() -> InvocationEnv {
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
         {
-            Some(dir) if !dir.as_os_str().is_empty() => InvocationEnv {
-                path: prepended_path(&dir),
-                vael_bin: dir.to_str().map(str::to_owned),
-            },
+            Some(dir) => {
+                let dir = strip_windows_verbatim_prefix(&dir);
+                if dir.as_os_str().is_empty() {
+                    InvocationEnv {
+                        path: None,
+                        vael_bin: None,
+                    }
+                } else {
+                    InvocationEnv {
+                        path: prepended_path(&dir),
+                        vael_bin: dir.to_str().map(str::to_owned),
+                    }
+                }
+            }
             _ => InvocationEnv {
                 path: None,
                 vael_bin: None,
@@ -494,18 +544,65 @@ fn invocation_env() -> InvocationEnv {
     }
 }
 
+/// Mirrors `neotales_exec::finder::ambiguous_path`: on Windows a
+/// drive-relative (`C:foo`) or rooted (`\foo`) PATH entry is not
+/// absolute and makes executable resolution fail outright, so such
+/// entries must never reach the runner `PATH`.
+fn is_ambiguous_path(path: &Path) -> bool {
+    cfg!(windows)
+        && !path.is_absolute()
+        && (path.has_root()
+            || matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ))
+}
+
 fn prepended_path(dir: &Path) -> Option<String> {
-    let existing = std::env::var_os("PATH");
+    // On Windows the inherited variable is usually `Path` (mixed
+    // case); `var_os` lookup is case-insensitive there, and the
+    // runner's env store folds case too, so setting `PATH` replaces
+    // it. Every entry is verbatim-stripped: a `\\?\\` PATH entry
+    // makes `resolve_executable` build a verbatim program path that
+    // `CreateProcessW` rejects.
+    let existing = std::env::var_os("PATH").or_else(|| std::env::var_os("Path"));
+    let dir = strip_windows_verbatim_prefix(dir);
     let mut entries: Vec<PathBuf> = existing
         .as_deref()
-        .map(|value| std::env::split_paths(value).collect())
+        .map(|value| {
+            std::env::split_paths(value)
+                .map(|entry| strip_windows_verbatim_prefix(&entry))
+                .filter(|entry| !is_ambiguous_path(entry))
+                .collect()
+        })
         .unwrap_or_default();
-    if entries.first().is_none_or(|first| first != dir) {
-        entries.insert(0, dir.to_path_buf());
+    if !is_ambiguous_path(&dir) && entries.first().is_none_or(|first| first != &dir) {
+        entries.insert(0, dir);
     }
     std::env::join_paths(&entries)
         .ok()
         .and_then(|joined| joined.into_string().ok())
+}
+
+/// Drops inherited entries the runner's env validation would reject:
+/// empty keys, keys containing `=` or NUL, and values containing NUL.
+/// On Windows the process environment carries hidden per-drive CWD
+/// pseudo-variables (`=C:`, `=ExitCode`) whose keys contain `=`;
+/// inheriting them made every task fail to start. `skip_path` drops
+/// `PATH` (any case) so the caller-set `PATH` never duplicates it.
+fn filtered_inherited_env<I>(vars: I, skip_path: bool) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(key, value)| {
+            !key.is_empty()
+                && !key.contains('=')
+                && !key.contains('\0')
+                && !value.contains('\0')
+                && !(skip_path && key.eq_ignore_ascii_case("PATH"))
+        })
+        .collect()
 }
 
 fn os_contains_nul(value: &OsStr) -> bool {
@@ -539,7 +636,21 @@ fn run_one(
     // neotales-exec-script 0.1.2 removed template rendering from `Runner`
     // entirely (no `templates()` builder, no `Error::Template`), so task
     // commands are never template-expanded now.
-    let mut runner = Runner::new().current_dir(cwd).fail_fast(true);
+    let cwd = strip_windows_verbatim_prefix(cwd);
+    // `Runner::new()` seeds from the process environment verbatim;
+    // on Windows that includes `=`-keyed pseudo-variables the runner
+    // then rejects. Start cleared and repopulate with the filtered
+    // inherited environment instead (`vars_os` + `into_string`
+    // mirrors `Runner::new()`, dropping non-Unicode entries).
+    let mut runner = Runner::new().env_clear().current_dir(cwd).fail_fast(true);
+    let inherited: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    for (key, value) in
+        filtered_inherited_env(inherited, cfg!(windows) && invocation.path.is_some())
+    {
+        runner = runner.env(key, value);
+    }
     for (key, value) in env {
         runner = runner.env(key, value);
     }
@@ -980,8 +1091,10 @@ fn package_json_read_error(error: std::io::Error) -> String {
 /// directory, not strict JSON, or over the size cap fails closed and is not
 /// replaced by a parent. Lifecycle hook names are included; nothing here runs them.
 fn discover_package_scripts(start: &Path) -> Result<BTreeMap<String, PackageScript>, String> {
-    let mut current = std::fs::canonicalize(start)
-        .map_err(|_| "cannot resolve the working directory".to_string())?;
+    let mut current = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(start)
+            .map_err(|_| "cannot resolve the working directory".to_string())?,
+    );
     let mut visited = HashSet::new();
     for _ in 0..MAX_DISCOVERY_DEPTH {
         if !visited.insert(current.clone()) {
@@ -1270,5 +1383,103 @@ mod tests {
                 Err("task arguments must not contain NUL bytes".into())
             );
         }
+    }
+    // Windows verbatim (`\\?\\`) paths from `canonicalize` must never
+    // reach the runner cwd or PATH entries (see
+    // `strip_windows_verbatim_prefix`); on non-Windows this is a pure
+    // lexical check.
+    #[test]
+    fn strip_windows_verbatim_prefix_is_lossless_and_drive_guarded() {
+        let cases: &[(&str, &str)] = &[
+            (r"\\?\C:\foo", r"C:\foo"),
+            ("//?/C:/foo", "C:/foo"),
+            (r"\\?\UNC\srv\sh", r"\\srv\sh"),
+            ("//?/UNC/srv/sh", "//srv/sh"),
+            (
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo",
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo",
+            ),
+            ("//?//etc", "//?//etc"),
+            ("/tmp/foo", "/tmp/foo"),
+            (r"C:\foo", r"C:\foo"),
+        ];
+        for (input, expected) in cases {
+            let stripped = strip_windows_verbatim_prefix(std::path::Path::new(input));
+            assert_eq!(stripped.to_str(), Some(*expected), "{input:?}");
+        }
+    }
+
+    // Windows inherits `=`-keyed pseudo-variables (`=C:`, `=ExitCode`)
+    // that the runner rejects; the filter must drop them (plus empty
+    // and NUL-bearing entries) and keep valid keys.
+    #[test]
+    fn filtered_inherited_env_drops_windows_pseudo_vars() {
+        let vars: Vec<(String, String)> = [
+            ("=C:", "C:\\work"),
+            ("=ExitCode", "0"),
+            ("", "empty"),
+            ("BAD\0KEY", "x"),
+            ("GOOD1", "one"),
+            ("PATH", "C:\\bin"),
+            ("Path", "D:\\bin"),
+            ("GOOD2", "two"),
+            ("BADVAL", "x\0y"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        assert_eq!(
+            filtered_inherited_env(vars.clone(), true),
+            vec![
+                ("GOOD1".to_owned(), "one".to_owned()),
+                ("GOOD2".to_owned(), "two".to_owned()),
+            ]
+        );
+        assert_eq!(
+            filtered_inherited_env(vars, false),
+            vec![
+                ("GOOD1".to_owned(), "one".to_owned()),
+                ("PATH".to_owned(), "C:\\bin".to_owned()),
+                ("Path".to_owned(), "D:\\bin".to_owned()),
+                ("GOOD2".to_owned(), "two".to_owned()),
+            ]
+        );
+        if cfg!(windows) {
+            assert!(is_ambiguous_path(Path::new(r"C:foo")));
+            assert!(is_ambiguous_path(Path::new(r"\foo")));
+            assert!(!is_ambiguous_path(Path::new(r"C:\foo")));
+            assert!(!is_ambiguous_path(Path::new(r"relative\dir")));
+        }
+    }
+
+    // Task execution round-trip: a task in a temp manifest dir runs
+    // through `run_one` with a verbatim-prefixed cwd and PATH entry
+    // without `external command failed`.
+    #[test]
+    fn run_one_executes_with_verbatim_prefixed_cwd() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verbatim = {
+            let text = dir.path().to_str().expect("utf8 temp path");
+            if cfg!(windows) {
+                PathBuf::from(format!(r"\\?\{text}"))
+            } else {
+                // Lexical on Unix: prepending makes a relative-looking
+                // name, so instead assert the stripper is lossless here
+                // and run with the plain cwd below.
+                dir.path().to_path_buf()
+            }
+        };
+        let invocation = InvocationEnv {
+            path: Some(format!(
+                "{}{}",
+                verbatim.display(),
+                std::path::MAIN_SEPARATOR
+            )),
+            vael_bin: None,
+        };
+        let prepared = PreparedTaskCommand::Direct("echo tasks-ok");
+        let code = run_one(&prepared, &verbatim, &[], &invocation)
+            .expect("task starts with verbatim-prefixed cwd");
+        assert_eq!(code, 0);
     }
 }

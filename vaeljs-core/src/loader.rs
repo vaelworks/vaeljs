@@ -150,6 +150,46 @@ fn remote_denied_throw_source(display: &str, permission: &str) -> String {
     )
 }
 
+/// Loader response for a permission denial. The synthetic throwing
+/// module ([`remote_denied_throw_source`]) is only usable for dynamic
+/// `import()`: a static import links named exports before evaluation,
+/// so a zero-export synthetic module surfaces as a misleading
+/// `SyntaxError: ... does not provide an export named '...'`. Static
+/// imports therefore fail the load directly with the denial message;
+/// dynamic imports keep the throwing module so the importer's
+/// `catch` sees `err.code === "VAEL_PERMISSION_DENIED"`.
+fn permission_denied_response(
+    display: &str,
+    permission: &str,
+    is_dynamic_import: bool,
+    specifier: &Url,
+    final_url: Option<&Url>,
+) -> ModuleLoadResponse {
+    if is_dynamic_import {
+        let source = remote_denied_throw_source(display, permission);
+        ModuleLoadResponse::Sync(Ok(match final_url {
+            Some(final_url) => ModuleSource::new_with_redirect(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(source.into()),
+                specifier,
+                final_url,
+                None,
+            ),
+            None => ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(source.into()),
+                specifier,
+                None,
+            ),
+        }))
+    } else {
+        ModuleLoadResponse::Sync(Err(JsErrorBox::new(
+            "Error",
+            format!("cannot load {display}: Permission denied: {permission}"),
+        )))
+    }
+}
+
 /// Returns why a requested module type is unsupported, or `None` when it is
 /// absent or one of `json`, `text`, or `bytes`.
 ///
@@ -627,17 +667,45 @@ impl FileModuleLoader {
         std::fs::read(path).map_err(|error| error.to_string())
     }
 
+    /// Loader response for a host module. A hard denial (missing perm
+    /// state, or a custom wrapper that cannot be filtered) goes
+    /// through [`permission_denied_response`] so static imports fail
+    /// with the denial instead of a missing-export `SyntaxError`.
+    fn host_module_response(
+        &self,
+        entry: &HostModuleEntry,
+        specifier: &Url,
+        is_dynamic_import: bool,
+    ) -> ModuleLoadResponse {
+        match self.host_wrapper_source(entry) {
+            Some(source) => ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(source.into()),
+                specifier,
+                None,
+            ))),
+            None => permission_denied_response(
+                entry.specifier.as_str(),
+                "sys:host",
+                is_dynamic_import,
+                specifier,
+                None,
+            ),
+        }
+    }
+
     /// The ESM wrapper source for a host module with denied constant
     /// exports stripped (`sys:host@op:<specifier>#<export>`); callable
     /// exports are preserved and re-gated in Rust at invocation time.
-    fn host_wrapper_source(&self, entry: &HostModuleEntry) -> String {
+    /// `None` is a hard `sys:host` denial.
+    fn host_wrapper_source(&self, entry: &HostModuleEntry) -> Option<String> {
         let Some((engine, _cwd, fast)) = &self.perm else {
             // Missing perm state is unexpected here: fail closed
             // rather than serving the wrapper unfiltered.
-            return remote_denied_throw_source(entry.specifier.as_str(), "sys:host");
+            return None;
         };
         if *fast {
-            return entry.wrapper_source.clone();
+            return Some(entry.wrapper_source.clone());
         }
         let specifier = entry.specifier.as_str();
         let callable = &entry.callable_exports;
@@ -656,17 +724,17 @@ impl FileModuleLoader {
                 &entry.wrapper_source,
                 allowed,
             ) {
-                Ok(source) => source,
-                Err(_) => remote_denied_throw_source(specifier, "sys:host"),
+                Ok(source) => Some(source),
+                Err(_) => None,
             }
         } else {
             // Generated wrapper: emit only permitted exports,
             // directly from metadata.
-            vaeljs_module_policy::host::filtered_default_wrapper_source(
+            Some(vaeljs_module_policy::host::filtered_default_wrapper_source(
                 &entry.native_specifier,
                 &entry.callable_exports,
                 allowed,
-            )
+            ))
         }
     }
 
@@ -1355,8 +1423,8 @@ impl FileModuleLoader {
     }
 }
 
-impl ModuleLoader for FileModuleLoader {
-    fn resolve(
+impl FileModuleLoader {
+    pub(crate) fn resolve_inner(
         &self,
         specifier: &str,
         referrer: &str,
@@ -1714,6 +1782,24 @@ impl ModuleLoader for FileModuleLoader {
         }
         FsModuleLoader.resolve(specifier, referrer, kind)
     }
+}
+
+impl ModuleLoader for FileModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        kind: ResolutionKind,
+    ) -> ModuleResolveResponse {
+        self.resolve_inner(specifier, referrer, kind)
+    }
+
+    /// `import.meta.resolve` must not record a dynamic root: no
+    /// `load` follows it, and the trait default resolves as
+    /// `DynamicImport`.
+    fn import_meta_resolve(&self, specifier: &str, referrer: &str) -> ModuleResolveResponse {
+        self.resolve_inner(specifier, referrer, ResolutionKind::DynamicImport)
+    }
 
     fn load(
         &self,
@@ -1721,6 +1807,10 @@ impl ModuleLoader for FileModuleLoader {
         maybe_referrer: Option<&ModuleLoadReferrer>,
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
+        // deno_core `RecursiveModuleLoad` invariant: `maybe_referrer` is
+        // `None` for the root of a dynamic import and `Some(...)` for
+        // every static dependency.
+        let is_direct_dynamic = options.is_dynamic_import && maybe_referrer.is_none();
         let display = display_url(module_specifier);
         if let Some(reason) = unsupported_module_type(&options.requested_module_type) {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
@@ -1780,12 +1870,7 @@ impl ModuleLoader for FileModuleLoader {
             .host_modules
             .find_by_specifier(module_specifier.as_str(), Some(true))
         {
-            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
-                ModuleType::JavaScript,
-                ModuleSourceCode::String(self.host_wrapper_source(entry).into()),
-                module_specifier,
-                None,
-            )));
+            return self.host_module_response(entry, module_specifier, is_direct_dynamic);
         }
         if let Some(source) = builtins::source(module_specifier) {
             return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
@@ -1816,24 +1901,18 @@ impl ModuleLoader for FileModuleLoader {
             .host_modules
             .find_by_specifier(module_specifier.as_str(), Some(false))
         {
-            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
-                ModuleType::JavaScript,
-                ModuleSourceCode::String(self.host_wrapper_source(entry).into()),
-                module_specifier,
-                None,
-            )));
+            return self.host_module_response(entry, module_specifier, is_direct_dynamic);
         }
         #[cfg(feature = "npm")]
         if module_specifier.scheme() == "npm" {
             if self.loader_npm_read_denied(&Self::npm_canonical_id(module_specifier)) {
-                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
-                    ModuleType::JavaScript,
-                    ModuleSourceCode::String(
-                        remote_denied_throw_source(&display, "fs:read").into(),
-                    ),
+                return permission_denied_response(
+                    &display,
+                    "fs:read",
+                    is_direct_dynamic,
                     module_specifier,
                     None,
-                )));
+                );
             }
             if typed {
                 return self.load_npm_attribute(module_specifier, &options.requested_module_type);
@@ -1871,7 +1950,7 @@ impl ModuleLoader for FileModuleLoader {
                     None,
                 )));
             }
-            return self.load_remote(module_specifier);
+            return self.load_remote(module_specifier, is_direct_dynamic);
         }
         let Ok(path) = module_specifier.to_file_path() else {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1881,14 +1960,13 @@ impl ModuleLoader for FileModuleLoader {
         let checked_path = match self.loader_checked_read_path(&path) {
             Ok(p) => p,
             Err(()) => {
-                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
-                    ModuleType::JavaScript,
-                    ModuleSourceCode::String(
-                        remote_denied_throw_source(&display, "fs:read").into(),
-                    ),
+                return permission_denied_response(
+                    &display,
+                    "fs:read",
+                    is_direct_dynamic,
                     module_specifier,
                     None,
-                )));
+                );
             }
         };
         if typed {
@@ -1896,6 +1974,7 @@ impl ModuleLoader for FileModuleLoader {
                 module_specifier,
                 &checked_path,
                 &options.requested_module_type,
+                is_direct_dynamic,
             );
         }
         if let Err(reason) =
@@ -2036,6 +2115,7 @@ impl FileModuleLoader {
         specifier: &Url,
         path: &Path,
         requested: &RequestedModuleType,
+        is_dynamic_import: bool,
     ) -> ModuleLoadResponse {
         let display = display_url(specifier);
         let crate::import_with::RequestedAttr::Typed(kind) =
@@ -2049,14 +2129,13 @@ impl FileModuleLoader {
         let checked_path = match self.loader_checked_read_path(path) {
             Ok(p) => p,
             Err(()) => {
-                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
-                    ModuleType::JavaScript,
-                    ModuleSourceCode::String(
-                        remote_denied_throw_source(&display, "fs:read").into(),
-                    ),
+                return permission_denied_response(
+                    &display,
+                    "fs:read",
+                    is_dynamic_import,
                     specifier,
                     None,
-                )));
+                );
             }
         };
         let bytes =
@@ -2075,7 +2154,7 @@ impl FileModuleLoader {
     }
 
     /// Loads an HTTPS module with the configured remote client.
-    fn load_remote(&self, module_specifier: &Url) -> ModuleLoadResponse {
+    fn load_remote(&self, module_specifier: &Url, is_dynamic_import: bool) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
         let Some(remote) = &self.remote else {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -2090,17 +2169,16 @@ impl FileModuleLoader {
         let fetched = match remote.fetch(module_specifier) {
             Ok(fetched) => fetched,
             Err(vaeljs_remote::RemoteError::PermissionDenied { permission }) => {
-                // See `remote_denied_throw_source`: a synthetic
-                // throwing module preserves the typed denial code
-                // through deno_core's dynamic-import rejection.
-                let source = remote_denied_throw_source(&display, &permission);
-                return ModuleLoadResponse::Sync(Ok(ModuleSource::new_with_redirect(
-                    ModuleType::JavaScript,
-                    ModuleSourceCode::String(source.into()),
+                // Dynamic imports keep the synthetic throwing module
+                // (see `remote_denied_throw_source`); static imports
+                // fail the load with the denial message instead.
+                return permission_denied_response(
+                    &display,
+                    &permission,
+                    is_dynamic_import,
                     module_specifier,
-                    module_specifier,
-                    None,
-                )));
+                    Some(module_specifier),
+                );
             }
             Err(reason) => {
                 return ModuleLoadResponse::Sync(Err(remote_fetch_js_error(&display, reason)));

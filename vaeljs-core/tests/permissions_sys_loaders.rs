@@ -528,6 +528,185 @@ if (code !== "ERR_ACCESS_DENIED" && code !== "VAEL_PERMISSION_DENIED") {
     );
 }
 
+/// Regression: a STATIC named import denied by `fs:read` must fail
+/// with `Permission denied: fs:read`, not V8's missing-export
+/// `SyntaxError` from linking against the zero-export synthetic
+/// throwing module. Dynamic `import()` keeps that module so the
+/// rejection carries `VAEL_PERMISSION_DENIED`.
+#[cfg(all(not(windows), feature = "node-compat"))]
+#[test]
+fn static_import_fs_read_denied_reports_permission_not_missing_export() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    std::fs::write(root.join("dep.js"), "export const x = 1;\n").unwrap();
+    let entry = root.join("static.mjs");
+    std::fs::write(
+        &entry,
+        "import { x } from \"./dep.js\";\nthrow new Error(\"entry ran: \" + x);\n",
+    )
+    .unwrap();
+
+    let engine = scoped_engine(
+        &[format!("--allow-fs=read@path:{}", entry.display())],
+        &root,
+    );
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_permissions(engine)
+            .with_local_cjs_root(root.clone()),
+    )
+    .expect("runtime with scoped permissions");
+    let error = runtime
+        .run_file(&entry)
+        .expect_err("static import denied by fs:read");
+    let text = format!("{error}");
+    assert!(text.contains("Permission denied: fs:read"), "{text}");
+    assert!(!text.contains("does not provide an export"), "{text}");
+    assert!(!text.contains("SyntaxError"), "{text}");
+    assert!(!text.contains("entry ran"), "{text}");
+
+    // Dynamic import() of the same denied file still rejects with
+    // the typed code.
+    let root_json =
+        serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json");
+    let deny = r#"
+const ROOT = __ROOT__;
+__ASSERT_HELPERS__
+await rejectsCode(() => import("file://" + ROOT + "/dep.js"), "VAEL_PERMISSION_DENIED", "dynamic import denied");
+"#
+    .replace("__ASSERT_HELPERS__", ASSERT_HELPERS)
+    .replace("__ROOT__", &root_json);
+    run_scoped(&deny, &[], &root);
+}
+
+/// Regression: `options.is_dynamic_import` is `true` for the entire
+/// transitive graph of a dynamic `import()` (the `vjs test` pattern),
+/// so a STATIC named import inside a dynamically imported module must
+/// still fail with `Permission denied: fs:read`, not the synthetic
+/// module's missing-export `SyntaxError`; a DIRECT dynamic import of
+/// the denied file still rejects with `VAEL_PERMISSION_DENIED`.
+#[cfg(all(not(windows), feature = "node-compat"))]
+#[test]
+fn dynamic_graph_static_import_reports_permission_not_missing_export() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    std::fs::write(
+        root.join("denied.js"),
+        "export const secret = \"hunter2\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("mid.js"),
+        "import { secret } from \"./denied.js\";\nexport const value = secret;\n",
+    )
+    .unwrap();
+    let entry = root.join("entry.mjs");
+    std::fs::write(
+        &entry,
+        "const m = await import(\"./mid.js\");\nthrow new Error(\"entry ran: \" + m.value);\n",
+    )
+    .unwrap();
+
+    let engine = scoped_engine(
+        &[
+            format!("--allow-fs=read@path:{}", entry.display()),
+            format!("--allow-fs=read@path:{}", root.join("mid.js").display()),
+        ],
+        &root,
+    );
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_permissions(engine)
+            .with_local_cjs_root(root.clone()),
+    )
+    .expect("runtime with scoped permissions");
+    let error = runtime
+        .run_file(&entry)
+        .expect_err("static import in dynamic graph denied by fs:read");
+    let text = format!("{error}");
+    assert!(text.contains("Permission denied: fs:read"), "{text}");
+    assert!(!text.contains("does not provide an export"), "{text}");
+    assert!(!text.contains("SyntaxError"), "{text}");
+    assert!(!text.contains("entry ran"), "{text}");
+
+    // Direct dynamic import() of the denied file still rejects with
+    // the typed code.
+    let root_json =
+        serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json");
+    let deny = r#"
+const ROOT = __ROOT__;
+__ASSERT_HELPERS__
+await rejectsCode(() => import("file://" + ROOT + "/denied.js"), "VAEL_PERMISSION_DENIED", "direct dynamic import denied");
+"#
+    .replace("__ASSERT_HELPERS__", ASSERT_HELPERS)
+    .replace("__ROOT__", &root_json);
+    run_scoped(&deny, &[], &root);
+}
+
+/// Regression (case c): a nested dynamic `import('./denied.js')` issued
+/// from INSIDE a dynamically loaded `mid.js` is still a direct dynamic
+/// root (`prepare_load` records it), so its rejection carries
+/// `err.code === 'VAEL_PERMISSION_DENIED'` — unlike a static import in
+/// the same position, which fails the load (see the test above).
+#[cfg(all(not(windows), feature = "node-compat"))]
+#[test]
+fn nested_dynamic_import_in_dynamic_graph_reports_permission_code() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    std::fs::write(
+        root.join("denied.js"),
+        "export const secret = \"hunter2\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("mid.js"),
+        r#"
+let code = null;
+let secret = null;
+try {
+  const denied = await import("./denied.js");
+  secret = denied.secret;
+} catch (err) {
+  code = err.code;
+}
+export const nestedCode = code;
+export const leaked = secret;
+"#,
+    )
+    .unwrap();
+    let entry = root.join("entry.mjs");
+    std::fs::write(
+        &entry,
+        r#"
+const m = await import("./mid.js");
+if (m.nestedCode !== "VAEL_PERMISSION_DENIED") {
+  throw new Error("nested dynamic import code, got " + m.nestedCode);
+}
+if (m.leaked !== null) {
+  throw new Error("denied secret leaked: " + m.leaked);
+}
+"#,
+    )
+    .unwrap();
+
+    let engine = scoped_engine(
+        &[
+            format!("--allow-fs=read@path:{}", entry.display()),
+            format!("--allow-fs=read@path:{}", root.join("mid.js").display()),
+        ],
+        &root,
+    );
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_permissions(engine)
+            .with_local_cjs_root(root.clone()),
+    )
+    .expect("runtime with scoped permissions");
+    runtime
+        .run_file(&entry)
+        .expect("nested dynamic import rejects with VAEL_PERMISSION_DENIED");
+}
+
 /// Umask/cwd mutations mutate process-wide state, so they run only in
 /// the isolated child process (see [`run_isolated_child`]).
 #[cfg(feature = "node-compat")]

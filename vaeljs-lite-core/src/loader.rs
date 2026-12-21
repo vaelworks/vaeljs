@@ -1982,8 +1982,42 @@ fn is_user_github_pkg(specifier: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case("github-pkg:"))
 }
 
+/// Strips a Windows verbatim (`\\?\`) prefix for display:
+/// `\\?\UNC\server\share\...` becomes `\\server\share\...` and
+/// `\\?\C:\...` becomes `C:\...`. Returns `None` for non-verbatim
+/// specifiers and for a plain prefix not followed by a drive path
+/// (e.g. a volume GUID path), mirroring the lossless guard in the
+/// CLI binaries' `strip_windows_verbatim_prefix`.
+fn strip_windows_verbatim_display(specifier: &str) -> Option<String> {
+    for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+        if let Some(rest) = specifier.strip_prefix(verbatim) {
+            return Some(format!("{unc}{rest}"));
+        }
+    }
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = specifier.strip_prefix(verbatim) {
+            if is_windows_drive_path(rest) {
+                return Some(rest.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// Formats a specifier for an error without credentials, query, or fragment.
 pub(crate) fn display_specifier(specifier: &str) -> String {
+    // Verbatim paths first: `Url::parse` rejects `\\?\`, and the
+    // `?`/`#` split below would truncate `\\?\C:\...` to `\\`.
+    if let Some(cleaned) = strip_windows_verbatim_display(specifier) {
+        return cleaned;
+    }
+    // Any other verbatim prefix (e.g. a volume GUID path) has no
+    // stripped form; return it whole instead of letting the
+    // `?`/`#` split below truncate it to `\\`.
+    if specifier.starts_with(r"\\?\") || specifier.starts_with("//?/") {
+        return specifier.to_owned();
+    }
     if is_windows_drive_path(specifier) {
         return specifier.to_owned();
     }
@@ -3672,6 +3706,34 @@ mod tests {
         assert!(is_windows_drive_path("c:/work/main.js"));
         assert!(!is_windows_drive_path("vael:assert"));
         assert!(!is_windows_drive_path("C:"));
+    }
+
+    #[test]
+    fn display_specifier_strips_verbatim_prefix_without_truncating() {
+        assert_eq!(
+            display_specifier(r"\\?\C:\Users\dev\file.ts"),
+            r"C:\Users\dev\file.ts"
+        );
+        assert_eq!(
+            display_specifier(r"\\?\UNC\server\share\file.ts"),
+            r"\\server\share\file.ts"
+        );
+        assert_eq!(
+            display_specifier(r"C:\Users\dev\file.ts"),
+            r"C:\Users\dev\file.ts"
+        );
+        assert_eq!(
+            display_specifier("https://user:pass@example.com/a.js?q=1#h"),
+            "https://example.com/a.js"
+        );
+        // Regression: the `?` in `\\?\` must not truncate to `\\`.
+        assert_ne!(display_specifier(r"\\?\C:\Users\dev\file.ts"), r"\\");
+        // A verbatim volume-GUID path is neither drive nor UNC: it
+        // must be returned whole, not truncated to `\\`.
+        assert_eq!(
+            display_specifier(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\file.ts"),
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\file.ts"
+        );
     }
 
     #[test]
