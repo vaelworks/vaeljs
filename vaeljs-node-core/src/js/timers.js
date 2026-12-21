@@ -66,7 +66,7 @@
         function timerStateOf(handle) {
             let state = weakMapGet(timerPrivateState, handle);
             if (!state) {
-                state = { nativeId: null, publicId: null, node: null, dueNode: null, wheelTimer: false };
+                state = { nativeId: null, publicId: null, node: null, dueNode: null, wheelTimer: false, workId: null };
                 weakMapSet(timerPrivateState, handle, state);
             }
             return state;
@@ -96,6 +96,7 @@
         const wheelHeap = { __proto__: null };
         let wheelHeapLen = 0;
         let wheelSeq = 0;
+        let wheelWorkSeq = 0;
         let wheelRefCount = 0;
         // NTIM-19/SEC-H5: preserve the old host-table active-timer cap
         // (4096) in JS now that Timeout timers no longer allocate a
@@ -398,6 +399,9 @@
                 const handle = this;
                 const state = timerStateOf(this);
                 state.wheelTimer = true;
+                // Stable per-handle work identity for vael:test leak
+                // detection (survives interval ticks and refresh()).
+                if (state.workId === null) state.workId = ++wheelWorkSeq;
                 const node = {
                     deadline: wheelNowMs() + this._delay,
                     seq: wheelSeq++,
@@ -933,6 +937,49 @@
                 enumerable: false,
                 configurable: true,
             });
+        }
+
+        // W5-2 follow-up: the coalesced wheel arms a single native wakeup
+        // for every live Timeout, so the host active-work list (one
+        // `t:<wakeId>` entry) cannot distinguish a second leaked timer
+        // from the first. Publish an internal reader (first build wins,
+        // non-writable/non-configurable, installed pre-guest during
+        // bootstrap like the `vael.internal.nodeTestResult` bridge) that
+        // `vael:test` merges into its leak snapshot: `wake` is the single
+        // native wakeup id to subtract, `ids` are the stable per-handle
+        // work ids of live ref'd wheel timers. This restores the exact
+        // pre-wheel identity semantics (clear A + start B is new work).
+        try {
+            const timerWorkIdsSymbol = Symbol.for("vael.internal.timerWorkIds");
+            if (globalThis[timerWorkIdsSymbol] === undefined) {
+                objectDefineProperty(globalThis, timerWorkIdsSymbol, {
+                    __proto__: null,
+                    value: () => {
+                        const ids = { __proto__: null };
+                        let count = 0;
+                        for (let i = 0; i < wheelHeapLen; i++) {
+                            const node = wheelHeap[i];
+                            if (!node || node.cancelled) continue;
+                            const handle = node.handle;
+                            if (!handle || !handle._hasRef) continue;
+                            const state = weakMapGet(timerPrivateState, handle);
+                            if (!state || state.node !== node || state.workId === null) continue;
+                            objectDefineProperty(ids, count, {
+                                __proto__: null, value: "w:" + state.workId,
+                                writable: true, enumerable: true, configurable: true,
+                            });
+                            count++;
+                        }
+                        ids.length = count;
+                        return { __proto__: null, wake: wheelWakeId, ids };
+                    },
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                });
+            }
+        } catch {
+            // Reader is best-effort: timers keep working without it.
         }
 
         timersMod = Object.freeze({

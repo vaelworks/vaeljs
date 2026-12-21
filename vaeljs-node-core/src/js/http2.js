@@ -36,8 +36,6 @@
         const _bp = typeof bootProtos === "object" ? bootProtos : null;
         const wmGetFn = _bp ? _bp.weakMapGet : WeakMap.prototype.get;
         const wmSetFn = _bp ? _bp.weakMapSet : WeakMap.prototype.set;
-        const wmHasFn = _bp ? _bp.weakMapHas : WeakMap.prototype.has;
-        const wmDeleteFn = _bp ? _bp.weakMapDelete : WeakMap.prototype.delete;
         const setAddFn = _bp ? _bp.setAdd : Set.prototype.add;
         const setDeleteFn = _bp ? _bp.setDelete : Set.prototype.delete;
         const setHasFn = _bp ? _bp.setHas : Set.prototype.has;
@@ -62,8 +60,6 @@
         // argument array per call on this per-request hot path.
         const wmGet = fnCallBind(wmGetFn);
         const wmSet = fnCallBind(wmSetFn);
-        const wmHas = fnCallBind(wmHasFn);
-        const wmDelete = fnCallBind(wmDeleteFn);
         const setAddBound = fnCallBind(setAddFn);
         const setDeleteBound = fnCallBind(setDeleteFn);
         const setHasBound = fnCallBind(setHasFn);

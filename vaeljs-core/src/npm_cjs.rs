@@ -1783,11 +1783,11 @@ fn async_require_error(id: &str) -> CjsHostError {
     }
 }
 
-/// The locked runtime module is served by the module loader on first
-/// import from an allowed referrer (see `loader.rs`); it is deliberately
-/// not registered in the realm at install time, because realm
-/// registration loads the module graph eagerly and would construct the
-/// CJS runtime at startup, defeating the lazy wiring above.
+// The locked runtime module is served by the module loader on first
+// import from an allowed referrer (see `loader.rs`); it is deliberately
+// not registered in the realm at install time, because realm
+// registration loads the module graph eagerly and would construct the
+// CJS runtime at startup, defeating the lazy wiring above.
 
 /// Calls `runLocalCjsFile` on the stored runtime object. Does not publish an op.
 pub(crate) fn call_run_local_cjs_file(

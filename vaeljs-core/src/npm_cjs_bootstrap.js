@@ -24,12 +24,11 @@ function __vaelSnapCjsBootstrap(capabilityToken, rootArg, opsArg, intrinsicsArg,
   // captures — a construction reentered from a lazy-group build could
   // otherwise observe the already-deleted slots on the outer construction.
   const opImportSync = opImportSyncArg ?? ops.op_import_sync;
-  const opImportSyncWithSource = opImportSyncWithSourceArg ?? ops.op_import_sync_with_source;
   // Delete directly by literal key (never iterate a live array, whose
-  // iterator a guest could have replaced). Both slots were captured
-  // above before deletion; the wiring already deleted them pre-guest,
-  // so these checks are no-ops on the lazy path and fail closed here
-  // for any eager caller.
+  // iterator a guest could have replaced). The sync slot was captured
+  // above before deletion (the with-source slot is never used); the
+  // wiring already deleted them pre-guest, so these checks are no-ops
+  // on the lazy path and fail closed here for any eager caller.
   if ("op_import_sync" in ops) {
     if (delete ops.op_import_sync !== true || typeof ops.op_import_sync !== "undefined" || "op_import_sync" in ops) {
       throw new NativeError("cannot delete Deno.core.ops.op_import_sync");

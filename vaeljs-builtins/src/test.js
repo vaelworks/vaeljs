@@ -123,6 +123,10 @@ function createVaelTest(host, intrinsics) {
     const testEventLoopHasMoreWork = host.eventLoopHasMoreWork;
     const testActiveWorkIds = host.activeWorkIds;
     const testFlushUnhandled = host.flushUnhandledRejections;
+    // Internal wheel reader published by node:timers (timers.js) under
+    // Symbol.for("vael.internal.timerWorkIds"); captured on first
+    // successful probe so a later guest overwrite cannot redirect it.
+    let testTimerWorkIdsReader = null;
     const ownHas = fromBag("hasOwn", () =>
         Function.prototype.call.bind(Object.prototype.hasOwnProperty),
     );
@@ -1409,18 +1413,75 @@ function createVaelTest(host, intrinsics) {
      * callback that never settles is failed after its timeout (30 seconds by
      * default).
      */
+    function wheelTimerSnapshot() {
+        if (testTimerWorkIdsReader === null) {
+            try {
+                const candidate = globalThis[symbolFor("vael.internal.timerWorkIds")];
+                if (typeof candidate === "function") testTimerWorkIdsReader = candidate;
+            } catch {
+                // Fall through: no wheel reader on this host.
+            }
+        }
+        if (testTimerWorkIdsReader === null) return null;
+        try {
+            const snapshot = testTimerWorkIdsReader();
+            if (
+                snapshot !== null &&
+                typeof snapshot === "object" &&
+                snapshot.ids !== null &&
+                typeof snapshot.ids === "object" &&
+                typeof snapshot.ids.length === "number"
+            ) {
+                return snapshot;
+            }
+        } catch {
+            // A failing reader must not break the host snapshot below.
+        }
+        return null;
+    }
+
     function activeWorkIds() {
+        let base = null;
         if (typeof testActiveWorkIds === "function") {
             try {
                 const ids = testActiveWorkIds();
-                if (arrayIsArray(ids)) return ids;
+                if (arrayIsArray(ids)) base = ids;
             } catch {
                 // Fall through to the boolean probe.
             }
         }
-        return typeof testEventLoopHasMoreWork === "function" && testEventLoopHasMoreWork()
-            ? ["job"]
-            : [];
+        if (base === null) {
+            base =
+                typeof testEventLoopHasMoreWork === "function" && testEventLoopHasMoreWork()
+                    ? ["job"]
+                    : [];
+        }
+        // The coalesced JS timer wheel (W5-2) shares one native wakeup
+        // across every live Timeout, so the host list alone cannot tell
+        // a second leaked timer from the first. Subtract the single
+        // wakeup (`t:<id>`/`i:<id>`, first match only) and merge the
+        // per-handle wheel work ids, restoring pre-wheel identities:
+        // scheduling in a strict test is new work even when a wakeup
+        // already existed, and replacing one timer with another counts.
+        const snapshot = wheelTimerSnapshot();
+        if (snapshot === null) return base;
+        const merged = [];
+        const wake = snapshot.wake;
+        let wakeDropped = wake === null || wake === undefined;
+        const wakeTimer = wakeDropped ? null : `t:${NativeString(wake)}`;
+        const wakeInterval = wakeDropped ? null : `i:${NativeString(wake)}`;
+        for (let index = 0; index < base.length; index += 1) {
+            const id = base[index];
+            if (!wakeDropped && (id === wakeTimer || id === wakeInterval)) {
+                wakeDropped = true;
+                continue;
+            }
+            append(merged, id);
+        }
+        for (let index = 0; index < snapshot.ids.length; index += 1) {
+            append(merged, snapshot.ids[index]);
+        }
+        return merged;
     }
 
     function captureWorkIds(ids) {
