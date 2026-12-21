@@ -340,85 +340,106 @@
             wheelWakeDeadline = 0;
             wheelWakeRef = false;
             const now = wheelNowMs();
-            const due = { __proto__: null };
-            let dueLen = 0;
+            // Node.js semantics: at most ONE due timer fires per host
+            // wakeup. Microtasks and process.nextTick queued by that
+            // timer's callback must drain (by returning to the host
+            // event loop) before the next already-due timer runs.
+            // Firing a whole due batch synchronously (the old wheel
+            // behaviour) ran cb2 before cb1's nextTick/microtasks.
+            let node = null;
+            let handle = null;
+            let state = null;
             for (;;) {
                 if (wheelHeapLen === 0) break;
                 const top = wheelHeap[0];
                 if (top.deadline > now) break;
                 wheelHeapPop();
-                const handle = top.handle;
-                const state = weakMapGet(timerPrivateState, handle);
-                if (!state || state.node !== top) continue;
-                state.node = null;
-                state.dueNode = top;
-                if (handle._isRepeat) {
-                    // Pre-schedule the next tick before invoking (period
-                    // anchored at this drain, like the old host backend).
-                    let nextDeadline = now + handle._delay;
-                    const node = {
-                        deadline: nextDeadline,
-                        seq: wheelSeq++,
-                        handle,
-                        cancelled: false,
-                        heapIdx: -1,
-                        invoke: top.invoke,
-                    };
-                    state.node = node;
-                    wheelHeapPush(node);
-                }
-                due[dueLen] = top;
-                dueLen++;
+                const topHandle = top.handle;
+                const topState = weakMapGet(timerPrivateState, topHandle);
+                // Skip stale/cancelled tops until the one live due node.
+                if (!topState || topState.node !== top) continue;
+                topState.node = null;
+                topState.dueNode = top;
+                node = top;
+                handle = topHandle;
+                state = topState;
+                break;
             }
-            // Arm the next wake before invoking callbacks (Node fires
-            // the batch in deadline order regardless), but a failed
-            // re-arm must never suppress the due callbacks: the
-            // post-batch `wheelScheduleCheck` retries the arm.
+            if (node === null) {
+                // Nothing live was due (empty heap, all tops stale, or
+                // an early wake): re-arm for the next live deadline.
+                // A failed re-arm is retried by wheelScheduleCheck.
+                if (wheelHeapLen > 0) {
+                    try {
+                        wheelArmWake();
+                    } catch {}
+                }
+                wheelScheduleCheck();
+                return;
+            }
+            if (handle._isRepeat) {
+                // Pre-schedule the next tick before invoking (period
+                // anchored at this drain, like the old host backend).
+                const nextNode = {
+                    deadline: now + handle._delay,
+                    seq: wheelSeq++,
+                    handle,
+                    cancelled: false,
+                    heapIdx: -1,
+                    invoke: node.invoke,
+                };
+                state.node = nextNode;
+                wheelHeapPush(nextNode);
+            } else {
+                // Drop live/ref accounting BEFORE arming the next wake
+                // so that wake is armed with the exact post-fire ref
+                // state. Safe for self-interaction in the callback:
+                // _destroyed is set and dueNode is cleared below
+                // before invoke, so clearTimeout/ref/unref on this
+                // handle inside its own callback remain no-ops for
+                // accounting (wheelIsPending is false), exactly as
+                // when the counts dropped inside the old batch loop.
+                wheelLiveCount--;
+                if (handle._hasRef) wheelRefCount--;
+                handle._destroyed = true;
+            }
+            // Arm the next wake BEFORE invoking: if another timer is
+            // already due, wheelArmWake schedules a 0ms host timer,
+            // yielding to the host loop so cb1's microtasks/nextTick
+            // drain before the next due timer fires. A failed re-arm
+            // must never suppress this callback: wheelScheduleCheck
+            // below retries the arm.
             if (wheelHeapLen > 0) {
                 try {
                     wheelArmWake();
                 } catch {}
             }
-            let firstErr;
-            let hasErr = false;
-            for (let i = 0; i < dueLen; i++) {
-                const node = due[i];
-                delete due[i];
-                const handle = node.handle;
-                const state = weakMapGet(timerPrivateState, handle);
-                if (state && state.dueNode === node) state.dueNode = null;
-                if (node.cancelled) continue;
-                if (!handle._isRepeat) {
-                    wheelLiveCount--;
-                    handle._destroyed = true;
-                    unregisterKnownTimer(handle);
-                    if (handle._hasRef) wheelRefCount--;
-                    setTimerNativeId(handle, null);
-                }
+            if (!handle._isRepeat) {
+                unregisterKnownTimer(handle);
+                setTimerNativeId(handle, null);
+            }
+            if (state && state.dueNode === node) state.dueNode = null;
+            if (!node.cancelled) {
                 try {
                     node.invoke();
                 } catch (err) {
                     // Unhandled throw (the invoke wrapper rethrows only
                     // when no `uncaughtException` listener handled it):
-                    // stop a repeating interval like the old host backend,
-                    // keep firing the rest of the batch, rethrow after.
+                    // stop a repeating interval like the old host
+                    // backend, then rethrow as before.
                     if (handle._isRepeat) {
                         wheelCancelTimer(handle);
                         handle._destroyed = true;
                         setTimerNativeId(handle, null);
                     }
-                    if (!hasErr) {
-                        hasErr = true;
-                        firstErr = err;
-                    }
+                    wheelScheduleCheck();
+                    throw err;
                 }
             }
-            // One-shot ref counts drop at invoke time (after the next
-            // wake was armed above), so re-check the wake ref state:
-            // the last ref'd timer firing in this batch must unref (or
-            // cancel) the wake it just armed for the unref remainder.
+            // Re-check wake ref state after the callback: it may have
+            // ref'd/unref'd/cleared/scheduled timers (including
+            // itself, for a repeating interval).
             wheelScheduleCheck();
-            if (hasErr) throw firstErr;
         }
         function getTimerNativeId(handle) {
             const state = weakMapGet(timerPrivateState, handle);

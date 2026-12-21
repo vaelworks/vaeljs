@@ -392,6 +392,33 @@ test("NTIM-19 active-timer cap error carries ERR_OUT_OF_RANGE on both engines", 
     assert.strictEqual(err.code, "ERR_OUT_OF_RANGE", `cap error code: ${err && err.code} (${err && err.message})`);
 });
 
+// -------------------------------------------------- W5-2 microtask checkpoint
+test("W5-2 timers: one due timer per wakeup so nextTick/microtask drain between callbacks", async () => {
+    const order = [];
+    let resolveDone;
+    const done = new Promise((resolve) => {
+        resolveDone = resolve;
+    });
+    cbSetTimeout(() => {
+        order.push("cb1");
+        process.nextTick(() => order.push("nextTick"));
+        Promise.resolve().then(() => order.push("microtask"));
+    }, 1);
+    cbSetTimeout(() => {
+        order.push("cb2");
+        resolveDone();
+    }, 10);
+    // Busy-wait so BOTH deadlines expire before the host wakes: the
+    // wheel drain then sees two due timers in a single wakeup.
+    const until = Date.now() + 25;
+    while (Date.now() < until) {}
+    await done;
+    // Node (v11+ / pre-wheel host backend): nextTick, then microtasks,
+    // drain between individual timer callbacks — cb2 must not run
+    // synchronously inside cb1's wakeup.
+    assert.deepStrictEqual(order, ["cb1", "nextTick", "microtask", "cb2"]);
+});
+
 // ---------------------------------------------------------------- NTIM-01 (global surface present when not blocked)
 test("NTIM-22 globals exist when node:timers is not blocked", () => {
     assert.strictEqual(typeof globalThis.setTimeout, "function");
