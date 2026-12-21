@@ -929,6 +929,29 @@ workerTest("Worker messages reach the parent", async () => {
     }
 });
 
+// Regression: a worker that posts a message immediately before exiting must
+// have that message delivered to the parent before "exit" is emitted, even
+// when the lifecycle pump observes the exit before the port pump drains.
+workerTest("a Worker message posted immediately before exit arrives before exit across iterations", async () => {
+    for (let iteration = 0; iteration < 20; iteration += 1) {
+        const worker = new Worker(
+            `import { parentPort } from "node:worker_threads";
+parentPort.postMessage("before-exit");`,
+            { eval: true },
+        );
+        const events = [];
+        worker.on("message", (value) => events.push(["message", value]));
+        const exited = new Promise((resolve) => {
+            worker.on("exit", (code) => {
+                events.push(["exit", code]);
+                resolve(code);
+            });
+        });
+        assert.strictEquals(await exited, 0, `iteration ${iteration} exit code`);
+        assert.equals(events, [["message", "before-exit"], ["exit", 0]], `iteration ${iteration}`);
+    }
+});
+
 workerTest("terminate resolves and emits exit", async () => {
     const run = startWorker("parentPort.postMessage({ running: true });");
     try {

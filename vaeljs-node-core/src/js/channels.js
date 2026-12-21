@@ -192,6 +192,9 @@
             state.closed = false;
             state.started = false;
             state.pumping = false;
+            state.pumpPromise = null;
+            state.pumpSettled = false;
+            state.pumpWaiters = null;
             state.owner = null;
             state.hasRef = true;
             state.listeners = new NativeMap();
@@ -640,12 +643,26 @@
                 }
             }
         }
+        function settleHostPortPump(state) {
+            state.pumping = false;
+            state.pumpSettled = true;
+            const waiters = state.pumpWaiters;
+            state.pumpWaiters = null;
+            if (waiters !== null && waiters !== undefined) {
+                for (let i = 0; i < waiters.length; i += 1) {
+                    try { waiters[i](true); } catch (_err) {}
+                }
+            }
+        }
         function startHostPortPump(port, state) {
             if (state.host !== true || state.pumping || state.closed) return;
             const transport = requireWtTransport();
             state.pumping = true;
+            state.pumpSettled = false;
+            state.pumpWaiters = null;
             syncHostPortRef(state);
             const pump = async () => {
+              try {
                 for (;;) {
                     let delivery;
                     try {
@@ -677,8 +694,15 @@
                     }
                     state.creationRun(() => dispatchPortEvent(port, "message", workerMessageEvent(data), data));
                 }
+              } finally {
+                settleHostPortPump(state);
+              }
             };
             const pumpPromise = pump();
+            // Tracked so the worker lifecycle pump can await EOF (after the
+            // worker's exit closes its port end) instead of racing a
+            // reserved hostPortNext delivery with a synchronous drain.
+            state.pumpPromise = pumpPromise;
             const ctorDesc = objectCreate(null);
             ctorDesc.value = undefined;
             ctorDesc.writable = false;

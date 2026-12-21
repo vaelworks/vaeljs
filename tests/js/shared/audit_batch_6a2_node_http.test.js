@@ -710,12 +710,12 @@ test("NHTTP-36: agent timeout is reapplied on socket reuse", async () => {
 test("NHTTP-17: idle free sockets are evicted after the agent timeout; maxTotalSockets caps the pool", async () => {
   const server = http.createServer((req, res) => res.end("hi"));
   const port = await listen(server);
-  const agent = new http.Agent({ keepAlive: true, timeout: 80 });
+  const agent = new http.Agent({ keepAlive: true, timeout: 300 });
   await getBody({ host: "127.0.0.1", port, agent });
   await delay(40);
   const pooled = Object.values(agent.freeSockets).reduce((n, l) => n + l.length, 0);
   assert.equal(pooled, 1);
-  await delay(400);
+  await delay(450);
   const after = Object.values(agent.freeSockets).reduce((n, l) => n + l.length, 0);
   assert.equal(after, 0);
   agent.destroy();

@@ -2119,26 +2119,148 @@
         } catch (_err) {}
     }
 
-    function finalizeWorker(worker, state, code) {
+    // Bounded synchronous drain used only when no async host-port pump can
+    // race it: either the pump was never started, or it has settled (the
+    // lifecycle pump awaits it to EOF on natural exit, see below). A
+    // synchronous hostPortReceive drain while a hostPortNext delivery is
+    // reserved in Rust would miss that delivery and could emit later
+    // messages (and "exit") ahead of it, breaking FIFO order. Errors are
+    // reported through `out.hasError`/`out.error` (never a null sentinel,
+    // so a listener throwing null is not swallowed) and delivery uses the
+    // captured EventEmitter emit intrinsic on the worker, matching the
+    // forwarding the host port pump performs — never the mutable
+    // `state.port.emit`.
+    function drainWorkerPortBeforeExit(worker, state, includeHostReceive, out) {
+        const deliver = (isError, value) => {
+            try {
+                if (isError) eeEmitIntrinsic(worker, "messageerror", value);
+                else eeEmitIntrinsic(worker, "message", value);
+            } catch (err) {
+                if (!out.hasError) {
+                    out.hasError = true;
+                    out.error = err;
+                }
+            }
+        };
+        const queue = state.portState.queue;
+        if (arrayIsArray(queue)) {
+            while (queue.length > 0) {
+                deliver(false, workerQueueShift(state.portState));
+            }
+        }
+        if (includeHostReceive && hostPortReceive) {
+            for (let i = 0; i < MAX_QUEUED_MESSAGES; i += 1) {
+                let delivery;
+                try {
+                    delivery = hostPortReceive(state.portId);
+                } catch (_err) {
+                    break;
+                }
+                if (delivery === null || delivery === undefined) break;
+                let data;
+                try {
+                    data = decodeWorkerMessage(delivery);
+                } catch (err) {
+                    deliver(true, err);
+                    continue;
+                }
+                deliver(false, data);
+            }
+        }
+    }
+
+    function finalizeWorker(worker, state, code, portPumpDrained) {
         if (state.exited) {
             releaseWorkerNative(state);
             return;
         }
         state.exited = true;
         state.exitCode = code;
+        const drainOut = objectCreate(null);
+        drainOut.hasError = false;
+        drainOut.error = null;
         try {
             try {
-                closeWorkerPortNative(state);
+                if (state.portForwarding && !state.portState.closed) {
+                    const pumpPromise = state.portState.pumpPromise;
+                    const includeHostReceive = portPumpDrained === true
+                        || pumpPromise === null
+                        || pumpPromise === undefined;
+                    drainWorkerPortBeforeExit(worker, state, includeHostReceive, drainOut);
+                }
             } finally {
-                releaseWorkerNative(state);
+                // Port close and native release run unconditionally, even
+                // if the drain above throws unexpectedly.
+                try {
+                    closeWorkerPortNative(state);
+                } finally {
+                    releaseWorkerNative(state);
+                }
             }
         } finally {
             eeEmitIntrinsic(worker, "exit", code);
         }
+        if (drainOut.hasError) throw drainOut.error;
+    }
+
+    // Awaits the async host-port pump to EOF and reports whether it
+    // settled. Safe (non-hanging) on every path that calls this: on
+    // natural worker exit both cores close the worker's end of the
+    // parent port before delivering the terminal Exit lifecycle event
+    // (Lite: WorkerThreadCompletionGuard::finalize sweeps isolate ports
+    // and push_event(Exit) closes the port pair, for normal, uncaught,
+    // panic and process.exit outcomes; V8 vaeljs-core: finish_worker
+    // closes the port before pushing Exit on every outcome), so the
+    // pump delivers all queued messages in FIFO order then sees EOF.
+    // Lite terminate() likewise closes the port pair synchronously, and
+    // V8 termination reaches the same finish_worker close. A pump
+    // rejection (throwing listener) is not rethrown here: the pump's own
+    // rejection handler in channels.js already rethrows it uncaught.
+    // Never `await pumpPromise` itself: channels.js sets its own
+    // "constructor" to undefined, so PromiseResolve would fall back to
+    // the mutable Promise.prototype.then, which guest code could poison
+    // with a never-settling thenable and hang worker exit/terminate.
+    // Instead wait on the pumpSettled/pumpWaiters state channels.js
+    // settles in the pump's finally, via a fresh NativePromise carrying
+    // an own "constructor" = NativePromise (the fs.js pattern): the
+    // caller's `await` then takes the PromiseResolve fast path
+    // (constructor === intrinsic Promise) and the internal
+    // PerformPromiseThen, never consulting Promise.prototype.then.
+    function awaitWorkerPortPump(state) {
+        const portState = state.portState;
+        const protect = (promise) => {
+            const ctorDesc = objectCreate(null);
+            ctorDesc.value = NativePromise;
+            ctorDesc.writable = false;
+            ctorDesc.enumerable = false;
+            ctorDesc.configurable = false;
+            objectDefineProperty(promise, "constructor", ctorDesc);
+            return promise;
+        };
+        if (!portState.pumping
+            && (portState.pumpSettled === true
+                || portState.pumpPromise === null
+                || portState.pumpPromise === undefined)) {
+            return protect(new NativePromise((resolve) => resolve(true)));
+        }
+        return protect(new NativePromise((resolve) => {
+            if (portState.pumpSettled === true) {
+                resolve(true);
+                return;
+            }
+            let waiters = portState.pumpWaiters;
+            if (waiters === null || waiters === undefined) {
+                waiters = [];
+                portState.pumpWaiters = waiters;
+            }
+            arrayAppend(waiters, resolve);
+        }));
     }
 
     async function pumpWorkerLifecycle(worker, state) {
         let pendingThrow = null;
+        let hasPendingThrow = false;
+        let naturalExit = false;
         try {
             for (;;) {
                 if (state.exited || state.nativeReleased) break;
@@ -2147,12 +2269,16 @@
                     event = await hostWorkerNextEvent(state.id);
                 } catch (err) {
                     if (state.exited || state.nativeReleased) break;
-                    if (pendingThrow === null) pendingThrow = err;
+                    if (!hasPendingThrow) { hasPendingThrow = true; pendingThrow = err; }
                     state.exitCode = state.exitCode === null ? 1 : state.exitCode;
                     break;
                 }
                 if (event === null || event === undefined) {
+                    // Lifecycle EOF: Lite only returns null once the
+                    // worker has exited (port already closed), so this
+                    // is a natural exit for port-drain purposes.
                     if (state.exitCode === null) state.exitCode = 0;
+                    naturalExit = true;
                     break;
                 }
                 if (state.exited || state.nativeReleased) break;
@@ -2168,21 +2294,34 @@
                     } else if (eventType === "exit") {
                         const rawCode = ownOpt(event, "code");
                         state.exitCode = typeof rawCode === "number" ? rawCode : 0;
+                        naturalExit = true;
                         break;
                     }
                 } catch (listenerErr) {
-                    if (pendingThrow === null) pendingThrow = listenerErr;
+                    if (!hasPendingThrow) { hasPendingThrow = true; pendingThrow = listenerErr; }
                 }
             }
         } finally {
             const finalCode = state.exitCode === null ? 0 : state.exitCode;
+            // Only on natural exit (worker end of the port is closed in
+            // both cores before Exit, including error/panic/process.exit
+            // outcomes) await the port pump draining to EOF, so a
+            // reserved hostPortNext delivery cannot be overtaken by the
+            // synchronous drain or by "exit". Other paths (nextEvent
+            // failure, already exited/released) must not await: the port
+            // may still be open and awaiting could hang; finalizeWorker
+            // then skips the host drain while a pump is unsettled.
+            let portPumpDrained = false;
+            if (naturalExit && !state.exited && !state.nativeReleased) {
+                portPumpDrained = await awaitWorkerPortPump(state);
+            }
             try {
-                finalizeWorker(worker, state, finalCode);
+                finalizeWorker(worker, state, finalCode, portPumpDrained);
             } catch (exitErr) {
-                if (pendingThrow === null) pendingThrow = exitErr;
+                if (!hasPendingThrow) { hasPendingThrow = true; pendingThrow = exitErr; }
             }
         }
-        if (pendingThrow !== null) throw pendingThrow;
+        if (hasPendingThrow) throw pendingThrow;
     }
 
     function startWorkerPortForwarding(worker, state) {
@@ -2389,7 +2528,17 @@
             if (state.terminatePromise !== null) return state.terminatePromise;
             state.terminatePromise = (async () => {
                 const code = await hostWorkerTerminate(state.id);
-                if (!state.exited) finalizeWorker(this, state, typeof code === "number" ? code : 0);
+                // Termination closes the worker's port end in both cores
+                // (Lite synchronously in host_worker_terminate; V8 in
+                // finish_worker before Exit), so awaiting pump EOF here
+                // cannot hang and keeps FIFO order vs. "exit". If the
+                // lifecycle pump finalizes first, it awaits the same
+                // pump and the exited guard below makes this a no-op.
+                let portPumpDrained = false;
+                if (!state.exited && state.portForwarding && !state.portState.closed) {
+                    portPumpDrained = await awaitWorkerPortPump(state);
+                }
+                if (!state.exited) finalizeWorker(this, state, typeof code === "number" ? code : 0, portPumpDrained);
                 return typeof code === "number" ? code : 0;
             })();
             return state.terminatePromise;
