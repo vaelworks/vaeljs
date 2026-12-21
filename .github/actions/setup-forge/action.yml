@@ -1,0 +1,144 @@
+name: Install SHA-256-verified Forge v0.2.3
+description: >-
+  Download the OS-matched 0xtlt/forge v0.2.3 archive, verify its pinned
+  SHA-256 (fail closed on mismatch), extract it to FORGE_HOME (default
+  ~/.forge), add FORGE_HOME/bin to GITHUB_PATH, export FORGE_HOME and
+  FORGE_STORE (and FORGE_EXPERIMENTAL_WINDOWS=1 on Windows), restore the
+  Forge store (plus native-cache on Linux/macOS) via actions/cache, then
+  run `forge setup && forge doctor`.
+inputs:
+  cache-key-prefix:
+    description: Shared OS+engine prefix for the Forge cache key (e.g. linux-v8, win-lite).
+    required: true
+    type: string
+  save-cache:
+    description: Accepted for symmetry with save-forge-cache; restore is read-only here.
+    required: false
+    default: "false"
+    type: boolean
+outputs:
+  cache-hit:
+    description: 'true when the exact Forge cache key was restored.'
+    value: '${{ steps.forge-cache-unix.outputs.cache-hit || steps.forge-cache-win.outputs.cache-hit }}'
+runs:
+  using: composite
+  steps:
+    - name: Install verified Forge v0.2.3 (Linux/macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: | # zizmor: ignore[github-env] forge_home is only $HOME/.forge (or a caller-fixed FORGE_HOME under it); no untrusted input reaches GITHUB_PATH/GITHUB_ENV.
+        set -euo pipefail
+        forge_home="${FORGE_HOME:-${HOME}/.forge}"
+        forge_store="${FORGE_STORE:-${forge_home}/store}"
+        mkdir -p "${forge_home}" "${forge_store}"
+        os=$(uname -s)
+        arch=$(uname -m)
+        case "${os}-${arch}" in
+          Linux-x86_64)
+            asset="forge-v0.2.3-x86_64-unknown-linux-gnu.tar.gz"
+            expected_sha256="6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432"
+            ;;
+          Darwin-arm64)
+            asset="forge-v0.2.3-aarch64-apple-darwin.tar.gz"
+            expected_sha256="9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6"
+            ;;
+          *)
+            echo "ERROR: no pinned Forge v0.2.3 asset for ${os}-${arch}" >&2
+            exit 1
+            ;;
+        esac
+        archive="${RUNNER_TEMP}/${asset}"
+        url="https://github.com/0xtlt/forge/releases/download/v0.2.3/${asset}"
+        curl -fsSL --proto '=https' --tlsv1.2 "${url}" -o "${archive}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+        else
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | shasum -a 256 -c -
+        fi
+        tar -xzf "${archive}" -C "${forge_home}"
+        chmod +x "${forge_home}/bin/forge"
+        version_output=$("${forge_home}/bin/forge" --forge-version)
+        case "${version_output}" in
+          *0.2.3*) ;;
+          *) echo "ERROR: unexpected Forge version: ${version_output}" >&2; exit 1 ;;
+        esac
+        printf '%s\n' "${forge_home}/bin" >> "${GITHUB_PATH}"
+        printf 'FORGE_HOME=%s\n' "${forge_home}" >> "${GITHUB_ENV}"
+        printf 'FORGE_STORE=%s\n' "${forge_store}" >> "${GITHUB_ENV}"
+        echo "Installed SHA-256-verified Forge v0.2.3 (${asset})"
+
+    - name: Install verified Forge v0.2.3 (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $forgeHome = if ([string]::IsNullOrWhiteSpace($env:FORGE_HOME)) { Join-Path $env:USERPROFILE '.forge' } else { $env:FORGE_HOME }
+        $forgeStore = if ([string]::IsNullOrWhiteSpace($env:FORGE_STORE)) { Join-Path $forgeHome 'store' } else { $env:FORGE_STORE }
+        New-Item -ItemType Directory -Force -Path $forgeHome | Out-Null
+        New-Item -ItemType Directory -Force -Path $forgeStore | Out-Null
+        switch ($env:PROCESSOR_ARCHITECTURE) {
+          'AMD64' {
+            $asset = 'forge-v0.2.3-x86_64-pc-windows-msvc.tar.gz'
+            $expectedSha256 = 'de69e94701b5cf0fde3437d897d19e08cc676c703d3a9f62cef120362ea42b91'
+          }
+          default { throw "No pinned Forge v0.2.3 asset for architecture $env:PROCESSOR_ARCHITECTURE" }
+        }
+        $archive = Join-Path $env:RUNNER_TEMP $asset
+        $url = "https://github.com/0xtlt/forge/releases/download/v0.2.3/$asset"
+        curl.exe -fsSL --proto '=https' --tlsv1.2 $url -o $archive
+        if ($LASTEXITCODE -ne 0) { throw "curl failed with exit code $LASTEXITCODE" }
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+        if ($actual -ne $expectedSha256) { throw "SHA-256 mismatch for $asset" }
+        tar.exe -xzf $archive -C $forgeHome
+        if ($LASTEXITCODE -ne 0) { throw "tar failed with exit code $LASTEXITCODE" }
+        $forgeExe = Join-Path $forgeHome 'bin\forge.exe'
+        $versionOutput = (& $forgeExe --forge-version | Out-String).Trim()
+        if ($versionOutput -notmatch '0\.2\.3') { throw "Unexpected Forge version: $versionOutput" }
+        [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@(Join-Path $forgeHome 'bin'))
+        [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@(
+          "FORGE_HOME=$forgeHome",
+          "FORGE_STORE=$forgeStore",
+          'FORGE_EXPERIMENTAL_WINDOWS=1'
+        ), [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Installed SHA-256-verified Forge v0.2.3 ($asset)"
+
+    - name: Restore Forge store cache (Linux/macOS)
+      if: runner.os != 'Windows'
+      id: forge-cache-unix
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.forge/store
+          ~/.forge/native-cache
+        key: forge-v0.2.3-${{ runner.os }}-${{ inputs.cache-key-prefix }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          forge-v0.2.3-${{ runner.os }}-${{ inputs.cache-key-prefix }}-
+
+    - name: Restore Forge store cache (Windows)
+      if: runner.os == 'Windows'
+      id: forge-cache-win
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.forge/store
+        key: forge-v0.2.3-${{ runner.os }}-${{ inputs.cache-key-prefix }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          forge-v0.2.3-${{ runner.os }}-${{ inputs.cache-key-prefix }}-
+
+    - name: Forge setup and doctor (Linux/macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        forge setup
+        forge doctor
+
+    - name: Forge setup and doctor (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+        forge setup
+        if ($LASTEXITCODE -ne 0) { throw "forge setup failed with exit code $LASTEXITCODE" }
+        # Non-fatal on Windows: this step can run before MSVC/vcvars init.
+        forge doctor; $global:LASTEXITCODE = 0

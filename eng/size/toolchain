@@ -4,4 +4,4 @@
 # workspace was built with. Change this file deliberately, in its own commit,
 # because a toolchain change moves the byte count for reasons unrelated to the
 # source.
-1.100.0
+1.100.1

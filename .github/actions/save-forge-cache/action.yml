@@ -1,0 +1,34 @@
+name: Save Forge cache
+description: >-
+  Save the Forge store (plus native-cache on Linux/macOS) under the same
+  v0.2.3 shared OS+engine key used by setup-forge. Callers gate this step on
+  `github.event_name == 'push'` (and on the setup-forge cache-hit output)
+  so pull requests remain read-only.
+inputs:
+  cache-key-prefix:
+    description: Shared OS+engine prefix for the Forge cache key (e.g. linux-v8, win-lite).
+    required: true
+    type: string
+  save-cache:
+    description: Only save when "true".
+    required: false
+    default: "false"
+    type: boolean
+runs:
+  using: composite
+  steps:
+    - name: Save Forge store cache (Linux/macOS)
+      if: ${{ inputs.save-cache == 'true' && runner.os != 'Windows' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.forge/store
+          ~/.forge/native-cache
+        key: forge-v0.2.3-${{ runner.os }}-${{ inputs.cache-key-prefix }}-${{ hashFiles('Cargo.lock') }}
+
+    - name: Save Forge store cache (Windows)
+      if: ${{ inputs.save-cache == 'true' && runner.os == 'Windows' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.forge/store
+        key: forge-v0.2.3-${{ runner.os }}-${{ inputs.cache-key-prefix }}-${{ hashFiles('Cargo.lock') }}
