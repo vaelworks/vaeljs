@@ -51,7 +51,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: "1.100.0"
+  RUST_TOOLCHAIN: "1.100.1"
   # mbx forces CARGO_INCREMENTAL=0 in CI; its eager incremental
   # state works with 0 (see ci.yml). Keep 0 for non-mbx fallback runs.
   CARGO_INCREMENTAL: "0"

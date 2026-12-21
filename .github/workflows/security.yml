@@ -44,9 +44,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
-  # `eng/size/toolchain`.
-  RUST_TOOLCHAIN: "1.100.0"
+  # Must stay aligned with `eng/size/toolchain` (`Cargo.toml` records the MSRV
+  # floor separately).
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   cargo-audit:

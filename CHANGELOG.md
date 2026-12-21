@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.26] - 2026-12-21
+
+> **Alpha Pre-Release Notice:** `Vael.permissions` now enforces **deny-by-default** across both CLIs and embedders (`Runtime::new()`, `RuntimeOptions::new()`/`default()`, `HostRuntimeConfig::default()`, and `PermissionEngine::default()`). Review the breaking changes below before upgrading. `latest.txt` remains at `v0.0.0-alpha.25` until the `v0.0.0-alpha.26` GitHub Release assets and crates.io packages are live.
+
+### Breaking Changes
+
+- **Atomic deny-by-default permission cutover (Phase 7):** Switched `vjs` and `vjs-lite` CLIs (`run`, `test`, `repl`, `eval`) and embedder defaults (`Runtime::new()`, `RuntimeOptions::new()`/`default()`, `HostRuntimeConfig::default()`, `PermissionEngine::default()`, and direct `spawn_worker*` helpers) to deny-by-default. CLI runs grant only a composed baseline (`sys:stdout`/`sys:stderr` plus canonical entry-file `fs:read`, overridable by explicit `--deny-*` flags), while embedders can opt into unrestricted execution via `RuntimeOptions::allow_all()` or deny-all via `RuntimeOptions::deny_all()`. Package manager commands (`add`/`install`/`remove`/`update`) remain unaffected by runtime network permissions.
+- **SQLite file-backed policy:** File-backed SQLite databases and migrations in `vael:db`, `vael:db/migrate`, and `node:sqlite` fail closed in checked mode pending VFS anchoring, while hardened `:memory:` databases continue to work.
+
+### Added
+
+- **`Vael.permissions` full enforcement (Phases 3B, 4–6):**
+  - **Phase 3B (Policy VM):** Isolated Policy VM services in `vaeljs-core` and `vaeljs-lite-core` wired to `--policy=<file>` / `VAELJS_POLICY` with `O_NOFOLLOW` single-open validation, 256 KiB read cap, bounded 250 ms watchdog, 32 MiB heap cap, and non-blocking audit queue (`wasm32` explicitly returns `ERR_PERMISSION_POLICY_UNSUPPORTED`).
+  - **Phase 4 (Network & Services):** Rust-boundary `net:connect` / `sys:control` enforcement across `fetch`, `vael:http`, `node:dns`, `node:net`, `node:tls`, `node:http`, `node:https`, `node:http2`, `node:dgram`, `node:quic`, `vael:s3`, `vael:ssh`, `vael:redis`, `vael:nats`, `vael:amqp`, `vael:otel`, and `vaeljs-remote`.
+  - **Phase 5 (Process, Native, Sys & Loaders):** `run:*` and sanitized env enforcement across `vael:exec` and `node:child_process`; `run:worker` + parent ceiling/revocation inheritance in `node:worker_threads`; `ffi:*` and `native:load` enforcement in `vaeljs-ffi` and `vaeljs-napi`; `sys:*`, platform OS/Win32/Darwin/Unix, `HostModule`, and `O_NOFOLLOW` local module loader enforcement across V8 and Lite.
+  - **Phase 6 (Providers & Windows Checked FS):** Reparse-point-safe Windows checked FS in `vaeljs-std/src/fs/checked.rs` and checked-mode enforcement across `vael:archive`, `vael:config`, `vael:keepass`, and `vael:template`.
+- **Package manager suite (`vjs` & `vjs-lite`):** Added `remove`/`rm` (with peer-dependency lockfile pruning), `outdated`, `audit`, `dedupe`, `prune`, `link`, and `unlink` subcommands alongside `add`/`a` and `install`/`i` aliases, preserving default peer-dependency auto-installation and `--no-peer`.
+- **CLI TLS CA & env-file flags:** Added CA trust flags, extra CA environment variables, `--env-file`, `--env-file-if-exists`, and trailing `?` optional syntax (`--env-file <path>?`) across `vjs` and `vjs-lite`.
+- **HTTP/2 server support:** Added opt-in HTTP/2 (`h2c` + HTTP/1.1 auto) support to `vael:http` `ServeOptions`.
+- **Module & language support documentation:** Documented `with { type: "json" | "text" | "bytes" }` import attributes, WinterTC globals, `"vael"` conditional exports, and erasable TypeScript in packages.
+
+### Performance
+
+- **Performance Waves 1–6:** Build-time V8 startup snapshots (`web_globals`, `node_compat`, `npm_cjs`, and lazy facades) and QuickJS precompiled bytecode, lazy builtin loading, `rustix` `poll(2)` / `statx` / `read_dir_names` fast paths, event-driven child exit wakeup, `FastBuffer` proto-swap, `node:http`/`net`/`stream` fast paths, and a coalesced JS timer wheel with a single native wakeup. Both `vjs` and `vjs-lite` surpass `node v26.15.1` across cold start, process spawn, TypeScript strip/eval, filesystem, exec, and zlib benchmarks, with 4.2× `vjs-lite` and 1.8× `vjs` HTTP/2 speedups.
+
+### Changed & Fixed
+
+- **CI & Dependencies:** Adopted `0xtlt/forge v0.2.3` and parallelized CI test execution (R1–R6); aligned `RUST_TOOLCHAIN` to `1.100.1` across workflows; applied Dependabot updates (`#20`–`#26`: `toml` 1.2, `saphyr` 0.4.1, `codeql-action` 4.39.7, `install-action` 2.91.3, `brotli` 9.1.6, `tracing` 0.1.45).
+- **Security & Stability:** Resolved CodeQL JS alerts (`#822`–`#841`), hardened timer wheel against global poisoning and `Promise[Symbol.species]`, and fixed V8 snapshot warmup stack walking, blocking pool concurrency, and cross-platform CI/permission edge cases.
+
 ## [0.0.0-alpha.25] - 2026-12-19
 
 ### Added
