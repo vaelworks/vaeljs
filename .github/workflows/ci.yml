@@ -2897,7 +2897,7 @@ jobs:
           set -euo pipefail
           forge build --locked -p vaeljs --bin vjs
           ./target/debug/vjs --allow-all test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 3 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
       - name: Execute real Node-API shared objects (native-addons)
         run: |
           set -euo pipefail
@@ -3073,7 +3073,7 @@ jobs:
           set -euo pipefail
           forge build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
           ./target/debug/vjs-lite --allow-all test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 3 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 2 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
   ci-summary:
     name: CI Gate
     if: always()
