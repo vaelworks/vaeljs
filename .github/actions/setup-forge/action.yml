@@ -10,12 +10,10 @@ inputs:
   cache-key-prefix:
     description: Shared OS+engine prefix for the Forge cache key (e.g. linux-v8, win-lite).
     required: true
-    type: string
   save-cache:
     description: Accepted for symmetry with save-forge-cache; restore is read-only here.
     required: false
     default: "false"
-    type: boolean
 outputs:
   cache-hit:
     description: 'true when the exact Forge cache key was restored.'

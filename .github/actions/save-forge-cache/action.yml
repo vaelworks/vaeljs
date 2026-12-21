@@ -8,12 +8,10 @@ inputs:
   cache-key-prefix:
     description: Shared OS+engine prefix for the Forge cache key (e.g. linux-v8, win-lite).
     required: true
-    type: string
   save-cache:
     description: Only save when "true".
     required: false
     default: "false"
-    type: boolean
 runs:
   using: composite
   steps:
