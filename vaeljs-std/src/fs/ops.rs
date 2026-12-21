@@ -1088,6 +1088,68 @@ fn create_unique_temp_file(parent: &Path) -> Result<(FileCleanupGuard, File), Fs
     })
 }
 
+/// Reads a regular file whose size `expected` came from metadata taken on
+/// the already-open handle: one fill loop into an exact-size buffer, then
+/// a one-byte probe so a file that grew after the metadata snapshot still
+/// reads to EOF (bounded by `max_bytes` when set, matching the previous
+/// `take(limit + 1)` overflow detection). A file that shrank mid-read
+/// yields its short prefix, matching the previous `read_to_end`
+/// behaviour. This replaces the generic `take().read_to_end()` machinery
+/// (stack probes + reserve arithmetic) with the two `read` calls a
+/// regular file actually needs.
+fn read_known_size(
+    file: &File,
+    expected: usize,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, FsError> {
+    // `Read` is implemented for `&File` with a `&mut &File` receiver.
+    let mut file = file;
+    let mut buf = vec![0u8; expected];
+    let mut filled = 0usize;
+    while filled < expected {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => {
+                buf.truncate(filled);
+                return Ok(buf);
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(map_io_error(err)),
+        }
+    }
+    let mut probe = [0u8; 1];
+    loop {
+        match file.read(&mut probe) {
+            Ok(0) => return Ok(buf),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(map_io_error(err)),
+        }
+    }
+    buf.push(probe[0]);
+    if let Some(limit) = max_bytes {
+        if buf.len() > limit {
+            return Err(FsError::TooLarge {
+                limit: limit as u64,
+                actual: None,
+            });
+        }
+        let room = limit.saturating_add(1).saturating_sub(buf.len()) as u64;
+        file.take(room)
+            .read_to_end(&mut buf)
+            .map_err(map_io_error)?;
+        if buf.len() > limit {
+            return Err(FsError::TooLarge {
+                limit: limit as u64,
+                actual: None,
+            });
+        }
+    } else {
+        file.read_to_end(&mut buf).map_err(map_io_error)?;
+    }
+    Ok(buf)
+}
+
 /// Reads the entire file at `path` into memory, optionally enforcing a byte limit.
 ///
 /// Follows symbolic links. Rejects empty paths and paths containing NUL bytes
@@ -1150,6 +1212,14 @@ pub fn read_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<Vec<u8>
                 actual: Some(meta.len()),
             });
         }
+        if let (Some(expected), Some(limit)) = (
+            usize::try_from(meta.len())
+                .ok()
+                .filter(|len| *len <= MAX_PREALLOC_BYTES),
+            usize::try_from(max_bytes).ok(),
+        ) {
+            return read_known_size(&file, expected, Some(limit));
+        }
         let initial_cap = if meta.is_file() {
             usize::try_from(meta.len().min(max_bytes))
                 .unwrap_or(0)
@@ -1175,6 +1245,12 @@ pub fn read_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<Vec<u8>
         }
         Ok(buf)
     } else {
+        if let Some(expected) = usize::try_from(meta.len())
+            .ok()
+            .filter(|len| *len <= MAX_PREALLOC_BYTES)
+        {
+            return read_known_size(&file, expected, None);
+        }
         let initial_cap = if meta.is_file() {
             usize::try_from(meta.len())
                 .unwrap_or(0)
@@ -1227,6 +1303,12 @@ pub fn read_regular_file(path: impl AsRef<Path>, max_bytes: usize) -> Result<Vec
             limit,
             actual: Some(meta.len()),
         });
+    }
+    if let Some(expected) = usize::try_from(meta.len())
+        .ok()
+        .filter(|len| *len <= MAX_PREALLOC_BYTES)
+    {
+        return read_known_size(&file, expected, Some(max_bytes));
     }
     let initial_cap = usize::try_from(meta.len().min(limit))
         .unwrap_or(0)
@@ -1743,6 +1825,236 @@ pub fn lstat(path: impl AsRef<Path>) -> Result<FileInfo, FsError> {
     Ok(file_info_from_metadata(&meta))
 }
 
+/// Flat stat slots for the `node:fs` fast paths: layout
+/// `[flags, dev, mode, nlink, uid, gid, rdev, blksize, ino, size,
+/// blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs]` (flags bits
+/// `1=file 2=dir 4=symlink 8=fifo 16=socket 32=block 64=char`), exactly
+/// the values [`stat`]/[`lstat`] would report through [`FileInfo`],
+/// without building the `*Ns` fields or `Permissions` wrappers the
+/// flat consumers never read. `follow` selects `stat` vs `lstat`
+/// semantics (including the no-follow path normalization).
+pub fn stat_flat_slots(path: impl AsRef<Path>, follow: bool) -> Result<[f64; 15], FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    let effective: Cow<'_, Path> = if follow {
+        Cow::Borrowed(path)
+    } else {
+        normalize_no_follow_path(path)?
+    };
+    // Linux fast path: one raw `statx` syscall (~70-90 ns less than the
+    // `std::fs::metadata` wrapper measured on this toolchain) with the
+    // slot fields converted straight from the timestamp/mode fields.
+    // Any unavailability (ENOSYS/EINVAL/EPERM from old kernels or seccomp, or
+    // a mask missing the basic timestamps) falls back to `std` below.
+    #[cfg(all(unix, target_os = "linux"))]
+    if let Some(slots) = stat_slots_statx(effective.as_ref(), follow)? {
+        return Ok(slots);
+    }
+    let meta = if follow {
+        fs::metadata(effective.as_ref()).map_err(map_io_error)?
+    } else {
+        fs::symlink_metadata(effective.as_ref()).map_err(map_io_error)?
+    };
+    Ok(stat_slots_from_metadata(&meta))
+}
+
+/// Mirrors [`system_time_to_ms_f64`] for a raw `(sec, nsec)` timestamp
+/// with `nsec < 1_000_000_000` (the `statx` invariant): post-epoch
+/// times take the duration directly; pre-epoch times negate the
+/// epoch-minus-time duration, exactly as `SystemTime::duration_since`
+/// decomposes them.
+#[cfg(all(unix, target_os = "linux"))]
+fn statx_ts_to_ms_f64(sec: i64, nsec: u32) -> f64 {
+    if sec >= 0 || nsec == 0 {
+        (sec as f64 + f64::from(nsec) / 1_000_000_000.0) * 1000.0
+    } else {
+        -((-(sec as f64) - 1.0 + (1_000_000_000 - nsec) as f64 / 1_000_000_000.0) * 1000.0)
+    }
+}
+
+/// Mirrors [`system_time_to_ms`] (truncating whole milliseconds) for a
+/// raw `(sec, nsec)` timestamp; `None` on overflow (caller falls back
+/// to the `std` path, which saturates to `0.0` via `Option`).
+#[cfg(all(unix, target_os = "linux"))]
+fn statx_ts_to_ms_i64(sec: i64, nsec: u32) -> Option<i64> {
+    if sec >= 0 {
+        sec.checked_mul(1000)
+            .and_then(|ms| ms.checked_add(i64::from(nsec / 1_000_000)))
+    } else if nsec == 0 {
+        sec.checked_mul(1000)
+    } else {
+        let whole = sec.checked_neg()?.checked_sub(1)?;
+        let millis = whole
+            .checked_mul(1000)
+            .and_then(|ms| ms.checked_add(i64::from((1_000_000_000 - nsec) / 1_000_000)))?;
+        millis.checked_neg()
+    }
+}
+
+/// `rustix`-`statx` slot fill (Linux): `Ok(Some(slots))` on success,
+/// `Ok(None)` when the syscall or mask is unavailable (fall back to
+/// `std`), `Err` for genuine IO failures (mapped like `std` errors).
+///
+/// Uses `rustix::fs::statx` (raw `linux_raw` syscall) rather than the
+/// libc wrapper, so no `statx@GLIBC_*` dynamic symbol is introduced
+/// and the musl baseline assumed by other `libc` callers is preserved.
+/// `ENOSYS`/`EINVAL`/`EPERM` (old kernels, seccomp denying `statx`)
+/// fall back to `std::fs::metadata`/`symlink_metadata`.
+#[cfg(all(unix, target_os = "linux"))]
+fn stat_slots_statx(path: &Path, follow: bool) -> Result<Option<[f64; 15]>, FsError> {
+    use rustix::fs::{AtFlags, CWD, FileType, StatxFlags};
+    use rustix::io::Errno;
+
+    let stx = match rustix::fs::statx(
+        CWD,
+        path,
+        if follow {
+            AtFlags::empty()
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        },
+        StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+    ) {
+        Ok(stx) => stx,
+        Err(Errno::NOSYS | Errno::INVAL | Errno::PERM) => return Ok(None),
+        Err(err) => return Err(map_io_error(err.into())),
+    };
+    let time_mask = StatxFlags::ATIME | StatxFlags::MTIME | StatxFlags::CTIME;
+    if stx.stx_mask & time_mask.bits() != time_mask.bits() {
+        return Ok(None);
+    }
+    let flags = match FileType::from_raw_mode(u32::from(stx.stx_mode)) {
+        FileType::RegularFile => 1.0,
+        FileType::Directory => 2.0,
+        FileType::Symlink => 4.0,
+        FileType::Fifo => 8.0,
+        FileType::Socket => 16.0,
+        FileType::BlockDevice => 32.0,
+        FileType::CharacterDevice => 64.0,
+        FileType::Unknown => 0.0,
+    };
+    let Some(mtime_ms) = statx_ts_to_ms_i64(stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec) else {
+        return Ok(None);
+    };
+    let birthtime_ms = if stx.stx_mask & StatxFlags::BTIME.bits() != 0 {
+        statx_ts_to_ms_f64(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)
+    } else {
+        0.0
+    };
+    Ok(Some([
+        flags,
+        rustix::fs::makedev(stx.stx_dev_major, stx.stx_dev_minor) as f64,
+        f64::from(stx.stx_mode),
+        f64::from(stx.stx_nlink),
+        f64::from(stx.stx_uid),
+        f64::from(stx.stx_gid),
+        rustix::fs::makedev(stx.stx_rdev_major, stx.stx_rdev_minor) as f64,
+        f64::from(stx.stx_blksize),
+        stx.stx_ino as f64,
+        stx.stx_size as f64,
+        stx.stx_blocks as f64,
+        statx_ts_to_ms_f64(stx.stx_atime.tv_sec, stx.stx_atime.tv_nsec),
+        mtime_ms as f64,
+        (stx.stx_ctime.tv_sec as f64) * 1000.0 + f64::from(stx.stx_ctime.tv_nsec) / 1_000_000.0,
+        birthtime_ms,
+    ]))
+}
+
+fn stat_slots_from_metadata(meta: &Metadata) -> [f64; 15] {
+    let file_type = meta.file_type();
+    let mut flags = 0.0f64;
+    if file_type.is_file() {
+        flags += 1.0;
+    }
+    if file_type.is_dir() {
+        flags += 2.0;
+    }
+    if file_type.is_symlink() {
+        flags += 4.0;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if file_type.is_fifo() {
+            flags += 8.0;
+        }
+        if file_type.is_socket() {
+            flags += 16.0;
+        }
+        if file_type.is_block_device() {
+            flags += 32.0;
+        }
+        if file_type.is_char_device() {
+            flags += 64.0;
+        }
+    }
+    let modified_ms = meta.modified().ok().and_then(system_time_to_ms);
+    #[cfg(unix)]
+    let (mode, ctime_ms, uid, gid, dev, ino, nlink, rdev, blksize, blocks) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (
+            meta.mode(),
+            Some((meta.ctime() as f64) * 1000.0 + (meta.ctime_nsec() as f64) / 1_000_000.0),
+            meta.uid(),
+            meta.gid(),
+            meta.dev(),
+            meta.ino(),
+            meta.nlink(),
+            meta.rdev(),
+            meta.blksize(),
+            meta.blocks(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (mode, ctime_ms, uid, gid, dev, ino, nlink, rdev, blksize, blocks) = {
+        let readonly = meta.permissions().readonly();
+        let mode = if file_type.is_dir() {
+            if readonly { 0o040_555 } else { 0o040_755 }
+        } else if file_type.is_symlink() {
+            0o120_777
+        } else if readonly {
+            0o100_444
+        } else {
+            0o100_644
+        };
+        (
+            mode,
+            modified_ms.map(|ms| ms as f64),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    [
+        flags,
+        dev as f64,
+        f64::from(mode),
+        nlink as f64,
+        f64::from(uid),
+        f64::from(gid),
+        rdev as f64,
+        blksize as f64,
+        ino as f64,
+        meta.len() as f64,
+        blocks as f64,
+        meta.accessed()
+            .ok()
+            .and_then(system_time_to_ms_f64)
+            .unwrap_or(0.0),
+        modified_ms.map(|ms| ms as f64).unwrap_or(0.0),
+        ctime_ms.unwrap_or(0.0),
+        meta.created()
+            .ok()
+            .and_then(system_time_to_ms_f64)
+            .unwrap_or(0.0),
+    ]
+}
+
 /// Classifies a directory entry without following links.
 ///
 /// On Windows, `is_symlink_or_reparse` treats directory junctions and other
@@ -1816,6 +2128,48 @@ pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<DirEntry>, FsError> {
     }
 
     Ok(entries)
+}
+
+/// Lists direct entry names in operating-system order, without the
+/// per-entry file-type classification [`read_dir`] performs. Names that
+/// are not valid UTF-8 are decoded with U+FFFD replacement characters,
+/// matching [`read_dir`] (NFS-24).
+pub fn read_dir_names(path: impl AsRef<Path>) -> Result<Vec<String>, FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    #[cfg(unix)]
+    let result = {
+        // `rustix` readdir borrows each name from the kernel buffer:
+        // one allocation per entry (the owned `String`) instead of
+        // `std`'s `OsString` clone plus the lossy conversion copy.
+        // Order stays operating-system order, matching [`read_dir`].
+        use rustix::fs::Dir;
+        let dir = File::open(path).map_err(map_io_error)?;
+        let mut names = Vec::new();
+        for item in Dir::read_from(&dir).map_err(pinned::fs_error)? {
+            let entry = item.map_err(pinned::fs_error)?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            names.push(match name.to_str() {
+                Ok(text) => text.to_owned(),
+                Err(_) => String::from_utf8_lossy(name.to_bytes()).into_owned(),
+            });
+        }
+        Ok(names)
+    };
+    #[cfg(not(unix))]
+    let result = {
+        let iter = fs::read_dir(path).map_err(map_io_error)?;
+        let mut names = Vec::new();
+        for item in iter {
+            let entry = item.map_err(map_io_error)?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        Ok(names)
+    };
+    result
 }
 
 fn path_to_utf8(path: &Path) -> Result<String, FsError> {

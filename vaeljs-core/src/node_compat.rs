@@ -76,12 +76,12 @@ use vaeljs_node_core::fs::{
     RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chmod_checked_nofollow, chown,
     chown_checked_nofollow, copy_file, copy_file_checked_nofollow, cp, exists, lchmod, lchown,
     link, link_checked_nofollow, lstat, lutimes, mkdir_checked_nofollow, mkdir_with_mode,
-    open_flag_constants, parse_open_flags, read_dir, read_dir_checked_nofollow, read_dir_recursive,
-    read_dir_recursive_checked_nofollow, read_file, read_file_checked_nofollow, readlink, realpath,
-    remove, remove_checked_nofollow, rename, rename_checked_nofollow, stat, stat_checked_nofollow,
-    statfs, symlink, symlink_checked_nofollow, truncate, truncate_checked_nofollow,
-    unlink_checked_nofollow, utimes, utimes_checked_nofollow, write_file_checked_nofollow,
-    write_file_with_creation_mode,
+    open_flag_constants, parse_open_flags, read_dir, read_dir_checked_nofollow, read_dir_names,
+    read_dir_recursive, read_dir_recursive_checked_nofollow, read_file, read_file_checked_nofollow,
+    readlink, realpath, remove, remove_checked_nofollow, rename, rename_checked_nofollow, stat,
+    stat_checked_nofollow, stat_flat_slots, statfs, symlink, symlink_checked_nofollow, truncate,
+    truncate_checked_nofollow, unlink_checked_nofollow, utimes, utimes_checked_nofollow,
+    write_file_checked_nofollow, write_file_with_creation_mode,
 };
 #[cfg(feature = "npm")]
 use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
@@ -5698,21 +5698,17 @@ fn node_symlink_target_check(
 #[buffer]
 fn op_node_fs_read_file_sync(
     state: &mut OpState,
-    #[string] path: String,
+    #[string] path: &str,
 ) -> Result<Vec<u8>, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
-        vaeljs_module_policy::permissions::FsVerb::Read,
-        &path,
-        false,
-    )?;
     let options = ReadOptions {
         max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
     };
     if snap.checked {
+        let resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, path, false)?;
         read_file_checked_nofollow(&resolved, options).map_err(NodeOpError::from_fs)
     } else {
-        read_file(resolved, options).map_err(NodeOpError::from_fs)
+        read_file(std::path::Path::new(path), options).map_err(NodeOpError::from_fs)
     }
 }
 
@@ -5851,34 +5847,69 @@ fn op_node_fs_stat_sync_flat<'s, 'i>(
     follow: bool,
     scratch: v8::Local<'s, v8::Value>,
 ) -> Result<(), NodeOpError> {
+    // Validate the scratch before the syscall: the geometry checks
+    // below are the whole contract this op needs (a view holding at
+    // least 120 bytes over a live, mutable, non-shared store). The
+    // shrunk-resizable ambiguity the pristine-intrinsic probe exists
+    // for only arises for zero-length views, which the 120-byte
+    // requirement rejects geometrically (`end <= store.byte_length()`
+    // catches every shrunk case at this length), so no validator
+    // lookup or second detached check is needed here. No JS runs
+    // while the synchronous op executes, so the resolved range stays
+    // valid across the stat.
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(scratch) else {
+        return Err(NodeOpError::type_err("stat scratch must be a Float64Array"));
+    };
+    let Some(buffer) = view.buffer(scope) else {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    };
+    if buffer.was_detached() {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+    }
+    if buffer.is_immutable() {
+        return Err(NodeOpError::type_err("ArrayBufferView buffer is immutable"));
+    }
+    let store = buffer.get_backing_store();
+    if store.is_shared() {
+        return Err(NodeOpError::type_err(
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    let offset = view.byte_offset();
+    let end = offset.checked_add(view.byte_length()).ok_or_else(|| {
+        NodeOpError::type_err("ArrayBufferView buffer is detached or out of bounds")
+    })?;
+    if end > store.byte_length() {
+        return Err(NodeOpError::type_err(
+            "ArrayBufferView buffer is detached or out of bounds",
+        ));
+    }
+    if end - offset < 15 * 8 {
+        return Err(NodeOpError::type_err("stat scratch must hold 15 f64 slots"));
+    }
     let snap = node_fs_perm_snapshot(state);
-    let info = if snap.checked {
+    let mut slots = [0.0f64; 15];
+    if snap.checked {
         let resolved = snap.check(
             vaeljs_module_policy::permissions::FsVerb::Read,
             path,
             !follow,
         )?;
-        stat_checked_nofollow(&resolved, follow).map_err(NodeOpError::from_fs)?
-    } else if follow {
-        stat(std::path::Path::new(path)).map_err(NodeOpError::from_fs)?
+        let info = stat_checked_nofollow(&resolved, follow).map_err(NodeOpError::from_fs)?;
+        fill_stat_flat(&info, &mut slots);
     } else {
-        lstat(std::path::Path::new(path)).map_err(NodeOpError::from_fs)?
-    };
-    let (store, offset, end) = v8_view_store_slice_mut(
-        scope,
-        pristine_view_validators(state),
-        scratch,
-        "stat scratch must be a Float64Array",
-    )?;
+        // Sealed fast path: lean slots straight from the metadata,
+        // skipping the `FileInfo` `*Ns`/`Permissions` construction.
+        slots =
+            stat_flat_slots(std::path::Path::new(path), follow).map_err(NodeOpError::from_fs)?;
+    }
     let bytes = v8_store_slice_mut(&store, offset, end)?;
-    if bytes.len() < 15 * 8 {
-        return Err(NodeOpError::type_err("stat scratch must hold 15 f64 slots"));
-    }
-    let mut slots = [0.0f64; 15];
-    fill_stat_flat(&info, &mut slots);
-    for (i, slot) in slots.iter().enumerate() {
-        bytes[i * 8..i * 8 + 8].copy_from_slice(&slot.to_ne_bytes());
-    }
+    // SAFETY: `slots` is a live, aligned `[f64; 15]`; its native-endian
+    // byte layout is exactly the `to_ne_bytes` sequence per slot, and
+    // `bytes` was just validated to hold 120 bytes. No JS runs while
+    // the scratch slice is live.
+    let slot_bytes = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<u8>(), 15 * 8) };
+    bytes[..15 * 8].copy_from_slice(slot_bytes);
     Ok(())
 }
 
@@ -5937,19 +5968,17 @@ fn op_node_fs_readdir_names_sync(
         false,
     )?;
     let resolved_text = resolved.to_string_lossy();
-    let entries = if snap.checked {
-        read_dir_checked_nofollow(std::path::Path::new(resolved_text.as_ref()))
-            .map_err(NodeOpError::from_fs)?
-    } else {
-        read_dir(resolved_text.as_ref()).map_err(NodeOpError::from_fs)?
-    };
+    if !snap.checked {
+        // Fast path: names only, no per-entry type classification.
+        return read_dir_names(resolved_text.as_ref()).map_err(NodeOpError::from_fs);
+    }
+    let entries = read_dir_checked_nofollow(std::path::Path::new(resolved_text.as_ref()))
+        .map_err(NodeOpError::from_fs)?;
     let mut names = Vec::with_capacity(entries.len());
     for entry in entries {
-        if snap.checked {
-            let child = std::path::Path::new(resolved_text.as_ref()).join(&entry.name);
-            if !snap.visible(&child.to_string_lossy(), entry.is_directory) {
-                continue;
-            }
+        let child = std::path::Path::new(resolved_text.as_ref()).join(&entry.name);
+        if !snap.visible(&child.to_string_lossy(), entry.is_directory) {
+            continue;
         }
         names.push(entry.name);
     }

@@ -13,14 +13,17 @@
     function isNpmFsPath(path) {
         if (!hasNpmFs) return false;
         if (typeof path === "string") {
-            const first = stringSlice(path, 0, 1);
+            // Char-code tests avoid allocating 1-char string slices on
+            // every fs call (the boot-captured intrinsic is used, never
+            // the mutable `String.prototype` method).
+            const first = bootStringCharCodeAt(path, 0);
             // Only `/` is absolute on POSIX: a leading `\` or a drive-like
             // `C:/`/`C:\` spelling is an ordinary relative path there and
             // must still fall through to the virtual-path check below.
-            const absolute = first === "/"
-                || (fsPathSepIsWindows && (first === "\\"
-                    || (stringSlice(path, 1, 2) === ":"
-                        && (stringSlice(path, 2, 3) === "/" || stringSlice(path, 2, 3) === "\\"))));
+            const absolute = first === 47
+                || (fsPathSepIsWindows && (first === 92
+                    || (bootStringCharCodeAt(path, 1) === 58
+                        && (bootStringCharCodeAt(path, 2) === 47 || bootStringCharCodeAt(path, 2) === 92))));
             if (absolute) {
                 if (fsPathSepIsWindows) {
                     if (stringIndexOf(stringToLowerCase(path), "__vael_npm__") === -1) return false;
@@ -719,6 +722,19 @@
         );
     }
 
+    // String fast path for `toFsPath`: one call instead of the nested
+    // `toFsPath` + `rejectNulPath` pair on the hot sync paths. Semantics
+    // are identical (same EINVAL error on NUL); non-strings delegate.
+    function fastResolvedPath(path) {
+        if (typeof path === "string") {
+            if (stringIndexOf(path, "\0") !== -1) {
+                throw makeNodeError(makeError, "EINVAL", "path must not contain a NUL byte");
+            }
+            return path;
+        }
+        return toFsPath(path);
+    }
+
     // -------------------------------------------------------------------------
     // node:fs & node:fs/promises
     // -------------------------------------------------------------------------
@@ -1180,6 +1196,20 @@
         && bootProtos.typedArrayCtors.Float64Array !== undefined
         ? new bootProtos.typedArrayCtors.Float64Array(15)
         : null;
+    // Cached host entries for the hot sync paths. Captured here — after
+    // the npm-routing and permission-gate wraps above have installed
+    // the final `host.*` values in place — so the wrappers are still
+    // honored (the captured references ARE the wrapped functions) and
+    // the private host bag is never re-read per call.
+    const statSyncFlatOp = statScratch !== null && typeof host.fsStatSyncFlat === "function"
+        ? host.fsStatSyncFlat
+        : null;
+    const statSyncDtoOp = host.fsStatSync;
+    const fsReadFileSyncOp = host.fsReadFileSync;
+    const fsWriteFileSyncOp = host.fsWriteFileSync;
+    const fsReaddirNamesSyncOp = typeof host.fsReaddirNamesSync === "function"
+        ? host.fsReaddirNamesSync
+        : null;
 
     // Wave 3: `Stats` carries direct own data fields (declared as
     // class fields, which use Define semantics and are therefore
@@ -1270,6 +1300,9 @@
                 // scratch or the async `Vec<f64>` array). Slot reads
                 // and field assignments run synchronously with no
                 // guest re-entry, so the scratch cannot be mixed.
+                // The class fields above pre-create own properties
+                // (Define semantics), so these stores can never reach
+                // a polluted `Object.prototype` setter.
                 // (`flatFlags` is now only the flat-path sentinel;
                 // the predicates derive from `mode` directly.)
                 this.dev = raw[1];
@@ -1947,24 +1980,53 @@
 
     function statSyncImpl(path, options, follow) {
         // `undefined`/`null` options parse to exactly these defaults;
-        // skip the options-object allocation on the hot path.
-        const parsed = options === undefined || options === null
-            ? { bigint: false, throwIfNoEntry: true }
-            : parseStatOptions(options);
+        // keep them in primitives so the hot path allocates no
+        // options object at all.
+        let bigint = false;
+        let throwIfNoEntry = true;
+        if (options !== undefined && options !== null) {
+            const parsed = parseStatOptions(options);
+            bigint = parsed.bigint;
+            throwIfNoEntry = parsed.throwIfNoEntry;
+        }
         try {
-            const resolved = toFsPath(path);
+            // Inlined `fastResolvedPath` + `isNpmFsPath` (keep the two
+            // in sync): the string cases avoid two nested calls per
+            // `statSync`, which dominates on interpreter engines.
+            let resolved;
+            if (typeof path === "string") {
+                if (stringIndexOf(path, "\0") !== -1) {
+                    throw makeNodeError(makeError, "EINVAL", "path must not contain a NUL byte");
+                }
+                resolved = path;
+            } else {
+                resolved = toFsPath(path);
+            }
             // Flat fast path (FS-4): one crossing fills the reused
             // scratch; the Rust op enforces the same permission check
             // as the DTO op. Bigint and npm-virtual paths keep the DTO.
-            if (!parsed.bigint && statScratch !== null
-                && typeof host.fsStatSyncFlat === "function"
-                && !isNpmFsPath(resolved)) {
-                host.fsStatSyncFlat(resolved, follow, statScratch);
-                return statsFromFlat(statScratch);
+            if (!bigint && statSyncFlatOp !== null) {
+                let npm = false;
+                if (hasNpmFs) {
+                    const first = bootStringCharCodeAt(resolved, 0);
+                    const absolute = first === 47
+                        || (fsPathSepIsWindows && (first === 92
+                            || (bootStringCharCodeAt(resolved, 1) === 58
+                                && (bootStringCharCodeAt(resolved, 2) === 47 || bootStringCharCodeAt(resolved, 2) === 92))));
+                    npm = absolute
+                        ? (fsPathSepIsWindows
+                            ? stringIndexOf(stringToLowerCase(resolved), "__vael_npm__") !== -1
+                            : stringIndexOf(resolved, "__vael_npm__") !== -1)
+                        : rawIsNpmFsPath(resolved);
+                }
+                if (!npm) {
+                    statSyncFlatOp(resolved, follow, statScratch);
+                    return new Stats(statScratch, statScratch[0]);
+                }
             }
-            return makeStats(host.fsStatSync(resolved, follow), parsed.bigint);
+            return makeStats(statSyncDtoOp(resolved, follow), bigint);
         } catch (err) {
-            if (!parsed.throwIfNoEntry && isNoEntryError(err)) return undefined;
+            if (!throwIfNoEntry && isNoEntryError(err)) return undefined;
             throw err;
         }
     }
@@ -3127,6 +3189,12 @@
     // and the callback APIs, so callbacks never dispatch through the
     // mutable `fsSyncFields`/`fsPromisesMod` objects (SEC-R2-9).
     function readFileSyncImpl(path, options) {
+        // Default-options fast path: `parseReadFileOptions(undefined)`
+        // is exactly `{ encoding: null, flag: undefined, signal: null }`,
+        // so no options parse, abort check, or flag branch is needed.
+        if (options === undefined || options === null) {
+            return toBufferFast(fsReadFileSyncOp(fastResolvedPath(path)));
+        }
         const opts = parseReadFileOptions(options);
         assertNotAborted(opts.signal);
         const resolved = toFsPath(path);
@@ -3137,6 +3205,14 @@
     }
 
     function writeFileSyncImpl(path, data, options) {
+        // Default-options fast path: `defaultWriteFileOptions` is
+        // create+truncate, mode 0o666, no appended/extended flags —
+        // mask bits 1 (create) | 4 (truncate), matching
+        // `writeFileWithOptionsSync`'s packing below.
+        if ((options === undefined || options === null) && typeof fsWriteFileSyncOp === "function") {
+            fsWriteFileSyncOp(fastResolvedPath(path), fsToBytes(data, "utf8"), false, 0o666, 5, 0);
+            return;
+        }
         writeFileWithOptionsSync(toFsPath(path), data, writeOptions(options, false));
     }
 
@@ -3150,7 +3226,13 @@
     }
 
     function readdirSyncImpl(path, options) {
-        const resolved = toFsPath(path);
+        const resolved = fastResolvedPath(path);
+        // Default-options fast path: `readdirFlags(undefined)` is
+        // exactly the name-only shape below, with no flags object.
+        if ((options === undefined || options === null)
+            && fsReaddirNamesSyncOp !== null && !isNpmFsPath(resolved)) {
+            return fsReaddirNamesSyncOp(resolved);
+        }
         const flags = readdirFlags(options);
         // Name-only fast path (FS-4): no DirEntry DTOs or wrapper
         // objects when the caller only wants strings.

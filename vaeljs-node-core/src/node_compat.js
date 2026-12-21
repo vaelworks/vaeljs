@@ -2958,13 +2958,19 @@
     // host result always has `byteOffset === 0` and an exact,
     // unshared backing buffer, so wrapping it as a Buffer needs no
     // constructor dispatch (`throwIfOutOfBoundsView` + `typeof`
-    // ladder in `BufferImpl`). `reflectConstruct` with
-    // `BufferImpl` as newTarget is exactly the ArrayBuffer branch
-    // of the `BufferImpl` constructor. Any other view (subarray
-    // with offset, existing Buffer) falls back to `toBuffer`.
+    // ladder in `BufferImpl` — measured at ~2.7 µs per call in V8,
+    // more than the read itself). Proto-swap construction (Node's
+    // FastBuffer technique): `BufferImpl` adds no internal slots
+    // beyond the typed-array ones, so a plain Uint8Array view over
+    // the same buffer re-prototyped to `BufferImpl.prototype` is
+    // indistinguishable from a constructed Buffer. Any other view
+    // (subarray with offset, existing Buffer) falls back to
+    // `toBuffer`.
     function toBufferFast(u8) {
         if (taByteOffsetOf(u8) === 0) {
-            return reflectConstruct(BufferImpl, [taBufferOf(u8), 0, taByteLengthOf(u8)], BufferImpl);
+            const view = new makeUint8Array(taBufferOf(u8), 0, taByteLengthOf(u8));
+            objectSetPrototypeOf(view, BufferImpl.prototype);
+            return view;
         }
         return toBuffer(u8);
     }

@@ -64,11 +64,12 @@ use vaeljs_node_core::fs::{
     chmod_checked_nofollow, chown, chown_checked_nofollow, copy_file, copy_file_checked_nofollow,
     cp, exists, lchmod, lchown, link, link_checked_nofollow, lstat, lutimes,
     mkdir_checked_nofollow, mkdir_with_mode, open_flag_constants, parse_open_flags, read_dir,
-    read_dir_checked_nofollow, read_dir_recursive, read_dir_recursive_checked_nofollow, read_file,
-    read_file_checked_nofollow, readlink, realpath, remove, remove_checked_nofollow, rename,
-    rename_checked_nofollow, stat, stat_checked_nofollow, statfs, symlink,
-    symlink_checked_nofollow, truncate, truncate_checked_nofollow, unlink_checked_nofollow, utimes,
-    utimes_checked_nofollow, write_file_checked_nofollow, write_file_with_creation_mode,
+    read_dir_checked_nofollow, read_dir_names, read_dir_recursive,
+    read_dir_recursive_checked_nofollow, read_file, read_file_checked_nofollow, readlink, realpath,
+    remove, remove_checked_nofollow, rename, rename_checked_nofollow, stat, stat_checked_nofollow,
+    stat_flat_slots as std_stat_flat_slots, statfs, symlink, symlink_checked_nofollow, truncate,
+    truncate_checked_nofollow, unlink_checked_nofollow, utimes, utimes_checked_nofollow,
+    write_file_checked_nofollow, write_file_with_creation_mode,
 };
 #[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
 use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
@@ -5261,14 +5262,50 @@ fn host_fs_stat_sync_flat<'js>(
         &path,
         !follow,
     )?;
-    let info = if fast_path {
-        if follow {
-            stat(&path_buf).map_err(|e| throw_fs_error(&ctx, e))?
-        } else {
-            lstat(&path_buf).map_err(|e| throw_fs_error(&ctx, e))?
-        }
+    let slots: [f64; 15] = if fast_path {
+        // Lean slots straight from the metadata (no `FileInfo`).
+        std_stat_flat_slots(&path_buf, follow).map_err(|e| throw_fs_error(&ctx, e))?
     } else {
-        stat_checked_nofollow(&path_buf, follow).map_err(|e| throw_fs_error(&ctx, e))?
+        let info = stat_checked_nofollow(&path_buf, follow).map_err(|e| throw_fs_error(&ctx, e))?;
+        let mut flags = 0.0f64;
+        if info.is_file {
+            flags += 1.0;
+        }
+        if info.is_directory {
+            flags += 2.0;
+        }
+        if info.is_symlink {
+            flags += 4.0;
+        }
+        if info.is_fifo {
+            flags += 8.0;
+        }
+        if info.is_socket {
+            flags += 16.0;
+        }
+        if info.is_block_device {
+            flags += 32.0;
+        }
+        if info.is_char_device {
+            flags += 64.0;
+        }
+        [
+            flags,
+            info.dev as f64,
+            f64::from(info.mode),
+            info.nlink as f64,
+            f64::from(info.uid),
+            f64::from(info.gid),
+            info.rdev as f64,
+            info.blksize as f64,
+            info.ino as f64,
+            info.size as f64,
+            info.blocks as f64,
+            info.atime_ms.unwrap_or(0.0),
+            info.modified_ms.map(|ms| ms as f64).unwrap_or(0.0),
+            info.ctime_ms.unwrap_or(0.0),
+            info.birthtime_ms.unwrap_or(0.0),
+        ]
     };
     if scratch.len() < 15 {
         return Err(Exception::throw_type(
@@ -5289,55 +5326,17 @@ fn host_fs_stat_sync_flat<'js>(
             "stat scratch must hold 15 f64 slots",
         ));
     }
-    let mut flags = 0.0f64;
-    if info.is_file {
-        flags += 1.0;
-    }
-    if info.is_directory {
-        flags += 2.0;
-    }
-    if info.is_symlink {
-        flags += 4.0;
-    }
-    if info.is_fifo {
-        flags += 8.0;
-    }
-    if info.is_socket {
-        flags += 16.0;
-    }
-    if info.is_block_device {
-        flags += 32.0;
-    }
-    if info.is_char_device {
-        flags += 64.0;
-    }
-    let slots = [
-        flags,
-        info.dev as f64,
-        f64::from(info.mode),
-        info.nlink as f64,
-        f64::from(info.uid),
-        f64::from(info.gid),
-        info.rdev as f64,
-        info.blksize as f64,
-        info.ino as f64,
-        info.size as f64,
-        info.blocks as f64,
-        info.atime_ms.unwrap_or(0.0),
-        info.modified_ms.map(|ms| ms as f64).unwrap_or(0.0),
-        info.ctime_ms.unwrap_or(0.0),
-        info.birthtime_ms.unwrap_or(0.0),
-    ];
     // SAFETY: `scratch` is the JS module's reused, non-shared
     // Float64Array (rooted by the argument for the call duration),
     // its byte length was just validated >= 120, and no JavaScript
     // executes between `as_raw()` and these writes, so the backing
-    // store cannot detach or resize underneath the pointer.
+    // store cannot detach or resize underneath the pointer. The
+    // native-endian byte layout of `[f64; 15]` matches the per-slot
+    // `to_ne_bytes` sequence.
     unsafe {
         let bytes = std::slice::from_raw_parts_mut(raw_ptr, 15 * 8);
-        for (i, slot) in slots.iter().enumerate() {
-            bytes[i * 8..i * 8 + 8].copy_from_slice(&slot.to_ne_bytes());
-        }
+        let slot_bytes = std::slice::from_raw_parts(slots.as_ptr().cast::<u8>(), 15 * 8);
+        bytes.copy_from_slice(slot_bytes);
     }
     Ok(())
 }
@@ -5352,26 +5351,23 @@ fn host_fs_readdir_names_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<
         &path,
         false,
     )?;
-    let snap = if fast_path {
-        None
-    } else {
-        Some(crate::perm_state::snapshot(&ctx))
-    };
-    let resolved_text = resolved.to_string_lossy().into_owned();
-    let entries = if fast_path {
-        read_dir(&resolved_text)
-    } else {
-        read_dir_checked_nofollow(&resolved)
-    }
-    .map_err(|e| throw_fs_error(&ctx, e))?;
     let arr = Array::new(ctx.clone())?;
+    if fast_path {
+        // Names only: no per-entry type classification.
+        let names = read_dir_names(&resolved).map_err(|e| throw_fs_error(&ctx, e))?;
+        for (idx, name) in names.into_iter().enumerate() {
+            arr.set(idx, name)?;
+        }
+        return Ok(arr);
+    }
+    let snap = crate::perm_state::snapshot(&ctx);
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let entries = read_dir_checked_nofollow(&resolved).map_err(|e| throw_fs_error(&ctx, e))?;
     let mut idx = 0usize;
     for entry in entries {
-        if let Some(snap) = snap.as_ref() {
-            let child = std::path::Path::new(&resolved_text).join(&entry.name);
-            if !lite_entry_visible(snap, &child.to_string_lossy(), entry.is_directory) {
-                continue;
-            }
+        let child = std::path::Path::new(&resolved_text).join(&entry.name);
+        if !lite_entry_visible(&snap, &child.to_string_lossy(), entry.is_directory) {
+            continue;
         }
         arr.set(idx, entry.name)?;
         idx += 1;
