@@ -1,84 +1,110 @@
 function installVaelError(host) {
     "use strict";
 
-    const NativeError = Error;
-    const NativeTypeError = TypeError;
-    const NativeRangeError = RangeError;
-    const NativeErrorIsError =
-        typeof NativeError.isError === "function" ? NativeError.isError : null;
-    const NativeSuppressedError =
-        typeof SuppressedError === "function" ? SuppressedError : null;
-    const NativeAggregateError =
-        typeof AggregateError === "function" ? AggregateError : null;
-    const NativeDate = typeof Date === "function" ? Date : null;
-    const NativeMap = typeof Map === "function" ? Map : null;
-    const NativeSet = typeof Set === "function" ? Set : null;
-    const defineProperty = Object.defineProperty;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const setPrototypeOf = Object.setPrototypeOf;
-    const objectCreate = Object.create;
-    const objectKeys = Object.keys;
-    const freeze = Object.freeze;
-    const isArray = Array.isArray;
-    const hasOwn =
-        typeof Object.hasOwn === "function"
+    // W5-1: this installer no longer runs eagerly at bootstrap (it builds
+    // lazily on first `vael:error` use), so every capture below prefers
+    // the pristine intrinsics/primordials the shim captured before any
+    // guest code ran and the factory passes in the host bag. The global
+    // fallbacks preserve the original eager shape for hosts that pass no
+    // bags. Nullable captures use the bag whenever it is present (even
+    // when the captured value is null) so a guest cannot reintroduce a
+    // global the bootstrap realm did not have.
+    const __cap = host?.intrinsics ?? null;
+    const __prim = host?.primordials ?? null;
+    const NativeError = __cap?.NativeError ?? Error;
+    const NativeTypeError = __cap?.NativeTypeError ?? TypeError;
+    const NativeRangeError = __cap?.NativeRangeError ?? RangeError;
+    const NativeErrorIsError = __cap
+        ? (__cap.errorIsError ?? null)
+        : (typeof NativeError.isError === "function" ? NativeError.isError : null);
+    const NativeSuppressedError = __cap
+        ? (__cap.NativeSuppressedError ?? null)
+        : (typeof SuppressedError === "function" ? SuppressedError : null);
+    const NativeAggregateError = __cap
+        ? (__cap.NativeAggregateError ?? null)
+        : (typeof AggregateError === "function" ? AggregateError : null);
+    const NativeDate = __cap
+        ? (__cap.NativeDate ?? null)
+        : (typeof Date === "function" ? Date : null);
+    const NativeMap = __cap
+        ? (__cap.NativeMap ?? null)
+        : (typeof Map === "function" ? Map : null);
+    const NativeSet = __cap
+        ? (__cap.NativeSet ?? null)
+        : (typeof Set === "function" ? Set : null);
+    const defineProperty = __cap?.defineProperty ?? Object.defineProperty;
+    const getPrototypeOf = __cap?.getPrototypeOf ?? Object.getPrototypeOf;
+    const setPrototypeOf = __cap?.setPrototypeOf ?? Object.setPrototypeOf;
+    const objectCreate = __cap?.objectCreate ?? Object.create;
+    const objectKeys = __cap?.objectKeys ?? Object.keys;
+    const freeze = __cap?.freeze ?? Object.freeze;
+    const isArray = __cap?.isArray ?? Array.isArray;
+    const hasOwn = __cap?.hasOwn
+        ?? (typeof Object.hasOwn === "function"
             ? Object.hasOwn
-            : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
-    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
-    const strSlice = Function.prototype.call.bind(String.prototype.slice);
-    const strCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-    const strToLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
-    const objectToString = Function.prototype.call.bind(Object.prototype.toString);
-    const uncurry = Function.prototype.call.bind(Function.prototype.call);
-    const arrayBufferIsView = ArrayBuffer.isView;
-    const toBoolean = Boolean;
-    const makeWeakSet = WeakSet;
-    const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
-    const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
-    const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
-    const makeWeakMap = WeakMap;
-    const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
-    const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
-    const makeSet = Set;
-    const setHas = Function.prototype.call.bind(Set.prototype.has);
-    const setAdd = Function.prototype.call.bind(Set.prototype.add);
-    const toNativeString = String;
-    const numberIsInteger = Number.isInteger;
-    const numberIsFinite = Number.isFinite;
-    const numberIsNaN = Number.isNaN;
-    const mathMin = Math.min;
-    const jsonStringify = JSON.stringify;
-    const captureStackTrace = NativeError.captureStackTrace;
-    const dateToISOString =
-        NativeDate !== null && typeof NativeDate.prototype.toISOString === "function"
+            : Function.prototype.call.bind(Object.prototype.hasOwnProperty));
+    const arrayPush = __cap?.arrayPush ?? Function.prototype.call.bind(Array.prototype.push);
+    const arrayJoin = __cap?.arrayJoin ?? Function.prototype.call.bind(Array.prototype.join);
+    const strIndexOf = __cap?.strIndexOf ?? Function.prototype.call.bind(String.prototype.indexOf);
+    const strSlice = __cap?.strSlice ?? Function.prototype.call.bind(String.prototype.slice);
+    const strCharCodeAt = __cap?.charCodeAt ?? Function.prototype.call.bind(String.prototype.charCodeAt);
+    const strToLowerCase = __cap?.strToLowerCase ?? Function.prototype.call.bind(String.prototype.toLowerCase);
+    const objectToString = __cap?.objectToString ?? Function.prototype.call.bind(Object.prototype.toString);
+    const uncurry = __cap?.fnCall ?? Function.prototype.call.bind(Function.prototype.call);
+    const arrayBufferIsView = __cap?.arrayBufferIsView ?? ArrayBuffer.isView;
+    const toBoolean = __cap?.toNativeBoolean ?? Boolean;
+    const makeWeakSet = __cap?.makeWeakSet ?? WeakSet;
+    const weakSetHas = __cap?.weakSetHas ?? Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakSetAdd = __cap?.weakSetAdd ?? Function.prototype.call.bind(WeakSet.prototype.add);
+    const weakSetDelete = __cap?.weakSetDelete ?? Function.prototype.call.bind(WeakSet.prototype.delete);
+    const makeWeakMap = __prim?.WeakMap ?? WeakMap;
+    const weakMapGet = __prim?.weakMapGet ?? Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapSet = __prim?.weakMapSet ?? Function.prototype.call.bind(WeakMap.prototype.set);
+    const makeSet = __cap?.NativeSet ?? Set;
+    const setHas = __cap?.setHas ?? Function.prototype.call.bind(Set.prototype.has);
+    const setAdd = __cap?.setAdd ?? Function.prototype.call.bind(Set.prototype.add);
+    const toNativeString = __cap?.toNativeString ?? String;
+    const numberIsInteger = __cap?.numberIsInteger ?? Number.isInteger;
+    const numberIsFinite = __cap?.numberIsFinite ?? Number.isFinite;
+    const numberIsNaN = __cap?.numberIsNaN ?? Number.isNaN;
+    const mathMin = __cap?.mathMin ?? Math.min;
+    const jsonStringify = __cap?.jsonStringify ?? __prim?.jsonStringify ?? JSON.stringify;
+    const captureStackTrace = __cap ? (__cap.errorCaptureStackTrace ?? null) : (typeof NativeError.captureStackTrace === "function" ? NativeError.captureStackTrace : null);
+    const dateToISOString = __cap
+        ? (__cap.rawDateToISOString ?? null)
+        : (NativeDate !== null && typeof NativeDate.prototype.toISOString === "function"
             ? NativeDate.prototype.toISOString
-            : null;
-    const mapEntries =
-        NativeMap !== null && typeof NativeMap.prototype.entries === "function"
+            : null);
+    const mapEntries = __cap
+        ? (__cap.rawMapEntries ?? null)
+        : (NativeMap !== null && typeof NativeMap.prototype.entries === "function"
             ? NativeMap.prototype.entries
-            : null;
-    const setValues =
-        NativeSet !== null && typeof NativeSet.prototype.values === "function"
+            : null);
+    const setValues = __cap
+        ? (__cap.rawSetValues ?? null)
+        : (NativeSet !== null && typeof NativeSet.prototype.values === "function"
             ? NativeSet.prototype.values
-            : null;
-    const mapIteratorNext =
-        NativeMap !== null
+            : null);
+    const mapIteratorNext = __cap
+        ? (__cap.rawMapIteratorNext ?? null)
+        : (NativeMap !== null
             ? Object.getPrototypeOf(new NativeMap().entries()).next
-            : null;
-    const setIteratorNext =
-        NativeSet !== null
+            : null);
+    const setIteratorNext = __cap
+        ? (__cap.rawSetIteratorNext ?? null)
+        : (NativeSet !== null
             ? Object.getPrototypeOf(new NativeSet().values()).next
-            : null;
-    const mapSizeGet =
-        NativeMap !== null
+            : null);
+    const mapSizeGet = __cap
+        ? (__cap.rawMapSizeGet ?? null)
+        : (NativeMap !== null
             ? Object.getOwnPropertyDescriptor(NativeMap.prototype, "size")?.get ?? null
-            : null;
-    const setSizeGet =
-        NativeSet !== null
+            : null);
+    const setSizeGet = __cap
+        ? (__cap.rawSetSizeGet ?? null)
+        : (NativeSet !== null
             ? Object.getOwnPropertyDescriptor(NativeSet.prototype, "size")?.get ?? null
-            : null;
+            : null);
 
     if (host !== undefined && host !== null && typeof host !== "object") {
         throw new NativeTypeError("vael:error host must be an object when provided");

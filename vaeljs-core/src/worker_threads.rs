@@ -1520,15 +1520,19 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
         "resourceLimits": resource_limits,
     });
     let script = format!(
+        // W5-1: the events/process/wtEnv reads move inside the init
+        // callback (invoked when `node:worker_threads` is first built),
+        // so registering the hook at startup compiles no lazy group.
+        // The eager worker-init line for worker isolates stays outside.
         r#"((root, config) => {{
-    const eventsMod = root["node:events"];
-    const processMod = root["node:process"];
-    const wtEnv = root.__vaelWorkerEnv;
     const loadHost = root.__vaelLoadWorkerHost;
-    const bootEventEmitter = wtEnv && typeof wtEnv.EventEmitterCtor === "function"
-        ? wtEnv.EventEmitterCtor
-        : eventsMod.EventEmitter;
     root.__vaelSetWorkerHostInit((wtMod) => {{
+        const eventsMod = root["node:events"];
+        const processMod = root["node:process"];
+        const wtEnv = root.__vaelWorkerEnv;
+        const bootEventEmitter = wtEnv && typeof wtEnv.EventEmitterCtor === "function"
+            ? wtEnv.EventEmitterCtor
+            : eventsMod.EventEmitter;
         const installer = loadHost();
         installer({{ __proto__: null, "node:worker_threads": wtMod, "node:events": eventsMod, "node:process": processMod, EventEmitter: bootEventEmitter }}, config, wtEnv);
     }});

@@ -32,7 +32,6 @@ use crate::npm_loader::NpmLoader;
 pub(crate) const RUNTIME_SPECIFIER: &str = NPM_CJS_RUNTIME_SPECIFIER;
 /// Backstop bound on remembered authorized ids (NMOD-21).
 const MAX_AUTHORIZED_IDS: usize = 16384;
-const RUNTIME_EXPORT_GLOBAL: &str = "__vaelCjsRequireNpm";
 const RUNTIME_OBJECT_GLOBAL: &str = "__vaelCjsRuntimeObject";
 /// Confinement for one `require(esm)` load.
 ///
@@ -413,7 +412,16 @@ impl NpmCjsPolicy {
     }
 }
 
-struct NpmCjsRuntimeHandle(v8::Global<v8::Value>);
+/// Lazy CommonJS runtime handle (W5-1): holds the bootstrap root (which
+/// carries the one-shot `__vaelCjsEnsure` closure defined at install time)
+/// and caches the constructed runtime after first use. Construction is
+/// deferred until `createRequire`, `requireNpm`, or a local-CJS entry
+/// actually needs the runtime; the factory function and capability token
+/// stay captured in the ensure closure, never on `globalThis`.
+struct NpmCjsRuntimeHandle {
+    root: v8::Global<v8::Value>,
+    runtime: std::cell::RefCell<Option<v8::Global<v8::Value>>>,
+}
 
 #[derive(Serialize)]
 struct CjsOpDto {
@@ -1345,11 +1353,17 @@ pub(crate) fn runtime_referrer_allowed(referrer: &str) -> bool {
 ///
 /// Exports `requireNpm` only. `runLocalCjsFile` and `createRequireForParent`
 /// stay on the isolate runtime object and are not reachable through this module.
-/// The binding is captured at install time; this source is the loader fallback
-/// if evaluation happens before that capture is deleted.
+/// This source is the loader fallback and must stay in lockstep with the
+/// realm-registered module of the same specifier.
 pub(crate) fn runtime_module_source() -> String {
+    // W5-1: reached through the internal registry export, which captured
+    // the root's shared `__vaelCjsEnsure` closure at registry evaluation
+    // (bootstrap, before any guest code) and narrowly re-exports only
+    // its `requireNpm` function. The runtime object itself never
+    // crosses this module boundary, as before.
     format!(
-        "const requireNpm = globalThis.{RUNTIME_EXPORT_GLOBAL};\ndelete globalThis.{RUNTIME_EXPORT_GLOBAL};\nexport {{ requireNpm }};\n"
+        "import {{ __vaelRequireNpm }} from \"{registry}\";\nconst requireNpm = __vaelRequireNpm();\nexport {{ requireNpm }};\n",
+        registry = crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER
     )
 }
 
@@ -1491,7 +1505,22 @@ pub(crate) fn runtime_bootstrap_source() -> String {
     NPM_CJS_BOOTSTRAP_TEMPLATE.replace("__FACTORY__", NPM_CJS_RUNTIME_SOURCE)
 }
 
-/// Builds the runtime, wires `createRequire`, and registers the locked module.
+/// Wires the lazy CommonJS runtime and registers the locked module.
+///
+/// W5-1: the runtime object is no longer constructed at install time.
+/// The wiring script (run pre-guest, while the bootstrap root global is
+/// still installed) fetches the factory (the snapshot-baked
+/// `__vaelSnapCjsBootstrap`, deleted from `globalThis` before any guest
+/// code can observe it, or the source factory on the fallback path),
+/// defines a singleton `ensure` closure capturing factory + capability
+/// token on the root as a non-enumerable, non-writable, non-configurable
+/// `__vaelCjsEnsure` property, and installs a `createRequire` stub that
+/// constructs the runtime on first call via that same closure. The
+/// `requireNpm` module and the Rust local-CJS entry reach the identical
+/// closure (registry export / the root handle below), so every entry
+/// point shares one runtime instance. Caller gating inside
+/// `createRequireForParent` is unchanged: it still runs inside the
+/// constructed runtime, with its native-stack checks, on first use.
 ///
 /// `globalThis.__vaelNativeNodeModules` must still be installed.
 pub(crate) fn install_runtime(js: &mut JsRuntime, use_snapshot: bool) -> Result<(), String> {
@@ -1503,33 +1532,86 @@ pub(crate) fn install_runtime(js: &mut JsRuntime, use_snapshot: bool) -> Result<
             .map(|policy| policy.capability_token.clone())
             .ok_or_else(|| "CommonJS policy is not installed".to_owned())?
     };
-    // W4-1: on the snapshot path the bootstrap *function* (template
-    // + factory) is baked into the startup snapshot; only the
-    // per-runtime capability token is formatted here and passed in,
-    // strictly post-snapshot. The baked global is deleted by the
-    // fetch script before any guest code can observe it; the
-    // runtime object is still constructed eagerly with real ops.
-    let runtime = if use_snapshot {
-        let token_literal = vaeljs_module_policy::js_string_literal(&token);
-        js.execute_script(
+    let token_literal = vaeljs_module_policy::js_string_literal(&token);
+    let factory_expr = if use_snapshot {
+        "(() => { const f = globalThis.__vaelSnapCjsBootstrap; delete globalThis.__vaelSnapCjsBootstrap; if (typeof f !== \"function\") throw new TypeError(\"snapshot CJS bootstrap missing\"); return f; })()".to_owned()
+    } else {
+        format!(
+            "(() => {{ {src}\nreturn __vaelSnapCjsBootstrap; }})()",
+            src = runtime_bootstrap_source()
+        )
+    };
+    let root = js
+        .execute_script(
             "<vaeljs:npm-cjs>",
             deno_core::ModuleCodeString::from(format!(
-                "(() => {{ const f = globalThis.__vaelSnapCjsBootstrap; delete globalThis.__vaelSnapCjsBootstrap; if (typeof f !== \"function\") throw new TypeError(\"snapshot CJS bootstrap missing\"); return f({token_literal}); }})()"
+                r#"(function () {{
+  const root = globalThis.{bootstrap};
+  if (!root || typeof root.__vaelSetCreateRequire !== "function") {{
+    throw new Error("missing node:module hook on bootstrap global");
+  }}
+  const factory = {factory_expr};
+  const token = {token_literal};
+  // Captured pre-guest (W5-1): construction may happen on first use,
+  // after the root global and `Deno` are gone and guest code may have
+  // poisoned live globals. The factory's own captures must stay pristine.
+  const ops = Deno.core.ops;
+  const NativeError = Error;
+  const NativeString = String;
+  const processMod = root["node:process"];
+  const nativeGetBuiltin = processMod.getBuiltinModule;
+  const intrinsics = {{ __proto__: null,
+    reflectApply: Reflect.apply, functionCall: Function.prototype.call,
+    objectCreate: Object.create, objectDefineProperty: Object.defineProperty,
+    objectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+    objectGetPrototypeOf: Object.getPrototypeOf, objectHasOwn: Object.hasOwn,
+    reflectDefineProperty: Reflect.defineProperty, reflectOwnKeys: Reflect.ownKeys,
+    stringStartsWith: String.prototype.startsWith, stringIndexOf: String.prototype.indexOf,
+    stringSlice: String.prototype.slice, stringCharCodeAt: String.prototype.charCodeAt,
+    stringLastIndexOf: String.prototype.lastIndexOf, mathMax: Math.max,
+    NativeString: String, NativeFunction: Function, NativeSyntaxErrorProto: SyntaxError.prototype,
+    jsonParse: JSON.parse, NativeError: Error, NativeProxy: Proxy,
+    NativeErrorProto: Error.prototype,
+    errorStackGetter: Object.getOwnPropertyDescriptor(Error.prototype, "stack")?.get ?? null,
+    errorPrepareStackTraceDesc: Object.getOwnPropertyDescriptor(Error, "prepareStackTrace"),
+    errorStackTraceLimitDesc: Object.getOwnPropertyDescriptor(Error, "stackTraceLimit"),
+    NativeURL: typeof URL === "function" ? URL : undefined }};
+  const opImportSync = ops.op_import_sync;
+  const opImportSyncWithSource = ops.op_import_sync_with_source;
+  // Delete eagerly (pre-guest) by literal key, after capturing both
+  // slots above; the deferred bootstrap repeats the literal deletes
+  // as no-ops for any eager caller.
+  if ("op_import_sync" in ops) {{
+    if (delete ops.op_import_sync !== true || typeof ops.op_import_sync !== "undefined" || "op_import_sync" in ops) {{
+      throw new NativeError("cannot delete Deno.core.ops.op_import_sync");
+    }}
+  }}
+  if ("op_import_sync_with_source" in ops) {{
+    if (delete ops.op_import_sync_with_source !== true || typeof ops.op_import_sync_with_source !== "undefined" || "op_import_sync_with_source" in ops) {{
+      throw new NativeError("cannot delete Deno.core.ops.op_import_sync_with_source");
+    }}
+  }}
+  let runtime = null;
+  let constructing = false;
+  const ensure = () => {{
+    if (runtime !== null) return runtime;
+    if (constructing) throw new NativeError("CommonJS runtime construction reentered");
+    constructing = true;
+    try {{ runtime = factory(token, root, ops, intrinsics, opImportSync, nativeGetBuiltin, NativeError, NativeString, opImportSyncWithSource); }} finally {{ constructing = false; }}
+    return runtime;
+  }};
+  Object.defineProperty(root, "__vaelCjsEnsure", {{ __proto__: null, value: ensure, writable: false, enumerable: false, configurable: false }});
+  root.__vaelSetCreateRequire(function createRequire(filename) {{
+    return ensure().createRequireForParent(filename);
+  }});
+  return root;
+}})()"#,
+                bootstrap = crate::node_compat::NODE_BOOTSTRAP_GLOBAL,
             )),
         )
-    } else {
-        js.execute_script("<vaeljs:npm-cjs>", runtime_bootstrap_script(&token))
-    };
-    let runtime = runtime.map_err(|err| err.to_string())?;
-    store_runtime(&mut js.op_state().borrow_mut(), runtime);
-    wire_create_require(js)?;
-    register_require_npm_module(js)?;
+        .map_err(|err| err.to_string())?;
+    store_lazy_runtime(&mut js.op_state().borrow_mut(), root);
     Ok(())
-}
-
-fn runtime_bootstrap_script(token: &str) -> String {
-    let token_literal = vaeljs_module_policy::js_string_literal(token);
-    format!("({})({token_literal})", runtime_bootstrap_source())
 }
 
 #[cfg(feature = "npm")]
@@ -1701,57 +1783,11 @@ fn async_require_error(id: &str) -> CjsHostError {
     }
 }
 
-fn wire_create_require(js: &mut JsRuntime) -> Result<(), String> {
-    let runtime = runtime_global(js)?;
-    set_named_global(js, RUNTIME_OBJECT_GLOBAL, &runtime)?;
-    let patched = js.execute_script(
-        "<vaeljs:npm-cjs-create-require>",
-        format!(
-            r#"(function () {{
-  const runtime = globalThis.{RUNTIME_OBJECT_GLOBAL};
-  delete globalThis.{RUNTIME_OBJECT_GLOBAL};
-  const root = globalThis.{bootstrap};
-  if (!root || typeof root.__vaelSetCreateRequire !== "function") {{
-    throw new Error("missing node:module hook on bootstrap global");
-  }}
-  root.__vaelSetCreateRequire(function createRequire(filename) {{
-    return runtime.createRequireForParent(filename);
-  }});
-  return true;
-}})()"#,
-            bootstrap = crate::node_compat::NODE_BOOTSTRAP_GLOBAL,
-        ),
-    );
-    let _ = remove_named_global(js, RUNTIME_OBJECT_GLOBAL);
-    patched.map(|_| ()).map_err(|err| err.to_string())
-}
-
-fn register_require_npm_module(js: &mut JsRuntime) -> Result<(), String> {
-    let runtime = runtime_global(js)?;
-    set_named_global(js, RUNTIME_OBJECT_GLOBAL, &runtime)?;
-    let extracted = js.execute_script(
-        "<vaeljs:npm-cjs-export>",
-        format!(
-            "(function () {{ const runtime = globalThis.{RUNTIME_OBJECT_GLOBAL}; delete globalThis.{RUNTIME_OBJECT_GLOBAL}; return runtime.requireNpm; }})()"
-        ),
-    );
-    let require_npm = match extracted {
-        Ok(value) => value,
-        Err(err) => {
-            let _ = remove_named_global(js, RUNTIME_OBJECT_GLOBAL);
-            return Err(err.to_string());
-        }
-    };
-    set_named_global(js, RUNTIME_EXPORT_GLOBAL, &require_npm)?;
-    let _ = remove_named_global(js, RUNTIME_OBJECT_GLOBAL);
-    let registered = crate::runtime::register_native_esm_module(
-        js,
-        RUNTIME_SPECIFIER,
-        runtime_module_source().into(),
-    );
-    let _ = remove_named_global(js, RUNTIME_EXPORT_GLOBAL);
-    registered
-}
+/// The locked runtime module is served by the module loader on first
+/// import from an allowed referrer (see `loader.rs`); it is deliberately
+/// not registered in the realm at install time, because realm
+/// registration loads the module graph eagerly and would construct the
+/// CJS runtime at startup, defeating the lazy wiring above.
 
 /// Calls `runLocalCjsFile` on the stored runtime object. Does not publish an op.
 pub(crate) fn call_run_local_cjs_file(
@@ -1759,7 +1795,7 @@ pub(crate) fn call_run_local_cjs_file(
     id: &str,
     dirname: &str,
 ) -> Result<(), String> {
-    let runtime = runtime_global(js)?;
+    let runtime = ensure_runtime_global(js)?;
     set_named_global(js, RUNTIME_OBJECT_GLOBAL, &runtime)?;
     let id = vaeljs_module_policy::js_string_literal(id);
     let dirname = vaeljs_module_policy::js_string_literal(dirname);
@@ -1773,13 +1809,41 @@ pub(crate) fn call_run_local_cjs_file(
     called.map(|_| ()).map_err(|err| err.to_string())
 }
 
-fn runtime_global(js: &mut JsRuntime) -> Result<v8::Global<v8::Value>, String> {
-    let state = js.op_state();
-    let state = state.borrow();
-    state
-        .try_borrow::<NpmCjsRuntimeHandle>()
-        .map(|handle| handle.0.clone())
-        .ok_or_else(|| "CommonJS runtime is not installed".to_owned())
+/// Returns the constructed CommonJS runtime, constructing it on first
+/// use through the root's shared `__vaelCjsEnsure` closure (the same
+/// singleton the `createRequire` stub and the `requireNpm` module use).
+/// The root is stashed on `globalThis` only for the synchronous call
+/// and deleted by the script before the closure runs user JS, exactly
+/// like the pre-existing runtime-object stash pattern.
+fn ensure_runtime_global(js: &mut JsRuntime) -> Result<v8::Global<v8::Value>, String> {
+    let root = {
+        let state = js.op_state();
+        let state = state.borrow();
+        let handle = state
+            .try_borrow::<NpmCjsRuntimeHandle>()
+            .ok_or_else(|| "CommonJS runtime is not installed".to_owned())?;
+        if let Some(runtime) = handle.runtime.borrow().as_ref() {
+            return Ok(runtime.clone());
+        }
+        handle.root.clone()
+    };
+    set_named_global(js, RUNTIME_OBJECT_GLOBAL, &root)?;
+    let called = js.execute_script(
+        "<vaeljs:npm-cjs-ensure>",
+        format!(
+            "(function () {{ const root = globalThis.{RUNTIME_OBJECT_GLOBAL}; delete globalThis.{RUNTIME_OBJECT_GLOBAL}; return root.__vaelCjsEnsure(); }})()"
+        ),
+    );
+    let _ = remove_named_global(js, RUNTIME_OBJECT_GLOBAL);
+    let runtime = called.map_err(|err| err.to_string())?;
+    {
+        let state = js.op_state();
+        let mut state = state.borrow_mut();
+        if let Some(handle) = state.try_borrow_mut::<NpmCjsRuntimeHandle>() {
+            *handle.runtime.borrow_mut() = Some(runtime.clone());
+        }
+    }
+    Ok(runtime)
 }
 
 fn set_named_global(
@@ -1841,8 +1905,11 @@ fn asset_module_reason(rel_path: &str) -> String {
     })
 }
 
-pub(crate) fn store_runtime(state: &mut OpState, runtime: v8::Global<v8::Value>) {
-    state.put(NpmCjsRuntimeHandle(runtime));
+pub(crate) fn store_lazy_runtime(state: &mut OpState, root: v8::Global<v8::Value>) {
+    state.put(NpmCjsRuntimeHandle {
+        root,
+        runtime: std::cell::RefCell::new(None),
+    });
 }
 
 fn new_capability_token() -> Result<String, String> {

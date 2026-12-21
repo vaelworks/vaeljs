@@ -4386,6 +4386,7 @@
         Promise: makePromise,
         promiseThen: primPromiseThen,
         promiseResolve: primPromiseResolve,
+        promiseReject: Function.prototype.call.bind(Promise.reject, Promise),
         Error: makeError,
         TypeError: makeTypeError,
         RangeError: makeRangeError,
@@ -4476,6 +4477,8 @@
     const primRegexpStickyGet = primRegexpGetter("sticky");
     const primErrorIsError =
         typeof Error.isError === "function" ? Error.isError.bind(Error) : null;
+    const primErrorCaptureStackTrace =
+        typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null;
     const primNativeURIError = URIError;
     const primNativeDate = Date;
     const primNativeMap = Map;
@@ -4667,6 +4670,7 @@
         regexpUnicodeSetsGet: primRegexpUnicodeSetsGet,
         regexpStickyGet: primRegexpStickyGet,
         errorIsError: primErrorIsError,
+        errorCaptureStackTrace: primErrorCaptureStackTrace,
         symbolDescriptionGet: primSymbolDescriptionGet,
         Symbol: NativeSymbolCtor,
         makeWeakSet: primMakeWeakSet,
@@ -4713,6 +4717,27 @@
         Float16Array: typeof Float16Array === "function" ? Float16Array : undefined,
         reflectApply: vaelReflectFacade.apply,
         symbolIterator: NativeSymbolCtor.iterator,
+        symbolAsyncIterator: NativeSymbolCtor.asyncIterator,
+        symbolHasInstance: NativeSymbolCtor.hasInstance,
+        symbolDispose: NativeSymbolCtor.dispose,
+        // W5-1: raw captures for the lazily-built `vael:error` /
+        // `vael:results` installers, which apply these through their own
+        // captured `uncurry` — the bound forms above would double-apply.
+        NativeObject: Object,
+        NativeArray: Array,
+        NativePromise: Promise,
+        NativeSuppressedError: typeof SuppressedError === "function" ? SuppressedError : null,
+        NativeAggregateError: typeof AggregateError === "function" ? AggregateError : null,
+        setPrototypeOf: vaelObjectFacade.setPrototypeOf,
+        objectToString: primObjectToString,
+        jsonStringify: vaelJsonFacade.stringify,
+        rawDateToISOString: Date.prototype.toISOString,
+        rawMapEntries: Map.prototype.entries,
+        rawSetValues: Set.prototype.values,
+        rawMapIteratorNext: Object.getPrototypeOf(new Map().entries()).next,
+        rawSetIteratorNext: Object.getPrototypeOf(new Set().values()).next,
+        rawMapSizeGet: Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get ?? null,
+        rawSetSizeGet: Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get ?? null,
         symbolToStringTag: NativeSymbolCtor.toStringTag,
         typedArrayPrototype: typedArrayProto,
         typedArrayLengthOf: typedArrayLength,
@@ -5165,30 +5190,14 @@
             vaelCaptureAbortGet();
             vaelCaptureEventAdd();
             vaelCaptureEventRemove();
-            // `vael:keepass` eagerly resolves `vael:results` `ok`/`fail`
-            // at its first import so later guest poisoning cannot break
-            // `try*` Result construction. Build the results module here —
-            // inside this one-shot hook, which Rust invokes unconditionally
-            // right after the Web globals install AbortSignal/EventTarget
-            // and strictly before any user code (and before the builtin
-            // registry hooks are removed) — never at top-level shim
-            // evaluation. `ensureLazyGroup` destructures the messaging
-            // capture getters from the intrinsics bag, so running it
-            // before this hook would permanently latch those captures to
-            // null (AbortSignal/EventTarget do not exist yet during shim
-            // evaluation). Only when both groups are compiled in (both
-            // were registered by the time this hook runs); failure is
-            // ignored and lazy resolution can retry on first import.
-            if (
-                mapGet(lazyBuilders, "vael:results") !== undefined &&
-                mapGet(lazyBuilders, "vael:keepass") !== undefined
-            ) {
-                try {
-                    ensureLazyGroup("results");
-                } catch {
-                    // Lazy resolution on first `vael:keepass`/`vael:results` use retries.
-                }
-            }
+            // W5-1: `vael:results` (and its `vael:error` dependency) are
+            // no longer built eagerly here. Their installers now take
+            // every capture from the pristine intrinsics/primordials
+            // bags above (captured at shim evaluation, before any guest
+            // code), and their bodies read no live globals, so building
+            // them lazily on first `vael:keepass`/`vael:results` use is
+            // tamper-equivalent to the former eager build — including
+            // under `WeakSet.prototype.add` poisoning before import.
         },
         writable: false,
         enumerable: false,

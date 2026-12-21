@@ -1262,7 +1262,19 @@ function __vaelNodeBootstrap(promiseHooks__CONFIG_PARAM__) {
     // Snapshot the installed console before user code can replace it. The
     // core factory reads this own property and must not touch the global.
     host.bootstrapConsole = globalThis.console;
+    // Pristine EventEmitter capture (W5-1): `node:events` reports its
+    // ctor/methods through this callback when it is first built, so
+    // `__vaelWorkerEnv` can stay lazy (no eager `node:events` compile
+    // at startup) while still handing the worker host the values as
+    // built, before any guest mutation. First report wins.
+    let wtEventEmitterCtor = null;
+    let wtListenerCountIntrinsic = null;
+    let wtOnceIntrinsic = null;
+    host.__vaelOnEventsBuilt = (ctor, listenerCount, once) => { if (wtEventEmitterCtor === null) { wtEventEmitterCtor = ctor; wtListenerCountIntrinsic = listenerCount; wtOnceIntrinsic = once; } };
     Object.freeze(host);
+    // Captured eagerly at bootstrap (before guest code runs), never
+    // re-read from the live global inside the deferred worker-env getter.
+    const queueMicrotaskFn = typeof queueMicrotask === "function" ? queueMicrotask : null;
     const setReportExceptionCallback = typeof Deno.core.setReportExceptionCallback === "function"
         ? Deno.core.setReportExceptionCallback.bind(Deno.core)
         : null;
@@ -1308,24 +1320,60 @@ function __vaelNodeBootstrap(promiseHooks__CONFIG_PARAM__) {
     // (snapshot binder call when baked, source call otherwise).
     const __vaelWebPlatform = typeof __vaelSnapWebPlatformFn === "function" ? __WEB_PLATFORM_SNAP__ : __WEB_PLATFORM__;
     const root = (typeof __vaelSnapFactory === "function" ? __vaelSnapFactory : (__FACTORY__))(host, ops.op_node_load_lazy_group, __vaelWebPlatform);
-    const eventsMod = root["node:events"];
-    const eventEmitterCtor = eventsMod.EventEmitter;
-    const wtEnv = Object.freeze({
-        __proto__: null,
-        ops,
-        unrefOpPromise,
-        setReportExceptionCallback,
-        EventEmitterCtor: eventEmitterCtor,
-        listenerCountIntrinsic: eventEmitterCtor.prototype.listenerCount,
-        onceIntrinsic: eventEmitterCtor.prototype.once,
-        queueMicrotaskFn: typeof queueMicrotask === "function" ? queueMicrotask : null,
-        intrinsics: wtIntrinsics,
-    });
+    // W5-1: pristine EventEmitter pieces are captured via the
+    // `host.__vaelOnEventsBuilt` callback registered above (fired by
+    // `node:events` itself as it is built, before its exports reach
+    // guest code), not by an eager `root["node:events"]` read here:
+    // that read forced the `node:events` lazy group (~159 KB) to
+    // compile at every startup. `__vaelWorkerEnv` is likewise built
+    // lazily on first read; building it eagerly forced the same
+    // compile even when worker threads are never used. The only
+    // reader is the worker-host init, which runs when
+    // `node:worker_threads` is first built. The getter caches after
+    // the first build, so repeated reads return the identical bag.
+    let wtEnvCache = null;
     Object.defineProperty(root, "__vaelWorkerEnv", {
-        value: wtEnv,
         enumerable: false,
         configurable: true,
-        writable: false,
+        get() {
+            if (wtEnvCache === null) {
+                // Prefer the pristine EventEmitter pieces reported by
+                // `node:events` via `host.__vaelOnEventsBuilt`. When
+                // none have been reported yet, trigger the lazy build
+                // here: the callback fires with the pristine values
+                // before `root["node:events"]` returns to this getter
+                // (and before any guest code can observe the module),
+                // so the reported pieces are used below. Only if the
+                // callback never fired (e.g. a module cached before
+                // the callback was registered) fall back to a live read.
+                let eventEmitterCtor = wtEventEmitterCtor;
+                let listenerCountIntrinsic = wtListenerCountIntrinsic;
+                let onceIntrinsic = wtOnceIntrinsic;
+                if (eventEmitterCtor === null) {
+                    const eventsMod = root["node:events"];
+                    eventEmitterCtor = wtEventEmitterCtor;
+                    listenerCountIntrinsic = wtListenerCountIntrinsic;
+                    onceIntrinsic = wtOnceIntrinsic;
+                    if (eventEmitterCtor === null) {
+                        eventEmitterCtor = eventsMod.EventEmitter;
+                        listenerCountIntrinsic = eventEmitterCtor.prototype.listenerCount;
+                        onceIntrinsic = eventEmitterCtor.prototype.once;
+                    }
+                }
+                wtEnvCache = wtIntrinsics.objectFreeze({
+                    __proto__: null,
+                    ops,
+                    unrefOpPromise,
+                    setReportExceptionCallback,
+                    EventEmitterCtor: eventEmitterCtor,
+                    listenerCountIntrinsic,
+                    onceIntrinsic,
+                    queueMicrotaskFn,
+                    intrinsics: wtIntrinsics,
+                });
+            }
+            return wtEnvCache;
+        },
     });
     Object.defineProperty(root, "__vaelLoadWorkerHost", {
         value: ops.op_node_load_worker_host,

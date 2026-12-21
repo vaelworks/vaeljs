@@ -1,55 +1,62 @@
 function installVaelResults(host) {
     "use strict";
 
-    const NativeError = Error;
-    const NativeTypeError = TypeError;
-    const NativeRangeError = RangeError;
-    const NativeObject = Object;
-    const NativeArray = Array;
-    const NativePromise = Promise;
-    const NativeSymbol = Symbol;
-    const NativeAggregateError =
-        typeof AggregateError === "function" ? AggregateError : null;
-    const defineProperty = Object.defineProperty;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const setPrototypeOf = Object.setPrototypeOf;
-    const create = Object.create;
-    const objectKeys = Object.keys;
-    const freeze = Object.freeze;
-    const objectToString = Function.prototype.call.bind(Object.prototype.toString);
-    const uncurry = Function.prototype.call.bind(Function.prototype.call);
-    const isArray = Array.isArray;
-    const hasOwn =
-        typeof Object.hasOwn === "function"
+    // W5-1: see `installVaelError` — this installer now builds lazily on
+    // first use, so captures prefer the pristine shim bags passed in the
+    // host bag (captured before any guest code ran) over live globals.
+    // In particular `weakSetAdd` must never be re-read from a possibly
+    // guest-tampered `WeakSet.prototype` at lazy-build time.
+    const __cap = host?.intrinsics ?? null;
+    const __prim = host?.primordials ?? null;
+    const NativeError = __cap?.NativeError ?? Error;
+    const NativeTypeError = __cap?.NativeTypeError ?? TypeError;
+    const NativeRangeError = __cap?.NativeRangeError ?? RangeError;
+    const NativeObject = __cap?.NativeObject ?? Object;
+    const NativeArray = __cap?.NativeArray ?? Array;
+    const NativePromise = __cap?.NativePromise ?? Promise;
+    const NativeSymbol = __cap?.Symbol ?? Symbol;
+    const NativeAggregateError = __cap
+        ? (__cap.NativeAggregateError ?? null)
+        : (typeof AggregateError === "function" ? AggregateError : null);
+    const defineProperty = __cap?.defineProperty ?? Object.defineProperty;
+    const getPrototypeOf = __cap?.getPrototypeOf ?? Object.getPrototypeOf;
+    const setPrototypeOf = __cap?.setPrototypeOf ?? Object.setPrototypeOf;
+    const create = __cap?.objectCreate ?? Object.create;
+    const objectKeys = __cap?.objectKeys ?? Object.keys;
+    const freeze = __cap?.freeze ?? Object.freeze;
+    const objectToString = __cap?.objectToString ?? Function.prototype.call.bind(Object.prototype.toString);
+    const uncurry = __cap?.fnCall ?? Function.prototype.call.bind(Function.prototype.call);
+    const isArray = __cap?.isArray ?? Array.isArray;
+    const hasOwn = __cap?.hasOwn
+        ?? (typeof Object.hasOwn === "function"
             ? Object.hasOwn
-            : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
-    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-    const makeWeakSet = WeakSet;
-    const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
-    const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
-    const NativeSet = Set;
-    const setAdd = Function.prototype.call.bind(NativeSet.prototype.add);
-    const setDelete = Function.prototype.call.bind(NativeSet.prototype.delete);
-    const setClear = Function.prototype.call.bind(NativeSet.prototype.clear);
-    const setForEach = Function.prototype.call.bind(NativeSet.prototype.forEach);
-    const NativeMap = Map;
-    const mapSet = Function.prototype.call.bind(NativeMap.prototype.set);
-    const mapDelete = Function.prototype.call.bind(NativeMap.prototype.delete);
-    const mapHas = Function.prototype.call.bind(NativeMap.prototype.has);
-    const mapClear = Function.prototype.call.bind(NativeMap.prototype.clear);
-    const mapForEach = Function.prototype.call.bind(NativeMap.prototype.forEach);
-    const toNativeString = String;
-    const numberIsInteger = Number.isInteger;
-    const mathMin = Math.min;
-    const promiseResolve = NativePromise.resolve.bind(NativePromise);
-    const promiseReject = NativePromise.reject.bind(NativePromise);
-    const promiseThen = Function.prototype.call.bind(NativePromise.prototype.then);
-    const captureStackTrace = NativeError.captureStackTrace;
-    const symbolIterator = NativeSymbol.iterator;
-    const symbolAsyncIterator = NativeSymbol.asyncIterator;
-    const symbolHasInstance = NativeSymbol.hasInstance;
-    const symbolDispose =
-        typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null;
+            : Function.prototype.call.bind(Object.prototype.hasOwnProperty));
+    const arrayPush = __cap?.arrayPush ?? Function.prototype.call.bind(Array.prototype.push);
+    const makeWeakSet = __cap?.makeWeakSet ?? WeakSet;
+    const weakSetHas = __cap?.weakSetHas ?? Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakSetAdd = __cap?.weakSetAdd ?? Function.prototype.call.bind(WeakSet.prototype.add);
+    const NativeSet = __cap?.NativeSet ?? Set;
+    const setAdd = __cap?.setAdd ?? Function.prototype.call.bind(NativeSet.prototype.add);
+    const setDelete = __cap?.setDelete ?? Function.prototype.call.bind(NativeSet.prototype.delete);
+    const setClear = __cap?.setClear ?? Function.prototype.call.bind(NativeSet.prototype.clear);
+    const setForEach = __prim?.setForEach ?? Function.prototype.call.bind(NativeSet.prototype.forEach);
+    const NativeMap = __cap?.NativeMap ?? Map;
+    const mapSet = __cap?.mapSet ?? Function.prototype.call.bind(NativeMap.prototype.set);
+    const mapDelete = __cap?.mapDelete ?? Function.prototype.call.bind(NativeMap.prototype.delete);
+    const mapHas = __prim?.mapHas ?? Function.prototype.call.bind(NativeMap.prototype.has);
+    const mapClear = __prim?.mapClear ?? Function.prototype.call.bind(NativeMap.prototype.clear);
+    const mapForEach = __prim?.mapForEach ?? Function.prototype.call.bind(NativeMap.prototype.forEach);
+    const toNativeString = __cap?.toNativeString ?? String;
+    const numberIsInteger = __cap?.numberIsInteger ?? Number.isInteger;
+    const mathMin = __cap?.mathMin ?? Math.min;
+    const promiseResolve = __prim?.promiseResolve ?? NativePromise.resolve.bind(NativePromise);
+    const promiseReject = __prim?.promiseReject ?? NativePromise.reject.bind(NativePromise);
+    const promiseThen = __prim?.promiseThen ?? Function.prototype.call.bind(NativePromise.prototype.then);
+    const captureStackTrace = __cap ? (__cap.errorCaptureStackTrace ?? null) : (typeof NativeError.captureStackTrace === "function" ? NativeError.captureStackTrace : null);
+    const symbolIterator = __cap?.symbolIterator ?? NativeSymbol.iterator;
+    const symbolAsyncIterator = __cap?.symbolAsyncIterator ?? NativeSymbol.asyncIterator;
+    const symbolHasInstance = __cap?.symbolHasInstance ?? NativeSymbol.hasInstance;
+    const symbolDispose = __cap ? (__cap.symbolDispose ?? null) : (typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null);
 
     if (!host || typeof host !== "object") {
         throw new NativeTypeError("vael:results host must be an object");

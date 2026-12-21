@@ -1498,6 +1498,13 @@
     EventEmitter.addAbortListener = addAbortListener;
     EventEmitter.listenerCount = listenerCountFn;
 
+    // Report the pristine ctor/methods to the bootstrap (W5-1) before
+    // the module exports reach guest code, so `__vaelWorkerEnv` can
+    // capture them without forcing this lazy group at startup and a
+    // guest mutation of `EventEmitter.prototype` afterwards cannot
+    // change what the worker host receives. First report wins there.
+    if (typeof host.__vaelOnEventsBuilt === "function") host.__vaelOnEventsBuilt(EventEmitter, EventEmitter.prototype.listenerCount, EventEmitter.prototype.once);
+
     const eventsMod = EventEmitter;
 
     // -------------------------------------------------------------------------

@@ -52,33 +52,41 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // a guest-mutable prototype lookup. `Reflect.apply` is captured so every
     // boot-captured getter and method is invoked with it; `stackGetter.call(err)`
     // would look up `call` on the guest realm after guest code runs.
-    const applyIntrinsic = Reflect.apply;
-    const fnCall = Function.prototype.call;
-    const objectCreate = Object.create;
-    const objectDefineProperty = Object.defineProperty;
-    const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-    const objectGetPrototypeOf = Object.getPrototypeOf;
-    const reflectDefineProperty = Reflect.defineProperty;
-    const reflectOwnKeys = Reflect.ownKeys;
-    const objectHasOwn = Object.hasOwn;
-    const stringStartsWith = String.prototype.startsWith;
-    const stringIndexOf = String.prototype.indexOf;
-    const stringSlice = String.prototype.slice;
-    const stringCharCodeAt = String.prototype.charCodeAt;
-    const stringLastIndexOf = String.prototype.lastIndexOf;
-    const mathMax = Math.max;
-    const NativeString = String;
-    const NativeFunction = Function;
-    const NativeSyntaxErrorProto = SyntaxError.prototype;
-    const jsonParse = JSON.parse;
+    // W5-1: when the lazy wiring captured pristine intrinsics pre-guest
+    // (construction may now happen after guest code ran), prefer them
+    // over live global reads; the fallbacks preserve the eager shape.
+    const __intrinsics = cjsHost.intrinsics ?? null;
+    const applyIntrinsic = __intrinsics?.reflectApply ?? Reflect.apply;
+    const fnCall = __intrinsics?.functionCall ?? Function.prototype.call;
+    const objectCreate = __intrinsics?.objectCreate ?? Object.create;
+    const objectDefineProperty = __intrinsics?.objectDefineProperty ?? Object.defineProperty;
+    const objectGetOwnPropertyDescriptor = __intrinsics?.objectGetOwnPropertyDescriptor ?? Object.getOwnPropertyDescriptor;
+    const objectGetPrototypeOf = __intrinsics?.objectGetPrototypeOf ?? Object.getPrototypeOf;
+    const reflectDefineProperty = __intrinsics?.reflectDefineProperty ?? Reflect.defineProperty;
+    const reflectOwnKeys = __intrinsics?.reflectOwnKeys ?? Reflect.ownKeys;
+    const objectHasOwn = __intrinsics?.objectHasOwn ?? Object.hasOwn;
+    const stringStartsWith = __intrinsics?.stringStartsWith ?? String.prototype.startsWith;
+    const stringIndexOf = __intrinsics?.stringIndexOf ?? String.prototype.indexOf;
+    const stringSlice = __intrinsics?.stringSlice ?? String.prototype.slice;
+    const stringCharCodeAt = __intrinsics?.stringCharCodeAt ?? String.prototype.charCodeAt;
+    const stringLastIndexOf = __intrinsics?.stringLastIndexOf ?? String.prototype.lastIndexOf;
+    const mathMax = __intrinsics?.mathMax ?? Math.max;
+    const NativeString = __intrinsics?.NativeString ?? String;
+    const NativeFunction = __intrinsics?.NativeFunction ?? Function;
+    const NativeSyntaxErrorProto = __intrinsics?.NativeSyntaxErrorProto ?? SyntaxError.prototype;
+    const jsonParse = __intrinsics?.jsonParse ?? JSON.parse;
     const npmFilePath = objectHasOwn(cjsHost, "npmFilePath") ? cjsHost.npmFilePath : null;
     const evalFunctionWithFilename = objectHasOwn(cjsHost, "evalFunctionWithFilename")
         && typeof cjsHost.evalFunctionWithFilename === "function"
         ? cjsHost.evalFunctionWithFilename
         : null;
-    const NativeError = Error;
-    const NativeProxy = Proxy;
-    const NativeURL = typeof URL === "function" ? URL : undefined;
+    const NativeError = __intrinsics?.NativeError ?? Error;
+    const NativeProxy = __intrinsics?.NativeProxy ?? Proxy;
+    const NativeURL = __intrinsics?.NativeURL ?? (typeof URL === "function" ? URL : undefined);
+    const NativeErrorProto = __intrinsics?.NativeErrorProto ?? NativeError.prototype;
+    const errorStackGetter = __intrinsics
+        ? (__intrinsics.errorStackGetter ?? null)
+        : (objectGetOwnPropertyDescriptor(NativeError.prototype, "stack")?.get ?? null);
 
     function isNativeSyntaxError(err) {
         if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
@@ -229,10 +237,14 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // ownership, but a hook or a short limit still fails closed here so neither
     // engine parses a script-shaped stack.
     const getOwnPropertyDescriptor = objectGetOwnPropertyDescriptor;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const stackGetter = getOwnPropertyDescriptor(NativeError.prototype, "stack")?.get;
-    const bootPrepare = getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
-    const bootLimit = getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
+    const getPrototypeOf = objectGetPrototypeOf;
+    const stackGetter = errorStackGetter;
+    const bootPrepare = __intrinsics
+        ? (__intrinsics.errorPrepareStackTraceDesc ?? null)
+        : getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
+    const bootLimit = __intrinsics
+        ? (__intrinsics.errorStackTraceLimitDesc ?? null)
+        : getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
     const bootPrepareGet = bootPrepare && bootPrepare.get;
     const bootLimitGet = bootLimit && bootLimit.get;
     const bootLimitSet = bootLimit && bootLimit.set;
@@ -338,7 +350,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         if (walkHasHook(NativeError)) return true;
         let proto;
         try {
-            proto = getPrototypeOf(NativeError.prototype);
+            proto = getPrototypeOf(NativeErrorProto);
         } catch (_err) {
             return true;
         }

@@ -637,12 +637,12 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-error")]
         "error" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:error\": (\n{}\n)(makeBag({{ __proto__: null }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:error\": (\n{}\n)(makeBag({{ __proto__: null, intrinsics, primordials }})) }});",
             vaeljs_builtins::error::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-results")]
         "results" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:results\": (\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), getModule: undefined, isNativePromise: coreIsPromise, createCancellationSource: undefined }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:results\": (\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), getModule: undefined, isNativePromise: coreIsPromise, createCancellationSource: undefined, intrinsics, primordials }})) }});",
             vaeljs_builtins::results::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-concurrency")]

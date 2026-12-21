@@ -1376,9 +1376,14 @@ impl ModuleLoader for FileModuleLoader {
         if specifier == crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER
             || specifier.eq_ignore_ascii_case(crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER)
         {
+            #[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
+            let runtime_referrer = referrer == crate::npm_cjs::RUNTIME_SPECIFIER;
+            #[cfg(not(all(feature = "npm", not(target_arch = "wasm32"))))]
+            let runtime_referrer = false;
             if self.node_compat
-                && referrer.starts_with("node:")
-                && crate::node_compat::resolve_specifier(referrer).is_some()
+                && (runtime_referrer
+                    || (referrer.starts_with("node:")
+                        && crate::node_compat::resolve_specifier(referrer).is_some()))
             {
                 return dynamic_builtin_url(crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER);
             }

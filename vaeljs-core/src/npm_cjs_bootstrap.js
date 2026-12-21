@@ -1,28 +1,49 @@
-function __vaelSnapCjsBootstrap(capabilityToken) {
-  const root = globalThis.__vaelNativeNodeModules;
+function __vaelSnapCjsBootstrap(capabilityToken, rootArg, opsArg, intrinsicsArg, opImportSyncArg, nativeGetBuiltinArg, NativeErrorArg, NativeStringArg, opImportSyncWithSourceArg) {
+  // W5-1: the lazy wiring captures the root, ops, pristine intrinsics,
+  // and the native builtin lookup before any guest code runs and passes
+  // them in, because construction may now happen on first use — after
+  // the bootstrap root global and `Deno` have been removed and guest
+  // code may have run. The global fallbacks keep the eager call shape
+  // intact for any other caller.
+  const root = rootArg ?? globalThis.__vaelNativeNodeModules;
   const processMod = root["node:process"];
-  const ops = Deno.core.ops;
+  const ops = opsArg ?? Deno.core.ops;
+  const NativeError = NativeErrorArg ?? Error;
+  const NativeString = NativeStringArg ?? String;
+  const objectDefineProperty = intrinsicsArg?.objectDefineProperty ?? Object.defineProperty;
   // Capture the native builtin lookup once, before user code. The factory and
   // `runtime.getBuiltinModule` must not re-read `process.getBuiltinModule` on
   // every call: a guest mutation could otherwise authorize a non-builtin for
   // the root require() or substitute a value another caller sees.
-  const builtinLookup = processMod.getBuiltinModule;
-  const reflectApply = Reflect.apply;
+  const builtinLookup = nativeGetBuiltinArg ?? processMod.getBuiltinModule;
+  const reflectApply = intrinsicsArg?.reflectApply ?? Reflect.apply;
   const getBuiltin = (id) => reflectApply(builtinLookup, processMod, [id]);
   // Captured before deletion. User and npm code must not be able to call
   // `Deno.core.ops.op_import_sync("vael:fs")` or `op_import_sync_with_source`.
-  const opImportSync = ops.op_import_sync;
-  for (const name of ["op_import_sync", "op_import_sync_with_source"]) {
-    if (name in ops) {
-      if (delete ops[name] !== true || typeof ops[name] !== "undefined" || name in ops) {
-        throw new Error(`cannot delete Deno.core.ops.${name}`);
-      }
+  // W5-1: when the lazy wiring captured them pre-guest, prefer those
+  // captures — a construction reentered from a lazy-group build could
+  // otherwise observe the already-deleted slots on the outer construction.
+  const opImportSync = opImportSyncArg ?? ops.op_import_sync;
+  const opImportSyncWithSource = opImportSyncWithSourceArg ?? ops.op_import_sync_with_source;
+  // Delete directly by literal key (never iterate a live array, whose
+  // iterator a guest could have replaced). Both slots were captured
+  // above before deletion; the wiring already deleted them pre-guest,
+  // so these checks are no-ops on the lazy path and fail closed here
+  // for any eager caller.
+  if ("op_import_sync" in ops) {
+    if (delete ops.op_import_sync !== true || typeof ops.op_import_sync !== "undefined" || "op_import_sync" in ops) {
+      throw new NativeError("cannot delete Deno.core.ops.op_import_sync");
+    }
+  }
+  if ("op_import_sync_with_source" in ops) {
+    if (delete ops.op_import_sync_with_source !== true || typeof ops.op_import_sync_with_source !== "undefined" || "op_import_sync_with_source" in ops) {
+      throw new NativeError("cannot delete Deno.core.ops.op_import_sync_with_source");
     }
   }
   const factory = __FACTORY__;
   function throwCoded(result) {
     if (result && result.error === true) {
-      const err = new Error(result.message || "cjs host error");
+      const err = new NativeError(result.message || "cjs host error");
       err.code = result.code || "ERR_UNSUPPORTED";
       throw err;
     }
@@ -38,7 +59,7 @@ function __vaelSnapCjsBootstrap(capabilityToken) {
         return opImportSync(id);
       } catch (err) {
         if (err && typeof err === "object") {
-          const text = String(err.message || err);
+          const text = NativeString(err.message || err);
           if (!err.code || err.code === "ERR_REQUIRE_ESM") {
             if (/while it is evaluating/.test(text) || /Cannot require\(\) ES Module .* in a cycle/i.test(text)) err.code = "ERR_REQUIRE_CYCLE";
             else if (/top-level await|ERR_REQUIRE_ASYNC_MODULE/i.test(text)) {
@@ -54,7 +75,7 @@ function __vaelSnapCjsBootstrap(capabilityToken) {
     loadCjsSource(id) {
       const loaded = throwCoded(ops.op_npm_cjs_load(capabilityToken, id));
       if (!loaded || typeof loaded.source !== "string") {
-        throw new Error("cjsHost.loadCjsSource must return a string");
+        throw new NativeError("cjsHost.loadCjsSource must return a string");
       }
       return loaded.source;
     },
@@ -79,7 +100,8 @@ function __vaelSnapCjsBootstrap(capabilityToken) {
     allowFacade(url) {
       return ops.op_npm_cjs_allow_facade(capabilityToken, url);
     },
+    intrinsics: intrinsicsArg ?? null,
   }, getBuiltin);
-  runtime.getBuiltinModule = getBuiltin;
+  objectDefineProperty(runtime, "getBuiltinModule", { __proto__: null, value: getBuiltin, writable: true, enumerable: true, configurable: true });
   return runtime;
 }

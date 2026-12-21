@@ -1201,6 +1201,7 @@ pub(super) fn install<'js>(
                     regexpUnicodeSetsGet,
                     regexpStickyGet,
                     errorIsError,
+                    errorCaptureStackTrace: typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null,
                     symbolDescriptionGet,
                     makeWeakSet: WeakSet,
                     mapSizeGet,

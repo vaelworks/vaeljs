@@ -14103,7 +14103,7 @@ pub(crate) fn install(
         .map_err(|error| error.to_string())?;
     }
 
-    static REGISTRY_CODE: &str = "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nconst _getOwn = __vael_get_own;\nconst __vaelSyncers = globalThis.__vaelNativeNodeModules.__vaelBuiltinSyncers;\nconst _defineProp = Object.defineProperty;\nconst _registerSync = (fn) => { if (__vaelSyncers) _defineProp(__vaelSyncers, __vaelSyncers.length, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true }); };\nexport { _get, _getOwn, _registerSync };\n";
+    static REGISTRY_CODE: &str = "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nconst _getOwn = __vael_get_own;\nconst __vaelSyncers = globalThis.__vaelNativeNodeModules.__vaelBuiltinSyncers;\nconst _cjsEnsure = globalThis.__vaelNativeNodeModules.__vaelCjsEnsure;\nconst __vaelRequireNpm = () => _cjsEnsure().requireNpm;\nconst _defineProp = Object.defineProperty;\nconst _registerSync = (fn) => { if (__vaelSyncers) _defineProp(__vaelSyncers, __vaelSyncers.length, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true }); };\nexport { _get, _getOwn, _registerSync, __vaelRequireNpm };\n";
     let mut register_result = crate::runtime::register_native_esm_module(
         js,
         NODE_INTERNAL_REGISTRY_SPECIFIER,
@@ -14117,6 +14117,12 @@ pub(crate) fn install(
             }
         }
     }
+    // W5-1: the locked CJS runtime module (`vael-npm-cjs:runtime`) is
+    // intentionally NOT registered in the realm here: `lazy_load`
+    // loads its module graph at registration, which would evaluate it
+    // and construct the CJS runtime at startup. The loader serves its
+    // source on first import from an allowed referrer instead (see
+    // `loader.rs`), so construction stays deferred until first use.
     let web_globals_result = if register_result.is_ok() {
         register_vael_node_builtins(js, blocked_builtins)
             .and_then(|()| install_web_globals(js, use_snapshot))
