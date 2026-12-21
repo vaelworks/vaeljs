@@ -287,6 +287,8 @@ jobs:
             v8_sha256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
             v8_binding: src_binding_release_x86_64-unknown-linux-gnu.rs
             v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
+            host_v8_archive: ""
+            host_v8_sha256: ""
           - slug: linux-arm64-glibc
             target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
@@ -296,6 +298,8 @@ jobs:
             v8_sha256: cba08428385cbcd7f62e0ebd47646a65656372d6e762356f7212cb0d5dfafbe7
             v8_binding: src_binding_release_aarch64-unknown-linux-gnu.rs
             v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
+            host_v8_archive: ""
+            host_v8_sha256: ""
           - slug: linux-amd64-musl
             target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
@@ -305,6 +309,8 @@ jobs:
             v8_sha256: 80d8a1159d7e95d917fc43207cf15e1887f1d383e53310092d95bd7c7b3d04c2
             v8_binding: src_binding_release_x86_64-unknown-linux-musl.rs
             v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
+            host_v8_archive: ""
+            host_v8_sha256: ""
           - slug: linux-arm64-musl
             target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
@@ -314,6 +320,8 @@ jobs:
             v8_sha256: 7ce87b62fb255d922c232852517847ee990b8f7d232299f54b45c854306e4edf
             v8_binding: src_binding_release_aarch64-unknown-linux-musl.rs
             v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
+            host_v8_archive: ""
+            host_v8_sha256: ""
           - slug: macos-arm64
             target: aarch64-apple-darwin
             os: macos-15
@@ -323,6 +331,8 @@ jobs:
             v8_sha256: f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985
             v8_binding: src_binding_release_aarch64-apple-darwin.rs
             v8_binding_sha256: 9dc8fb82f9bc3b815396f4a0a59755aa3600192df0602167de801cad2c007506
+            host_v8_archive: ""
+            host_v8_sha256: ""
           - slug: macos-amd64
             target: x86_64-apple-darwin
             os: macos-15
@@ -332,6 +342,8 @@ jobs:
             v8_sha256: 7df8397d1e516232b0d773368c346f9d1e242bc6819a1304391d3e565708e603
             v8_binding: src_binding_release_x86_64-apple-darwin.rs
             v8_binding_sha256: 9dc8fb82f9bc3b815396f4a0a59755aa3600192df0602167de801cad2c007506
+            host_v8_archive: librusty_v8_release_aarch64-apple-darwin.a.gz
+            host_v8_sha256: f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
             os: windows-2022
@@ -341,6 +353,8 @@ jobs:
             v8_sha256: 6eda664328789d105601de0388a136ab603c291a1ae2b77e6be99faae0b71745
             v8_binding: src_binding_release_x86_64-pc-windows-msvc.rs
             v8_binding_sha256: ec958ad68647b06165accd18020b589042d79deebd35a729d5f3410ef6b2d320
+            host_v8_archive: ""
+            host_v8_sha256: ""
           - slug: windows-arm64
             target: aarch64-pc-windows-msvc
             os: windows-11-arm
@@ -350,6 +364,8 @@ jobs:
             v8_sha256: 3a16e7a71e5dc109ed8717370cb75b5d4867664892fae5ed04dfd09da76c98eb
             v8_binding: src_binding_release_aarch64-pc-windows-msvc.rs
             v8_binding_sha256: ec958ad68647b06165accd18020b589042d79deebd35a729d5f3410ef6b2d320
+            host_v8_archive: ""
+            host_v8_sha256: ""
     steps:
       - name: Harden runner
         if: runner.os == 'Linux'
@@ -374,6 +390,8 @@ jobs:
           MATRIX_V8_SHA256: ${{ matrix.v8_sha256 }}
           MATRIX_V8_BINDING: ${{ matrix.v8_binding }}
           MATRIX_V8_BINDING_SHA256: ${{ matrix.v8_binding_sha256 }}
+          MATRIX_HOST_V8_ARCHIVE: ${{ matrix.host_v8_archive }}
+          MATRIX_HOST_V8_SHA256: ${{ matrix.host_v8_sha256 }}
         run: |
           set -euo pipefail
           pinned_dir="${PWD}/.v8-pinned"
@@ -405,8 +423,33 @@ jobs:
             exit 1
           fi
           echo "verified pinned rusty_v8 inputs: ${MATRIX_V8_ARCHIVE} (${actual_archive}), ${MATRIX_V8_BINDING} (${actual_binding})"
+          # Cross lane only (macos-amd64 on an arm64 runner): vaeljs-core's
+          # startup-snapshot build-dependency runs v8's build.rs for the HOST
+          # (aarch64-apple-darwin), which resolves its archive by filename from
+          # pinned_dir. Pre-download + verify that host archive too. The
+          # src_binding needs no host copy: RUSTY_V8_SRC_BINDING_PATH below
+          # points at the target binding, whose bytes are identical.
+          if [ -n "${MATRIX_HOST_V8_ARCHIVE}" ]; then
+            curl -fsSL --retry 3 --retry-delay 2 -o "${pinned_dir}/${MATRIX_HOST_V8_ARCHIVE}" "${base}/${MATRIX_HOST_V8_ARCHIVE}"
+            actual_host_archive=$(sha256_of "${pinned_dir}/${MATRIX_HOST_V8_ARCHIVE}")
+            if [ "${actual_host_archive}" != "${MATRIX_HOST_V8_SHA256}" ]; then
+              echo "::error title=rusty_v8 host archive SHA-256 mismatch::expected ${MATRIX_HOST_V8_SHA256}, got ${actual_host_archive} for ${MATRIX_HOST_V8_ARCHIVE}"
+              exit 1
+            fi
+            echo "verified pinned rusty_v8 host archive: ${MATRIX_HOST_V8_ARCHIVE} (${actual_host_archive})"
+          fi
           {
-            echo "RUSTY_V8_ARCHIVE_SHA256=${MATRIX_V8_SHA256}"
+            # v8's build.rs DOES read RUSTY_V8_ARCHIVE_SHA256 and checks it
+            # against whichever TARGET archive it fetches (host build-dep run
+            # included). On a cross lane no single pin matches both host and
+            # target archives, so export it empty (= unset in build.rs) and
+            # rely on the workflow-side verification above for both archives.
+            # Native lanes keep the pin (host == target archive).
+            if [ -z "${MATRIX_HOST_V8_ARCHIVE}" ]; then
+              echo "RUSTY_V8_ARCHIVE_SHA256=${MATRIX_V8_SHA256}"
+            else
+              echo "RUSTY_V8_ARCHIVE_SHA256="
+            fi
             echo "RUSTY_V8_ARCHIVE=${pinned_dir}"
             echo "RUSTY_V8_SRC_BINDING_PATH=${pinned_dir}/${MATRIX_V8_BINDING}"
           } >> "${GITHUB_ENV}"
@@ -518,7 +561,9 @@ jobs:
                 if [ "${attempt}" -lt 3 ]; then echo "cargo fetch failed (attempt ${attempt}/3); retrying in 10s" >&2; sleep 10; fi
               done
               test "${fetch_ok}" -eq 1
-              cargo build --release --locked --target "${MATRIX_TARGET}" -p vaeljs -p vaeljs-lite
+              rustc -vV | grep -Fx "host: ${MATRIX_TARGET}"
+              cargo build --release --locked -p vaeljs -p vaeljs-lite
+              mkdir -p "target/${MATRIX_TARGET}/release" && cp target/release/vjs target/release/vjs-lite "target/${MATRIX_TARGET}/release/"
               ldd "target/${MATRIX_TARGET}/release/vjs" | grep -qi musl
               ldd "target/${MATRIX_TARGET}/release/vjs-lite" | grep -qi musl
               if ldd "target/${MATRIX_TARGET}/release/vjs" "target/${MATRIX_TARGET}/release/vjs-lite" 2>&1 | grep -qi "error loading shared library"; then
@@ -823,7 +868,7 @@ jobs:
               exit 1
             fi
 
-            exec_with_arch "${arch_mode}" "${bin}" test "${shared_tests[@]}"
+            exec_with_arch "${arch_mode}" "${bin}" --allow-all test "${shared_tests[@]}"
           }
 
           if [ "${slug}" = "macos-amd64" ]; then
@@ -926,7 +971,7 @@ jobs:
                 rc=$?
                 set -e
                 test "${rc}" -eq 2
-                "${bin}" test "$@"
+                "${bin}" --allow-all test "$@"
               done
             '
 
@@ -1002,7 +1047,7 @@ jobs:
               $prevEap = $ErrorActionPreference
               $ErrorActionPreference = "Continue"
               try {
-                $testOut = & $entry.Bin test @sharedTests 2>&1 | ForEach-Object { "$_" }
+                $testOut = & $entry.Bin --allow-all test @sharedTests 2>&1 | ForEach-Object { "$_" }
                 $testRc = $LASTEXITCODE
               } finally {
                 $ErrorActionPreference = $prevEap
