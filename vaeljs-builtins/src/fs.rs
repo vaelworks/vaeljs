@@ -282,7 +282,7 @@ mod tests {
         for name in JS_EXPORTS {
             assert!(ESM_JS.contains(&format!("export const {name} = fs.{name};")));
         }
-        assert!(FACADE_JS.contains("function installFs(host)"));
+        assert!(FACADE_JS.contains("function installFs(host, cap)"));
         assert!(FACADE_JS.contains("function createFsGlob("));
     }
 
