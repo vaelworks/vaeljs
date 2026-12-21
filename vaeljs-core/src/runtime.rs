@@ -3,8 +3,8 @@
 //! Each [`Runtime`] owns one V8 isolate and runs at most one entry module. It
 //! owns one current-thread Tokio runtime (`ops`), entered while the isolate
 //! is created because deno_core records the Tokio handle present at that
-//! point and uses it to schedule V8's delayed foreground tasks; its bounded
-//! blocking pool also backs `crypto`'s asynchronous hashing. The same
+//! point and uses it to schedule V8's delayed foreground tasks. Async
+//! `crypto` hashing uses its own dedicated pool, not this runtime. The same
 //! runtime drives the isolate in [`Runtime::run_file`], because deno_core
 //! spawns its async-op driver with `deno_unsync::spawn`, which requires a
 //! current-thread runtime on the isolate thread. (W3-1: this replaced a
@@ -3398,16 +3398,16 @@ impl Runtime {
         // ambient Tokio handle is already current (`run_file_async`),
         // on that handle instead (see the `js_result` block below) —
         // and deno_core records it for V8 delayed foreground tasks,
-        // which then run whenever that runtime is driven. The bounded
-        // blocking pool (four threads, as the former multi-thread
-        // driver had) backs `vael:crypto` asynchronous hashing. This
+        // which then run whenever that runtime is driven. Async
+        // `vael:crypto` hashing runs on its own dedicated lazy
+        // `CryptoPool` (4 threads), so the ops blocking pool stays
+        // at Tokio's default: capping it at 4 starved e.g.
+        // `fs.promises.readFile` behind concurrent
+        // `child_process.execFile` blocking calls (NCP-05/06). This
         // avoids spawning and joining a second OS thread on every
         // cold start.
         let mut ops_builder = tokio::runtime::Builder::new_current_thread();
-        ops_builder
-            .enable_time()
-            .thread_name("vaeljs-ops")
-            .max_blocking_threads(4);
+        ops_builder.enable_time().thread_name("vaeljs-ops");
         #[cfg(any(
             feature = "vael-http",
             feature = "vael-redis",

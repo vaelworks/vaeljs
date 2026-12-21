@@ -440,8 +440,21 @@ import { EventEmitter } from "node:events";
 import { Worker } from "node:worker_threads";
 
 const probe = new EventEmitter();
+// W3-2: EventEmitter state lives in truly private ES #fields, not
+// Symbol-keyed own properties, so there are no own symbols for
+// Object.prototype symbol setters to intercept or leak.
+if (Object.getOwnPropertySymbols(probe).length !== 0) {
+    throw new Error(
+        `expected new EventEmitter to expose 0 own symbols, got ${Object.getOwnPropertySymbols(probe).length}`,
+    );
+}
 const onceListener = () => {};
 probe.once("probe", onceListener);
+if (Object.getOwnPropertySymbols(probe).length !== 0) {
+    throw new Error(
+        `expected EventEmitter with listeners to expose 0 own symbols, got ${Object.getOwnPropertySymbols(probe).length}`,
+    );
+}
 const probeWrapper = probe.rawListeners("probe")[0];
 const symbols = [
     ...new Set([
@@ -449,8 +462,8 @@ const symbols = [
         ...Object.getOwnPropertySymbols(probeWrapper),
     ]),
 ];
-if (symbols.length < 3) {
-    throw new Error(`expected EventEmitter internal symbols, got ${symbols.length}`);
+if (symbols.length !== 0) {
+    throw new Error(`expected 0 EventEmitter own symbols (private #fields), got ${symbols.length}`);
 }
 
 const leaked = [];
