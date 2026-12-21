@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.27] - 2026-12-21
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.27` supersedes `v0.0.0-alpha.26` (which published all 18 crates to crates.io without GitHub Release binaries after release builds caught three CI workflow issues), delivering the full `v0.0.0-alpha.26` feature set and breaking changes (`Vael.permissions` Phases 3B & 4–7 with atomic deny-by-default cutover, Performance Waves 1–6, expanded package manager commands, CA/env-file flags, and HTTP/2 `ServeOptions`) together with the three release-pipeline fixes below. `latest.txt` remains at `v0.0.0-alpha.25` until the `v0.0.0-alpha.27` GitHub Release assets are live.
+
+### Fixed
+
+- **Release smoke test permissions (`.github/workflows/release.yml`):** Pass `--allow-all` to all three shared smoke-test blocks to match the Phase 7 deny-by-default CLI cutover.
+- **macOS `amd64` cross-build host V8 archive (`.github/workflows/release.yml`):** Download and workflow-verify the pinned `aarch64-apple-darwin` host `rusty_v8` archive for the startup-snapshot host build dependency alongside the target archive without conflicting `RUSTY_V8_ARCHIVE_SHA256` target-vs-host checks.
+- **Linux `musl` native host build (`.github/workflows/release.yml`):** Assert `rustc` host matches `MATRIX_TARGET` and build without `--target` so `-crt-static` applies uniformly to host build scripts, copying the resulting binaries to `target/${MATRIX_TARGET}/release/`.
+
 ## [0.0.0-alpha.26] - 2026-12-21
 
 > **Alpha Pre-Release Notice:** `Vael.permissions` now enforces **deny-by-default** across both CLIs and embedders (`Runtime::new()`, `RuntimeOptions::new()`/`default()`, `HostRuntimeConfig::default()`, and `PermissionEngine::default()`). Review the breaking changes below before upgrading. `latest.txt` remains at `v0.0.0-alpha.25` until the `v0.0.0-alpha.26` GitHub Release assets and crates.io packages are live.
