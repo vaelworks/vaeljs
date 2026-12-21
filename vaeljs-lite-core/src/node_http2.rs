@@ -48,6 +48,9 @@ const MAX_SERVERS: usize = 64;
 const MAX_STREAMS: usize = 4096;
 const MAX_STREAM_EVENTS: usize = 256;
 const MAX_SESSION_EVENTS: usize = 64;
+/// Upper bound on events drained into one `http2SessionNext` reply (W4-4);
+/// the queue cap above already bounds the total backlog.
+const MAX_SESSION_NEXT_BATCH: usize = 64;
 /// Per-session byte budget for queued session events (NH2-04). Header-list
 /// events are excluded from the DATA byte budget, so without this charge a
 /// stalled JS pump could retain up to 256 x 64 KiB of header JSON per
@@ -221,6 +224,11 @@ enum Out {
     /// Every already-queued event for one stream, drained by a single
     /// `http2StreamNext` crossing (W3-6 batch drain).
     StreamEvents(Vec<Queued>),
+    /// Every already-queued session event, drained by a single
+    /// `http2SessionNext` crossing (W4-4 batch drain). A parked waiter
+    /// woken by the driver still settles with one `Json` event; the JS
+    /// pumps accept both shapes.
+    SessionEvents(Vec<Json>),
 }
 
 fn out_value<'js>(ctx: &Ctx<'js>, out: Out) -> rquickjs::Result<Value<'js>> {
@@ -247,6 +255,17 @@ fn out_value<'js>(ctx: &Ctx<'js>, out: Out) -> rquickjs::Result<Value<'js>> {
                         object.into_value()
                     }
                 };
+                array.as_object().prop(
+                    index as u32,
+                    Property::from(value).writable().enumerable().configurable(),
+                )?;
+            }
+            array.into_value()
+        }
+        Out::SessionEvents(events) => {
+            let array = Array::new(ctx.clone())?;
+            for (index, event) in events.into_iter().enumerate() {
+                let value = ctx.json_parse(event.to_string())?;
                 array.as_object().prop(
                     index as u32,
                     Property::from(value).writable().enumerable().configurable(),
@@ -4772,15 +4791,25 @@ fn host_session_next<'js>(
         .borrow_mut()
         .create_promise(ctx, unref, None)?;
     enum Next {
-        Event(Json),
+        /// Every already-queued session event (W4-4 batch drain, capped
+        /// by `MAX_SESSION_NEXT_BATCH`), so a burst of incoming server
+        /// streams costs one op crossing instead of one per stream.
+        Batch(Vec<Json>),
         End,
         Park,
     }
     let next = {
         let mut state = session.lock();
-        if let Some(event) = state.events.pop_front() {
-            state.event_bytes = state.event_bytes.saturating_sub(json_event_len(&event));
-            Next::Event(event)
+        if !state.events.is_empty() {
+            let mut batch = Vec::new();
+            while let Some(event) = state.events.pop_front() {
+                state.event_bytes = state.event_bytes.saturating_sub(json_event_len(&event));
+                batch.push(event);
+                if batch.len() >= MAX_SESSION_NEXT_BATCH {
+                    break;
+                }
+            }
+            Next::Batch(batch)
         } else if state.finished {
             Next::End
         } else {
@@ -4789,7 +4818,7 @@ fn host_session_next<'js>(
         }
     };
     match next {
-        Next::Event(event) => settle(&runtime.state.queue, op, Ok(Out::Json(event))),
+        Next::Batch(events) => settle(&runtime.state.queue, op, Ok(Out::SessionEvents(events))),
         Next::End => settle(&runtime.state.queue, op, Ok(Out::Null)),
         Next::Park => {}
     }

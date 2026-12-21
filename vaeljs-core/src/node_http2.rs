@@ -384,10 +384,17 @@ struct SessionSlot {
 
 struct SessionShared {
     id: u32,
-    send: AsyncMutex<Option<SendRequest<Bytes>>>,
+    // A std mutex, not a Tokio one: the guard is held only across the
+    // synchronous `poll_ready`/`send_request` pair in
+    // `send_request_when_ready` and dropped before any park await, so
+    // concurrent requests never pay Tokio mutex park/unpark churn.
+    send: std::sync::Mutex<Option<SendRequest<Bytes>>>,
     /// Wakes request tasks parked on `poll_ready` capacity (NH2-07) without
     /// holding the session `send` mutex across the wait.
     capacity_notify: Arc<Notify>,
+    /// Pre-built `CapacityWake` waker over `capacity_notify`, reused by
+    /// every `poll_ready` so requests allocate no waker Arc (W4-4).
+    capacity_waker: std::task::Waker,
     ping: AsyncMutex<Option<PingPong>>,
     events: Arc<AsyncMutex<mpsc::Receiver<Http2SessionEvent>>>,
     streams: std::sync::Mutex<HashMap<u32, Arc<StreamEntry>>>,
@@ -411,6 +418,13 @@ impl std::task::Wake for CapacityWake {
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.notify_waiters();
     }
+}
+
+/// Builds the paired capacity `Notify` + reusable waker for a new session.
+fn capacity_parts() -> (Arc<Notify>, std::task::Waker) {
+    let notify = Arc::new(Notify::new());
+    let waker = std::task::Waker::from(Arc::new(CapacityWake(Arc::clone(&notify))));
+    (notify, waker)
 }
 
 impl SessionShared {
@@ -1182,10 +1196,24 @@ async fn emit_stream_event(
     cancel: &mut watch::Receiver<bool>,
     session_cancel: &mut watch::Receiver<bool>,
 ) -> bool {
-    tokio::select! {
-        _ = wait_cancel(cancel) => false,
-        _ = wait_cancel(session_cancel) => false,
-        result = events.send(event) => result.is_ok(),
+    // Fast path (W4-4): the common case has capacity and no cancellation,
+    // so skip building the three-branch `select!` machinery per event.
+    // A cancel landing in the tiny window after the borrow checks still
+    // enqueues at most one event the JS pump will discard on teardown,
+    // the same race the biased select accepts between polls.
+    if *cancel.borrow() || *session_cancel.borrow() {
+        return false;
+    }
+    match events.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            tokio::select! {
+                _ = wait_cancel(cancel) => false,
+                _ = wait_cancel(session_cancel) => false,
+                result = events.send(event) => result.is_ok(),
+            }
+        }
     }
 }
 
@@ -1198,10 +1226,12 @@ enum SendOutcome {
 
 async fn send_all(
     send: &mut SendStream<Bytes>,
-    data: &[u8],
+    data: Bytes,
     cancel: &mut watch::Receiver<bool>,
     session_cancel: &mut watch::Receiver<bool>,
 ) -> SendOutcome {
+    // Callers hand over their owned buffer as `Bytes` (no extra copy):
+    // each capacity window is a zero-copy slice of it.
     let mut offset = 0;
     send.reserve_capacity(data.len());
     while offset < data.len() {
@@ -1220,9 +1250,7 @@ async fn send_all(
             }
         }
         let take = capacity.min(data.len() - offset);
-        if let Err(error) =
-            send.send_data(Bytes::copy_from_slice(&data[offset..offset + take]), false)
-        {
+        if let Err(error) = send.send_data(data.slice(offset..offset + take), false) {
             return SendOutcome::Error(error);
         }
         offset += take;
@@ -1288,9 +1316,10 @@ async fn drive_send(
                         emit_terminal_and_cancel(&events, &state, event, &mut cancel, &mut session_cancel).await;
                         break;
                     }
-                    match send_all(&mut send, &data, &mut cancel, &mut session_cancel).await {
+                    let chunk_len = data.len() as u64;
+                    match send_all(&mut send, Bytes::from(data), &mut cancel, &mut session_cancel).await {
                         SendOutcome::Sent => {
-                            sent += data.len() as u64;
+                            sent += chunk_len;
                             drop(budget);
                         }
                         SendOutcome::Cancelled => break,
@@ -1653,8 +1682,10 @@ async fn drive_body(
                         }
                         let mut sent_ok = true;
                         for slice in chunk.chunks(MAX_HTTP2_DATA_EVENT) {
+                            // Zero-copy slice of the received chunk instead
+                            // of a fresh allocation + memcpy per data event.
                             let event = Http2StreamEvent::Data {
-                                data: JsDataBytes(Bytes::copy_from_slice(slice)),
+                                data: JsDataBytes(chunk.slice_ref(slice)),
                                 end: false,
                             };
                             if !emit_stream_event(&events, event, &mut cancel, &mut session_cancel).await {
@@ -2020,10 +2051,12 @@ pub(crate) async fn op_node_http2_connect(
     let (closed, _closed_rx) = watch::channel(false);
 
     let id = inner.alloc_id();
+    let (capacity_notify, capacity_waker) = capacity_parts();
     let shared = Arc::new(SessionShared {
         id,
-        send: AsyncMutex::new(Some(send)),
-        capacity_notify: Arc::new(Notify::new()),
+        send: std::sync::Mutex::new(Some(send)),
+        capacity_notify,
+        capacity_waker,
         ping: AsyncMutex::new(ping),
         events: Arc::new(AsyncMutex::new(event_rx)),
         streams: std::sync::Mutex::new(HashMap::new()),
@@ -2093,38 +2126,61 @@ fn retained_finished_session(
         })
 }
 
+/// Upper bound on events drained into one `session_next` reply (W4-4):
+/// on a server session a burst of concurrent incoming streams must cost
+/// one async op crossing, not one per stream. The channel backlog caps
+/// the queue itself, so this only bounds a fast producer's batch.
+const MAX_SESSION_NEXT_BATCH: usize = 64;
+
+/// Awaits the first session event, then drains every already-queued event
+/// behind it into the same reply. Draining stops at a `Close` event (the
+/// terminal event `finish_session` sends last) so nothing past it can be
+/// stranded in a channel JS will never read again.
+async fn session_next_impl(
+    events: &Arc<AsyncMutex<mpsc::Receiver<Http2SessionEvent>>>,
+) -> Option<Vec<Http2SessionEvent>> {
+    let mut receiver = events.lock().await;
+    let first = receiver.recv().await?;
+    let mut batch = vec![first];
+    while batch.len() < MAX_SESSION_NEXT_BATCH
+        && !matches!(batch.last(), Some(Http2SessionEvent::Close { .. }))
+    {
+        match receiver.try_recv() {
+            Ok(event) => batch.push(event),
+            Err(_) => break,
+        }
+    }
+    Some(batch)
+}
+
 #[op2]
 #[serde]
 pub(crate) async fn op_node_http2_session_next(
     state: Rc<RefCell<OpState>>,
     session_id: u32,
-) -> Result<Option<Http2SessionEvent>, Http2OpError> {
+) -> Result<Option<Vec<Http2SessionEvent>>, Http2OpError> {
     let inner = http2_state(&state);
-    let entry = match session_entry(&inner, session_id) {
-        Ok(entry) => entry,
+    let events = match session_entry(&inner, session_id) {
+        Ok(entry) => Arc::clone(&entry.events),
         Err(_) => {
             // The live slot is gone. If the session terminated remotely, its
             // terminal event channel is retained until drained here; any other
             // missing id is lost terminal state and fails closed.
-            let events = retained_finished_session(&inner, session_id)?;
-            let mut receiver = events.lock().await;
-            let event = receiver.recv().await;
-            if matches!(event, None | Some(Http2SessionEvent::Close { .. })) {
-                // The retained queue is exhausted only after every terminal
-                // event was delivered, so the channel can be dropped now.
-                if let Ok(mut finished) = inner.finished_sessions.lock() {
-                    finished.remove(&session_id);
-                }
-            }
-            return Ok(event);
+            retained_finished_session(&inner, session_id)?
         }
     };
-    let mut receiver = entry.events.lock().await;
-    let event = receiver.recv().await;
-    if matches!(event, None | Some(Http2SessionEvent::Close { .. })) {
+    let batch = session_next_impl(&events).await;
+    // The retained queue is exhausted only after a `Close` was delivered
+    // (or the channel ended), so the retained copy can be dropped now.
+    if batch.is_none()
+        || matches!(
+            batch.as_ref().and_then(|batch| batch.last()),
+            Some(Http2SessionEvent::Close { .. })
+        )
+    {
         inner.forget_finished_session(session_id);
     }
-    Ok(event)
+    Ok(batch)
 }
 
 #[op2]
@@ -2328,16 +2384,19 @@ async fn send_request_when_ready(
         // Scope the guard and poll context so they are dropped before
         // the park await below (keeps this future `Send`).
         let parked = {
-            let mut guard = entry.send.lock().await;
+            // Synchronous section only: no await while the std guard is
+            // held (the pending branch drops it before parking below).
+            let mut guard = entry
+                .send
+                .lock()
+                .map_err(|_| http2_err("EIO", "HTTP/2 send state poisoned"))?;
             let stored = guard.as_mut().ok_or_else(|| {
                 http2_err(
                     "ERR_HTTP2_INVALID_SESSION",
                     "The session has been destroyed",
                 )
             })?;
-            let waker =
-                std::task::Waker::from(Arc::new(CapacityWake(Arc::clone(&entry.capacity_notify))));
-            let mut cx = std::task::Context::from_waker(&waker);
+            let mut cx = std::task::Context::from_waker(&entry.capacity_waker);
             match stored.poll_ready(&mut cx) {
                 std::task::Poll::Ready(Ok(())) => {
                     return stored
@@ -3047,9 +3106,12 @@ pub(crate) async fn op_node_http2_stream_close(
     Ok(())
 }
 
-#[op2]
-pub(crate) async fn op_node_http2_stream_consume(
-    state: Rc<RefCell<OpState>>,
+/// Synchronous: the body only takes std mutexes and releases flow-control
+/// credit in-call, so a fast op spares the per-chunk async-op task and
+/// promise round trip (W4-4). JS treats a non-promise return as complete.
+#[op2(fast)]
+pub(crate) fn op_node_http2_stream_consume(
+    state: &mut OpState,
     session_id: u32,
     stream_id: u32,
     bytes: u32,
@@ -3057,7 +3119,7 @@ pub(crate) async fn op_node_http2_stream_consume(
     if bytes == 0 {
         return Ok(());
     }
-    let inner = http2_state(&state);
+    let inner = Arc::clone(&state.borrow::<NodeHttp2State>().inner);
     let consume = inner
         .streams_consume
         .lock()
@@ -3520,10 +3582,12 @@ async fn drive_accepted(
     let scheme = if encrypted { "https" } else { "http" }.to_owned();
     let (event_tx, event_rx) = mpsc::channel(MAX_SERVER_STREAM_BACKLOG);
     let (control, control_rx) = mpsc::channel(2);
+    let (capacity_notify, capacity_waker) = capacity_parts();
     let shared = Arc::new(SessionShared {
         id,
-        send: AsyncMutex::new(None),
-        capacity_notify: Arc::new(Notify::new()),
+        send: std::sync::Mutex::new(None),
+        capacity_notify,
+        capacity_waker,
         ping: AsyncMutex::new(connection.ping_pong()),
         events: Arc::new(AsyncMutex::new(event_rx)),
         streams: Default::default(),
@@ -3678,13 +3742,32 @@ fn accept_request(
         respond.send_reset(h2::Reason::INTERNAL_ERROR);
         return;
     };
-    streams.spawn(drive_body(
-        body,
-        stream_events.clone(),
-        Arc::clone(&state),
-        state.cancel.subscribe(),
-        shared.cancel.subscribe(),
-    ));
+    // Bodyless requests (HEADERS already carried END_STREAM — every GET)
+    // have no DATA/trailers to drive: inline the exact terminal sequence
+    // `drive_body` would run (EOF consume state, retire, `End` event,
+    // recv-done) instead of spawning a task that only polls an
+    // already-ended body. Any surprise (full queue) falls back to the
+    // spawned driver with the body intact.
+    let mut body = Some(body);
+    if flags & 1 != 0 {
+        if let Ok(mut consume) = state.consume.lock() {
+            consume.eof = true;
+        }
+        retire_consumed(inner, (state.session_id, state.id));
+        if stream_events.try_send(Http2StreamEvent::End).is_ok() {
+            mark_stream_done(&state, false, true);
+            drop(body.take());
+        }
+    }
+    if let Some(body) = body.take() {
+        streams.spawn(drive_body(
+            body,
+            stream_events.clone(),
+            Arc::clone(&state),
+            state.cancel.subscribe(),
+            shared.cancel.subscribe(),
+        ));
+    }
     streams.spawn(drive_response(
         respond,
         commands,
@@ -3826,7 +3909,13 @@ async fn drive_response(
                             ok = false;
                         }
                         if ok && !body.is_empty() {
-                            match send_all(&mut send, &body, &mut cancel, &mut session_cancel).await
+                            match send_all(
+                                &mut send,
+                                Bytes::from(body),
+                                &mut cancel,
+                                &mut session_cancel,
+                            )
+                            .await
                             {
                                 SendOutcome::Sent => drop(budget),
                                 SendOutcome::Cancelled => {
@@ -4548,10 +4637,12 @@ mod tests {
         let (_event_tx, event_rx) = mpsc::channel(1);
         let (cancel_tx, _cancel_rx_keepalive) = watch::channel(false);
         let (closed_tx, _closed_rx_keepalive) = watch::channel(false);
+        let (capacity_notify, capacity_waker) = capacity_parts();
         let entry = Arc::new(SessionShared {
             id: 1,
-            send: AsyncMutex::new(Some(send_request)),
-            capacity_notify: Arc::new(Notify::new()),
+            send: std::sync::Mutex::new(Some(send_request)),
+            capacity_notify,
+            capacity_waker,
             ping: AsyncMutex::new(ping),
             events: Arc::new(AsyncMutex::new(event_rx)),
             streams: std::sync::Mutex::new(HashMap::new()),

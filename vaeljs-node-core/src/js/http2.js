@@ -24,6 +24,12 @@
         ]);
         const H2_SENSITIVE_HEADERS = Symbol("sensitiveHeaders");
         const ZERO_PING_PAYLOAD = new Uint8Array(8);
+        // Shared immutable empty list for stream/header state defaults:
+        // allocated and frozen once instead of per stream/request (W4-4).
+        // Internal lists are only ever replaced wholesale, never mutated,
+        // and are handed to host ops by value (serde copy), never by
+        // reference to guest code.
+        const H2_FROZEN_EMPTY = Object.freeze([]);
 
         // Private routing state. Session/stream ids, header snapshots and ref
         // state live here rather than in writable own properties, so same-isolate
@@ -675,6 +681,42 @@
             return text;
         }
 
+        // Exact UTF-8 byte length by code-unit scan (same algorithm as the
+        // utf8 branch of `h2StringByteLength`, incl. lone surrogates counting
+        // as U+FFFD). Header names/values are short, so scanning locally is
+        // cheaper than two `Buffer.byteLength` host crossings per pair.
+        function h2Utf8ByteLength(text) {
+            let bytes = 0;
+            for (let i = 0; i < text.length; i++) {
+                const code = text.charCodeAt(i);
+                if (code < 0x80) {
+                    bytes += 1;
+                } else if (code < 0x800) {
+                    bytes += 2;
+                } else if (code >= 0xd800 && code <= 0xdfff) {
+                    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+                    if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                        bytes += 4;
+                        i += 1;
+                    } else {
+                        bytes += 3;
+                    }
+                } else {
+                    bytes += 3;
+                }
+            }
+            return bytes;
+        }
+
+        // Literal-match version of the forbidden connection-header set: the
+        // list is tiny and static, so five string compares beat a boot-bound
+        // `Set.has` trampoline per header and cannot be poisoned.
+        function isForbiddenH2Header(lower) {
+            return lower === "connection" || lower === "keep-alive" ||
+                lower === "proxy-connection" || lower === "transfer-encoding" ||
+                lower === "upgrade";
+        }
+
         // Single append path for every outgoing header pair. The field count and
         // the cumulative byte budget are both checked before anything is pushed,
         // so pseudo-headers, singleton fields and multi-value array entries all
@@ -686,7 +728,7 @@
                     "HTTP/2 request exceeds 256 header fields",
                 );
             }
-            collector.total += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8");
+            collector.total += h2Utf8ByteLength(name) + h2Utf8ByteLength(value);
             if (collector.total > H2_MAX_HEADER_BYTES) {
                 throw h2Error(
                     "ERR_HTTP2_HEADER_LIST_SIZE",
@@ -705,11 +747,13 @@
                     makeTypeError,
                 );
             }
-            let sensitive = [];
-            const symbols = Object.getOwnPropertySymbols(input);
-                for (let i = 0; i < symbols.length; i++) {
-                if (symbols[i] !== H2_SENSITIVE_HEADERS) continue;
-                const list = input[symbols[i]];
+            let sensitive = H2_FROZEN_EMPTY;
+            // Own-property check for the one private symbol instead of
+            // materializing every own symbol key on every call: same
+            // own-only semantics (an inherited value is still ignored, and
+            // the list is still read only when the own key exists).
+            if (hasOwn(input, H2_SENSITIVE_HEADERS)) {
+                const list = input[H2_SENSITIVE_HEADERS];
                 if (!arrayIsArray(list)) {
                     throw h2Error(
                         "ERR_INVALID_ARG_TYPE",
@@ -778,7 +822,7 @@
                 }
                 validateH2HeaderName(name);
                 const lower = name.toLowerCase();
-                if (setHas(H2_FORBIDDEN_HEADERS, lower)) {
+                if (isForbiddenH2Header(lower)) {
                     throw h2Error(
                         "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
                         `HTTP/1 Connection specific headers are forbidden: "${name}"`,
@@ -837,29 +881,36 @@
                     makeTypeError,
                 );
             }
-            // Per-tuple `Object.freeze` dropped (W3-6): the tuples and the
-            // sensitive list live only in private WeakMap state and are
-            // handed straight to the host op — guest code never receives a
-            // reference, and every name/value was fully validated above.
-            Object.freeze(out);
-            Object.freeze(sensitive);
+            // Per-tuple and per-list `Object.freeze` dropped (W3-6/W4-4):
+            // the tuples and the sensitive list live only in private
+            // WeakMap state and are handed straight to the host op —
+            // guest code never receives a reference, every name/value was
+            // fully validated above, and internal code never mutates them
+            // after this point. Freezing per request only cost time.
             return { pairs: out, sensitive };
         }
 
         function headersFromPairs(pairs) {
+            // Fresh null-prototype object: with no prototype chain there is
+            // no setter a poisoned prototype could interpose on assignment
+            // (including `__proto__`, which becomes a plain own property),
+            // so direct assignment is equivalent to `defineDataProp` here
+            // without a defineProperty trampoline per header. Values are
+            // always strings, so `undefined` reliably means "absent".
+            // Array appends still go through `defineDataProp` (NH2-09).
             const out = objectCreate(null);
             for (let i = 0; i < pairs.length; i++) {
                 const name = pairs[i][0];
                 const value = pairs[i][1];
                 if (name === "set-cookie") {
-                    if (!hasOwn(out, name)) defineDataProp(out, name, [value]);
+                    if (out[name] === undefined) out[name] = [value];
                     else defineDataProp(out[name], out[name].length, value);
-                } else if (hasOwn(out, name)) {
+                } else if (out[name] !== undefined) {
                     const existing = out[name];
                     if (arrayIsArray(existing)) defineDataProp(existing, existing.length, value);
-                    else defineDataProp(out, name, [existing, value]);
+                    else out[name] = [existing, value];
                 } else {
-                    defineDataProp(out, name, value);
+                    out[name] = value;
                 }
             }
             return out;
@@ -1189,23 +1240,38 @@
                     connectWaiters: [],
                     connectError: null,
                     nextStreamID: 1,
+                    touchAt: 0,
                     localSettings: getDefaultSettings(),
                 });
             }
 
             _touch() {
                 if (!(this.timeout > 0) || timersMod === null || this.destroyed) return;
-                if (this._timeoutTimer !== null) {
-                    timersMod.clearTimeout(this._timeoutTimer);
-                    this._timeoutTimer = null;
-                }
-                this._timeoutTimer = timersMod.setTimeout(() => {
-                    this._timeoutTimer = null;
-                    if (!this.destroyed) this.emit("timeout");
-                }, this.timeout);
-                if (!h2SessionStateOf(this).ref) {
-                    this._timeoutTimer.unref();
-                }
+                const state = h2SessionStateOf(this);
+                // Coalesce timer (re)arming: a pending timer re-checks
+                // `touchAt` when it fires and re-arms only for the time
+                // still remaining, so a burst of activity costs one
+                // `dateNow()` per touch instead of a clear+create pair of
+                // timer host ops. The deadline seen by listeners is the
+                // same idle `timeout` as a freshly re-armed timer's.
+                state.touchAt = dateNow();
+                if (this._timeoutTimer !== null) return;
+                const arm = (delay) => {
+                    this._timeoutTimer = timersMod.setTimeout(() => {
+                        this._timeoutTimer = null;
+                        if (this.destroyed) return;
+                        const remaining = state.touchAt + this.timeout - dateNow();
+                        if (remaining > 0) {
+                            arm(remaining);
+                            return;
+                        }
+                        this.emit("timeout");
+                    }, delay);
+                    if (!state.ref) {
+                        this._timeoutTimer.unref();
+                    }
+                };
+                arm(this.timeout);
             }
 
             _emitClose(destroyStreams) {
@@ -1458,9 +1524,9 @@
             async _pump() {
                 const state = h2SessionStateOf(this);
                 while (!this.destroyed) {
-                    let event;
+                    let result;
                     try {
-                        event = await awaitIntrinsic(trackSessionOp(this, host.http2SessionNext(state.id)));
+                        result = await awaitIntrinsic(trackSessionOp(this, host.http2SessionNext(state.id)));
                     } catch (error) {
                         // A caller-initiated close/destroy removes the native
                         // terminal state on purpose; the resulting lost-state
@@ -1478,7 +1544,7 @@
                         }
                         break;
                     }
-                    if (event === null) {
+                    if (result === null) {
                         if (!state.closeRequested) {
                             try {
                                 this._emitClose(true);
@@ -1486,27 +1552,53 @@
                         }
                         break;
                     }
+                    // `http2SessionNext` may return one event (parked-waiter
+                    // wakeup on Lite) or a batch array of every already-queued
+                    // event (W4-4); process them in order from this crossing.
+                    const batch = arrayIsArray(result) ? result : [result];
+                    if (batch.length === 0) continue;
                     this._touch();
-                    if (event.type === "goaway") {
-                        this.emit("goaway", event.code, event.lastStreamId, null);
-                    } else if (event.type === "error") {
-                        this.emit(
-                            "error",
-                            h2Error(event.code || "ERR_HTTP2_STREAM_ERROR", event.message || "HTTP/2 session error"),
-                        );
-                    } else if (event.type === "close") {
-                        if (!state.closeRequested) {
-                            if (event.drained) {
-                                // Native end events can already be queued without
-                                // their JS stream pumps having run yet.
-                                await waitForReadableEnd(state, dateNow() + 1000);
-                            }
-                            try {
-                                this._emitClose(true);
-                            } catch {}
+                    let sessionDone = false;
+                    let hasError = false;
+                    let firstError;
+                    for (let i = 0; i < batch.length; i++) {
+                        const event = batch[i];
+                        if (event === null) {
+                            sessionDone = true;
+                            break;
                         }
-                        break;
+                        // A throwing listener must not discard the rest of
+                        // this already-dequeued batch (e.g. "close"): save
+                        // the first error, finish the batch, then rethrow
+                        // (mirrors the server session pump).
+                        try {
+                            if (event.type === "goaway") {
+                                this.emit("goaway", event.code, event.lastStreamId, null);
+                            } else if (event.type === "error") {
+                                this.emit(
+                                    "error",
+                                    h2Error(event.code || "ERR_HTTP2_STREAM_ERROR", event.message || "HTTP/2 session error"),
+                                );
+                            } else if (event.type === "close") {
+                                if (!state.closeRequested) {
+                                    if (event.drained) {
+                                        // Native end events can already be queued without
+                                        // their JS stream pumps having run yet.
+                                        await waitForReadableEnd(state, dateNow() + 1000);
+                                    }
+                                    try {
+                                        this._emitClose(true);
+                                    } catch {}
+                                }
+                                sessionDone = true;
+                            }
+                        } catch (error) {
+                            if (!hasError) { hasError = true; firstError = error; }
+                        }
+                        if (sessionDone) break;
                     }
+                    if (hasError) throw firstError;
+                    if (sessionDone) break;
                 }
             }
 
@@ -2011,10 +2103,11 @@
                 this._timeoutTimer = null;
                 wmSet(h2StreamStates, this, {
                     session: null,
+                    sessionId: 0,
                     sid: 0,
                     attached: false,
-                    pairs: Object.freeze([]),
-                    sensitive: Object.freeze([]),
+                    pairs: H2_FROZEN_EMPTY,
+                    sensitive: H2_FROZEN_EMPTY,
                     endStream: false,
                     writes: new makeSet(),
                     pendingWrites: [],
@@ -2034,6 +2127,7 @@
                     pendingEvents: [],
                     pendingEventsPrepaid: false,
                     sentHeadersPending: null,
+                    touchAt: 0,
                 });
                 // Credit raw bytes only when Readable delivers or discards them,
                 // before decoding can change the chunk's byte length.
@@ -2097,10 +2191,18 @@
                     if (count === 0) return;
                 }
                 // Fire-and-forget: errors mean the stream/session already ended.
+                // The V8 op is synchronous (returns undefined, credit already
+                // released in-call); only promise-returning hosts (Lite)
+                // need rejection tracking.
                 try {
-                    ignoreRejection(trackSessionOp(session,
-                        host.http2StreamConsume(h2SessionStateOf(session).id, state.sid, count),
-                    ));
+                    const consumed = host.http2StreamConsume(
+                        state.sessionId || h2SessionStateOf(session).id, state.sid, count,
+                    );
+                    if (consumed !== null
+                        && (typeof consumed === "object" || typeof consumed === "function")
+                        && typeof consumed.then === "function") {
+                        ignoreRejection(trackSessionOp(session, consumed));
+                    }
                 } catch {}
             }
 
@@ -2113,18 +2215,28 @@
 
             _touch() {
                 if (!(this.timeout > 0) || timersMod === null || this.destroyed) return;
-                if (this._timeoutTimer !== null) {
-                    timersMod.clearTimeout(this._timeoutTimer);
-                    this._timeoutTimer = null;
-                }
-                this._timeoutTimer = timersMod.setTimeout(() => {
-                    this._timeoutTimer = null;
-                    if (!this.destroyed) this.emit("timeout");
-                }, this.timeout);
-                const session = h2StreamStateOf(this).session;
-                if (session && !h2SessionStateOf(session).ref) {
-                    this._timeoutTimer.unref();
-                }
+                const state = h2StreamStateOf(this);
+                // Same coalescing as the session timer: record the latest
+                // activity and let the pending timer re-check on fire.
+                state.touchAt = dateNow();
+                if (this._timeoutTimer !== null) return;
+                const arm = (delay) => {
+                    this._timeoutTimer = timersMod.setTimeout(() => {
+                        this._timeoutTimer = null;
+                        if (this.destroyed) return;
+                        const remaining = state.touchAt + this.timeout - dateNow();
+                        if (remaining > 0) {
+                            arm(remaining);
+                            return;
+                        }
+                        this.emit("timeout");
+                    }, delay);
+                    const session = state.session;
+                    if (session && !h2SessionStateOf(session).ref) {
+                        this._timeoutTimer.unref();
+                    }
+                };
+                arm(this.timeout);
             }
 
             _clearTimeout() {
@@ -2168,9 +2280,13 @@
                 const state = h2StreamStateOf(this);
                 const session = state.session;
                 this._clearTimeout();
-                const pending = bootArrayFrom(state.writes);
-                state.writes.clear();
-                for (let i = 0; i < pending.length; i++) pending[i](h2DestroyedError());
+                if (setSize(state.writes) > 0) {
+                    const pending = bootArrayFrom(state.writes);
+                    state.writes.clear();
+                    for (let i = 0; i < pending.length; i++) pending[i](h2DestroyedError());
+                } else {
+                    state.writes.clear();
+                }
                 if (state.pendingWrites.length > 0) {
                     const queued = state.pendingWrites;
                     state.pendingWrites = [];
@@ -2337,12 +2453,18 @@
                         this._startPump();
                     }
                 };
+                // One reaction instead of two: destroy on failure, then
+                // settle in all cases (a throwing destroy must not skip
+                // the settle/restart bookkeeping).
                 thenIntrinsic(
-                    thenIntrinsic(this._pumpLoop(), undefined, (error) => {
-                        this.destroy(error);
-                    }),
+                    this._pumpLoop(),
                     settle,
-                    settle,
+                    (error) => {
+                        try {
+                            this.destroy(error);
+                        } catch {}
+                        settle();
+                    },
                 );
             }
 
@@ -2377,7 +2499,7 @@
                         let result;
                         try {
                             result = await awaitIntrinsic(trackSessionOp(session,
-                                host.http2StreamNext(h2SessionStateOf(session).id, state.sid),
+                                host.http2StreamNext(state.sessionId || h2SessionStateOf(session).id, state.sid),
                             ));
                         } catch (error) {
                             if (this.destroyed) return;
@@ -2435,7 +2557,13 @@
                             this.headers = headers;
                             this.emit("response", headers);
                         } else if (event.type === "data") {
-                            const chunk = Buffer.from(event.data);
+                            // The host already materialized one owned
+                            // Uint8Array copy; pushing it directly lets the
+                            // readable convert/share it instead of copying
+                            // again through `Buffer.from`.
+                            const chunk = event.data instanceof makeUint8Array
+                                ? event.data
+                                : Buffer.from(event.data);
                             if (event.end && batchPrepaid) state.prepaidConsume = chunk.byteLength;
                             if (!this.push(chunk)) {
                                 state.paused = true;
@@ -2623,6 +2751,7 @@
                 return;
             }
             state.sid = streamId;
+            state.sessionId = h2SessionStateOf(session).id;
             stream.id = streamId;
             state.attached = true;
             if (state.endStream && !stream.writableEnded && !stream.destroyed) {
@@ -2632,8 +2761,16 @@
             state.pendingWrites = [];
             // Preserve write-before-end ordering: the native queue reserves
             // capacity, so a later end op could otherwise overtake a write.
+            // The common attach (bodyless request, nothing written early)
+            // has neither pending writes nor a deferred final, so it skips
+            // allocating the replay promise chain entirely.
+            const needsFinal = !state.endStream && state.endRequested && typeof state.finalCallback === "function";
+            if (pending.length === 0 && !needsFinal) {
+                stream._startPump();
+                return;
+            }
             let chain = replayPendingWrites(stream, state, pending);
-            if (!state.endStream && state.endRequested && typeof state.finalCallback === "function") {
+            if (needsFinal) {
                 const finalCallback = state.finalCallback;
                 state.finalCallback = null;
                 chain = thenIntrinsic(
@@ -2691,7 +2828,7 @@
                 if (!trailers && original === ":status") continue;
                 validateH2HeaderName(original);
                 const name = original.toLowerCase();
-                if (setHas(H2_FORBIDDEN_HEADERS, name) || name === "te") {
+                if (isForbiddenH2Header(name) || name === "te") {
                     throw h2Error("ERR_HTTP2_INVALID_CONNECTION_HEADERS", "Connection-specific HTTP/2 response header");
                 }
                 if (trailers && (name === "content-length" || name === "host" || name === "trailer")) {
@@ -2714,7 +2851,7 @@
             if (pending === null || pending === undefined) return false;
             state.pendingRespond = null;
             host.http2ServerRespond(
-                h2SessionStateOf(state.session).id, state.sid, pending.status, pending.pairs, false,
+                state.sessionId || h2SessionStateOf(state.session).id, state.sid, pending.status, pending.pairs, false,
             );
             return true;
         }
@@ -2726,7 +2863,7 @@
             const pending = state.pendingRespond;
             if (pending === null || pending === undefined) return false;
             host.http2ServerRespond(
-                h2SessionStateOf(state.session).id, state.sid, pending.status, pending.pairs, false,
+                state.sessionId || h2SessionStateOf(state.session).id, state.sid, pending.status, pending.pairs, false,
                 bytes,
             );
             state.pendingRespond = null;
@@ -2808,7 +2945,7 @@
                 const bodyless = state.method === "HEAD" || status === 204 || status === 205 || status === 304;
                 const endStream = ownOpt(options, "endStream") === true || bodyless;
                 if (endStream) {
-                    host.http2ServerRespond(h2SessionStateOf(state.session).id, state.sid, status, pairs, endStream);
+                    host.http2ServerRespond(state.sessionId || h2SessionStateOf(state.session).id, state.sid, status, pairs, endStream);
                     state.pendingRespond = null;
                 } else {
                     // Defer the head by one microtask turn so a same-turn
@@ -3351,25 +3488,56 @@
         function pumpServerSession(server, session) {
             if (session.destroyed) return;
             const state = h2SessionStateOf(session);
-            continueNative(trackSessionOp(session, host.http2SessionNext(state.id)), (event) => {
+            continueNative(trackSessionOp(session, host.http2SessionNext(state.id)), (result) => {
                 if (session.destroyed) return;
-                if (event === null || event.type === "close") {
+                if (result === null) {
                     finishServerSession(session);
                     return;
                 }
-                session._touch();
-                try {
-                    if (event.type === "stream") {
-                        state.remoteSettings.maxConcurrentStreams = event.peerMaxConcurrentStreams;
-                        emitServerStream(server, session, event);
-                    } else if (event.type === "goaway") {
-                        session.emit("goaway", event.code, event.lastStreamId, null);
-                    } else if (event.type === "error") {
-                        reportServerSessionError(server, session, h2Error(event.code, event.message));
-                    }
-                } finally {
+                // Batch drain (W4-4): one `http2SessionNext` crossing now
+                // carries every already-queued incoming stream/control
+                // event (or a single event when a parked Lite waiter is
+                // woken). Process the whole batch in order before
+                // re-parking, so `c=16` concurrent streams cost one async
+                // op instead of sixteen. A throwing stream handler is
+                // remembered and rethrown only after the rest of the
+                // (already dequeued) batch ran and the pump re-parked, so
+                // no dequeued event is ever dropped.
+                const batch = arrayIsArray(result) ? result : [result];
+                if (batch.length === 0) {
                     pumpServerSession(server, session);
+                    return;
                 }
+                session._touch();
+                let stop = false;
+                let hasError = false;
+                let firstError;
+                for (let i = 0; i < batch.length; i++) {
+                    if (session.destroyed) {
+                        stop = true;
+                        break;
+                    }
+                    const event = batch[i];
+                    if (event === null || event.type === "close") {
+                        finishServerSession(session);
+                        stop = true;
+                        break;
+                    }
+                    try {
+                        if (event.type === "stream") {
+                            state.remoteSettings.maxConcurrentStreams = event.peerMaxConcurrentStreams;
+                            emitServerStream(server, session, event);
+                        } else if (event.type === "goaway") {
+                            session.emit("goaway", event.code, event.lastStreamId, null);
+                        } else if (event.type === "error") {
+                            reportServerSessionError(server, session, h2Error(event.code, event.message));
+                        }
+                    } catch (error) {
+                        if (!hasError) { hasError = true; firstError = error; }
+                    }
+                }
+                if (!stop && !session.destroyed) pumpServerSession(server, session);
+                if (hasError) throw firstError;
             }, (error) => {
                 if (!session.destroyed) {
                     try {
@@ -3407,6 +3575,7 @@
             const stream = new ServerHttp2Stream();
             const state = h2StreamStateOf(stream);
             state.session = session;
+            state.sessionId = sessionState.id;
             state.sid = event.id;
             state.method = headers[":method"];
             stream.id = event.id;
