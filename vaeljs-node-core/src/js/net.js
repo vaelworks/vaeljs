@@ -683,7 +683,7 @@
                     }
                     netAttachPromise(host.netSocketRead(getNetSocketId(this)),
                         (chunk) => {
-                            this._resetSocketTimeout();
+                            if (this.timeout > 0 || this._timeoutTimer !== null) this._resetSocketTimeout();
                             if (this.destroyed) {
                                 this._readingLoopActive = false;
                                 return;
@@ -695,7 +695,7 @@
                             }
                             if (chunk.length > 0) {
                                 this.bytesRead += chunk.length;
-                                const more = this.push(toBuffer(chunk));
+                                const more = this.push(toBufferFast(chunk));
                                 if (!more) {
                                     this._readingPaused = true;
                                     this._readingLoopActive = false;
@@ -724,47 +724,60 @@
 
             _write(chunk, encoding, callback) {
                 const bytes = toBytes(chunk, encoding || "utf8");
-                const doWrite = () => {
-                    const socketId = getNetSocketId(this);
-                    if (this.destroyed || socketId === null) {
-                        callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed"));
-                        return;
-                    }
-                    if (bytes.length === 0) {
-                        callback();
-                        return;
-                    }
-                    // Split into <=8 MiB host writes so a single write() larger
-                    // than the 16 MiB host cap still succeeds (NNET-19).
-                    const LIMIT = 8 * 1024 * 1024;
-                    let offset = 0;
-                    const step = () => {
-                        if (this.destroyed || getNetSocketId(this) !== socketId) {
-                            callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed during write"));
-                            return;
-                        }
-                        const part = uint8ViewSlice(bytes, offset, Math.min(offset + LIMIT, bytes.length));
-                        netAttachPromise(host.netSocketWrite(socketId, part),
-                            () => {
-                                this.bytesWritten += part.length;
-                                this._resetSocketTimeout();
-                                offset += part.length;
-                                if (offset >= bytes.length) callback();
-                                else step();
-                            },
-                            (err) => callback(err),
-                        );
-                    };
-                    step();
-                };
                 if (getNetSocketId(this) === null && this.connecting) {
                     netPush(this._connectWaiters, (err) => {
                         if (err) callback(err);
-                        else doWrite();
+                        else this._writeNow(bytes, callback);
                     });
                 } else {
-                    doWrite();
+                    this._writeNow(bytes, callback);
                 }
+            }
+
+            _writeNow(bytes, callback) {
+                const socketId = getNetSocketId(this);
+                if (this.destroyed || socketId === null) {
+                    callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed"));
+                    return;
+                }
+                if (bytes.length === 0) {
+                    callback();
+                    return;
+                }
+                // Common case: a single host write, no slicing or step loop.
+                const LIMIT = 8 * 1024 * 1024;
+                if (bytes.length <= LIMIT) {
+                    netAttachPromise(host.netSocketWrite(socketId, bytes),
+                        () => {
+                            this.bytesWritten += bytes.length;
+                            if (this.timeout > 0 || this._timeoutTimer !== null) this._resetSocketTimeout();
+                            callback();
+                        },
+                        (err) => callback(err),
+                    );
+                    return;
+                }
+                // Split into <=8 MiB host writes so a single write() larger
+                // than the 16 MiB host cap still succeeds (NNET-19).
+                let offset = 0;
+                const step = () => {
+                    if (this.destroyed || getNetSocketId(this) !== socketId) {
+                        callback(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed during write"));
+                        return;
+                    }
+                    const part = uint8ViewSlice(bytes, offset, Math.min(offset + LIMIT, bytes.length));
+                    netAttachPromise(host.netSocketWrite(socketId, part),
+                        () => {
+                            this.bytesWritten += part.length;
+                            this._resetSocketTimeout();
+                            offset += part.length;
+                            if (offset >= bytes.length) callback();
+                            else step();
+                        },
+                        (err) => callback(err),
+                    );
+                };
+                step();
             }
 
             _final(callback) {

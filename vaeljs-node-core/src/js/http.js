@@ -532,6 +532,7 @@
                 // defineDataProp, not `.push`: a guest-poisoned
                 // `Array.prototype.push` must not break registration.
                 defineDataProp(state.entries, state.entries.length, entry);
+                entry._httpSweepIndex = state.entries.length - 1;
             }
             return httpSweepEnsureTimer(state, intervalMs);
         }
@@ -540,15 +541,32 @@
             if (state === undefined || state === null) return;
             if (entry._httpSweepOwner === state) {
                 entry._httpSweepOwner = null;
-                for (let i = 0; i < state.entries.length; i++) {
-                    if (state.entries[i] === entry) {
-                        // Manual shift: `.splice` consults
-                        // `Array[Symbol.species]` (guest-poisonable).
-                        for (let j = i + 1; j < state.entries.length; j++) {
-                            defineDataProp(state.entries, j - 1, state.entries[j]);
+                // O(1) swap-remove via the index recorded at registration
+                // (entry order is registration order, which no deadline
+                // depends on; the timer iterates a snapshot copy).
+                // Falls back to the linear scan if the index is stale.
+                const idx = entry._httpSweepIndex;
+                entry._httpSweepIndex = -1;
+                if (typeof idx === "number" && idx >= 0 && idx < state.entries.length && state.entries[idx] === entry) {
+                    const lastIdx = state.entries.length - 1;
+                    const last = state.entries[lastIdx];
+                    if (last !== entry) {
+                        defineDataProp(state.entries, idx, last);
+                        last._httpSweepIndex = idx;
+                    }
+                    state.entries.length = lastIdx;
+                } else {
+                    for (let i = 0; i < state.entries.length; i++) {
+                        if (state.entries[i] === entry) {
+                            // Manual shift: `.splice` consults
+                            // `Array[Symbol.species]` (guest-poisonable).
+                            for (let j = i + 1; j < state.entries.length; j++) {
+                                defineDataProp(state.entries, j - 1, state.entries[j]);
+                                state.entries[j - 1]._httpSweepIndex = j - 1;
+                            }
+                            state.entries.length -= 1;
+                            break;
                         }
-                        state.entries.length -= 1;
-                        break;
                     }
                 }
             }
@@ -566,7 +584,10 @@
             state.timer = null;
             state.intervalMs = 0;
             for (let i = 0; i < state.entries.length; i++) {
-                if (state.entries[i]._httpSweepOwner === state) state.entries[i]._httpSweepOwner = null;
+                if (state.entries[i]._httpSweepOwner === state) {
+                    state.entries[i]._httpSweepOwner = null;
+                    state.entries[i]._httpSweepIndex = -1;
+                }
             }
             state.entries.length = 0;
         }
@@ -976,8 +997,24 @@
                     const base = length;
                     if (base === 0) {
                         const scanCap = mathMin(bytes.length, headerCap);
-                        for (let j = 3; j < scanCap; j++) {
-                            if (bytes[j - 3] === 13 && bytes[j - 2] === 10 && bytes[j - 1] === 13 && bytes[j] === 10) {
+                        let j = -1;
+                        if (typeof typedArrayIndexOf === "function") {
+                            // Native memchr-style scan for CR, then verify
+                            // the CRLFCRLF terminator at cr..cr+3.
+                            let from = 3;
+                            for (;;) {
+                                const cr = typedArrayIndexOf(bytes, 13, from);
+                                if (cr === -1 || cr + 3 >= scanCap) break;
+                                if (bytes[cr + 1] === 10 && bytes[cr + 2] === 13 && bytes[cr + 3] === 10) { j = cr + 3; break; }
+                                from = cr + 1;
+                            }
+                        } else {
+                            for (let k = 3; k < scanCap; k++) {
+                                if (bytes[k - 3] === 13 && bytes[k - 2] === 10 && bytes[k - 1] === 13 && bytes[k] === 10) { j = k; break; }
+                            }
+                        }
+                        if (j !== -1) {
+                            {
                                 const tailLen = bytes.length - (j + 1);
                                 if (enforcePendingCap && tailLen > HTTP_MAX_PENDING_PIPELINE_BYTES) {
                                     // Copy only the head bytes so an oversized post-delimiter tail is not retained.
@@ -1134,19 +1171,31 @@
             return out;
         }
 
-        function parseRawHeaderLines(headerLines) {
+        function parseRawHeaderLines(headerLines, startIndex = 0) {
             const headers = objectCreate(null);
             const rawHeaders = [];
             const headersDistinct = objectCreate(null);
             let duplicateContentLength = false;
-            for (let i = 0; i < headerLines.length; i++) {
+            for (let i = startIndex; i < headerLines.length; i++) {
                 const line = headerLines[i];
                 const colon = stringIndexOf(line, ":");
                 if (colon <= 0) {
                     throw makeNodeError(makeError, "HPE_INVALID_HEADER_TOKEN", "Malformed HTTP header line");
                 }
+                // Folded validation (W4-3): name-token and value-invalid
+                // scans run over the line itself, exactly as
+                // validateHeaderNameFn/validateHeaderValueFn would scan the
+                // sliced name/trimmed value, with identical error codes.
+                for (let j = 0; j < colon; j++) {
+                    if (!httpIsTcharCode(bootStringCharCodeAt(line, j))) {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_HTTP_TOKEN",
+                            "Header name must be a valid HTTP token",
+                        );
+                    }
+                }
                 const rawName = stringSlice(line, 0, colon);
-                validateHeaderNameFn(rawName);
                 let valueStart = colon + 1;
                 let valueEnd = line.length;
                 while (valueStart < valueEnd && (bootStringCharCodeAt(line, valueStart) === 32 || bootStringCharCodeAt(line, valueStart) === 9)) {
@@ -1155,8 +1204,17 @@
                 while (valueEnd > valueStart && (bootStringCharCodeAt(line, valueEnd - 1) === 32 || bootStringCharCodeAt(line, valueEnd - 1) === 9)) {
                     valueEnd--;
                 }
+                for (let j = valueStart; j < valueEnd; j++) {
+                    const code = bootStringCharCodeAt(line, j);
+                    if (code <= 8 || (code >= 10 && code <= 31) || code === 127 || code > 255) {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_CHAR",
+                            `Invalid character in header content ["${rawName}"]`,
+                        );
+                    }
+                }
                 const rawVal = stringSlice(line, valueStart, valueEnd);
-                validateHeaderValueFn(rawName, rawVal);
 
                 rawHeaders.push(rawName, rawVal);
                 const lower = stringToLowerCase(rawName);
@@ -1164,21 +1222,24 @@
                 // plain assignment has no prototype setter chain to reach
                 // (including for a literal "__proto__" header name), so it
                 // is pollution-safe without fresh-descriptor defineProperty.
-                if (!hasOwn(headersDistinct, lower)) {
+                // Direct indexing is therefore equivalent to hasOwn here:
+                // stored values are never `undefined`.
+                const distinct = headersDistinct[lower];
+                if (distinct === undefined) {
                     headersDistinct[lower] = [rawVal];
                 } else {
-                    headersDistinct[lower].push(rawVal);
+                    distinct.push(rawVal);
                 }
-                if (lower === "content-length" && hasOwn(headers, lower)) {
+                if (lower === "content-length" && headers[lower] !== undefined) {
                     duplicateContentLength = true;
                 }
                 if (lower === "set-cookie") {
-                    if (!hasOwn(headers, lower)) headers[lower] = [rawVal];
-                    else headers[lower].push(rawVal);
-                } else if (hasOwn(headers, lower)) {
-                    headers[lower] = `${headers[lower]}, ${rawVal}`;
+                    const existingCookie = headers[lower];
+                    if (existingCookie === undefined) headers[lower] = [rawVal];
+                    else existingCookie.push(rawVal);
                 } else {
-                    headers[lower] = rawVal;
+                    const existingValue = headers[lower];
+                    headers[lower] = existingValue === undefined ? rawVal : `${existingValue}, ${rawVal}`;
                 }
             }
             return { headers, rawHeaders, headersDistinct, duplicateContentLength };
@@ -1194,8 +1255,10 @@
 
         function resolveFramingMode(parsed) {
             const headers = parsed.headers;
-            const hasTe = hasOwn(headers, "transfer-encoding");
-            const hasCl = hasOwn(headers, "content-length");
+            // `headers` is always the null-prototype object built by
+            // parseRawHeaderLines, so direct indexing matches hasOwn.
+            const hasTe = headers["transfer-encoding"] !== undefined;
+            const hasCl = headers["content-length"] !== undefined;
             if (hasTe && hasCl) {
                 throw makeNodeError(
                     makeError,
@@ -1251,7 +1314,7 @@
         }
 
         function wantsUpgrade(headers) {
-            if (!hasOwn(headers, "upgrade")) return false;
+            if (headers.upgrade === undefined) return false;
             const upgradeValues = httpSplit(stringCoerce(headers.upgrade), ",");
             for (let v = 0; v < upgradeValues.length; v++) {
                 const parts = httpSplit(httpTrimOws(upgradeValues[v]), "/");
@@ -1264,7 +1327,7 @@
                     }
                 }
             }
-            if (!hasOwn(headers, "connection")) return false;
+            if (headers.connection === undefined) return false;
             let upgrade = false;
             const connectionValues = httpSplit(stringCoerce(headers.connection), ",");
             for (let v = 0; v < connectionValues.length; v++) {
@@ -1485,6 +1548,42 @@
                 }
                 return this;
             }
+        }
+
+        // W4-3 direct delivery for IncomingMessage bodies: when the
+        // message is flowing with data listeners and an empty buffer,
+        // stream.js push() would emit synchronously anyway — this skips
+        // its validation, buffer accounting, and per-chunk pull
+        // microtask, emitting the (encoding-converted) chunk directly.
+        // Every other state (paused, buffered, consume transform,
+        // subclassed or instance-patched push) falls back to push()
+        // with its exact backpressure semantics.
+        // The stream readable-state symbol lives in the stream group's
+        // internal exports (the same route node:http2 uses); resolve it
+        // once here and simply never take the direct path when absent.
+        const httpKReadableState = (() => {
+            try {
+                if (typeof deps !== "object" || deps === null || typeof deps._getInternal !== "function") return null;
+                const streamInternal = deps._getInternal("stream");
+                const sym = streamInternal ? streamInternal.kReadableState : null;
+                return typeof sym === "symbol" ? sym : null;
+            } catch {
+                return null;
+            }
+        })();
+        function httpTryDirectDeliver(msg, chunk) {
+            if (httpKReadableState === null) return false;
+            const rs = msg[httpKReadableState];
+            if (!rs || rs.destroyed || rs.objectMode || rs.consume !== null) return false;
+            if (rs.flowing !== true || rs.bufferLength !== 0 || rs.buffer.length - rs.bufferHead !== 0) return false;
+            if (getPrototypeOf(msg) !== IncomingMessage.prototype || hasOwn(msg, "push")) return false;
+            if (msg.listenerCount("data") === 0) return false;
+            rs.reading = false;
+            rs.didRead = true;
+            let item = chunk;
+            if (rs.encoding !== null && item instanceof Buffer) item = item.toString(rs.encoding);
+            msg.emit("data", item);
+            return true;
         }
 
         // Closure-private validated-header snapshots, keyed by message
@@ -1997,7 +2096,147 @@
             end(chunk, encoding, callback) {
                 this._validateOutgoingStatus();
                 this._checkStrictPreflight(chunk, encoding);
+                if (this._tryFastEnd(chunk, encoding, callback)) return this;
                 return super.end(chunk, encoding, callback);
+            }
+
+            // W4-3 fast path for the overwhelmingly common
+            // `writeHead(...); end(body)` / `end(body)` shape: one
+            // coalesced socket write, then the exact finish sequence
+            // stream.js would run for _final (finished flag, microtask
+            // 'finish', finishEmitted, queued end callbacks, socket.end
+            // when not keep-alive). Any doubt (chunked framing, trailers,
+            // strict content-length, busy/destroyed stream or socket,
+            // oversized or non-byte chunk) falls back to the ordinary
+            // Writable path untouched — chunked/Transfer-Encoding is
+            // guarded before _computeHead() can mutate headersSent, and
+            // if _computeHead() still selects chunked the head is
+            // written first so the fallback cannot drop it.
+            _tryFastEnd(chunkOrCb, encodingOrCb, maybeCb) {
+                if (this.strictContentLength || this.headersSent || this.destroyed) return false;
+                if (getPrototypeOf(this) !== ServerResponse.prototype) return false;
+                if (hasOwn(this, "_write") || hasOwn(this, "_final") || hasOwn(this, "_computeHead")) return false;
+                const ws = this._writableState;
+                if (!ws || ws.ended || ws.destroyed || ws.writing || ws.corked !== 0) return false;
+                if (ws.queue.length - ws.queueHead !== 0) return false;
+                const socket = this.socket;
+                if (!socket || socket.destroyed || !socket.writable) return false;
+                if (httpMapSize(this._trailers) !== 0) return false;
+                let chunk = chunkOrCb;
+                let enc = encodingOrCb;
+                let cb = null;
+                if (typeof chunkOrCb === "function") {
+                    cb = chunkOrCb;
+                    chunk = undefined;
+                } else if (typeof encodingOrCb === "function") {
+                    cb = encodingOrCb;
+                    enc = undefined;
+                } else if (typeof maybeCb === "function") {
+                    cb = maybeCb;
+                }
+                // Never call _computeHead() (which sets headersSent)
+                // before checking chunked encoding: if _computeHead
+                // flips chunkedEncoding and we fell back, the slow path
+                // would skip the head (headersSent) and lose it.
+                if (this.chunkedEncoding || this.hasHeader("transfer-encoding")) return false;
+                // No explicit encoding: Writable.end() would use
+                // ws.defaultEncoding (setDefaultEncoding), not utf8.
+                const effectiveEnc = enc || ws.defaultEncoding || "utf8";
+                let bytes = null;
+                let head;
+                try {
+                    if (chunk !== undefined && chunk !== null) {
+                        if (typeof chunk !== "string" && !(chunk instanceof makeUint8Array)) return false;
+                        bytes = httpToBytes(chunk, effectiveEnc);
+                        if (bytes.length > 60000) return false;
+                    }
+                } catch {
+                    return false;
+                }
+                try {
+                    head = this._computeHead(bytes === null ? 0 : bytes.length);
+                } catch (headErr) {
+                    // Mirror _write failing inside Writable.end: the stream
+                    // is destroyed with the validation error and the end
+                    // callback is stranded in finishCallbacks, never called.
+                    ws.ended = true;
+                    ws.ending = true;
+                    if (cb) {
+                        if (!ws.finishCallbacks) ws.finishCallbacks = [];
+                        ws.finishCallbacks.push(cb);
+                    }
+                    this.destroy(headErr);
+                    return true;
+                }
+                if (this.chunkedEncoding) {
+                    // _computeHead somehow still selected chunked (e.g. a
+                    // header set from _onHeadersSent): headersSent is now
+                    // true, so write the head before falling back or the
+                    // slow path would drop it. It then frames the chunk.
+                    if (socket && !socket.destroyed && socket.writable) {
+                        try { socket.write(latin1HeadBytes(head)); } catch { /* slow path handles dead socket */ }
+                    }
+                    return false;
+                }
+                let combined;
+                if (!this._hasBody || bytes === null || bytes.length === 0) {
+                    combined = latin1HeadBytes(head);
+                } else {
+                    combined = coalesceLatin1Write(head, bytes, null);
+                    if (combined === null) {
+                        if (socket && !socket.destroyed && socket.writable) {
+                            try { socket.write(latin1HeadBytes(head)); } catch { /* slow path handles dead socket */ }
+                        }
+                        return false;
+                    }
+                }
+                ws.ended = true;
+                ws.ending = true;
+                ws.writing = true;
+                const stream = this;
+                const done = this._onSocketWriteDone((err) => {
+                    ws.writing = false;
+                    if (err) {
+                        stream.destroy(err);
+                        if (cb) {
+                            try { cb(err); } catch (cbErr) { scheduleMicrotask(() => { throw cbErr; }); }
+                        }
+                        return;
+                    }
+                    if (ws.destroyed) {
+                        if (cb) {
+                            try { cb(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed")); } catch (cbErr) { scheduleMicrotask(() => { throw cbErr; }); }
+                        }
+                        return;
+                    }
+                    if (!stream.shouldKeepAlive && socket && !socket.destroyed) socket.end();
+                    ws.finished = true;
+                    scheduleMicrotask(() => {
+                        if (ws.destroyed && ws.errored) return;
+                        // Node: end() callback fires before 'finish'.
+                        try {
+                            if (cb) cb();
+                        } finally {
+                            stream.emit("finish");
+                            ws.finishEmitted = true;
+                        }
+                        while (ws.finishCallbacks && ws.finishCallbacks.length > 0) {
+                            httpArrayShiftIntrinsic(ws.finishCallbacks)();
+                        }
+                        if (ws.autoDestroy && !ws.destroyed) stream.destroy();
+                    });
+                });
+                try {
+                    socket.write(combined, done);
+                } catch (writeErr) {
+                    ws.writing = false;
+                    this._releaseSwd(done);
+                    this.destroy(writeErr);
+                    if (cb) {
+                        try { cb(writeErr); } catch (cbErr) { scheduleMicrotask(() => { throw cbErr; }); }
+                    }
+                }
+                return true;
             }
 
             _computeHead(bodyLenHint) {
@@ -2041,19 +2280,19 @@
                 if (this.statusCode === 204 || this.statusCode === 304 || (this.statusCode >= 100 && this.statusCode < 200)) {
                     this._hasBody = false;
                 }
-                if (this.sendDate && !this.hasHeader("date")) {
+                if (this.sendDate && !httpMapHas(this._headers, "date")) {
                     httpMapSet(this._headers, "date", httpDateString());
                     httpMapSet(this._headerNames, "date", "Date");
                     markHeaderValidated(this, "date", "Date", httpMapGet(this._headers, "date"));
                 }
-                if (!this.hasHeader("connection")) {
+                if (!httpMapHas(this._headers, "connection")) {
                     httpMapSet(this._headers, "connection", this.shouldKeepAlive ? "keep-alive" : "close");
                     httpMapSet(this._headerNames, "connection", "Connection");
                     markHeaderValidated(this, "connection", "Connection", httpMapGet(this._headers, "connection"));
-                } else if (httpConnectionHasToken(this.getHeader("connection"), "close")) {
+                } else if (httpConnectionHasToken(httpMapGet(this._headers, "connection"), "close")) {
                     this.shouldKeepAlive = false;
                 }
-                if (this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
+                if (this._hasBody && !httpMapHas(this._headers, "content-length") && !httpMapHas(this._headers, "transfer-encoding")) {
                     if (bodyLenHint !== undefined) {
                         httpMapSet(this._headers, "content-length", stringCoerce(bodyLenHint));
                         httpMapSet(this._headerNames, "content-length", "Content-Length");
@@ -2065,7 +2304,7 @@
                         markHeaderValidated(this, "transfer-encoding", "Transfer-Encoding", "chunked");
                         this.chunkedEncoding = true;
                     }
-                } else if (httpContains(stringToLowerCase(stringCoerce(this.getHeader("transfer-encoding") || "")), "chunked")) {
+                } else if (httpContains(stringToLowerCase(stringCoerce(httpMapGet(this._headers, "transfer-encoding") || "")), "chunked")) {
                     this.chunkedEncoding = true;
                 }
                 {
@@ -2400,6 +2639,10 @@
                 slot.timeoutArmed = false;
                 slot.timeoutValue = 0;
             }
+            // net.Socket arms its timer only while `timeout > 0`, so a
+            // zero field proves nothing is armed (any externally armed
+            // timeout sets the field nonzero and still gets cleared).
+            if (socket && socket.timeout === 0) return;
             if (socket && typeof socket.setTimeout === "function") socket.setTimeout(0);
         }
 
@@ -2425,6 +2668,7 @@
                 this.requests = objectCreate(null);
                 this._idleCleanups = new makeWeakMap();
                 this._queues = objectCreate(null);
+                this._everQueued = false;
                 this._activeTracked = new httpWeakSetCtor();
                 this._socketPoolable = new makeWeakMap();
             }
@@ -2520,8 +2764,9 @@
                 } else if (reused && typeof sock.setTimeout === "function") {
                     // No agent timeout to arm on reuse: always clear any
                     // externally set socket timeout so it cannot leak
-                    // across pooled reuse.
-                    sock.setTimeout(0);
+                    // across pooled reuse. A zero `timeout` field proves
+                    // none is armed (see httpSocketClearTimeout).
+                    if (sock.timeout !== 0) sock.setTimeout(0);
                     const slot = weakMapGet(httpSocketSlots, sock);
                     if (slot) {
                         slot.timeoutArmed = false;
@@ -2569,6 +2814,9 @@
             }
 
             _processQueues() {
+                // Fast exit for agents that have never queued a request
+                // (the common keep-alive pool case): no queue can exist.
+                if (!this._everQueued) return;
                 let progressed = true;
                 while (progressed) {
                     progressed = false;
@@ -2644,6 +2892,7 @@
                         onSocket: onSocketAcquired,
                     };
                     if (!this._queues[resolvedName]) this._queues[resolvedName] = [];
+                    this._everQueued = true;
                     this._queues[resolvedName].push(entry);
                     if (!this.requests[resolvedName]) this.requests[resolvedName] = [];
                     this.requests[resolvedName].push(request);
@@ -2789,6 +3038,7 @@
 
             destroy() {
                 httpSweepStop(this);
+                this._everQueued = false;
                 const queues = this._queues;
                 this._queues = objectCreate(null);
                 this.requests = objectCreate(null);
@@ -3048,11 +3298,11 @@
                         this.setHeader(keys[i], options.headers[keys[i]]);
                     }
                 }
-                if (options.auth && !this.hasHeader("authorization")) {
+                if (options.auth && !httpMapHas(this._headers, "authorization")) {
                     const b64 = host.bufferEncode(host.bufferDecode(options.auth, "utf8"), "base64");
                     this.setHeader("Authorization", `Basic ${b64}`);
                 }
-                if (options.setHost !== false && !this.hasHeader("host")) {
+                if (options.setHost !== false && !httpMapHas(this._headers, "host")) {
                     this.setHeader("Host", httpFormatHostHeader(this.host, this.port, this.protocol));
                 }
                 if (cb) {
@@ -3288,7 +3538,7 @@
                     // no handler/bookkeeping flag was set.
                     if (slot) {
                         httpSocketClearTimeout(socket, slot);
-                    } else if (typeof socket.setTimeout === "function") {
+                    } else if (typeof socket.setTimeout === "function" && socket.timeout !== 0) {
                         socket.setTimeout(0);
                     }
                 };
@@ -3306,6 +3556,7 @@
 
                 const pushResponse = (chunk) => {
                     if (!incoming || incoming.destroyed) return false;
+                    if (httpTryDirectDeliver(incoming, chunk)) return true;
                     const more = incoming.push(chunk);
                     if (!more && !socket.destroyed) {
                         if (typeof socket.pause === "function") socket.pause();
@@ -3467,7 +3718,6 @@
                             const headText = latin1DecodeFast(joined, 0, termEnd - 3);
                             const lines = httpSplit(headText, "\r\n");
                             const statusLine = lines.length > 0 ? lines[0] : "";
-                            const headerLines = httpArraySliceIntrinsic(lines, 1);
                             const parsedStatus = httpParseStatusLine(statusLine);
                             if (!parsedStatus) {
                                 onError(makeNodeError(makeError, "HPE_INVALID_STATUS", "Invalid HTTP response status line"));
@@ -3478,9 +3728,9 @@
                             let framing;
                             const statusCode = parsedStatus.statusCode;
                             try {
-                                parsedHeaders = parseRawHeaderLines(headerLines);
+                                parsedHeaders = parseRawHeaderLines(lines, 1);
                                 if (this.maxHeadersCount !== null && this.maxHeadersCount !== undefined
-                                    && headerLines.length > this.maxHeadersCount) {
+                                    && lines.length - 1 > this.maxHeadersCount) {
                                     throw makeNodeError(makeError, "ERR_HTTP_MAX_HEADERS_COUNT_EXCEEDED", "Response headers exceed maxHeadersCount");
                                 }
                                 framing = statusCode >= 100 && statusCode < 200
@@ -3671,14 +3921,14 @@
                 if (httpPathInvalid(this.path)) {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_CHAR", "Invalid character in request path");
                 }
-                if (!this.hasHeader("connection")) {
+                if (!httpMapHas(this._headers, "connection")) {
                     const keep = this._agent && this._agent.keepAlive && this._agentKey !== null;
                     httpMapSet(this._headers, "connection", keep ? "keep-alive" : "close");
                     httpMapSet(this._headerNames, "connection", "Connection");
                     markHeaderValidated(this, "connection", "Connection", httpMapGet(this._headers, "connection"));
                 }
                 if (this.method !== "GET" && this.method !== "HEAD"
-                    && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
+                    && !httpMapHas(this._headers, "content-length") && !httpMapHas(this._headers, "transfer-encoding")) {
                     if (bodyLenHint !== undefined) {
                         if (bodyLenHint > 0 || this.method === "POST" || this.method === "PUT" || this.method === "PATCH") {
                             httpMapSet(this._headers, "content-length", stringCoerce(bodyLenHint));
@@ -3691,7 +3941,7 @@
                         markHeaderValidated(this, "transfer-encoding", "Transfer-Encoding", "chunked");
                         this.chunkedEncoding = true;
                     }
-                } else if (httpContains(stringToLowerCase(stringCoerce(this.getHeader("transfer-encoding") || "")), "chunked")) {
+                } else if (httpContains(stringToLowerCase(stringCoerce(httpMapGet(this._headers, "transfer-encoding") || "")), "chunked")) {
                     this.chunkedEncoding = true;
                 }
                 let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
@@ -3707,6 +3957,139 @@
                 if (this.socket && !this.socket.destroyed) {
                     this.socket.write(latin1HeadBytes(head));
                 }
+            }
+
+            end(chunkOrCb, encodingOrCb, maybeCb) {
+                if (this._tryFastEnd(chunkOrCb, encodingOrCb, maybeCb)) return this;
+                return super.end(chunkOrCb, encodingOrCb, maybeCb);
+            }
+
+            // W4-3 fast path mirroring ServerResponse._tryFastEnd: one
+            // coalesced socket write for the common `req.end()` /
+            // `req.end(body)` on an acquired socket, then the exact
+            // finish sequence. Queued (socketless) requests, chunked
+            // framing, trailers, and busy/destroyed states fall back to
+            // the ordinary Writable path untouched.
+            _tryFastEnd(chunkOrCb, encodingOrCb, maybeCb) {
+                if (this.headersSent || this.destroyed) return false;
+                if (getPrototypeOf(this) !== ClientRequest.prototype) return false;
+                if (hasOwn(this, "_write") || hasOwn(this, "_final") || hasOwn(this, "_computeHead")) return false;
+                const ws = this._writableState;
+                if (!ws || ws.ended || ws.destroyed || ws.writing || ws.corked !== 0) return false;
+                if (ws.queue.length - ws.queueHead !== 0) return false;
+                const socket = this.socket;
+                if (!socket || socket.destroyed || !socket.writable) return false;
+                if (httpMapSize(this._trailers) !== 0) return false;
+                let chunk = chunkOrCb;
+                let enc = encodingOrCb;
+                let cb = null;
+                if (typeof chunkOrCb === "function") {
+                    cb = chunkOrCb;
+                    chunk = undefined;
+                } else if (typeof encodingOrCb === "function") {
+                    cb = encodingOrCb;
+                    enc = undefined;
+                } else if (typeof maybeCb === "function") {
+                    cb = maybeCb;
+                }
+                // Never call _computeHead() (which sets headersSent)
+                // before checking chunked encoding: if _computeHead
+                // flips chunkedEncoding and we fell back, the slow path
+                // would skip the head (headersSent) and lose it.
+                if (this.chunkedEncoding || this.hasHeader("transfer-encoding")) return false;
+                // No explicit encoding: Writable.end() would use
+                // ws.defaultEncoding (setDefaultEncoding), not utf8.
+                const effectiveEnc = enc || ws.defaultEncoding || "utf8";
+                let bytes = null;
+                try {
+                    if (chunk !== undefined && chunk !== null) {
+                        if (typeof chunk !== "string" && !(chunk instanceof makeUint8Array)) return false;
+                        bytes = httpToBytes(chunk, effectiveEnc);
+                        if (bytes.length > 60000) return false;
+                    }
+                } catch {
+                    return false;
+                }
+                let head;
+                try {
+                    head = this._computeHead(bytes === null ? 0 : bytes.length);
+                } catch (headErr) {
+                    ws.ended = true;
+                    ws.ending = true;
+                    if (cb) {
+                        if (!ws.finishCallbacks) ws.finishCallbacks = [];
+                        ws.finishCallbacks.push(cb);
+                    }
+                    this.destroy(headErr);
+                    return true;
+                }
+                if (this.chunkedEncoding) {
+                    // _computeHead somehow still selected chunked:
+                    // headersSent is now true, so write the head before
+                    // falling back or the slow path would drop it. It
+                    // then frames the chunk.
+                    if (socket && !socket.destroyed && socket.writable) {
+                        try { socket.write(latin1HeadBytes(head)); } catch { /* slow path handles dead socket */ }
+                    }
+                    return false;
+                }
+                let combined;
+                if (bytes === null || bytes.length === 0) {
+                    combined = latin1HeadBytes(head);
+                } else {
+                    combined = coalesceLatin1Write(head, bytes, null);
+                    if (combined === null) {
+                        if (socket && !socket.destroyed && socket.writable) {
+                            try { socket.write(latin1HeadBytes(head)); } catch { /* slow path handles dead socket */ }
+                        }
+                        return false;
+                    }
+                }
+                ws.ended = true;
+                ws.ending = true;
+                ws.writing = true;
+                const stream = this;
+                const done = (err) => {
+                    ws.writing = false;
+                    if (err) {
+                        stream.destroy(err);
+                        if (cb) {
+                            try { cb(err); } catch (cbErr) { scheduleMicrotask(() => { throw cbErr; }); }
+                        }
+                        return;
+                    }
+                    if (ws.destroyed) {
+                        if (cb) {
+                            try { cb(makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Socket was destroyed")); } catch (cbErr) { scheduleMicrotask(() => { throw cbErr; }); }
+                        }
+                        return;
+                    }
+                    ws.finished = true;
+                    scheduleMicrotask(() => {
+                        if (ws.destroyed && ws.errored) return;
+                        // Node: end() callback fires before 'finish'.
+                        try {
+                            if (cb) cb();
+                        } finally {
+                            stream.emit("finish");
+                            ws.finishEmitted = true;
+                        }
+                        while (ws.finishCallbacks && ws.finishCallbacks.length > 0) {
+                            httpArrayShiftIntrinsic(ws.finishCallbacks)();
+                        }
+                        if (ws.autoDestroy && !ws.destroyed) stream.destroy();
+                    });
+                };
+                try {
+                    socket.write(combined, done);
+                } catch (writeErr) {
+                    ws.writing = false;
+                    this.destroy(writeErr);
+                    if (cb) {
+                        try { cb(writeErr); } catch (cbErr) { scheduleMicrotask(() => { throw cbErr; }); }
+                    }
+                }
+                return true;
             }
 
             _write(chunk, encoding, callback) {
@@ -4159,6 +4542,7 @@
                     if (!socket.destroyed) socket.destroy();
                     return false;
                 }
+                if (httpTryDirectDeliver(activeReq, chunk)) return true;
                 if (activeReq.push(chunk)) return true;
                 if (activeReq.destroyed) {
                     if (!socket.destroyed) socket.destroy();
@@ -4179,7 +4563,10 @@
                 const take = mathMin(bodyRemaining, bytes.length);
                 bodyRemaining -= take;
                 if (bodyRemaining === 0) {
-                    if (take > 0) activeReq.push(toBuffer(uint8ViewSlice(bytes, 0, take)));
+                    if (take > 0) {
+                        const finalChunk = toBuffer(uint8ViewSlice(bytes, 0, take));
+                        if (!httpTryDirectDeliver(activeReq, finalChunk)) activeReq.push(finalChunk);
+                    }
                     finishRequestBody(uint8ViewSlice(bytes, take));
                 } else if (take > 0) {
                     pushRequestBody(toBuffer(uint8ViewSlice(bytes, 0, take)));
@@ -4370,7 +4757,6 @@
                     const headText = latin1DecodeFast(joined, 0, termEnd - 3);
                     const lines = httpSplit(headText, "\r\n");
                     const reqLine = lines.length > 0 ? lines[0] : "";
-                    const headerLines = httpArraySliceIntrinsic(lines, 1);
                     const parsedLine = httpParseRequestLine(reqLine);
                     if (!parsedLine) {
                         sendBadRequest(400, "Bad Request", makeNodeError(makeError, "HPE_INVALID_REQUEST_LINE", "Invalid HTTP request line"));
@@ -4380,9 +4766,9 @@
                     let framing;
                     let upgrade;
                     try {
-                        parsed = parseRawHeaderLines(headerLines);
+                        parsed = parseRawHeaderLines(lines, 1);
                         if (server.maxHeadersCount !== null && server.maxHeadersCount !== undefined
-                            && headerLines.length > server.maxHeadersCount) {
+                            && lines.length - 1 > server.maxHeadersCount) {
                             throw makeNodeError(makeError, "HPE_HEADER_OVERFLOW", "HTTP request headers exceed maxHeadersCount");
                         }
                         // CONNECT framing is validated like every other
