@@ -502,7 +502,13 @@
             state.intervalMs = intervalMs;
             state.timer = timersMod.setInterval(() => {
                 const now = httpMonotonicNowMs();
-                const snapshot = httpArraySliceIntrinsic(state.entries);
+                // Manual copy: `Array.prototype.slice` consults
+                // `Array[Symbol.species]`, so a guest-poisoned species
+                // getter would throw inside this timer callback. The
+                // snapshot keeps `check` callbacks that unregister
+                // themselves from mutating the list being iterated.
+                const snapshot = [];
+                for (let i = 0; i < state.entries.length; i++) defineDataProp(snapshot, i, state.entries[i]);
                 for (let i = 0; i < snapshot.length; i++) snapshot[i].check(now);
                 if (state.entries.length === 0 && state.timer !== null) {
                     timersMod.clearInterval(state.timer);
@@ -523,7 +529,9 @@
             // "already registered in this state" case scan-free.
             if (entry._httpSweepOwner !== state) {
                 entry._httpSweepOwner = state;
-                state.entries.push(entry);
+                // defineDataProp, not `.push`: a guest-poisoned
+                // `Array.prototype.push` must not break registration.
+                defineDataProp(state.entries, state.entries.length, entry);
             }
             return httpSweepEnsureTimer(state, intervalMs);
         }
@@ -534,7 +542,12 @@
                 entry._httpSweepOwner = null;
                 for (let i = 0; i < state.entries.length; i++) {
                     if (state.entries[i] === entry) {
-                        state.entries.splice(i, 1);
+                        // Manual shift: `.splice` consults
+                        // `Array[Symbol.species]` (guest-poisonable).
+                        for (let j = i + 1; j < state.entries.length; j++) {
+                            defineDataProp(state.entries, j - 1, state.entries[j]);
+                        }
+                        state.entries.length -= 1;
                         break;
                     }
                 }

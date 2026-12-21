@@ -3,13 +3,16 @@
 //!
 //! Pure SHA-2 hashing, HMAC, output encodings, and bounds live in
 //! [`vaeljs_std::crypto::hash`]. This module retains the V8 resource table,
-//! Tokio blocking-pool worker dispatch, per-runtime pending-job/byte budget,
+//! the bounded lazy crypto worker pool, per-runtime pending-job/byte budget,
 //! test-only placement/cancellation hooks, and `deno_core` ops.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(feature = "test-support")]
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -17,9 +20,10 @@ use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU32;
 #[cfg(feature = "test-support")]
 use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
 #[cfg(feature = "test-support")]
 use std::thread::ThreadId;
-#[cfg(feature = "test-support")]
 use std::time::Duration;
 #[cfg(feature = "test-support")]
 use std::time::Instant;
@@ -32,8 +36,6 @@ use deno_core::v8;
 use deno_error::JsErrorBox;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
-use tokio::task::AbortHandle;
-use tokio::task::JoinHandle;
 use vaeljs_std::crypto::hash::{
     DigestAlgorithm, DigestState as CoreDigestState, HashAlgorithm as Algorithm,
     HashError as CoreHashError, HashErrorCode as CoreHashErrorCode, HmacAlgorithm,
@@ -251,7 +253,7 @@ impl Resource for DigestResource {
 type DigestOutcome = Result<Vec<u8>, HashError>;
 
 struct AsyncDigestJob {
-    handle: RefCell<Option<JoinHandle<DigestOutcome>>>,
+    handle: RefCell<Option<CryptoJoinHandle<DigestOutcome>>>,
 }
 
 impl Drop for AsyncDigestJob {
@@ -268,7 +270,7 @@ impl Resource for AsyncDigestJob {
     }
 }
 
-struct AbortOnDrop(AbortHandle);
+struct AbortOnDrop(CryptoAbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -375,8 +377,245 @@ impl Drop for OpenReservation {
     }
 }
 
+/// Maximum concurrent asynchronous crypto workers. Matches the former
+/// Tokio blocking-pool cap: at most four CPU-bound crypto jobs run at
+/// once; further admitted jobs wait in the pool queue (still charged
+/// against the pending budget).
+const CRYPTO_POOL_WORKERS: usize = 4;
+
+/// Idle pool workers exit after this long so a runtime that only ran a
+/// few async crypto jobs does not pin threads for its whole lifetime.
+const CRYPTO_POOL_KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+/// Failure of a [`CryptoJoinHandle`]: the job was aborted while queued,
+/// the pool was shut down before it ran, or the worker panicked. Running
+/// jobs are never cancelled (matching Tokio `spawn_blocking` abort
+/// semantics for already-started tasks).
+#[derive(Debug)]
+pub(crate) struct CryptoJoinError;
+
+struct CryptoPoolState {
+    queue: VecDeque<u64>,
+    tasks: HashMap<u64, Box<dyn FnOnce() + Send>>,
+    idle: usize,
+    workers: usize,
+    shutdown: bool,
+    next_id: u64,
+}
+
+struct CryptoPoolInner {
+    state: Mutex<CryptoPoolState>,
+    cond: Condvar,
+}
+
+impl CryptoPoolInner {
+    fn lock_state(&self) -> MutexGuard<'_, CryptoPoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Lazily-spawned bounded worker pool for asynchronous crypto jobs.
+///
+/// This replaces Tokio `spawn_blocking` dispatch. The previous
+/// multi-thread driver runtime had an effective blocking cap of
+/// `max_blocking_threads + worker_threads` (5), so a spare blocking
+/// thread could dequeue a *cancelled* queued job and drop its closure
+/// (releasing the pending-budget reservation) even while the other
+/// workers stayed busy. The single current-thread runtime that
+/// replaced the driver caps the pool at exactly 4, so an aborted
+/// queued job's closure stayed trapped in the Tokio queue until a
+/// gated worker freed up \u{2014} the `crypto_*_cancel` hangs. Here
+/// aborting a queued job actively removes and drops its closure, and
+/// pool shutdown drains the queue the same way. No OS thread exists
+/// until the first job is submitted, so cold startup is unaffected.
+pub(crate) struct CryptoPool {
+    inner: Arc<CryptoPoolInner>,
+}
+
+impl CryptoPool {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(CryptoPoolInner {
+                state: Mutex::new(CryptoPoolState {
+                    queue: VecDeque::new(),
+                    tasks: HashMap::new(),
+                    idle: 0,
+                    workers: 0,
+                    shutdown: false,
+                    next_id: 1,
+                }),
+                cond: Condvar::new(),
+            }),
+        }
+    }
+
+    fn submit<F, R>(&self, work: F) -> CryptoJoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<R>();
+        let wrapped: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let result = work();
+            let _ = tx.send(result);
+        });
+        let mut spawn_worker = false;
+        let id = {
+            let mut state = self.inner.lock_state();
+            if state.shutdown {
+                drop(state);
+                drop(wrapped);
+                return CryptoJoinHandle {
+                    abort: CryptoAbortHandle {
+                        pool: Arc::clone(&self.inner),
+                        id: u64::MAX,
+                    },
+                    rx,
+                };
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1).max(1);
+            state.tasks.insert(id, wrapped);
+            state.queue.push_back(id);
+            if state.idle > 0 {
+                self.inner.cond.notify_one();
+            } else if state.workers < CRYPTO_POOL_WORKERS {
+                state.workers += 1;
+                spawn_worker = true;
+            }
+            id
+        };
+        if spawn_worker {
+            let inner = Arc::clone(&self.inner);
+            if std::thread::Builder::new()
+                .name("vaeljs-crypto".to_owned())
+                .spawn(move || crypto_pool_worker(inner))
+                .is_err()
+            {
+                // Roll the worker count back; the queued job is picked
+                // up (or dropped) by the next submit/shutdown path.
+                let mut state = self.inner.lock_state();
+                state.workers = state.workers.saturating_sub(1);
+                drop(state);
+                self.inner.cond.notify_one();
+            }
+        }
+        CryptoJoinHandle {
+            abort: CryptoAbortHandle {
+                pool: Arc::clone(&self.inner),
+                id,
+            },
+            rx,
+        }
+    }
+}
+
+impl Drop for CryptoPool {
+    fn drop(&mut self) {
+        let queued: Vec<Box<dyn FnOnce() + Send>> = {
+            let mut state = self.inner.lock_state();
+            if state.shutdown {
+                return;
+            }
+            state.shutdown = true;
+            state.queue.clear();
+            state.tasks.drain().map(|(_, task)| task).collect()
+        };
+        // Dropping queued closures releases their pending reservations
+        // without holding the pool lock during reservation teardown.
+        drop(queued);
+        self.inner.cond.notify_all();
+    }
+}
+
+fn crypto_pool_worker(inner: Arc<CryptoPoolInner>) {
+    loop {
+        let task = {
+            let mut state = inner.lock_state();
+            'outer: loop {
+                while let Some(id) = state.queue.pop_front() {
+                    if let Some(task) = state.tasks.remove(&id) {
+                        break 'outer task;
+                    }
+                    // Aborted while queued: closure already dropped.
+                }
+                if state.shutdown {
+                    state.workers = state.workers.saturating_sub(1);
+                    return;
+                }
+                state.idle += 1;
+                let (guard, timeout) = inner
+                    .cond
+                    .wait_timeout(state, CRYPTO_POOL_KEEP_ALIVE)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = guard;
+                state.idle = state.idle.saturating_sub(1);
+                if timeout.timed_out() && state.queue.is_empty() && !state.shutdown {
+                    state.workers = state.workers.saturating_sub(1);
+                    return;
+                }
+            }
+        };
+        // A panicking job loses its result sender during unwind (the
+        // join receiver observes an error) but must not kill the pool.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+    }
+}
+
+/// Abort permission for a queued crypto job. Aborting removes the
+/// closure from the pool queue and drops it immediately; aborting a
+/// running or finished job is a no-op.
+#[derive(Clone)]
+pub(crate) struct CryptoAbortHandle {
+    pool: Arc<CryptoPoolInner>,
+    id: u64,
+}
+
+impl CryptoAbortHandle {
+    pub(crate) fn abort(&self) {
+        let task = {
+            let mut state = self.pool.lock_state();
+            state.tasks.remove(&self.id)
+        };
+        // Drop outside the pool lock: the closure owns the pending
+        // reservation, whose release takes the budget lock.
+        drop(task);
+    }
+}
+
+/// Join handle for a [`CryptoPool`] job.
+pub(crate) struct CryptoJoinHandle<R> {
+    abort: CryptoAbortHandle,
+    rx: tokio::sync::oneshot::Receiver<R>,
+}
+
+impl<R> CryptoJoinHandle<R> {
+    pub(crate) fn abort_handle(&self) -> CryptoAbortHandle {
+        self.abort.clone()
+    }
+
+    pub(crate) fn abort(&self) {
+        self.abort.abort();
+    }
+}
+
+impl<R: Send> Future for CryptoJoinHandle<R> {
+    type Output = Result<R, CryptoJoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.rx).poll(cx) {
+            Poll::Ready(Ok(value)) => Poll::Ready(Ok(value)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(CryptoJoinError)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 pub(crate) struct CryptoExecutor {
     handle: Option<Handle>,
+    pool: CryptoPool,
     budget: Arc<Budget>,
     #[cfg(feature = "test-support")]
     worker_placement: Arc<AtomicU32>,
@@ -400,6 +639,7 @@ impl CryptoExecutor {
     fn capture() -> Self {
         Self {
             handle: Handle::try_current().ok(),
+            pool: CryptoPool::new(),
             budget: Arc::new(Budget::default()),
             #[cfg(feature = "test-support")]
             worker_placement: Arc::new(AtomicU32::new(0)),
@@ -447,12 +687,12 @@ impl CryptoExecutor {
         })
     }
 
-    pub(crate) fn spawn_blocking<F, R>(&self, work: F) -> JoinHandle<R>
+    pub(crate) fn spawn_blocking<F, R>(&self, work: F) -> CryptoJoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let handle = self
+        let _ = self
             .handle
             .clone()
             .expect("the caller checked the executor handle");
@@ -464,7 +704,7 @@ impl CryptoExecutor {
         let cancellation_gate = self.cancellation_gate.clone();
         #[cfg(feature = "test-support")]
         let gate_budget = Arc::clone(&self.budget);
-        handle.spawn_blocking(move || {
+        self.pool.submit(move || {
             #[cfg(feature = "test-support")]
             {
                 let on_isolate = std::thread::current().id() == probe.isolate_thread;

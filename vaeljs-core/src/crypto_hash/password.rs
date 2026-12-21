@@ -2,7 +2,7 @@
 //!
 //! Pure PBKDF2 and bcrypt logic, bounds, and zeroizing copies live in
 //! [`vaeljs_std::crypto::password`]. This module retains V8 secret input copying,
-//! Tokio blocking-pool worker dispatch, shared budget reservations, and
+//! crypto-pool worker dispatch, shared budget reservations, and
 //! `deno_core` ops.
 
 use std::cell::Cell;
@@ -18,7 +18,6 @@ use deno_core::v8;
 use deno_error::JsErrorBox;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
-use tokio::task::JoinHandle;
 use vaeljs_std::crypto::hash::{HmacAlgorithm, HmacHasher, MAX_HMAC_KEY_BYTES};
 use vaeljs_std::crypto::password::{
     BCRYPT_HASH_BYTES, DEFAULT_BCRYPT_COST, MAX_BCRYPT_COST, MAX_BCRYPT_PASSWORD_BYTES,
@@ -37,6 +36,7 @@ use zeroize::Zeroizing;
 use super::AbortOnDrop;
 use super::Algorithm;
 use super::CryptoExecutor;
+use super::CryptoJoinHandle;
 use super::HashError;
 use super::HashErrorCode;
 use super::PendingReservation;
@@ -447,7 +447,7 @@ impl BcryptVerifyJob {
 }
 
 struct AsyncPasswordJob {
-    handle: RefCell<Option<JoinHandle<Zeroizing<Vec<u8>>>>>,
+    handle: RefCell<Option<CryptoJoinHandle<Zeroizing<Vec<u8>>>>>,
     /// Held until the join copies the worker buffer into a V8 `ArrayBuffer`.
     /// Scrypt keeps this so the derived key stays charged against the pending
     /// budget after the worker returns and until JavaScript receives it.
@@ -495,7 +495,7 @@ impl<'a> ToV8<'a> for ChargedBuffer {
     }
 }
 
-fn password_job(handle: JoinHandle<Zeroizing<Vec<u8>>>) -> AsyncPasswordJob {
+fn password_job(handle: CryptoJoinHandle<Zeroizing<Vec<u8>>>) -> AsyncPasswordJob {
     AsyncPasswordJob {
         handle: RefCell::new(Some(handle)),
         reservation: RefCell::new(None),

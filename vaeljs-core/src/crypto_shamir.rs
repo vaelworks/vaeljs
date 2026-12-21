@@ -3,8 +3,8 @@
 //! Pure GF(256) polynomial evaluation, Lagrange interpolation, CSPRNG
 //! coefficient generation, and packed splitting live in
 //! [`vaeljs_std::crypto::shamir`]. This module retains V8 share-plan validation,
-//! `SharedArrayBuffer` rejection, zeroizing V8 backing-store deleters, Tokio
-//! blocking-pool jobs, and `deno_core` ops.
+//! `SharedArrayBuffer` rejection, zeroizing V8 backing-store deleters, crypto
+//! pool jobs, and `deno_core` ops.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -17,8 +17,6 @@ use deno_core::op2;
 use deno_core::v8;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
-use tokio::task::AbortHandle;
-use tokio::task::JoinHandle;
 use vaeljs_std::crypto::shamir::{
     MAX_SHAMIR_SECRET_BYTES, MAX_SHAMIR_SHARES, ShamirError as CoreError,
     ShamirErrorCode as CoreErrorCode, ShamirShare, check_total, noise_size, shamir_combine,
@@ -36,7 +34,9 @@ use crate::crypto::copy_view;
 use crate::crypto::response;
 use crate::crypto::set;
 use crate::crypto::set_failure_parts;
+use crate::crypto_hash::CryptoAbortHandle;
 use crate::crypto_hash::CryptoExecutor;
+use crate::crypto_hash::CryptoJoinHandle;
 use crate::crypto_hash::PendingReservation;
 #[cfg(feature = "test-support")]
 use crate::crypto_hash::record_shamir_placement;
@@ -976,7 +976,7 @@ impl CombineJob {
 }
 
 struct AsyncShamirJob {
-    handle: RefCell<Option<JoinHandle<WorkerResult>>>,
+    handle: RefCell<Option<CryptoJoinHandle<WorkerResult>>>,
     result: RefCell<Option<WorkerResult>>,
 }
 
@@ -994,7 +994,7 @@ impl Resource for AsyncShamirJob {
     }
 }
 
-struct AbortOnDrop(AbortHandle);
+struct AbortOnDrop(CryptoAbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

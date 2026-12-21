@@ -39,6 +39,8 @@
 #[cfg(feature = "startup-snapshot")]
 use std::collections::HashSet;
 #[cfg(feature = "startup-snapshot")]
+use std::path::Path;
+#[cfg(feature = "startup-snapshot")]
 use std::path::PathBuf;
 
 // The build dependencies are optional and only compiled when
@@ -217,6 +219,83 @@ fn enabled_features() -> HashSet<String> {
     set
 }
 
+/// Extracts the canonical V8 host property names from
+/// `build_v8_node_bootstrap` in `src/node_compat.rs`: the keys of the
+/// `const host = {{ ... }}` literal (colon entries and shorthand
+/// entries at the literal's 8-space indent), plus every
+/// `host.<name> = ...` assignment before `Object.freeze(host)` (the
+/// conditional `ffi*` block and the `createRequire` /
+/// `bootstrapConsole` fixups). Sorted and deduplicated.
+#[cfg(feature = "startup-snapshot")]
+fn v8_host_keys(manifest_dir: &Path) -> Result<Vec<String>, String> {
+    let source = std::fs::read_to_string(manifest_dir.join("src/node_compat.rs"))
+        .map_err(|err| format!("read node_compat.rs for host keys: {err}"))?;
+    let start = source
+        .find("const host = {{")
+        .ok_or_else(|| "V8 host object literal not found in node_compat.rs".to_owned())?;
+    let rest = &source[start..];
+    let end = rest
+        .find("\n    }};\n")
+        .ok_or_else(|| "V8 host object literal terminator not found".to_owned())?;
+    fn ident(text: &str) -> &str {
+        let len = text
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
+            .unwrap_or(text.len());
+        &text[..len]
+    }
+    let mut keys = HashSet::new();
+    for line in rest[..end].lines() {
+        // Host entries sit at exactly 8 spaces of indent in the
+        // format-string source; deeper lines are nested literals or
+        // arrow-function bodies and must not be mistaken for keys.
+        if !line.starts_with("        ") || line.starts_with("         ") {
+            continue;
+        }
+        let entry = &line[8..];
+        let name = ident(entry);
+        if name.is_empty() {
+            continue;
+        }
+        let after = entry[name.len()..].trim_start();
+        if after.starts_with(':') || after.starts_with(',') {
+            keys.insert(name.to_owned());
+        }
+    }
+    let freeze = rest
+        .find("Object.freeze(host)")
+        .ok_or_else(|| "Object.freeze(host) not found in node_compat.rs".to_owned())?;
+    let mut scan = &rest[..freeze];
+    while let Some(pos) = scan.find("host.") {
+        let after = &scan[pos + "host.".len()..];
+        let name = ident(after);
+        if !name.is_empty() {
+            let tail = after[name.len()..].trim_start();
+            if tail.starts_with('=') && !tail.starts_with("==") {
+                keys.insert(name.to_owned());
+            }
+        }
+        scan = after;
+    }
+    // `nativeOpen` is present-but-undefined on the canonical host
+    // whenever the `native-addons` extension is absent, and the
+    // startup snapshot is never used with that feature (the runtime
+    // snapshot gate excludes it, and the canonical snapshot profiles
+    // P1/P2 do not include it). Delegating it would capture a truthy
+    // delegate for a binding that is always undefined on the snapshot
+    // path, breaking the `ERR_NATIVE_NOT_BUILT` dlopen probe; like
+    // every other absent optional binding it must read as undefined.
+    keys.remove("nativeOpen");
+    let mut keys: Vec<String> = keys.into_iter().collect();
+    keys.sort();
+    if keys.len() < 100 {
+        return Err(format!(
+            "parsed only {} V8 host keys; refusing to bake a truncated allowlist",
+            keys.len()
+        ));
+    }
+    Ok(keys)
+}
+
 #[cfg(feature = "startup-snapshot")]
 fn generate(target: &str) -> Result<(), String> {
     let features = enabled_features();
@@ -331,9 +410,14 @@ try {
     // once Phase-A finishes (`__inWarmup = false` below), a missing
     // host binding throws instead of silently returning a truthy stub.
     let __inWarmup = true;
+    // `Reflect.apply`, not spread calls: `h[prop](...args)` performs
+    // iterator-protocol spread over the rest array, which consults
+    // the guest-poisonable `Array.prototype[Symbol.iterator]` at call
+    // time and would scramble the argument list under poison.
+    const __reflectApply = Reflect.apply;
     const __delegate = (ref, prop) => (...args) => {
         const h = ref.current;
-        if (h && typeof h[prop] === "function") return h[prop](...args);
+        if (h && typeof h[prop] === "function") return __reflectApply(h[prop], h, args);
         if (!__inWarmup) {
             throw new TypeError("snapshot host binding unavailable: " + String(prop));
         }
@@ -432,6 +516,7 @@ try {
             hasUnixIdentity: !__SNAP_IS_WINDOWS__,
         }),
     };
+    const __hostKeys = new Set(__SNAP_HOST_KEYS__);
     const __delegateCache = Object.create(null);
     const __host = new Proxy(__hostTarget, {
         get(target, prop) {
@@ -451,9 +536,45 @@ try {
             // probe optional host bindings): absence must stay
             // absence here too, never a delegating stub function.
             if (!__inWarmup) return undefined;
+            // During warmup, only properties that actually exist on
+            // the canonical V8 host (`build_v8_node_bootstrap` in
+            // `src/node_compat.rs`, injected above as
+            // `__SNAP_HOST_KEYS__`) may be captured as delegating
+            // functions. Optional bindings the V8 host does not
+            // provide (e.g. Lite-only `workerChannelCreate`,
+            // `workerSpawn`, `_runBuiltinSync`, `vmCreate`) must
+            // read as `undefined` here exactly as they do on the
+            // source path: otherwise `typeof host.X === "function"`
+            // probes at factory construction capture a truthy
+            // delegate that later throws "snapshot host binding
+            // unavailable" instead of taking the absent-feature
+            // fallback.
+            if (!__hostKeys.has(prop)) return undefined;
             let fn = __delegateCache[prop];
             if (!fn) fn = __delegateCache[prop] = __delegate(__realHost, prop);
             return fn;
+        },
+        set(target, prop, value) {
+            // Preserve mutations made through the proxy (e.g.
+            // `host.fsWatch = ...` from a lazy group, or a bootstrap
+            // assigning `host._runBuiltinSync`): record them on the
+            // target -- checked first by `get` above -- and forward
+            // to the bound real host when there is one.
+            target[prop] = value;
+            const real = __realHost.current;
+            if (real) {
+                try { real[prop] = value; } catch (__e) {}
+            }
+            return true;
+        },
+        has(target, prop) {
+            if (typeof prop !== "string") return prop in target;
+            if (prop in target) return true;
+            const real = __realHost.current;
+            if (real) return prop in real;
+            // Unbound: mirror the `get` allowlist so `in` /
+            // `hasOwn`-style probes agree with property reads.
+            return __hostKeys.has(prop);
         },
     });
     const __loadGroup = (group) => {
@@ -560,6 +681,20 @@ try {
         "LE"
     };
     let user_agent = format!("VaelJS/{}", env!("CARGO_PKG_VERSION"));
+    // Canonical V8 host property names for the warmup `__host` proxy
+    // allowlist (see `__hostKeys` in the warmup script): parsed from
+    // the real `build_v8_node_bootstrap` host object so the list can
+    // never drift from the runtime host. A parse failure skips the
+    // snapshot (source fallback) rather than baking a wrong allowlist.
+    let host_keys = v8_host_keys(&manifest_dir)?;
+    let mut host_keys_json = String::from("[");
+    for (index, key) in host_keys.iter().enumerate() {
+        if index > 0 {
+            host_keys_json.push(',');
+        }
+        host_keys_json.push_str(&format!("\"{key}\""));
+    }
+    host_keys_json.push(']');
     let warmup_src = warmup_src
         .replace("__SNAP_NODE_PLATFORM__", &format!("\"{node_platform}\""))
         .replace("__SNAP_NODE_ARCH__", &format!("\"{node_arch}\""))
@@ -592,7 +727,8 @@ try {
             } else {
                 "false"
             },
-        );
+        )
+        .replace("__SNAP_HOST_KEYS__", &host_keys_json);
     let warmup: &'static str = Box::leak(warmup_src.into_boxed_str());
     let output = deno_core::snapshot::create_snapshot(
         deno_core::snapshot::CreateSnapshotOptions {
