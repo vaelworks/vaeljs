@@ -720,13 +720,8 @@ impl FileModuleLoader {
             // destructuring, ...) loads as a module that throws
             // VAEL_PERMISSION_DENIED during evaluation, so the code
             // survives dynamic-import rejection stamping.
-            match vaeljs_module_policy::host::try_strip_denied_esm_exports(
-                &entry.wrapper_source,
-                allowed,
-            ) {
-                Ok(source) => Some(source),
-                Err(_) => None,
-            }
+            vaeljs_module_policy::host::try_strip_denied_esm_exports(&entry.wrapper_source, allowed)
+                .ok()
         } else {
             // Generated wrapper: emit only permitted exports,
             // directly from metadata.

@@ -148,17 +148,28 @@ jobs:
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
             replay_dir="${tmp_dir}/replay-$(basename "${bin}")"
             mkdir -p "${cache_dir}" "${replay_dir}"
-            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/npm_smoke.mjs"
+            # Phase 7 deny-by-default: --allow-remote enables remote loaders, while
+            # DNS/TLS and the npm virtual store need explicit least-privilege grants
+            # (registry.npmjs.org serves both metadata and tarball directly, no redirects).
+            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" \
+              --allow-remote \
+              --allow-net=dns@name:registry.npmjs.org \
+              --allow-net=connect@host:registry.npmjs.org:443 \
+              --allow-fs=read@npm-tree:registry.npmjs.org/escape-string-regexp/5.0.0 \
+              --no-config "${tmp_dir}/npm_smoke.mjs"
 
             # A config-free live import warms CAS but does not create vael.lock.
             # Pin explicitly, then replay with this engine's own cache and lockfile.
+            # Keep offline replay strictly without --allow-net / --allow-remote.
             cp "${tmp_dir}/npm_offline_replay.mjs" "${replay_dir}/"
             (
               cd "${replay_dir}"
               export XDG_CACHE_HOME="${cache_dir}"
               run_with_retry "${bin}" add npm:escape-string-regexp@5.0.0
               test -s vael.lock
-              "${bin}" --offline --frozen-lockfile npm_offline_replay.mjs
+              "${bin}" --offline --frozen-lockfile \
+                --allow-fs=read@npm-tree:registry.npmjs.org/escape-string-regexp/5.0.0 \
+                npm_offline_replay.mjs
             )
           done
 
@@ -196,7 +207,12 @@ jobs:
           for bin in target/debug/vjs target/debug/vjs-lite; do
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
             mkdir -p "${cache_dir}"
-            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/jsr_smoke.mjs"
+            # jsr.io serves package metadata and source files directly on :443.
+            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" \
+              --allow-remote \
+              --allow-net=dns@name:jsr.io \
+              --allow-net=connect@host:jsr.io:443 \
+              --no-config "${tmp_dir}/jsr_smoke.mjs"
           done
 
       - name: "Smoke test raw.githubusercontent.com and gh:/github: (--allow-remote HTTPS)"
@@ -236,5 +252,10 @@ jobs:
           for bin in target/debug/vjs target/debug/vjs-lite; do
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
             mkdir -p "${cache_dir}"
-            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/https_smoke.mjs"
+            # Both gh: and github: rewrite to raw.githubusercontent.com:443 directly.
+            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" \
+              --allow-remote \
+              --allow-net=dns@name:raw.githubusercontent.com \
+              --allow-net=connect@host:raw.githubusercontent.com:443 \
+              --no-config "${tmp_dir}/https_smoke.mjs"
           done

@@ -996,6 +996,10 @@ test("audit 1b resilience: bounds, server hints, probe classification, sync time
     assert.strictEquals(resilienceError._tag, "ResilienceError");
 
     let lateObserved = false;
+    let markLateSettled;
+    const lateSettled = new Promise((resolve) => {
+        markLateSettled = resolve;
+    });
     const timeoutPipe = new Pipeline([Policy.timeout(5)]);
     const timedOut = await timeoutPipe.execute(
         () =>
@@ -1003,11 +1007,13 @@ test("audit 1b resilience: bounds, server hints, probe classification, sync time
                 setTimeout(() => {
                     lateObserved = true;
                     reject(new Error("late-reject"));
-                }, 20);
+                    markLateSettled();
+                }, 40);
             }),
     );
     assert.strictEquals(timedOut.kind, "timed_out");
-    await sleep(35);
+    await withTimeout(lateSettled, 2000, "late rejection observed");
+    await sleep(5);
     assert.strictEquals(lateObserved, true);
 });
 
