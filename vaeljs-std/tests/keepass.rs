@@ -845,14 +845,28 @@ fn kdbx3_deleted_attachments_do_not_resurrect_on_save() {
         .expect("save kdbx3");
         bytes
     }
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        let Some((&first, rest)) = needle.split_first() else {
+            return true;
+        };
+        let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+            return false;
+        };
+        let mut i = 0;
+        while i <= last_start {
+            if haystack[i] == first && haystack[i + 1..i + needle.len()] == *rest {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
     fn pool_contains(vault: &Vault, needle: &[u8]) -> bool {
         // BinaryRecord bytes are encapsulated in neotales-keepass 0.1;
         // reveal each record inside a short-lived callback to scan it.
         vault.db.binary_pool.records().iter().any(|record| {
             record
-                .with_revealed_bytes(|bytes| {
-                    bytes.windows(needle.len()).any(|window| window == needle)
-                })
+                .with_revealed_bytes(|bytes| contains(bytes, needle))
                 .unwrap_or(false)
         })
     }
@@ -892,7 +906,7 @@ fn kdbx3_deleted_attachments_do_not_resurrect_on_save() {
     let bytes = legacy
         .save(&mut creds, &recommended())
         .expect("save partial");
-    assert!(!bytes.windows(gone.len()).any(|window| window == gone));
+    assert!(!contains(&bytes, gone));
     let reopened = open(&bytes, Limits::standard()).expect("reopen");
     assert_eq!(reopened.db.binary_pool.len(), 1);
     assert!(!pool_contains(&reopened, gone));
@@ -927,7 +941,7 @@ fn kdbx3_deleted_attachments_do_not_resurrect_on_save() {
         .expect("remove last");
     let mut creds = credentials();
     let bytes = legacy.save(&mut creds, &recommended()).expect("save empty");
-    assert!(!bytes.windows(gone.len()).any(|window| window == gone));
+    assert!(!contains(&bytes, gone));
     let reopened = open(&bytes, Limits::standard()).expect("reopen");
     assert!(reopened.db.binary_pool.is_empty());
     assert!(!pool_contains(&reopened, gone));

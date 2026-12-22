@@ -75,9 +75,20 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i] == first && haystack[i + 1..i + needle.len()] == *rest {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn assert_sequences(artifact: &[u8], sequences: &[&str], expected: bool, description: &str) {
