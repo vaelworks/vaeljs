@@ -1418,7 +1418,9 @@ fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
         let ran = run_in(dir.path(), &["--config", config, "main.js"]);
         assert_eq!(ran.status.code(), Some(2), "{config}: {}", stderr(&ran));
         assert!(
-            stderr(&ran).contains("`--config` must name vael.jsonc or vael.json"),
+            stderr(&ran).contains(
+                "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json"
+            ),
             "{config}: {}",
             stderr(&ran)
         );
@@ -1432,7 +1434,9 @@ fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
             stderr(&tested)
         );
         assert!(
-            stderr(&tested).contains("`--config` must name vael.jsonc or vael.json"),
+            stderr(&tested).contains(
+                "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json"
+            ),
             "{config}: {}",
             stderr(&tested)
         );
@@ -1446,7 +1450,9 @@ fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
             stderr(&listed)
         );
         assert!(
-            stderr(&listed).contains("`--config` must name vael.jsonc or vael.json"),
+            stderr(&listed).contains(
+                "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json"
+            ),
             "{config}: {}",
             stderr(&listed)
         );
@@ -1526,6 +1532,25 @@ fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
             "name": "@app/jsonc",
             "imports": { "dep": "./dep.js" },
             "tasks": { "build": "echo from-jsonc" }
+        }"#,
+    );
+    accept(
+        "vaeljs.json",
+        "from-vaeljs-json",
+        r#"{
+            "name": "@app/vaeljs-json",
+            "imports": { "dep": "./dep.js" },
+            "tasks": { "build": "echo from-vaeljs-json" }
+        }"#,
+    );
+    accept(
+        "vaeljs.jsonc",
+        "from-vaeljs-jsonc",
+        r#"{
+            // JSONC comment
+            "name": "@app/vaeljs-jsonc",
+            "imports": { "dep": "./dep.js" },
+            "tasks": { "build": "echo from-vaeljs-jsonc" }
         }"#,
     );
 }
@@ -3133,7 +3158,7 @@ fn tasks_list_distinguishes_an_empty_map_from_a_missing_manifest() {
     let none = run_tasks(missing.path(), &["tasks"]);
     assert_eq!(none.status.code(), Some(2));
     assert!(
-        stderr(&none).contains("no vael.jsonc found"),
+        stderr(&none).contains("no vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json found"),
         "{}",
         stderr(&none)
     );
@@ -4835,11 +4860,11 @@ fn install_config_rejects_non_manifests_and_missing_files_before_workspace_insta
     };
     check(
         &["install", "--offline", "--config", "./not-a-manifest.txt"],
-        "`--config` must name vael.jsonc, vael.json, or package.json",
+        "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
     );
     check(
         &["install", "--offline", "--config", "packages/a/notes.txt"],
-        "`--config` must name vael.jsonc, vael.json, or package.json",
+        "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
     );
     check(
         &["install", "--offline", "--config", "neighbor/vael.jsonc"],
@@ -4847,7 +4872,7 @@ fn install_config_rejects_non_manifests_and_missing_files_before_workspace_insta
     );
     check(
         &["install", "--config", "not-a-manifest.txt"],
-        "`--config` must name vael.jsonc, vael.json, or package.json",
+        "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
     );
 }
 
@@ -6764,4 +6789,158 @@ https.get(process.argv[2], (res) => {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn discovers_vaeljs_jsonc_and_vaeljs_json_for_run_test_and_tasks() {
+    for (file_name, marker) in [
+        ("vaeljs.jsonc", "from-vaeljs-jsonc"),
+        ("vaeljs.json", "from-vaeljs-json"),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let comment = if file_name.ends_with(".jsonc") {
+            "// c\n"
+        } else {
+            ""
+        };
+        write(
+            &dir,
+            file_name,
+            &format!(
+                "{{\n{comment}\"name\": \"@demo/vaeljs\",\n\"imports\": {{ \"greet\": \"./lib.js\" }},\n\"tasks\": {{ \"build\": \"echo {marker}-task\" }}\n}}\n"
+            ),
+        );
+        write(
+            &dir,
+            "lib.js",
+            &format!("export const greet = \"{marker}\";\n"),
+        );
+        write(
+            &dir,
+            "src/main.js",
+            "import { greet } from \"greet\";\nconsole.log(greet);\n",
+        );
+        write(
+            &dir,
+            "src/greet.test.js",
+            &format!(
+                "import test from \"vael:test\";\nimport {{ greet }} from \"greet\";\ntest(\"vaeljs import\", () => {{\n  if (greet !== \"{marker}\") throw new Error(\"bad\");\n}});\n"
+            ),
+        );
+        let ran = run_in(dir.path(), &["--allow-all", "src/main.js"]);
+        assert_eq!(ran.status.code(), Some(0), "{file_name}: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), format!("{marker}\n"), "{file_name}");
+        let tested = run_in(dir.path(), &["--allow-all", "test", "src/greet.test.js"]);
+        assert_eq!(
+            tested.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&tested)
+        );
+        assert!(
+            stdout(&tested).contains("ok 1 - vaeljs import"),
+            "{file_name}: {}",
+            stdout(&tested)
+        );
+        let listed = run_tasks(dir.path(), &["tasks"]);
+        assert_eq!(
+            listed.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&listed)
+        );
+        assert!(
+            stdout(&listed).contains("build"),
+            "{file_name}: {}",
+            stdout(&listed)
+        );
+        let built = run_tasks(dir.path(), &["tasks", "build"]);
+        assert_eq!(
+            built.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&built)
+        );
+        assert_eq!(stdout(&built), format!("{marker}-task\n"), "{file_name}");
+    }
+}
+
+#[test]
+#[cfg(all(feature = "remote", feature = "npm"))]
+fn add_and_install_edit_vaeljs_manifests_in_place() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let cache = root.path().join("cache");
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let lock = seed_hello_lock(&cache.join("vaeljs").join("packages"));
+    let cache_str = cache.to_str().expect("utf-8");
+    let home_str = home.to_str().expect("utf-8");
+    let spawn = |dir: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+            .current_dir(dir)
+            .args(args)
+            .env("XDG_CACHE_HOME", cache_str)
+            .env("HOME", home_str)
+            .env_remove("VAEL_NPM_REGISTRY")
+            .env_remove("VAELJS_ALLOW_REMOTE")
+            .output()
+            .expect("spawn vjs-lite")
+    };
+
+    // vaeljs.json: auto-discovered, edited in place as strict JSON.
+    let work = root.path().join("vjson");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(
+        work.join("vaeljs.json"),
+        "{\n  \"name\": \"@app/vjson\",\n  \"imports\": {}\n}\n",
+    )
+    .unwrap();
+    lock.write_atomic(&work.join("vael.lock")).unwrap();
+    let added = spawn(&work, &["add", "--offline", "hello-vael@1.0.0"]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    let manifest = fs::read_to_string(work.join("vaeljs.json")).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&manifest).expect("vaeljs.json stays JSON");
+    assert_eq!(
+        parsed["imports"]["hello-vael"].as_str(),
+        Some("npm:hello-vael@1.0.0")
+    );
+    assert!(!manifest.contains("//"), "{manifest}");
+    assert!(!work.join("vael.jsonc").exists());
+    assert!(!work.join("vaeljs.jsonc").exists());
+    let installed = spawn(&work, &["install", "--offline"]);
+    assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
+
+    // vaeljs.jsonc: explicit --config, comments preserved.
+    let work2 = root.path().join("vjsonc");
+    fs::create_dir_all(&work2).unwrap();
+    fs::write(
+        work2.join("vaeljs.jsonc"),
+        "{\n  // keep\n  \"name\": \"@app/vjsonc\"\n}\n",
+    )
+    .unwrap();
+    lock.write_atomic(&work2.join("vael.lock")).unwrap();
+    let added2 = spawn(
+        &work2,
+        &[
+            "add",
+            "--offline",
+            "--config",
+            "vaeljs.jsonc",
+            "hello-vael@1.0.0",
+        ],
+    );
+    assert_eq!(added2.status.code(), Some(0), "{}", stderr(&added2));
+    let manifest2 = fs::read_to_string(work2.join("vaeljs.jsonc")).unwrap();
+    assert!(manifest2.contains("// keep"), "{manifest2}");
+    assert!(
+        manifest2.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""),
+        "{manifest2}"
+    );
+    assert!(!work2.join("vael.jsonc").exists());
+    let installed2 = spawn(
+        &work2,
+        &["install", "--offline", "--config", "vaeljs.jsonc"],
+    );
+    assert_eq!(installed2.status.code(), Some(0), "{}", stderr(&installed2));
 }

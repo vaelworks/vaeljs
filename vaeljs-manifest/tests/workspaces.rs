@@ -1044,3 +1044,149 @@ fn vael_json_edit_preserves_valid_json_without_inserting_comments() {
         .expect_err("comments are not valid JSON");
     assert!(matches!(err, Error::Jsonc { .. }), "{err}");
 }
+
+#[test]
+fn manifest_file_names_precedence_order_is_vaeljs_first() {
+    use vaeljs_manifest::{
+        MANIFEST_FILE_NAMES, VAELJS_MANIFEST_FILE_NAME, VAELJS_MANIFEST_JSON_FILE_NAME,
+    };
+    assert_eq!(
+        MANIFEST_FILE_NAMES,
+        [
+            VAELJS_MANIFEST_FILE_NAME,
+            VAELJS_MANIFEST_JSON_FILE_NAME,
+            MANIFEST_FILE_NAME,
+            MANIFEST_JSON_FILE_NAME,
+        ]
+    );
+    assert_eq!(VAELJS_MANIFEST_FILE_NAME, "vaeljs.jsonc");
+    assert_eq!(VAELJS_MANIFEST_JSON_FILE_NAME, "vaeljs.json");
+}
+
+#[test]
+fn discovery_precedence_vaeljs_jsonc_then_vaeljs_json_then_vael() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("project");
+    fs::create_dir_all(&dir).expect("create dir");
+    let cases = [
+        ("vaeljs.jsonc", "@acme/vaeljs-jsonc"),
+        ("vaeljs.json", "@acme/vaeljs-json"),
+        ("vael.jsonc", "@acme/vael-jsonc"),
+        ("vael.json", "@acme/vael-json"),
+    ];
+    for (file, name) in &cases {
+        fs::write(dir.join(file), format!(r#"{{"name":"{name}"}}"#)).expect("write manifest");
+    }
+    for (file, name) in &cases {
+        let found = discover_manifest(&dir, None)
+            .expect("discover")
+            .expect("found manifest");
+        assert_eq!(
+            found.manifest.name.as_str(),
+            *name,
+            "expected {file} to win"
+        );
+        assert!(found.path.ends_with(file), "{file}");
+        fs::remove_file(dir.join(file)).expect("remove manifest");
+    }
+    assert!(
+        discover_manifest(&dir, None)
+            .expect("discover none")
+            .is_none()
+    );
+}
+
+#[test]
+fn vaeljs_json_rejects_comments_and_trailing_commas_via_from_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("project");
+    fs::create_dir_all(&dir).expect("create dir");
+    fs::write(
+        dir.join("vaeljs.json"),
+        "{\n  // comment\n  \"name\": \"@acme/strict\"\n}\n",
+    )
+    .expect("write vaeljs.json");
+    let err = discover_manifest(&dir, None).expect_err("comments rejected in vaeljs.json");
+    assert!(matches!(err, Error::Jsonc { .. }), "{err}");
+
+    fs::write(
+        dir.join("vaeljs.json"),
+        "{\n  \"name\": \"@acme/strict\",\n}\n",
+    )
+    .expect("rewrite vaeljs.json");
+    let err = discover_manifest(&dir, None).expect_err("trailing comma rejected in vaeljs.json");
+    assert!(matches!(err, Error::Jsonc { .. }), "{err}");
+}
+
+#[test]
+fn vaeljs_jsonc_allows_comments_via_discovery() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("project");
+    fs::create_dir_all(&dir).expect("create dir");
+    fs::write(
+        dir.join("vaeljs.jsonc"),
+        "{\n  // comment\n  \"name\": \"@acme/c\",\n}\n",
+    )
+    .expect("write vaeljs.jsonc");
+    let found = discover_manifest(&dir, None)
+        .expect("discover")
+        .expect("found vaeljs.jsonc");
+    assert_eq!(found.manifest.name.as_str(), "@acme/c");
+}
+
+#[test]
+fn workspace_loads_vaeljs_members_with_precedence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("ws");
+    let json_member = root.join("packages").join("json");
+    let both_member = root.join("packages").join("both");
+    let mixed_member = root.join("packages").join("mixed");
+    fs::create_dir_all(&json_member).expect("create json member");
+    fs::create_dir_all(&both_member).expect("create both member");
+    fs::create_dir_all(&mixed_member).expect("create mixed member");
+    fs::write(
+        root.join("vaeljs.jsonc"),
+        r#"{"name":"@app/root","workspaces":["packages/*"]}"#,
+    )
+    .expect("write root vaeljs.jsonc");
+    fs::write(
+        json_member.join("vaeljs.json"),
+        r#"{"name":"@app/vjson","exports":"./mod.ts"}"#,
+    )
+    .expect("write vaeljs.json member");
+    fs::write(
+        both_member.join("vaeljs.jsonc"),
+        r#"{"name":"@app/vjsonc","exports":"./mod.ts"}"#,
+    )
+    .expect("write vaeljs.jsonc member");
+    fs::write(both_member.join("vael.jsonc"), r#"{"name":"@app/ignored"}"#)
+        .expect("write ignored vael.jsonc member");
+    fs::write(
+        mixed_member.join("vaeljs.json"),
+        r#"{"name":"@app/vmjson","exports":"./mod.ts"}"#,
+    )
+    .expect("write mixed vaeljs.json member");
+    fs::write(
+        mixed_member.join("vael.jsonc"),
+        r#"{"name":"@app/ignored2"}"#,
+    )
+    .expect("write ignored vael.jsonc in mixed");
+
+    let workspace = Workspace::load(root.join("vaeljs.jsonc")).expect("load workspace");
+    let names: Vec<_> = workspace
+        .members()
+        .map(|member| member.name().as_str().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "@app/vjsonc".to_owned(),
+            "@app/vjson".to_owned(),
+            "@app/vmjson".to_owned()
+        ]
+    );
+    let vmjson = workspace
+        .member(&PackageName::parse("@app/vmjson").expect("name"))
+        .expect("vaeljs.json member wins over vael.jsonc");
+    assert!(vmjson.manifest_path.ends_with("vaeljs.json"));
+}

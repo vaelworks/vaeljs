@@ -229,14 +229,9 @@ impl VaelBuiltinBackend {
 
         if let Ok(cache) = self.manifest_cache.lock()
             && let Some(entry) = cache.get(&scope_dir)
+            && cached_entry_is_current(entry, &scope_dir, &stop_dir)
         {
-            let mtime_matches = match &entry.manifest_path {
-                Some(path) => file_mtime(path) == entry.mtime,
-                None => !scope_dir.join(vaeljs_manifest::MANIFEST_FILE_NAME).exists(),
-            };
-            if mtime_matches {
-                return entry.ctx.clone();
-            }
+            return entry.ctx.clone();
         }
 
         let (manifest_path, ctx) = try_load_manifest_in_scope(doc_path, &scope_dir, &stop_dir);
@@ -280,7 +275,10 @@ impl TypeCheckerBackend for VaelBuiltinBackend {
     fn diagnostics(&self, doc: &DocumentContext<'_>) -> Vec<Diagnostic> {
         let Some(media_type) = detect_media_type(doc.uri, doc.language_id) else {
             if !self.options.no_config && is_vael_manifest_uri(doc.uri) {
-                return validate_manifest_document(doc.text);
+                return validate_manifest_document_named(
+                    doc.text,
+                    manifest_uri_file_name(doc.uri).as_deref(),
+                );
             }
             return Vec::new();
         };
@@ -2773,7 +2771,7 @@ fn detect_media_type(uri: &str, language_id: &str) -> Option<MediaType> {
     }
 }
 
-fn is_vael_manifest_uri(uri: &str) -> bool {
+fn manifest_uri_file_name(uri: &str) -> Option<String> {
     let path_part = Url::parse(uri)
         .ok()
         .map(|u| u.path().to_owned())
@@ -2781,11 +2779,28 @@ fn is_vael_manifest_uri(uri: &str) -> bool {
     Path::new(&path_part)
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name == vaeljs_manifest::MANIFEST_FILE_NAME)
+        .map(str::to_owned)
 }
 
-fn validate_manifest_document(text: &str) -> Vec<Diagnostic> {
-    match Manifest::parse(text) {
+fn is_vael_manifest_uri(uri: &str) -> bool {
+    manifest_uri_file_name(uri)
+        .is_some_and(|name| vaeljs_manifest::MANIFEST_FILE_NAMES.contains(&name.as_str()))
+}
+
+fn validate_manifest_document_named(text: &str, file_name: Option<&str>) -> Vec<Diagnostic> {
+    let strict_json = matches!(
+        file_name,
+        Some(
+            vaeljs_manifest::MANIFEST_JSON_FILE_NAME
+                | vaeljs_manifest::VAELJS_MANIFEST_JSON_FILE_NAME
+        )
+    );
+    let parsed = if strict_json {
+        Manifest::parse_strict_json(text)
+    } else {
+        Manifest::parse(text)
+    };
+    match parsed {
         Ok(_) => Vec::new(),
         Err(err) => vec![Diagnostic {
             range: Range::new(Position::new(0, 0), Position::new(0, 0)),
@@ -2976,6 +2991,72 @@ struct ManifestContext {
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Whether a cached manifest may still be reused for `scope_dir`: its mtime
+/// must match and no higher-precedence manifest may have appeared since it
+/// was cached — in the cached manifest's own directory, or in any nearer
+/// directory on the discovery chain from `scope_dir` up to that directory.
+fn cached_entry_is_current(entry: &CachedManifest, scope_dir: &Path, stop_dir: &Path) -> bool {
+    fn manifest_present(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    }
+    fn any_manifest_in(dir: &Path) -> bool {
+        vaeljs_manifest::MANIFEST_FILE_NAMES
+            .iter()
+            .any(|name| manifest_present(&dir.join(name)))
+    }
+    match &entry.manifest_path {
+        Some(path) => {
+            if file_mtime(path) != entry.mtime {
+                return false;
+            }
+            let Some(cached_dir) = path.parent() else {
+                return false;
+            };
+            let Some(cached_name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(priority) = vaeljs_manifest::MANIFEST_FILE_NAMES
+                .iter()
+                .position(|name| *name == cached_name)
+            else {
+                return false;
+            };
+            if !scope_dir.starts_with(cached_dir) {
+                return false;
+            }
+            for dir in scope_dir.ancestors() {
+                if dir == cached_dir {
+                    return !vaeljs_manifest::MANIFEST_FILE_NAMES[..priority]
+                        .iter()
+                        .any(|name| manifest_present(&dir.join(name)));
+                }
+                if any_manifest_in(dir) {
+                    return false;
+                }
+                if dir == stop_dir {
+                    return false;
+                }
+            }
+            false
+        }
+        None => {
+            for dir in scope_dir.ancestors() {
+                if any_manifest_in(dir) {
+                    return false;
+                }
+                if dir == stop_dir {
+                    break;
+                }
+            }
+            true
+        }
+    }
 }
 
 fn load_explicit_manifest(path: &Path) -> Option<ManifestContext> {
@@ -3652,6 +3733,46 @@ mod tests {
         assert!(
             diags.is_empty(),
             "unexpected diagnostics for .vjs/.vts imports: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn cached_manifest_yields_to_new_higher_priority_manifest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/demo\",\n  \"imports\": { \"old\": \"npm:old@1.0.0\" }\n}\n",
+        )
+        .unwrap();
+        let doc = root.join("main.ts");
+        std::fs::write(&doc, "export {};\n").unwrap();
+
+        let backend = VaelBuiltinBackend::new();
+        let roots = [root.clone()];
+        let first = backend.load_manifest_context(Some(&doc), &roots);
+        assert!(
+            first.import_keys.iter().any(|(key, _)| key == "old"),
+            "initial load must use vael.jsonc: {:?}",
+            first.import_keys
+        );
+
+        std::fs::write(
+            root.join("vaeljs.jsonc"),
+            "{\n  \"name\": \"@app/demo\",\n  \"imports\": { \"new\": \"npm:new@1.0.0\" }\n}\n",
+        )
+        .unwrap();
+        let second = backend.load_manifest_context(Some(&doc), &roots);
+        assert!(
+            second.import_keys.iter().any(|(key, _)| key == "new"),
+            "higher-priority vaeljs.jsonc must replace the cache: {:?}",
+            second.import_keys
+        );
+        assert!(
+            !second.import_keys.iter().any(|(key, _)| key == "old"),
+            "stale vael.jsonc imports must be gone: {:?}",
+            second.import_keys
         );
     }
 }

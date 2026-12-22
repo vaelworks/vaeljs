@@ -5,9 +5,12 @@
 //! Lifecycle scripts are never executed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use vaeljs_manifest::{ExportKey, ExportTarget, GithubPackageSpecifier, Manifest};
+use vaeljs_manifest::{
+    ExportKey, ExportTarget, GithubPackageSpecifier, MANIFEST_FILE_NAMES, Manifest,
+};
 use vaeljs_module_policy::{PackageType, package_module_format};
 use vaeljs_remote::{GithubArchive, GithubError, RemoteClient, fetch_github_package};
 
@@ -20,9 +23,9 @@ use crate::tarball::{NpmLimits, TarballError, extract_archive_files};
 
 const NOT_A_PACKAGE: &str = "\
 github:{owner}/{repo} is not a VaelJS package.
-The repo root has neither vael.jsonc with exports nor package.json engines.vaeljs / engines.vjs.
+The repo root has neither vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json with exports nor package.json engines.vaeljs / engines.vjs.
 Arbitrary Node repositories are not installed.
-Add a root vael.jsonc, or add \"engines\": { \"vaeljs\": \">=0.0.0-alpha.11\" }.
+Add a root vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json, or add \"engines\": { \"vaeljs\": \">=0.0.0-alpha.11\" }.
 npm, pnpm, and yarn do not fail an install because of an unrecognized engines key.";
 
 /// One fetched public GitHub archive, before the engines gate.
@@ -183,7 +186,7 @@ pub fn prepare_github_package(
             },
         );
     }
-    for manifest in ["vael.jsonc", "package.json"] {
+    for manifest in MANIFEST_FILE_NAMES.iter().copied().chain(["package.json"]) {
         if files.contains_key(manifest) && !published.contains_key(manifest) {
             let bytes = &files[manifest];
             let digest = cas.write_verified(bytes).map_err(|err| err.to_string())?;
@@ -239,17 +242,21 @@ fn gate_extracted(
         Some(bytes) => read_engines(bytes)?,
         None => Engines::default(),
     };
-    if let Some(bytes) = files.get("vael.jsonc") {
-        let text =
-            std::str::from_utf8(bytes).map_err(|_| "vael.jsonc is not valid UTF-8".to_owned())?;
-        let manifest = Manifest::parse(text).map_err(|err| err.to_string())?;
+    let vael_manifest = MANIFEST_FILE_NAMES
+        .iter()
+        .find_map(|name| files.get(*name).map(|bytes| (*name, bytes)));
+    if let Some((manifest_name, bytes)) = vael_manifest {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| format!("{manifest_name} is not valid UTF-8"))?;
+        let manifest = Manifest::parse_for_path(Path::new(manifest_name), text)
+            .map_err(|err| err.to_string())?;
         let Some(exports) = &manifest.exports else {
             return Err(format!(
-                "github:{owner}/{repo} has vael.jsonc but no exports; it is not an installable package"
+                "github:{owner}/{repo} has {manifest_name} but no exports; it is not an installable package"
             ));
         };
         check_engines(owner, repo, &engines, &cli)?;
-        let (map, roots) = exports_from_manifest(exports)?;
+        let (map, roots) = exports_from_manifest(exports, manifest_name)?;
         return Ok(GatedRepo {
             import_name: Some(manifest.name.as_str().to_owned()),
             exports: map,
@@ -312,6 +319,7 @@ fn not_a_package(owner: &str, repo: &str) -> String {
 
 fn exports_from_manifest(
     exports: &vaeljs_manifest::Exports,
+    manifest_name: &str,
 ) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
     let mut map = BTreeMap::new();
     let mut roots = Vec::new();
@@ -322,7 +330,7 @@ fn exports_from_manifest(
         }
         vaeljs_manifest::Exports::Map(entries) => {
             if entries.is_empty() {
-                return Err("vael.jsonc exports map is empty".to_owned());
+                return Err(format!("{manifest_name} exports map is empty"));
             }
             for (key, target) in entries {
                 map.insert(key.as_str().to_owned(), target.as_str().to_owned());

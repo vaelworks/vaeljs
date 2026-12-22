@@ -232,8 +232,8 @@ Usage:
   {prog_name} add [options] <specifier>...
 
 Options:
-  --config <path>      edit vael.jsonc, vael.json, or package.json
-  --name <key>         import-map key (vael.jsonc or vael.json)
+  --config <path>      edit vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
+  --name <key>         import-map key (vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json)
   --package-name <n>   package name when creating vael.jsonc
   --dev, -D            write package.json devDependencies
   --offline            use only vael.lock and the cache
@@ -267,7 +267,7 @@ Usage:
   {prog_name} install [options]
 
 Options:
-  --config <path>      read vael.jsonc, vael.json, or package.json
+  --config <path>      read vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --frozen-lockfile    fail if vael.lock does not already pin every dependency
   --offline            use only vael.lock and the cache
   --no-peer            do not auto-install missing peer dependencies
@@ -300,7 +300,7 @@ Usage:
   {prog_name} remove [options] <package>...
 
 Options:
-  --config <path>      edit vael.jsonc, vael.json, or package.json
+  --config <path>      edit vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --offline            use only vael.lock and the cache
   --no-peer            do not auto-install missing peer dependencies of the remaining packages
   -h, --help           show this help
@@ -329,7 +329,7 @@ Usage:
   {prog_name} outdated [options]
 
 Options:
-  --config <path>      read vael.jsonc, vael.json, or package.json
+  --config <path>      read vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --json               print a JSON array
   --offline            use only vael.lock and the cache
   -h, --help           show this help
@@ -357,7 +357,7 @@ Usage:
   {prog_name} audit [options]
 
 Options:
-  --config <path>          read vael.jsonc, vael.json, or package.json
+  --config <path>          read vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --json                   print JSON
   --audit-level=<level>    fail at or above info|low|moderate|high|critical (default: low)
   --source=<registry|osv>  advisory source (default: registry)
@@ -387,7 +387,7 @@ Usage:
   {prog_name} dedupe [options]
 
 Options:
-  --config <path>      read vael.jsonc, vael.json, or package.json
+  --config <path>      read vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --offline            use only vael.lock and the cache
   --no-peer            do not auto-install missing peer dependencies
   --dry-run            report duplicates removed without writing vael.lock
@@ -413,7 +413,7 @@ Usage:
   {prog_name} prune [options]
 
 Options:
-  --config <path>      read vael.jsonc, vael.json, or package.json
+  --config <path>      read vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --dry-run            report entries pruned without writing vael.lock
   -h, --help           show this help
 
@@ -438,7 +438,7 @@ Usage:
   {prog_name} link [options] <package>...    link registered packages
 
 Options:
-  --config <path>      edit vael.jsonc or vael.json in the consumer project
+  --config <path>      edit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json in the consumer project
   -h, --help           show this help
 
 With no package arguments, reads `package.json` in the working directory,
@@ -464,7 +464,7 @@ Usage:
   {prog_name} unlink [options] <package>...  unlink packages from this project
 
 Options:
-  --config <path>      edit vael.jsonc or vael.json in the consumer project
+  --config <path>      edit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json in the consumer project
   -h, --help           show this help
 
 With no package arguments, reads `package.json` in the working directory,

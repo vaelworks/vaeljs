@@ -2896,7 +2896,7 @@ fn classify_input(input: &OsString) -> Input {
     Input::Path(PathBuf::from(input))
 }
 
-/// Rejects `--config` names other than `vael.jsonc` and `vael.json`.
+/// Rejects `--config` names other than `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, and `vael.json`.
 ///
 /// The path is not included in the error. `package.json` stays legal only for
 /// `add` and `install`.
@@ -2905,7 +2905,7 @@ pub(crate) fn require_manifest_file_name(path: &Path) -> Result<(), String> {
     if name.is_some_and(|name| MANIFEST_FILE_NAMES.contains(&name)) {
         Ok(())
     } else {
-        Err("`--config` must name vael.jsonc or vael.json".to_string())
+        Err("`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json".to_string())
     }
 }
 
@@ -3979,8 +3979,8 @@ Options:
                        scoped grants, for example
                        --allow-fs=read@tree:./fixtures
                        (domains: fs, env, net, run, ffi, sys)
-{remote_lines}  --config <path>      use an explicit vael.jsonc or vael.json
-  --no-config          disable vael.jsonc/vael.json discovery
+{remote_lines}  --config <path>      use an explicit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json
+  --no-config          disable vaeljs.jsonc/vaeljs.json/vael.jsonc/vael.json discovery
   -h, --help           show this help
 
 Permissions are deny-by-default: only console output and reading each
@@ -4119,8 +4119,8 @@ Options:
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
-  --config <path>      use an explicit vael.jsonc or vael.json
-  --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
+  --config <path>      use an explicit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json
+  --no-config          disable vaeljs.jsonc/vaeljs.json/vael.jsonc/vael.json discovery (manifest compat is per-entry)
   --env-file <path>    load dotenv vars (repeatable; precedence:
                        inline KEY=VALUE > existing process env >
                        --env-file (later file overrides earlier);

@@ -712,3 +712,67 @@ fn db_section_rejects_unknown_keys_and_invalid_values() {
         );
     }
 }
+
+#[test]
+fn from_path_strict_json_for_vaeljs_json_and_vael_json() {
+    for file in ["vaeljs.json", "vael.json"] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join(file);
+        std::fs::write(&path, "{\n  // comment\n  \"name\": \"@scope/pkg\"\n}\n")
+            .expect("write manifest");
+        let err = Manifest::from_path(&path)
+            .expect_err("comments must be rejected in strict JSON manifest");
+        assert!(matches!(err, Error::Jsonc { .. }), "{file}: {err}");
+
+        std::fs::write(&path, "{\n  \"name\": \"@scope/pkg\",\n}\n").expect("write manifest");
+        let err = Manifest::from_path(&path)
+            .expect_err("trailing commas must be rejected in strict JSON manifest");
+        assert!(matches!(err, Error::Jsonc { .. }), "{file}: {err}");
+
+        std::fs::write(&path, r#"{"name":"@scope/pkg"}"#).expect("write manifest");
+        let manifest = Manifest::from_path(&path).expect("plain JSON accepted");
+        assert_eq!(manifest.name.as_str(), "@scope/pkg");
+    }
+}
+
+#[test]
+fn from_path_jsonc_allows_comments_for_vaeljs_jsonc_and_vael_jsonc() {
+    for file in ["vaeljs.jsonc", "vael.jsonc"] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join(file);
+        std::fs::write(
+            &path,
+            "{\n  /* block */\n  \"name\": \"@scope/pkg\", // line\n}\n",
+        )
+        .expect("write manifest");
+        let manifest = Manifest::from_path(&path).expect("JSONC comments accepted");
+        assert_eq!(manifest.name.as_str(), "@scope/pkg", "{file}");
+    }
+}
+
+#[test]
+fn parse_strict_json_rejects_comments() {
+    let err = Manifest::parse_strict_json("{\n  // c\n  \"name\": \"@scope/pkg\"\n}\n")
+        .expect_err("strict parse rejects comments");
+    assert!(matches!(err, Error::Jsonc { .. }), "{err}");
+    let ok = Manifest::parse_strict_json(r#"{"name":"@scope/pkg"}"#).expect("strict parse ok");
+    assert_eq!(ok.name.as_str(), "@scope/pkg");
+}
+
+#[test]
+fn parse_for_path_rejects_comments_only_for_json_names() {
+    let commented = "{\n  // c\n  \"name\": \"@scope/pkg\"\n}\n";
+    for name in ["vaeljs.json", "vael.json"] {
+        let err = Manifest::parse_for_path(std::path::Path::new(name), commented)
+            .expect_err("strict JSON names reject comments");
+        assert!(
+            err.to_string().contains("comments are not allowed"),
+            "{name}: {err}"
+        );
+    }
+    for name in ["vaeljs.jsonc", "vael.jsonc"] {
+        let ok = Manifest::parse_for_path(std::path::Path::new(name), commented)
+            .expect("JSONC names accept comments");
+        assert_eq!(ok.name.as_str(), "@scope/pkg", "{name}");
+    }
+}

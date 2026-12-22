@@ -2868,8 +2868,8 @@ Subcommands:
   reconcile            resolve MySQL/MariaDB dirty migration state (requires --yes)
 
 Common Options:
-  --config <path>      use an explicit vael.jsonc manifest instead of discovery
-  --no-config          disable vael.jsonc manifest discovery
+  --config <path>      use an explicit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json manifest instead of discovery
+  --no-config          disable vaeljs.jsonc/vaeljs.json/vael.jsonc/vael.json manifest discovery
   --url <dsn>          database DSN (sqlite:, postgres://, mysql://, mariadb://, mssql://)
   --url-env <VAR>      read database DSN from environment variable VAR
   --driver <name>      sqlite | postgres | mysql | mariadb | mssql
@@ -2921,8 +2921,8 @@ Options:
   --dir <path>         migrations directory (default from vael.jsonc or ./migrations)
   --single-file        create NNNN_name.sql with `-- migrate:up` / `-- migrate:down`
   --no-down            omit .down.sql / `-- migrate:down` section
-  --config <path>      use an explicit vael.jsonc manifest instead of discovery
-  --no-config          disable vael.jsonc manifest discovery
+  --config <path>      use an explicit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json manifest instead of discovery
+  --no-config          disable vaeljs.jsonc/vaeljs.json/vael.jsonc/vael.json manifest discovery
   --json               emit JSON output
   -h, --help           show this help
 "

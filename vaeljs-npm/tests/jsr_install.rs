@@ -19,10 +19,10 @@ use vaeljs_npm::{
 use vaeljs_remote::jsr::{PackageId, PackageVersion};
 
 const PACKAGE_JSON_MESSAGE: &str = "\
-jsr: and github: dependencies require vael.jsonc imports.
-This directory has package.json and no vael.jsonc.
+jsr: and github: dependencies require vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json imports.
+This directory has package.json and no vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json.
 vjs add will not create vael.jsonc beside package.json, and will not write
-jsr: or github: into package.json. Create vael.jsonc, then re-run add.";
+jsr: or github: into package.json. Create vael.jsonc, vaeljs.jsonc, vaeljs.json, or vael.json, then re-run add.";
 
 struct Docs {
     bodies: BTreeMap<String, Vec<u8>>,

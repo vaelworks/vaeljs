@@ -1057,15 +1057,15 @@ fn install_config_is_validated_before_workspace_classification() {
     let cases = [
         (
             PathBuf::from("./not-a-manifest.txt"),
-            "`--config` must name vael.jsonc, vael.json, or package.json",
+            "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
         ),
         (
             root.join("not-a-manifest.txt"),
-            "`--config` must name vael.jsonc, vael.json, or package.json",
+            "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
         ),
         (
             root.join("packages/a/notes.txt"),
-            "`--config` must name vael.jsonc, vael.json, or package.json",
+            "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
         ),
         (
             root.join("neighbor/vael.jsonc"),
@@ -1073,7 +1073,7 @@ fn install_config_is_validated_before_workspace_classification() {
         ),
         (
             PathBuf::from("not-a-manifest.txt"),
-            "`--config` must name vael.jsonc, vael.json, or package.json",
+            "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
         ),
     ];
     for (config, needle) in cases {

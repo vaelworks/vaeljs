@@ -211,8 +211,10 @@ pub struct HelpCapabilities {
 #[must_use]
 pub fn shell_help(prog_name: &str, capabilities: HelpCapabilities) -> String {
     let mut options = String::new();
-    options.push_str("  --config <path>      use an explicit vael.jsonc or vael.json\n");
-    options.push_str("  --no-config          disable vael.jsonc/vael.json discovery\n");
+    options.push_str("  --config <path>      use an explicit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json\n");
+    options.push_str(
+        "  --no-config          disable vaeljs.jsonc/vaeljs.json/vael.jsonc/vael.json discovery\n",
+    );
     if capabilities.remote {
         options.push_str(
             "  --allow-remote       allow https:, gh:, github:, jsr:, and npm: fetches\n",

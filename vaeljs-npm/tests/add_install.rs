@@ -638,7 +638,7 @@ fn add_rejects_file_form_github_and_package_json_target() {
     .unwrap_err();
     assert!(
         err.to_string()
-            .contains("jsr: and github: dependencies require vael.jsonc imports"),
+            .contains("jsr: and github: dependencies require vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json imports"),
         "{err}"
     );
     let file_err = add_packages(

@@ -1564,3 +1564,68 @@ fn otel_declaration_completion_hover_and_export_diagnostics() {
         "{msgs:?}"
     );
 }
+
+#[test]
+fn manifest_diagnostics_cover_vaeljs_names_and_strict_json() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let cases = [
+        (
+            "file:///virtual/vaeljs.jsonc",
+            "// comment\n{\n  \"name\": \"@app/demo\"\n}\n",
+            0,
+        ),
+        (
+            "file:///virtual/vaeljs.json",
+            "{\n  \"name\": \"@app/demo\"\n}\n",
+            0,
+        ),
+        (
+            "file:///virtual/vaeljs.json",
+            "// comment\n{\n  \"name\": \"@app/demo\"\n}\n",
+            1,
+        ),
+        (
+            "file:///virtual/vael.json",
+            "{\n  // comment\n  \"name\": \"@app/demo\"\n}\n",
+            1,
+        ),
+    ];
+    // Open each case in sequence under distinct URIs where needed: the two
+    // vaeljs.json cases share a URI, so use a suffix directory for the second.
+    let uris = [
+        "file:///virtual/a/vaeljs.jsonc",
+        "file:///virtual/b/vaeljs.json",
+        "file:///virtual/c/vaeljs.json",
+        "file:///virtual/d/vael.json",
+    ];
+    for ((_, text, _), uri) in cases.iter().zip(uris.iter()) {
+        client.send_notification(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "jsonc",
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        );
+    }
+
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+    for ((_, _, expected), uri) in cases.iter().zip(uris.iter()) {
+        let diags = diagnostics_for(&messages, uri);
+        let list = diags[0]["params"]["diagnostics"].as_array().expect("arr");
+        assert_eq!(list.len(), *expected, "{uri}: {list:?}");
+        if *expected == 1 {
+            assert_eq!(list[0]["code"], "invalid-vael-manifest", "{uri}");
+        }
+    }
+}

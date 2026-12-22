@@ -1,7 +1,7 @@
 //! Bounded upward manifest discovery.
 //!
-//! Walks upward from a starting directory looking for [`crate::MANIFEST_FILE_NAME`],
-//! then [`crate::MANIFEST_JSON_FILE_NAME`], bounded by an optional stop directory,
+//! Walks upward from a starting directory looking for a manifest in
+//! [`crate::MANIFEST_FILE_NAMES`] order, bounded by an optional stop directory,
 //! [`MAX_DISCOVERY_DEPTH`], and a canonicalized visited-directory set to
 //! prevent symlink loops.
 
@@ -27,9 +27,10 @@ pub struct DiscoveredManifest {
 
 /// Searches upward from `start` for a project manifest.
 ///
-/// Each directory is checked for `vael.jsonc` first, then `vael.json`, before
-/// the walk continues to the parent. A child `vael.json` therefore wins over a
-/// parent `vael.jsonc`. A present but unreadable candidate fails closed and is
+/// Each directory is checked in [`crate::MANIFEST_FILE_NAMES`] order
+/// (`vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, `vael.json`) before the walk
+/// continues to the parent. A child manifest therefore wins over a parent
+/// manifest. A present but unreadable candidate fails closed and is
 /// not replaced by the other filename or by a parent manifest.
 ///
 /// At most [`MAX_DISCOVERY_DEPTH`] directories are inspected (starting with
@@ -125,7 +126,7 @@ pub(crate) fn discover_manifest_with_digest(
     Ok(None)
 }
 
-/// Returns the first manifest file in `dir`, preferring `vael.jsonc`.
+/// Returns the first manifest file in `dir`, in [`crate::MANIFEST_FILE_NAMES`] order.
 ///
 /// `Ok(None)` means neither filename is present. A directory entry that exists
 /// but cannot be inspected is [`Error::Io`]. The caller loads the returned

@@ -51,7 +51,7 @@ pub(crate) fn tasks_help(prog_name: &str) -> String {
     format!(
         "\
 {prog_name} tasks
-List or run tasks from vael.jsonc, vael.json, or package.json.
+List or run tasks from vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json.
 
 Usage:
   {prog_name} tasks
@@ -59,7 +59,7 @@ Usage:
   {prog_name} [KEY=VALUE...] <name> [args...]
 
 Options:
-  --config <path>      use an explicit vael.jsonc or vael.json
+  --config <path>      use an explicit vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json
   --no-config          disable manifest and script discovery
   -h, --help           show this help
 
@@ -364,13 +364,14 @@ impl SelectedTasks {
     }
 }
 
-const NO_TASK_MANIFEST: &str = "no vael.jsonc found and no vael.json found";
+const NO_TASK_MANIFEST: &str = "no vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json found";
 
 fn load_selected(config: &ConfigChoice) -> Result<Option<SelectedTasks>, String> {
     match config {
-        ConfigChoice::Disabled => {
-            Err("`--no-config` disables vael.jsonc and vael.json discovery".to_string())
-        }
+        ConfigChoice::Disabled => Err(
+            "`--no-config` disables vaeljs.jsonc, vaeljs.json, vael.jsonc, and vael.json discovery"
+                .to_string(),
+        ),
         ConfigChoice::Explicit(path) => load_explicit(path).map(Some),
         ConfigChoice::Auto => discover_from_cwd(),
     }

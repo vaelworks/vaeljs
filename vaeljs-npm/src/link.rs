@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 use vaeljs_manifest::{
     MANIFEST_FILE_NAME, MANIFEST_FILE_NAMES, MANIFEST_JSON_FILE_NAME, Manifest, SpecifierKind,
-    discover_manifest, edit_string_member, read_regular_utf8, remove_string_member,
+    VAELJS_MANIFEST_JSON_FILE_NAME, discover_manifest, edit_string_member, read_regular_utf8,
+    remove_string_member,
 };
 
 use crate::cas::read_bounded_regular_file;
@@ -50,7 +51,7 @@ static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct LinkOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path naming a `vael.jsonc` or `vael.json`.
+    /// Explicit `--config` path naming a `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, or `vael.json`.
     pub config: Option<PathBuf>,
     /// Package names to link/unlink. Empty means register/unregister the
     /// package in `cwd` globally.
@@ -633,7 +634,10 @@ enum LinkTarget {
 }
 
 fn manifest_allows_comments(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()) != Some(MANIFEST_JSON_FILE_NAME)
+    !matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(MANIFEST_JSON_FILE_NAME | VAELJS_MANIFEST_JSON_FILE_NAME)
+    )
 }
 
 fn read_manifest_text(path: &Path) -> Result<String, InstallFailure> {
@@ -687,7 +691,8 @@ fn create_manifest_name(cwd: &Path) -> Result<String, InstallFailure> {
 }
 
 /// Selects the consumer manifest: explicit `--config`, else the discovered
-/// `vael.jsonc`/`vael.json`, else (when `allow_create`) a new `vael.jsonc`
+/// `vaeljs.jsonc`/`vaeljs.json`/`vael.jsonc`/`vael.json`, else (when
+/// `allow_create`) a new `vael.jsonc`
 /// in `cwd`. A discovered workspace-root manifest is only adopted from the
 /// root itself.
 fn select_link_target(
@@ -696,11 +701,13 @@ fn select_link_target(
 ) -> Result<LinkTarget, InstallFailure> {
     if let Some(config) = &options.config {
         let Some(name) = config.file_name().and_then(|name| name.to_str()) else {
-            return Err(usage("`--config` must name vael.jsonc or vael.json"));
+            return Err(usage(
+                "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json",
+            ));
         };
         if !MANIFEST_FILE_NAMES.contains(&name) {
             return Err(usage(
-                "`link` and `unlink` write vael.jsonc imports; `--config` must name vael.jsonc or vael.json",
+                "`link` and `unlink` write vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json imports; `--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json",
             ));
         }
         let text = read_manifest_text(config)?;
@@ -728,7 +735,7 @@ fn select_link_target(
     }
     if !allow_create {
         return Err(usage(
-            "no vael.jsonc found for this project; create one or pass `--config <path>`",
+            "no vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json found for this project; create one or pass `--config <path>`",
         ));
     }
     let name = create_manifest_name(&options.cwd)?;
@@ -769,10 +776,11 @@ fn parse_package_names(packages: &[String]) -> Result<Vec<PackageName>, InstallF
 /// else (`npm:`, `jsr:`, a path, ...) is not a link and must not be
 /// silently overwritten or removed by `link`/`unlink`.
 fn existing_import_kind(
+    path: &Path,
     text: &str,
     package: &str,
 ) -> Result<Option<SpecifierKind>, InstallFailure> {
-    let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+    let manifest = Manifest::parse_for_path(path, text).map_err(|err| usage(err.to_string()))?;
     Ok(manifest.imports.get(package).map(|target| target.kind()))
 }
 
@@ -819,7 +827,7 @@ pub fn link_packages(options: &LinkOptions) -> Result<LinkReport, InstallFailure
     match &target {
         LinkTarget::Create { path, name } => {
             let body = render_created_link_manifest(name, &mappings);
-            Manifest::parse(&body).map_err(|err| usage(err.to_string()))?;
+            Manifest::parse_for_path(path, &body).map_err(|err| usage(err.to_string()))?;
             write_if_unchanged(path, None, &body)?;
         }
         LinkTarget::Existing { path, text } => {
@@ -827,7 +835,7 @@ pub fn link_packages(options: &LinkOptions) -> Result<LinkReport, InstallFailure
             // dependency entry. Re-linking an existing `file:` link is
             // idempotent and allowed.
             for (key, _) in &mappings {
-                if let Some(kind) = existing_import_kind(text, key)?
+                if let Some(kind) = existing_import_kind(path, text, key)?
                     && kind != SpecifierKind::FileUrl
                 {
                     return Err(usage(format!(
@@ -842,7 +850,7 @@ pub fn link_packages(options: &LinkOptions) -> Result<LinkReport, InstallFailure
                     .map_err(|err| usage(err.to_string()))?;
             }
             if current != *text {
-                Manifest::parse(&current).map_err(|err| usage(err.to_string()))?;
+                Manifest::parse_for_path(path, &current).map_err(|err| usage(err.to_string()))?;
                 write_if_unchanged(path, Some(text.as_bytes()), &current)?;
             }
         }
@@ -879,13 +887,13 @@ pub fn unlink_packages(options: &LinkOptions) -> Result<LinkReport, InstallFailu
     let target = select_link_target(options, false)?;
     let LinkTarget::Existing { path, text } = &target else {
         return Err(usage(
-            "no vael.jsonc found for this project; create one or pass `--config <path>`",
+            "no vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json found for this project; create one or pass `--config <path>`",
         ));
     };
     // Non-destructive: refuse to remove an existing non-`file:` entry;
     // that is a regular dependency, not a link.
     for name in &names {
-        if let Some(kind) = existing_import_kind(text, name.as_str())?
+        if let Some(kind) = existing_import_kind(path, text, name.as_str())?
             && kind != SpecifierKind::FileUrl
         {
             return Err(usage(format!(
@@ -904,7 +912,7 @@ pub fn unlink_packages(options: &LinkOptions) -> Result<LinkReport, InstallFailu
             })?;
     }
     if current != *text {
-        Manifest::parse(&current).map_err(|err| usage(err.to_string()))?;
+        Manifest::parse_for_path(path, &current).map_err(|err| usage(err.to_string()))?;
         write_if_unchanged(path, Some(text.as_bytes()), &current)?;
     }
     let mut stdout = String::new();
@@ -1210,6 +1218,40 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("my-local-pkg"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn link_rejects_commented_strict_json_manifest() {
+        let root = tempdir("strict-json-link");
+        let pkg_dir = root.join("my-local-pkg");
+        make_package(
+            &pkg_dir,
+            r#"{"name":"my-local-pkg","type":"module","exports":"./index.js"}"#,
+            "index.js",
+            "export const value = 1;\n",
+        );
+        let links_path = root.join("links.json");
+        register_local_package(&pkg_dir, &links_path).unwrap();
+        let consumer = root.join("app");
+        fs::create_dir_all(&consumer).unwrap();
+        let original = "{\n  // not allowed in JSON\n  \"name\": \"@app/demo\"\n}\n";
+        write(&consumer, "vaeljs.json", original);
+        let err = link_packages(&LinkOptions {
+            cwd: consumer.clone(),
+            config: None,
+            packages: vec!["my-local-pkg".to_owned()],
+            links_path,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("comments are not allowed"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(consumer.join("vaeljs.json")).unwrap(),
+            original
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -97,6 +97,8 @@ pub use manifest::ManifestPermissionRule;
 pub use manifest::ManifestPermissions;
 pub use manifest::PackageName;
 pub use manifest::Pattern;
+pub use manifest::VAELJS_MANIFEST_FILE_NAME;
+pub use manifest::VAELJS_MANIFEST_JSON_FILE_NAME;
 pub use manifest::read_regular_utf8;
 pub use resolver::ImportResolver;
 pub use resolver::ResolvedImport;

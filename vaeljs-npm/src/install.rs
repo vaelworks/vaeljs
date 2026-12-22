@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vaeljs_manifest::{
     DiscoveredManifest, GithubPackageSpecifier, MANIFEST_FILE_NAME, MANIFEST_FILE_NAMES,
     MANIFEST_JSON_FILE_NAME, Manifest, NormalizedSpecifier, PackageName as ManifestPackageName,
-    discover_manifest, edit_string_member, remove_string_member,
+    VAELJS_MANIFEST_JSON_FILE_NAME, discover_manifest, edit_string_member, remove_string_member,
 };
 use vaeljs_remote::jsr::{PackageId as JsrPackageId, Specifier as JsrSpecifier};
 
@@ -94,9 +94,9 @@ impl InstallFailure {
 pub struct AddOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
+    /// Explicit `--config` path. Must be named `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
-    /// Import-map key override. Valid for `vael.jsonc` and `vael.json`.
+    /// Import-map key override. Valid for `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, and `vael.json`.
     /// Rejected for `package.json`.
     pub name: Option<String>,
     /// Package name used only when creating `vael.jsonc`.
@@ -142,7 +142,7 @@ impl Default for AddOptions {
 pub struct InstallOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
+    /// Explicit `--config` path. Must be named `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
     /// Refuse missing pins and do not write `vael.lock`.
     pub frozen_lockfile: bool,
@@ -175,7 +175,7 @@ impl Default for InstallOptions {
 pub struct RemoveOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
+    /// Explicit `--config` path. Must be named `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
     /// Resolve only from `vael.lock` and the CAS (the pruned `vael.lock` is
     /// still written).
@@ -1016,7 +1016,7 @@ fn select_remove_target(options: &RemoveOptions) -> Result<ManifestTarget, Insta
     match select_add_target(&shim)? {
         target @ (ManifestTarget::Vael { .. } | ManifestTarget::PackageJson { .. }) => Ok(target),
         ManifestTarget::CreateVael { .. } => Err(usage(
-            "`remove` requires an existing vael.jsonc, vael.json, or package.json manifest",
+            "`remove` requires an existing vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json manifest",
         )),
     }
 }
@@ -1035,8 +1035,9 @@ struct RemoveCandidate {
 fn remove_candidates(target: &ManifestTarget) -> Result<Vec<RemoveCandidate>, InstallFailure> {
     let mut out = Vec::new();
     match target {
-        ManifestTarget::Vael { text, .. } => {
-            let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+        ManifestTarget::Vael { path, text } => {
+            let manifest =
+                Manifest::parse_for_path(path, text).map_err(|err| usage(err.to_string()))?;
             for (key, spec) in manifest.imports.iter() {
                 let (npm_name, jsr_package, github_owner_repo) = match spec {
                     NormalizedSpecifier::Npm(npm) => (Some(npm.name().to_owned()), None, None),
@@ -1085,7 +1086,7 @@ fn remove_candidates(target: &ManifestTarget) -> Result<Vec<RemoveCandidate>, In
         }
         ManifestTarget::CreateVael { .. } => {
             return Err(usage(
-                "`remove` requires an existing vael.jsonc, vael.json, or package.json manifest",
+                "`remove` requires an existing vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json manifest",
             ));
         }
     }
@@ -1239,8 +1240,8 @@ fn plan_remove(
         .map_err(|err| usage(err.to_string()))?;
     }
     match target {
-        ManifestTarget::Vael { .. } => {
-            Manifest::parse(&current).map_err(|err| usage(err.to_string()))?;
+        ManifestTarget::Vael { path, .. } => {
+            Manifest::parse_for_path(path, &current).map_err(|err| usage(err.to_string()))?;
         }
         ManifestTarget::PackageJson { .. } => {
             PackageJson::parse_str(&current).map_err(|err| usage(err.to_string()))?;
@@ -1257,7 +1258,7 @@ fn write_remove_manifest(target: &ManifestTarget, edited: &str) -> Result<(), In
         }
         ManifestTarget::CreateVael { .. } => {
             return Err(usage(
-                "`remove` requires an existing vael.jsonc, vael.json, or package.json manifest",
+                "`remove` requires an existing vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json manifest",
             ));
         }
     };
@@ -1556,7 +1557,8 @@ fn load_install_inputs_with_overrides(
             Some(text) => text,
             None => read_text(path, true)?,
         };
-        let manifest = Manifest::parse(&text).map_err(|err| usage(err.to_string()))?;
+        let manifest =
+            Manifest::parse_for_path(path, &text).map_err(|err| usage(err.to_string()))?;
         for (key, spec) in manifest.imports.iter() {
             match spec {
                 NormalizedSpecifier::Npm(npm) => {
@@ -1853,16 +1855,17 @@ fn file_kind(path: &Path) -> Result<ManifestKind, InstallFailure> {
         Some(name) if MANIFEST_FILE_NAMES.contains(&name) => Ok(ManifestKind::Vael),
         Some(PACKAGE_JSON) => Ok(ManifestKind::PackageJson),
         _ => Err(usage(
-            "`--config` must name vael.jsonc, vael.json, or package.json",
+            "`--config` must name vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json",
         )),
     }
 }
 
-/// A regular `vael.jsonc`, or `vael.json` when `vael.jsonc` is absent.
+/// A regular manifest in [`MANIFEST_FILE_NAMES`] order.
 ///
 /// A present name that is not a regular file fails closed with the same
-/// nofollow error discovery uses. It is not replaced by the other filename.
-/// Symlinks are not followed. `vael.jsonc` wins when both names are regular files.
+/// nofollow error discovery uses. It is not replaced by another filename.
+/// Symlinks are not followed. `vaeljs.jsonc` wins when multiple names are
+/// regular files.
 fn existing_vael_manifest(dir: &Path) -> Result<Option<PathBuf>, InstallFailure> {
     for name in MANIFEST_FILE_NAMES {
         let path = dir.join(name);
@@ -1876,9 +1879,13 @@ fn existing_vael_manifest(dir: &Path) -> Result<Option<PathBuf>, InstallFailure>
     Ok(None)
 }
 
-/// `vael.json` edits must stay valid JSON. Comments are preserved only in `vael.jsonc`.
+/// `vaeljs.json`/`vael.json` edits must stay valid JSON. Comments are
+/// preserved only in `vaeljs.jsonc`/`vael.jsonc`.
 fn manifest_allows_comments(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()) != Some(MANIFEST_JSON_FILE_NAME)
+    !matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(MANIFEST_JSON_FILE_NAME | VAELJS_MANIFEST_JSON_FILE_NAME)
+    )
 }
 
 struct ParsedAdd {
@@ -2016,7 +2023,7 @@ fn reject_unimplemented(
 
 fn package_json_remote_scheme() -> InstallFailure {
     usage(
-        "jsr: and github: dependencies require vael.jsonc imports.\nThis directory has package.json and no vael.jsonc.\nvjs add will not create vael.jsonc beside package.json, and will not write\njsr: or github: into package.json. Create vael.jsonc, then re-run add.",
+        "jsr: and github: dependencies require vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json imports.\nThis directory has package.json and no vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json.\nvjs add will not create vael.jsonc beside package.json, and will not write\njsr: or github: into package.json. Create vael.jsonc, vaeljs.jsonc, vaeljs.json, or vael.json, then re-run add.",
     )
 }
 
@@ -2304,8 +2311,8 @@ fn offline_resolved_version(
 /// [`declared_lockfile_pins`]. Parse failures yield no specs: the target
 /// manifest is parsed again on the authoritative paths, which surface the
 /// real error.
-fn declared_specs_from_vael_text(text: &str) -> Vec<(String, String)> {
-    let Ok(manifest) = Manifest::parse(text) else {
+fn declared_specs_from_vael_text(path: &Path, text: &str) -> Vec<(String, String)> {
+    let Ok(manifest) = Manifest::parse_for_path(path, text) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2361,14 +2368,16 @@ fn existing_declared_specs(
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     match target {
-        ManifestTarget::Vael { text, .. } => out.extend(declared_specs_from_vael_text(text)),
+        ManifestTarget::Vael { path, text } => {
+            out.extend(declared_specs_from_vael_text(path, text))
+        }
         ManifestTarget::PackageJson { text, .. } => {
             out.extend(declared_specs_from_package_json_text(text))
         }
         ManifestTarget::CreateVael { .. } => {}
     }
-    for (_, text) in workspace_snapshots {
-        out.extend(declared_specs_from_vael_text(text));
+    for (path, text) in workspace_snapshots {
+        out.extend(declared_specs_from_vael_text(path, text));
     }
     for snapshot in [root_package, standalone_sibling_package] {
         if let Some((_, Some(bytes))) = snapshot
@@ -2508,8 +2517,9 @@ fn reject_existing_keys(
     dev: bool,
 ) -> Result<(), InstallFailure> {
     match target {
-        ManifestTarget::Vael { text, .. } => {
-            let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+        ManifestTarget::Vael { path, text } => {
+            let manifest =
+                Manifest::parse_for_path(path, text).map_err(|err| usage(err.to_string()))?;
             for add in adds {
                 if let Some(existing) = manifest.imports.get(&add.import_key) {
                     let current = existing.canonical();
@@ -2579,7 +2589,7 @@ fn write_manifest(
     match target {
         ManifestTarget::CreateVael { path, name } => {
             let body = render_created_manifest(name, adds, jsr, github);
-            Manifest::parse(&body).map_err(|err| usage(err.to_string()))?;
+            Manifest::parse_for_path(path, &body).map_err(|err| usage(err.to_string()))?;
             write_if_unchanged(path, None, &body)
         }
         ManifestTarget::Vael { path, text } => {
@@ -2618,7 +2628,7 @@ fn write_manifest(
             if current.as_str() == text.as_str() {
                 return Ok(());
             }
-            Manifest::parse(&current).map_err(|err| usage(err.to_string()))?;
+            Manifest::parse_for_path(path, &current).map_err(|err| usage(err.to_string()))?;
             write_if_unchanged(path, Some(text.as_bytes()), &current)
         }
         ManifestTarget::PackageJson { path, text, .. } => {
@@ -2919,10 +2929,10 @@ fn reject_existing_jsr_keys(
     target: &ManifestTarget,
     jsr: &[crate::jsr_install::ResolvedJsrAdd],
 ) -> Result<(), InstallFailure> {
-    let ManifestTarget::Vael { text, .. } = target else {
+    let ManifestTarget::Vael { path, text } = target else {
         return Ok(());
     };
-    let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+    let manifest = Manifest::parse_for_path(path, text).map_err(|err| usage(err.to_string()))?;
     for add in jsr {
         if let Some(existing) = manifest.imports.get(&add.import_key) {
             let current = existing.canonical();
@@ -3591,6 +3601,7 @@ mod tests {
     use super::acquire_project_lock;
     use super::path_bytes;
     use super::plan_remove;
+    use super::reject_existing_keys;
     use super::sha256_hex;
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -3646,6 +3657,22 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].key, "foo");
         assert!(!edited.contains("\"foo\""), "{edited}");
+    }
+
+    #[test]
+    fn add_rejects_commented_strict_json_manifest() {
+        for name in ["vaeljs.json", "vael.json"] {
+            let target = ManifestTarget::Vael {
+                path: std::path::PathBuf::from(name),
+                text: "{\n  // c\n  \"name\": \"@app/demo\"\n}\n".to_owned(),
+            };
+            let err = reject_existing_keys(&target, &[], &[], false)
+                .expect_err("commented strict JSON manifest must fail");
+            assert!(
+                err.to_string().contains("comments are not allowed"),
+                "{name}: {err}"
+            );
+        }
     }
 }
 

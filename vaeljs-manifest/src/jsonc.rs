@@ -47,7 +47,20 @@ pub const MAX_JSONC_DEPTH: usize = 128;
 /// Returns [`Error::Jsonc`] for malformed JSONC, an oversized document, or
 /// excessive nesting, and [`Error::DuplicateKey`] for a repeated key.
 pub fn parse(text: &str) -> Result<Value, Error> {
-    parse_document(text, false).map(|document| document.value)
+    parse_document(text, false, false).map(|document| document.value)
+}
+
+/// Parses one strict JSON document: comments and trailing commas are rejected.
+///
+/// Used for `vaeljs.json` / `vael.json` manifests, which must stay valid JSON.
+///
+/// # Errors
+///
+/// Returns [`Error::Jsonc`] for malformed JSON, comments, trailing commas,
+/// an oversized document, or excessive nesting, and [`Error::DuplicateKey`]
+/// for a repeated key.
+pub fn parse_strict(text: &str) -> Result<Value, Error> {
+    parse_document(text, false, true).map(|document| document.value)
 }
 
 /// A one-based line and byte column in the parsed document.
@@ -70,7 +83,14 @@ impl SourcePosition {
 pub(crate) fn parse_with_top_level_positions(
     text: &str,
 ) -> Result<(Value, BTreeMap<String, SourcePosition>), Error> {
-    let document = parse_document(text, true)?;
+    let document = parse_document(text, true, false)?;
+    Ok((document.value, document.top_level_positions))
+}
+
+pub(crate) fn parse_with_top_level_positions_strict(
+    text: &str,
+) -> Result<(Value, BTreeMap<String, SourcePosition>), Error> {
+    let document = parse_document(text, true, true)?;
     Ok((document.value, document.top_level_positions))
 }
 
@@ -79,7 +99,11 @@ struct ParsedDocument {
     top_level_positions: BTreeMap<String, SourcePosition>,
 }
 
-fn parse_document(text: &str, record_top_level_positions: bool) -> Result<ParsedDocument, Error> {
+fn parse_document(
+    text: &str,
+    record_top_level_positions: bool,
+    strict_json: bool,
+) -> Result<ParsedDocument, Error> {
     if text.len() > MAX_JSONC_BYTES {
         return Err(Error::Jsonc {
             line: 1,
@@ -100,6 +124,7 @@ fn parse_document(text: &str, record_top_level_positions: bool) -> Result<Parsed
         position: start,
         line_index: LineIndex::new(text),
         record_top_level_positions,
+        strict_json,
         top_level_positions: BTreeMap::new(),
     };
     parser.skip_trivia()?;
@@ -126,6 +151,7 @@ struct Parser<'a> {
     position: usize,
     line_index: LineIndex,
     record_top_level_positions: bool,
+    strict_json: bool,
     top_level_positions: BTreeMap<String, SourcePosition>,
 }
 
@@ -233,6 +259,12 @@ impl Parser<'_> {
                     self.position += 1;
                     self.skip_trivia()?;
                     if self.peek() == Some(b'}') {
+                        if self.strict_json {
+                            return Err(self.syntax(
+                                self.position,
+                                "trailing commas are not allowed in a JSON manifest",
+                            ));
+                        }
                         self.position += 1;
                         break;
                     }
@@ -268,6 +300,12 @@ impl Parser<'_> {
                     self.position += 1;
                     self.skip_trivia()?;
                     if self.peek() == Some(b']') {
+                        if self.strict_json {
+                            return Err(self.syntax(
+                                self.position,
+                                "trailing commas are not allowed in a JSON manifest",
+                            ));
+                        }
                         self.position += 1;
                         break;
                     }
@@ -388,6 +426,11 @@ impl Parser<'_> {
                 self.position += 1;
             }
             if self.remaining().starts_with(b"//") {
+                if self.strict_json {
+                    return Err(
+                        self.syntax(self.position, "comments are not allowed in a JSON manifest")
+                    );
+                }
                 self.position += 2;
                 while let Some(byte) = self.peek() {
                     self.position += 1;
@@ -396,6 +439,11 @@ impl Parser<'_> {
                     }
                 }
             } else if self.remaining().starts_with(b"/*") {
+                if self.strict_json {
+                    return Err(
+                        self.syntax(self.position, "comments are not allowed in a JSON manifest")
+                    );
+                }
                 let start = self.position;
                 self.position += 2;
                 loop {

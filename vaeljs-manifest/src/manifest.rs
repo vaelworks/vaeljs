@@ -33,8 +33,8 @@ use crate::specifier::is_windows_drive_path;
 use crate::specifier::normalize_prefix_specifier;
 use crate::specifier::normalize_specifier;
 
-/// The preferred manifest file name searched for by
-/// [`crate::discover_manifest`] and [`crate::Workspace::load`].
+/// JSONC manifest file name searched for by [`crate::discover_manifest`]
+/// and [`crate::Workspace::load`].
 ///
 /// In a directory that also contains [`MANIFEST_JSON_FILE_NAME`], this file
 /// wins. A `vael.json` in a nearer directory still wins over a `vael.jsonc`
@@ -45,12 +45,45 @@ pub const MANIFEST_FILE_NAME: &str = "vael.jsonc";
 ///
 /// Discovery and workspace member lookup check [`MANIFEST_FILE_NAME`] first,
 /// then this name, in each directory. `vjs add` creates [`MANIFEST_FILE_NAME`]
-/// when neither file exists. An existing `vael.json` is edited in place and
-/// must stay valid JSON (no comments inserted).
+/// when no manifest file exists. An existing `vael.json` is edited in place
+/// and must stay valid JSON (no comments).
 pub const MANIFEST_JSON_FILE_NAME: &str = "vael.json";
 
-/// Manifest filenames in lookup order: JSONC, then JSON.
-pub const MANIFEST_FILE_NAMES: [&str; 2] = [MANIFEST_FILE_NAME, MANIFEST_JSON_FILE_NAME];
+/// Preferred manifest file name: `vaeljs.jsonc` wins over every other
+/// manifest name in the same directory.
+pub const VAELJS_MANIFEST_FILE_NAME: &str = "vaeljs.jsonc";
+
+/// JSON manifest file name accepted beside [`VAELJS_MANIFEST_FILE_NAME`].
+///
+/// An existing `vaeljs.json` is parsed and edited as strict JSON (no
+/// comments, no trailing commas), matching [`MANIFEST_JSON_FILE_NAME`].
+pub const VAELJS_MANIFEST_JSON_FILE_NAME: &str = "vaeljs.json";
+
+/// Manifest filenames in lookup order: `vaeljs.jsonc`, `vaeljs.json`,
+/// `vael.jsonc`, `vael.json`. The more specific `vaeljs.*` names win over
+/// `vael.*` in the same directory, and JSONC wins over JSON within each pair.
+pub const MANIFEST_FILE_NAMES: [&str; 4] = [
+    VAELJS_MANIFEST_FILE_NAME,
+    VAELJS_MANIFEST_JSON_FILE_NAME,
+    MANIFEST_FILE_NAME,
+    MANIFEST_JSON_FILE_NAME,
+];
+
+/// Whether `name` is a strict-JSON manifest name (`vaeljs.json` or
+/// `vael.json`): comments and trailing commas are rejected for these,
+/// while the `.jsonc` names allow JSONC syntax.
+pub(crate) fn is_strict_json_manifest_name(name: &str) -> bool {
+    matches!(
+        name,
+        VAELJS_MANIFEST_JSON_FILE_NAME | MANIFEST_JSON_FILE_NAME
+    )
+}
+
+pub(crate) fn path_is_strict_json_manifest(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_strict_json_manifest_name)
+}
 
 /// Maximum manifest bytes accepted by [`Manifest::parse`].
 pub const MAX_MANIFEST_BYTES: usize = jsonc::MAX_JSONC_BYTES;
@@ -273,12 +306,55 @@ impl Manifest {
     /// originating solely from the `permissions` block are suppressed
     /// when `skip_permissions` is true.
     pub fn parse_with_options(text: &str, skip_permissions: bool) -> Result<Self, Error> {
+        Self::parse_inner(text, skip_permissions, false)
+    }
+
+    /// Parses and validates one strict-JSON manifest (`vaeljs.json` /
+    /// `vael.json`): comments and trailing commas are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::parse`], plus [`Error::Jsonc`] for
+    /// comments or trailing commas.
+    pub fn parse_strict_json(text: &str) -> Result<Self, Error> {
+        Self::parse_strict_json_with_options(text, false)
+    }
+
+    /// Parses a strict-JSON manifest, optionally skipping `permissions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::parse_strict_json`].
+    pub fn parse_strict_json_with_options(
+        text: &str,
+        skip_permissions: bool,
+    ) -> Result<Self, Error> {
+        Self::parse_inner(text, skip_permissions, true)
+    }
+
+    /// Parses and validates one manifest, choosing strict JSON (no
+    /// comments, no trailing commas) when `path` names `vaeljs.json` or
+    /// `vael.json` and JSONC otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::parse`], plus [`Error::Jsonc`]
+    /// for comments or trailing commas in a strict-JSON manifest.
+    pub fn parse_for_path(path: &Path, text: &str) -> Result<Self, Error> {
+        Self::parse_inner(text, false, path_is_strict_json_manifest(path))
+    }
+
+    fn parse_inner(text: &str, skip_permissions: bool, strict_json: bool) -> Result<Self, Error> {
         if text.len() > MAX_MANIFEST_BYTES {
             return Err(Error::ManifestTooLarge {
                 limit: MAX_MANIFEST_BYTES,
             });
         }
-        let (value, positions) = jsonc::parse_with_top_level_positions(text)?;
+        let (value, positions) = if strict_json {
+            jsonc::parse_with_top_level_positions_strict(text)?
+        } else {
+            jsonc::parse_with_top_level_positions(text)?
+        };
         let Value::Object(object) = value else {
             return Err(invalid_field(
                 "manifest",
@@ -401,7 +477,11 @@ impl Manifest {
                 "the manifest is not valid UTF-8",
             ),
         })?;
-        Ok((Self::parse_with_options(&text, skip_permissions)?, digest))
+        let strict_json = path_is_strict_json_manifest(path.as_ref());
+        Ok((
+            Self::parse_inner(&text, skip_permissions, strict_json)?,
+            digest,
+        ))
     }
 }
 

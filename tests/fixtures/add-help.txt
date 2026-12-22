@@ -5,8 +5,8 @@ Usage:
   {prog} add [options] <specifier>...
 
 Options:
-  --config <path>      edit vael.jsonc, vael.json, or package.json
-  --name <key>         import-map key (vael.jsonc or vael.json)
+  --config <path>      edit vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
+  --name <key>         import-map key (vaeljs.jsonc, vaeljs.json, vael.jsonc, or vael.json)
   --package-name <n>   package name when creating vael.jsonc
   --dev, -D            write package.json devDependencies
   --offline            use only vael.lock and the cache

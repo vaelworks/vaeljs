@@ -5,7 +5,7 @@ Usage:
   {prog} install [options]
 
 Options:
-  --config <path>      read vael.jsonc, vael.json, or package.json
+  --config <path>      read vaeljs.jsonc, vaeljs.json, vael.jsonc, vael.json, or package.json
   --frozen-lockfile    fail if vael.lock does not already pin every dependency
   --offline            use only vael.lock and the cache
   --no-peer            do not auto-install missing peer dependencies
