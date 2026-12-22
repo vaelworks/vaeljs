@@ -3770,6 +3770,7 @@ dependencies = [
  "glob",
  "semver",
  "serde_json",
+ "sha2",
  "thiserror",
  "url",
  "vaeljs-module-policy",

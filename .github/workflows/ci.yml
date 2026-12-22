@@ -1521,7 +1521,6 @@ jobs:
           tool: cargo-nextest@0.9.152
 
       - name: Load MSVC developer environment (Windows)
-      - name: Load MSVC developer environment (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
