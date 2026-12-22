@@ -1,7 +1,7 @@
 //! Engine-neutral core for `vael:config` and `vael:config/keepass`.
 //!
-//! Wraps `neotales-config` 0.1.0 (and, behind `config-keepass`,
-//! `neotales-config-keepass` 0.1.0) behind a single JSON-in/JSON-out load:
+//! Wraps `neotales-config` 0.1.1 (and, behind `config-keepass`,
+//! `neotales-config-keepass` 0.1.1) behind a single JSON-in/JSON-out load:
 //! engines pass a serialized source-descriptor array, this module loads,
 //! merges in precedence order, tracks per-layer provenance and secret
 //! paths, and returns the merged tree plus layer metadata. Secret values

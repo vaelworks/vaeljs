@@ -715,7 +715,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2213,25 +2213,25 @@ checksum = "4dbc3a1c732b7fd9deaf0f75f584846513dda0a2bf472c95d449c99f393c3002"
 
 [[package]]
 name = "neotales-config"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b55e48df6b8ff3786cd0185795fc94d1b90b29a49f30f5b47247c039781b536"
+checksum = "ed5c056768c551dcd9432621eaee86df037aa9cc5e08b1b668c25b9defdf1df6"
 dependencies = [
  "jsonc-parser",
  "neotales-dotenv",
  "neotales-env",
- "saphyr 0.0.12",
- "saphyr-parser 0.0.12",
+ "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
- "toml 0.9.12+spec-1.1.0",
+ "toml",
 ]
 
 [[package]]
 name = "neotales-config-keepass"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36c95c2cb94c2a7b3db4f41892c6ec04a76305c8c2b3d5383eb12769795f8fda"
+checksum = "f2f404e8feb53f0dc67576b267ac476d676a35bb16bbc57e14150f5705f5df7a"
 dependencies = [
  "neotales-config",
  "neotales-keepass",
@@ -3206,35 +3206,13 @@ dependencies = [
 
 [[package]]
 name = "saphyr"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "372edd44fb1d21f97d7160ca1fb3ed522b7f7315b2369cd10e5127379db5af33"
-dependencies = [
- "hashlink",
- "ordered-float",
- "saphyr-parser 0.0.12",
- "thiserror",
-]
-
-[[package]]
-name = "saphyr"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f11167c67bce89a26f450f8621bcc6faff72d463a717db7c4f30d9c94a23b55"
 dependencies = [
  "hashlink",
  "ordered-float",
- "saphyr-parser 0.4.1",
- "thiserror",
-]
-
-[[package]]
-name = "saphyr-parser"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0b1b76852c5643f558e7347e4de549474c3ecb7154295a189f4668428c1b453"
-dependencies = [
- "arraydeque",
+ "saphyr-parser",
  "thiserror",
 ]
 
@@ -4278,21 +4256,6 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "0.9.12+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
-dependencies = [
- "indexmap",
- "serde_core",
- "serde_spanned",
- "toml_datetime 0.7.5+spec-1.1.0",
- "toml_parser",
- "toml_writer",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
@@ -4300,19 +4263,10 @@ dependencies = [
  "indexmap",
  "serde_core",
  "serde_spanned",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
  "toml_writer",
- "winnow 1.0.5",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.7.5+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92e1cfed4a3038bc5a127e35a2d360f145e1f4b971b551a2ba5fd7aedf7e1347"
-dependencies = [
- "serde_core",
+ "winnow",
 ]
 
 [[package]]
@@ -4330,7 +4284,7 @@ version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow 1.0.5",
+ "winnow",
 ]
 
 [[package]]
@@ -4767,14 +4721,14 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
- "saphyr 0.4.1",
+ "saphyr",
  "scrypt",
  "serde",
  "serde_json",
  "sha1 0.11.0",
  "sha2",
  "thiserror",
- "toml 1.2.3+spec-1.1.0",
+ "toml",
  "ureq",
  "url",
  "vaeljs-builtins",
@@ -5174,12 +5128,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "winnow"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 
 [[package]]
 name = "winnow"

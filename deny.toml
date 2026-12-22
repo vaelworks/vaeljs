@@ -140,17 +140,6 @@ skip = [
   { name = "linux-raw-sys", version = "0.4.15" },
   { name = "rustix", version = "0.38.44" },
 
-  # toml 0.9 (via neotales-config) internally splits winnow 0.7 (toml) /
-  # 1.0 (toml_parser); upstream-only split, prune when neotales-config moves
-  # to toml 1:
-  { name = "winnow", version = "0.7.15" },
-  # toml 1.2 / saphyr 0.4.1 (direct in vaeljs-std) vs toml 0.9 / saphyr 0.0.12
-  # (via neotales-config, not yet migrated); prune when neotales-config moves:
-  { name = "toml", version = "0.9.12" },
-  { name = "toml_datetime", version = "0.7.5" },
-  { name = "saphyr", version = "0.0.12" },
-  { name = "saphyr-parser", version = "0.0.12" },
-
   # Hashing / utility / proc-macro splits:
   { name = "hashbrown", version = "0.14.5" },
   { name = "cpufeatures", version = "0.2.17" },
