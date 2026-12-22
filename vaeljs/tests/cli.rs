@@ -125,6 +125,8 @@ fn vaeljs_command() -> Command {
     command.env_remove("VAELJS_ALLOW_REMOTE");
     command.env_remove("VAELJS_NODE_GLOBALS");
     command.env_remove("VAELJS_TEST_JOBS");
+    command.env_remove("VAELJS_INTERNAL_TEST_WORKER");
+    command.env_remove("VAELJS_INTERNAL_TEST_MANIFEST_SHA256");
     for name in [
         "VAELJS_ALLOW_ALL",
         "VAELJS_DENY_ALL",
@@ -1991,7 +1993,7 @@ Usage:
   vjs [KEY=VALUE...] <subcommand> [options]
 
 Subcommands:
-{add_install_lines}  test [-j, --jobs <N>] <file-or-glob>... — run test files (env: VAELJS_TEST_JOBS)
+{add_install_lines}  test [-j, --jobs <N>] <file-or-glob>... — run test files (default: auto CPU count, completion order; --jobs 1 for serial, env: VAELJS_TEST_JOBS)
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run project tasks
   repl [options] — interactive shell (also with no arguments on a terminal)
@@ -3991,7 +3993,7 @@ fn test_command_runs_multiple_files_in_parallel_without_interleaved_output() {
 import test from "vael:test";
 import {{ sleep }} from "vael:concurrency";
 test("parallel file {index} first", async () => {{
-    await sleep(250);
+    await sleep(350);
     console.log("MARKER_{index}_A");
 }});
 test("parallel file {index} second", () => {{
@@ -4004,6 +4006,7 @@ test("parallel file {index} second", () => {{
     let dir = project.dir.path().to_str().expect("utf-8 path");
     let glob = format!("{dir}/*.test.js");
 
+    // Four 350ms files run serially would take >= 1400ms; 4 workers finish concurrently.
     let start = Instant::now();
     let output = run_args(&["test", "--jobs=4", &glob]);
     let elapsed = start.elapsed();
@@ -4014,10 +4017,10 @@ test("parallel file {index} second", () => {{
         printed.contains("# 4 selected file(s): 8 test(s): 8 passed, 0 failed, 0 pending, 0 unhandled, 0 unsettled; 0 file(s) failed"),
         "{printed}"
     );
-    // Four 250ms files run serially would take >= 1000ms; 4 workers finish concurrently.
+    // Four 350ms files run serially would take >= 1400ms; 4 workers finish concurrently.
     assert!(
-        elapsed < Duration::from_millis(900),
-        "expected parallel execution under 900ms, took {elapsed:?}"
+        elapsed < Duration::from_millis(1200),
+        "expected parallel execution under 1200ms, took {elapsed:?}"
     );
 
     // Verify each file's header and its test output lines are emitted contiguously without interleaving.
@@ -4069,10 +4072,10 @@ test("serial {index}", () => {{}});
     let dir = project.dir.path().to_str().expect("utf-8 path");
     let glob = format!("{dir}/*.test.js");
 
-    // CLI `--jobs 1` overrides invalid or different `VAELJS_TEST_JOBS`.
+    // CLI `--jobs 1` overrides valid `VAELJS_TEST_JOBS`.
     let serial = run_args_with_env(
         &["test", "--jobs", "1", &glob],
-        &[("VAELJS_TEST_JOBS", "0")],
+        &[("VAELJS_TEST_JOBS", "4")],
     );
     assert_eq!(serial.status.code(), Some(0), "stderr: {}", stderr(&serial));
     let printed = stdout(&serial);
@@ -4080,6 +4083,17 @@ test("serial {index}", () => {{}});
         printed.contains("# 2 selected file(s): 2 test(s): 2 passed, 0 failed, 0 pending, 0 unhandled, 0 unsettled; 0 file(s) failed"),
         "{printed}"
     );
+
+    // Invalid `VAELJS_TEST_JOBS` is rejected even when `--jobs 1` is passed, and raw value is never echoed.
+    let secret = "secret-invalid-jobs-token";
+    let masked = run_args_with_env(
+        &["test", "--jobs", "1", &glob],
+        &[("VAELJS_TEST_JOBS", secret)],
+    );
+    assert_eq!(masked.status.code(), Some(2));
+    assert!(stderr(&masked).contains("VAELJS_TEST_JOBS"));
+    assert!(!stderr(&masked).contains(secret));
+    assert!(!stdout(&masked).contains(secret));
 
     // `VAELJS_TEST_JOBS=2` works when `--jobs` is omitted.
     let cli_short = run_args(&["test", "-j", "2", &glob]);
@@ -4161,17 +4175,15 @@ fn test_command_rejects_invalid_jobs_with_exit_2() {
         ["test", "--jobs", "abc", path].as_slice(),
         ["test", "-j", "-2", path].as_slice(),
         ["test", "--jobs=", path].as_slice(),
+        ["test", "-j", "2", "--jobs", "3", path].as_slice(),
+        ["test", "--jobs=2", "-j", "1", path].as_slice(),
+        ["test", "--internal-test-worker=abc", path].as_slice(),
     ] {
         let output = run_args(invalid_args);
         assert_eq!(output.status.code(), Some(2), "{invalid_args:?}");
-        assert!(
-            stderr(&output).contains("positive integer"),
-            "{invalid_args:?}: {}",
-            stderr(&output)
-        );
     }
 
-    for invalid_env in ["0", "abc", "-1", ""] {
+    for invalid_env in ["0", "abc", "-1", "", "secret-jobs-value"] {
         let output = run_args_with_env(&["test", path], &[("VAELJS_TEST_JOBS", invalid_env)]);
         assert_eq!(output.status.code(), Some(2), "env={invalid_env:?}");
         assert!(
@@ -4179,6 +4191,13 @@ fn test_command_rejects_invalid_jobs_with_exit_2() {
             "env={invalid_env:?}: {}",
             stderr(&output)
         );
+        if !invalid_env.is_empty() {
+            assert!(
+                !stderr(&output).contains(invalid_env),
+                "env={invalid_env:?} leaked into stderr: {}",
+                stderr(&output)
+            );
+        }
     }
 }
 
@@ -4186,6 +4205,16 @@ fn test_command_rejects_invalid_jobs_with_exit_2() {
 #[test]
 fn test_command_parallel_forwards_permissions_filter_and_config_flags() {
     let project = Project::new();
+    project.write(
+        "vael.jsonc",
+        r#"{
+  "name": "@test/parallel-perm",
+  "permissions": {
+    "deny": [{ "domain": "env", "verbs": ["read"], "target": "key:PARALLEL_ENV_KEY" }]
+  }
+}
+"#,
+    );
     for index in 0..2 {
         project.write(
             &format!("perm{index}.test.js"),
@@ -4193,6 +4222,12 @@ fn test_command_parallel_forwards_permissions_filter_and_config_flags() {
 import test from "vael:test";
 import { get } from "vael:os/env";
 test("keep me", () => {
+    if (get("VAELJS_INTERNAL_TEST_WORKER") !== undefined) {
+        throw new Error("internal worker nonce leaked to guest env");
+    }
+    if (get("VAELJS_INTERNAL_TEST_MANIFEST_SHA256") !== undefined) {
+        throw new Error("internal manifest digest leaked to guest env");
+    }
     if (get("PARALLEL_ENV_KEY") !== "secret-ok") {
         throw new Error("missing env value");
     }
@@ -4206,6 +4241,33 @@ test("skip me", () => {
     let dir = project.dir.path().to_str().expect("utf-8 path");
     let glob = format!("{dir}/*.test.js");
 
+    // Without `--no-config`, the manifest deny rule vetoes `--allow-env` in every worker.
+    let vetoed_by_manifest = run_args_with_env(
+        &[
+            "PARALLEL_ENV_KEY=secret-ok",
+            "test",
+            "-j",
+            "2",
+            "--filter=keep",
+            "--allow-env=read@key:PARALLEL_ENV_KEY",
+            "--allow-env=read@key:VAELJS_INTERNAL_TEST_WORKER",
+            "--allow-env=read@key:VAELJS_INTERNAL_TEST_MANIFEST_SHA256",
+            &glob,
+        ],
+        &[],
+    );
+    assert_eq!(
+        vetoed_by_manifest.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr(&vetoed_by_manifest)
+    );
+    assert!(
+        stdout(&vetoed_by_manifest).contains("2 failed"),
+        "{}",
+        stdout(&vetoed_by_manifest)
+    );
+
     // Default-deny permissions must reject env reads in parallel workers too.
     let denied = run_args_with_env(
         &["test", "-j", "2", "--filter", "keep", "--no-config", &glob],
@@ -4214,7 +4276,7 @@ test("skip me", () => {
     assert_eq!(denied.status.code(), Some(1), "stderr: {}", stderr(&denied));
     assert!(stdout(&denied).contains("2 failed"), "{}", stdout(&denied));
 
-    // Explicit `--allow-env` and `--filter` are forwarded to every parallel worker.
+    // Explicit `--allow-env`, `--filter`, and `--no-config` are forwarded to every parallel worker.
     let allowed = run_args_with_env(
         &[
             "PARALLEL_ENV_KEY=secret-ok",
@@ -4224,6 +4286,8 @@ test("skip me", () => {
             "--no-config",
             "--filter=keep",
             "--allow-env=read@key:PARALLEL_ENV_KEY",
+            "--allow-env=read@key:VAELJS_INTERNAL_TEST_WORKER",
+            "--allow-env=read@key:VAELJS_INTERNAL_TEST_MANIFEST_SHA256",
             &glob,
         ],
         &[],
@@ -4238,6 +4302,85 @@ test("skip me", () => {
     assert!(
         printed.contains("# 2 selected file(s): 4 test(s): 2 passed, 0 failed, 0 pending, 2 skipped, 0 unhandled, 0 unsettled; 0 file(s) failed"),
         "{printed}"
+    );
+}
+
+#[test]
+fn test_command_parallel_validates_policy_upfront_and_supports_leading_dash_files() {
+    let project = Project::new();
+    let dash = project.write(
+        "-dash.test.js",
+        "import test from 'vael:test'; test('dash file', () => {});\n",
+    );
+    let normal = project.write(
+        "normal.test.js",
+        "import test from 'vael:test'; test('normal file', () => {});\n",
+    );
+    let missing_policy = project.path("missing-policy.js");
+    let bad_policy = project.write("bad-policy.js", "this is not valid js {{{");
+
+    // Missing `--policy` fails upfront once with exit 2 and no summary footer.
+    let missing_out = run_in(
+        project.dir.path(),
+        &[
+            "test",
+            "-j",
+            "2",
+            &format!("--policy={}", missing_policy.display()),
+            "--",
+            dash.file_name().unwrap().to_str().unwrap(),
+            normal.file_name().unwrap().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(missing_out.status.code(), Some(2));
+    assert!(!stdout(&missing_out).contains("selected file(s)"));
+    assert_eq!(
+        stderr(&missing_out)
+            .matches("cannot read policy file")
+            .count(),
+        1,
+        "{}",
+        stderr(&missing_out)
+    );
+
+    // Syntax error in `--policy` fails upfront once with exit 2 and no summary footer.
+    let bad_out = run_in(
+        project.dir.path(),
+        &[
+            "test",
+            "-j",
+            "2",
+            &format!("--policy={}", bad_policy.display()),
+            "--",
+            dash.file_name().unwrap().to_str().unwrap(),
+            normal.file_name().unwrap().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert!(!stdout(&bad_out).contains("selected file(s)"));
+
+    // `--` forwards leading-dash filenames cleanly to parallel workers.
+    let dash_out = run_in(
+        project.dir.path(),
+        &[
+            "test",
+            "-j",
+            "2",
+            "--",
+            dash.file_name().unwrap().to_str().unwrap(),
+            normal.file_name().unwrap().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        dash_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&dash_out)
+    );
+    assert!(
+        stdout(&dash_out).contains("# 2 selected file(s): 2 test(s): 2 passed, 0 failed, 0 pending, 0 unhandled, 0 unsettled; 0 file(s) failed"),
+        "{}",
+        stdout(&dash_out)
     );
 }
 

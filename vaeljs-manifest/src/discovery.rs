@@ -67,6 +67,15 @@ pub fn discover_manifest_with_options(
     stop_dir: Option<&Path>,
     skip_permissions: bool,
 ) -> Result<Option<DiscoveredManifest>, Error> {
+    discover_manifest_with_digest(start, stop_dir, skip_permissions)
+        .map(|found| found.map(|(manifest, _)| manifest))
+}
+
+pub(crate) fn discover_manifest_with_digest(
+    start: impl AsRef<Path>,
+    stop_dir: Option<&Path>,
+    skip_permissions: bool,
+) -> Result<Option<(DiscoveredManifest, [u8; 32])>, Error> {
     let start_dir = canonical_directory(start.as_ref())?;
     let canonical_stop = stop_dir.map(canonical_directory).transpose()?;
 
@@ -91,14 +100,17 @@ pub fn discover_manifest_with_options(
         }
 
         if let Some(candidate) = manifest_in_dir(&dir)? {
-            let manifest = Manifest::from_path_with_options(&candidate, skip_permissions)?;
+            let (manifest, digest) = Manifest::from_path_with_digest(&candidate, skip_permissions)?;
             let path = std::fs::canonicalize(&candidate).map_err(|source| Error::Io { source })?;
             let manifest_dir = path.parent().map(Path::to_path_buf).unwrap_or(dir);
-            return Ok(Some(DiscoveredManifest {
-                path,
-                dir: manifest_dir,
-                manifest,
-            }));
+            return Ok(Some((
+                DiscoveredManifest {
+                    path,
+                    dir: manifest_dir,
+                    manifest,
+                },
+                digest,
+            )));
         }
 
         if canonical_stop.as_ref() == Some(&dir) {

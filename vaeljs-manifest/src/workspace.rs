@@ -59,7 +59,9 @@ pub struct Workspace {
     root_manifest_path: PathBuf,
     root_dir: PathBuf,
     root_manifest: Manifest,
+    root_sha256: [u8; 32],
     members: BTreeMap<PackageName, WorkspaceMember>,
+    member_sha256s: BTreeMap<PackageName, [u8; 32]>,
     member_order: Vec<PackageName>,
 }
 
@@ -88,22 +90,22 @@ impl Workspace {
     /// - duplicate `@scope/name` package names across the root and members
     ///   ([`Error::DuplicateWorkspacePackage`]).
     pub fn load(root_manifest_path: impl AsRef<Path>) -> Result<Self, Error> {
-        let root_manifest = Manifest::from_path(root_manifest_path.as_ref())?;
+        let (root_manifest, root_sha256) =
+            Manifest::from_path_with_digest(root_manifest_path.as_ref(), false)?;
         let canonical_root_manifest = std::fs::canonicalize(root_manifest_path.as_ref())
             .map_err(|source| Error::Io { source })?;
-        Self::from_canonical_manifest(canonical_root_manifest, root_manifest)
+        Self::from_canonical_manifest_with_digest(
+            canonical_root_manifest,
+            root_manifest,
+            root_sha256,
+            false,
+        )
     }
 
-    pub(crate) fn from_canonical_manifest(
+    pub(crate) fn from_canonical_manifest_with_digest(
         canonical_root_manifest: PathBuf,
         root_manifest: Manifest,
-    ) -> Result<Self, Error> {
-        Self::from_canonical_manifest_with_options(canonical_root_manifest, root_manifest, false)
-    }
-
-    pub(crate) fn from_canonical_manifest_with_options(
-        canonical_root_manifest: PathBuf,
-        root_manifest: Manifest,
+        root_sha256: [u8; 32],
         skip_permissions: bool,
     ) -> Result<Self, Error> {
         let root_dir = canonical_root_manifest
@@ -122,6 +124,7 @@ impl Workspace {
         seen_names.insert(root_manifest.name.clone());
 
         let mut members = BTreeMap::new();
+        let mut member_sha256s = BTreeMap::new();
         let mut member_order = Vec::with_capacity(member_dirs.len());
 
         for member_dir in member_dirs {
@@ -130,7 +133,8 @@ impl Workspace {
             };
 
             let canonical_manifest = canonicalize_contained(&manifest_path, &root_dir)?;
-            let manifest = Manifest::from_path_with_options(&canonical_manifest, skip_permissions)?;
+            let (manifest, digest) =
+                Manifest::from_path_with_digest(&canonical_manifest, skip_permissions)?;
 
             if !manifest.workspaces.is_empty() {
                 return Err(Error::NestedWorkspace);
@@ -141,6 +145,7 @@ impl Workspace {
 
             let name = manifest.name.clone();
             member_order.push(name.clone());
+            member_sha256s.insert(name.clone(), digest);
             members.insert(
                 name,
                 WorkspaceMember {
@@ -155,9 +160,26 @@ impl Workspace {
             root_manifest_path: canonical_root_manifest,
             root_dir,
             root_manifest,
+            root_sha256,
             members,
+            member_sha256s,
             member_order,
         })
+    }
+
+    pub(crate) fn entry_manifest_sha256(&self, member: Option<&WorkspaceMember>) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(self.root_sha256);
+        if let Some(member) = member
+            && let Some(member_digest) = self.member_sha256s.get(member.name())
+        {
+            hasher.update([1u8]);
+            hasher.update(member_digest);
+        } else {
+            hasher.update([0u8]);
+        }
+        hasher.finalize().into()
     }
 
     /// Returns the canonical path to the workspace root manifest.
