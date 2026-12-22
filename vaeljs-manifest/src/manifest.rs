@@ -375,6 +375,14 @@ impl Manifest {
         path: impl AsRef<Path>,
         skip_permissions: bool,
     ) -> Result<Self, Error> {
+        Self::from_path_with_digest(path, skip_permissions).map(|(manifest, _)| manifest)
+    }
+
+    pub(crate) fn from_path_with_digest(
+        path: impl AsRef<Path>,
+        skip_permissions: bool,
+    ) -> Result<(Self, [u8; 32]), Error> {
+        use sha2::Digest as _;
         let file = open_regular_nofollow(path.as_ref()).map_err(|source| Error::Io { source })?;
         let mut bytes = Vec::new();
         let mut limited = file.take(MAX_MANIFEST_BYTES as u64 + 1);
@@ -386,13 +394,14 @@ impl Manifest {
                 limit: MAX_MANIFEST_BYTES,
             });
         }
+        let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         let text = String::from_utf8(bytes).map_err(|_| Error::Io {
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "the manifest is not valid UTF-8",
             ),
         })?;
-        Self::parse_with_options(&text, skip_permissions)
+        Ok((Self::parse_with_options(&text, skip_permissions)?, digest))
     }
 }
 

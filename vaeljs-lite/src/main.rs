@@ -1,8 +1,9 @@
 //! Command-line entry point for VaelJS Lite on QuickJS.
 
-// CLI startup applies inline environment assignments through the unsafe
-// process-env boundary; `apply_inline_env` carries the localized allow and
-// documents the single-threaded startup invariant. Every other item stays
+// CLI startup applies inline environment assignments and strips internal test
+// worker variables through localized unsafe process-env boundaries;
+// `apply_inline_env` and `take_internal_worker_env` carry the localized allows
+// and document the single-threaded startup invariant. Every other item stays
 // unsafe-free.
 #![deny(unsafe_code)]
 
@@ -36,6 +37,12 @@ const EXIT_STARTUP_FAILURE: u8 = 2;
 /// Persistent remote-loading setting for both run and test commands.
 const ALLOW_REMOTE_ENV: &str = "VAELJS_ALLOW_REMOTE";
 const NODE_GLOBALS_ENV: &str = "VAELJS_NODE_GLOBALS";
+const TEST_JOBS_ENV: &str = "VAELJS_TEST_JOBS";
+const INTERNAL_TEST_WORKER_ENV: &str = "VAELJS_INTERNAL_TEST_WORKER";
+const INTERNAL_TEST_MANIFEST_SHA256_ENV: &str = "VAELJS_INTERNAL_TEST_MANIFEST_SHA256";
+const MAX_TEST_JOBS: usize = 64;
+const MAX_WORKER_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const WORKER_STDERR_TAIL_RESERVE: usize = 8 * 1024;
 
 /// Derives the CLI program name from `argv[0]`, falling back to `default`.
 fn program_name_from_arg0(arg0: Option<&OsStr>, default: &str) -> String {
@@ -131,6 +138,7 @@ fn main() -> ExitCode {
         Command::Test {
             patterns,
             filter,
+            jobs,
             allow_remote,
             config,
             npm,
@@ -145,20 +153,36 @@ fn main() -> ExitCode {
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
-            let allow_remote = match resolve_allow_remote(allow_remote) {
+            let worker_env = match take_internal_worker_env() {
+                Ok(worker_env) => worker_env,
+                Err(message) => return startup_failure(&prog_name, &message),
+            };
+            let allow_remote_enabled = match resolve_allow_remote(allow_remote) {
                 Ok(allow_remote) => allow_remote,
+                Err(message) => return startup_failure(&prog_name, &message),
+            };
+            let jobs = match resolve_test_jobs(jobs) {
+                Ok(jobs) => jobs,
                 Err(message) => return startup_failure(&prog_name, &message),
             };
             match CompatInputs::snapshot(node_globals, node_compat, npm) {
                 Ok(compat) => run_tests(
                     &prog_name,
                     &patterns,
-                    filter.as_deref(),
-                    allow_remote,
-                    &config,
-                    npm,
-                    compat,
-                    permissions,
+                    TestRunOptions {
+                        filter: filter.as_deref(),
+                        jobs,
+                        worker_env,
+                        ca_mode: startup.ca_mode,
+                        allow_remote_choice: allow_remote,
+                        allow_remote: allow_remote_enabled,
+                        config: &config,
+                        npm,
+                        compat,
+                        node_compat,
+                        node_globals,
+                        permissions: &permissions,
+                    },
                 ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
@@ -411,6 +435,8 @@ enum Command {
         patterns: Vec<String>,
         /// Optional substring filter applied to each test name.
         filter: Option<String>,
+        /// Maximum number of test files to execute in parallel (`None` = auto).
+        jobs: Option<usize>,
         allow_remote: AllowRemote,
         config: ConfigChoice,
         npm: NpmFlags,
@@ -1084,6 +1110,149 @@ fn resolve_allow_remote(choice: AllowRemote) -> Result<bool, String> {
         );
     }
     Ok(enabled)
+}
+
+/// Parses a positive integer job count (>= 1).
+fn parse_positive_jobs(value: &str) -> Result<usize, ()> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let parsed = value.parse::<usize>().map_err(|_| ())?;
+    if parsed == 0 {
+        return Err(());
+    }
+    Ok(parsed)
+}
+
+/// Parses `-j`/`--jobs` CLI values, rejecting zero or non-integers.
+fn parse_test_jobs_flag(flag: &str, value: &str) -> Result<usize, String> {
+    parse_positive_jobs(value).map_err(|()| {
+        format!("invalid `{flag}` value `{value}`: expected a positive integer (>= 1)")
+    })
+}
+
+fn test_jobs_env_error() -> String {
+    format!("invalid {TEST_JOBS_ENV}: expected a positive integer (>= 1)")
+}
+
+/// Resolves the requested parallel test-job count from CLI flag or `VAELJS_TEST_JOBS`.
+///
+/// `VAELJS_TEST_JOBS` is validated unconditionally so a malformed persisted
+/// setting cannot hide behind a CLI flag, and its raw value is never echoed.
+fn resolve_test_jobs(cli_jobs: Option<usize>) -> Result<Option<usize>, String> {
+    let configured = match std::env::var_os(TEST_JOBS_ENV) {
+        Some(raw) => {
+            let text = raw.to_str().ok_or_else(test_jobs_env_error)?;
+            Some(parse_positive_jobs(text).map_err(|()| test_jobs_env_error())?)
+        }
+        None => None,
+    };
+    Ok(cli_jobs.or(configured))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InternalWorkerEnv {
+    nonce: Option<String>,
+    expected_manifest_sha256: Option<Option<[u8; 32]>>,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (chunks, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        let hi = match chunk[0] {
+            b'0'..=b'9' => chunk[0] - b'0',
+            b'a'..=b'f' => chunk[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match chunk[1] {
+            b'0'..=b'9' => chunk[1] - b'0',
+            b'a'..=b'f' => chunk[1] - b'a' + 10,
+            _ => return None,
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn validate_worker_nonce(text: &str) -> Option<&str> {
+    if text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// Reads and immediately removes internal parallel-test-worker environment
+/// variables during single-threaded CLI startup before any Tokio runtime,
+/// worker thread, or JS runtime exists.
+#[allow(unsafe_code)]
+fn take_internal_worker_env() -> Result<InternalWorkerEnv, String> {
+    let raw_nonce = std::env::var_os(INTERNAL_TEST_WORKER_ENV);
+    let raw_digest = std::env::var_os(INTERNAL_TEST_MANIFEST_SHA256_ENV);
+    // SAFETY: runs on the main thread during CLI startup before any
+    // worker thread, Tokio runtime, or JS isolate is created, so no other
+    // thread reads or mutates the process environment concurrently.
+    unsafe {
+        if raw_nonce.is_some() {
+            std::env::remove_var(INTERNAL_TEST_WORKER_ENV);
+        }
+        if raw_digest.is_some() {
+            std::env::remove_var(INTERNAL_TEST_MANIFEST_SHA256_ENV);
+        }
+    }
+    let nonce =
+        match raw_nonce {
+            Some(raw) => {
+                let text = raw.to_str().and_then(validate_worker_nonce).ok_or_else(|| {
+                format!(
+                    "invalid {INTERNAL_TEST_WORKER_ENV}: expected 32 lowercase hex characters"
+                )
+            })?;
+                Some(text.to_owned())
+            }
+            None => None,
+        };
+    let expected_manifest_sha256 = match raw_digest {
+        Some(raw) => {
+            let text = raw.to_str().ok_or_else(|| {
+                format!(
+                    "invalid {INTERNAL_TEST_MANIFEST_SHA256_ENV}: expected `none` or 64 lowercase hex characters"
+                )
+            })?;
+            if text == "none" {
+                Some(None)
+            } else {
+                let digest = decode_hex_32(text).ok_or_else(|| {
+                    format!(
+                        "invalid {INTERNAL_TEST_MANIFEST_SHA256_ENV}: expected `none` or 64 lowercase hex characters"
+                    )
+                })?;
+                Some(Some(digest))
+            }
+        }
+        None => None,
+    };
+    Ok(InternalWorkerEnv {
+        nonce,
+        expected_manifest_sha256,
+    })
 }
 
 /// The Node.js global-installer choice made on the command line.
@@ -2385,6 +2554,7 @@ fn parse_test_args(
     }
     let mut patterns = Vec::new();
     let mut filter: Option<String> = None;
+    let mut jobs: Option<usize> = None;
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -2557,6 +2727,29 @@ fn parse_test_args(
             index += 1;
             continue;
         }
+        if !after_double_dash
+            && (value == "-j" || value == "--jobs" || value.starts_with("--jobs="))
+        {
+            if jobs.is_some() {
+                return Err("`-j`/`--jobs` may only be given once".to_string());
+            }
+            let (flag, raw) = if let Some(rest) = value.strip_prefix("--jobs=") {
+                ("--jobs", rest)
+            } else {
+                let flag = if value == "-j" { "-j" } else { "--jobs" };
+                let Some(next) = args.get(index + 1) else {
+                    return Err(format!("`{flag}` requires a positive integer"));
+                };
+                let Some(next) = next.to_str() else {
+                    return Err(format!("`{flag}` value must be valid UTF-8"));
+                };
+                index += 1;
+                (flag, next)
+            };
+            jobs = Some(parse_test_jobs_flag(flag, raw)?);
+            index += 1;
+            continue;
+        }
         if !after_double_dash && value.starts_with('-') {
             return Err(format!("unknown option `{value}`"));
         }
@@ -2570,6 +2763,7 @@ fn parse_test_args(
     Ok(Command::Test {
         patterns,
         filter,
+        jobs,
         allow_remote,
         config,
         npm,
@@ -2971,6 +3165,8 @@ fn run(
     }
 }
 
+const WORKER_SUMMARY_PREFIX: &str = "\n__VAELJS_TEST_WORKER_";
+
 /// Cumulative counters printed after every selected test file has run.
 #[derive(Default)]
 struct TestTotals {
@@ -2981,6 +3177,7 @@ struct TestTotals {
     pending: u32,
     skipped: u32,
     unhandled: u32,
+    unhandled_overflow: u32,
     unsettled: u32,
 }
 
@@ -2993,29 +3190,361 @@ impl TestTotals {
         self.pending += report.pending;
         self.skipped += report.skipped;
         self.unhandled += report.unhandled;
+        self.unhandled_overflow += report.unhandled_overflow;
         self.unsettled += report.unsettled;
     }
 
+    fn add_worker(&mut self, summary: &WorkerSummary) {
+        self.files = self.files.saturating_add(summary.files);
+        self.total = self.total.saturating_add(summary.total);
+        self.passed = self.passed.saturating_add(summary.passed);
+        self.failed = self.failed.saturating_add(summary.failed);
+        self.pending = self.pending.saturating_add(summary.pending);
+        self.skipped = self.skipped.saturating_add(summary.skipped);
+        self.unhandled = self.unhandled.saturating_add(summary.unhandled);
+        self.unhandled_overflow = self
+            .unhandled_overflow
+            .saturating_add(summary.unhandled_overflow);
+        self.unsettled = self.unsettled.saturating_add(summary.unsettled);
+    }
+
     fn all_passed(&self) -> bool {
-        self.failed == 0 && self.pending == 0 && self.unhandled == 0 && self.unsettled == 0
+        self.failed == 0
+            && self.pending == 0
+            && self.unhandled == 0
+            && self.unhandled_overflow == 0
+            && self.unsettled == 0
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSummary {
+    files: usize,
+    total: u32,
+    passed: u32,
+    failed: u32,
+    pending: u32,
+    skipped: u32,
+    unhandled: u32,
+    unhandled_overflow: u32,
+    unsettled: u32,
+    failed_files: usize,
+}
+
+impl WorkerSummary {
+    fn all_passed(&self) -> bool {
+        self.failed == 0
+            && self.pending == 0
+            && self.unhandled == 0
+            && self.unhandled_overflow == 0
+            && self.unsettled == 0
+    }
+}
+
+struct TestRunOptions<'a> {
+    filter: Option<&'a str>,
+    jobs: Option<usize>,
+    worker_env: InternalWorkerEnv,
+    ca_mode: Option<vaeljs_std::tls_roots::CaStoreMode>,
+    allow_remote_choice: AllowRemote,
+    allow_remote: bool,
+    config: &'a ConfigChoice,
+    npm: NpmFlags,
+    compat: CompatInputs,
+    node_compat: bool,
+    node_globals: NodeGlobals,
+    permissions: &'a CliPermissions,
+}
+
+fn build_test_worker_base_args(options: &TestRunOptions<'_>) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if let Some(mode) = options.ca_mode {
+        use vaeljs_std::tls_roots::CaStoreMode;
+        args.push(OsString::from(match mode {
+            CaStoreMode::Bundled => "--use-bundled-ca",
+            CaStoreMode::System => "--use-system-ca",
+            CaStoreMode::OpenSsl => "--use-openssl-ca",
+        }));
+    }
+    args.push(OsString::from("test"));
+    args.push(OsString::from("--jobs=1"));
+    if let Some(selected) = options.filter {
+        args.push(OsString::from("--filter"));
+        args.push(OsString::from(selected));
+    }
+    match options.allow_remote_choice {
+        AllowRemote::Unspecified => {}
+        AllowRemote::Enabled => args.push(OsString::from("--allow-remote")),
+        AllowRemote::Disabled => args.push(OsString::from("--no-allow-remote")),
+    }
+    match options.config {
+        ConfigChoice::Auto => {}
+        ConfigChoice::Disabled => args.push(OsString::from("--no-config")),
+        ConfigChoice::Explicit(path) => {
+            args.push(OsString::from("--config"));
+            args.push(path.as_os_str().to_os_string());
+        }
+    }
+    if !options.npm.enabled {
+        args.push(OsString::from("--no-npm"));
+    }
+    if !options.npm.npm_cjs {
+        args.push(OsString::from("--no-npm-cjs"));
+    }
+    if options.npm.frozen_lockfile {
+        args.push(OsString::from("--frozen-lockfile"));
+    }
+    if !options.npm.auto_install_peers {
+        args.push(OsString::from("--no-peer"));
+    }
+    if options.npm.offline {
+        args.push(OsString::from("--offline"));
+    }
+    if !options.node_compat {
+        args.push(OsString::from("--no-node-compat"));
+    }
+    match options.node_globals {
+        NodeGlobals::Unspecified => {}
+        NodeGlobals::Enabled => args.push(OsString::from("--node-globals")),
+        NodeGlobals::Disabled => args.push(OsString::from("--no-node-globals")),
+    }
+    if options.permissions.only_explicit {
+        args.push(OsString::from("--only-explicit"));
+    }
+    for flag in &options.permissions.flags {
+        args.push(OsString::from(flag));
+    }
+    if let Some(policy) = &options.permissions.policy {
+        args.push(OsString::from(format!("--policy={policy}")));
+    }
+    args
+}
+
+fn make_worker_nonce() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("failed to generate worker nonce: {error}"))?;
+    Ok(encode_hex(&bytes))
+}
+
+fn extract_worker_summary(stderr: &mut Vec<u8>, nonce: &str) -> Option<WorkerSummary> {
+    let marker = format!("{WORKER_SUMMARY_PREFIX}{nonce}__ ");
+    let marker_bytes = marker.as_bytes();
+    let pos = stderr
+        .windows(marker_bytes.len())
+        .rposition(|window| window == marker_bytes)?;
+    let json_start = pos + marker_bytes.len();
+    let rest = &stderr[json_start..];
+    let line_end_rel = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let after_line = &rest[line_end_rel..];
+    if !(after_line.is_empty() || after_line == b"\n") {
+        return None;
+    }
+    let json_bytes = rest[..line_end_rel]
+        .strip_suffix(b"\r")
+        .unwrap_or(&rest[..line_end_rel]);
+    let summary = serde_json::from_slice::<WorkerSummary>(json_bytes).ok()?;
+    stderr.truncate(pos);
+    Some(summary)
+}
+
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return format!("signal {signal}");
+        }
+    }
+    "unknown termination status".to_string()
+}
+
+fn read_bounded_stdout(mut reader: impl std::io::Read) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < MAX_WORKER_STREAM_BYTES {
+                    let take = n.min(MAX_WORKER_STREAM_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        buf.extend_from_slice(b"\n... [stdout truncated at 16 MiB]\n");
+    }
+    buf
+}
+
+fn read_bounded_stderr(mut reader: impl std::io::Read) -> (Vec<u8>, Option<Vec<u8>>) {
+    let head_cap = MAX_WORKER_STREAM_BYTES - WORKER_STDERR_TAIL_RESERVE;
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut slice = &chunk[..n];
+                if !truncated && head.len() < head_cap {
+                    let take = slice.len().min(head_cap - head.len());
+                    head.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                }
+                if !slice.is_empty() {
+                    tail.extend_from_slice(slice);
+                    if tail.len() > WORKER_STDERR_TAIL_RESERVE {
+                        truncated = true;
+                        let excess = tail.len() - WORKER_STDERR_TAIL_RESERVE;
+                        tail.drain(..excess);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !truncated {
+        head.extend_from_slice(&tail);
+        (head, None)
+    } else {
+        (head, Some(tail))
+    }
+}
+
+struct WorkerOutcome {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    summary: Option<WorkerSummary>,
+    exit_code: Option<i32>,
+    success: bool,
+    diagnostic: Option<String>,
+}
+
+fn run_test_worker(
+    exe: &Path,
+    base_args: &[OsString],
+    file: &Path,
+    manifest_sha256: Option<[u8; 32]>,
+) -> WorkerOutcome {
+    let nonce = match make_worker_nonce() {
+        Ok(nonce) => nonce,
+        Err(error) => {
+            return WorkerOutcome {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                summary: None,
+                exit_code: None,
+                success: false,
+                diagnostic: Some(error),
+            };
+        }
+    };
+    let manifest_env = manifest_sha256.map_or_else(|| "none".to_string(), |d| encode_hex(&d));
+    let file_arg = strip_windows_verbatim_prefix(file);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(base_args)
+        .arg("--")
+        .arg(&file_arg)
+        .env(INTERNAL_TEST_WORKER_ENV, &nonce)
+        .env(INTERNAL_TEST_MANIFEST_SHA256_ENV, &manifest_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return WorkerOutcome {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                summary: None,
+                exit_code: None,
+                success: false,
+                diagnostic: Some(format!("failed to run test worker: {error}")),
+            };
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout, (mut stderr, stderr_tail)) = std::thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(move || stdout_pipe.map_or_else(Vec::new, read_bounded_stdout));
+        let stderr_res = stderr_pipe.map_or_else(|| (Vec::new(), None), read_bounded_stderr);
+        let stdout_res = stdout_handle.join().unwrap_or_default();
+        (stdout_res, stderr_res)
+    });
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            return WorkerOutcome {
+                stdout,
+                stderr,
+                summary: None,
+                exit_code: None,
+                success: false,
+                diagnostic: Some(format!("failed to wait for test worker: {error}")),
+            };
+        }
+    };
+    let mut summary = match stderr_tail {
+        Some(mut tail) => {
+            let parsed = extract_worker_summary(&mut tail, &nonce);
+            stderr.extend_from_slice(b"\n... [stderr truncated at 16 MiB] ...\n");
+            if !tail.is_empty() {
+                stderr.extend_from_slice(&tail);
+            }
+            parsed
+        }
+        None => extract_worker_summary(&mut stderr, &nonce),
+    };
+    if !status.success() {
+        summary = None;
+    }
+    let diagnostic = if summary.is_none() {
+        Some(if status.success() {
+            "test worker exited with exit code 0 without reporting a test summary".to_string()
+        } else {
+            format!("test worker terminated with {}", format_exit_status(status))
+        })
+    } else if !status.success() {
+        Some(format!(
+            "test worker terminated with {}",
+            format_exit_status(status)
+        ))
+    } else {
+        None
+    };
+    WorkerOutcome {
+        stdout,
+        stderr,
+        summary,
+        exit_code: status.code(),
+        success: status.success(),
+        diagnostic,
     }
 }
 
 /// Expands the arguments, then runs each file in a fresh QuickJS runtime.
-#[allow(clippy::too_many_arguments)]
-fn run_tests(
-    prog_name: &str,
-    patterns: &[String],
-    filter: Option<&str>,
-    allow_remote: bool,
-    config: &ConfigChoice,
-    npm: NpmFlags,
-    compat: CompatInputs,
-    permissions: CliPermissions,
-) -> ExitCode {
+fn run_tests(prog_name: &str, patterns: &[String], options: TestRunOptions<'_>) -> ExitCode {
     let skip_manifest_permissions =
-        permissions.only_explicit || matches!(config, ConfigChoice::Disabled);
-    let loaded = match load_config(config, skip_manifest_permissions) {
+        options.permissions.only_explicit || matches!(options.config, ConfigChoice::Disabled);
+    let loaded = match load_config(options.config, skip_manifest_permissions) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("{prog_name}: {message}");
@@ -3041,8 +3570,9 @@ fn run_tests(
         .and_then(|entry| {
             Ok((
                 entry.resolver,
-                compat.resolve(entry.compat)?,
+                options.compat.resolve(entry.compat)?,
                 entry.permissions,
+                entry.manifest_sha256,
             ))
         });
         match resolved {
@@ -3051,12 +3581,70 @@ fn run_tests(
         }
     }
 
+    if let Some(expected_digest) = options.worker_env.expected_manifest_sha256 {
+        for (file, (_, _, _, actual_digest)) in files.iter().zip(&settings) {
+            if *actual_digest != expected_digest {
+                return startup_failure(
+                    prog_name,
+                    &format!(
+                        "manifest configuration for `{}` changed during parallel test execution",
+                        file.display()
+                    ),
+                );
+            }
+        }
+    }
+
+    let effective_jobs = if options.worker_env.nonce.is_some() || files.len() <= 1 {
+        1
+    } else {
+        match options.jobs {
+            Some(jobs) => jobs.min(MAX_TEST_JOBS).min(files.len()),
+            None => std::thread::available_parallelism()
+                .map(|parallelism| parallelism.get())
+                .unwrap_or(1)
+                .min(MAX_TEST_JOBS)
+                .min(files.len()),
+        }
+    };
+
+    if effective_jobs > 1 {
+        let (permissions_engine, policy_source) = match resolve_cli_permissions(
+            options.permissions,
+            settings[0].2.clone(),
+            false,
+            Some(files[0].as_path()),
+        ) {
+            Ok(resolved) => resolved,
+            Err(message) => return startup_failure(prog_name, &message),
+        };
+        if let Some(source) = policy_source
+            && let Err(error) = Runtime::with_options(
+                RuntimeOptions::new()
+                    .with_permissions_arc(permissions_engine)
+                    .with_permission_policy_source(source),
+            )
+        {
+            eprintln!("{prog_name}: {error}");
+            return ExitCode::from(EXIT_STARTUP_FAILURE);
+        }
+        let manifest_digests: Vec<Option<[u8; 32]>> =
+            settings.iter().map(|entry| entry.3).collect();
+        return run_tests_parallel(
+            prog_name,
+            &files,
+            &manifest_digests,
+            effective_jobs,
+            &options,
+        );
+    }
+
     let mut totals = TestTotals::default();
     let mut failed_files = 0usize;
-    for (file, (resolver, effective, manifest_permissions)) in files.iter().zip(settings) {
+    for (file, (resolver, effective, manifest_permissions, _)) in files.iter().zip(settings) {
         println!("test {}:", file.display());
         let (permissions_engine, policy_source) = match resolve_cli_permissions(
-            &permissions,
+            options.permissions,
             manifest_permissions,
             false,
             Some(file.as_path()),
@@ -3064,7 +3652,7 @@ fn run_tests(
             Ok(resolved) => resolved,
             Err(message) => return startup_failure(prog_name, &message),
         };
-        let mut runtime_options = match filter {
+        let mut runtime_options = match options.filter {
             Some(selected) => RuntimeOptions::new()
                 .with_test_filter(selected.to_owned())
                 .with_permissions_arc(permissions_engine),
@@ -3074,11 +3662,11 @@ fn run_tests(
             runtime_options = runtime_options.with_permission_policy_source(source);
         }
         let mut runtime = match create_runtime(
-            allow_remote,
+            options.allow_remote,
             resolver,
-            npm,
+            options.npm,
             effective,
-            !matches!(config, ConfigChoice::Disabled),
+            !matches!(options.config, ConfigChoice::Disabled),
             runtime_options,
         ) {
             Ok(runtime) => runtime,
@@ -3130,7 +3718,148 @@ fn run_tests(
         }
     }
 
-    if totals.files != files.len() {
+    if let Some(nonce) = options.worker_env.nonce {
+        use std::io::Write as _;
+        let summary = WorkerSummary {
+            files: totals.files,
+            total: totals.total,
+            passed: totals.passed,
+            failed: totals.failed,
+            pending: totals.pending,
+            skipped: totals.skipped,
+            unhandled: totals.unhandled,
+            unhandled_overflow: totals.unhandled_overflow,
+            unsettled: totals.unsettled,
+            failed_files,
+        };
+        let encoded = match serde_json::to_string(&summary) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                eprintln!("{prog_name}: failed to encode worker summary: {error}");
+                return ExitCode::from(EXIT_RUNTIME_FAILURE);
+            }
+        };
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{WORKER_SUMMARY_PREFIX}{nonce}__ {encoded}");
+        let _ = stderr.flush();
+        ExitCode::SUCCESS
+    } else {
+        print_test_summary(files.len(), &totals, failed_files);
+        if failed_files > 0 || !totals.all_passed() {
+            ExitCode::from(EXIT_RUNTIME_FAILURE)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_tests_parallel(
+    prog_name: &str,
+    files: &[PathBuf],
+    manifest_digests: &[Option<[u8; 32]>],
+    effective_jobs: usize,
+    options: &TestRunOptions<'_>,
+) -> ExitCode {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let current_exe = match std::env::current_exe() {
+        Ok(path) => strip_windows_verbatim_prefix(&path),
+        Err(error) => {
+            return startup_failure(
+                prog_name,
+                &format!("cannot locate current executable: {error}"),
+            );
+        }
+    };
+    let base_args = build_test_worker_base_args(options);
+    let next_index = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::sync_channel::<(usize, WorkerOutcome)>(effective_jobs);
+
+    let mut totals = TestTotals::default();
+    let mut failed_files = 0usize;
+    let mut saw_startup_failure = false;
+
+    std::thread::scope(|scope| {
+        for _ in 0..effective_jobs {
+            let tx = tx.clone();
+            let exe = &current_exe;
+            let base_args = &base_args;
+            let next_index = &next_index;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                    if idx >= files.len() {
+                        break;
+                    }
+                    let outcome =
+                        run_test_worker(exe, base_args, &files[idx], manifest_digests[idx]);
+                    if tx.send((idx, outcome)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        for (idx, outcome) in rx {
+            {
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(&outcome.stdout);
+                let _ = stdout.flush();
+            }
+            {
+                let mut stderr = std::io::stderr().lock();
+                let _ = stderr.write_all(&outcome.stderr);
+                if outcome.summary.is_none()
+                    && let Some(diagnostic) = &outcome.diagnostic
+                {
+                    let _ = writeln!(
+                        stderr,
+                        "{prog_name}: {}: {diagnostic}",
+                        files[idx].display()
+                    );
+                }
+                let _ = stderr.flush();
+            }
+            if let Some(summary) = outcome.summary {
+                totals.add_worker(&summary);
+                failed_files = failed_files.saturating_add(summary.failed_files);
+                if !outcome.success && summary.failed_files == 0 && summary.all_passed() {
+                    if let Some(diagnostic) = &outcome.diagnostic {
+                        let mut stderr = std::io::stderr().lock();
+                        let _ = writeln!(
+                            stderr,
+                            "{prog_name}: {}: {diagnostic}",
+                            files[idx].display()
+                        );
+                        let _ = stderr.flush();
+                    }
+                    failed_files = failed_files.saturating_add(1);
+                }
+            } else {
+                if outcome.exit_code == Some(i32::from(EXIT_STARTUP_FAILURE)) {
+                    saw_startup_failure = true;
+                }
+                failed_files = failed_files.saturating_add(1);
+            }
+        }
+    });
+
+    if saw_startup_failure {
+        return ExitCode::from(EXIT_STARTUP_FAILURE);
+    }
+    print_test_summary(files.len(), &totals, failed_files);
+    if failed_files > 0 || !totals.all_passed() {
+        ExitCode::from(EXIT_RUNTIME_FAILURE)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_test_summary(selected_files: usize, totals: &TestTotals, failed_files: usize) {
+    if totals.files != selected_files {
         println!("# {} file(s) executed", totals.files);
     }
     let skipped = if totals.skipped == 0 {
@@ -3138,9 +3867,14 @@ fn run_tests(
     } else {
         format!(", {} skipped", totals.skipped)
     };
+    let unhandled_overflow = if totals.unhandled_overflow == 0 {
+        String::new()
+    } else {
+        format!(" ({} overflow)", totals.unhandled_overflow)
+    };
     println!(
-        "# {} selected file(s): {} test(s): {} passed, {} failed, {} pending{skipped}, {} unhandled, {} unsettled; {} file(s) failed",
-        files.len(),
+        "# {} selected file(s): {} test(s): {} passed, {} failed, {} pending{skipped}, {} unhandled{unhandled_overflow}, {} unsettled; {} file(s) failed",
+        selected_files,
         totals.total,
         totals.passed,
         totals.failed,
@@ -3149,11 +3883,6 @@ fn run_tests(
         totals.unsettled,
         failed_files
     );
-    if failed_files > 0 || !totals.all_passed() {
-        ExitCode::from(EXIT_RUNTIME_FAILURE)
-    } else {
-        ExitCode::SUCCESS
-    }
 }
 
 /// Maps an error to the exit code the V8 `vaeljs` command uses.
@@ -3297,7 +4026,7 @@ Usage:
   {prog_name} [KEY=VALUE...] <subcommand> [options]
 
 Subcommands:
-{add_install_lines}  test <file-or-glob>... — run test files
+{add_install_lines}  test [-j, --jobs <N>] <file-or-glob>... — run test files (default: auto CPU count, completion order; --jobs 1 for serial, env: VAELJS_TEST_JOBS)
   types [--profile <lite|v8>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run project tasks
   repl [options] — interactive shell (also with no arguments on a terminal)
@@ -3356,6 +4085,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["a.test.js".to_string(), "b/*.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -3375,6 +4105,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["-weird.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -3420,6 +4151,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Disabled,
@@ -3449,6 +4181,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -3491,6 +4224,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Enabled,
                 config: ConfigChoice::Auto,
@@ -3566,6 +4300,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -3830,6 +4565,7 @@ mod tests {
             Ok(Command::Test {
                 permissions: CliPermissions::default(),
                 filter: None,
+                jobs: None,
                 patterns: vec!["./a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
@@ -4050,6 +4786,7 @@ mod tests {
             "https://vaeljs.com/cli/commands/",
             "--allow-all/--deny-all",
             "vjs-lite ./app.vts",
+            "-j, --jobs <N>",
             "tasks [name] [args...]",
         ] {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
@@ -4079,6 +4816,191 @@ mod tests {
         let renamed = super::help("my-vjs");
         assert!(renamed.contains("my-vjs [KEY=VALUE...]"));
         assert!(!renamed.contains("  vjs-lite "));
+    }
+
+    // --- Parallel test runner ---
+
+    #[test]
+    fn test_command_parses_jobs_flags_and_rejects_invalid_and_duplicate_values() {
+        assert_eq!(
+            parse_args(args(&["test", "-j", "4", "a.test.js"])),
+            Ok(Command::Test {
+                permissions: CliPermissions::default(),
+                filter: None,
+                jobs: Some(4),
+                patterns: vec!["a.test.js".to_string()],
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
+                env: vec![],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["test", "--jobs", "2", "a.test.js"])),
+            Ok(Command::Test {
+                permissions: CliPermissions::default(),
+                filter: None,
+                jobs: Some(2),
+                patterns: vec!["a.test.js".to_string()],
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
+                env: vec![],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["test", "--jobs=1", "a.test.js"])),
+            Ok(Command::Test {
+                permissions: CliPermissions::default(),
+                filter: None,
+                jobs: Some(1),
+                patterns: vec!["a.test.js".to_string()],
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
+                env: vec![],
+            })
+        );
+        for invalid in [
+            ["test", "-j", "0", "a.test.js"].as_slice(),
+            ["test", "--jobs", "0", "a.test.js"].as_slice(),
+            ["test", "--jobs=0", "a.test.js"].as_slice(),
+            ["test", "-j", "abc", "a.test.js"].as_slice(),
+            ["test", "--jobs=-1", "a.test.js"].as_slice(),
+            ["test", "--jobs=", "a.test.js"].as_slice(),
+            ["test", "-j"].as_slice(),
+            ["test", "--jobs"].as_slice(),
+            ["test", "-j", "2", "--jobs", "3", "a.test.js"].as_slice(),
+            ["test", "--jobs=2", "-j", "1", "a.test.js"].as_slice(),
+            ["test", "--internal-test-worker=abc", "a.test.js"].as_slice(),
+        ] {
+            assert!(parse_args(args(invalid)).is_err(), "{invalid:?}");
+        }
+        assert_eq!(super::parse_positive_jobs("3"), Ok(3));
+        assert!(super::parse_positive_jobs("0").is_err());
+        assert!(super::parse_positive_jobs("bad").is_err());
+    }
+
+    #[test]
+    fn worker_summary_extraction_parses_single_line_and_truncates_in_place() {
+        let mut stderr = b"user error\n\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":2,\"passed\":1,\"failed\":1,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":1}\n".to_vec();
+        let parsed = super::extract_worker_summary(&mut stderr, "0123456789abcdef0123456789abcdef");
+        assert_eq!(stderr, b"user error\n");
+        assert_eq!(
+            parsed,
+            Some(super::WorkerSummary {
+                files: 1,
+                total: 2,
+                passed: 1,
+                failed: 1,
+                pending: 0,
+                skipped: 0,
+                unhandled: 0,
+                unhandled_overflow: 0,
+                unsettled: 0,
+                failed_files: 1,
+            })
+        );
+
+        let mut trailing_stderr = b"\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0}\nextra\n".to_vec();
+        assert_eq!(
+            super::extract_worker_summary(&mut trailing_stderr, "0123456789abcdef0123456789abcdef"),
+            None
+        );
+
+        let mut unknown_field = b"\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0,\"extra\":1}\n".to_vec();
+        assert_eq!(
+            super::extract_worker_summary(&mut unknown_field, "0123456789abcdef0123456789abcdef"),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_stderr_reader_preserves_tail_marker_after_truncation() {
+        let mut raw = vec![b'x'; super::MAX_WORKER_STREAM_BYTES + 4096];
+        let summary_line = b"\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0}\n";
+        raw.extend_from_slice(summary_line);
+
+        let (head, tail) = super::read_bounded_stderr(std::io::Cursor::new(raw));
+        let mut tail = tail.expect("expected stderr truncation tail");
+        assert!(head.len() <= super::MAX_WORKER_STREAM_BYTES);
+        let parsed = super::extract_worker_summary(&mut tail, "0123456789abcdef0123456789abcdef");
+        assert!(parsed.is_some());
+    }
+
+    #[test]
+    fn hex_and_nonce_validation_are_strict() {
+        let nonce = super::make_worker_nonce().expect("csprng nonce");
+        assert!(super::validate_worker_nonce(&nonce).is_some());
+        assert!(super::validate_worker_nonce("short").is_none());
+        assert!(super::validate_worker_nonce("0123456789ABCDEF0123456789ABCDEF").is_none());
+        assert!(super::decode_hex_32(&"a".repeat(64)).is_some());
+        assert!(super::decode_hex_32(&"A".repeat(64)).is_none());
+        assert!(super::decode_hex_32("abc").is_none());
+    }
+
+    #[test]
+    fn build_worker_base_args_forwards_all_relevant_flags() {
+        let config = ConfigChoice::Explicit(PathBuf::from("custom.jsonc"));
+        let permissions = CliPermissions {
+            only_explicit: true,
+            flags: vec!["--allow-env=read@key:FOO".to_string()],
+            policy: Some("policy.js".to_string()),
+        };
+        let options = super::TestRunOptions {
+            filter: Some("smoke"),
+            jobs: Some(4),
+            worker_env: super::InternalWorkerEnv::default(),
+            ca_mode: Some(vaeljs_std::tls_roots::CaStoreMode::System),
+            allow_remote_choice: AllowRemote::Disabled,
+            allow_remote: false,
+            config: &config,
+            npm: NpmFlags {
+                enabled: false,
+                frozen_lockfile: true,
+                auto_install_peers: false,
+                offline: true,
+                npm_cjs: false,
+            },
+            compat: super::CompatInputs::snapshot(
+                NodeGlobals::Disabled,
+                false,
+                NpmFlags::default(),
+            )
+            .unwrap(),
+            node_compat: false,
+            node_globals: NodeGlobals::Disabled,
+            permissions: &permissions,
+        };
+        assert_eq!(
+            super::build_test_worker_base_args(&options),
+            args(&[
+                "--use-system-ca",
+                "test",
+                "--jobs=1",
+                "--filter",
+                "smoke",
+                "--no-allow-remote",
+                "--config",
+                "custom.jsonc",
+                "--no-npm",
+                "--no-npm-cjs",
+                "--frozen-lockfile",
+                "--no-peer",
+                "--offline",
+                "--no-node-compat",
+                "--no-node-globals",
+                "--only-explicit",
+                "--allow-env=read@key:FOO",
+                "--policy=policy.js",
+            ])
+        );
     }
 
     #[test]

@@ -116,7 +116,9 @@ node-sqlite = ["vaeljs-core/node-sqlite"]
 npm = ["vaeljs-core/npm", "dep:vaeljs-npm", "dep:vaeljs-remote", "dep:url"]
 
 [dependencies]
+getrandom.workspace = true
 vaeljs-napi = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
 vaeljs-core = { workspace = true, default-features = false, features = ["vael-chars", "vael-slices", "vael-strings", "repl", "startup-snapshot"] }

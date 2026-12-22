@@ -16,6 +16,9 @@ pub struct EntryConfig {
     /// workspace member), each anchored at its declaring directory. Empty
     /// when no selected manifest declares a non-empty `permissions` block.
     pub permissions: Vec<ManifestPermissionLayer>,
+    /// SHA-256 digest of the manifest bytes contributing to this entry config,
+    /// or `None` when no manifest was loaded.
+    pub manifest_sha256: Option<[u8; 32]>,
 }
 
 fn permission_layer(
@@ -40,13 +43,18 @@ fn permission_layer(
 }
 
 impl EntryConfig {
-    fn standalone(config: &DiscoveredManifest, skip_permissions: bool) -> Result<Self, Error> {
+    fn standalone(
+        config: &DiscoveredManifest,
+        digest: [u8; 32],
+        skip_permissions: bool,
+    ) -> Result<Self, Error> {
         Ok(Self {
             resolver: Some(ImportResolver::from_manifest(config)),
             compat: config.manifest.compat,
             permissions: permission_layer(&config.manifest, &config.dir, skip_permissions)?
                 .into_iter()
                 .collect(),
+            manifest_sha256: Some(digest),
         })
     }
 
@@ -79,6 +87,7 @@ impl EntryConfig {
             )?),
             compat,
             permissions,
+            manifest_sha256: Some(workspace.entry_manifest_sha256(member)),
         })
     }
 }
@@ -114,7 +123,7 @@ impl LoadedConfig {
     /// and remote runs, where an invalid manifest selector must not fail
     /// startup).
     pub fn load_with_options(path: &Path, skip_permissions: bool) -> Result<Self, Error> {
-        let manifest = Manifest::from_path_with_options(path, skip_permissions)?;
+        let (manifest, digest) = Manifest::from_path_with_digest(path, skip_permissions)?;
         let path = std::fs::canonicalize(path).map_err(|source| Error::Io { source })?;
         let config = if manifest.workspaces.is_empty() {
             Config::Standalone(EntryConfig::standalone(
@@ -123,12 +132,14 @@ impl LoadedConfig {
                     path,
                     manifest,
                 },
+                digest,
                 skip_permissions,
             )?)
         } else {
-            Config::Workspace(Box::new(Workspace::from_canonical_manifest_with_options(
+            Config::Workspace(Box::new(Workspace::from_canonical_manifest_with_digest(
                 path,
                 manifest,
+                digest,
                 skip_permissions,
             )?))
         };
@@ -200,14 +211,14 @@ impl EntryDiscovery {
         if !directory.is_dir() {
             return Ok(EntryConfig::default());
         }
-        let Some(nearest) =
-            crate::discover_manifest_with_options(directory, None, skip_permissions)?
+        let Some((nearest, nearest_digest)) =
+            crate::discovery::discover_manifest_with_digest(directory, None, skip_permissions)?
         else {
             return Ok(EntryConfig::default());
         };
         if !nearest.manifest.workspaces.is_empty() {
             return workspace_entry(
-                self.workspace(nearest, skip_permissions)?,
+                self.workspace(nearest, nearest_digest, skip_permissions)?,
                 Some(location),
                 skip_permissions,
             );
@@ -216,13 +227,13 @@ impl EntryDiscovery {
         let mut probe = nearest.dir.parent().map(Path::to_owned);
         for _ in 0..crate::MAX_DISCOVERY_DEPTH {
             let Some(dir) = probe else { break };
-            let Some(ancestor) =
-                crate::discover_manifest_with_options(&dir, None, skip_permissions)?
+            let Some((ancestor, ancestor_digest)) =
+                crate::discovery::discover_manifest_with_digest(&dir, None, skip_permissions)?
             else {
                 break;
             };
             if !ancestor.manifest.workspaces.is_empty() {
-                let workspace = self.workspace(ancestor, skip_permissions)?;
+                let workspace = self.workspace(ancestor, ancestor_digest, skip_permissions)?;
                 if let Some(member) = workspace
                     .members()
                     .find(|m| m.manifest_path == nearest.path)
@@ -233,21 +244,23 @@ impl EntryDiscovery {
             }
             probe = ancestor.dir.parent().map(Path::to_owned);
         }
-        EntryConfig::standalone(&nearest, skip_permissions)
+        EntryConfig::standalone(&nearest, nearest_digest, skip_permissions)
     }
 
     fn workspace(
         &mut self,
         root: DiscoveredManifest,
+        root_digest: [u8; 32],
         skip_permissions: bool,
     ) -> Result<&Workspace, Error> {
         use std::collections::hash_map::Entry;
         Ok(match self.workspaces.entry((root.path, skip_permissions)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let workspace = Workspace::from_canonical_manifest_with_options(
+                let workspace = Workspace::from_canonical_manifest_with_digest(
                     entry.key().0.clone(),
                     root.manifest,
+                    root_digest,
                     skip_permissions,
                 )?;
                 entry.insert(workspace)
