@@ -917,7 +917,10 @@ pub enum Error {
     ///
     /// This covers a failed import, a syntax error, an uncaught exception, a
     /// rejected top-level promise, and a top-level `await` that cannot settle.
-    #[error("cannot evaluate `{module}`: {message}")]
+    #[error(
+        "cannot evaluate `{}`: {message}",
+        crate::loader::display_specifier(module)
+    )]
     Module {
         /// The entry module identity.
         module: String,
@@ -930,7 +933,10 @@ pub enum Error {
     ///
     /// The details contain each remaining reason, in rejection order. A
     /// rejection that gains a handler later is removed and is not reported.
-    #[error("cannot evaluate `{module}`: {count} unhandled promise rejection(s): {details}")]
+    #[error(
+        "cannot evaluate `{}`: {count} unhandled promise rejection(s): {details}",
+        crate::loader::display_specifier(module)
+    )]
     UnhandledRejection {
         /// The entry module identity.
         module: String,
@@ -946,7 +952,10 @@ pub enum Error {
     /// against a nonconverging promise loop, not a time or memory limit. The
     /// budget is checked before the next job, so no over-budget side effect is
     /// executed.
-    #[error("cannot evaluate `{module}`: job queue did not settle after {jobs} jobs; aborting")]
+    #[error(
+        "cannot evaluate `{}`: job queue did not settle after {jobs} jobs; aborting",
+        crate::loader::display_specifier(module)
+    )]
     NonConvergingJobs {
         /// The entry module identity.
         module: String,
@@ -9155,5 +9164,35 @@ export async function runWorkerFetch() {{
         }
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn error_formats_strip_windows_verbatim_prefix() {
+        let verbatim = r"\\?\C:\Users\dev\app.ts".to_owned();
+        let module_err = Error::Module {
+            module: verbatim.clone(),
+            message: "boom".to_owned(),
+        };
+        assert_eq!(
+            module_err.to_string(),
+            r"cannot evaluate `C:\Users\dev\app.ts`: boom"
+        );
+        let rej_err = Error::UnhandledRejection {
+            module: verbatim.clone(),
+            count: 1,
+            details: "nope".to_owned(),
+        };
+        assert_eq!(
+            rej_err.to_string(),
+            r"cannot evaluate `C:\Users\dev\app.ts`: 1 unhandled promise rejection(s): nope"
+        );
+        let loop_err = Error::NonConvergingJobs {
+            module: verbatim,
+            jobs: 10,
+        };
+        assert_eq!(
+            loop_err.to_string(),
+            r"cannot evaluate `C:\Users\dev\app.ts`: job queue did not settle after 10 jobs; aborting"
+        );
     }
 }

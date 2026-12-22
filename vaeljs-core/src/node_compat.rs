@@ -5123,7 +5123,7 @@ fn op_node_fs_permission_gate(
         )
     } else {
         let base = perm.startup_cwd_owned();
-        crate::perm_state::check_fs_host_checked(
+        crate::perm_state::check_fs_host_handle_checked(
             &perm.engine,
             &base,
             verb,
@@ -5178,7 +5178,7 @@ fn op_node_fs_permission_gate_fd(
     let base = perm.startup_cwd_owned();
     let engine = std::sync::Arc::clone(&perm.engine);
     let check = |verb: FsVerb| {
-        crate::perm_state::check_fs_host_checked(
+        crate::perm_state::check_fs_host_handle_checked(
             &engine,
             &base,
             verb,
@@ -5410,11 +5410,12 @@ fn node_fs_perm_snapshot(state: &OpState) -> NodeFsPermSnapshot {
 }
 
 impl NodeFsPermSnapshot {
-    fn check(
+    fn check_inner(
         &self,
         verb: vaeljs_module_policy::permissions::FsVerb,
         path: &str,
         follow_leaf_allowed: bool,
+        handle_checked: bool,
     ) -> Result<std::path::PathBuf, NodeOpError> {
         if !self.checked {
             return Ok(std::path::PathBuf::from(path));
@@ -5429,16 +5430,28 @@ impl NodeFsPermSnapshot {
                 ),
             ));
         };
-        crate::perm_state::check_fs_host_checked(
-            engine,
-            &self.cwd,
-            verb,
-            path,
-            follow_leaf_allowed,
-            "node:fs",
-            "fsPermissionGate",
-        )
-        .map_err(|denied| {
+        let res = if handle_checked {
+            crate::perm_state::check_fs_host_handle_checked(
+                engine,
+                &self.cwd,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "node:fs",
+                "fsPermissionGate",
+            )
+        } else {
+            crate::perm_state::check_fs_host_checked(
+                engine,
+                &self.cwd,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "node:fs",
+                "fsPermissionGate",
+            )
+        };
+        res.map_err(|denied| {
             NodeOpError::new(
                 "Error",
                 Some("ERR_ACCESS_DENIED"),
@@ -5446,13 +5459,29 @@ impl NodeFsPermSnapshot {
             )
         })
     }
+    fn check(
+        &self,
+        verb: vaeljs_module_policy::permissions::FsVerb,
+        path: &str,
+        follow_leaf_allowed: bool,
+    ) -> Result<std::path::PathBuf, NodeOpError> {
+        self.check_inner(verb, path, follow_leaf_allowed, false)
+    }
+    fn check_handle(
+        &self,
+        verb: vaeljs_module_policy::permissions::FsVerb,
+        path: &str,
+        follow_leaf_allowed: bool,
+    ) -> Result<std::path::PathBuf, NodeOpError> {
+        self.check_inner(verb, path, follow_leaf_allowed, true)
+    }
     fn visible(&self, child: &str, is_directory: bool) -> bool {
         use vaeljs_module_policy::permissions::FsVerb;
         if !self.checked {
             return true;
         }
-        self.check(FsVerb::List, child, false).is_ok()
-            && (is_directory || self.check(FsVerb::Read, child, false).is_ok())
+        self.check_handle(FsVerb::List, child, false).is_ok()
+            && (is_directory || self.check_handle(FsVerb::Read, child, false).is_ok())
     }
     /// Directory `renameat` relocates a subtree atomically, beyond
     /// per-descendant authorization during the move. Fail closed
@@ -5510,21 +5539,26 @@ impl NodeFsPermSnapshot {
                 if verb == "read" && !readable {
                     return Err(denied("fs:read"));
                 }
-                self.check(FsVerb::Read, &path_text, true).map(|_| ())
+                self.check_handle(FsVerb::Read, &path_text, true)
+                    .map(|_| ())
             }
             "write" => {
                 if !writable {
                     return Err(denied("fs:write"));
                 }
-                self.check(FsVerb::Write, &path_text, true).map(|_| ())
+                self.check_handle(FsVerb::Write, &path_text, true)
+                    .map(|_| ())
             }
-            "metadata" => self.check(FsVerb::Metadata, &path_text, true).map(|_| ()),
+            "metadata" => self
+                .check_handle(FsVerb::Metadata, &path_text, true)
+                .map(|_| ()),
             "truncate" => {
                 if !writable {
                     return Err(denied("fs:write"));
                 }
-                self.check(FsVerb::Write, &path_text, true)?;
-                self.check(FsVerb::Metadata, &path_text, true).map(|_| ())
+                self.check_handle(FsVerb::Write, &path_text, true)?;
+                self.check_handle(FsVerb::Metadata, &path_text, true)
+                    .map(|_| ())
             }
             _ => Err(denied("fs:read")),
         }
@@ -5608,22 +5642,22 @@ fn node_tree_prewalk(
             match mode {
                 NodeTreePrewalkMode::Cp => {
                     if is_dir {
-                        snap.check(FsVerb::List, &child_text, false)?;
+                        snap.check_handle(FsVerb::List, &child_text, false)?;
                     }
-                    snap.check(FsVerb::Read, &child_text, false)?;
+                    snap.check_handle(FsVerb::Read, &child_text, false)?;
                 }
                 NodeTreePrewalkMode::Rm => {
-                    snap.check(FsVerb::Remove, &child_text, false)?;
+                    snap.check_handle(FsVerb::Remove, &child_text, false)?;
                 }
                 NodeTreePrewalkMode::Move => {
-                    snap.check(FsVerb::Read, &child_text, false)?;
-                    snap.check(FsVerb::Remove, &child_text, false)?;
+                    snap.check_handle(FsVerb::Read, &child_text, false)?;
+                    snap.check_handle(FsVerb::Remove, &child_text, false)?;
                 }
             }
             if let Some(dest) = dest {
                 let rel = child.strip_prefix(src).unwrap_or(&child);
                 let counterpart = dest.join(rel);
-                snap.check(FsVerb::Write, &counterpart.to_string_lossy(), false)?;
+                snap.check_handle(FsVerb::Write, &counterpart.to_string_lossy(), false)?;
             }
             if is_dir {
                 stack.push(child);
@@ -5705,7 +5739,8 @@ fn op_node_fs_read_file_sync(
         max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
     };
     if snap.checked {
-        let resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, path, false)?;
+        let resolved =
+            snap.check_handle(vaeljs_module_policy::permissions::FsVerb::Read, path, false)?;
         read_file_checked_nofollow(&resolved, options).map_err(NodeOpError::from_fs)
     } else {
         read_file(std::path::Path::new(path), options).map_err(NodeOpError::from_fs)
@@ -5724,7 +5759,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
     open_flags: u32,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
@@ -5756,16 +5791,17 @@ fn op_node_fs_exists_sync(
     state: &mut OpState,
     #[string] path: String,
 ) -> Result<bool, NodeOpError> {
-    let path = node_fs_perm_snapshot(state)
-        .check(
-            vaeljs_module_policy::permissions::FsVerb::Read,
-            &path,
-            false,
-        )?
-        .to_string_lossy()
-        .into_owned();
-
-    exists(path).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check_handle(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?;
+    if snap.checked {
+        Ok(stat_checked_nofollow(&resolved, true).is_ok())
+    } else {
+        exists(resolved.to_string_lossy().into_owned()).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
@@ -5776,7 +5812,7 @@ fn op_node_fs_stat_sync(
     follow: bool,
 ) -> Result<StatDto, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &path,
         !follow,
@@ -5890,7 +5926,7 @@ fn op_node_fs_stat_sync_flat<'s, 'i>(
     let snap = node_fs_perm_snapshot(state);
     let mut slots = [0.0f64; 15];
     if snap.checked {
-        let resolved = snap.check(
+        let resolved = snap.check_handle(
             vaeljs_module_policy::permissions::FsVerb::Read,
             path,
             !follow,
@@ -5931,7 +5967,7 @@ async fn op_node_fs_stat_async_flat(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &path,
         !follow,
@@ -5962,7 +5998,7 @@ fn op_node_fs_readdir_names_sync(
     #[string] path: String,
 ) -> Result<Vec<String>, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::List,
         &path,
         false,
@@ -5993,7 +6029,7 @@ fn op_node_fs_readdir_sync(
 ) -> Result<Vec<DirEntryDto>, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
     // Rust-side anchored resolution (rejects `..`/symlinks) in checked mode.
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::List,
         &path,
         false,
@@ -6013,7 +6049,7 @@ fn op_node_fs_readdir_recursive_sync(
     #[string] path: String,
 ) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::List,
         &path,
         false,
@@ -6038,7 +6074,7 @@ fn op_node_fs_utimes_sync(
     mtime: f64,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         false,
@@ -6059,7 +6095,7 @@ fn op_node_fs_mkdir_sync(
     mode: u32,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
@@ -6085,7 +6121,7 @@ fn op_node_fs_rm_sync(
     force: bool,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &path,
         true,
@@ -6108,7 +6144,7 @@ fn op_node_fs_rm_sync(
 #[op2(fast)]
 fn op_node_fs_unlink_sync(state: &mut OpState, #[string] path: String) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &path,
         true,
@@ -6136,22 +6172,22 @@ fn op_node_fs_rename_sync(
     #[string] new_path: String,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let src_resolved = snap.check(
+    let src_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &old_path,
         true,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &old_path,
         true,
     )?;
-    let dest_resolved = snap.check(
+    let dest_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &new_path,
         true,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &new_path,
         true,
@@ -6177,14 +6213,15 @@ fn op_node_fs_copy_file_sync(
     overwrite: bool,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
-    let dest_resolved = snap.check(
+    let src_resolved =
+        snap.check_handle(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &dest,
         false,
     )?;
     if overwrite {
-        snap.check(
+        snap.check_handle(
             vaeljs_module_policy::permissions::FsVerb::Remove,
             &dest,
             false,
@@ -6231,7 +6268,7 @@ fn op_node_fs_mkdtemp_sync(
 ) -> Result<String, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
     let prefix = snap
-        .check(
+        .check_handle(
             vaeljs_module_policy::permissions::FsVerb::Write,
             &prefix,
             false,
@@ -6277,7 +6314,7 @@ fn op_node_fs_mkstemp_sync(
 ) -> Result<MkstempDto, NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
     let prefix = snap
-        .check(
+        .check_handle(
             vaeljs_module_policy::permissions::FsVerb::Write,
             &prefix,
             false,
@@ -6361,12 +6398,12 @@ fn op_node_fs_open_sync<'s, 'i>(
         || (parsed_flags & flag_value("O_APPEND")) != 0;
     use vaeljs_module_policy::permissions::FsVerb;
     let resolved = if readable && !writable {
-        snap.check(FsVerb::Read, &path, false)?
+        snap.check_handle(FsVerb::Read, &path, false)?
     } else if writable && !readable {
-        snap.check(FsVerb::Write, &path, false)?
+        snap.check_handle(FsVerb::Write, &path, false)?
     } else {
-        snap.check(FsVerb::Read, &path, false)?;
-        snap.check(FsVerb::Write, &path, false)?
+        snap.check_handle(FsVerb::Read, &path, false)?;
+        snap.check_handle(FsVerb::Write, &path, false)?
     };
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
     open_in_table(
@@ -6478,12 +6515,12 @@ fn op_node_fs_truncate_sync(
     len: f64,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &resolved.to_string_lossy(),
         false,
@@ -6561,7 +6598,7 @@ fn op_node_fs_chmod_sync(
     mode: f64,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         false,
@@ -6583,8 +6620,9 @@ fn op_node_fs_cp_sync(
     #[serde] opts: CpOptsDto,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
-    let dest_resolved = snap.check(
+    let src_resolved =
+        snap.check_handle(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &dest,
         false,
@@ -6594,7 +6632,8 @@ fn op_node_fs_cp_sync(
     // Checked single-file copies go through the pinned copy; directory
     // trees keep the std `cp` walker (itself dirfd-pinned per level on
     // Unix) because Node's merge/dereference semantics differ from
-    // the `vael:fs` tree copy.
+    // the `vael:fs` tree copy. On Windows, `cp` walks by path, so
+    // non-single-file or dereferenced copies stay fail-closed.
     let is_file = stat_checked_nofollow(&src_resolved, false)
         .map(|info| info.is_file)
         .unwrap_or(false);
@@ -6607,6 +6646,13 @@ fn op_node_fs_cp_sync(
             },
         )
         .map_err(NodeOpError::from_fs);
+    }
+    if snap.checked && cfg!(windows) {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
     }
     cp(
         src_resolved.to_string_lossy().into_owned(),
@@ -6623,17 +6669,17 @@ fn op_node_fs_link_sync(
     #[string] new_path: String,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let src_resolved = snap.check(
+    let src_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &existing_path,
         false,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Link,
         &existing_path,
         false,
     )?;
-    let dest_resolved = snap.check(
+    let dest_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Link,
         &new_path,
         false,
@@ -6657,7 +6703,7 @@ fn op_node_fs_chown_sync(
     gid: Option<f64>,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         false,
@@ -6680,7 +6726,7 @@ fn op_node_fs_lchown_sync(
     gid: Option<f64>,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         true,
@@ -6702,7 +6748,7 @@ fn op_node_fs_lchmod_sync(
     mode: f64,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         true,
@@ -6724,7 +6770,7 @@ fn op_node_fs_lutimes_sync(
     mtime: f64,
 ) -> Result<(), NodeOpError> {
     let snap = node_fs_perm_snapshot(state);
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         true,
@@ -6825,7 +6871,7 @@ async fn op_node_fs_read_file_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &path,
         false,
@@ -6885,7 +6931,7 @@ async fn op_node_fs_write_file_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
@@ -6914,7 +6960,7 @@ async fn op_node_fs_stat_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &path,
         !follow,
@@ -6943,7 +6989,7 @@ async fn op_node_fs_readdir_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::List,
         &path,
         false,
@@ -6976,7 +7022,7 @@ async fn op_node_fs_readdir_names_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::List,
         &path,
         false,
@@ -7015,7 +7061,7 @@ async fn op_node_fs_readdir_recursive_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::List,
         &path,
         false,
@@ -7047,7 +7093,7 @@ async fn op_node_fs_utimes_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         false,
@@ -7074,7 +7120,7 @@ async fn op_node_fs_mkdir_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
@@ -7107,7 +7153,7 @@ async fn op_node_fs_rm_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &path,
         true,
@@ -7139,7 +7185,7 @@ async fn op_node_fs_unlink_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &path,
         true,
@@ -7174,22 +7220,22 @@ async fn op_node_fs_rename_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let src_path = snap.check(
+    let src_path = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Read,
         &old_path,
         true,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &old_path,
         true,
     )?;
-    let dest_path = snap.check(
+    let dest_path = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &new_path,
         true,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &new_path,
         true,
@@ -7222,14 +7268,15 @@ async fn op_node_fs_copy_file_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
-    let dest_resolved = snap.check(
+    let src_resolved =
+        snap.check_handle(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &dest,
         false,
     )?;
     if overwrite {
-        snap.check(
+        snap.check_handle(
             vaeljs_module_policy::permissions::FsVerb::Remove,
             &dest,
             false,
@@ -7290,7 +7337,7 @@ async fn op_node_fs_mkdtemp_async(
         node_fs_perm_snapshot(&guard)
     };
     let prefix = snap
-        .check(
+        .check_handle(
             vaeljs_module_policy::permissions::FsVerb::Write,
             &prefix,
             false,
@@ -7322,7 +7369,7 @@ async fn op_node_fs_mkstemp_async(
         node_fs_perm_snapshot(&guard)
     };
     let prefix = snap
-        .check(
+        .check_handle(
             vaeljs_module_policy::permissions::FsVerb::Write,
             &prefix,
             false,
@@ -7427,12 +7474,12 @@ fn op_node_fs_open_async<'s, 'i>(
             || (parsed_flags & flag_value("O_APPEND")) != 0;
         use vaeljs_module_policy::permissions::FsVerb;
         let resolved = if readable && !writable {
-            snap.check(FsVerb::Read, &path, false)?
+            snap.check_handle(FsVerb::Read, &path, false)?
         } else if writable && !readable {
-            snap.check(FsVerb::Write, &path, false)?
+            snap.check_handle(FsVerb::Write, &path, false)?
         } else {
-            snap.check(FsVerb::Read, &path, false)?;
-            snap.check(FsVerb::Write, &path, false)?
+            snap.check_handle(FsVerb::Read, &path, false)?;
+            snap.check_handle(FsVerb::Write, &path, false)?
         };
         (resolved, snap.checked)
     };
@@ -7776,12 +7823,12 @@ async fn op_node_fs_truncate_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &path,
         false,
     )?;
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &resolved.to_string_lossy(),
         false,
@@ -7885,7 +7932,7 @@ async fn op_node_fs_chmod_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         false,
@@ -7913,8 +7960,9 @@ async fn op_node_fs_cp_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
-    let dest_resolved = snap.check(
+    let src_resolved =
+        snap.check_handle(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Write,
         &dest,
         false,
@@ -7925,6 +7973,13 @@ async fn op_node_fs_cp_async(
     let is_file = stat_checked_nofollow(&src_resolved, false)
         .map(|info| info.is_file)
         .unwrap_or(false);
+    if checked && cfg!(windows) && !(is_file && !cp_opts.dereference) {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    }
     run_blocking(move || {
         if checked && is_file && !cp_opts.dereference {
             return copy_file_checked_nofollow(
@@ -7954,20 +8009,20 @@ async fn op_node_fs_link_async(
         node_fs_perm_snapshot(&guard)
     };
     let src_text = snap
-        .check(
+        .check_handle(
             vaeljs_module_policy::permissions::FsVerb::Read,
             &existing_path,
             false,
         )?
         .to_string_lossy()
         .into_owned();
-    snap.check(
+    snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Link,
         &existing_path,
         false,
     )?;
     let dest_text = snap
-        .check(
+        .check_handle(
             vaeljs_module_policy::permissions::FsVerb::Link,
             &new_path,
             false,
@@ -8000,7 +8055,7 @@ async fn op_node_fs_chown_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         false,
@@ -8029,7 +8084,7 @@ async fn op_node_fs_lchown_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         true,
@@ -8057,7 +8112,7 @@ async fn op_node_fs_lchmod_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         true,
@@ -8085,7 +8140,7 @@ async fn op_node_fs_lutimes_async(
         let guard = state.borrow();
         node_fs_perm_snapshot(&guard)
     };
-    let resolved = snap.check(
+    let resolved = snap.check_handle(
         vaeljs_module_policy::permissions::FsVerb::Metadata,
         &path,
         true,

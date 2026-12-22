@@ -134,7 +134,7 @@ impl FsState {
             return Ok(());
         }
         let snap = self.perm_snapshot();
-        crate::perm_state::check_fs_host_snapshot(&snap, verb, path, "vael:fs", op).map_err(
+        crate::perm_state::check_fs_host_snapshot_handle(&snap, verb, path, "vael:fs", op).map_err(
             |denied| FsError::PolicyDenied {
                 verb: denied.verb.name(),
             },
@@ -154,14 +154,25 @@ impl FsState {
         if snap.fast_path {
             return Ok(PathBuf::from(path));
         }
-        crate::perm_state::check_fs_host_snapshot_checked(
-            &snap,
-            verb,
-            path,
-            follow_leaf_allowed,
-            "vael:fs",
-            op,
-        )
+        if op == "realpath" {
+            crate::perm_state::check_fs_host_snapshot_checked(
+                &snap,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "vael:fs",
+                op,
+            )
+        } else {
+            crate::perm_state::check_fs_host_snapshot_handle_checked(
+                &snap,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "vael:fs",
+                op,
+            )
+        }
         .map_err(|denied| FsError::PolicyDenied {
             verb: denied.verb.name(),
         })

@@ -218,19 +218,40 @@ pub(crate) fn resolve_checked_host_path(
     follow_leaf_allowed: bool,
     operation: &str,
 ) -> Result<PathBuf, PermissionDenied> {
-    // Windows checked host-path resolution remains fail-closed: this
-    // resolver feeds path-based provider backends (`std::fs` opens in
-    // `vaeljs-std` archive/config/keepass/SQLite), where a
-    // check-then-open sequence would race reparse swaps. The
-    // handle-verified Windows primitives live in
-    // `vaeljs-std::fs::checked` for the `vael:fs`/`node:fs` dispatch;
-    // provider paths stay denied in checked mode on Windows rather
-    // than following a swapped junction.
-    if cfg!(windows) {
+    resolve_checked_host_path_inner(base, raw_path, verb, follow_leaf_allowed, operation, false)
+}
+
+fn resolve_checked_host_path_inner(
+    base: &Path,
+    raw_path: &str,
+    verb: FsVerb,
+    follow_leaf_allowed: bool,
+    operation: &str,
+    allow_windows: bool,
+) -> Result<PathBuf, PermissionDenied> {
+    // Path-based provider backends (`std::fs` opens in `vaeljs-std`
+    // archive/config/keepass/SQLite, `watch`, `realpath`, etc.) stay
+    // fail-closed on Windows (`allow_windows == false`), where a
+    // check-then-open sequence would race reparse swaps. Callers whose
+    // subsequent I/O runs exclusively through `vaeljs-std::fs::checked`
+    // handle-verified primitives use `check_fs_host_snapshot_handle_checked`
+    // (`allow_windows == true`).
+    if cfg!(windows) && !allow_windows {
         return Err(denied(verb, operation));
     }
     if raw_path.contains('\0') {
         return Err(denied(verb, operation));
+    }
+    if cfg!(windows) {
+        let bytes = raw_path.as_bytes();
+        let is_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if is_drive_prefix && (bytes.len() < 3 || !matches!(bytes[2], b'\\' | b'/')) {
+            return Err(denied(verb, operation));
+        }
+        if raw_path.starts_with(['\\', '/']) {
+            return Err(denied(verb, operation));
+        }
     }
     let raw = Path::new(raw_path);
     if raw
@@ -272,8 +293,37 @@ pub(crate) fn resolve_checked_host_path(
     Ok(normalized)
 }
 
+fn check_fs_host_snapshot_checked_inner(
+    snap: &PermSnapshot,
+    verb: FsVerb,
+    path: &str,
+    follow_leaf_allowed: bool,
+    origin: &str,
+    operation: &str,
+    allow_windows: bool,
+) -> Result<PathBuf, PermissionDenied> {
+    if snap.fast_path {
+        return Ok(PathBuf::from(path));
+    }
+    let resolved = resolve_checked_host_path_inner(
+        &snap.cwd,
+        path,
+        verb,
+        follow_leaf_allowed,
+        operation,
+        allow_windows,
+    )?;
+    let canonical = match CanonicalPath::resolve(&resolved.to_string_lossy(), &snap.cwd) {
+        Ok(canonical) => canonical.as_str().to_owned(),
+        Err(_) => return Err(denied(verb, operation)),
+    };
+    check_fs_resolved(snap, verb, Namespace::Host, &canonical, origin, operation)?;
+    Ok(resolved)
+}
+
 /// Resolves, anchors, symlink-checks, and policy-checks one host path,
 /// returning the anchored absolute path for the subsequent OS I/O.
+/// Fails closed on Windows for path-based provider backends.
 pub(crate) fn check_fs_host_snapshot_checked(
     snap: &PermSnapshot,
     verb: FsVerb,
@@ -282,17 +332,54 @@ pub(crate) fn check_fs_host_snapshot_checked(
     origin: &str,
     operation: &str,
 ) -> Result<PathBuf, PermissionDenied> {
+    check_fs_host_snapshot_checked_inner(
+        snap,
+        verb,
+        path,
+        follow_leaf_allowed,
+        origin,
+        operation,
+        false,
+    )
+}
+
+/// Checked host-path resolution for callers whose subsequent I/O runs
+/// exclusively through `vaeljs-std::fs::checked` handle-verified
+/// primitives (safe against reparse-point swaps on Windows as well as
+/// Unix).
+pub(crate) fn check_fs_host_snapshot_handle_checked(
+    snap: &PermSnapshot,
+    verb: FsVerb,
+    path: &str,
+    follow_leaf_allowed: bool,
+    origin: &str,
+    operation: &str,
+) -> Result<PathBuf, PermissionDenied> {
+    check_fs_host_snapshot_checked_inner(
+        snap,
+        verb,
+        path,
+        follow_leaf_allowed,
+        origin,
+        operation,
+        true,
+    )
+}
+
+/// Checks one host-filesystem effect after resolving `path` against the
+/// snapshot's anchored startup cwd using the handle-verified path
+/// resolver (`vael:fs` / `node:fs` checked primitives).
+pub(crate) fn check_fs_host_snapshot_handle(
+    snap: &PermSnapshot,
+    verb: FsVerb,
+    path: &str,
+    origin: &str,
+    operation: &str,
+) -> Result<(), PermissionDenied> {
     if snap.fast_path {
-        return Ok(PathBuf::from(path));
+        return Ok(());
     }
-    let resolved =
-        resolve_checked_host_path(&snap.cwd, path, verb, follow_leaf_allowed, operation)?;
-    let canonical = match CanonicalPath::resolve(&resolved.to_string_lossy(), &snap.cwd) {
-        Ok(canonical) => canonical.as_str().to_owned(),
-        Err(_) => return Err(denied(verb, operation)),
-    };
-    check_fs_resolved(snap, verb, Namespace::Host, &canonical, origin, operation)?;
-    Ok(resolved)
+    check_fs_host_snapshot_handle_checked(snap, verb, path, false, origin, operation).map(|_| ())
 }
 
 /// Checks one host-filesystem effect after resolving `path` against the

@@ -60,14 +60,21 @@ fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
         .build()
 }
 
-/// Whether checked filesystem operations can succeed on this platform.
-/// Windows checked mode fails closed for every operation until Phase 6
-/// handle-relative opens land (`vaeljs-std/src/fs/checked.rs`), so mixed
-/// env/fs scripts branch on this placeholder: granted-tree successes on
-/// Unix, explicit fail-closed denials on Windows. Pure env/permission
-/// assertions stay unconditional on both.
+/// Whether handle-checked filesystem operations (`vael:fs`, `node:fs`
+/// handle-verified primitives) can succeed on this platform. Both
+/// Unix (`rustix`/dirfd) and Windows (`vaeljs-std` handle-verified
+/// nofollow) support checked filesystem access; path-based opaque
+/// providers still fail closed on Windows (see [`provider_fs_ok`]).
 #[cfg(feature = "node-compat")]
 fn checked_fs_ok() -> &'static str {
+    "true"
+}
+
+/// Whether path-based opaque providers (`vael:keepass`, `fs.watch`,
+/// etc.) can open granted host paths on this platform. These still
+/// fail closed on Windows.
+#[cfg(all(feature = "vael-env", feature = "vael-fs", feature = "node-compat"))]
+fn provider_fs_ok() -> &'static str {
     if cfg!(unix) { "true" } else { "false" }
 }
 
@@ -720,6 +727,7 @@ import * as nfsp from "node:fs/promises";
 import { os as envOs, set as envSet } from "vael:os/env";
 const ROOT = __ROOT__;
 const CHECKED_FS_OK = __CHECKED_FS_OK__;
+const PROVIDER_FS_OK = __PROVIDER_FS_OK__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
 function throwsCode(fn, code, msg) {
   try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
@@ -744,7 +752,7 @@ throwsCode(() => kp.openFileSync(ROOT + "/secret/vault.kdbx", { password: "x" })
 await rejectsCode(() => kp.openFile(ROOT + "/secret/vault.kdbx", { password: "x" }), "VAEL_PERMISSION_DENIED", "keepass openFile denied outside tree");
 throwsCode(() => kp.openSync(new Uint8Array([1, 2, 3]), { password: "x", keyFilePath: ROOT + "/secret/key.key" }), "VAEL_PERMISSION_DENIED", "keepass keyFilePath denied outside tree");
 const createdDb = kp.create();
-if (CHECKED_FS_OK) {
+if (PROVIDER_FS_OK) {
   createdDb.saveAsSync(ROOT + "/out/saved.kdbx", { password: "pw" });
   assert(nfs.existsSync(ROOT + "/out/saved.kdbx"), "granted keepass saveAsSync wrote file");
   createdDb.saveSync();
@@ -818,7 +826,7 @@ throwsCode(() => nfs.watch(ROOT + "/secret", {}), "ERR_ACCESS_DENIED", "node wat
 // granted in tree queries as granted, so the creation denial below is
 // not vacuous.
 assert(Vael.permissions.querySync({ domain: "fs", verb: "watch", target: "path:" + ROOT + "/in" }).state === "granted", "watch: watch granted for in tree");
-if (CHECKED_FS_OK) {
+if (PROVIDER_FS_OK) {
   // `fs.watch` is policy-checked but not a `vaeljs-std` checked op: off
   // Linux it uses the polling-snapshot fallback, so in-tree creation and
   // the post-revoke poll denial behave as asserted below.
@@ -924,7 +932,8 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
             "__ROOT__",
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
-        .replace("__CHECKED_FS_OK__", checked_fs_ok());
+        .replace("__CHECKED_FS_OK__", checked_fs_ok())
+        .replace("__PROVIDER_FS_OK__", provider_fs_ok());
     run_scoped(&source, &flags, &root);
     assert!(
         root.join("in/tree/secret.txt").exists(),

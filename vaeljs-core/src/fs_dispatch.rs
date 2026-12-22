@@ -334,15 +334,27 @@ impl Backend {
         if config.unrestricted_fast_path {
             return Ok(PathBuf::from(path));
         }
-        crate::perm_state::check_fs_host_checked(
-            &config.engine,
-            &config.startup_cwd,
-            verb,
-            path,
-            follow_leaf_allowed,
-            "vael:fs",
-            op,
-        )
+        if op == "realpath" {
+            crate::perm_state::check_fs_host_checked(
+                &config.engine,
+                &config.startup_cwd,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "vael:fs",
+                op,
+            )
+        } else {
+            crate::perm_state::check_fs_host_handle_checked(
+                &config.engine,
+                &config.startup_cwd,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "vael:fs",
+                op,
+            )
+        }
         .map_err(|denied| FsError::PolicyDenied {
             verb: denied.verb.name(),
         })

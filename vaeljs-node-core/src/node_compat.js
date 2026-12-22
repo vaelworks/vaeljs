@@ -3857,10 +3857,17 @@
                 // `win32FullyRooted` above): the cwd must supply its
                 // drive letter.
                 let needsCwd = true;
+                let needsDriveEnv = false;
                 for (let i = paths.length - 1; i >= 0; i--) {
-                    if (typeof paths[i] === "string" && selfContainedRoot(paths[i])) {
-                        needsCwd = false;
-                        break;
+                    const seg = paths[i];
+                    if (typeof seg === "string") {
+                        if (selfContainedRoot(seg)) {
+                            needsCwd = false;
+                            break;
+                        }
+                        if (isWin && /^[A-Za-z]:/.test(seg)) {
+                            needsDriveEnv = true;
+                        }
                     }
                 }
                 return decodePathString(
@@ -3868,7 +3875,7 @@
                         isWin,
                         encoded,
                         needsCwd ? validatedEncodedCwd() : "",
-                        isWin ? win32EnvEntries() : [],
+                        isWin && (needsCwd || needsDriveEnv) ? win32EnvEntries() : [],
                     ),
                 );
             },
@@ -3885,7 +3892,7 @@
                         fromStr,
                         toStr,
                         needsCwd ? validatedEncodedCwd() : "",
-                        isWin ? win32EnvEntries() : [],
+                        isWin && needsCwd ? win32EnvEntries() : [],
                     ),
                 );
             },
@@ -3925,7 +3932,7 @@
                         isWin,
                         pStr,
                         isWin && !win32FullyRooted(pStr) ? validatedEncodedCwd() : "",
-                        isWin ? win32EnvEntries() : [],
+                        isWin && !win32FullyRooted(pStr) ? win32EnvEntries() : [],
                     ),
                 );
             },
