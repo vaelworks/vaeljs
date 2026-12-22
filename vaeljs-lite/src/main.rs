@@ -1158,7 +1158,7 @@ fn resolve_test_jobs(cli_jobs: Option<usize>) -> Result<Option<usize>, String> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct InternalWorkerEnv {
-    nonce: Option<String>,
+    marker_token: Option<String>,
     expected_manifest_sha256: Option<Option<[u8; 32]>>,
 }
 
@@ -1197,7 +1197,7 @@ fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn validate_worker_nonce(text: &str) -> Option<&str> {
+fn validate_worker_marker_token(text: &str) -> Option<&str> {
     if text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Some(text)
     } else {
@@ -1210,23 +1210,23 @@ fn validate_worker_nonce(text: &str) -> Option<&str> {
 /// worker thread, or JS runtime exists.
 #[allow(unsafe_code)]
 fn take_internal_worker_env() -> Result<InternalWorkerEnv, String> {
-    let raw_nonce = std::env::var_os(INTERNAL_TEST_WORKER_ENV);
+    let raw_marker_token = std::env::var_os(INTERNAL_TEST_WORKER_ENV);
     let raw_digest = std::env::var_os(INTERNAL_TEST_MANIFEST_SHA256_ENV);
     // SAFETY: runs on the main thread during CLI startup before any
     // worker thread, Tokio runtime, or JS isolate is created, so no other
     // thread reads or mutates the process environment concurrently.
     unsafe {
-        if raw_nonce.is_some() {
+        if raw_marker_token.is_some() {
             std::env::remove_var(INTERNAL_TEST_WORKER_ENV);
         }
         if raw_digest.is_some() {
             std::env::remove_var(INTERNAL_TEST_MANIFEST_SHA256_ENV);
         }
     }
-    let nonce =
-        match raw_nonce {
+    let marker_token =
+        match raw_marker_token {
             Some(raw) => {
-                let text = raw.to_str().and_then(validate_worker_nonce).ok_or_else(|| {
+                let text = raw.to_str().and_then(validate_worker_marker_token).ok_or_else(|| {
                 format!(
                     "invalid {INTERNAL_TEST_WORKER_ENV}: expected 32 lowercase hex characters"
                 )
@@ -1256,7 +1256,7 @@ fn take_internal_worker_env() -> Result<InternalWorkerEnv, String> {
         None => None,
     };
     Ok(InternalWorkerEnv {
-        nonce,
+        marker_token,
         expected_manifest_sha256,
     })
 }
@@ -3327,15 +3327,15 @@ fn build_test_worker_base_args(options: &TestRunOptions<'_>) -> Vec<OsString> {
     args
 }
 
-fn make_worker_nonce() -> Result<String, String> {
+fn make_worker_marker_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
-        .map_err(|error| format!("failed to generate worker nonce: {error}"))?;
+        .map_err(|error| format!("failed to generate worker marker token: {error}"))?;
     Ok(encode_hex(&bytes))
 }
 
-fn extract_worker_summary(stderr: &mut Vec<u8>, nonce: &str) -> Option<WorkerSummary> {
-    let marker = format!("{WORKER_SUMMARY_PREFIX}{nonce}__ ");
+fn extract_worker_summary(stderr: &mut Vec<u8>, marker_token: &str) -> Option<WorkerSummary> {
+    let marker = format!("{WORKER_SUMMARY_PREFIX}{marker_token}__ ");
     let marker_bytes = marker.as_bytes();
     let pos = stderr
         .windows(marker_bytes.len())
@@ -3449,8 +3449,8 @@ fn run_test_worker(
     file: &Path,
     manifest_sha256: Option<[u8; 32]>,
 ) -> WorkerOutcome {
-    let nonce = match make_worker_nonce() {
-        Ok(nonce) => nonce,
+    let marker_token = match make_worker_marker_token() {
+        Ok(marker_token) => marker_token,
         Err(error) => {
             return WorkerOutcome {
                 stdout: Vec::new(),
@@ -3468,7 +3468,7 @@ fn run_test_worker(
     cmd.args(base_args)
         .arg("--")
         .arg(&file_arg)
-        .env(INTERNAL_TEST_WORKER_ENV, &nonce)
+        .env(INTERNAL_TEST_WORKER_ENV, &marker_token)
         .env(INTERNAL_TEST_MANIFEST_SHA256_ENV, &manifest_env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -3510,14 +3510,14 @@ fn run_test_worker(
     };
     let mut summary = match stderr_tail {
         Some(mut tail) => {
-            let parsed = extract_worker_summary(&mut tail, &nonce);
+            let parsed = extract_worker_summary(&mut tail, &marker_token);
             stderr.extend_from_slice(b"\n... [stderr truncated at 16 MiB] ...\n");
             if !tail.is_empty() {
                 stderr.extend_from_slice(&tail);
             }
             parsed
         }
-        None => extract_worker_summary(&mut stderr, &nonce),
+        None => extract_worker_summary(&mut stderr, &marker_token),
     };
     if !status.success() {
         summary = None;
@@ -3601,7 +3601,7 @@ fn run_tests(prog_name: &str, patterns: &[String], options: TestRunOptions<'_>) 
         }
     }
 
-    let effective_jobs = if options.worker_env.nonce.is_some() || files.len() <= 1 {
+    let effective_jobs = if options.worker_env.marker_token.is_some() || files.len() <= 1 {
         1
     } else {
         match options.jobs {
@@ -3724,7 +3724,7 @@ fn run_tests(prog_name: &str, patterns: &[String], options: TestRunOptions<'_>) 
         }
     }
 
-    if let Some(nonce) = options.worker_env.nonce {
+    if let Some(marker_token) = options.worker_env.marker_token {
         use std::io::Write as _;
         let summary = WorkerSummary {
             files: totals.files,
@@ -3746,7 +3746,7 @@ fn run_tests(prog_name: &str, patterns: &[String], options: TestRunOptions<'_>) 
             }
         };
         let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "{WORKER_SUMMARY_PREFIX}{nonce}__ {encoded}");
+        let _ = writeln!(stderr, "{WORKER_SUMMARY_PREFIX}{marker_token}__ {encoded}");
         let _ = stderr.flush();
         ExitCode::SUCCESS
     } else {
@@ -4159,6 +4159,15 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    fn framed_worker_summary(
+        marker_token: &str,
+        prefix: &str,
+        json: &str,
+        suffix: &str,
+    ) -> Vec<u8> {
+        format!("{prefix}__VAELJS_TEST_WORKER_{marker_token}__ {json}{suffix}").into_bytes()
     }
 
     #[test]
@@ -4988,8 +4997,14 @@ mod tests {
 
     #[test]
     fn worker_summary_extraction_parses_single_line_and_truncates_in_place() {
-        let mut stderr = b"user error\n\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":2,\"passed\":1,\"failed\":1,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":1}\n".to_vec();
-        let parsed = super::extract_worker_summary(&mut stderr, "0123456789abcdef0123456789abcdef");
+        let marker_token = super::make_worker_marker_token().expect("csprng marker token");
+        let mut stderr = framed_worker_summary(
+            &marker_token,
+            "user error\n\n",
+            "{\"files\":1,\"total\":2,\"passed\":1,\"failed\":1,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":1}",
+            "\n",
+        );
+        let parsed = super::extract_worker_summary(&mut stderr, &marker_token);
         assert_eq!(stderr, b"user error\n");
         assert_eq!(
             parsed,
@@ -5007,38 +5022,54 @@ mod tests {
             })
         );
 
-        let mut trailing_stderr = b"\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0}\nextra\n".to_vec();
+        let mut trailing_stderr = framed_worker_summary(
+            &marker_token,
+            "\n",
+            "{\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0}",
+            "\nextra\n",
+        );
         assert_eq!(
-            super::extract_worker_summary(&mut trailing_stderr, "0123456789abcdef0123456789abcdef"),
+            super::extract_worker_summary(&mut trailing_stderr, &marker_token),
             None
         );
 
-        let mut unknown_field = b"\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0,\"extra\":1}\n".to_vec();
+        let mut unknown_field = framed_worker_summary(
+            &marker_token,
+            "\n",
+            "{\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0,\"extra\":1}",
+            "\n",
+        );
         assert_eq!(
-            super::extract_worker_summary(&mut unknown_field, "0123456789abcdef0123456789abcdef"),
+            super::extract_worker_summary(&mut unknown_field, &marker_token),
             None
         );
     }
 
     #[test]
     fn bounded_stderr_reader_preserves_tail_marker_after_truncation() {
+        let marker_token = super::make_worker_marker_token().expect("csprng marker token");
         let mut raw = vec![b'x'; super::MAX_WORKER_STREAM_BYTES + 4096];
-        let summary_line = b"\n__VAELJS_TEST_WORKER_0123456789abcdef0123456789abcdef__ {\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0}\n";
-        raw.extend_from_slice(summary_line);
+        let summary_line = framed_worker_summary(
+            &marker_token,
+            "\n",
+            "{\"files\":1,\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0,\"skipped\":0,\"unhandled\":0,\"unhandled_overflow\":0,\"unsettled\":0,\"failed_files\":0}",
+            "\n",
+        );
+        raw.extend_from_slice(&summary_line);
 
         let (head, tail) = super::read_bounded_stderr(std::io::Cursor::new(raw));
         let mut tail = tail.expect("expected stderr truncation tail");
         assert!(head.len() <= super::MAX_WORKER_STREAM_BYTES);
-        let parsed = super::extract_worker_summary(&mut tail, "0123456789abcdef0123456789abcdef");
+        let parsed = super::extract_worker_summary(&mut tail, &marker_token);
         assert!(parsed.is_some());
     }
 
     #[test]
-    fn hex_and_nonce_validation_are_strict() {
-        let nonce = super::make_worker_nonce().expect("csprng nonce");
-        assert!(super::validate_worker_nonce(&nonce).is_some());
-        assert!(super::validate_worker_nonce("short").is_none());
-        assert!(super::validate_worker_nonce("0123456789ABCDEF0123456789ABCDEF").is_none());
+    fn hex_and_marker_token_validation_are_strict() {
+        let marker_token = super::make_worker_marker_token().expect("csprng marker token");
+        assert!(super::validate_worker_marker_token(&marker_token).is_some());
+        assert!(super::validate_worker_marker_token(&"x".repeat(5)).is_none());
+        assert!(super::validate_worker_marker_token(&marker_token.to_uppercase()).is_none());
         assert!(super::decode_hex_32(&"a".repeat(64)).is_some());
         assert!(super::decode_hex_32(&"A".repeat(64)).is_none());
         assert!(super::decode_hex_32("abc").is_none());

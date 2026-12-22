@@ -1034,7 +1034,7 @@ import test from "vael:test";
 import { get } from "vael:os/env";
 test("keep me", () => {
     if (get("VAELJS_INTERNAL_TEST_WORKER") !== undefined) {
-        throw new Error("internal worker nonce leaked to guest env");
+        throw new Error("internal worker marker token leaked to guest env");
     }
     if (get("VAELJS_INTERNAL_TEST_MANIFEST_SHA256") !== undefined) {
         throw new Error("internal manifest digest leaked to guest env");

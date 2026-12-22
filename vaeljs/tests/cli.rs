@@ -1954,13 +1954,9 @@ fn expected_help() -> String {
         "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
     );
     #[cfg(feature = "native-addons")]
-    let native_line = concat!(
-        "  --allow-native/--deny-native  native Node-API (.node) addons (bare --allow-native also authorizes trusted local .node code)\n",
-    );
+    let native_line = "  --allow-native/--deny-native  native Node-API (.node) addons (bare --allow-native also authorizes trusted local .node code)\n";
     #[cfg(not(feature = "native-addons"))]
-    let native_line = concat!(
-        "  --deny-native                 native Node-API (.node) addons (deny-only; --allow-native unsupported in this build)\n",
-    );
+    let native_line = "  --deny-native                 native Node-API (.node) addons (deny-only; --allow-native unsupported in this build)\n";
     #[cfg(feature = "vael-db")]
     let db_line = "  db migrate <subcommand> — manage SQL migrations\n";
     #[cfg(not(feature = "vael-db"))]
@@ -4323,7 +4319,7 @@ import test from "vael:test";
 import { get } from "vael:os/env";
 test("keep me", () => {
     if (get("VAELJS_INTERNAL_TEST_WORKER") !== undefined) {
-        throw new Error("internal worker nonce leaked to guest env");
+        throw new Error("internal worker marker token leaked to guest env");
     }
     if (get("VAELJS_INTERNAL_TEST_MANIFEST_SHA256") !== undefined) {
         throw new Error("internal manifest digest leaked to guest env");
