@@ -62,6 +62,7 @@ fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
     command.env_remove("VAELJS_ALLOW_REMOTE");
     command.env_remove("VAELJS_NODE_GLOBALS");
+    command.env_remove("VAELJS_TEST_JOBS");
     for name in [
         "VAELJS_ALLOW_ALL",
         "VAELJS_DENY_ALL",
@@ -767,6 +768,263 @@ fn test_subcommand_fails_empty_files_and_unmatched_globs() {
         stderr(&no_args).contains("no test files or globs given"),
         "{}",
         stderr(&no_args)
+    );
+}
+
+#[test]
+fn test_subcommand_runs_multiple_files_in_parallel_without_interleaved_output() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for index in 0..4 {
+        write(
+            &dir,
+            &format!("p{index}.test.js"),
+            &format!(
+                r#"
+import test from "vael:test";
+import {{ sleep }} from "vael:concurrency";
+test("parallel file {index} first", async () => {{
+    await sleep(250);
+    console.log("MARKER_{index}_A");
+}});
+test("parallel file {index} second", () => {{
+    console.log("MARKER_{index}_B");
+}});
+"#
+            ),
+        );
+    }
+    let glob_arg = format!("{}/*.test.js", dir.path().display());
+
+    let start = std::time::Instant::now();
+    let output = run(&[
+        std::ffi::OsStr::new("test"),
+        std::ffi::OsStr::new("--jobs=4"),
+        std::ffi::OsStr::new(&glob_arg),
+    ]);
+    let elapsed = start.elapsed();
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let printed = stdout(&output);
+    assert!(
+        printed.contains("# 4 selected file(s): 8 test(s): 8 passed, 0 failed, 0 pending, 0 unhandled, 0 unsettled; 0 file(s) failed"),
+        "{printed}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "expected parallel execution under 900ms, took {elapsed:?}"
+    );
+
+    let file_blocks: Vec<&str> = printed.split("test ").skip(1).collect();
+    assert_eq!(file_blocks.len(), 4, "{printed}");
+    for index in 0..4 {
+        let needle = format!("p{index}.test.js:");
+        let block = file_blocks
+            .iter()
+            .find(|block| block.starts_with(&needle) || block.contains(&needle))
+            .unwrap_or_else(|| panic!("missing block for {needle}: {printed}"));
+        assert!(block.contains(&format!("MARKER_{index}_A")), "{block}");
+        assert!(block.contains(&format!("MARKER_{index}_B")), "{block}");
+        assert!(
+            block.contains(&format!("ok 1 - parallel file {index} first")),
+            "{block}"
+        );
+        assert!(
+            block.contains(&format!("ok 2 - parallel file {index} second")),
+            "{block}"
+        );
+        for other in 0..4 {
+            if other != index {
+                assert!(
+                    !block.contains(&format!("MARKER_{other}_")),
+                    "interleaved output in block {index}: {block}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_subcommand_jobs_one_and_env_var_fallback() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for index in 0..2 {
+        write(
+            &dir,
+            &format!("s{index}.test.js"),
+            &format!(
+                r#"
+import test from "vael:test";
+test("serial {index}", () => {{}});
+"#
+            ),
+        );
+    }
+    let glob_arg = format!("{}/*.test.js", dir.path().display());
+
+    // CLI `--jobs 1` overrides invalid `VAELJS_TEST_JOBS`.
+    let serial = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env("VAELJS_TEST_JOBS", "0")
+        .args(["test", "--jobs", "1", &glob_arg])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(serial.status.code(), Some(0), "stderr: {}", stderr(&serial));
+    assert!(
+        stdout(&serial)
+            .contains("# 2 selected file(s): 2 test(s): 2 passed, 0 failed, 0 pending, 0 unhandled, 0 unsettled; 0 file(s) failed"),
+        "{}",
+        stdout(&serial)
+    );
+
+    // `VAELJS_TEST_JOBS=2` runs in parallel when `--jobs` is omitted.
+    let from_env = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env("VAELJS_TEST_JOBS", "2")
+        .args(["test", &glob_arg])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(
+        from_env.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&from_env)
+    );
+    assert!(
+        stdout(&from_env)
+            .contains("# 2 selected file(s): 2 test(s): 2 passed, 0 failed, 0 pending, 0 unhandled, 0 unsettled; 0 file(s) failed"),
+        "{}",
+        stdout(&from_env)
+    );
+}
+
+#[test]
+fn test_subcommand_parallel_failure_propagation_and_invalid_jobs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "a-pass.test.js",
+        "import test from 'vael:test'; test('pass one', () => {});\n",
+    );
+    write(
+        &dir,
+        "b-fail.test.js",
+        "import test from 'vael:test'; test('fail one', () => { throw new Error('boom'); }); test('pass after fail', () => {});\n",
+    );
+    write(
+        &dir,
+        "c-pass.test.js",
+        "import test from 'vael:test'; test('pass two', () => {});\n",
+    );
+    let glob_arg = format!("{}/*.test.js", dir.path().display());
+
+    let output = run(&[
+        std::ffi::OsStr::new("test"),
+        std::ffi::OsStr::new("-j"),
+        std::ffi::OsStr::new("3"),
+        std::ffi::OsStr::new(&glob_arg),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let printed = stdout(&output);
+    assert!(printed.contains("ok 1 - pass one"), "{printed}");
+    assert!(printed.contains("not ok 1 - fail one"), "{printed}");
+    assert!(printed.contains("ok 2 - pass after fail"), "{printed}");
+    assert!(printed.contains("ok 1 - pass two"), "{printed}");
+    assert!(
+        printed.contains("# 3 selected file(s): 4 test(s): 3 passed, 1 failed, 0 pending, 0 unhandled, 0 unsettled; 1 file(s) failed"),
+        "{printed}"
+    );
+
+    let single = dir.path().join("a-pass.test.js");
+    for invalid_args in [
+        ["test", "--jobs", "0", single.to_str().unwrap()].as_slice(),
+        ["test", "-j", "0", single.to_str().unwrap()].as_slice(),
+        ["test", "--jobs=0", single.to_str().unwrap()].as_slice(),
+        ["test", "--jobs", "abc", single.to_str().unwrap()].as_slice(),
+        ["test", "--jobs=", single.to_str().unwrap()].as_slice(),
+    ] {
+        let os_args: Vec<&std::ffi::OsStr> =
+            invalid_args.iter().map(std::ffi::OsStr::new).collect();
+        let bad = run(&os_args);
+        assert_eq!(bad.status.code(), Some(2), "{invalid_args:?}");
+        assert!(
+            stderr(&bad).contains("positive integer"),
+            "{invalid_args:?}: {}",
+            stderr(&bad)
+        );
+    }
+
+    let bad_env = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env("VAELJS_TEST_JOBS", "0")
+        .args(["test", single.to_str().unwrap()])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(bad_env.status.code(), Some(2));
+    assert!(
+        stderr(&bad_env).contains("VAELJS_TEST_JOBS"),
+        "{}",
+        stderr(&bad_env)
+    );
+}
+
+#[cfg(feature = "vael-env")]
+#[test]
+fn test_subcommand_parallel_forwards_permissions_and_filter() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for index in 0..2 {
+        write(
+            &dir,
+            &format!("perm{index}.test.js"),
+            r#"
+import test from "vael:test";
+import { get } from "vael:os/env";
+test("keep me", () => {
+    if (get("LITE_PARALLEL_ENV") !== "ok") {
+        throw new Error("missing env value");
+    }
+});
+test("skip me", () => {
+    throw new Error("should have been filtered out");
+});
+"#,
+        );
+    }
+    let glob_arg = format!("{}/*.test.js", dir.path().display());
+
+    // Default-deny permissions must reject env reads in parallel workers too.
+    let denied = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env("LITE_PARALLEL_ENV", "ok")
+        .args([
+            "test",
+            "-j",
+            "2",
+            "--filter",
+            "keep",
+            "--no-config",
+            &glob_arg,
+        ])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(denied.status.code(), Some(1), "stderr: {}", stderr(&denied));
+    assert!(stdout(&denied).contains("2 failed"), "{}", stdout(&denied));
+
+    // Explicit `--allow-env` and `--filter` are forwarded to parallel workers.
+    let allowed = run(&[
+        std::ffi::OsStr::new("LITE_PARALLEL_ENV=ok"),
+        std::ffi::OsStr::new("test"),
+        std::ffi::OsStr::new("-j"),
+        std::ffi::OsStr::new("2"),
+        std::ffi::OsStr::new("--no-config"),
+        std::ffi::OsStr::new("--filter=keep"),
+        std::ffi::OsStr::new("--allow-env=read@key:LITE_PARALLEL_ENV"),
+        std::ffi::OsStr::new(&glob_arg),
+    ]);
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&allowed)
+    );
+    assert!(
+        stdout(&allowed).contains("# 2 selected file(s): 4 test(s): 2 passed, 0 failed, 0 pending, 2 skipped, 0 unhandled, 0 unsettled; 0 file(s) failed"),
+        "{}",
+        stdout(&allowed)
     );
 }
 
@@ -4760,6 +5018,7 @@ fn perm_run_in(
     let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
     command.env_remove("VAELJS_ALLOW_REMOTE");
     command.env_remove("VAELJS_NODE_GLOBALS");
+    command.env_remove("VAELJS_TEST_JOBS");
     for name in [
         "VAELJS_ALLOW_ALL",
         "VAELJS_DENY_ALL",
@@ -5544,6 +5803,7 @@ fn non_utf8_permission_env_fails_closed() {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
     command.env_remove("VAELJS_ALLOW_REMOTE");
     command.env_remove("VAELJS_NODE_GLOBALS");
+    command.env_remove("VAELJS_TEST_JOBS");
     command.current_dir(dir.path());
     command.arg("main.js");
     command.env(
