@@ -215,6 +215,31 @@ impl FsState {
             self.check_fs(fs_verb, &path.to_string_lossy(), op)
         }
     }
+    fn checked_rename_authorize<'a>(
+        &'a self,
+        op: &'a str,
+        atomic_src: Option<&'a std::path::Path>,
+    ) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> NativeResult<()> + 'a {
+        use vaeljs_module_policy::permissions::FsVerb;
+        move |path, verb, is_directory| {
+            if is_directory
+                && verb == CheckedFsVerb::Remove
+                && atomic_src.is_none_or(|src| path == src)
+            {
+                self.ensure_directory_tree_granted(path)?;
+            }
+            let fs_verb = match verb {
+                CheckedFsVerb::Read => FsVerb::Read,
+                CheckedFsVerb::List => FsVerb::List,
+                CheckedFsVerb::Write => FsVerb::Write,
+                CheckedFsVerb::Remove => FsVerb::Remove,
+                CheckedFsVerb::Metadata => FsVerb::Metadata,
+                CheckedFsVerb::Link => FsVerb::Link,
+                CheckedFsVerb::Watch => FsVerb::Watch,
+            };
+            self.check_fs(fs_verb, &path.to_string_lossy(), op)
+        }
+    }
     fn ensure_directory_tree_granted(&self, src_path: &std::path::Path) -> NativeResult<()> {
         use vaeljs_module_policy::permissions::{FsVerb, PermissionDomain, PermissionState};
         let snap = self.perm_snapshot();
@@ -1574,19 +1599,7 @@ fn execute(
                     if fast {
                         rename(p, to)?;
                     } else {
-                        let mut authorize =
-                            |src_path: &std::path::Path,
-                             _verb: CheckedFsVerb,
-                             is_directory: bool| {
-                                if is_directory {
-                                    state.ensure_directory_tree_granted(src_path)?;
-                                }
-                                state.check_fs(
-                                    vaeljs_module_policy::permissions::FsVerb::Remove,
-                                    &src_path.to_string_lossy(),
-                                    op,
-                                )
-                            };
+                        let mut authorize = state.checked_rename_authorize(op, None);
                         rename_checked_nofollow_authorized(path, dest, &mut authorize)?;
                     }
                 }
@@ -1624,7 +1637,7 @@ fn execute(
                     if fast {
                         move_entry(p, to, move_options)?;
                     } else {
-                        let mut authorize = state.checked_authorize(op);
+                        let mut authorize = state.checked_rename_authorize(op, Some(path));
                         move_checked_nofollow_authorized(path, dest, move_options, &mut authorize)?;
                     }
                 }

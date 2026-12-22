@@ -397,6 +397,31 @@ impl Backend {
             self.check_one(fs_verb, &path.to_string_lossy(), op)
         }
     }
+    fn checked_rename_authorize<'a>(
+        &'a self,
+        op: &'a str,
+        atomic_src: Option<&'a Path>,
+    ) -> impl FnMut(&Path, CheckedFsVerb, bool) -> Result<(), FsError> + 'a {
+        use vaeljs_module_policy::permissions::FsVerb;
+        move |path, verb, is_directory| {
+            if is_directory
+                && verb == CheckedFsVerb::Remove
+                && atomic_src.is_none_or(|src| path == src)
+            {
+                self.ensure_directory_tree_granted(path)?;
+            }
+            let fs_verb = match verb {
+                CheckedFsVerb::Read => FsVerb::Read,
+                CheckedFsVerb::List => FsVerb::List,
+                CheckedFsVerb::Write => FsVerb::Write,
+                CheckedFsVerb::Remove => FsVerb::Remove,
+                CheckedFsVerb::Metadata => FsVerb::Metadata,
+                CheckedFsVerb::Link => FsVerb::Link,
+                CheckedFsVerb::Watch => FsVerb::Watch,
+            };
+            self.check_one(fs_verb, &path.to_string_lossy(), op)
+        }
+    }
     fn ensure_directory_tree_granted(&self, src_path: &Path) -> Result<(), FsError> {
         use vaeljs_module_policy::permissions::{FsVerb, PermissionDomain, PermissionState};
         let config = lock(&self.permissions);
@@ -1075,17 +1100,7 @@ impl Backend {
                 if self.is_fast_path() {
                     rename(path, to)?;
                 } else {
-                    let mut authorize =
-                        |src_path: &Path, _verb: CheckedFsVerb, is_directory: bool| {
-                            if is_directory {
-                                self.ensure_directory_tree_granted(src_path)?;
-                            }
-                            self.check_one(
-                                vaeljs_module_policy::permissions::FsVerb::Remove,
-                                &src_path.to_string_lossy(),
-                                op,
-                            )
-                        };
+                    let mut authorize = self.checked_rename_authorize(op, None);
                     rename_checked_nofollow_authorized(
                         Path::new(path),
                         Path::new(to),
@@ -1202,9 +1217,10 @@ impl Backend {
                 if self.is_fast_path() {
                     move_entry(path, to, move_options)?;
                 } else {
-                    let mut authorize = self.checked_authorize(op);
+                    let src_path = Path::new(path);
+                    let mut authorize = self.checked_rename_authorize(op, Some(src_path));
                     move_checked_nofollow_authorized(
-                        Path::new(path),
+                        src_path,
                         Path::new(to),
                         move_options,
                         &mut authorize,

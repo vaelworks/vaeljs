@@ -3024,7 +3024,7 @@ pub fn move_checked_nofollow_authorized(
                 authorize,
             )?;
         }
-        match rename_checked_nofollow(source, destination) {
+        match rename_checked_nofollow_authorized(source, destination, authorize) {
             Ok(()) => Ok(()),
             Err(error) if error.code() == crate::fs::FsErrorCode::CrossDevice => {
                 copy_entry_checked_nofollow_authorized(
@@ -3082,7 +3082,7 @@ pub fn move_checked_nofollow_authorized(
                 authorize,
             )?;
         }
-        match rename_checked_nofollow(source, destination) {
+        match rename_checked_nofollow_authorized(source, destination, authorize) {
             Ok(()) => Ok(()),
             Err(error) if error.code() == crate::fs::FsErrorCode::CrossDevice => {
                 copy_entry_checked_nofollow_authorized(
