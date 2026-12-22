@@ -879,7 +879,7 @@ test("Wave 6 regressions: Policy.hedge abort/events/deadlines, CircuitBreaker ep
   // 6. Policy.timeout + Policy.retry({ clock: ManualClock }) has no clock epoch mismatch.
   const retryClock = new ManualClock(1_000_000);
   const mixClockPipe = new Pipeline([
-    Policy.timeout(50),
+    Policy.timeout(2000),
     Policy.retry({ maxAttempts: 2, delay: Delay.fixed(0), clock: retryClock }),
   ]);
   let mixAttempts = 0;

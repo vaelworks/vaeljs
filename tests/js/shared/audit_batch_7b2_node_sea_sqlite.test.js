@@ -500,11 +500,13 @@ test("R2 Sec L3: Array[Symbol.species] poisoning cannot break sqlite or TextDeco
 
 test("R2 Rev#6: backup() into a locked destination respects the 5s busy deadline", async () => {
     const dir = mkdtempSync(join(tmpdir(), "vael-backup-deadline-"));
+    let source;
+    let locker;
     try {
         const dest = join(dir, "dest.db");
-        const source = new DatabaseSync(":memory:", { timeout: 60000 });
+        source = new DatabaseSync(":memory:", { timeout: 60000 });
         source.exec("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1), (2), (3)");
-        const locker = new DatabaseSync(dest);
+        locker = new DatabaseSync(dest);
         locker.exec("CREATE TABLE t (id INTEGER)");
         locker.exec("BEGIN EXCLUSIVE");
         locker.exec("INSERT INTO t VALUES (1)");
@@ -518,10 +520,16 @@ test("R2 Rev#6: backup() into a locked destination respects the 5s busy deadline
         const elapsed = Date.now() - started;
         ok(error !== undefined, "backup into a locked destination must fail");
         ok(elapsed < 15000, `backup exceeded its busy deadline: ${elapsed}ms`);
-        locker.exec("ROLLBACK");
-        locker.close();
-        source.close();
     } finally {
+        try {
+            if (locker) locker.exec("ROLLBACK");
+        } catch {}
+        try {
+            if (locker) locker.close();
+        } catch {}
+        try {
+            if (source) source.close();
+        } catch {}
         rmSync(dir, { recursive: true, force: true });
     }
 });

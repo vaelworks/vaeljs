@@ -2304,7 +2304,7 @@ jobs:
           set -euo pipefail
           forge build --locked --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs --bin vjs
           ./target/debug/vjs --allow-all test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 4 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 3 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
   test-win-lite-shared:
     name: Windows Lite Tests (shared + neutral)
     runs-on: windows-latest
@@ -2540,7 +2540,7 @@ jobs:
           set -euo pipefail
           forge build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
           ./target/debug/vjs-lite --allow-all test eng/run-js-tests-parallel.test.ts
-          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 4 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
+          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 3 --extra tests/node_compat/wpt_url.test.js 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
   test-macos-v8-default:
     name: macOS V8 Tests (default)
     runs-on: macos-15

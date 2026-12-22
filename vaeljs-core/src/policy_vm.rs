@@ -50,15 +50,15 @@ const MAX_QUEUED_AUDITS: usize = 256;
 static V8_INIT: Once = Once::new();
 static V8_INIT_PANIC: OnceLock<String> = OnceLock::new();
 
-/// Initializes the V8 platform (once) by constructing and dropping a
-/// throwaway `JsRuntime`, so the policy owner thread spawned afterwards
-/// inherits the initialized process state. Only runs on the policy path;
-/// the sealed allow-all fast path never touches this.
+/// Initializes the V8 platform (once) without creating an isolate, so
+/// the policy owner thread spawned afterwards inherits the initialized
+/// process state without prematurely claiming V8's process-global
+/// read-only heap from an embedded snapshot. Only runs on the policy
+/// path; the sealed allow-all fast path never touches this.
 fn ensure_v8_initialized() {
     V8_INIT.call_once(|| {
         let result = std::panic::catch_unwind(|| {
-            let runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions::default());
-            drop(runtime);
+            deno_core::JsRuntime::init_platform(None);
         });
         if result.is_err() {
             let _ = V8_INIT_PANIC.set("failed to initialize V8".to_owned());
@@ -636,7 +636,7 @@ fn run_thread(
     let params = v8::CreateParams::default()
         .heap_limits(0, POLICY_HEAP_LIMIT_BYTES)
         .allow_atomics_wait(false);
-    let isolate = &mut v8::Isolate::new(params);
+    let isolate = &mut crate::runtime::with_embedded_snapshot_isolate(|| v8::Isolate::new(params));
     let heap_handle = isolate.thread_safe_handle();
     if let Ok(mut slot) = handle_slot.lock() {
         *slot = Some(heap_handle.clone());

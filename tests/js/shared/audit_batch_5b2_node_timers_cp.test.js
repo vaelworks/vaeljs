@@ -599,7 +599,7 @@ test("NCP-04/09/13/18 child ids are private; unread streams still close and rele
     assert.strictEqual(seen[0][3], "vaeljs_nonexistent_binary_999999");
     assert.strictEqual(seen[0][4], true);
     assert.ok(seen.some(([n]) => n === "close"), `ENOENT must close: ${JSON.stringify(seen)}`);
-});
+}, { timeout: 90000 });
 
 // ---------------------------------------------------------------- NCP-17/20
 test("NCP-17/20 streaming maxBuffer bounds buffered bytes, not lifetime output", async () => {

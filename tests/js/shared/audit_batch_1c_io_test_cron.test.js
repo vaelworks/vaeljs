@@ -801,28 +801,34 @@ console.log("\\x00\\x1b\\x7f\\u0085\\u2028\\u2029\\u202e");
 test("audit 1C strict leak is detected in either order relative to settle:false", () => {
     const before = expectChildOk(`
 import test, { run } from "vael:test";
-test("strict leak", () => { setTimeout(() => {}, 1000); });
-test("opt out", () => { setTimeout(() => {}, 1000); }, { settle: false });
+const timers = [];
+test("strict leak", () => { timers.push(setTimeout(() => {}, 30000)); });
+test("opt out", () => { timers.push(setTimeout(() => {}, 30000)); }, { settle: false });
 const report = await run({ throwOnFailure: false, settle: { ms: 20 } });
 console.log("UNSETTLED=" + report.unsettled);
+for (const t of timers) clearTimeout(t);
 `);
     assert.ok(before.stdout.includes("UNSETTLED=1"), before.stdout + before.stderr);
 
     const after = expectChildOk(`
 import test, { run } from "vael:test";
-test("opt out", () => { setTimeout(() => {}, 1000); }, { settle: false });
-test("strict leak", () => { setTimeout(() => {}, 1000); });
+const timers = [];
+test("opt out", () => { timers.push(setTimeout(() => {}, 30000)); }, { settle: false });
+test("strict leak", () => { timers.push(setTimeout(() => {}, 30000)); });
 const report = await run({ throwOnFailure: false, settle: { ms: 20 } });
 console.log("UNSETTLED=" + report.unsettled);
+for (const t of timers) clearTimeout(t);
 `);
     assert.ok(after.stdout.includes("UNSETTLED=1"), after.stdout + after.stderr);
 
     const clean = expectChildOk(`
 import test, { run } from "vael:test";
-test("opt out", () => { setTimeout(() => {}, 1000); }, { settle: false });
+const timers = [];
+test("opt out", () => { timers.push(setTimeout(() => {}, 30000)); }, { settle: false });
 test("clean", () => {});
 const report = await run({ throwOnFailure: false, settle: { ms: 20 } });
 console.log("UNSETTLED=" + report.unsettled + " FAILED=" + report.failed);
+for (const t of timers) clearTimeout(t);
 `);
     assert.ok(clean.stdout.includes("UNSETTLED=0"), clean.stdout + clean.stderr);
     assert.ok(clean.stdout.includes("FAILED=0"), clean.stdout + clean.stderr);
@@ -888,13 +894,15 @@ test("audit 1C equal-count timer replacement is unsettled", () => {
     const result = expectChildOk(`
 import test, { run } from "vael:test";
 let timerA;
-test("opt out", () => { timerA = setTimeout(() => {}, 1000); }, { settle: false });
+let timerB;
+test("opt out", () => { timerA = setTimeout(() => {}, 30000); }, { settle: false });
 test("replace", () => {
   clearTimeout(timerA);
-  setTimeout(() => {}, 1000);
+  timerB = setTimeout(() => {}, 30000);
 });
 const report = await run({ throwOnFailure: false, settle: { ms: 20 } });
 console.log("UNSETTLED=" + report.unsettled);
+clearTimeout(timerB);
 `);
     assert.ok(result.stdout.includes("UNSETTLED=1"), result.stdout + result.stderr);
 });

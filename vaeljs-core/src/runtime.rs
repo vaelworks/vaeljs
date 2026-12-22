@@ -192,9 +192,37 @@ static STARTUP_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/start
 /// order is safe). Creation is serialized through
 /// `STARTUP_SNAPSHOT_CREATION_LOCK` so the first blob wins race-free.
 #[cfg(vaeljs_startup_snapshot)]
-static EMBEDDED_SNAPSHOT_CLAIMED: AtomicBool = AtomicBool::new(false);
+const SNAPSHOT_STATE_UNINIT: u8 = 0;
+#[cfg(vaeljs_startup_snapshot)]
+const SNAPSHOT_STATE_STARTUP: u8 = 1;
+#[cfg(vaeljs_startup_snapshot)]
+const SNAPSHOT_STATE_EMBEDDED: u8 = 2;
+#[cfg(vaeljs_startup_snapshot)]
+static SNAPSHOT_INIT_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(SNAPSHOT_STATE_UNINIT);
 #[cfg(vaeljs_startup_snapshot)]
 static STARTUP_SNAPSHOT_CREATION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Runs `f` while holding the snapshot-creation lock and records that an
+/// isolate using V8's default/embedded snapshot has been created if V8's
+/// process-global read-only heap has not yet been initialized from
+/// `STARTUP_SNAPSHOT`.
+pub(crate) fn with_embedded_snapshot_isolate<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(vaeljs_startup_snapshot)]
+    let _guard = {
+        let guard = STARTUP_SNAPSHOT_CREATION_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = SNAPSHOT_INIT_STATE.compare_exchange(
+            SNAPSHOT_STATE_UNINIT,
+            SNAPSHOT_STATE_EMBEDDED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        guard
+    };
+    f()
+}
 
 /// Console-shim variant for snapshot runtimes: identical host construction
 /// to [`console_shim`], but the installer function comes from the startup
@@ -1996,13 +2024,16 @@ impl Default for RuntimeOptions {
 /// Starts the isolated JS policy VM configured via
 /// [`RuntimeOptions::with_permission_policy_source`] and registers it on
 /// the shared permission engine. No-op when no source is configured.
-fn activate_permission_policy(options: &RuntimeOptions) -> Result<(), Error> {
-    let Some(source) = &options.permission_policy_source else {
+fn activate_permission_policy_source(
+    permissions: &std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    source: Option<&std::sync::Arc<str>>,
+) -> Result<(), Error> {
+    let Some(source) = source else {
         return Ok(());
     };
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = source;
+        let _ = (permissions, source);
         Err(Error::NativeBuiltins(
             "ERR_PERMISSION_POLICY_UNSUPPORTED: JavaScript permission policy sources \
              are not supported on wasm32-unknown-unknown"
@@ -2011,7 +2042,7 @@ fn activate_permission_policy(options: &RuntimeOptions) -> Result<(), Error> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        crate::policy_vm::activate_policy_source(&options.permissions, source)
+        crate::policy_vm::activate_policy_source(permissions, source)
             .map_err(|message| Error::NativeBuiltins(format!("permission policy: {message}")))
     }
 }
@@ -2650,6 +2681,7 @@ struct HostRuntimeConfig {
     telemetry_sink: Option<crate::builtins::TelemetrySink>,
     test_filter: Option<String>,
     permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    permission_policy_source: Option<std::sync::Arc<str>>,
 }
 
 impl Default for HostRuntimeConfig {
@@ -2683,6 +2715,7 @@ impl Default for HostRuntimeConfig {
             permissions: std::sync::Arc::new(
                 vaeljs_module_policy::permissions::PermissionEngine::deny_all(),
             ),
+            permission_policy_source: None,
         }
     }
 }
@@ -2891,7 +2924,6 @@ impl Runtime {
     pub fn with_options(options: RuntimeOptions) -> Result<Self, Error> {
         validate_host_modules(&options.host_modules, builtins::active_specifiers())?;
         validate_allow_native_remote(&options)?;
-        activate_permission_policy(&options)?;
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -2948,6 +2980,7 @@ impl Runtime {
             telemetry_sink: options.telemetry_sink,
             test_filter: options.test_filter,
             permissions: options.permissions,
+            permission_policy_source: options.permission_policy_source,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -3079,7 +3112,6 @@ impl Runtime {
     ) -> Result<Self, Error> {
         validate_host_modules(&options.host_modules, builtins::active_specifiers())?;
         validate_allow_native_remote(&options)?;
-        activate_permission_policy(&options)?;
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -3133,6 +3165,7 @@ impl Runtime {
             telemetry_sink: options.telemetry_sink,
             test_filter: options.test_filter,
             permissions: options.permissions,
+            permission_policy_source: options.permission_policy_source,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -3617,11 +3650,17 @@ impl Runtime {
             && host_config.memory_limit.is_none()
             && !cfg!(feature = "test-support")
             && !cfg!(feature = "native-addons")
-            && !EMBEDDED_SNAPSHOT_CLAIMED.load(Ordering::SeqCst)
+            && SNAPSHOT_INIT_STATE.load(Ordering::SeqCst) != SNAPSHOT_STATE_EMBEDDED
         {
+            SNAPSHOT_INIT_STATE.store(SNAPSHOT_STATE_STARTUP, Ordering::SeqCst);
             Some(STARTUP_SNAPSHOT)
         } else {
-            EMBEDDED_SNAPSHOT_CLAIMED.store(true, Ordering::SeqCst);
+            let _ = SNAPSHOT_INIT_STATE.compare_exchange(
+                SNAPSHOT_STATE_UNINIT,
+                SNAPSHOT_STATE_EMBEDDED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             None
         };
         #[cfg(not(vaeljs_startup_snapshot))]
@@ -3709,6 +3748,17 @@ impl Runtime {
                 return Err(error);
             }
         };
+        // Activate the isolated JS policy VM after `JsRuntime::try_new` so
+        // the first runtime in the process initializes V8's global read-only
+        // heap from `STARTUP_SNAPSHOT` before the policy isolate is created.
+        if let Err(error) = activate_permission_policy_source(
+            &host_config.permissions,
+            host_config.permission_policy_source.as_ref(),
+        ) {
+            drop(js);
+            ops.shutdown_background();
+            return Err(error);
+        }
         js.op_state()
             .borrow_mut()
             .put(crate::builtins::VaelActivityFactory(
