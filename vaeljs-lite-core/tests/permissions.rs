@@ -116,12 +116,24 @@ import process from "node:process";
 const ROOT = __ROOT__;
 const CHECKED_FS_OK = __CHECKED_FS_OK__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
-function throwsCode(fn, code, msg) {
-  try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ")"); return; }
+function throwsCode(fn, code, msg, expectedMessage) {
+  try { fn(); } catch (e) {
+    assert(e.code === code, msg + " (got " + e.code + ")");
+    if (expectedMessage !== undefined) {
+      assert(e.message === expectedMessage, msg + " message (got " + JSON.stringify(e.message) + ")");
+    }
+    return;
+  }
   throw new Error("expected throw: " + msg);
 }
-async function rejectsCode(fn, code, msg) {
-  try { await fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ")"); return; }
+async function rejectsCode(fn, code, msg, expectedMessage) {
+  try { await fn(); } catch (e) {
+    assert(e.code === code, msg + " (got " + e.code + ")");
+    if (expectedMessage !== undefined) {
+      assert(e.message === expectedMessage, msg + " message (got " + JSON.stringify(e.message) + ")");
+    }
+    return;
+  }
   throw new Error("expected rejection: " + msg);
 }
 
@@ -215,10 +227,11 @@ if (CHECKED_FS_OK) {
   throwsCode(() => nfs.readFileSync(inFile, "utf8"), "ERR_ACCESS_DENIED", "node fs read windows fail-closed");
   throwsCode(() => vfs.statSync(inFile), "VAEL_PERMISSION_DENIED", "vael stat windows fail-closed");
 }
-throwsCode(() => vfs.readTextFileSync(secretFile), "VAEL_PERMISSION_DENIED", "vael fs read denied sibling");
+throwsCode(() => vfs.readTextFileSync(secretFile), "VAEL_PERMISSION_DENIED", "vael fs read denied sibling", "Permission denied: fs:read");
+await rejectsCode(() => vfs.readTextFile(secretFile), "VAEL_PERMISSION_DENIED", "vael fs async read denied sibling", "Permission denied: fs:read");
 throwsCode(() => nfs.readFileSync(secretFile, "utf8"), "ERR_ACCESS_DENIED", "node fs read denied sibling");
 await rejectsCode(() => nfsp.readFile(secretFile, "utf8"), "ERR_ACCESS_DENIED", "node promises read denied");
-throwsCode(() => vfs.statSync(secretFile), "VAEL_PERMISSION_DENIED", "vael stat denied");
+throwsCode(() => vfs.statSync(secretFile), "VAEL_PERMISSION_DENIED", "vael stat denied", "Permission denied: fs:read");
 throwsCode(() => nfs.statSync(secretFile), "ERR_ACCESS_DENIED", "node stat denied");
 
 const outNew = ROOT + "/out/new.txt";
@@ -230,12 +243,13 @@ if (CHECKED_FS_OK) {
   throwsCode(() => vfs.writeTextFileSync(outNew, "data"), "VAEL_PERMISSION_DENIED", "vael write windows fail-closed");
   throwsCode(() => nfs.writeFileSync(outNew, "data"), "ERR_ACCESS_DENIED", "node write windows fail-closed");
 }
-throwsCode(() => vfs.writeTextFileSync(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael write denied");
+throwsCode(() => vfs.writeTextFileSync(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael write denied", "Permission denied: fs:write");
+await rejectsCode(() => vfs.writeTextFile(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael async write denied", "Permission denied: fs:write");
 throwsCode(() => nfs.writeFileSync(secretNew, "data"), "ERR_ACCESS_DENIED", "node write denied");
 await rejectsCode(() => nfsp.writeFile(secretNew, "data"), "ERR_ACCESS_DENIED", "node promises write denied");
-throwsCode(() => vfs.mkdirSync(ROOT + "/secret/sub"), "VAEL_PERMISSION_DENIED", "vael mkdir denied");
+throwsCode(() => vfs.mkdirSync(ROOT + "/secret/sub"), "VAEL_PERMISSION_DENIED", "vael mkdir denied", "Permission denied: fs:write");
 throwsCode(() => nfs.mkdirSync(ROOT + "/secret/sub"), "ERR_ACCESS_DENIED", "node mkdir denied");
-throwsCode(() => vfs.renameSync(outNew, secretNew), "VAEL_PERMISSION_DENIED", "vael rename to denied denied");
+throwsCode(() => vfs.renameSync(outNew, secretNew), "VAEL_PERMISSION_DENIED", "vael rename to denied denied", "Permission denied: fs:write");
 
 // --- revoke takes effect immediately on both surfaces ------------------------
 const before = perms.querySync({ domain: "env", verb: "read", target: "key:VAEL_PERM_X" });

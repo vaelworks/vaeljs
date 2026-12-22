@@ -336,11 +336,15 @@ fn outcome_value<'s>(
             } else {
                 "Error"
             };
+            let message: std::borrow::Cow<'static, str> = match &error {
+                FsError::PolicyDenied { .. } => std::borrow::Cow::Owned(error.to_string()),
+                _ => std::borrow::Cow::Borrowed("Filesystem operation failed"),
+            };
             for (key, value) in [
                 ("name", name),
                 ("code", error.code().as_str()),
                 // Never transport raw OS diagnostics or input paths.
-                ("message", "Filesystem operation failed"),
+                ("message", message.as_ref()),
             ] {
                 let value = v8::String::new(scope, value).unwrap();
                 set(scope, object, key, value.into());

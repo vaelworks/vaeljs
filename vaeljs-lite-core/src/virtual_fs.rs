@@ -25,13 +25,19 @@ const MAX_HANDLES: usize = 256;
 #[derive(Clone, Debug)]
 pub(crate) struct VfsError {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
 }
 impl VfsError {
     fn new(code: &'static str) -> Self {
         Self {
             code,
-            message: "Virtual filesystem operation failed",
+            message: std::borrow::Cow::Borrowed("Virtual filesystem operation failed"),
+        }
+    }
+    fn policy_denied(verb: &'static str) -> Self {
+        Self {
+            code: "VAEL_PERMISSION_DENIED",
+            message: std::borrow::Cow::Owned(format!("Permission denied: {verb}")),
         }
     }
     pub(crate) fn into_io_error(self) -> io::Error {
@@ -46,7 +52,7 @@ impl VfsError {
 }
 impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for VfsError {}
@@ -645,7 +651,7 @@ fn throw(ctx: &Ctx<'_>, e: VfsError) -> rquickjs::Error {
     {
         return ctx.throw(value);
     }
-    crate::native::throw_coded_error(ctx, None, e.code, e.message)
+    crate::native::throw_coded_error(ctx, None, e.code, &e.message)
 }
 fn flag(options: &Object<'_>, key: &str, default: bool) -> JsResult<bool> {
     Ok(options.get::<_, Option<bool>>(key)?.unwrap_or(default))
@@ -884,13 +890,13 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
                 "symlink" | "ensureSymlink" => vec![(FsVerb::Link, to.as_str())],
                 "cwd" | "uid" | "gid" | "umask" | "directoryRead" | "directoryClose"
                 | "walkRead" | "walkSkip" | "walkClose" => Vec::new(),
-                _ => return Err(throw(&ctx, error("VAEL_PERMISSION_DENIED"))),
+                _ => return Err(throw(&ctx, VfsError::policy_denied("fs:read"))),
             };
             for (verb, target) in checks {
-                if crate::perm_state::check_fs_virtual_snapshot(&snap, verb, target, "vael:fs", &op)
-                    .is_err()
-                {
-                    return Err(throw(&ctx, error("VAEL_PERMISSION_DENIED")));
+                if let Err(denied) = crate::perm_state::check_fs_virtual_snapshot(
+                    &snap, verb, target, "vael:fs", &op,
+                ) {
+                    return Err(throw(&ctx, VfsError::policy_denied(denied.verb.name())));
                 }
             }
             // Recursive descendant authorization before any mutation:
@@ -930,12 +936,10 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
                         &[(FsVerb::Remove, descendant.clone())]
                     };
                     for (verb, target) in checks_for_descendant {
-                        if crate::perm_state::check_fs_virtual_snapshot(
+                        if let Err(denied) = crate::perm_state::check_fs_virtual_snapshot(
                             &snap, *verb, target, "vael:fs", &op,
-                        )
-                        .is_err()
-                        {
-                            return Err(throw(&ctx, error("VAEL_PERMISSION_DENIED")));
+                        ) {
+                            return Err(throw(&ctx, VfsError::policy_denied(denied.verb.name())));
                         }
                     }
                 }

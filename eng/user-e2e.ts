@@ -421,6 +421,8 @@ try {
     const vaelReadDenied = await runCli(ctx.binary, [readVaelScript], { cwd: ws });
     assertNonZero(vaelReadDenied, "vael:fs read without permission");
     assertIncludes(vaelReadDenied.stderr, "VAEL_PERMISSION_DENIED", "vael:fs read denied code");
+    assertIncludes(vaelReadDenied.stderr, "Permission denied: fs:read", "vael:fs read denied msg");
+    assertNotIncludes(vaelReadDenied.stderr, "Filesystem operation failed", "vael:fs read must not emit generic message");
     assertNotIncludes(vaelReadDenied.stderr, "SyntaxError", "vael:fs read must not throw SyntaxError");
 
     // Env access without --allow-env fails cleanly; succeeds with --allow-env=read@key:MY_KEY.

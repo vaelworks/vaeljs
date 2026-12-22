@@ -737,6 +737,10 @@ fn throw(ctx: &Ctx<'_>, error: FsError) -> rquickjs::Error {
     {
         return ctx.throw(value);
     }
+    if matches!(error, FsError::PolicyDenied { .. }) {
+        let message = error.to_string();
+        return crate::native::throw_coded_error(ctx, None, error.code().as_str(), &message);
+    }
     crate::native::throw_coded_error(
         ctx,
         None,
