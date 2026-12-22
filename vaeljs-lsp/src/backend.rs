@@ -2998,6 +2998,11 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 /// was cached — in the cached manifest's own directory, or in any nearer
 /// directory on the discovery chain from `scope_dir` up to that directory.
 fn cached_entry_is_current(entry: &CachedManifest, scope_dir: &Path, stop_dir: &Path) -> bool {
+    // `discovered.manifest_path` is canonicalized (`\\?\C:\...` on Windows)
+    // while callers may pass plain `C:\...` roots; canonicalize both sides
+    // (falling back to the given path) so ancestor/equality checks match.
+    let scope_dir = std::fs::canonicalize(scope_dir).unwrap_or_else(|_| scope_dir.to_path_buf());
+    let stop_dir = std::fs::canonicalize(stop_dir).unwrap_or_else(|_| stop_dir.to_path_buf());
     fn manifest_present(path: &Path) -> bool {
         match std::fs::symlink_metadata(path) {
             Ok(_) => true,
@@ -3018,6 +3023,9 @@ fn cached_entry_is_current(entry: &CachedManifest, scope_dir: &Path, stop_dir: &
             let Some(cached_dir) = path.parent() else {
                 return false;
             };
+            let cached_dir_owned =
+                std::fs::canonicalize(cached_dir).unwrap_or_else(|_| cached_dir.to_path_buf());
+            let cached_dir = cached_dir_owned.as_path();
             let Some(cached_name) = path.file_name().and_then(|name| name.to_str()) else {
                 return false;
             };
@@ -3098,7 +3106,13 @@ fn resolve_manifest_scope(
         if workspace_roots.is_empty() {
             return Some((canon_dir.clone(), canon_dir));
         }
-        if let Some(ws_root) = workspace_roots
+        // Canonicalize roots so `stop_dir` compares equal to canonical
+        // ancestors on Windows (`\\?\C:\...` vs plain `C:\...`).
+        let canonical_roots: Vec<PathBuf> = workspace_roots
+            .iter()
+            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+            .collect();
+        if let Some(ws_root) = canonical_roots
             .iter()
             .filter(|root| canon_dir.starts_with(root))
             .max_by_key(|root| root.as_os_str().len())
@@ -3112,7 +3126,8 @@ fn resolve_manifest_scope(
         && let Some(ws_root) = workspace_roots.first()
         && ws_root.is_dir()
     {
-        return Some((ws_root.clone(), ws_root.clone()));
+        let canonical_root = std::fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.clone());
+        return Some((canonical_root.clone(), canonical_root));
     }
 
     None

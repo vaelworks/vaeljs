@@ -4443,6 +4443,7 @@ Examples:
 
 Docs: https://vaeljs.com/cli/commands/
 ",
+        prog_name = prog_name,
         version = env!("CARGO_PKG_VERSION")
     )
 }
