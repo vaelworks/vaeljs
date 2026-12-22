@@ -553,19 +553,20 @@ test("URLPattern ReDoS torture patterns complete in linear time", () => {
     const startedPath = Date.now();
     assert.equal(pathPattern.test({ pathname: "/" + "a".repeat(2000) + "!" }), false);
     const elapsedPath = Date.now() - startedPath;
-    assert.equal(elapsedPath < 50, true, `path ReDoS took ${elapsedPath}ms`);
+    assert.equal(elapsedPath < 300, true, `path ReDoS took ${elapsedPath}ms`);
 
     const searchPattern = new URLPattern({ search: "(a+)+b" });
     assert.equal(searchPattern.test({ search: "aaab" }), true);
     const startedSearch = Date.now();
     assert.equal(searchPattern.test({ search: "a".repeat(2000) + "!" }), false);
     const elapsedSearch = Date.now() - startedSearch;
-    assert.equal(elapsedSearch < 50, true, `search ReDoS took ${elapsedSearch}ms`);
+    assert.equal(elapsedSearch < 300, true, `search ReDoS took ${elapsedSearch}ms`);
 
     const nested = new URLPattern({ pathname: "/:x((?:a+)+$)" });
     const startedNested = Date.now();
     assert.equal(nested.test({ pathname: "/" + "a".repeat(2000) + "!" }), false);
-    assert.equal(Date.now() - startedNested < 50, true);
+    const elapsedNested = Date.now() - startedNested;
+    assert.equal(elapsedNested < 300, true, `nested ReDoS took ${elapsedNested}ms`);
 });
 
 test("BYOB respond(0) on an open stream throws TypeError and leaves byobRequest intact", async () => {

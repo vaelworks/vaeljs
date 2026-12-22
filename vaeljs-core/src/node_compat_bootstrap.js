@@ -1351,6 +1351,19 @@ function __vaelNodeBootstrap(promiseHooks__CONFIG_PARAM__) {
             host.registerTimerWorkIds(timerWorkIdsReader);
         }
     } catch {}
+    // On the startup-snapshot path `root` was prebuilt at build time
+    // against stub hosts, so `host.__vaelOnEventsBuilt` did not fire
+    // in this runtime. `node:events` is already an eager own entry on
+    // `root`, so capture its pristine ctor/methods here pre-guest when
+    // the callback did not already report them.
+    if (wtEventEmitterCtor === null && __vaelHasOwn(root, "node:events")) {
+        const eventsForBoot = root["node:events"];
+        if (eventsForBoot && typeof eventsForBoot.EventEmitter === "function") {
+            wtEventEmitterCtor = eventsForBoot.EventEmitter;
+            wtListenerCountIntrinsic = wtEventEmitterCtor.prototype.listenerCount;
+            wtOnceIntrinsic = wtEventEmitterCtor.prototype.once;
+        }
+    }
     // W5-1: pristine EventEmitter pieces are captured via the
     // `host.__vaelOnEventsBuilt` callback registered above (fired by
     // `node:events` itself as it is built, before its exports reach

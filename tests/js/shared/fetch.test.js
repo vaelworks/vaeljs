@@ -392,17 +392,19 @@ test("late onProgress throw after ack timeout does not mask VAEL_FETCH_TIMEOUT",
     mkdirSync(dir, { recursive: true });
     try {
         let caught = null;
+        let progressCalls = 0;
         try {
             await download(`http://127.0.0.1:${port}/late-progress`, join(dir, "dl.bin"), {
                 allowPrivateIps: true,
-                timeoutMs: 100,
+                timeoutMs: 1000,
                 onProgress: () => {
-                    // Block well past the 100ms ack deadline, then
+                    progressCalls += 1;
+                    // Block well past the 1000ms ack deadline, then
                     // throw: the worker has already ack-timed-out
                     // and returned `FetchError::Timeout`, so this
                     // late exception must be swallowed/drained into
                     // `VAEL_FETCH_TIMEOUT`, never masking it.
-                    const end = Date.now() + 800;
+                    const end = Date.now() + 1600;
                     while (Date.now() < end) { /* busy-wait past ack deadline */ }
                     throw new Error("late-progress-boom");
                 },
@@ -410,6 +412,7 @@ test("late onProgress throw after ack timeout does not mask VAEL_FETCH_TIMEOUT",
         } catch (err) {
             caught = err;
         }
+        assert.strictEquals(progressCalls, 1, "onProgress invoked exactly once");
         assert.ok(caught instanceof FetchError, `expected FetchError, got ${caught}`);
         assert.strictEquals(
             caught.code,
@@ -459,13 +462,13 @@ test("onProgress returning after ack deadline still surfaces VAEL_FETCH_TIMEOUT"
         try {
             await download(`http://127.0.0.1:${port}/late-ok`, join(dir, "dl.bin"), {
                 allowPrivateIps: true,
-                timeoutMs: 100,
+                timeoutMs: 1000,
                 onProgress: () => {
                     progressCalls += 1;
                     // Block well past the ack deadline, then RETURN
                     // normally: the serialized ack decision must
                     // still let the worker timeout win.
-                    const end = Date.now() + 800;
+                    const end = Date.now() + 1600;
                     while (Date.now() < end) { /* busy-wait past ack deadline */ }
                 },
             });
