@@ -62,7 +62,7 @@ env:
   CARGO_INCREMENTAL: "0"
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml,
   # `eng/size/toolchain`, and the other workflows.
-  RUST_TOOLCHAIN: "1.100.0"
+  RUST_TOOLCHAIN: "1.100.1"
   # Pinned for the zero-dependency npm-compat harness only.
   NODE_VERSION: "26.15.1"
 

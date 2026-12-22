@@ -8,6 +8,8 @@ out=$(INPUT_PACKAGE=vaeljs-std,vaeljs-node-core INPUT_TEST_TARGET=virtual_fs INP
 [[ $out == *'cargo test --locked -p vaeljs-std --no-fail-fast --test virtual_fs -- abc::def'* && $out == *'cargo test --locked -p vaeljs-node-core'* ]]
 out=$(INPUT_SUITE=v8 INPUT_FEATURES=virtual-fs INPUT_NO_FAIL_FAST=false "$BASH" "$script" --dry-run)
 [[ $out == *'--features virtual-fs --retries 1'* ]]
+out=$(INPUT_CARGO_BIN=forge "$BASH" "$script" --dry-run)
+[[ $out == *'forge nextest run --locked -p vaeljs-lite-core --no-fail-fast --retries 0'* ]]
 out=$(INPUT_CARGO_BIN=mbx "$BASH" "$script" --dry-run)
 [[ $out == *'mbx nextest run --locked -p vaeljs-lite-core --no-fail-fast --retries 0'* ]]
 out=$(INPUT_SUITE=node-compat INPUT_RUN_SHARED_JS=true "$BASH" "$script" --dry-run)

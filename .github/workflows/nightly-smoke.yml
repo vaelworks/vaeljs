@@ -28,7 +28,7 @@ env:
   CARGO_INCREMENTAL: "0"
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
   # `eng/size/toolchain`.
-  RUST_TOOLCHAIN: "1.100.0"
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   live-registry-smoke:

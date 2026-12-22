@@ -7,8 +7,8 @@ fail() { echo "Invalid input: $1" >&2; exit 2; }
 suite=${INPUT_SUITE-}; features=${INPUT_FEATURES-}; package=${INPUT_PACKAGE-}
 target=${INPUT_TEST_TARGET-}; filter=${INPUT_TEST_FILTER-}
 no_fail_fast=${INPUT_NO_FAIL_FAST-}; shared_js=${INPUT_RUN_SHARED_JS-}
-# CI sets INPUT_CARGO_BIN=mbx after mr-boxington-action (no cargo shim is
-# installed); local/dry runs default to plain cargo. Allowlisted, never eval'd.
+# CI sets INPUT_CARGO_BIN=forge after setup-forge; local/dry runs default to
+# plain cargo. Allowlisted, never eval'd.
 cargo_bin=${INPUT_CARGO_BIN:-cargo}
 case "$suite" in lite|v8|shared|node-compat) ;; *) fail suite;; esac
 case "$features" in default|no-default-features|node-compat-only|all-features|virtual-fs) ;; *) fail features;; esac
@@ -20,7 +20,7 @@ case "$filter" in -*) fail test_filter ;; esac
 [[ -z $filter || $filter =~ ^[A-Za-z0-9_:.-]+$ ]] || fail test_filter
 case "$no_fail_fast" in true|false) ;; *) fail no_fail_fast;; esac
 case "$shared_js" in true|false) ;; *) fail run_shared_js;; esac
-case "$cargo_bin" in cargo|mbx) ;; *) fail cargo_bin;; esac
+case "$cargo_bin" in cargo|forge|mbx) ;; *) fail cargo_bin;; esac
 run() {
   printf '+'; printf ' %q' "$@"; printf '\n'
   if [[ $dry == false ]]; then "$@"; fi

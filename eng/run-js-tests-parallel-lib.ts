@@ -51,32 +51,66 @@ import {
 import { resolve } from "vael:path";
 import { stdout } from "vael:stdio";
 
-// Observed per-file wall times (seconds, Lite CLI baseline runs
-// 50226273332 / 50230056268 in the Tier 3 plan), rounded to descending
-// buckets. Weights only need relative ordering for LPT; correctness
-// (disjoint union of all discovered files) does not depend on them.
-// Unknown files default to 1.0. Refresh from newer runs when available.
+// Observed per-file wall times / relative cost buckets (Lite CLI and V8
+// baselines, refreshed in Pass 2 to cover newly added audit/compat/spawn
+// suites). Weights only need relative ordering for LPT; correctness (disjoint
+// union of all discovered files) does not depend on them. Unknown files
+// default to 1.0.
 export const DEFAULT_WEIGHTS: Record<string, number> = {
   "audit_batch_4a1_buffer_sd_punycode.test.js": 180,
+  "node_http2_transport.test.js": 110,
+  "node_quic_parity.test.js": 94,
   "audit_batch_4a2_node_qs_url_path.test.js": 90,
   "audit_batch_4b_node_streams_events.test.js": 75,
-  "node_http2_transport.test.js": 110,
   "node_http2_parity.test.js": 75,
-  "node_quic_parity.test.js": 94,
+  "exec_script_runners.test.js": 70,
+  "audit_batch_5b2_node_timers_cp.test.js": 65,
+  "audit_batch_6a2_node_http.test.js": 55,
+  "audit_batch_6b2_node_h2_quic.test.js": 50,
+  "web_urlpattern_byob.test.js": 48,
+  "audit_batch_4c2_node_test_perf_async.test.js": 45,
   "node_compat.test.js": 45,
+  "audit_batch_7b2_node_sea_sqlite.test.js": 42,
+  "node_top5000_compat.test.js": 40,
   "node_compat_tier1.test.js": 40,
   "node_compat_tier1_fixes.test.js": 39,
+  "audit_batch_4c1_node_util_sys_console.test.js": 38,
   "audit_batch_3a_crypto_vault_ssh.test.js": 37,
+  "exec.test.js": 35,
+  "audit_batch_6a1_node_net_tls.test.js": 35,
+  "node_compat_phase3c.test.js": 32,
   "audit_batch_3c_db.test.js": 30,
+  "node_compat_spawn.test.js": 30,
+  "db_custom_providers.test.js": 28,
   "node_worker_threads.test.js": 25,
+  "node_top1000_compat.test.js": 25,
+  "audit_batch_7b1_node_mod_ffi.test.js": 24,
+  "audit_wave1c_core_js.test.js": 24,
+  "web_websocket.test.js": 22,
   "fetch.test.js": 20,
+  "telemetry.test.js": 20,
+  "audit_batch_5a2_node_os_tty_process.test.js": 20,
   "web_globals_and_fetch.test.js": 18,
+  "concurrency.test.ts": 18,
+  "audit_batch_2b_exec_os_unix.test.js": 16,
   "crypto.test.js": 15,
+  "audit_batch_6b1_node_dns_dgram.test.js": 15,
+  "audit_batch_7a1_node_vm_repl.test.js": 14,
+  "audit_batch_7a2_node_v8_wt.test.js": 14,
+  "audit_batch_1c_io_test_cron.test.js": 14,
   "fs.test.js": 12,
+  "config.test.js": 12,
+  "log_trace_v01.test.js": 12,
+  "s3.test.js": 12,
   "node_compat_buffer_statics.test.js": 10,
   "node_compat_fs_callbacks.test.js": 10,
   "node_sqlite_parity.test.js": 10,
+  "audit_batch_1b_core_js.test.js": 10,
+  "audit_batch_5a1_node_fs_constants.test.js": 10,
+  "web_wintertc_globals.test.js": 10,
+  "node_sea_repl.test.js": 10,
   "ssh.test.js": 8,
+  "app.test.ts": 8,
   "wpt_url.test.js": 0.5,
 };
 export const DEFAULT_WEIGHT = 1.0;

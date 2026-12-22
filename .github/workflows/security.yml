@@ -217,14 +217,16 @@ jobs:
           ver=$(python3 -c 'import tomllib; pkgs=[p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="v8"]; print(pkgs[0])')
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache Cargo dependencies and v8 gn_out for CodeQL
+      - name: Cache Cargo dependencies and build artifacts for CodeQL
         if: matrix.language == 'rust'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/cache
+            ~/.cargo/registry/src
             ~/.cargo/git/db
-            target/debug/build/gn_out
+            ~/.cargo/git/checkouts
+            target/debug/build
           key: codeql-rust-${{ runner.os }}-v8-${{ steps.v8_ver.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             codeql-rust-${{ runner.os }}-v8-${{ steps.v8_ver.outputs.version }}-
@@ -251,6 +253,7 @@ jobs:
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
+          upload-database: false
 
   workflow-lint:
     name: Workflow Lint (actionlint + zizmor)
