@@ -557,7 +557,7 @@ jobs:
           VJS_BIN=./target/debug/vjs ./target/debug/vjs --allow-all tests/node_compat/run.mjs >"${compat_log}" 2>&1 &
           compat_pid=$!
           parallel_rc=0
-          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 4 --extra examples/webapp/app.test.ts 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts' || parallel_rc=$?
+          ./target/debug/vjs --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs --workers 3 --extra examples/webapp/app.test.ts 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts' || parallel_rc=$?
           compat_rc=0
           wait "${compat_pid}" || compat_rc=$?
           echo "=== tests/node_compat/run.mjs output ==="
@@ -1063,7 +1063,7 @@ jobs:
           VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite --allow-all tests/node_compat/run.mjs >"${compat_log}" 2>&1 &
           compat_pid=$!
           parallel_rc=0
-          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 4 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts' || parallel_rc=$?
+          ./target/debug/vjs-lite --allow-all eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 3 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts' || parallel_rc=$?
           compat_rc=0
           wait "${compat_pid}" || compat_rc=$?
           echo "=== tests/node_compat/run.mjs output ==="
