@@ -5134,9 +5134,7 @@ function attempt(label, fn) {
 attempt("appx", () => get("APP_X"));
 attempt("private", () => get("APP_PRIVATE"));
 // Non-vacuous grant proof: exact `path:` queries report granted/denied
-// per tree (a `tree:` scope query is only "conditional" by design), so
-// the Windows fail-closed infile/writeout denials asserted by the Rust
-// tests cannot pass merely because a grant is missing.
+// per tree (a `tree:` scope query is only "conditional" by design).
 attempt("fs_in_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:in/a.txt" }).state);
 attempt("fs_out_write", () => Vael.permissions.querySync({ domain: "fs", verb: "write", target: "path:out/new.txt" }).state);
 attempt("fs_secret_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:secret/b.txt" }).state);
@@ -5212,10 +5210,8 @@ fn permission_flags_scope_env_and_fs_from_cwd() {
         perm_contains_line(&out, "private:ERR:VAEL_PERMISSION_DENIED"),
         "{out}"
     );
-    // Non-vacuous grant proof on ALL platforms (including Windows):
-    // querySync reports the granted trees as granted and secret as
-    // denied, so the Windows fail-closed assertions below cannot pass
-    // merely because a grant is missing.
+    // Non-vacuous grant proof on all platforms: querySync reports the
+    // granted trees as granted and secret as denied.
     assert!(perm_contains_line(&out, "fs_in_read:granted"), "{out}");
     assert!(perm_contains_line(&out, "fs_out_write:granted"), "{out}");
     assert!(perm_contains_line(&out, "fs_secret_read:denied"), "{out}");
@@ -5227,21 +5223,8 @@ fn permission_flags_scope_env_and_fs_from_cwd() {
         perm_contains_line(&out, "fs_secret_tree_read:denied"),
         "{out}"
     );
-    // Windows checked filesystem operations fail closed even inside
-    // granted trees (Phase 6 handle-relative opens pending).
-    if cfg!(windows) {
-        assert!(
-            perm_contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"),
-            "{out}"
-        );
-        assert!(
-            perm_contains_line(&out, "writeout:ERR:ERR_ACCESS_DENIED"),
-            "{out}"
-        );
-    } else {
-        assert!(perm_contains_line(&out, "infile:hello"), "{out}");
-        assert!(perm_contains_line(&out, "writeout:ok"), "{out}");
-    }
+    assert!(perm_contains_line(&out, "infile:hello"), "{out}");
+    assert!(perm_contains_line(&out, "writeout:ok"), "{out}");
     assert!(
         perm_contains_line(&out, "secretfile:ERR:ERR_ACCESS_DENIED"),
         "{out}"

@@ -1050,7 +1050,8 @@ const LAZY_GROUP_FS_SOURCE: &str = lazy_group_factory!(
 
 const LAZY_GROUP_CHILD_PROCESS_SOURCE: &str = lazy_group_factory!(
     r#"    const { toFsPath } = deps._getInternal("fs");
-    const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
+    const { Readable, Writable } = deps._getBuiltin("node:stream");
+    const { kReadableState } = deps._getInternal("stream");"#,
     concat!(
         include_str!("js/child_process_sync.js"),
         "\n",

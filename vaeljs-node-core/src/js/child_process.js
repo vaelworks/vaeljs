@@ -301,18 +301,26 @@
                 const buf = toBuffer(chunk);
                 // SEC-H4.1 (post-exit JS heap drain): once the child has
                 // exited and the stream is being force-drained, cap the
-                // total bytes pushed into the unread JS Readable at the
-                // child's maxBuffer. Past the cap, stop pulling and end
-                // the stream — remaining native pipe bytes are discarded
-                // natively instead of buffered into the JS heap.
+                // bytes buffered into an unread/paused JS Readable at
+                // the child's maxBuffer. Actively consumed flowing
+                // streams (`'data'` / `resume()`) deliver chunks without
+                // accumulating in `Readable`, so they drain to EOF.
                 if (streamState.drain) {
-                    streamState.drainBytes += buf.length;
                     const drainCap = getChildState(child).drainCapBytes === undefined ? 10485760 : getChildState(child).drainCapBytes;
-                    if (streamState.drainBytes > drainCap) {
-                        streamState.ended = true;
-                        stream.push(null);
-                        markChildStreamDone(child, which);
-                        return;
+                    const rs = stream[kReadableState];
+                    const willBuffer = !rs
+                        || rs.flowing !== true
+                        || rs.bufferLength > 0
+                        || (stream.listenerCount("data") === 0 && !rs.resumed);
+                    if (willBuffer) {
+                        const buffered = rs ? rs.bufferLength : streamState.drainBytes;
+                        if (!rs) streamState.drainBytes += buf.length;
+                        if (buffered + buf.length > drainCap) {
+                            streamState.ended = true;
+                            stream.push(null);
+                            markChildStreamDone(child, which);
+                            return;
+                        }
                     }
                 }
                 const more = stream.push(buf);

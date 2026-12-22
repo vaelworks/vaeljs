@@ -226,9 +226,12 @@ fn win_final_path_dos(file: &File) -> Result<String, FsError> {
 }
 
 /// Verifies an opened handle is not a reparse point and its final DOS
-/// path equals both the canonical spelling of `expected` and the
-/// policy-checked `expected` path itself (case-insensitively), so
-/// `subst`/short-name/ancestor-junction aliases cannot diverge.
+/// path matches `expected` on the same drive: `actual_path` must equal
+/// the canonical spelling of `expected` (case-insensitively), and
+/// `expected` must match `actual_path` component-by-component on the
+/// same drive (allowing divergence only on `Normal` components in
+/// `expected` that carry an OS 8.3 short-name form such as `RUNNER~1`,
+/// so `subst` drive aliases and ancestor junctions still fail closed).
 #[cfg(windows)]
 pub(crate) fn win_verify_opened(
     file: &File,
@@ -244,7 +247,7 @@ pub(crate) fn win_verify_opened(
     };
     let actual = strip_windows_verbatim_prefix_str(&win_final_path_dos(file)?);
     let actual_path = Path::new(&actual);
-    if win_path_eq_ci(actual_path, &canonical) && win_path_eq_ci(actual_path, expected) {
+    if win_path_eq_ci(actual_path, &canonical) && win_path_matches_expected(actual_path, expected) {
         Ok(())
     } else {
         Err(FsError::PolicyDenied { verb })
@@ -254,7 +257,9 @@ pub(crate) fn win_verify_opened(
 /// Verifies an opened reparse-point handle sits directly at `expected`
 /// under its canonical non-reparse parent (never following the leaf
 /// reparse point itself, and failing closed if an ancestor was swapped
-/// or an alias such as `subst`/8.3 short name diverges).
+/// or a `subst`/non-8.3 alias diverges; same-drive OS 8.3 short-name
+/// components such as `RUNNER~1` are allowed when the canonical parent
+/// matches).
 #[cfg(windows)]
 fn win_verify_reparse_leaf(
     file: &File,
@@ -277,7 +282,9 @@ fn win_verify_reparse_leaf(
     let canonical_leaf = canonical_parent.join(expected_name);
     let actual = strip_windows_verbatim_prefix_str(&win_final_path_dos(file)?);
     let actual_path = Path::new(&actual);
-    if win_path_eq_ci(actual_path, &canonical_leaf) && win_path_eq_ci(actual_path, expected) {
+    if win_path_eq_ci(actual_path, &canonical_leaf)
+        && win_path_matches_expected(actual_path, expected)
+    {
         Ok(())
     } else {
         Err(FsError::PolicyDenied { verb })
@@ -460,29 +467,73 @@ fn win_same_file(a: &Path, b: &Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// Returns `true` when `component` contains a DOS 8.3 short-name marker
+/// (`~<ascii_digit>`, e.g. `RUNNER~1`).
+#[cfg(any(windows, test))]
+fn is_win_83_short_component(component: &str) -> bool {
+    component.match_indices('~').any(|(index, _)| {
+        component[index + 1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+    })
+}
+
+#[cfg(windows)]
+fn win_norm_components(path: &Path) -> Option<Vec<(bool, String)>> {
+    // Normalize `\\?\`/`//?/` verbatim prefixes first so a plain
+    // `C:\foo` compares equal to (and a descendant of) `\\?\C:\foo`.
+    let stripped = strip_windows_verbatim_prefix(path);
+    let mut out = Vec::new();
+    for c in stripped.components() {
+        match c {
+            Component::Normal(part) => {
+                out.push((true, part.to_string_lossy().to_ascii_lowercase()));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                out.push((false, c.as_os_str().to_string_lossy().to_ascii_lowercase()));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Case-insensitive component-wise path equality (Windows semantics
 /// for the common case; case-sensitive volumes remain a documented
 /// residual in spec §5.1 #3 mitigation via final-path verification).
 #[cfg(windows)]
 fn win_path_eq_ci(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| -> Option<Vec<String>> {
-        // Normalize `\\?\`/`//?/` verbatim prefixes first so a plain
-        // `C:\foo` compares equal to (and a descendant of) `\\?\C:\foo`.
-        let stripped = strip_windows_verbatim_prefix(p);
-        let mut out = Vec::new();
-        for c in stripped.components() {
-            match c {
-                Component::Normal(part) => out.push(part.to_string_lossy().to_ascii_lowercase()),
-                Component::Prefix(_) | Component::RootDir => {
-                    out.push(c.as_os_str().to_string_lossy().to_ascii_lowercase());
-                }
-                Component::CurDir => {}
-                Component::ParentDir => return None,
-            }
-        }
-        Some(out)
+    matches!(
+        (win_norm_components(a), win_norm_components(b)),
+        (Some(x), Some(y)) if x == y
+    )
+}
+
+/// Component-wise match between an opened handle's canonical `actual`
+/// path and `expected`, keeping drive letters, root, component count,
+/// and non-8.3 components identical while allowing OS 8.3 short-name
+/// components (`~<digit>`, e.g. `RUNNER~1`) in `expected` to expand to
+/// their canonical long names when `win_path_eq_ci(actual, canonical)`
+/// already holds.
+#[cfg(windows)]
+fn win_path_matches_expected(actual: &Path, expected: &Path) -> bool {
+    let (Some(actual_parts), Some(expected_parts)) =
+        (win_norm_components(actual), win_norm_components(expected))
+    else {
+        return false;
     };
-    matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+    if actual_parts.len() != expected_parts.len() {
+        return false;
+    }
+    actual_parts
+        .iter()
+        .zip(expected_parts.iter())
+        .all(|((a_normal, a_str), (e_normal, e_str))| {
+            *a_normal == *e_normal
+                && (a_str == e_str || (*e_normal && is_win_83_short_component(e_str)))
+        })
 }
 
 /// Case-insensitive `path == prefix || path` starts with `prefix`.
@@ -4486,6 +4537,63 @@ mod tests {
         assert_eq!(
             win_verify_opened(&opened, &root.join("other.txt"), "fs:read")
                 .expect_err("mismatched expected path denied")
+                .code(),
+            crate::fs::FsErrorCode::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn win_83_short_component_detection() {
+        assert!(is_win_83_short_component("RUNNER~1"));
+        assert!(is_win_83_short_component("PROGRA~2.TXT"));
+        assert!(!is_win_83_short_component("runneradmin"));
+        assert!(!is_win_83_short_component("foo~bar"));
+        assert!(!is_win_83_short_component("trailing~"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_verify_opened_allows_same_drive_83_short_name_and_rejects_mismatch() {
+        // Same-drive 8.3 short-name expansion (`RUNNER~1` -> `runneradmin`)
+        // matches when all other components and drive letter match.
+        let actual = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\file.txt");
+        let short_same_drive = Path::new(r"C:\Users\RUNNER~1\AppData\Local\Temp\file.txt");
+        assert!(win_path_matches_expected(actual, short_same_drive));
+
+        // Different drive (`subst` `Z:` -> `C:`) must fail closed even when
+        // an 8.3 component is present.
+        let diff_drive = Path::new(r"Z:\Users\RUNNER~1\AppData\Local\Temp\file.txt");
+        assert!(!win_path_matches_expected(actual, diff_drive));
+
+        // Non-8.3 component mismatch on the same drive must fail closed.
+        let non_83_mismatch = Path::new(r"C:\Users\RUNNER~1\Other\Local\Temp\file.txt");
+        assert!(!win_path_matches_expected(actual, non_83_mismatch));
+
+        // Parent traversal or different component count must fail closed.
+        let parent_dir = Path::new(r"C:\Users\RUNNER~1\AppData\Local\Temp\..\Temp\file.txt");
+        assert!(!win_path_matches_expected(actual, parent_dir));
+        let shorter = Path::new(r"C:\Users\RUNNER~1\Temp\file.txt");
+        assert!(!win_path_matches_expected(actual, shorter));
+
+        // End-to-end check on raw `tempfile::tempdir()` (which carries
+        // `RUNNER~1` on GitHub Actions Windows runners) and `win_verify_opened`
+        // failing closed on a different drive.
+        let raw_dir = tempfile::tempdir().expect("tempdir");
+        let raw_file = raw_dir.path().join("probe.txt");
+        std::fs::write(&raw_file, b"ok").unwrap();
+        let read_opts = CheckedOpenOptions {
+            read: true,
+            ..Default::default()
+        };
+        let opened = open_checked_nofollow(&raw_file, &read_opts).expect("open raw temp path");
+        win_verify_opened(&opened, &raw_file, "fs:read").expect("raw temp path verify");
+        let listed = read_dir_checked_nofollow(raw_dir.path()).expect("list raw temp dir");
+        assert!(listed.iter().any(|e| e.name == "probe.txt" && e.is_file));
+
+        let other_drive = Path::new(r"Z:\Users\RUNNER~1\probe.txt");
+        assert_eq!(
+            win_verify_opened(&opened, other_drive, "fs:read")
+                .expect_err("different drive must be denied")
                 .code(),
             crate::fs::FsErrorCode::PolicyDenied
         );
