@@ -134,7 +134,7 @@ impl FsState {
             return Ok(());
         }
         let snap = self.perm_snapshot();
-        crate::perm_state::check_fs_host_snapshot(&snap, verb, path, "vael:fs", op).map_err(
+        crate::perm_state::check_fs_host_snapshot_handle(&snap, verb, path, "vael:fs", op).map_err(
             |denied| FsError::PolicyDenied {
                 verb: denied.verb.name(),
             },
@@ -154,14 +154,25 @@ impl FsState {
         if snap.fast_path {
             return Ok(PathBuf::from(path));
         }
-        crate::perm_state::check_fs_host_snapshot_checked(
-            &snap,
-            verb,
-            path,
-            follow_leaf_allowed,
-            "vael:fs",
-            op,
-        )
+        if matches!(op, "realpath" | "readlink") {
+            crate::perm_state::check_fs_host_snapshot_checked(
+                &snap,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "vael:fs",
+                op,
+            )
+        } else {
+            crate::perm_state::check_fs_host_snapshot_handle_checked(
+                &snap,
+                verb,
+                path,
+                follow_leaf_allowed,
+                "vael:fs",
+                op,
+            )
+        }
         .map_err(|denied| FsError::PolicyDenied {
             verb: denied.verb.name(),
         })
@@ -204,22 +215,33 @@ impl FsState {
             self.check_fs(fs_verb, &path.to_string_lossy(), op)
         }
     }
-    /// Directory `renameat` relocates a whole subtree atomically, so
-    /// per-descendant authorization during the move itself is
-    /// impossible. Fail closed unless the engine query proves the
-    /// entire source tree uniformly granted.
-    fn ensure_directory_rename_atomic(&self, src: &str) -> NativeResult<()> {
+    fn checked_rename_authorize<'a>(
+        &'a self,
+        op: &'a str,
+        atomic_src: Option<&'a std::path::Path>,
+    ) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> NativeResult<()> + 'a {
+        use vaeljs_module_policy::permissions::FsVerb;
+        move |path, verb, is_directory| {
+            if is_directory
+                && verb == CheckedFsVerb::Remove
+                && atomic_src.is_none_or(|src| path == src)
+            {
+                self.ensure_directory_tree_granted(path)?;
+            }
+            let fs_verb = match verb {
+                CheckedFsVerb::Read => FsVerb::Read,
+                CheckedFsVerb::List => FsVerb::List,
+                CheckedFsVerb::Write => FsVerb::Write,
+                CheckedFsVerb::Remove => FsVerb::Remove,
+                CheckedFsVerb::Metadata => FsVerb::Metadata,
+                CheckedFsVerb::Link => FsVerb::Link,
+                CheckedFsVerb::Watch => FsVerb::Watch,
+            };
+            self.check_fs(fs_verb, &path.to_string_lossy(), op)
+        }
+    }
+    fn ensure_directory_tree_granted(&self, src_path: &std::path::Path) -> NativeResult<()> {
         use vaeljs_module_policy::permissions::{FsVerb, PermissionDomain, PermissionState};
-        if self.unrestricted_fast_path.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let src_path = std::path::Path::new(src);
-        let Ok(meta) = std::fs::symlink_metadata(src_path) else {
-            return Ok(());
-        };
-        if !meta.is_dir() {
-            return Ok(());
-        }
         let snap = self.perm_snapshot();
         if snap.fast_path {
             return Ok(());
@@ -231,6 +253,22 @@ impl FsState {
         {
             Ok(PermissionState::Granted) => Ok(()),
             _ => Err(Self::policy_denied(FsVerb::Remove)),
+        }
+    }
+    /// Directory `renameat` relocates a whole subtree atomically, so
+    /// per-descendant authorization during the move itself is
+    /// impossible. Fail closed unless the engine query proves the
+    /// entire source tree uniformly granted.
+    fn ensure_directory_rename_atomic(&self, src: &str) -> NativeResult<()> {
+        if self.unrestricted_fast_path.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let src_path = std::path::Path::new(src);
+        match stat_checked_nofollow(src_path, false) {
+            Ok(info) if info.is_directory => self.ensure_directory_tree_granted(src_path),
+            Ok(_) => Ok(()),
+            Err(err) if err.code() == FsErrorCode::NotFound => Ok(()),
+            Err(err) => Err(err),
         }
     }
     /// Pre-authorizes every descendant of a recursive source tree before
@@ -1561,7 +1599,8 @@ fn execute(
                     if fast {
                         rename(p, to)?;
                     } else {
-                        rename_checked_nofollow(path, dest)?;
+                        let mut authorize = state.checked_rename_authorize(op, None);
+                        rename_checked_nofollow_authorized(path, dest, &mut authorize)?;
                     }
                 }
                 "copyFile" => {
@@ -1598,7 +1637,7 @@ fn execute(
                     if fast {
                         move_entry(p, to, move_options)?;
                     } else {
-                        let mut authorize = state.checked_authorize(op);
+                        let mut authorize = state.checked_rename_authorize(op, Some(path));
                         move_checked_nofollow_authorized(path, dest, move_options, &mut authorize)?;
                     }
                 }

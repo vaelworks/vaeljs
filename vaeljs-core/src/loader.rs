@@ -627,7 +627,7 @@ impl FileModuleLoader {
         if *fast {
             return Ok(path.to_path_buf());
         }
-        crate::perm_state::check_fs_host_checked(
+        crate::perm_state::check_fs_host_handle_checked(
             engine,
             cwd,
             vaeljs_module_policy::permissions::FsVerb::Read,
@@ -650,13 +650,13 @@ impl FileModuleLoader {
         matches!(&self.perm, Some((_, _, false)))
     }
 
-    /// Reads a checked local module file. On Unix in checked mode the
-    /// bytes come from a handle-relative `O_NOFOLLOW` open
-    /// (`read_file_checked_nofollow`), so a symlink swapped in after
-    /// the `fs:read` path check cannot redirect the read (F-13
-    /// TOCTOU). Other modes keep the plain path read.
+    /// Reads a checked local module file. On Unix and Windows in checked mode
+    /// the bytes come from a handle-relative/reparse-verified open
+    /// (`read_file_checked_nofollow`), so a symlink or junction swapped in after
+    /// the `fs:read` path check cannot redirect the read (F-13 TOCTOU). Other
+    /// modes keep the plain path read.
     fn read_local_module_bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self.loader_is_checked() {
             return vaeljs_std::fs::read_file_checked_nofollow(
                 path,
@@ -2072,10 +2072,10 @@ fn read_local_attribute_bytes(
 ) -> Result<Vec<u8>, JsErrorBox> {
     use std::io::Read;
     let limit = vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES as u64 + 1;
-    // Checked mode on Unix: handle-relative `O_NOFOLLOW` read so a
-    // symlink swapped in after the `fs:read` check cannot redirect
+    // Checked mode on Unix/Windows: handle-verified no-follow read so a
+    // symlink/junction swapped in after the `fs:read` check cannot redirect
     // the attribute-module bytes (F-13).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if checked {
         return vaeljs_std::fs::read_file_checked_nofollow(
             path,
@@ -2085,7 +2085,7 @@ fn read_local_attribute_bytes(
         )
         .map_err(|source| JsErrorBox::generic(format!("cannot load {display}: {source}")));
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = checked;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,

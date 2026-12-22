@@ -18,6 +18,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readTextFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -265,12 +266,27 @@ function assertNonZero(res: ExecResult, label: string): void {
 
 /** Create a fresh temp workspace and guarantee recursive cleanup via `try/finally`. */
 async function withTempWorkspace<T>(prefix: string, fn: (ws: string) => Promise<T>): Promise<T> {
-  const ws = mkdtempSync({ prefix });
+  const rawWs = mkdtempSync({ prefix });
   try {
+    let ws = realpathSync(rawWs);
+    // Strip Windows verbatim prefixes (`\\?\C:\...` -> `C:\...`,
+    // `\\?\UNC\server\share\...` -> `\\server\share\...`) so CLI permission
+    // flags (`--allow-fs=...@tree:<ws>`) pass guest-selector validation while
+    // avoiding Windows 8.3 short `%TEMP%` names (e.g. `RUNNER~1`).
+    if (WINDOWS) {
+      if (ws.startsWith("\\\\?\\UNC\\")) {
+        ws = "\\\\" + ws.slice(8);
+      } else if (ws.startsWith("\\\\?\\")) {
+        const stripped = ws.slice(4);
+        if (/^[A-Za-z]:\\/.test(stripped)) {
+          ws = stripped;
+        }
+      }
+    }
     return await fn(ws);
   } finally {
     try {
-      rmSync(ws, { recursive: true });
+      rmSync(rawWs, { recursive: true });
     } catch {
       // Best-effort cleanup if a handle lingered briefly on Windows.
     }

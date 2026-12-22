@@ -420,13 +420,14 @@ fn validate_windows_component(
     if reserved {
         return Err(PermissionError::InvalidTarget);
     }
-    // Reject ambiguous DOS 8.3 short-name aliases such as `FOO~1`.
-    if let Some((_, rest)) = component.split_once('~')
-        && rest
+    // Reject ambiguous DOS 8.3 short-name aliases such as `FOO~1` or
+    // `foo~bar~1`.
+    if component.match_indices('~').any(|(index, _)| {
+        component[index + 1..]
             .chars()
             .next()
             .is_some_and(|character| character.is_ascii_digit())
-    {
+    }) {
         return Err(PermissionError::InvalidTarget);
     }
     Ok(())
@@ -2474,6 +2475,26 @@ mod tests {
         assert_eq!(
             candidate_from_event(&event, Platform::Unix),
             Err(PermissionError::InvalidEvent)
+        );
+    }
+
+    #[test]
+    fn windows_platform_rejects_multi_tilde_short_names() {
+        let base = Path::new(r"C:\work");
+        for bad in [
+            r"path:C:\work\foo~bar~1",
+            r"path:C:\work\foo~bar~1.txt",
+            r"tree:C:\work\a~b~2\sub",
+        ] {
+            assert_eq!(
+                FsSelector::parse(bad, base),
+                Err(PermissionError::InvalidTarget),
+                "expected multi-tilde 8.3 rejection for {bad}"
+            );
+        }
+        assert!(
+            FsSelector::parse(r"path:C:\work\foo~bar.txt", base).is_ok(),
+            "non-numeric tilde component should stay valid"
         );
     }
 

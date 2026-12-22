@@ -60,14 +60,21 @@ fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
         .build()
 }
 
-/// Whether checked filesystem operations can succeed on this platform.
-/// Windows checked mode fails closed for every operation until Phase 6
-/// handle-relative opens land (`vaeljs-std/src/fs/checked.rs`), so mixed
-/// env/fs scripts branch on this placeholder: granted-tree successes on
-/// Unix, explicit fail-closed denials on Windows. Pure env/permission
-/// assertions stay unconditional on both.
+/// Whether handle-checked filesystem operations (`vael:fs`, `node:fs`
+/// handle-verified primitives) can succeed on this platform. Both
+/// Unix (`rustix`/dirfd) and Windows (`vaeljs-std` handle-verified
+/// nofollow) support checked filesystem access; path-based opaque
+/// providers still fail closed on Windows (see [`provider_fs_ok`]).
 #[cfg(feature = "node-compat")]
 fn checked_fs_ok() -> &'static str {
+    "true"
+}
+
+/// Whether path-based opaque providers (`vael:keepass`, `fs.watch`,
+/// etc.) can open granted host paths on this platform. These still
+/// fail closed on Windows.
+#[cfg(all(feature = "vael-env", feature = "vael-fs", feature = "node-compat"))]
+fn provider_fs_ok() -> &'static str {
     if cfg!(unix) { "true" } else { "false" }
 }
 
@@ -239,10 +246,17 @@ const secretNew = ROOT + "/secret/new.txt";
 if (CHECKED_FS_OK) {
   vfs.writeTextFileSync(outNew, "data");
   assert(nfs.readFileSync(outNew, "utf8") === "data", "vael write visible to node");
+  const unlinkTarget = ROOT + "/out/unlink-async.txt";
+  vfs.writeTextFileSync(unlinkTarget, "bye");
+  await nfsp.unlink(unlinkTarget);
+  assert(!nfs.existsSync(unlinkTarget), "node promises unlink inside allowed tree");
+  throwsCode(() => nfs.cpSync(ROOT + "/in/missing.txt", ROOT + "/out/missing-copy.txt"), "ENOENT", "node cpSync missing src returns ENOENT");
+  await rejectsCode(() => nfsp.cp(ROOT + "/in/missing.txt", ROOT + "/out/missing-copy.txt"), "ENOENT", "node promises cp missing src returns ENOENT");
 } else {
   throwsCode(() => vfs.writeTextFileSync(outNew, "data"), "VAEL_PERMISSION_DENIED", "vael write windows fail-closed");
   throwsCode(() => nfs.writeFileSync(outNew, "data"), "ERR_ACCESS_DENIED", "node write windows fail-closed");
 }
+await rejectsCode(() => nfsp.unlink(secretFile), "ERR_ACCESS_DENIED", "node promises unlink denied sibling");
 throwsCode(() => vfs.writeTextFileSync(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael write denied", "Permission denied: fs:write");
 await rejectsCode(() => vfs.writeTextFile(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael async write denied", "Permission denied: fs:write");
 throwsCode(() => nfs.writeFileSync(secretNew, "data"), "ERR_ACCESS_DENIED", "node write denied");
@@ -720,6 +734,7 @@ import * as nfsp from "node:fs/promises";
 import { os as envOs, set as envSet } from "vael:os/env";
 const ROOT = __ROOT__;
 const CHECKED_FS_OK = __CHECKED_FS_OK__;
+const PROVIDER_FS_OK = __PROVIDER_FS_OK__;
 function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
 function throwsCode(fn, code, msg) {
   try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ": " + e.message + ")"); return; }
@@ -744,7 +759,7 @@ throwsCode(() => kp.openFileSync(ROOT + "/secret/vault.kdbx", { password: "x" })
 await rejectsCode(() => kp.openFile(ROOT + "/secret/vault.kdbx", { password: "x" }), "VAEL_PERMISSION_DENIED", "keepass openFile denied outside tree");
 throwsCode(() => kp.openSync(new Uint8Array([1, 2, 3]), { password: "x", keyFilePath: ROOT + "/secret/key.key" }), "VAEL_PERMISSION_DENIED", "keepass keyFilePath denied outside tree");
 const createdDb = kp.create();
-if (CHECKED_FS_OK) {
+if (PROVIDER_FS_OK) {
   createdDb.saveAsSync(ROOT + "/out/saved.kdbx", { password: "pw" });
   assert(nfs.existsSync(ROOT + "/out/saved.kdbx"), "granted keepass saveAsSync wrote file");
   createdDb.saveSync();
@@ -760,6 +775,13 @@ if (CHECKED_FS_OK) {
   throwsCode(() => createdDb.saveSync(), "VAEL_KEEPASS_INVALID", "keepass saveSync unbound windows");
 }
 assert(createdDb.toBytesSync({ password: "pw" }).length > 0, "keepass in-memory toBytesSync remains allowed");
+if (!PROVIDER_FS_OK) {
+  // Windows path-based realpath/readlink stay fail-closed even inside granted trees.
+  throwsCode(() => vfs.realpathSync(ROOT + "/in/a.txt"), "VAEL_PERMISSION_DENIED", "vael realpathSync windows fail-closed");
+  throwsCode(() => vfs.readlinkSync(ROOT + "/in/a.txt"), "VAEL_PERMISSION_DENIED", "vael readlinkSync windows fail-closed");
+  throwsCode(() => nfs.realpathSync(ROOT + "/in/a.txt"), "ERR_ACCESS_DENIED", "node realpathSync windows fail-closed");
+  throwsCode(() => nfs.readlinkSync(ROOT + "/in/a.txt"), "ERR_ACCESS_DENIED", "node readlinkSync windows fail-closed");
+}
 
 // --- vael:http static files fail closed (when the module is compiled in) --
 let httpMod = null;
@@ -801,9 +823,6 @@ throwsCode(() => vfs.rmSync(ROOT + "/in/tree", { recursive: true }), "VAEL_PERMI
 throwsCode(() => nfs.rmSync(ROOT + "/in/tree", { recursive: true }), "ERR_ACCESS_DENIED", "node rmSync recursive with denied child");
 await rejectsCode(() => nfsp.rm(ROOT + "/in/tree", { recursive: true }), "ERR_ACCESS_DENIED", "node promises rm recursive with denied child");
 if (CHECKED_FS_OK) {
-  // On Windows every checked stat fails closed, so `existsSync` is
-  // false for existing files too; host-side assertions in Rust still
-  // verify the tree is intact there.
   assert(nfs.existsSync(ROOT + "/in/tree/child.txt"), "denied recursive ops left the tree intact");
   assert(!nfs.existsSync(ROOT + "/out/tree2"), "denied rename created no destination");
 }
@@ -818,7 +837,7 @@ throwsCode(() => nfs.watch(ROOT + "/secret", {}), "ERR_ACCESS_DENIED", "node wat
 // granted in tree queries as granted, so the creation denial below is
 // not vacuous.
 assert(Vael.permissions.querySync({ domain: "fs", verb: "watch", target: "path:" + ROOT + "/in" }).state === "granted", "watch: watch granted for in tree");
-if (CHECKED_FS_OK) {
+if (PROVIDER_FS_OK) {
   // `fs.watch` is policy-checked but not a `vaeljs-std` checked op: off
   // Linux it uses the polling-snapshot fallback, so in-tree creation and
   // the post-revoke poll denial behave as asserted below.
@@ -924,7 +943,8 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
             "__ROOT__",
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
-        .replace("__CHECKED_FS_OK__", checked_fs_ok());
+        .replace("__CHECKED_FS_OK__", checked_fs_ok())
+        .replace("__PROVIDER_FS_OK__", provider_fs_ok());
     run_scoped(&source, &flags, &root);
     assert!(
         root.join("in/tree/secret.txt").exists(),

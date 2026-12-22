@@ -2249,14 +2249,14 @@ fn synthesize_text_module(bytes: &[u8]) -> std::result::Result<String, String> {
 /// Reads at most [`MAX_ATTRIBUTE_MODULE_BYTES`](vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES)
 /// plus one byte. The extra byte lets [`enforce_size`](vaeljs_module_policy::import_attr::enforce_size)
 /// reject an oversize file without allocating the rest of it.
-/// Reads a checked local module file. On Unix in checked mode the
-/// bytes come from a handle-relative `O_NOFOLLOW` open
-/// (`read_file_checked_nofollow`), so a symlink swapped in after
+/// Reads a checked local module file. On Unix and Windows in checked mode the
+/// bytes come from a handle-relative/reparse-verified open
+/// (`read_file_checked_nofollow`), so a symlink or junction swapped in after
 /// the `fs:read` path check cannot redirect the read (F-13 TOCTOU).
 /// Builds without a `vaeljs-std` fs backend fall back to the plain
 /// path read.
 fn read_local_module_bytes(path: &Path, checked: bool) -> std::io::Result<Vec<u8>> {
-    #[cfg(all(unix, any(feature = "node-compat", feature = "vael-fs")))]
+    #[cfg(all(any(unix, windows), any(feature = "node-compat", feature = "vael-fs")))]
     if checked {
         return vaeljs_std::fs::read_file_checked_nofollow(
             path,
@@ -2271,7 +2271,7 @@ fn read_local_module_bytes(path: &Path, checked: bool) -> std::io::Result<Vec<u8
 fn read_capped_attribute_file(path: &Path, checked: bool) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let limit = vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES as u64 + 1;
-    #[cfg(all(unix, any(feature = "node-compat", feature = "vael-fs")))]
+    #[cfg(all(any(unix, windows), any(feature = "node-compat", feature = "vael-fs")))]
     if checked {
         return vaeljs_std::fs::read_file_checked_nofollow(
             path,
@@ -2636,14 +2636,30 @@ impl FileLoader {
                     if virtual_denied {
                         true
                     } else {
-                        match crate::perm_state::check_fs_host_snapshot_checked(
+                        // `canonicalize_module_path` yields Windows `\\?\`
+                        // verbatim paths; strip the drive prefix so the
+                        // permission matcher sees an ordinary drive path.
+                        let check_target = strip_windows_verbatim_display(canonical);
+                        let check_path = check_target.as_deref().unwrap_or(canonical);
+                        #[cfg(any(feature = "node-compat", feature = "vael-fs"))]
+                        let res = crate::perm_state::check_fs_host_snapshot_handle_checked(
                             &snap,
                             vaeljs_module_policy::permissions::FsVerb::Read,
-                            canonical,
+                            check_path,
                             false,
                             "loader",
                             "load",
-                        ) {
+                        );
+                        #[cfg(not(any(feature = "node-compat", feature = "vael-fs")))]
+                        let res = crate::perm_state::check_fs_host_snapshot_checked(
+                            &snap,
+                            vaeljs_module_policy::permissions::FsVerb::Read,
+                            check_path,
+                            false,
+                            "loader",
+                            "load",
+                        );
+                        match res {
                             Ok(p) => {
                                 checked_local_path = Some(p);
                                 false
@@ -3613,14 +3629,30 @@ impl Loader for FileLoader {
         let checked_mode = !crate::perm_state::snapshot(ctx).fast_path;
         let checked_path = {
             let snap = crate::perm_state::snapshot(ctx);
-            match crate::perm_state::check_fs_host_snapshot_checked(
+            // `canonicalize_module_path` yields Windows `\\?\` verbatim
+            // paths; strip the drive prefix so the permission matcher
+            // sees an ordinary drive path.
+            let check_target = strip_windows_verbatim_display(name);
+            let check_path = check_target.as_deref().unwrap_or(name);
+            #[cfg(any(feature = "node-compat", feature = "vael-fs"))]
+            let res = crate::perm_state::check_fs_host_snapshot_handle_checked(
                 &snap,
                 vaeljs_module_policy::permissions::FsVerb::Read,
-                name,
+                check_path,
                 false,
                 "loader",
                 "load",
-            ) {
+            );
+            #[cfg(not(any(feature = "node-compat", feature = "vael-fs")))]
+            let res = crate::perm_state::check_fs_host_snapshot_checked(
+                &snap,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                check_path,
+                false,
+                "loader",
+                "load",
+            );
+            match res {
                 Ok(p) => p,
                 Err(_) => {
                     return Err(permission_denied_exception(
@@ -3634,19 +3666,20 @@ impl Loader for FileLoader {
             }
         };
         let path = &checked_path;
-        let format =
-            module_format(path).map_err(|reason| Error::new_loading_message(name, reason))?;
+        let display_name = display_specifier(name);
+        let format = module_format(path)
+            .map_err(|reason| Error::new_loading_message(&display_name, reason))?;
         let source = match format {
             ModuleFormat::JavaScript => {
                 read_local_module_bytes(path, checked_mode).map_err(|error| {
-                    Error::new_loading_message(name, format!("cannot read file: {error}"))
+                    Error::new_loading_message(&display_name, format!("cannot read file: {error}"))
                 })?
             }
             ModuleFormat::TypeScript => {
                 #[cfg(not(feature = "typescript"))]
                 {
                     return Err(Error::new_loading_message(
-                        name,
+                        &display_name,
                         "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
                     ));
                 }
@@ -3654,19 +3687,25 @@ impl Loader for FileLoader {
                 {
                     let specifier = path_to_file_url(path).map_err(|()| {
                         Error::new_loading_message(
-                            name,
+                            &display_name,
                             "the path cannot be represented as a file URL; use a UTF-8 path",
                         )
                     })?;
                     let bytes = read_local_module_bytes(path, checked_mode).map_err(|error| {
-                        Error::new_loading_message(name, format!("cannot read file: {error}"))
+                        Error::new_loading_message(
+                            &display_name,
+                            format!("cannot read file: {error}"),
+                        )
                     })?;
                     let text = String::from_utf8(bytes).map_err(|error| {
-                        Error::new_loading_message(name, format!("cannot read file: {error}"))
+                        Error::new_loading_message(
+                            &display_name,
+                            format!("cannot read file: {error}"),
+                        )
                     })?;
-                    check_ts_file_size(name, text.as_bytes(), self.max_ts_file_bytes)?;
+                    check_ts_file_size(&display_name, text.as_bytes(), self.max_ts_file_bytes)?;
                     vaeljs_module_policy::typescript::strip(&specifier, text)
-                        .map_err(|reason| Error::new_loading_message(name, reason))?
+                        .map_err(|reason| Error::new_loading_message(&display_name, reason))?
                         .into_bytes()
                 }
             }

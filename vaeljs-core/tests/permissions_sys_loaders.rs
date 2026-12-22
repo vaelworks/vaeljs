@@ -1222,3 +1222,79 @@ assert(ns.ping() === "pong", "wildcard re-exported callable works under allow_al
         )
         .expect("wildcard wrapper under allow_all succeeds");
 }
+
+/// Cross-platform (Windows + Unix) regression test for scoped
+/// `--allow-fs=read@tree:<ws>` module loading (`.ts` + `.mts` + JSON
+/// import attributes + nested workspace module) and `node:fs` reads.
+#[cfg(feature = "node-compat")]
+#[test]
+fn scoped_tree_ts_mts_import_attributes_and_node_fs_allow_and_deny() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    let ws = root.join("ws");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(ws.join("packages/shared")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(ws.join("mod.mts"), "export const mtsVal: number = 17;\n").unwrap();
+    std::fs::write(
+        ws.join("packages/shared/index.ts"),
+        "export const sharedVal: string = 'ok';\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("data.json"), "{\"k\":42}\n").unwrap();
+    std::fs::write(ws.join("note.txt"), "hello-ws").unwrap();
+    std::fs::write(outside.join("secret.mts"), "export const s = 1;\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "nope").unwrap();
+
+    let ws_json =
+        serde_json::to_string(ws.to_str().expect("utf8 workspace path")).expect("ws json");
+    let outside_secret_json = serde_json::to_string(
+        outside
+            .join("secret.txt")
+            .to_str()
+            .expect("utf8 secret path"),
+    )
+    .expect("secret json");
+
+    let app = ws.join("app.ts");
+    std::fs::write(
+        &app,
+        format!(
+            r#"
+import {{ mtsVal }} from "./mod.mts";
+import {{ sharedVal }} from "./packages/shared/index.ts";
+import data from "./data.json" with {{ type: "json" }};
+import * as nfs from "node:fs";
+import * as vfs from "vael:fs";
+
+const WS = {ws_json};
+const SECRET_TXT = {outside_secret_json};
+function assert(cond: boolean, msg: string) {{
+  if (!cond) throw new Error("assertion failed: " + msg);
+}}
+
+assert(mtsVal === 17, "mts import");
+assert(sharedVal === "ok", "workspace ts import");
+assert(data.k === 42, "json import attribute");
+assert(nfs.readFileSync(WS + "/note.txt", "utf8") === "hello-ws", "node:fs read inside @tree");
+assert(vfs.readTextFileSync(WS + "/note.txt") === "hello-ws", "vael:fs read inside @tree");
+
+let nodeDenied: string | null = null;
+try {{ nfs.readFileSync(SECRET_TXT, "utf8"); }} catch (e: any) {{ nodeDenied = e.code; }}
+assert(nodeDenied === "ERR_ACCESS_DENIED", "outside node:fs read denied, got " + nodeDenied);
+
+let importDenied: string | null = null;
+try {{ await import("../outside/secret.mts"); }} catch (e: any) {{ importDenied = e.code; }}
+assert(importDenied === "VAEL_PERMISSION_DENIED", "outside import denied, got " + importDenied);
+"#
+        ),
+    )
+    .unwrap();
+
+    run_scoped_file(
+        &app,
+        &[format!("--allow-fs=read@tree:{}", ws.display())],
+        &ws,
+    );
+}
