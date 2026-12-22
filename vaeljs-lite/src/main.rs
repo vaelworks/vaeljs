@@ -194,6 +194,10 @@ fn main() -> ExitCode {
                 run_types(&prog_name, profile, out_dir.as_deref())
             }
         }
+        Command::TestHelp => {
+            print!("{}", test_help(&prog_name));
+            ExitCode::SUCCESS
+        }
         Command::TypesHelp => {
             print!("{}", types_help(&prog_name));
             ExitCode::SUCCESS
@@ -451,6 +455,8 @@ enum Command {
         out_dir: Option<PathBuf>,
     },
     TypesHelp,
+    /// `test -h` / `test --help`.
+    TestHelp,
     /// `tasks -h` / `tasks --help`. Does not mutate the environment.
     TasksHelp,
     /// `tasks` with no name. Does not mutate the environment.
@@ -2550,7 +2556,7 @@ fn parse_test_args(
     mut permissions: CliPermissions,
 ) -> Result<Command, String> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
-        return Ok(Command::Help);
+        return Ok(Command::TestHelp);
     }
     let mut patterns = Vec::new();
     let mut filter: Option<String> = None;
@@ -3935,6 +3941,64 @@ fn run_types(prog_name: &str, profile: Profile, out_dir: Option<&Path>) -> ExitC
     }
 }
 
+fn test_help(prog_name: &str) -> String {
+    #[cfg(all(feature = "remote", feature = "npm"))]
+    let remote_lines = concat!(
+        "  --allow-remote       allow https:, gh:, github:, jsr:, and npm: fetches\n",
+        "  --no-allow-remote    force remote loading off, overriding\n",
+        "                       VAELJS_ALLOW_REMOTE\n",
+    );
+    #[cfg(all(feature = "remote", not(feature = "npm")))]
+    let remote_lines = concat!(
+        "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
+        "  --no-allow-remote    force remote loading off, overriding\n",
+        "                       VAELJS_ALLOW_REMOTE\n",
+    );
+    #[cfg(not(feature = "remote"))]
+    let remote_lines = "";
+    format!(
+        "\
+vaeljs-lite {version}
+Run test files in isolated runtimes.
+
+Usage:
+  {prog_name} [KEY=VALUE...] test [options] <file-or-glob>...
+  Options may come before or after `test`.
+
+Arguments:
+  <file-or-glob>...    test files or quoted globs (at least one required)
+
+Options:
+  -j, --jobs <N>       run at most N files in parallel (default: auto CPU
+                       count, completion order; env: VAELJS_TEST_JOBS;
+                       use --jobs 1 for serial execution)
+  --filter <pattern>   run only tests whose name contains <pattern>
+  --allow-all/--deny-all
+                       grant or deny every permission domain for test code
+  --allow-<domain>/--deny-<domain>
+                       scoped grants, for example
+                       --allow-fs=read@tree:./fixtures
+                       (domains: fs, env, net, run, ffi, sys)
+{remote_lines}  --config <path>      use an explicit vael.jsonc or vael.json
+  --no-config          disable vael.jsonc/vael.json discovery
+  -h, --help           show this help
+
+Permissions are deny-by-default: only console output and reading each
+entry file are granted. Use --allow-all for trusted local tests, or a
+scoped --allow-<domain> grant. Any --deny-<domain> flag wins.
+
+Examples:
+  {prog_name} test \"tests/**/*.test.vts\"
+  {prog_name} test --filter \"parses config\" \"tests/**/*.test.ts\"
+  {prog_name} test --jobs 1 \"tests/**/*.test.ts\"
+  {prog_name} test --allow-all \"tests/**/*.test.ts\"
+
+Docs: https://vaeljs.com/cli/commands/
+",
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn types_help(prog_name: &str) -> String {
     format!(
         "\
@@ -3960,7 +4024,7 @@ Docs: https://vaeljs.com/cli/commands/
     )
 }
 
-/// The default `--help` text, shared by `<prog_name> --help` and `<prog_name> test --help`.
+/// The default `--help` text for `<prog_name> --help`.
 ///
 /// Kept to one screen. Module lists and remote limits live at the docs URL.
 /// Every option named here is one the parser accepts. Usage says `<file|url>`
@@ -4043,18 +4107,28 @@ Options:
   --allow-sys/--deny-sys        OS/system resources and host exports (e.g. =stdout,stderr)
   --allow-all/--deny-all        grant/deny every permission domain (--allow-all keeps --allow-remote/--allow-scripts as separate gates)
   --policy=<file>      trusted JS policy script run in an isolated policy VM (see VAELJS_POLICY)
-  Permissions are deny-by-default: with no permission flags, VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console output (sys:stdout,stderr) and reading the entry file itself are granted. Use --allow-all for trusted code, or --allow-<domain>[=verbs[@selector]] for scoped grants; denies always win. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>, VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY mirror the flags.
+  Permissions are deny-by-default: with no permission flags,
+  VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console
+  output (sys:stdout,stderr) and reading the entry file itself are
+  granted. Use --allow-all for trusted code, or
+  --allow-<domain>[=verbs[@selector]] for scoped grants; denies
+  always win. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>,
+  VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY
+  mirror the flags.
   --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
-  --no-config          disable vael.jsonc and vael.json discovery
-  --env-file <path>    load dotenv vars (repeatable; precedence: inline KEY=VALUE > existing process env > --env-file (later file overrides earlier); missing exits 2, trailing ? or --env-file-if-exists skips)
+  --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
+  --env-file <path>    load dotenv vars (repeatable; precedence:
+                       inline KEY=VALUE > existing process env >
+                       --env-file (later file overrides earlier);
+                       missing exits 2, trailing ? or
+                       --env-file-if-exists skips)
   --use-bundled-ca     use the bundled Mozilla CA root store (default)
   --use-system-ca      use the OS system CA trust store (Linux)
   --use-openssl-ca     honor SSL_CERT_FILE / SSL_CERT_DIR in pure Rust (VAEL_EXTRA_CA_CERTS/NODE_EXTRA_CA_CERTS/SSL_CERT_FILE always append)
-                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
   -h, --help           show this help
   -V, --version        show the version (-- ends option parsing)
 
@@ -4107,8 +4181,24 @@ mod tests {
     }
 
     #[test]
+    fn test_help_names_filter_jobs_and_permissions() {
+        let text = super::test_help("vjs-lite");
+        for expected in [
+            "<file-or-glob>...",
+            "-j, --jobs <N>",
+            "VAELJS_TEST_JOBS",
+            "--filter <pattern>",
+            "--allow-all/--deny-all",
+            "--allow-fs=read@tree:./fixtures",
+            "vjs-lite test \"tests/**/*.test.vts\"",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+    }
+
+    #[test]
     fn test_subcommand_supports_help_and_double_dash() {
-        assert_eq!(parse_args(args(&["test", "--help"])), Ok(Command::Help));
+        assert_eq!(parse_args(args(&["test", "--help"])), Ok(Command::TestHelp));
         assert_eq!(
             parse_args(args(&["test", "--", "-weird.test.js"])),
             Ok(Command::Test {
@@ -4419,7 +4509,7 @@ mod tests {
         );
         assert_eq!(
             parse_args(args(&["FOO=1", "test", "--help"])),
-            Ok(Command::Help)
+            Ok(Command::TestHelp)
         );
         assert_eq!(
             parse_args(args(&["FOO=1", "types"])),
@@ -4788,7 +4878,7 @@ mod tests {
     #[test]
     fn help_is_short_and_names_eval_env_and_docs() {
         let text = super::help("vjs-lite");
-        assert!(text.lines().count() <= 65, "{}", text.lines().count());
+        assert!(text.lines().count() <= 80, "{}", text.lines().count());
         for expected in [
             "-e, --eval <code>",
             "KEY=VALUE",

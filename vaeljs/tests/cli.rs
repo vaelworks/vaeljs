@@ -1865,7 +1865,7 @@ fn help_describes_the_exit_codes_the_cli_uses() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
     assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
-    assert!(text.lines().count() < 66, "{}", text.lines().count());
+    assert!(text.lines().count() < 80, "{}", text.lines().count());
 }
 
 #[test]
@@ -1932,10 +1932,9 @@ fn prints_the_compact_help() {
         format!("vjs {}\n", env!("CARGO_PKG_VERSION"))
     );
 
-    // `test` has no separate help page; it prints the same text.
     let test_help = run_args(&["test", "--help"]);
     assert_eq!(test_help.status.code(), Some(0));
-    assert_eq!(stdout(&test_help), expected_help());
+    assert_eq!(stdout(&test_help), expected_test_help());
 }
 
 fn expected_help() -> String {
@@ -2014,14 +2013,25 @@ Options:
 {native_line}  --allow-sys/--deny-sys        OS/system resources and host exports (e.g. =stdout,stderr)
   --allow-all/--deny-all        grant/deny every permission domain (--allow-all keeps --allow-native/--allow-remote/--allow-scripts as separate gates)
   --policy=<file>      trusted JS policy script run in an isolated policy VM (see VAELJS_POLICY)
-  Permissions are deny-by-default: with no permission flags, VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console output (sys:stdout,stderr) and reading the entry file itself are granted. Use --allow-all for trusted code, or --allow-<domain>[=verbs[@selector]] for scoped grants; denies always win. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>, VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY mirror the flags.
+  Permissions are deny-by-default: with no permission flags,
+  VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console
+  output (sys:stdout,stderr) and reading the entry file itself are
+  granted. Use --allow-all for trusted code, or
+  --allow-<domain>[=verbs[@selector]] for scoped grants; denies
+  always win. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>,
+  VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY
+  mirror the flags.
   --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
-  --env-file <path>    load dotenv vars (repeatable; precedence: inline KEY=VALUE > existing process env > --env-file (later file overrides earlier); missing exits 2, trailing ? or --env-file-if-exists skips)
+  --env-file <path>    load dotenv vars (repeatable; precedence:
+                       inline KEY=VALUE > existing process env >
+                       --env-file (later file overrides earlier);
+                       missing exits 2, trailing ? or
+                       --env-file-if-exists skips)
   --use-bundled-ca     use the bundled Mozilla CA root store (default)
   --use-system-ca      use the OS system CA trust store (Linux)
   --use-openssl-ca     honor SSL_CERT_FILE / SSL_CERT_DIR in pure Rust (VAEL_EXTRA_CA_CERTS/NODE_EXTRA_CA_CERTS/SSL_CERT_FILE always append)
@@ -2041,6 +2051,72 @@ Docs: https://vaeljs.com/cli/commands/
     )
 }
 
+fn expected_test_help() -> String {
+    #[cfg(feature = "npm")]
+    let remote_lines = concat!(
+        "  --allow-remote       allow https:, gh:, github:, jsr:, and npm: fetches\n",
+        "  --no-allow-remote    force remote loading off, overriding\n",
+        "                       VAELJS_ALLOW_REMOTE\n",
+    );
+    #[cfg(not(feature = "npm"))]
+    let remote_lines = concat!(
+        "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
+        "  --no-allow-remote    force remote loading off, overriding\n",
+        "                       VAELJS_ALLOW_REMOTE\n",
+    );
+    format!(
+        "\
+vaeljs {version}
+Run test files in isolated runtimes.
+
+Usage:
+  vjs [KEY=VALUE...] test [options] <file-or-glob>...
+  Options may come before or after `test`.
+
+Arguments:
+  <file-or-glob>...    test files or quoted globs (at least one required)
+
+Options:
+  -j, --jobs <N>       run at most N files in parallel (default: auto CPU
+                       count, completion order; env: VAELJS_TEST_JOBS;
+                       use --jobs 1 for serial execution)
+  --filter <pattern>   run only tests whose name contains <pattern>
+  --allow-all/--deny-all
+                       grant or deny every permission domain for test code
+  --allow-<domain>/--deny-<domain>
+                       scoped grants, for example
+                       --allow-fs=read@tree:./fixtures
+                       (domains: fs, env, net, run, ffi, sys, native)
+{remote_lines}  --config <path>      use an explicit vael.jsonc or vael.json
+  --no-config          disable vael.jsonc/vael.json discovery
+  -h, --help           show this help
+
+Permissions are deny-by-default: only console output and reading each
+entry file are granted. Use --allow-all for trusted local tests, or a
+scoped --allow-<domain> grant. Any --deny-<domain> flag wins.
+
+Examples:
+  vjs test \"tests/**/*.test.vts\"
+  vjs test --filter \"parses config\" \"tests/**/*.test.ts\"
+  vjs test --jobs 1 \"tests/**/*.test.ts\"
+  vjs test --allow-all \"tests/**/*.test.ts\"
+
+Docs: https://vaeljs.com/cli/commands/
+",
+        version = env!("CARGO_PKG_VERSION"),
+    )
+}
+
+#[test]
+fn test_help_prints_filter_and_jobs() {
+    let help = run_args(&["test", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = stdout(&help);
+    assert!(text.contains("--filter"), "{text}");
+    assert!(text.contains("--jobs"), "{text}");
+    assert!(text.lines().count() < 80, "{}", text.lines().count());
+}
+
 /// The help names `--allow-remote` for a module run and in both test
 /// placements accepted by the current dev parser. The assertions are on the
 /// documented contract; the remote tests below exercise the runtime.
@@ -2054,13 +2130,20 @@ fn help_documents_allow_remote_for_modules_and_both_test_positions() {
         assert!(text.contains("--allow-remote"), "{text}");
         assert!(text.contains("--no-allow-remote"), "{text}");
         assert!(
-            text.contains("force remote loading off, overriding VAELJS_ALLOW_REMOTE"),
+            text.contains("force remote loading off, overriding"),
             "{text}"
         );
-        assert!(
-            text.contains("vjs [KEY=VALUE...] [options] <file|url>"),
-            "{text}"
-        );
+        if args == ["--help"].as_slice() {
+            assert!(
+                text.contains("vjs [KEY=VALUE...] [options] <file|url>"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("vjs [KEY=VALUE...] test [options] <file-or-glob>..."),
+                "{text}"
+            );
+        }
     }
 }
 
@@ -2120,10 +2203,15 @@ fn help_and_version_accept_a_leading_allow_remote() {
     for args in [
         ["--allow-remote", "--help"].as_slice(),
         ["--allow-remote", "-h"].as_slice(),
+    ] {
+        assert_eq!(stdout(&run_args(args)), help, "args: {args:?}");
+    }
+    let test_help = expected_test_help();
+    for args in [
         ["--allow-remote", "test", "--help"].as_slice(),
         ["--allow-remote", "test", "-h"].as_slice(),
     ] {
-        assert_eq!(stdout(&run_args(args)), help, "args: {args:?}");
+        assert_eq!(stdout(&run_args(args)), test_help, "args: {args:?}");
     }
 
     let version = format!("vjs {}\n", env!("CARGO_PKG_VERSION"));
@@ -9100,7 +9188,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run_args(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(text.lines().count() < 66, "{}", text.lines().count());
+    assert!(text.lines().count() < 80, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",

@@ -625,6 +625,18 @@ fn help_and_version_succeed() {
 }
 
 #[test]
+fn test_help_prints_filter_and_jobs() {
+    let help = run(&["test".as_ref(), "--help".as_ref()]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    let text = stdout(&help);
+    assert!(text.contains("--filter"), "{text}");
+    assert!(text.contains("--jobs"), "{text}");
+    assert!(text.contains("<file-or-glob>..."), "{text}");
+    assert!(text.contains("VAELJS_TEST_JOBS"), "{text}");
+    assert!(text.contains("--allow-all"), "{text}");
+}
+
+#[test]
 fn test_subcommand_runs_globs_deduplicates_and_reports_summary() {
     let dir = tempfile::tempdir().expect("temp dir");
     write(
@@ -3041,7 +3053,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run(&[std::ffi::OsStr::new("--help")]);
     assert!(help.status.success());
     let text = stdout(&help);
-    assert!(text.lines().count() < 65, "{}", text.lines().count());
+    assert!(text.lines().count() < 80, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",
