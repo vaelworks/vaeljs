@@ -59,17 +59,17 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, FsNativeWatch,
-    FsStatFs, ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod,
+    CheckedFsVerb, CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode,
+    FsNativeWatch, FsStatFs, ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod,
     chmod_checked_nofollow, chown, chown_checked_nofollow, copy_file, copy_file_checked_nofollow,
     cp, exists, lchmod, lchown, link, link_checked_nofollow, lstat, lutimes,
     mkdir_checked_nofollow, mkdir_with_mode, open_flag_constants, parse_open_flags, read_dir,
     read_dir_checked_nofollow, read_dir_names, read_dir_recursive,
     read_dir_recursive_checked_nofollow, read_file, read_file_checked_nofollow, readlink, realpath,
-    remove, remove_checked_nofollow, rename, rename_checked_nofollow, stat, stat_checked_nofollow,
-    stat_flat_slots as std_stat_flat_slots, statfs, symlink, symlink_checked_nofollow, truncate,
-    truncate_checked_nofollow, unlink_checked_nofollow, utimes, utimes_checked_nofollow,
-    write_file_checked_nofollow, write_file_with_creation_mode,
+    remove, remove_checked_nofollow_authorized, rename, rename_checked_nofollow_authorized, stat,
+    stat_checked_nofollow, stat_flat_slots as std_stat_flat_slots, statfs, symlink,
+    symlink_checked_nofollow, truncate, truncate_checked_nofollow, unlink_checked_nofollow, utimes,
+    utimes_checked_nofollow, write_file_checked_nofollow, write_file_with_creation_mode,
 };
 #[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
 use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
@@ -3323,27 +3323,12 @@ fn lite_fs_check_inner(
     Ok((resolved, false))
 }
 
-/// Directory `renameat` relocates a subtree atomically, beyond
-/// per-descendant authorization during the move. Fail closed unless
-/// the whole source-tree scope is provably granted.
-fn lite_ensure_directory_rename_atomic(ctx: &Ctx<'_>, src: &std::path::Path) -> Result<()> {
+fn lite_ensure_directory_tree_granted(
+    snap: &crate::perm_state::PermSnapshot,
+    src: &std::path::Path,
+) -> std::result::Result<(), FsError> {
     use vaeljs_module_policy::permissions::{PermissionDomain, PermissionState};
-    let snap = crate::perm_state::snapshot(ctx);
     if snap.fast_path {
-        return Ok(());
-    }
-    let denied = || {
-        throw_with_code(
-            ctx,
-            None,
-            Some("ERR_ACCESS_DENIED"),
-            "Permission denied: fs:remove",
-        )
-    };
-    let Ok(meta) = std::fs::symlink_metadata(src) else {
-        return Ok(());
-    };
-    if !meta.is_dir() {
         return Ok(());
     }
     let selector = format!("tree:{}", src.to_string_lossy());
@@ -3352,7 +3337,78 @@ fn lite_ensure_directory_rename_atomic(ctx: &Ctx<'_>, src: &std::path::Path) -> 
         .query(PermissionDomain::Fs, None, Some(&selector), &snap.cwd)
     {
         Ok(PermissionState::Granted) => Ok(()),
-        _ => Err(denied()),
+        _ => Err(FsError::PolicyDenied { verb: "fs:remove" }),
+    }
+}
+
+fn lite_checked_remove_authorize(
+    snap: &crate::perm_state::PermSnapshot,
+) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> std::result::Result<(), FsError> + '_ {
+    use vaeljs_module_policy::permissions::{FsVerb, Verb};
+    move |path, verb, _is_directory| {
+        let fs_verb = match verb {
+            CheckedFsVerb::Remove => FsVerb::Remove,
+            CheckedFsVerb::Read => FsVerb::Read,
+            CheckedFsVerb::List => FsVerb::List,
+            CheckedFsVerb::Write => FsVerb::Write,
+            CheckedFsVerb::Metadata => FsVerb::Metadata,
+            CheckedFsVerb::Link => FsVerb::Link,
+            CheckedFsVerb::Watch => FsVerb::Watch,
+        };
+        let follow_leaf = matches!(fs_verb, FsVerb::Remove);
+        crate::perm_state::check_fs_host_snapshot_handle_checked(
+            snap,
+            fs_verb,
+            &path.to_string_lossy(),
+            follow_leaf,
+            "node:fs",
+            "fsPermissionGate",
+        )
+        .map(|_| ())
+        .map_err(|_| FsError::PolicyDenied {
+            verb: Verb::Fs(fs_verb).name(),
+        })
+    }
+}
+
+fn lite_checked_rename_authorize(
+    snap: &crate::perm_state::PermSnapshot,
+) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> std::result::Result<(), FsError> + '_ {
+    use vaeljs_module_policy::permissions::{FsVerb, Verb};
+    move |path, _verb, is_directory| {
+        if is_directory {
+            lite_ensure_directory_tree_granted(snap, path)?;
+        }
+        crate::perm_state::check_fs_host_snapshot_handle_checked(
+            snap,
+            FsVerb::Remove,
+            &path.to_string_lossy(),
+            true,
+            "node:fs",
+            "fsPermissionGate",
+        )
+        .map(|_| ())
+        .map_err(|_| FsError::PolicyDenied {
+            verb: Verb::Fs(FsVerb::Remove).name(),
+        })
+    }
+}
+
+/// Directory `renameat` relocates a subtree atomically, beyond
+/// per-descendant authorization during the move. Fail closed unless
+/// the whole source-tree scope is provably granted.
+fn lite_ensure_directory_rename_atomic(ctx: &Ctx<'_>, src: &std::path::Path) -> Result<()> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(());
+    }
+    match stat_checked_nofollow(src, false) {
+        Ok(info) if info.is_directory => {
+            lite_ensure_directory_tree_granted(&snap, src).map_err(|e| throw_fs_error(ctx, e))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.code() == FsErrorCode::NotFound => Ok(()),
+        Err(err) => Err(throw_fs_error(ctx, err)),
     }
 }
 
@@ -5268,7 +5324,14 @@ fn host_fs_exists_sync(ctx: Ctx<'_>, path: String) -> Result<bool> {
     if fast_path {
         exists(resolved.to_string_lossy().into_owned()).map_err(|e| throw_fs_error(&ctx, e))
     } else {
-        Ok(stat_checked_nofollow(&resolved, true).is_ok())
+        // Propagate policy/reparse denials instead of coercing them to
+        // `false`; JS `existsSyncImpl` wraps this op in `try/catch` to
+        // preserve Node's no-throw `existsSync` contract (NFS-25).
+        match stat_checked_nofollow(&resolved, true) {
+            Ok(_) => Ok(true),
+            Err(err) if err.code() == FsErrorCode::NotFound => Ok(false),
+            Err(err) => Err(throw_fs_error(&ctx, err)),
+        }
     }
 }
 
@@ -5534,13 +5597,15 @@ fn host_fs_rm_sync(ctx: Ctx<'_>, path: String, recursive: bool, force: bool) -> 
     if recursive {
         lite_rm_prewalk(&ctx, &resolved)?;
     }
-    let result = if crate::perm_state::snapshot(&ctx).fast_path {
+    let snap = crate::perm_state::snapshot(&ctx);
+    let result = if snap.fast_path {
         remove(
             resolved.to_string_lossy().into_owned(),
             RemoveOptions { recursive },
         )
     } else {
-        remove_checked_nofollow(&resolved, RemoveOptions { recursive })
+        let mut authorize = lite_checked_remove_authorize(&snap);
+        remove_checked_nofollow_authorized(&resolved, RemoveOptions { recursive }, &mut authorize)
     };
     match result {
         Ok(()) => Ok(()),
@@ -5611,14 +5676,17 @@ fn host_fs_rename_sync(ctx: Ctx<'_>, old_path: String, new_path: String) -> Resu
     )?;
     lite_move_prewalk(&ctx, &src_resolved, &dest_resolved)?;
     lite_ensure_directory_rename_atomic(&ctx, &src_resolved)?;
-    if crate::perm_state::snapshot(&ctx).fast_path {
+    let snap = crate::perm_state::snapshot(&ctx);
+    if snap.fast_path {
         rename(
             src_resolved.to_string_lossy().into_owned(),
             dest_resolved.to_string_lossy().into_owned(),
         )
         .map_err(|e| throw_fs_error(&ctx, e))
     } else {
-        rename_checked_nofollow(&src_resolved, &dest_resolved).map_err(|e| throw_fs_error(&ctx, e))
+        let mut authorize = lite_checked_rename_authorize(&snap);
+        rename_checked_nofollow_authorized(&src_resolved, &dest_resolved, &mut authorize)
+            .map_err(|e| throw_fs_error(&ctx, e))
     }
 }
 
@@ -6115,10 +6183,14 @@ fn host_fs_cp_sync<'js>(
     // keep the std `cp` walker (dirfd-pinned per level on Unix) for
     // Node's merge/dereference semantics. On Windows, `cp` walks by
     // path, so non-single-file or dereferenced copies stay fail-closed.
-    let is_file = stat_checked_nofollow(&src_resolved, false)
-        .map(|info| info.is_file)
-        .unwrap_or(false);
     let checked = !crate::perm_state::snapshot(&ctx).fast_path;
+    let is_file = if checked {
+        stat_checked_nofollow(&src_resolved, false)
+            .map_err(|e| throw_fs_error(&ctx, e))?
+            .is_file
+    } else {
+        false
+    };
     if checked && is_file && !cp_opts.dereference {
         return copy_file_checked_nofollow(
             &src_resolved,
@@ -8740,13 +8812,18 @@ fn host_fs_rm_async<'js>(
     if recursive {
         lite_rm_prewalk(&ctx, &resolved)?;
     }
-    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
+    let snap = crate::perm_state::snapshot(&ctx);
     spawn_node_async(
         &ctx,
         reactor,
         move || {
-            let result = if checked {
-                remove_checked_nofollow(&resolved, RemoveOptions { recursive })
+            let result = if !snap.fast_path {
+                let mut authorize = lite_checked_remove_authorize(&snap);
+                remove_checked_nofollow_authorized(
+                    &resolved,
+                    RemoveOptions { recursive },
+                    &mut authorize,
+                )
             } else {
                 remove(
                     resolved.to_string_lossy().into_owned(),
@@ -8774,7 +8851,7 @@ fn host_fs_unlink_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
-    let resolved = lite_fs_check(
+    let resolved = lite_fs_check_handle(
         &ctx,
         vaeljs_module_policy::permissions::FsVerb::Remove,
         &path,
@@ -8853,13 +8930,14 @@ fn host_fs_rename_async<'js>(
     )?;
     lite_move_prewalk(&ctx, &src_resolved, &dest_resolved)?;
     lite_ensure_directory_rename_atomic(&ctx, &src_resolved)?;
-    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
+    let snap = crate::perm_state::snapshot(&ctx);
     spawn_node_async(
         &ctx,
         reactor,
         move || {
-            if checked {
-                rename_checked_nofollow(&src_resolved, &dest_resolved)
+            if !snap.fast_path {
+                let mut authorize = lite_checked_rename_authorize(&snap);
+                rename_checked_nofollow_authorized(&src_resolved, &dest_resolved, &mut authorize)
             } else {
                 rename(
                     src_resolved.to_string_lossy().into_owned(),
@@ -9631,9 +9709,13 @@ fn host_fs_cp_async<'js>(
         lite_cp_prewalk(ctx, &src_resolved, &dest_resolved)?;
         let cp_opts = parse_cp_options(&opts_obj)?;
         let checked = !crate::perm_state::snapshot(ctx).fast_path;
-        let is_file = stat_checked_nofollow(&src_resolved, false)
-            .map(|info| info.is_file)
-            .unwrap_or(false);
+        let is_file = if checked {
+            stat_checked_nofollow(&src_resolved, false)
+                .map_err(|e| throw_fs_error(ctx, e))?
+                .is_file
+        } else {
+            false
+        };
         if checked && cfg!(windows) && !(is_file && !cp_opts.dereference) {
             return Err(throw_with_code(
                 ctx,

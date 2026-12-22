@@ -368,7 +368,6 @@ pub(crate) fn check_fs_host_checked(
 /// exclusively through `vaeljs-std::fs::checked` handle-verified
 /// primitives (safe against reparse-point swaps on Windows as well as
 /// Unix).
-#[allow(dead_code)]
 pub(crate) fn check_fs_host_handle_checked(
     engine: &PermissionEngine,
     base: &Path,
@@ -2598,5 +2597,31 @@ mod tests {
             !startup_cwd().to_string_lossy().contains(r"\\?\\"),
             "startup cwd must never carry a verbatim prefix"
         );
+    }
+
+    #[test]
+    fn resolve_checked_host_path_rejects_parent_and_windows_relative_roots() {
+        let base = startup_cwd();
+        assert!(
+            resolve_checked_host_path_inner(&base, "../secret", FsVerb::Read, false, "read", true)
+                .is_err()
+        );
+        #[cfg(windows)]
+        {
+            for bad in [
+                "C:foo",
+                "C:",
+                r"\foo",
+                "/foo",
+                r"\\server\share\file",
+                "//server/share/file",
+            ] {
+                assert!(
+                    resolve_checked_host_path_inner(&base, bad, FsVerb::Read, false, "read", true)
+                        .is_err(),
+                    "expected Windows relative/UNC rejection for {bad}"
+                );
+            }
+        }
     }
 }

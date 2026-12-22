@@ -3666,19 +3666,20 @@ impl Loader for FileLoader {
             }
         };
         let path = &checked_path;
-        let format =
-            module_format(path).map_err(|reason| Error::new_loading_message(name, reason))?;
+        let display_name = display_specifier(name);
+        let format = module_format(path)
+            .map_err(|reason| Error::new_loading_message(&display_name, reason))?;
         let source = match format {
             ModuleFormat::JavaScript => {
                 read_local_module_bytes(path, checked_mode).map_err(|error| {
-                    Error::new_loading_message(name, format!("cannot read file: {error}"))
+                    Error::new_loading_message(&display_name, format!("cannot read file: {error}"))
                 })?
             }
             ModuleFormat::TypeScript => {
                 #[cfg(not(feature = "typescript"))]
                 {
                     return Err(Error::new_loading_message(
-                        name,
+                        &display_name,
                         "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
                     ));
                 }
@@ -3686,19 +3687,25 @@ impl Loader for FileLoader {
                 {
                     let specifier = path_to_file_url(path).map_err(|()| {
                         Error::new_loading_message(
-                            name,
+                            &display_name,
                             "the path cannot be represented as a file URL; use a UTF-8 path",
                         )
                     })?;
                     let bytes = read_local_module_bytes(path, checked_mode).map_err(|error| {
-                        Error::new_loading_message(name, format!("cannot read file: {error}"))
+                        Error::new_loading_message(
+                            &display_name,
+                            format!("cannot read file: {error}"),
+                        )
                     })?;
                     let text = String::from_utf8(bytes).map_err(|error| {
-                        Error::new_loading_message(name, format!("cannot read file: {error}"))
+                        Error::new_loading_message(
+                            &display_name,
+                            format!("cannot read file: {error}"),
+                        )
                     })?;
-                    check_ts_file_size(name, text.as_bytes(), self.max_ts_file_bytes)?;
+                    check_ts_file_size(&display_name, text.as_bytes(), self.max_ts_file_bytes)?;
                     vaeljs_module_policy::typescript::strip(&specifier, text)
-                        .map_err(|reason| Error::new_loading_message(name, reason))?
+                        .map_err(|reason| Error::new_loading_message(&display_name, reason))?
                         .into_bytes()
                 }
             }

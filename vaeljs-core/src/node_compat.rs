@@ -72,16 +72,17 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, FdTable, FsErrorCode, FsNativeWatch, FsStatFs, ReadOptions,
-    RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chmod_checked_nofollow, chown,
-    chown_checked_nofollow, copy_file, copy_file_checked_nofollow, cp, exists, lchmod, lchown,
-    link, link_checked_nofollow, lstat, lutimes, mkdir_checked_nofollow, mkdir_with_mode,
+    CheckedFsVerb, CopyOptions, CpOptions, FdTable, FsError, FsErrorCode, FsNativeWatch, FsStatFs,
+    ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chmod_checked_nofollow,
+    chown, chown_checked_nofollow, copy_file, copy_file_checked_nofollow, cp, exists, lchmod,
+    lchown, link, link_checked_nofollow, lstat, lutimes, mkdir_checked_nofollow, mkdir_with_mode,
     open_flag_constants, parse_open_flags, read_dir, read_dir_checked_nofollow, read_dir_names,
     read_dir_recursive, read_dir_recursive_checked_nofollow, read_file, read_file_checked_nofollow,
-    readlink, realpath, remove, remove_checked_nofollow, rename, rename_checked_nofollow, stat,
-    stat_checked_nofollow, stat_flat_slots, statfs, symlink, symlink_checked_nofollow, truncate,
-    truncate_checked_nofollow, unlink_checked_nofollow, utimes, utimes_checked_nofollow,
-    write_file_checked_nofollow, write_file_with_creation_mode,
+    readlink, realpath, remove, remove_checked_nofollow_authorized, rename,
+    rename_checked_nofollow_authorized, stat, stat_checked_nofollow, stat_flat_slots, statfs,
+    symlink, symlink_checked_nofollow, truncate, truncate_checked_nofollow,
+    unlink_checked_nofollow, utimes, utimes_checked_nofollow, write_file_checked_nofollow,
+    write_file_with_creation_mode,
 };
 #[cfg(feature = "npm")]
 use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
@@ -5483,34 +5484,68 @@ impl NodeFsPermSnapshot {
         self.check_handle(FsVerb::List, child, false).is_ok()
             && (is_directory || self.check_handle(FsVerb::Read, child, false).is_ok())
     }
-    /// Directory `renameat` relocates a subtree atomically, beyond
-    /// per-descendant authorization during the move. Fail closed
-    /// unless the whole source-tree scope is provably granted.
-    fn ensure_directory_rename_atomic(&self, src: &std::path::Path) -> Result<(), NodeOpError> {
+    fn ensure_directory_tree_granted(&self, src: &std::path::Path) -> Result<(), FsError> {
         use vaeljs_module_policy::permissions::{PermissionDomain, PermissionState};
-        if !self.checked {
-            return Ok(());
-        }
-        let denied = || {
-            NodeOpError::new(
-                "Error",
-                Some("ERR_ACCESS_DENIED"),
-                "Permission denied: fs:remove".to_owned(),
-            )
-        };
-        let Ok(meta) = std::fs::symlink_metadata(src) else {
-            return Ok(());
-        };
-        if !meta.is_dir() {
-            return Ok(());
-        }
         let Some(engine) = self.engine.as_ref() else {
-            return Err(denied());
+            return Err(FsError::PolicyDenied { verb: "fs:remove" });
         };
         let selector = format!("tree:{}", src.to_string_lossy());
         match engine.query(PermissionDomain::Fs, None, Some(&selector), &self.cwd) {
             Ok(PermissionState::Granted) => Ok(()),
-            _ => Err(denied()),
+            _ => Err(FsError::PolicyDenied { verb: "fs:remove" }),
+        }
+    }
+    fn checked_remove_authorize(
+        &self,
+    ) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> Result<(), FsError> + '_ {
+        use vaeljs_module_policy::permissions::{FsVerb, Verb};
+        move |path, verb, _is_directory| {
+            let fs_verb = match verb {
+                CheckedFsVerb::Remove => FsVerb::Remove,
+                CheckedFsVerb::Read => FsVerb::Read,
+                CheckedFsVerb::List => FsVerb::List,
+                CheckedFsVerb::Write => FsVerb::Write,
+                CheckedFsVerb::Metadata => FsVerb::Metadata,
+                CheckedFsVerb::Link => FsVerb::Link,
+                CheckedFsVerb::Watch => FsVerb::Watch,
+            };
+            let follow_leaf = matches!(fs_verb, FsVerb::Remove);
+            self.check_handle(fs_verb, &path.to_string_lossy(), follow_leaf)
+                .map(|_| ())
+                .map_err(|_| FsError::PolicyDenied {
+                    verb: Verb::Fs(fs_verb).name(),
+                })
+        }
+    }
+    fn checked_rename_authorize(
+        &self,
+    ) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> Result<(), FsError> + '_ {
+        use vaeljs_module_policy::permissions::{FsVerb, Verb};
+        move |path, _verb, is_directory| {
+            if is_directory {
+                self.ensure_directory_tree_granted(path)?;
+            }
+            self.check_handle(FsVerb::Remove, &path.to_string_lossy(), true)
+                .map(|_| ())
+                .map_err(|_| FsError::PolicyDenied {
+                    verb: Verb::Fs(FsVerb::Remove).name(),
+                })
+        }
+    }
+    /// Directory `renameat` relocates a subtree atomically, beyond
+    /// per-descendant authorization during the move. Fail closed
+    /// unless the whole source-tree scope is provably granted.
+    fn ensure_directory_rename_atomic(&self, src: &std::path::Path) -> Result<(), NodeOpError> {
+        if !self.checked {
+            return Ok(());
+        }
+        match stat_checked_nofollow(src, false) {
+            Ok(info) if info.is_directory => self
+                .ensure_directory_tree_granted(src)
+                .map_err(NodeOpError::from_fs),
+            Ok(_) => Ok(()),
+            Err(err) if err.code() == FsErrorCode::NotFound => Ok(()),
+            Err(err) => Err(NodeOpError::from_fs(err)),
         }
     }
     /// Retained-descriptor revocation check enforced inside the Rust fd
@@ -5798,7 +5833,14 @@ fn op_node_fs_exists_sync(
         false,
     )?;
     if snap.checked {
-        Ok(stat_checked_nofollow(&resolved, true).is_ok())
+        // Propagate policy/reparse denials instead of coercing them to
+        // `false`; JS `existsSyncImpl` wraps this op in `try/catch` to
+        // preserve Node's no-throw `existsSync` contract (NFS-25).
+        match stat_checked_nofollow(&resolved, true) {
+            Ok(_) => Ok(true),
+            Err(err) if err.code() == FsErrorCode::NotFound => Ok(false),
+            Err(err) => Err(NodeOpError::from_fs(err)),
+        }
     } else {
         exists(resolved.to_string_lossy().into_owned()).map_err(NodeOpError::from_fs)
     }
@@ -6130,7 +6172,12 @@ fn op_node_fs_rm_sync(
         node_rm_prewalk(&snap, &resolved)?;
     }
     if snap.checked {
-        return match remove_checked_nofollow(&resolved, RemoveOptions { recursive }) {
+        let mut authorize = snap.checked_remove_authorize();
+        return match remove_checked_nofollow_authorized(
+            &resolved,
+            RemoveOptions { recursive },
+            &mut authorize,
+        ) {
             Ok(()) => Ok(()),
             Err(error) if force && error.code() == FsErrorCode::NotFound => Ok(()),
             Err(error) => Err(NodeOpError::from_fs(error)),
@@ -6195,7 +6242,9 @@ fn op_node_fs_rename_sync(
     node_move_prewalk(&snap, &src_resolved, &dest_resolved)?;
     snap.ensure_directory_rename_atomic(&src_resolved)?;
     if snap.checked {
-        rename_checked_nofollow(&src_resolved, &dest_resolved).map_err(NodeOpError::from_fs)
+        let mut authorize = snap.checked_rename_authorize();
+        rename_checked_nofollow_authorized(&src_resolved, &dest_resolved, &mut authorize)
+            .map_err(NodeOpError::from_fs)
     } else {
         rename(
             src_resolved.to_string_lossy().into_owned(),
@@ -6634,9 +6683,13 @@ fn op_node_fs_cp_sync(
     // Unix) because Node's merge/dereference semantics differ from
     // the `vael:fs` tree copy. On Windows, `cp` walks by path, so
     // non-single-file or dereferenced copies stay fail-closed.
-    let is_file = stat_checked_nofollow(&src_resolved, false)
-        .map(|info| info.is_file)
-        .unwrap_or(false);
+    let is_file = if snap.checked {
+        stat_checked_nofollow(&src_resolved, false)
+            .map_err(NodeOpError::from_fs)?
+            .is_file
+    } else {
+        false
+    };
     if snap.checked && is_file && !cp_opts.dereference {
         return copy_file_checked_nofollow(
             &src_resolved,
@@ -7164,7 +7217,12 @@ async fn op_node_fs_rm_async(
     let checked = snap.checked;
     run_blocking(move || {
         if checked {
-            return match remove_checked_nofollow(&resolved, RemoveOptions { recursive }) {
+            let mut authorize = snap.checked_remove_authorize();
+            return match remove_checked_nofollow_authorized(
+                &resolved,
+                RemoveOptions { recursive },
+                &mut authorize,
+            ) {
                 Ok(()) => Ok(()),
                 Err(error) if force && error.code() == FsErrorCode::NotFound => Ok(()),
                 Err(error) => Err(NodeOpError::from_fs(error)),
@@ -7245,7 +7303,9 @@ async fn op_node_fs_rename_async(
     let checked = snap.checked;
     run_blocking(move || {
         if checked {
-            rename_checked_nofollow(&src_path, &dest_path).map_err(NodeOpError::from_fs)
+            let mut authorize = snap.checked_rename_authorize();
+            rename_checked_nofollow_authorized(&src_path, &dest_path, &mut authorize)
+                .map_err(NodeOpError::from_fs)
         } else {
             rename(
                 src_path.to_string_lossy().into_owned(),
@@ -7970,9 +8030,13 @@ async fn op_node_fs_cp_async(
     node_cp_prewalk(&snap, &src_resolved, &dest_resolved)?;
     let cp_opts = CpOptions::from(opts);
     let checked = snap.checked;
-    let is_file = stat_checked_nofollow(&src_resolved, false)
-        .map(|info| info.is_file)
-        .unwrap_or(false);
+    let is_file = if checked {
+        stat_checked_nofollow(&src_resolved, false)
+            .map_err(NodeOpError::from_fs)?
+            .is_file
+    } else {
+        false
+    };
     if checked && cfg!(windows) && !(is_file && !cp_opts.dereference) {
         return Err(NodeOpError::new(
             "Error",

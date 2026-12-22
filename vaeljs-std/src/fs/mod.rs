@@ -97,10 +97,10 @@ pub use checked::{
     open_checked_nofollow, open_dir_checked_nofollow, open_parent_dir_nofollow,
     read_dir_checked_nofollow, read_dir_recursive_checked_nofollow, readlink_checked_nofollow,
     remove_checked_nofollow, remove_checked_nofollow_authorized, rename_checked_nofollow,
-    stat_checked_nofollow, stat_checked_nofollow_rich, strip_windows_verbatim_prefix,
-    strip_windows_verbatim_prefix_str, symlink_checked_nofollow, truncate_checked_nofollow,
-    unlink_checked_nofollow, utimes_checked_nofollow, walk_checked_nofollow,
-    write_file_atomic_checked_nofollow,
+    rename_checked_nofollow_authorized, stat_checked_nofollow, stat_checked_nofollow_rich,
+    strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str, symlink_checked_nofollow,
+    truncate_checked_nofollow, unlink_checked_nofollow, utimes_checked_nofollow,
+    walk_checked_nofollow, write_file_atomic_checked_nofollow,
 };
 pub use error::{FsError, FsErrorCode};
 pub use fd::{

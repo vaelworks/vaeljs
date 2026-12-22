@@ -236,10 +236,17 @@ const secretNew = ROOT + "/secret/new.txt";
 if (CHECKED_FS_OK) {
   vfs.writeTextFileSync(outNew, "data");
   assert(nfs.readFileSync(outNew, "utf8") === "data", "vael write visible to node");
+  const unlinkTarget = ROOT + "/out/unlink-async.txt";
+  vfs.writeTextFileSync(unlinkTarget, "bye");
+  await nfsp.unlink(unlinkTarget);
+  assert(!nfs.existsSync(unlinkTarget), "node promises unlink inside allowed tree");
+  throwsCode(() => nfs.cpSync(ROOT + "/in/missing.txt", ROOT + "/out/missing-copy.txt"), "ENOENT", "node cpSync missing src returns ENOENT");
+  await rejectsCode(() => nfsp.cp(ROOT + "/in/missing.txt", ROOT + "/out/missing-copy.txt"), "ENOENT", "node promises cp missing src returns ENOENT");
 } else {
   throwsCode(() => vfs.writeTextFileSync(outNew, "data"), "VAEL_PERMISSION_DENIED", "vael write windows fail-closed");
   throwsCode(() => nfs.writeFileSync(outNew, "data"), "ERR_ACCESS_DENIED", "node write windows fail-closed");
 }
+await rejectsCode(() => nfsp.unlink(secretFile), "ERR_ACCESS_DENIED", "node promises unlink denied sibling");
 throwsCode(() => vfs.writeTextFileSync(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael write denied", "Permission denied: fs:write");
 await rejectsCode(() => vfs.writeTextFile(secretNew, "data"), "VAEL_PERMISSION_DENIED", "vael async write denied", "Permission denied: fs:write");
 throwsCode(() => nfs.writeFileSync(secretNew, "data"), "ERR_ACCESS_DENIED", "node write denied");
@@ -758,6 +765,13 @@ if (PROVIDER_FS_OK) {
   throwsCode(() => createdDb.saveSync(), "VAEL_KEEPASS_INVALID", "keepass saveSync unbound windows");
 }
 assert(createdDb.toBytesSync({ password: "pw" }).length > 0, "keepass in-memory toBytesSync remains allowed");
+if (!PROVIDER_FS_OK) {
+  // Windows path-based realpath/readlink stay fail-closed even inside granted trees.
+  throwsCode(() => vfs.realpathSync(ROOT + "/in/a.txt"), "VAEL_PERMISSION_DENIED", "vael realpathSync windows fail-closed");
+  throwsCode(() => vfs.readlinkSync(ROOT + "/in/a.txt"), "VAEL_PERMISSION_DENIED", "vael readlinkSync windows fail-closed");
+  throwsCode(() => nfs.realpathSync(ROOT + "/in/a.txt"), "ERR_ACCESS_DENIED", "node realpathSync windows fail-closed");
+  throwsCode(() => nfs.readlinkSync(ROOT + "/in/a.txt"), "ERR_ACCESS_DENIED", "node readlinkSync windows fail-closed");
+}
 
 // --- vael:http static files go through checked fs (Phase 4A) -----------
 let httpMod = null;
@@ -808,9 +822,6 @@ throwsCode(() => vfs.rmSync(ROOT + "/in/tree", { recursive: true }), "VAEL_PERMI
 throwsCode(() => nfs.rmSync(ROOT + "/in/tree", { recursive: true }), "ERR_ACCESS_DENIED", "node rmSync recursive with denied child");
 await rejectsCode(() => nfsp.rm(ROOT + "/in/tree", { recursive: true }), "ERR_ACCESS_DENIED", "node promises rm recursive with denied child");
 if (CHECKED_FS_OK) {
-  // On Windows every checked stat fails closed, so `existsSync` is
-  // false for existing files too; host-side assertions in Rust still
-  // verify the tree is intact there.
   assert(nfs.existsSync(ROOT + "/in/tree/child.txt"), "denied recursive ops left the tree intact");
   assert(!nfs.existsSync(ROOT + "/out/tree2"), "denied rename created no destination");
 }
