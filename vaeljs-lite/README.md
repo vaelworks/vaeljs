@@ -118,7 +118,9 @@ vjs-lite types --profile v8 > vjs.d.ts
 itself are granted; environment, other files/imports, network, and
 subprocesses deny (`VAEL_PERMISSION_DENIED` / `ERR_ACCESS_DENIED`)
 until granted with `--allow-all` (trusted code, sealed fast path),
-scoped `--allow-<domain>[=verbs[@selector]]` grants, or
+scoped `--allow-<domain>[=verbs[@selector]]` grants for the `fs`,
+`env`, `net`, `run`, `ffi`, and `sys` domains (`--deny-native` is
+accepted as a portable veto; positive native grants fail closed), or
 `VAELJS_ALLOW_ALL=1` / `VAELJS_ALLOW_<DOMAIN>` env vars. Any
 `--deny-<domain>` (or `VAELJS_DENY_*`) veto wins; `--policy=<file>`
 runs trusted JS authorizers in an isolated policy VM;

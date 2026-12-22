@@ -4428,11 +4428,16 @@ fn help(prog_name: &str) -> String {
         "  --no-peer            do not auto-install missing peer dependencies\n",
         "  --offline            refuse network fetches; serve npm packages from the cache\n",
     );
-    // Only a build that can actually load `.node` files advertises the flag.
+    // Only a build that can actually load `.node` files advertises a positive
+    // native grant; other builds accept only the portable `--deny-native` veto.
     #[cfg(feature = "native-addons")]
-    let allow_native_line = "  --allow-native       authorize trusted local .node code\n";
+    let native_line = concat!(
+        "  --allow-native/--deny-native  native Node-API (.node) addons (bare --allow-native also authorizes trusted local .node code)\n",
+    );
     #[cfg(not(feature = "native-addons"))]
-    let allow_native_line = "";
+    let native_line = concat!(
+        "  --deny-native                 native Node-API (.node) addons (deny-only; --allow-native unsupported in this build)\n",
+    );
     #[cfg(not(feature = "npm"))]
     let remote_options = concat!(
         "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
@@ -4486,11 +4491,16 @@ Subcommands:
 {db_line}
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}{allow_native_line}  --only-explicit      use only CLI permission flags (ignore VAELJS_* env and vael.jsonc permissions)
-  --allow-<domain>/--deny-<domain>  scoped grants/denies (e.g. --allow-env=read@glob:APP_*, --deny-fs=write@path:./secret, --deny-sys=stdout,stderr); denies always win
-  --allow-all/--deny-all  grant/deny every permission domain (--allow-all keeps --allow-native/--allow-remote/--allow-scripts as separate gates)
+{remote_options}  --only-explicit      use only CLI permission flags (ignore VAELJS_* env and vael.jsonc permissions)
+  --allow-fs/--deny-fs          filesystem, virtual, and npm paths (e.g. =read@tree:./in, =write@path:./secret)
+  --allow-env/--deny-env        environment variables (e.g. =read@glob:APP_*, =write@key:PATH)
+  --allow-net/--deny-net        DNS, TCP/UDP/TLS/QUIC, HTTP/fetch, and local IPC (e.g. =connect@host:api.example.com:443)
+  --allow-run/--deny-run        subprocesses and worker threads (e.g. =spawn@bin:/usr/bin/git)
+  --allow-ffi/--deny-ffi        FFI shared libraries, raw memory, and callbacks
+{native_line}  --allow-sys/--deny-sys        OS/system resources and host exports (e.g. =stdout,stderr)
+  --allow-all/--deny-all        grant/deny every permission domain (--allow-all keeps --allow-native/--allow-remote/--allow-scripts as separate gates)
   --policy=<file>      trusted JS policy script run in an isolated policy VM (see VAELJS_POLICY)
-  Permissions are deny-by-default: with no permission flags, VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console output (sys:stdout,stderr) and reading the entry file itself are granted. Use --allow-all for trusted code, or --allow-<domain> for scoped grants. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>, VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY mirror the flags.
+  Permissions are deny-by-default: with no permission flags, VAELJS_ALLOW_* env vars, or vael.jsonc permissions, only console output (sys:stdout,stderr) and reading the entry file itself are granted. Use --allow-all for trusted code, or --allow-<domain>[=verbs[@selector]] for scoped grants; denies always win. VAELJS_ALLOW_ALL=1, VAELJS_ALLOW_<DOMAIN>, VAELJS_DENY_<DOMAIN>, VAELJS_PERMISSIONS, and VAELJS_POLICY mirror the flags.
   --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
@@ -4498,9 +4508,12 @@ Options:
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
   --env-file <path>    load dotenv vars (repeatable; precedence: inline KEY=VALUE > existing process env > --env-file (later file overrides earlier); missing exits 2, trailing ? or --env-file-if-exists skips)
-  --use-bundled-ca/--use-system-ca/--use-openssl-ca  CA root store (bundled Mozilla by default; openssl honors SSL_CERT_FILE/SSL_CERT_DIR in pure Rust; VAEL_EXTRA_CA_CERTS/NODE_EXTRA_CA_CERTS/SSL_CERT_FILE appended)
+  --use-bundled-ca     use the bundled Mozilla CA root store (default)
+  --use-system-ca      use the OS system CA trust store (Linux)
+  --use-openssl-ca     honor SSL_CERT_FILE / SSL_CERT_DIR in pure Rust (VAEL_EXTRA_CA_CERTS/NODE_EXTRA_CA_CERTS/SSL_CERT_FILE always append)
   -h, --help           show this help
   -V, --version        show the version (-- ends option parsing)
+
 Examples:
   {prog_name} ./app.vts
   {prog_name} MY_VAR=test ./script.vjs

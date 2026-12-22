@@ -598,7 +598,22 @@ fn no_arguments_is_a_startup_failure() {
 fn help_and_version_succeed() {
     let help = run(&[std::ffi::OsStr::new("--help")]);
     assert!(help.status.success());
-    assert!(stdout(&help).contains("Usage:"), "{}", stdout(&help));
+    let text = stdout(&help);
+    assert!(text.contains("Usage:"), "{text}");
+    for flag in [
+        "--only-explicit",
+        "--allow-fs/--deny-fs",
+        "--allow-env/--deny-env",
+        "--allow-net/--deny-net",
+        "--allow-run/--deny-run",
+        "--allow-ffi/--deny-ffi",
+        "--deny-native",
+        "--allow-sys/--deny-sys",
+        "--allow-all/--deny-all",
+        "--policy=<file>",
+    ] {
+        assert!(text.contains(flag), "missing {flag}: {text}");
+    }
 
     let version = run(&[std::ffi::OsStr::new("--version")]);
     assert!(version.status.success());
@@ -3026,7 +3041,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run(&[std::ffi::OsStr::new("--help")]);
     assert!(help.status.success());
     let text = stdout(&help);
-    assert!(text.lines().count() < 57, "{}", text.lines().count());
+    assert!(text.lines().count() < 65, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",
