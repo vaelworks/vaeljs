@@ -29,7 +29,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, vaeljs.v8.Native } {
+priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, vaeljs.v8.Native, vaeljs.core.HostOps } {
     if raw_args.is_empty() {
         write_line(USAGE)
         return 0u8
@@ -154,7 +154,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 /// Binary entry point for `vjs`.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { vaeljs.v8.Native } {
+        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
             let cli_args = neotales.args.Args.from_vec(std.os.args())
             run_cli(cli_args)
         }

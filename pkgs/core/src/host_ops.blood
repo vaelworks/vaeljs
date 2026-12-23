@@ -1,0 +1,143 @@
+/// Unified `@c_fn` native host-op dispatcher for `vaeljs.core` (V8), backing
+/// `vael:uuid`, `vael:dotenv`, `vael:fs`, `vael:env`, and `vael:crypto`.
+namespace vaeljs.core
+
+pub extern service HostOps {
+    @c_symbol("vael_core_host_op")
+    priv fn host_op() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>
+}
+
+priv fn encode_str_map_json(m: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str(vaeljs.swc.js_string_literal(k))
+        out.push_byte(':')
+        let v = m.lookup(k) ?? ""
+        out.push_str(vaeljs.swc.js_string_literal(v))
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+@c_fn("vael_core_host_op")
+pub fn vael_core_host_op_cb(_cb_id: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native } {
+            let info = vaeljs.v8.CallInfo.from_raw(raw_info)
+            return try {
+                let op_val = info.arg(0u32)?
+                defer op_val.close()
+                let op_id = op_val.as_f64()?.to_u64()
+
+                if op_id == 1 {
+                    let s = vaeljs.std.uuid_v4() catch { e => { info.set_error(e.message); return -1i32 } }
+                    let r = info.new_string(s)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 2 {
+                    let s = vaeljs.std.uuid_v7() catch { e => { info.set_error(e.message); return -1i32 } }
+                    let r = info.new_string(s)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 3 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let ok = vaeljs.std.uuid_validate(a1.as_str()?)
+                    let r = info.new_bool(ok)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 4 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let parsed = vaeljs.std.dotenv_parse(a1.as_str()?)
+                    let r = info.new_string(encode_str_map_json(parsed))?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 7 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let p = a1.as_str()?
+                    let text = std.sys.Fs.read_text(p) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
+                        std.Malformed { .. } => { info.set_error("file is not valid UTF-8"); return -1i32 }
+                    }
+                    let r = info.new_string(text)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 8 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let p = a1.as_str()?
+                    let content = a2.as_str()?
+                    std.sys.write_text(p, content) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                    }
+                } else if op_id == 9 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let p = a1.as_str()?
+                    let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+                    let r = info.new_bool(ok)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 10 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let p = a1.as_str()?
+                    std.sys.Fs.make_dir_all(p) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error creating directory"); return -1i32 }
+                    }
+                } else if op_id == 11 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let v = std.sys.Env.var(a1.as_str()?) ?? ""
+                    let r = info.new_string(v)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 12 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let ok = std.sys.Env.var(a1.as_str()?).is_some()
+                    let r = info.new_bool(ok)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 13 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let hex = vaeljs.std.sha256_hex(a1.as_str()?)
+                    let r = info.new_string(hex)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 14 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let n = a1.as_f64()?.to_u64()
+                    let bytes = vaeljs.std.random_bytes(n) catch { e => { info.set_error(e.message); return -1i32 } }
+                    let r = info.new_uint8_array(bytes.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else {
+                    info.set_error("unknown host op id $op_id")
+                    return -1i32
+                }
+                0i32
+            } catch {
+                e => {
+                    info.set_error(std.text.show(e))
+                    -1i32
+                }
+            }
+        }
+    }
+}
+
+priv fn install_host_ops(iso: vaeljs.v8.Isolate) needs { vaeljs.v8.Native, HostOps } fails { vaeljs.v8.Error } {
+    let cb = vaeljs.v8.HostCallback { raw: HostOps.host_op() }
+    iso.register_function("__vael_op", 0, cb)?
+}

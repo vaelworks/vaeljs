@@ -61,3 +61,29 @@ pub fn csv_count_rows(data: str) -> u64 fails { Error } {
         e => fail Error { message: std.text.show(e) },
     }
 }
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+/// Computes the lowercase hex SHA-256 digest of `text` via `std.crypto.sha256`.
+pub fn sha256_hex(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let digest = std.crypto.sha256(b.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte = digest[i]
+        out.push_byte(HEX_DIGITS.byte((byte >> 4u8).to_u64()))
+        out.push_byte(HEX_DIGITS.byte((byte & 0x0fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Generates `n` cryptographically random bytes (capped at 64 KiB per call).
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    if n > 65_536 {
+        fail Error { message: "random_bytes length exceeds 65536-byte limit" }
+    }
+    std.sys.Random.bytes(n) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}

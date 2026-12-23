@@ -26,7 +26,7 @@ pub fn engine_version() -> str needs { vaeljs.quickjs.Native } {
 }
 
 /// Creates a new QuickJS runtime with `console` and all `vael:*` built-in modules registered.
-pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime needs { vaeljs.quickjs.Native } fails { Error } {
+pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime needs { vaeljs.quickjs.Native, HostOps } fails { Error } {
     Runtime.with_manifest(permissions, vaeljs.manifest.Manifest.empty(), ".")?
 }
 
@@ -35,7 +35,7 @@ pub fn Runtime.with_manifest(
     permissions: vaeljs.module_policy.Permissions,
     manifest: vaeljs.manifest.Manifest,
     manifest_dir: str,
-) -> Runtime needs { vaeljs.quickjs.Native } fails { Error } {
+) -> Runtime needs { vaeljs.quickjs.Native, HostOps } fails { Error } {
     let rt = vaeljs.quickjs.Runtime.new() catch {
         e => fail Error.Engine { detail: std.text.show(e) },
     }
@@ -46,6 +46,7 @@ pub fn Runtime.with_manifest(
         }
     }
     let boot_res = try {
+        install_host_ops(ctx)?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = ctx.eval("globalThis.Vael = Object.freeze({ engine: 'vael-lite', version: '0.0.0-blood' });", "<bootstrap:vael>")?
         let mods = vaeljs.builtins.all_builtin_modules()

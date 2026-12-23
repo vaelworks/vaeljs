@@ -2,8 +2,10 @@
 /// `vaeljs.builtins`, `vaeljs.module_policy`, and `vaeljs.manifest`.
 Package {
     name: "vaeljs.lite_core"
-    caps: [.Fs]
-    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    ffi: Ffi {
+        symbols: ["vael_lite_host_op"]
+    }
     deps: [
         Dep { name: "vaeljs.quickjs", allow_ffi: true }
         Dep { name: "vaeljs.builtins" }
@@ -11,5 +13,6 @@ Package {
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
+        Dep { name: "vaeljs.std", caps: [.Clock, .Random] }
     ]
 }

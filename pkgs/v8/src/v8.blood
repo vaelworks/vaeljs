@@ -355,6 +355,40 @@ pub fn CallInfo.new_number(info: CallInfo, n: f64) -> Value needs { Native } fai
     Value { ptr }
 }
 
+/// Creates a JS boolean value inside the callback's active isolate.
+pub fn CallInfo.new_bool(info: CallInfo, b: bool) -> Value needs { Native } fails { Error } {
+    let .Some(iso_ptr) = Native.call_iso(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback isolate" }
+    }
+    let .Some(ptr) = Native.val_bool(iso_ptr, if b { 1u32 } else { 0u32 }) else {
+        fail Error.OutOfMemory { detail: "failed to allocate bool" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS string value inside the callback's active isolate.
+pub fn CallInfo.new_string(info: CallInfo, s: str) -> Value needs { Native } fails { Error } {
+    let .Some(iso_ptr) = Native.call_iso(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback isolate" }
+    }
+    let b = bytes_from_str(s)
+    let .Some(ptr) = Native.val_str(iso_ptr, b.view_of()) else {
+        fail Error.OutOfMemory { detail: "failed to allocate string" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS `Uint8Array` inside the callback's active isolate.
+pub fn CallInfo.new_uint8_array(info: CallInfo, data: [u8]) -> Value needs { Native } fails { Error } {
+    let .Some(iso_ptr) = Native.call_iso(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback isolate" }
+    }
+    let .Some(ptr) = Native.val_uint8_array(iso_ptr, data) else {
+        fail Error.OutOfMemory { detail: "failed to allocate Uint8Array" }
+    }
+    Value { ptr }
+}
+
 /// Sets the JS return value for this callback invocation.
 pub fn CallInfo.set_return(info: CallInfo, val: Value) needs { Native } {
     Native.call_set_return(info.ptr, val.ptr)

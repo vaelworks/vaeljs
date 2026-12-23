@@ -2,7 +2,7 @@
 namespace vaeljs.core
 
 test "core runtime runs scripts, console, vael:* builtins, and top-level await" {
-    provide { vaeljs.v8.Native } {
+    provide { vaeljs.v8.Native, HostOps } {
         let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
         defer rt.close()
 
@@ -25,7 +25,7 @@ test "core runtime runs scripts, console, vael:* builtins, and top-level await" 
 
 test "core runtime loads multi-file TypeScript modules with top-level await via MemFs" {
     provide { std.sys.MemFs } {
-        provide { vaeljs.v8.Native } {
+        provide { vaeljs.v8.Native, HostOps } {
             std.sys.Fs.make_dir_all("/app")?
             std.sys.write_text(
                 "/app/math.ts",
@@ -55,7 +55,7 @@ test "core runtime loads multi-file TypeScript modules with top-level await via 
 
 test "core runtime resolves vael.jsonc import maps and json/text/bytes import attributes" {
     provide { std.sys.MemFs } {
-        provide { vaeljs.v8.Native } {
+        provide { vaeljs.v8.Native, HostOps } {
             std.sys.Fs.make_dir_all("/proj/lib")?
             std.sys.write_text("/proj/lib/util.ts", "export const tag: string = 'mapped';")?
             std.sys.write_text("/proj/data.json", "{\"n\":7}")?
@@ -85,7 +85,7 @@ test "core runtime resolves vael.jsonc import maps and json/text/bytes import at
 }
 
 test "core runtime executes vael:* extra builtins and node:* compat modules" {
-    provide { vaeljs.v8.Native } {
+    provide { vaeljs.v8.Native, HostOps } {
         let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
         defer rt.close()
 
@@ -113,5 +113,32 @@ test "core runtime executes vael:* extra builtins and node:* compat modules" {
             "compat.mjs",
         )?
         assert(ns == "{\"result\":\"n=9:2,4,6\"}")
+    }
+}
+
+test "core runtime executes native Blood host ops: vael:uuid, vael:dotenv, vael:crypto, Vael" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { v4, v7, validate } from "vael:uuid";
+            import { parse } from "vael:dotenv";
+            import { sha256Hex, randomBytes } from "vael:crypto";
+            import { assert } from "vael:assert";
+
+            assert(Vael.engine === "vael");
+            const id4 = v4();
+            const id7 = v7();
+            assert(validate(id4) && validate(id7) && id4 !== id7);
+            const env = parse("A=1\\nB=two\\n");
+            const hash = sha256Hex("hello");
+            const rand = randomBytes(16);
+            export const out = env.A + ":" + env.B + ":" + hash.slice(0, 8) + ":" + rand.length;
+            """,
+            "host_ops.mjs",
+        )?
+        assert(ns == "{\"out\":\"1:two:2cf24dba:16\"}")
     }
 }

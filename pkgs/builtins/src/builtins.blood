@@ -120,6 +120,12 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:resilience", source: MOD_RESILIENCE_JS })
     mods.push(BuiltinModule { specifier: "vael:concurrency", source: MOD_CONCURRENCY_JS })
     mods.push(BuiltinModule { specifier: "vael:test", source: MOD_TEST_JS })
+    mods.push(BuiltinModule { specifier: "vael:uuid", source: MOD_UUID_JS })
+    mods.push(BuiltinModule { specifier: "vael:dotenv", source: MOD_DOTENV_JS })
+    mods.push(BuiltinModule { specifier: "vael:fs", source: MOD_FS_JS })
+    mods.push(BuiltinModule { specifier: "vael:env", source: MOD_ENV_JS })
+    mods.push(BuiltinModule { specifier: "vael:crypto", source: MOD_CRYPTO_JS })
+    mods.push(BuiltinModule { specifier: "vael:os", source: MOD_OS_JS })
     mods
 }
 
@@ -140,6 +146,12 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:resilience" => .Some(MOD_RESILIENCE_JS),
         "vael:concurrency" => .Some(MOD_CONCURRENCY_JS),
         "vael:test" => .Some(MOD_TEST_JS),
+        "vael:uuid" => .Some(MOD_UUID_JS),
+        "vael:dotenv" => .Some(MOD_DOTENV_JS),
+        "vael:fs" => .Some(MOD_FS_JS),
+        "vael:env" => .Some(MOD_ENV_JS),
+        "vael:crypto" => .Some(MOD_CRYPTO_JS),
+        "vael:os" => .Some(MOD_OS_JS),
         _ => .None,
     }
 }

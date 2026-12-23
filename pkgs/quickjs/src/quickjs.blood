@@ -454,6 +454,40 @@ pub fn CallInfo.new_number(info: CallInfo, n: f64) -> Value needs { Native } fai
     Value { ptr }
 }
 
+/// Creates a JS boolean value inside the callback's active context.
+pub fn CallInfo.new_bool(info: CallInfo, b: bool) -> Value needs { Native } fails { Error } {
+    let .Some(ctx_ptr) = Native.call_ctx(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback context" }
+    }
+    let .Some(ptr) = Native.val_bool(ctx_ptr, if b { 1u32 } else { 0u32 }) else {
+        fail Error.OutOfMemory { detail: "failed to allocate bool" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS string value inside the callback's active context.
+pub fn CallInfo.new_string(info: CallInfo, s: str) -> Value needs { Native } fails { Error } {
+    let .Some(ctx_ptr) = Native.call_ctx(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback context" }
+    }
+    let b = bytes_from_str(s)
+    let .Some(ptr) = Native.val_str(ctx_ptr, b.view_of()) else {
+        fail Error.OutOfMemory { detail: "failed to allocate string" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS `Uint8Array` inside the callback's active context.
+pub fn CallInfo.new_uint8_array(info: CallInfo, data: [u8]) -> Value needs { Native } fails { Error } {
+    let .Some(ctx_ptr) = Native.call_ctx(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback context" }
+    }
+    let .Some(ptr) = Native.val_uint8_array(ctx_ptr, data) else {
+        fail Error.OutOfMemory { detail: "failed to allocate Uint8Array" }
+    }
+    Value { ptr }
+}
+
 /// Sets a JS error message to throw when this callback returns non-zero.
 pub fn CallInfo.set_error(info: CallInfo, msg: str) needs { Native } {
     let b = bytes_from_str(msg)

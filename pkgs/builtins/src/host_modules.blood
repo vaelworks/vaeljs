@@ -1,0 +1,53 @@
+/// Engine-neutral ES module wrappers for native Blood host ops (`vael:uuid`,
+/// `vael:dotenv`, `vael:fs`, `vael:env`, `vael:crypto`, `vael:os`), backed by
+/// the unified `__vael_op(op_id, ...)` host callback registered by `vaeljs.core`
+/// and `vaeljs.lite_core`.
+namespace vaeljs.builtins
+
+pub const MOD_UUID_JS: str = """
+export function v4() { return globalThis.__vael_op(1); }
+export function v7() { return globalThis.__vael_op(2); }
+export function validate(s) { return Boolean(globalThis.__vael_op(3, String(s))); }
+export default { v4, v7, validate };
+"""
+
+pub const MOD_DOTENV_JS: str = """
+export function parse(source) {
+  const raw = globalThis.__vael_op(4, String(source));
+  return JSON.parse(raw);
+}
+export default { parse };
+"""
+
+pub const MOD_FS_JS: str = """
+export function readTextFileSync(path) { return globalThis.__vael_op(7, String(path)); }
+export function writeTextFileSync(path, content) { globalThis.__vael_op(8, String(path), String(content)); }
+export function existsSync(path) { return Boolean(globalThis.__vael_op(9, String(path))); }
+export function mkdirSync(path) { globalThis.__vael_op(10, String(path)); }
+export async function readTextFile(path) { return readTextFileSync(path); }
+export async function writeTextFile(path, content) { writeTextFileSync(path, content); }
+export async function exists(path) { return existsSync(path); }
+export async function mkdir(path) { mkdirSync(path); }
+export default { readTextFileSync, writeTextFileSync, existsSync, mkdirSync, readTextFile, writeTextFile, exists, mkdir };
+"""
+
+pub const MOD_ENV_JS: str = """
+export function get(key) {
+  const present = Boolean(globalThis.__vael_op(12, String(key)));
+  return present ? globalThis.__vael_op(11, String(key)) : undefined;
+}
+export function has(key) { return Boolean(globalThis.__vael_op(12, String(key))); }
+export default { get, has };
+"""
+
+pub const MOD_CRYPTO_JS: str = """
+export function sha256Hex(text) { return globalThis.__vael_op(13, String(text)); }
+export function randomBytes(n) { return globalThis.__vael_op(14, Number(n)); }
+export default { sha256Hex, randomBytes };
+"""
+
+pub const MOD_OS_JS: str = """
+export const platform = "linux";
+export const arch = "x86_64";
+export default { platform, arch };
+"""
