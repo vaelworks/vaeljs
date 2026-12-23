@@ -1,0 +1,373 @@
+/// Layered permission policy engine ported with parity from
+/// `vaeljs-module-policy/src/permissions/*`.
+///
+/// Features:
+/// - Exact machine-readable error codes (`VAEL_PERMISSION_DENIED`, etc.)
+/// - DoS caps (`MAX_RULES_PER_LAYER`, `MAX_SELECTOR_BYTES`, `MAX_REVOCATIONS`, `MAX_GLOB_SCALARS`)
+/// - 7 domains (`Fs`, `Env`, `Net`, `Run`, `Ffi`, `Native`, `Sys`) and granular verbs
+/// - Deny-overrides-allow across stacked `PermissionLayer`s
+/// - Sealing (`seal()`) and runtime revocations (`revoke()`)
+/// - Strict CLI flag parsing (`--allow-read=...`, `--deny-net=...`, etc.)
+namespace vaeljs.module_policy
+
+pub const VAEL_PERMISSION_DENIED_CODE: str = "VAEL_PERMISSION_DENIED"
+pub const VAEL_PERMISSIONS_LOCKED_CODE: str = "VAEL_PERMISSIONS_LOCKED"
+pub const VAEL_PERMISSIONS_SEALED_CODE: str = "VAEL_PERMISSIONS_SEALED"
+pub const VAEL_PERMISSION_INVALID_CODE: str = "VAEL_PERMISSION_INVALID"
+pub const VAEL_PERMISSION_LIMIT_CODE: str = "VAEL_PERMISSION_LIMIT"
+
+pub const MAX_RULES_PER_LAYER: u64 = 1024
+pub const MAX_SELECTOR_BYTES: u64 = 4096
+pub const MAX_RULE_TEXT_BYTES: u64 = 256 * 1024
+pub const MAX_GLOB_SCALARS: u64 = 256
+pub const MAX_REVOCATIONS: u64 = 1024
+
+/// Permission domain.
+@derive(Copy, Eq, Show)
+pub enum PermissionDomain {
+    Fs,
+    Env,
+    Net,
+    Run,
+    Ffi,
+    Native,
+    Sys,
+}
+
+/// Rule effect (`Deny` overrides `Allow` within and across layers).
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Allow,
+    Deny,
+}
+
+/// Granular permission verb.
+@derive(Copy, Eq, Show)
+pub enum Verb {
+    FsRead,
+    FsWrite,
+    FsDelete,
+    EnvRead,
+    EnvWrite,
+    EnvList,
+    NetConnect,
+    NetListen,
+    RunExec,
+    FfiLoad,
+    NativeLoad,
+    SysRead,
+}
+
+/// Error raised while building, parsing, or mutating a `PermissionPolicy`.
+@derive(Eq, Show)
+pub enum PolicyError {
+    InvalidFlag { flag: str, reason: str },
+    InvalidSelector { selector: str, reason: str },
+    LimitExceeded { code: str, detail: str },
+    Sealed { code: str },
+}
+
+/// One validated rule in a `PermissionLayer`.
+@derive(Eq, Show)
+pub struct PolicyRule {
+    pub effect: Effect,
+    pub universal: bool,
+    pub domain: PermissionDomain,
+    pub verb: Verb,
+    pub selector: Option<str>,
+}
+
+/// Ordered collection of rules with DoS caps.
+@derive(Eq, Show)
+pub struct PermissionLayer {
+    pub name: str,
+    pub rules: Vec<PolicyRule>,
+}
+
+/// Multi-layer permission policy supporting sealing and runtime revocation.
+@derive(Eq, Show)
+pub struct PermissionPolicy {
+    pub layers: Vec<PermissionLayer>,
+    pub revocations: Vec<PolicyRule>,
+    pub sealed: bool,
+}
+
+/// Returns the `PermissionDomain` owning `verb`.
+pub fn Verb.domain(v: Verb) -> PermissionDomain {
+    match v {
+        .FsRead | .FsWrite | .FsDelete => .Fs,
+        .EnvRead | .EnvWrite | .EnvList => .Env,
+        .NetConnect | .NetListen => .Net,
+        .RunExec => .Run,
+        .FfiLoad => .Ffi,
+        .NativeLoad => .Native,
+        .SysRead => .Sys,
+    }
+}
+
+/// Creates an empty named `PermissionLayer`.
+pub fn PermissionLayer.new(name: str) -> PermissionLayer {
+    PermissionLayer { name: name.clone(), rules: Vec.new<PolicyRule>() }
+}
+
+/// Adds a validated rule to `layer`, enforcing `MAX_RULES_PER_LAYER` and `MAX_SELECTOR_BYTES`.
+pub fn PermissionLayer.add_rule(mut layer: PermissionLayer, move rule: PolicyRule) fails { PolicyError } {
+    if layer.rules.len() >= MAX_RULES_PER_LAYER {
+        fail PolicyError.LimitExceeded {
+            code: VAEL_PERMISSION_LIMIT_CODE,
+            detail: "exceeded MAX_RULES_PER_LAYER ($MAX_RULES_PER_LAYER)",
+        }
+    }
+    if rule.selector is .Some(sel) {
+        if sel.len() > MAX_SELECTOR_BYTES {
+            fail PolicyError.LimitExceeded {
+                code: VAEL_PERMISSION_LIMIT_CODE,
+                detail: "selector exceeds MAX_SELECTOR_BYTES ($MAX_SELECTOR_BYTES)",
+            }
+        }
+    }
+    layer.rules.push(move rule)
+}
+
+/// Creates a deny-by-default `PermissionPolicy`.
+pub fn PermissionPolicy.new() -> PermissionPolicy {
+    PermissionPolicy {
+        layers: Vec.new<PermissionLayer>(),
+        revocations: Vec.new<PolicyRule>(),
+        sealed: false,
+    }
+}
+
+/// Appends a `PermissionLayer` unless the policy is sealed.
+pub fn PermissionPolicy.push_layer(mut policy: PermissionPolicy, move layer: PermissionLayer) fails { PolicyError } {
+    if policy.sealed {
+        fail PolicyError.Sealed { code: VAEL_PERMISSIONS_SEALED_CODE }
+    }
+    policy.layers.push(move layer)
+}
+
+/// Seals the policy so no further layers can be added.
+pub fn PermissionPolicy.seal(mut policy: PermissionPolicy) {
+    policy.sealed = true
+}
+
+/// Records a runtime revocation (deny rule), capped at `MAX_REVOCATIONS`.
+pub fn PermissionPolicy.revoke(mut policy: PermissionPolicy, domain: PermissionDomain, verb: Verb, selector: Option<str>) fails { PolicyError } {
+    if policy.revocations.len() >= MAX_REVOCATIONS {
+        fail PolicyError.LimitExceeded {
+            code: VAEL_PERMISSION_LIMIT_CODE,
+            detail: "exceeded MAX_REVOCATIONS ($MAX_REVOCATIONS)",
+        }
+    }
+    policy.revocations.push(PolicyRule {
+        effect: .Deny,
+        universal: false,
+        domain,
+        verb,
+        selector: selector.clone(),
+    })
+}
+
+/// Path-boundary-aware prefix matcher: `/app` matches `/app` and `/app/x`, NOT `/app2`.
+priv fn fs_selector_matches(pattern: str, target: str) -> bool {
+    let p = std.path.normalize(pattern)
+    let t = std.path.normalize(target)
+    if p == "/" {
+        return t.starts_with("/")
+    }
+    if t == p {
+        return true
+    }
+    if t.starts_with(p) && t.len() > p.len() {
+        let next = t.byte(p.len())
+        return next == '/' || next == '\\'
+    }
+    false
+}
+
+/// Wildcard glob matcher (`*` matches any sequence of bytes) with scalar cap.
+priv fn simple_glob_matches(pattern: str, target: str) -> bool {
+    if pattern.len() > MAX_GLOB_SCALARS {
+        return false
+    }
+    let pn = pattern.len()
+    let tn = target.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < tn {
+        if pi < pn && pattern.byte(pi) == target.byte(ti) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pattern.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+/// Host/port matcher: case-insensitive, supports `*.example.com` subdomain wildcards
+/// (matches `a.example.com`, NOT `example.com` or `evil-example.com`) and optional `:port`.
+priv fn net_selector_matches(pattern: str, target: str) -> bool {
+    let p = to_ascii_lower(pattern.trim())
+    let t = to_ascii_lower(target.trim())
+    if p == t {
+        return true
+    }
+    if p.starts_with("*.") {
+        let suffix = p[1..p.len()] // starts with `.`
+        return t.ends_with(suffix) && t.len() > suffix.len()
+    }
+    // If pattern has no port (`host`), match `host:port` as well.
+    if !p.contains(":") {
+        if t.starts_with(p) && t.len() > p.len() && t.byte(p.len()) == ':' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rule_matches(rule: PolicyRule, verb: Verb, target: str) -> bool {
+    if rule.universal {
+        return true
+    }
+    if rule.verb != verb {
+        return false
+    }
+    let .Some(sel) = rule.selector else {
+        return true
+    }
+    match rule.domain {
+        .Fs => fs_selector_matches(sel, target),
+        .Env => simple_glob_matches(sel, target),
+        .Net => net_selector_matches(sel, target),
+        _ => sel == target,
+    }
+}
+
+/// Evaluates whether `(verb, target)` is permitted across all layers and revocations.
+/// Any matching `Deny` rule or revocation overrides any matching `Allow` rule.
+pub fn PermissionPolicy.is_allowed(policy: PermissionPolicy, verb: Verb, target: str) -> bool {
+    for rev in policy.revocations {
+        if rule_matches(rev, verb, target) {
+            return false
+        }
+    }
+    let allowed = false
+    for layer in policy.layers {
+        for rule in layer.rules {
+            if rule_matches(rule, verb, target) {
+                match rule.effect {
+                    .Deny => return false,
+                    .Allow => { allowed = true }
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// Checks `(verb, target)` and fails with `PermissionError.Denied` if not permitted.
+pub fn PermissionPolicy.check(policy: PermissionPolicy, verb: Verb, target: str) fails { PermissionError } {
+    if !policy.is_allowed(verb, target) {
+        let dom = match verb.domain() {
+            .Fs => "fs",
+            .Env => "env",
+            .Net => "net",
+            .Run => "run",
+            .Ffi => "ffi",
+            .Native => "native",
+            .Sys => "sys",
+        }
+        fail PermissionError.Denied { domain: dom, target: target.clone() }
+    }
+}
+
+/// Parses one CLI permission flag (`--allow-all`, `--deny-all`, `--allow-read[=a,b]`,
+/// `--deny-net[=...]`, etc.) into one or more `PolicyRule`s.
+pub fn parse_cli_permission_flag(flag: str) -> Vec<PolicyRule> fails { PolicyError } {
+    let out = Vec.new<PolicyRule>()
+    if flag == "--allow-all" || flag == "-A" {
+        out.push(PolicyRule { effect: .Allow, universal: true, domain: .Fs, verb: .FsRead, selector: .None })
+        return out
+    }
+    if flag == "--deny-all" {
+        out.push(PolicyRule { effect: .Deny, universal: true, domain: .Fs, verb: .FsRead, selector: .None })
+        return out
+    }
+
+    let effect = if flag.starts_with("--allow-") {
+        Effect.Allow
+    } else if flag.starts_with("--deny-") {
+        Effect.Deny
+    } else {
+        fail PolicyError.InvalidFlag { flag: flag.clone(), reason: "must start with --allow- or --deny-" }
+    }
+
+    let prefix_len: u64 = if effect == .Allow { 8 } else { 7 }
+    let rest_b = std.bytes.Bytes.with_capacity(flag.len() - prefix_len)
+    rest_b.push_str(flag[prefix_len..flag.len()])
+    let rest = rest_b.to_str() ?? ""
+
+    let name = rest.clone()
+    let val_opt: Option<str> = .None
+    let eq = rest.find("=") catch { NotFound { .. } => 0 }
+    if eq > 0 {
+        let nb = std.bytes.Bytes.with_capacity(eq)
+        nb.push_str(rest[0..eq])
+        name = nb.to_str() ?? ""
+        let vb = std.bytes.Bytes.with_capacity(rest.len() - eq - 1)
+        vb.push_str(rest[(eq + 1)..rest.len()])
+        let vstr = vb.to_str() ?? ""
+        if vstr.is_empty() {
+            fail PolicyError.InvalidFlag { flag: flag.clone(), reason: "empty selector after `=`" }
+        }
+        val_opt = .Some(vstr)
+    }
+
+    let verbs = Vec.new<Verb>()
+    let domain = PermissionDomain.Fs
+    match name {
+        "read" => { domain = .Fs; verbs.push(.FsRead) }
+        "write" => { domain = .Fs; verbs.push(.FsWrite) }
+        "env" => { domain = .Env; verbs.push(.EnvRead); verbs.push(.EnvList) }
+        "net" => { domain = .Net; verbs.push(.NetConnect) }
+        "run" => { domain = .Run; verbs.push(.RunExec) }
+        "ffi" => { domain = .Ffi; verbs.push(.FfiLoad) }
+        "sys" => { domain = .Sys; verbs.push(.SysRead) }
+        _ => fail PolicyError.InvalidFlag { flag: flag.clone(), reason: "unknown permission domain `$name`" },
+    }
+
+    match val_opt {
+        .None => {
+            for v in verbs {
+                out.push(PolicyRule { effect, universal: false, domain, verb: v, selector: .None })
+            }
+        }
+        .Some(csv) => {
+            let parts = csv.split(",")
+            for part in parts {
+                if part.is_empty() {
+                    fail PolicyError.InvalidSelector { selector: csv.clone(), reason: "empty item in selector list" }
+                }
+                for v in verbs {
+                    out.push(PolicyRule { effect, universal: false, domain, verb: v, selector: .Some(part.clone()) })
+                }
+            }
+        }
+    }
+    out
+}

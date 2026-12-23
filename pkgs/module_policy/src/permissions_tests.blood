@@ -1,0 +1,55 @@
+/// Parity tests for `vaeljs.module_policy` layered `PermissionPolicy`.
+namespace vaeljs.module_policy
+
+test "layered permission policy enforces deny-overrides-allow, path boundaries, and wildcards" {
+    let policy = PermissionPolicy.new()
+
+    let cli = PermissionLayer.new("cli")
+    for r in parse_cli_permission_flag("--allow-read=/app")? {
+        cli.add_rule(move r.clone())?
+    }
+    for r in parse_cli_permission_flag("--deny-read=/app/secrets")? {
+        cli.add_rule(move r.clone())?
+    }
+    for r in parse_cli_permission_flag("--allow-net=*.example.com,api.test:443")? {
+        cli.add_rule(move r.clone())?
+    }
+    for r in parse_cli_permission_flag("--allow-env=APP_*")? {
+        cli.add_rule(move r.clone())?
+    }
+    policy.push_layer(move cli)?
+    policy.seal()
+
+    // Fs path boundary checks: `/app` allows `/app/a.txt` but NOT `/app2/a.txt` or `/app/secrets/k`.
+    assert(policy.is_allowed(.FsRead, "/app"))
+    assert(policy.is_allowed(.FsRead, "/app/a.txt"))
+    assert(!policy.is_allowed(.FsRead, "/app2/a.txt"))
+    assert(!policy.is_allowed(.FsRead, "/app/secrets/key.pem"))
+
+    // Net wildcard & port checks.
+    assert(policy.is_allowed(.NetConnect, "sub.example.com"))
+    assert(!policy.is_allowed(.NetConnect, "example.com"))
+    assert(!policy.is_allowed(.NetConnect, "evil-example.com"))
+    assert(policy.is_allowed(.NetConnect, "api.test:443"))
+    assert(!policy.is_allowed(.NetConnect, "api.test:80"))
+
+    // Env glob & `env=read` -> `EnvRead + EnvList` expansion.
+    assert(policy.is_allowed(.EnvRead, "APP_PORT"))
+    assert(policy.is_allowed(.EnvList, "APP_PORT"))
+    assert(!policy.is_allowed(.EnvRead, "SECRET_KEY"))
+
+    // Runtime revocation overrides previously allowed targets.
+    policy.revoke(.Env, .EnvRead, .Some("APP_PORT"))?
+    assert(!policy.is_allowed(.EnvRead, "APP_PORT"))
+
+    // Sealed policy rejects new layers.
+    let late = PermissionLayer.new("late")
+    let sealed_err = try {
+        policy.push_layer(move late)?
+        false
+    } catch {
+        PolicyError.Sealed { code } => code == VAEL_PERMISSIONS_SEALED_CODE,
+        _ => ?,
+    }
+    assert(sealed_err)
+}

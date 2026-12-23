@@ -1,0 +1,245 @@
+/// Engine-independent Host Module validation and marshaling limits ported with
+/// parity from `vaeljs-module-policy/src/host.rs`.
+namespace vaeljs.module_policy
+
+/// Internal scheme prefix reserved for native host bridges.
+pub const NATIVE_HOST_SCHEME_PREFIX: str = "vael-host-native:"
+
+/// Marshaling bounds enforced across Blood <-> JS host crossings.
+@derive(Copy, Eq, Show)
+pub struct HostMarshalLimits {
+    pub max_depth: u32,
+    pub max_string_bytes: u64,
+    pub max_bytes_len: u64,
+    pub max_array_len: u64,
+    pub max_object_keys: u64,
+}
+
+/// Default conservative marshaling limits matching `vaeljs-module-policy`.
+pub fn HostMarshalLimits.defaults() -> HostMarshalLimits {
+    HostMarshalLimits {
+        max_depth: 64u32,
+        max_string_bytes: 16 * 1024 * 1024,
+        max_bytes_len: 64 * 1024 * 1024,
+        max_array_len: 1_000_000,
+        max_object_keys: 100_000,
+    }
+}
+
+/// Errors produced when validating a host module specifier, op name, or batch.
+@derive(Eq, Show)
+pub enum HostModuleValidationError {
+    InvalidSpecifier { specifier: str, reason: str },
+    ReservedScheme { specifier: str, scheme: str },
+    InvalidOpName { specifier: str, op_name: str, reason: str },
+    DuplicateOpName { specifier: str, op_name: str },
+    BuiltinCollision { specifier: str },
+    DuplicateModule { specifier: str },
+}
+
+priv fn is_reserved_host_scheme(scheme: str) -> bool {
+    match scheme {
+        "file" | "http" | "https" | "data" | "blob" | "npm" | "jsr"
+        | "gh" | "github" | "github-pkg" | "node" | "vael-host-native" => true,
+        _ => false,
+    }
+}
+
+priv fn is_disallowed_js_op_name(name: str) -> bool {
+    match name {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
+        | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends"
+        | "false" | "finally" | "for" | "function" | "if" | "import" | "in"
+        | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this"
+        | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
+        | "yield" | "let" | "static" | "implements" | "interface" | "package"
+        | "private" | "protected" | "public" | "await" | "eval" | "arguments"
+        | "__proto__" | "constructor" | "prototype" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_alpha(b: u8) -> bool { is_ascii_lower(b) || is_ascii_upper(b) }
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+
+/// Validates an embedder host module specifier (`vael:<name>` or `<scheme>:<path>`).
+///
+/// Rejects empty specifiers, control chars, whitespace, percent-encoding, backslashes,
+/// query/fragment delimiters, path traversal (`.` / `..`), empty segments, and reserved
+/// schemes (`file:`, `http:`, `https:`, `data:`, `blob:`, `npm:`, `jsr:`, `gh:`,
+/// `github:`, `github-pkg:`, `node:`, `vael-host-native:`).
+pub fn validate_host_specifier(specifier: str) fails { HostModuleValidationError } {
+    if specifier.is_empty() {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "specifier cannot be empty",
+        }
+    }
+    for i in 0..specifier.len() {
+        let b = specifier.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail HostModuleValidationError.InvalidSpecifier {
+                specifier: specifier.clone(),
+                reason: "specifier must not contain control characters",
+            }
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            fail HostModuleValidationError.InvalidSpecifier {
+                specifier: specifier.clone(),
+                reason: "specifier must not contain whitespace",
+            }
+        }
+    }
+
+    let colon = specifier.find(":") catch {
+        NotFound { .. } => fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "specifier must have `<scheme>:<path>` form",
+        },
+    }
+    if colon == 0 {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "scheme prefix before `:` cannot be empty",
+        }
+    }
+
+    let scheme_b = std.bytes.Bytes.with_capacity(colon)
+    scheme_b.push_str(specifier[0..colon])
+    let scheme = scheme_b.to_str() ?? ""
+
+    if !is_ascii_lower(scheme.byte(0)) {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "scheme must start with a lowercase ASCII letter and contain only `[a-z0-9-]`",
+        }
+    }
+    for j in 1..scheme.len() {
+        let b = scheme.byte(j)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' {
+            fail HostModuleValidationError.InvalidSpecifier {
+                specifier: specifier.clone(),
+                reason: "scheme must start with a lowercase ASCII letter and contain only `[a-z0-9-]`",
+            }
+        }
+    }
+
+    if is_reserved_host_scheme(scheme) {
+        fail HostModuleValidationError.ReservedScheme {
+            specifier: specifier.clone(),
+            scheme,
+        }
+    }
+
+    if specifier.contains("%") {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "specifier must not contain percent-encoding",
+        }
+    }
+    if specifier.contains("\\") || specifier.contains("?") || specifier.contains("#") {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "specifier must not contain backslashes, query strings, or fragments",
+        }
+    }
+
+    let path_b = std.bytes.Bytes.with_capacity(specifier.len() - colon - 1)
+    path_b.push_str(specifier[(colon + 1)..specifier.len()])
+    let path = path_b.to_str() ?? ""
+
+    if path.is_empty() {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "module path after `:` cannot be empty",
+        }
+    }
+    if path.starts_with("/") || path.ends_with("/") {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "module path must not start or end with `/`",
+        }
+    }
+    if path.contains("..") {
+        fail HostModuleValidationError.InvalidSpecifier {
+            specifier: specifier.clone(),
+            reason: "module path must not contain `..`",
+        }
+    }
+
+    let segments = path.split("/")
+    for seg in segments {
+        if seg.is_empty() {
+            fail HostModuleValidationError.InvalidSpecifier {
+                specifier: specifier.clone(),
+                reason: "module path must not contain empty segments",
+            }
+        }
+        if seg == "." || seg == ".." {
+            fail HostModuleValidationError.InvalidSpecifier {
+                specifier: specifier.clone(),
+                reason: "module path must not contain `.` or `..` traversal segments",
+            }
+        }
+        if scheme == "vael" {
+            for k in 0..seg.len() {
+                let b = seg.byte(k)
+                if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' {
+                    fail HostModuleValidationError.InvalidSpecifier {
+                        specifier: specifier.clone(),
+                        reason: "`vael:` module segments must use only lowercase ASCII letters, digits, and `-`",
+                    }
+                }
+            }
+        } else {
+            for k in 0..seg.len() {
+                let b = seg.byte(k)
+                if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+                    fail HostModuleValidationError.InvalidSpecifier {
+                        specifier: specifier.clone(),
+                        reason: "custom scheme path segments may contain only ASCII letters, digits, `-`, `_`, and `.`",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates that `op_name` is a safe ECMAScript identifier for a host export.
+pub fn validate_host_op_name(specifier: str, op_name: str) fails { HostModuleValidationError } {
+    if op_name.is_empty() {
+        fail HostModuleValidationError.InvalidOpName {
+            specifier: specifier.clone(),
+            op_name: op_name.clone(),
+            reason: "op name cannot be empty",
+        }
+    }
+    let first = op_name.byte(0)
+    if !is_ascii_alpha(first) && first != '_' && first != '$' {
+        fail HostModuleValidationError.InvalidOpName {
+            specifier: specifier.clone(),
+            op_name: op_name.clone(),
+            reason: "op name must match `[A-Za-z_$][A-Za-z0-9_$]*`",
+        }
+    }
+    for i in 1..op_name.len() {
+        let b = op_name.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '$' {
+            fail HostModuleValidationError.InvalidOpName {
+                specifier: specifier.clone(),
+                op_name: op_name.clone(),
+                reason: "op name must match `[A-Za-z_$][A-Za-z0-9_$]*`",
+            }
+        }
+    }
+    if is_disallowed_js_op_name(op_name) {
+        fail HostModuleValidationError.InvalidOpName {
+            specifier: specifier.clone(),
+            op_name: op_name.clone(),
+            reason: "op name is a reserved JavaScript keyword or restricted property identifier",
+        }
+    }
+}

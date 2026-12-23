@@ -1,0 +1,40 @@
+/// Parity tests for `vaeljs.module_policy` host validation (`host.rs`).
+namespace vaeljs.module_policy
+
+test "validate_host_specifier accepts valid vael: and custom schemes, rejects reserved and traversal" {
+    validate_host_specifier("vael:my-mod")?
+    validate_host_specifier("vael:db/custom-driver")?
+    validate_host_specifier("acme:tools/v1.0_beta")?
+
+    let reserved_ok = try { validate_host_specifier("node:fs")?; true } catch { HostModuleValidationError.ReservedScheme { .. } => false, _ => ? }
+    assert(!reserved_ok)
+
+    let native_ok = try { validate_host_specifier("vael-host-native:bridge")?; true } catch { HostModuleValidationError.ReservedScheme { .. } => false, _ => ? }
+    assert(!native_ok)
+
+    let trav_ok = try { validate_host_specifier("vael:a/../b")?; true } catch { HostModuleValidationError.InvalidSpecifier { .. } => false, _ => ? }
+    assert(!trav_ok)
+
+    let pct_ok = try { validate_host_specifier("acme:a%2fb")?; true } catch { HostModuleValidationError.InvalidSpecifier { .. } => false, _ => ? }
+    assert(!pct_ok)
+
+    let upper_vael_ok = try { validate_host_specifier("vael:BadCase")?; true } catch { HostModuleValidationError.InvalidSpecifier { .. } => false, _ => ? }
+    assert(!upper_vael_ok)
+}
+
+test "validate_host_op_name rejects JS keywords and hazardous property names" {
+    validate_host_op_name("vael:custom", "readFile")?
+    validate_host_op_name("vael:custom", "_helper$1")?
+
+    let bad_names: Vec<str> = ["", "1abc", "default", "__proto__", "constructor", "eval", "class"]
+    for name in bad_names {
+        let ok = try {
+            validate_host_op_name("vael:custom", name)?
+            true
+        } catch {
+            HostModuleValidationError.InvalidOpName { .. } => false,
+            _ => ?,
+        }
+        assert(!ok)
+    }
+}

@@ -1,4 +1,4 @@
-/// Tests for `vaeljs.manifest`.
+/// Parity tests for `vaeljs.manifest` (JSONC, strict schema validation, specifiers, imports).
 namespace vaeljs.manifest
 
 test "strip_jsonc handles comments, trailing commas, and preserves strings" {
@@ -6,15 +6,36 @@ test "strip_jsonc handles comments, trailing commas, and preserves strings" {
     {
         // line comment
         "name": "demo", /* block comment */
-        "url": "https://example.com/a/*b*/",
         "tasks": {
             "build": "vjs run build.js",
+            "url": "https://example.com/a/*b*/",
         },
     }
     """
     let m = Manifest.parse(src, false)?
     assert(m.name == .Some("demo"))
     assert(m.get_task("build") == .Some("vjs run build.js"))
+    assert(m.get_task("url") == .Some("https://example.com/a/*b*/"))
+}
+
+test "manifest rejects unknown top-level keys and insecure http:// import targets" {
+    let bad_key = try {
+        let _ = Manifest.parse("{\"unknownKey\": 1}", false)?
+        false
+    } catch {
+        Error.InvalidManifest { detail } => detail.contains("unknown manifest key"),
+        _ => ?,
+    }
+    assert(bad_key)
+
+    let bad_http = try {
+        let _ = Manifest.parse("{\"imports\": {\"bad\": \"http://example.com/mod.js\"}}", false)?
+        false
+    } catch {
+        Error.InvalidManifest { detail } => detail.contains("https://"),
+        _ => ?,
+    }
+    assert(bad_http)
 }
 
 test "manifest import resolution supports exact and prefix mappings" {
@@ -30,4 +51,19 @@ test "manifest import resolution supports exact and prefix mappings" {
     assert(m.resolve_import("lodash") == .Some("./vendor/lodash.js"))
     assert(m.resolve_import("@std/math.js") == .Some("./std/math.js"))
     assert(m.resolve_import("unknown") == .None)
+}
+
+test "classify_specifier distinguishes all VaelJS specifier schemes" {
+    assert(classify_specifier("./a.js") == .Relative)
+    assert(classify_specifier("../b.ts") == .Relative)
+    assert(classify_specifier("/abs/c.js") == .Absolute)
+    assert(classify_specifier("file:///a.js") == .FileUrl)
+    assert(classify_specifier("https://cdn.example/a.js") == .Https)
+    assert(classify_specifier("http://insecure.example/a.js") == .InsecureHttp)
+    assert(classify_specifier("npm:zod@3") == .Npm)
+    assert(classify_specifier("jsr:@std/path@1") == .Jsr)
+    assert(classify_specifier("gh:org/repo/mod.ts") == .GitHub)
+    assert(classify_specifier("vael:assert") == .Builtin)
+    assert(classify_specifier("node:fs") == .Builtin)
+    assert(classify_specifier("lodash") == .Bare)
 }

@@ -2,6 +2,9 @@
 /// and import-map resolution.
 namespace vaeljs.manifest
 
+/// Maximum manifest bytes accepted by `Manifest.parse` (1 MiB DoS cap).
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024
+
 /// Manifest filenames in discovery priority order.
 pub const MANIFEST_FILE_NAMES: [str; 4] = [
     "vaeljs.jsonc",
@@ -160,7 +163,11 @@ priv fn parse_string_map(mut cur: std.json.Cursor, field_name: str) -> Map<str, 
 }
 
 /// Parses a `vael.jsonc` or `vael.json` document into a `Manifest`.
+/// Rejects inputs over `MAX_MANIFEST_BYTES` and rejects unknown top-level keys.
 pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
+    if src.len() > MAX_MANIFEST_BYTES {
+        fail Error.InvalidManifest { detail: "manifest exceeds MAX_MANIFEST_BYTES ($MAX_MANIFEST_BYTES)" }
+    }
     let json_text = if strict_json { src.clone() } else { strip_jsonc(src)? }
     let b = std.bytes.Bytes.with_capacity(json_text.len())
     b.push_str(json_text)
@@ -208,9 +215,19 @@ pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
             }
             "imports" => {
                 let fc = f.value
-                m.imports = parse_string_map(mut fc, "imports")?
+                let imps = parse_string_map(mut fc, "imports")?
+                let keys = imps.keys_view()
+                for ik in keys {
+                    if imps.lookup(ik) is .Some(tv) {
+                        validate_import_target(ik, tv)?
+                    }
+                }
+                m.imports = move imps
             }
-            _ => {}
+            "workspace" | "include" | "exclude" | "permissions" | "scopes" => {}
+            _ => {
+                fail Error.InvalidManifest { detail: "unknown manifest key '$key'" }
+            }
         }
         continue()
     }

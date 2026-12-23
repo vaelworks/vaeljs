@@ -1,0 +1,67 @@
+/// Specifier classification and normalization ported with parity from
+/// `vaeljs-manifest/src/specifier.rs`.
+namespace vaeljs.manifest
+
+/// Classified import specifier kind.
+@derive(Copy, Eq, Show)
+pub enum SpecifierKind {
+    Relative,
+    Absolute,
+    FileUrl,
+    Https,
+    InsecureHttp,
+    Npm,
+    Jsr,
+    GitHub,
+    Builtin,
+    Bare,
+}
+
+/// Classifies an import specifier or manifest `imports` target.
+pub fn classify_specifier(specifier: str) -> SpecifierKind {
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        return .Relative
+    }
+    if specifier.starts_with("/") {
+        return .Absolute
+    }
+    if specifier.starts_with("file://") {
+        return .FileUrl
+    }
+    if specifier.starts_with("https://") {
+        return .Https
+    }
+    if specifier.starts_with("http://") {
+        return .InsecureHttp
+    }
+    if specifier.starts_with("npm:") {
+        return .Npm
+    }
+    if specifier.starts_with("jsr:") {
+        return .Jsr
+    }
+    if specifier.starts_with("gh:") || specifier.starts_with("github:") || specifier.starts_with("github-pkg:") {
+        return .GitHub
+    }
+    if specifier.starts_with("vael:") || specifier.starts_with("node:") {
+        return .Builtin
+    }
+    .Bare
+}
+
+/// Validates a manifest `imports` target value (rejects empty targets, control characters,
+/// and insecure `http://` remote URLs).
+pub fn validate_import_target(key: str, target: str) fails { Error } {
+    if target.is_empty() {
+        fail Error.InvalidManifest { detail: "import target for '$key' cannot be empty" }
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail Error.InvalidManifest { detail: "import target for '$key' contains control characters" }
+        }
+    }
+    if classify_specifier(target) == .InsecureHttp {
+        fail Error.InvalidManifest { detail: "import target for '$key' must use https://, not http://" }
+    }
+}
