@@ -1,0 +1,85 @@
+/// VaelJS messaging validation and error taxonomy (`vaeljs-messaging-core` parity)
+/// built alongside `neotales.nats` and `neotales.amqp`.
+namespace vaeljs.messaging
+
+/// Maximum NATS subject length in bytes.
+pub const MAX_NATS_SUBJECT_BYTES: u64 = 256
+
+/// Maximum AMQP queue/exchange/routing-key length in bytes (AMQP 0-9-1 shortstr limit).
+pub const MAX_AMQP_NAME_BYTES: u64 = 255
+
+/// Messaging error category matching `vaeljs-messaging-core`.
+@derive(Copy, Eq, Show)
+pub enum MessagingErrorKind {
+    InvalidArgument,
+    PermissionDenied,
+    ConnectionFailed,
+    ProtocolError,
+    Timeout,
+}
+
+/// Structured messaging error.
+@derive(Eq, Show)
+pub struct MessagingError {
+    pub kind: MessagingErrorKind,
+    pub message: str,
+}
+
+/// Validates a NATS subject (`orders.created`, `events.*`, `logs.>`).
+/// Rejects empty subjects, control chars, whitespace, empty dot-segments,
+/// and `>` wildcards anywhere other than the final token.
+pub fn validate_nats_subject(subject: str, allow_wildcards: bool) fails { MessagingError } {
+    if subject.is_empty() || subject.len() > MAX_NATS_SUBJECT_BYTES {
+        fail MessagingError { kind: .InvalidArgument, message: "invalid NATS subject length" }
+    }
+    for i in 0..subject.len() {
+        let b = subject.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            fail MessagingError { kind: .InvalidArgument, message: "NATS subject must not contain whitespace or control characters" }
+        }
+    }
+    let parts = subject.split(".")
+    let total = parts.len()
+    for idx in 0..total {
+        let tok = parts[idx]
+        if tok.is_empty() {
+            fail MessagingError { kind: .InvalidArgument, message: "NATS subject must not contain empty tokens" }
+        }
+        if tok == "*" || tok == ">" {
+            if !allow_wildcards {
+                fail MessagingError { kind: .InvalidArgument, message: "wildcards are not allowed when publishing to a NATS subject" }
+            }
+            if tok == ">" && idx + 1 < total {
+                fail MessagingError { kind: .InvalidArgument, message: "`>` wildcard must be the final NATS subject token" }
+            }
+        } else if tok.contains("*") || tok.contains(">") {
+            fail MessagingError { kind: .InvalidArgument, message: "wildcards must occupy a full NATS subject token" }
+        }
+    }
+}
+
+/// Validates an AMQP 0-9-1 queue/exchange/routing-key name (<= 255 bytes, no control chars).
+pub fn validate_amqp_name(name: str) fails { MessagingError } {
+    if name.len() > MAX_AMQP_NAME_BYTES {
+        fail MessagingError { kind: .InvalidArgument, message: "AMQP name exceeds 255-byte shortstr limit" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail MessagingError { kind: .InvalidArgument, message: "AMQP name must not contain control characters" }
+        }
+    }
+}
+
+/// Validates a Redis RESP inline-safe key/command token (rejects CR/LF injection).
+pub fn validate_redis_token(token: str) fails { MessagingError } {
+    if token.is_empty() {
+        fail MessagingError { kind: .InvalidArgument, message: "Redis token cannot be empty" }
+    }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            fail MessagingError { kind: .ProtocolError, message: "Redis token must not contain CR, LF, or NUL bytes" }
+        }
+    }
+}

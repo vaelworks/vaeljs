@@ -7,5 +7,9 @@ Workspace {
         "vendor/blood/lib/os/env",
         "vendor/blood/lib/exec",
         "vendor/blood/lib/uuid",
+        "vendor/blood/lib/db/api",
+        "vendor/blood/lib/amqp",
+        "vendor/blood/lib/nats",
+        "vendor/blood/lib/test_containers_lite",
     ]
 }

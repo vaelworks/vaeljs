@@ -1,0 +1,39 @@
+/// Parity tests for `vaeljs.dbapi`.
+namespace vaeljs.dbapi
+
+test "parse_dsn classifies dialects and redacts credentials" {
+    let pg = parse_dsn("postgres://admin:supersecret@db.internal:5432/app")?
+    assert(pg.dialect == .Postgres)
+    assert(pg.redacted == "postgres://***@db.internal:5432/app")
+    assert(!pg.redacted.contains("supersecret"))
+
+    let sq = parse_dsn(":memory:")?
+    assert(sq.dialect == .Sqlite)
+
+    let ch = parse_dsn("clickhouse://localhost:9000/default")?
+    assert(ch.dialect == .Clickhouse)
+
+    let bad = try {
+        let _ = parse_dsn("ftp://user:pass@host/db")?
+        ""
+    } catch {
+        Error.InvalidDsn { detail } => detail,
+        _ => ?,
+    }
+    assert(!bad.contains("pass"))
+}
+
+test "parse_migration_filename validates version, name, and rejects traversal" {
+    let m = parse_migration_filename("0001_create_users.sql")?
+    assert(m.version == 1)
+    assert(m.name == "create_users")
+
+    let trav = try {
+        let _ = parse_migration_filename("../0001_bad.sql")?
+        false
+    } catch {
+        Error.InvalidMigration { .. } => true,
+        _ => ?,
+    }
+    assert(trav)
+}

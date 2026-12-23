@@ -1,0 +1,10 @@
+/// `vaeljs.messaging`: VaelJS messaging core (NATS, AMQP, Redis protocol safety
+/// and subject/queue/key validation) built over `neotales.nats` and `neotales.amqp`.
+Package {
+    name: "vaeljs.messaging"
+    caps: []
+    deps: [
+        Dep { name: "neotales.nats" }
+        Dep { name: "neotales.amqp" }
+    ]
+}

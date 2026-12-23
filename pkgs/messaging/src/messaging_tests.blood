@@ -1,0 +1,28 @@
+/// Parity tests for `vaeljs.messaging`.
+namespace vaeljs.messaging
+
+test "validate_nats_subject enforces publish vs subscribe wildcard and token rules" {
+    validate_nats_subject("orders.created", false)?
+    validate_nats_subject("orders.*", true)?
+    validate_nats_subject("orders.>", true)?
+
+    let pub_wild = try { validate_nats_subject("orders.*", false)?; true } catch { MessagingError { .. } => false }
+    assert(!pub_wild)
+
+    let mid_gt = try { validate_nats_subject("orders.>.created", true)?; true } catch { MessagingError { .. } => false }
+    assert(!mid_gt)
+
+    let empty_tok = try { validate_nats_subject("orders..created", true)?; true } catch { MessagingError { .. } => false }
+    assert(!empty_tok)
+
+    let crlf = try { validate_nats_subject("orders\r\nPING", false)?; true } catch { MessagingError { .. } => false }
+    assert(!crlf)
+}
+
+test "validate_amqp_name and validate_redis_token block control-char and CRLF injection" {
+    validate_amqp_name("jobs.email")?
+    validate_redis_token("session:abc123")?
+
+    let bad_redis = try { validate_redis_token("key\r\nFLUSHALL")?; true } catch { MessagingError { kind, .. } => kind != .ProtocolError }
+    assert(!bad_redis)
+}

@@ -1,0 +1,122 @@
+/// VaelJS DB API: dialect classification, DSN parsing with credential redaction,
+/// and migration ordering/validation built on `neotales.db`.
+namespace vaeljs.dbapi
+
+/// Supported database dialect.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+    Mysql,
+    Mssql,
+    Clickhouse,
+    Libsql,
+    D1,
+}
+
+/// Parsed database connection descriptor (with redacted display form).
+@derive(Eq, Show)
+pub struct ParsedDsn {
+    pub dialect: Dialect,
+    pub target: str,
+    pub redacted: str,
+}
+
+/// Validated SQL migration descriptor (`NNNN_name.sql`).
+@derive(Eq, Show)
+pub struct MigrationSpec {
+    pub version: u64,
+    pub name: str,
+    pub filename: str,
+}
+
+/// Error raised by `vaeljs.dbapi` validation.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidDsn { detail: str },
+    InvalidMigration { filename: str, detail: str },
+}
+
+/// Redacts `user:password@` credentials from a DSN URL so secrets never appear in errors/logs.
+pub fn redact_dsn(dsn: str) -> str {
+    let scheme_end = dsn.find("://") catch { NotFound { .. } => return dsn.clone() }
+    let after_scheme = scheme_end + 3
+    let at_idx = dsn.find_from("@", after_scheme) catch { NotFound { .. } => return dsn.clone() }
+    let slash_idx = dsn.find_from("/", after_scheme) catch { NotFound { .. } => dsn.len() }
+    if at_idx > slash_idx {
+        return dsn.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(dsn.len())
+    out.push_str(dsn[0..after_scheme])
+    out.push_str("***@")
+    out.push_str(dsn[(at_idx + 1)..dsn.len()])
+    out.to_str() ?? dsn.clone()
+}
+
+/// Parses and validates a database DSN, rejecting control characters and unknown schemes.
+pub fn parse_dsn(dsn: str) -> ParsedDsn fails { Error } {
+    if dsn.is_empty() {
+        fail Error.InvalidDsn { detail: "DSN cannot be empty" }
+    }
+    for i in 0..dsn.len() {
+        let b = dsn.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail Error.InvalidDsn { detail: "DSN must not contain control characters" }
+        }
+    }
+    let dialect = if dsn == ":memory:" || dsn.starts_with("sqlite:") {
+        Dialect.Sqlite
+    } else if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+        Dialect.Postgres
+    } else if dsn.starts_with("mysql://") {
+        Dialect.Mysql
+    } else if dsn.starts_with("mssql://") || dsn.starts_with("sqlserver://") {
+        Dialect.Mssql
+    } else if dsn.starts_with("clickhouse://") {
+        Dialect.Clickhouse
+    } else if dsn.starts_with("libsql://") {
+        Dialect.Libsql
+    } else if dsn.starts_with("d1://") {
+        Dialect.D1
+    } else {
+        fail Error.InvalidDsn { detail: "unsupported database scheme in '${redact_dsn(dsn)}'" }
+    }
+    ParsedDsn {
+        dialect,
+        target: dsn.clone(),
+        redacted: redact_dsn(dsn),
+    }
+}
+
+/// Parses a migration filename `<digits>_<slug>.sql`, rejecting path separators and traversal.
+pub fn parse_migration_filename(filename: str) -> MigrationSpec fails { Error } {
+    if filename.contains("/") || filename.contains("\\") || filename.contains("..") {
+        fail Error.InvalidMigration { filename: filename.clone(), detail: "migration filename must not contain path separators" }
+    }
+    if !filename.ends_with(".sql") {
+        fail Error.InvalidMigration { filename: filename.clone(), detail: "migration filename must end with .sql" }
+    }
+    let sep = filename.find("_") catch {
+        NotFound { .. } => fail Error.InvalidMigration { filename: filename.clone(), detail: "expected '<version>_<name>.sql'" },
+    }
+    if sep == 0 {
+        fail Error.InvalidMigration { filename: filename.clone(), detail: "missing numeric version prefix" }
+    }
+    let ver_b = std.bytes.Bytes.with_capacity(sep)
+    ver_b.push_str(filename[0..sep])
+    let ver_str = ver_b.to_str() ?? ""
+    let version = std.num.parse_u64(ver_str) catch {
+        _ => fail Error.InvalidMigration { filename: filename.clone(), detail: "version prefix must be an unsigned integer" },
+    }
+    let name_len = filename.len() - 4 - (sep + 1)
+    if name_len == 0 {
+        fail Error.InvalidMigration { filename: filename.clone(), detail: "migration name after '_' cannot be empty" }
+    }
+    let name_b = std.bytes.Bytes.with_capacity(name_len)
+    name_b.push_str(filename[(sep + 1)..(filename.len() - 4)])
+    MigrationSpec {
+        version,
+        name: name_b.to_str() ?? "",
+        filename: filename.clone(),
+    }
+}
