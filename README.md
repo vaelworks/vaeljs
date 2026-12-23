@@ -6,9 +6,15 @@ Embeddable JavaScript and TypeScript runtimes focused on automation and getting 
 
 [![crates.io](https://img.shields.io/crates/v/vaeljs.svg)](https://crates.io/crates/vaeljs) [![docs.rs](https://img.shields.io/docsrs/vaeljs.svg)](https://docs.rs/vaeljs) [![CI](https://github.com/vaelworks/vaeljs/actions/workflows/ci.yml/badge.svg)](https://github.com/vaelworks/vaeljs/actions/workflows/ci.yml)
 
-We will make breaking changes until `1.0.0`. `.deb`, `.rpm`, and other OS packages will come later once the surrounding `vael*` tooling is in place; for now, use the prebuilt archives, `cargo install`, or the install script.
+> [!WARNING]
+> `vjs` is in early alpha, with no backwards compatibility before `1.0.0`. Breaking changes will happen.
+>
+> We may move implementation languages in the future. Rust's lack of a garbage collector and its ecosystem were the original selling points, but Rust's slow compile times and heavy disk-space footprint are not great.
 
 ## Install
+
+> [!NOTE]
+> `.deb`, `.rpm`, and other OS packages will come later once the surrounding `vael*` tooling is in place. For now, use the prebuilt archives, `cargo install`, or the install script.
 
 ```sh
 curl -fsSL https://vaeljs.com/install.sh | bash
@@ -45,7 +51,10 @@ You get `hello from VaelJS`. The same command works with `vjs-lite` if you insta
 vjs MY_VAR=test --allow-env=read@key:MY_VAR -e "import { get } from 'vael:os/env'; console.log(get('MY_VAR'));"
 ```
 
-You get `test`. Guest code starts with no permissions except console output and reading the entry file. Grant only what the script needs, or use `--allow-all` for trusted local code.
+You get `test`.
+
+> [!TIP]
+> Guest code starts deny-by-default, with no permissions except console output and reading the entry file. Grant only what the script needs, and use `--allow-all` only for trusted local code.
 
 **Automate a small file task.**
 
