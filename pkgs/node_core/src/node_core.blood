@@ -210,6 +210,15 @@ pub fn all_node_modules() -> Vec<NodeModule> {
     mods.push(NodeModule { specifier: "node:fs", source: MOD_NODE_FS_JS })
     mods.push(NodeModule { specifier: "node:fs/promises", source: MOD_NODE_FS_PROMISES_JS })
     mods.push(NodeModule { specifier: "node:crypto", source: MOD_NODE_CRYPTO_JS })
+    mods.push(NodeModule { specifier: "node:timers", source: MOD_NODE_TIMERS_JS })
+    mods.push(NodeModule { specifier: "node:timers/promises", source: MOD_NODE_TIMERS_PROMISES_JS })
+    mods.push(NodeModule { specifier: "node:perf_hooks", source: MOD_NODE_PERF_HOOKS_JS })
+    mods.push(NodeModule { specifier: "node:child_process", source: MOD_NODE_CHILD_PROCESS_JS })
+    mods.push(NodeModule { specifier: "node:sqlite", source: MOD_NODE_SQLITE_JS })
+    mods.push(NodeModule { specifier: "node:stream", source: MOD_NODE_STREAM_JS })
+    mods.push(NodeModule { specifier: "node:string_decoder", source: MOD_NODE_STRING_DECODER_JS })
+    mods.push(NodeModule { specifier: "node:diagnostics_channel", source: MOD_NODE_DIAGNOSTICS_CHANNEL_JS })
+    mods.push(NodeModule { specifier: "node:module", source: MOD_NODE_MODULE_JS })
     mods
 }
 
@@ -228,6 +237,15 @@ pub fn node_module_source(specifier: str) -> Option<str> {
         "node:fs" => .Some(MOD_NODE_FS_JS),
         "node:fs/promises" => .Some(MOD_NODE_FS_PROMISES_JS),
         "node:crypto" => .Some(MOD_NODE_CRYPTO_JS),
+        "node:timers" => .Some(MOD_NODE_TIMERS_JS),
+        "node:timers/promises" => .Some(MOD_NODE_TIMERS_PROMISES_JS),
+        "node:perf_hooks" => .Some(MOD_NODE_PERF_HOOKS_JS),
+        "node:child_process" => .Some(MOD_NODE_CHILD_PROCESS_JS),
+        "node:sqlite" => .Some(MOD_NODE_SQLITE_JS),
+        "node:stream" => .Some(MOD_NODE_STREAM_JS),
+        "node:string_decoder" => .Some(MOD_NODE_STRING_DECODER_JS),
+        "node:diagnostics_channel" => .Some(MOD_NODE_DIAGNOSTICS_CHANNEL_JS),
+        "node:module" => .Some(MOD_NODE_MODULE_JS),
         _ => .None,
     }
 }

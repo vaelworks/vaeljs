@@ -51,3 +51,22 @@ export const platform = "linux";
 export const arch = "x86_64";
 export default { platform, arch };
 """
+
+pub const MOD_EXEC_JS: str = """
+export function execSync(commandLine) {
+  return JSON.parse(globalThis.__vael_op(17, String(commandLine)));
+}
+export async function exec(commandLine) {
+  return execSync(commandLine);
+}
+export default { execSync, exec };
+"""
+
+pub const MOD_SQLITE_JS: str = """
+export class Database {
+  constructor(path = ":memory:") { this.path = String(path); }
+  exec(sql) { return Number(globalThis.__vael_op(18, this.path, String(sql))); }
+  close() {}
+}
+export default { Database };
+"""

@@ -3,7 +3,11 @@ namespace vaeljs.node_core
 
 test "node_core module inventory and sys->util alias" {
     let mods = all_node_modules()
-    assert(mods.len() == 13)
+    assert(mods.len() == 22)
+    assert(node_module_source("node:stream").is_some())
+    assert(node_module_source("node:timers/promises").is_some())
+    assert(node_module_source("node:sqlite").is_some())
+    assert(node_module_source("node:child_process").is_some())
     assert(node_module_source("node:buffer").is_some())
     assert(node_module_source("node:fs/promises").is_some())
     assert(node_module_source("node:crypto").is_some())

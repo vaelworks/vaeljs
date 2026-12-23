@@ -164,5 +164,35 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     }
     globalThis.URL = URL;
   }
+
+  if (typeof globalThis.performance !== "object" || globalThis.performance === null) {
+    globalThis.performance = {
+      now: () => (typeof globalThis.__vael_op === "function" ? Number(globalThis.__vael_op(15)) : Date.now()),
+    };
+  }
+
+  let _nextTimerId = 1;
+  const _cancelledTimers = new Set();
+  if (typeof globalThis.setTimeout !== "function") {
+    globalThis.setTimeout = (fn, ms = 0, ...args) => {
+      const id = _nextTimerId++;
+      const delay = Math.max(0, Number(ms) || 0);
+      Promise.resolve().then(() => {
+        if (_cancelledTimers.has(id)) { _cancelledTimers.delete(id); return; }
+        if (delay > 0 && typeof globalThis.__vael_op === "function") {
+          globalThis.__vael_op(16, delay);
+        }
+        if (!_cancelledTimers.has(id)) fn(...args);
+        _cancelledTimers.delete(id);
+      });
+      return id;
+    };
+  }
+  if (typeof globalThis.clearTimeout !== "function") {
+    globalThis.clearTimeout = (id) => { _cancelledTimers.add(id); };
+  }
+  if (typeof globalThis.clearInterval !== "function") {
+    globalThis.clearInterval = (id) => { _cancelledTimers.add(id); };
+  }
 })();
 """

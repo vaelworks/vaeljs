@@ -122,6 +122,56 @@ pub fn vael_core_host_op_cb(_cb_id: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
                     let r = info.new_uint8_array(bytes.view_of())?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 15 {
+                    let ns = std.sys.Clock.now()
+                    let ms = ns.to_f64() / 1000000.0
+                    let r = info.new_number(ms)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 16 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let ms = a1.as_f64()?.to_i64()
+                    if ms > 0 {
+                        std.sys.Clock.sleep(std.time.Duration { ns: ms * 1000000i64 })
+                    }
+                } else if op_id == 17 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let cmd_line = a1.as_str()?
+                    let cmd = neotales.exec.Command.parse(cmd_line) catch {
+                        e => { info.set_error(e.describe()); return -1i32 }
+                    }
+                    let out = cmd.output() catch {
+                        e => { info.set_error(e.describe()); return -1i32 }
+                    }
+                    let json = "{\"code\":${out.code},\"stdout\":${vaeljs.swc.js_string_literal(out.text())},\"stderr\":${vaeljs.swc.js_string_literal(out.error_text())}}"
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 18 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let db_path = a1.as_str()?
+                    let sql = a2.as_str()?
+                    let db = if db_path == ":memory:" || db_path.is_empty() {
+                        vaeljs.sqlite.Database.open_memory() catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else {
+                        vaeljs.sqlite.Database.open_file(db_path) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    }
+                    defer db.close()
+                    let affected = db.exec(sql) catch {
+                        e => { info.set_error(std.text.show(e)); return -1i32 }
+                    }
+                    let r = info.new_number(affected.to_f64())?
+                    defer r.close()
+                    info.set_return(r)
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

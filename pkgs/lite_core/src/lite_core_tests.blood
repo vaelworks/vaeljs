@@ -171,3 +171,59 @@ test "lite_core runtime provides Web globals and node:buffer, node:url, node:cry
         assert(ns == "{\"out\":\"2cf24dba:36\"}")
     }
 }
+
+test "lite_core runtime executes timers, perf_hooks, sqlite, exec, stream, diagnostics_channel, module" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { setTimeout as delay } from "node:timers/promises";
+            import { performance } from "node:perf_hooks";
+            import { DatabaseSync } from "node:sqlite";
+            import { execFileSync } from "node:child_process";
+            import { PassThrough } from "node:stream";
+            import { StringDecoder } from "node:string_decoder";
+            import { channel } from "node:diagnostics_channel";
+            import { isBuiltin } from "node:module";
+            import { strictEqual } from "node:assert";
+
+            const t0 = performance.now();
+            const v = await delay(1, "ok");
+            const t1 = performance.now();
+            strictEqual(v, "ok");
+            strictEqual(t1 >= t0, true);
+
+            const db = new DatabaseSync(":memory:");
+            const affected = db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);");
+            strictEqual(typeof affected, "number");
+            db.close();
+
+            const echoOut = execFileSync("echo", ["hello-blood"]).trim();
+            strictEqual(echoOut, "hello-blood");
+
+            const pt = new PassThrough();
+            let got = "";
+            pt.on("data", (chunk) => { got += chunk; });
+            pt.end("streamed");
+            strictEqual(got, "streamed");
+
+            const dec = new StringDecoder("utf8");
+            strictEqual(dec.write(new Uint8Array([104, 105])), "hi");
+
+            const ch = channel("app:test");
+            let seen = 0;
+            ch.subscribe((msg) => { seen = msg.n; });
+            ch.publish({ n: 7 });
+            strictEqual(seen, 7);
+            strictEqual(isBuiltin("node:fs"), true);
+            strictEqual(isBuiltin("not-a-builtin"), false);
+
+            export const out = echoOut + ":" + got + ":" + seen;
+            """,
+            "batch2.mjs",
+        )?
+        assert(ns == "{\"out\":\"hello-blood:streamed:7\"}")
+    }
+}

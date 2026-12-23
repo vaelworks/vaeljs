@@ -1,0 +1,169 @@
+/// Additional Node.js compatibility ES modules (`node:timers`, `node:timers/promises`,
+/// `node:perf_hooks`, `node:child_process`, `node:sqlite`, `node:stream`,
+/// `node:string_decoder`, `node:module`, `node:diagnostics_channel`).
+namespace vaeljs.node_core
+
+pub const MOD_NODE_TIMERS_JS: str = """
+export const setTimeout = globalThis.setTimeout;
+export const clearTimeout = globalThis.clearTimeout;
+export const clearInterval = globalThis.clearInterval;
+export const setImmediate = (fn, ...args) => globalThis.setTimeout(fn, 0, ...args);
+export const clearImmediate = globalThis.clearTimeout;
+export default { setTimeout, clearTimeout, clearInterval, setImmediate, clearImmediate };
+"""
+
+pub const MOD_NODE_TIMERS_PROMISES_JS: str = """
+export function setTimeout(ms = 0, value = undefined) {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(() => resolve(value), ms);
+  });
+}
+export function setImmediate(value = undefined) {
+  return setTimeout(0, value);
+}
+export default { setTimeout, setImmediate };
+"""
+
+pub const MOD_NODE_PERF_HOOKS_JS: str = """
+export const performance = globalThis.performance;
+export default { performance };
+"""
+
+pub const MOD_NODE_CHILD_PROCESS_JS: str = """
+export function execSync(command) {
+  const res = JSON.parse(globalThis.__vael_op(17, String(command)));
+  if (res.code !== 0) throw new Error("Command failed with exit code " + res.code + ": " + res.stderr);
+  return res.stdout;
+}
+export function spawnSync(program, args = []) {
+  const line = [String(program), ...args.map(String)].join(" ");
+  const res = JSON.parse(globalThis.__vael_op(17, line));
+  return { status: res.code, stdout: res.stdout, stderr: res.stderr };
+}
+export function execFileSync(program, args = []) {
+  const res = spawnSync(program, args);
+  if (res.status !== 0) throw new Error("Command failed with exit code " + res.status + ": " + res.stderr);
+  return res.stdout;
+}
+export default { execSync, execFileSync, spawnSync };
+"""
+
+pub const MOD_NODE_SQLITE_JS: str = """
+export class DatabaseSync {
+  constructor(path = ":memory:") { this.path = String(path); }
+  exec(sql) { return Number(globalThis.__vael_op(18, this.path, String(sql))); }
+  close() {}
+}
+export default { DatabaseSync };
+"""
+
+pub const MOD_NODE_STREAM_JS: str = """
+import { EventEmitter } from "node:events";
+
+export class Stream extends EventEmitter {}
+
+export class Readable extends Stream {
+  constructor(opts = {}) {
+    super();
+    this._chunks = [];
+    this._ended = false;
+    if (typeof opts.read === "function") this._read = opts.read;
+  }
+  push(chunk) {
+    if (chunk === null) {
+      this._ended = true;
+      this.emit("end");
+      return false;
+    }
+    this._chunks.push(chunk);
+    this.emit("data", chunk);
+    return true;
+  }
+  static from(iterable) {
+    const r = new Readable();
+    for (const item of iterable) r._chunks.push(item);
+    r._ended = true;
+    return r;
+  }
+  async *[Symbol.asyncIterator]() {
+    for (const c of this._chunks) yield c;
+  }
+}
+
+export class Writable extends Stream {
+  constructor(opts = {}) {
+    super();
+    this._writeFn = opts.write || ((_c, _e, cb) => cb());
+  }
+  write(chunk, enc = "utf8", cb = () => {}) {
+    this._writeFn(chunk, enc, cb);
+    return true;
+  }
+  end(chunk) {
+    if (chunk !== undefined) this.write(chunk);
+    this.emit("finish");
+  }
+}
+
+export class PassThrough extends Writable {
+  constructor() {
+    super();
+    this.chunks = [];
+  }
+  write(chunk) {
+    this.chunks.push(chunk);
+    this.emit("data", chunk);
+    return true;
+  }
+}
+
+export default { Stream, Readable, Writable, PassThrough };
+"""
+
+pub const MOD_NODE_STRING_DECODER_JS: str = """
+export class StringDecoder {
+  constructor(encoding = "utf8") {
+    this.encoding = String(encoding).toLowerCase();
+    this._dec = new globalThis.TextDecoder(this.encoding === "utf8" ? "utf-8" : this.encoding);
+  }
+  write(buf) { return this._dec.decode(buf); }
+  end(buf) { return buf ? this._dec.decode(buf) : ""; }
+}
+export default { StringDecoder };
+"""
+
+pub const MOD_NODE_DIAGNOSTICS_CHANNEL_JS: str = """
+const channels = new Map();
+export class Channel {
+  constructor(name) { this.name = name; this._subs = []; }
+  get hasSubscribers() { return this._subs.length > 0; }
+  subscribe(fn) { this._subs.push(fn); }
+  unsubscribe(fn) { this._subs = this._subs.filter((f) => f !== fn); }
+  publish(msg) { for (const fn of this._subs.slice()) fn(msg, this.name); }
+}
+export function channel(name) {
+  let ch = channels.get(name);
+  if (!ch) { ch = new Channel(name); channels.set(name, ch); }
+  return ch;
+}
+export function hasSubscribers(name) {
+  const ch = channels.get(name);
+  return Boolean(ch && ch.hasSubscribers);
+}
+export default { Channel, channel, hasSubscribers };
+"""
+
+pub const MOD_NODE_MODULE_JS: str = """
+export const builtinModules = [
+  "assert", "buffer", "child_process", "crypto", "diagnostics_channel",
+  "events", "fs", "fs/promises", "module", "os", "path", "perf_hooks",
+  "process", "querystring", "sqlite", "stream", "string_decoder",
+  "sys", "timers", "timers/promises", "url", "util"
+];
+export function isBuiltin(specifier) {
+  const s = String(specifier);
+  const bare = s.startsWith("node:") ? s.slice(5) : s;
+  return builtinModules.includes(bare);
+}
+export default { builtinModules, isBuiltin };
+"""

@@ -126,6 +126,8 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:env", source: MOD_ENV_JS })
     mods.push(BuiltinModule { specifier: "vael:crypto", source: MOD_CRYPTO_JS })
     mods.push(BuiltinModule { specifier: "vael:os", source: MOD_OS_JS })
+    mods.push(BuiltinModule { specifier: "vael:exec", source: MOD_EXEC_JS })
+    mods.push(BuiltinModule { specifier: "vael:sqlite", source: MOD_SQLITE_JS })
     mods
 }
 
@@ -152,6 +154,8 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:env" => .Some(MOD_ENV_JS),
         "vael:crypto" => .Some(MOD_CRYPTO_JS),
         "vael:os" => .Some(MOD_OS_JS),
+        "vael:exec" => .Some(MOD_EXEC_JS),
+        "vael:sqlite" => .Some(MOD_SQLITE_JS),
         _ => .None,
     }
 }

@@ -34,7 +34,7 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, vaeljs.v8.Native, vaeljs.core.HostOps } {
+priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, vaeljs.v8.Native, vaeljs.core.HostOps } {
     if raw_args.is_empty() {
         write_line(USAGE)
         return 0u8
@@ -148,12 +148,23 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 return 1u8
             }
         }
-        let .Some(cmd) = m.get_task(task_name) else {
+        let .Some(cmd_line) = m.get_task(task_name) else {
             std.sys.Stdio.eprintln("vjs: unknown task '$task_name'")
             return 1u8
         }
-        write_line(cmd)
-        return 0u8
+        let cmd = neotales.exec.Command.parse(cmd_line) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs task: invalid command: ${e.describe()}")
+                return 1u8
+            }
+        }
+        let code = cmd.status() catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs task: exec failed: ${e.describe()}")
+                return 1u8
+            }
+        }
+        return if code < 0 { 1u8 } else { code.to_u8() }
     }
 
     let perms = vaeljs.module_policy.Permissions.allow_all()

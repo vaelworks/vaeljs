@@ -2,7 +2,7 @@
 /// `vaeljs.module_policy`, and `vaeljs.manifest`.
 Package {
     name: "vaeljs.core"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     ffi: Ffi {
         symbols: ["vael_core_host_op"]
     }
@@ -14,5 +14,7 @@ Package {
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.std", caps: [.Clock, .Random] }
+        Dep { name: "vaeljs.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "neotales.exec", caps: [.Process] }
     ]
 }
