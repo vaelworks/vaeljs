@@ -39,7 +39,7 @@ pub fn Runtime.with_manifest(
         e => fail Error.Engine { detail: std.text.show(e) },
     }
     let boot_res = try {
-        install_host_ops(iso)?
+        install_host_ops(iso, permissions)?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
         let _ = iso.eval("globalThis.Vael = Object.freeze({ engine: 'vael', version: '0.0.0-blood' });", "<bootstrap:vael>")?

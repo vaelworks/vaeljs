@@ -22,3 +22,20 @@ test "diagnose_document reports syntax and non-erasable TS diagnostics" {
     assert(bad.len() == 1)
     assert(bad[0].message.contains("Unsupported syntax"))
 }
+
+test "LSP handle_message and multi-frame decode_next_frame" {
+    let f1 = encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+    let f2 = encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.ts\",\"text\":\"enum E { A }\"}}}")
+    let stream = "$f1$f2"
+
+    let (b1, n1) = decode_next_frame(stream)?
+    let resp1 = handle_message(b1) ?? ""
+    assert(resp1.contains("textDocumentSync"))
+
+    let rest_b = std.bytes.Bytes.with_capacity(stream.len() - n1)
+    rest_b.push_str(stream[n1..stream.len()])
+    let (b2, _) = decode_next_frame(rest_b.to_str() ?? "")?
+    let resp2 = handle_message(b2) ?? ""
+    assert(resp2.contains("publishDiagnostics"))
+    assert(resp2.contains("Unsupported syntax"))
+}

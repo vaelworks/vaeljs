@@ -297,3 +297,28 @@ test "lite_core runtime executes vael:toml, vael:yaml, vael:csv, Headers/Respons
         assert(ns == "{\"out\":\"vael:prod:3:true\"}")
     }
 }
+
+test "lite_core runtime enforces Permissions.deny_all on fs, env, exec, and net host ops" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { readTextFileSync } from "vael:fs";
+            import { get as envGet } from "vael:env";
+            import { execSync } from "vael:exec";
+            import { fetch } from "vael:http";
+
+            let denied = 0;
+            try { readTextFileSync("/etc/hosts"); } catch (e) { if (String(e).includes("VAEL_PERMISSION_DENIED")) denied++; }
+            try { envGet("PATH"); } catch (e) { if (String(e).includes("VAEL_PERMISSION_DENIED")) denied++; }
+            try { execSync("echo hi"); } catch (e) { if (String(e).includes("VAEL_PERMISSION_DENIED")) denied++; }
+            try { await fetch("https://example.com"); } catch (e) { if (String(e).includes("VAEL_PERMISSION_DENIED")) denied++; }
+            export const count = denied;
+            """,
+            "perms.mjs",
+        )?
+        assert(ns == "{\"count\":4}")
+    }
+}

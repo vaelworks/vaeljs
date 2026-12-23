@@ -11,6 +11,7 @@ Usage:
   vjs-lite -e <code>
   vjs-lite test [options] <file...>
   vjs-lite task <name>
+  vjs-lite repl
   vjs-lite types
   vjs-lite lsp
   vjs-lite --version | --help
@@ -18,8 +19,16 @@ Usage:
 Options:
   --allow-all         Grant all runtime permissions
   --deny-all          Deny all runtime permissions
-  --allow-read[=...]  Allow filesystem reads
-  --deny-read[=...]   Deny filesystem reads
+  --allow-read        Allow filesystem reads
+  --deny-read         Deny filesystem reads
+  --allow-write       Allow filesystem writes
+  --deny-write        Deny filesystem writes
+  --allow-env         Allow environment access
+  --deny-env          Deny environment access
+  --allow-net         Allow network access
+  --deny-net          Deny network access
+  --allow-run         Allow subprocess execution
+  --deny-run          Deny subprocess execution
   --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
   -V, --version       Print version information
   -h, --help          Print this help message
@@ -56,19 +65,53 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return 0u8
     }
 
+    if first == "repl" {
+        let rt = vaeljs.lite_core.Runtime.new(vaeljs.module_policy.Permissions.allow_all()) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs-lite repl: failed to start runtime: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        defer rt.close()
+        let in_buf = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
+        let raw = in_buf.to_str() ?? ""
+        for line in raw.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            if trimmed == ".exit" || trimmed == ".quit" { break }
+            let out = rt.eval_script(trimmed, "<repl>") catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs-lite repl: ${std.text.show(e)}")
+                    continue
+                }
+            }
+            if out != "undefined" {
+                write_line(out)
+            }
+        }
+        return 0u8
+    }
+
     if first == "lsp" {
         let in_buf = std.bytes.Bytes.new()
         let _ = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
         let raw = in_buf.to_str() ?? ""
-        if !raw.is_empty() {
-            let body = vaeljs.lsp.decode_frame(raw) catch {
+        let pos: u64 = 0
+        while pos < raw.len() {
+            let slice_b = std.bytes.Bytes.with_capacity(raw.len() - pos)
+            slice_b.push_str(raw[pos..raw.len()])
+            let rem = slice_b.to_str() ?? ""
+            let (body, consumed) = vaeljs.lsp.decode_next_frame(rem) catch {
+                vaeljs.lsp.FrameError.Incomplete => break,
                 e => {
                     std.sys.Stdio.eprintln("vjs-lite lsp: frame error: ${std.text.show(e)}")
                     return 1u8
                 }
             }
-            if body.contains("\"initialize\"") {
-                let resp = vaeljs.lsp.encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}")
+            pos += consumed
+            if vaeljs.lsp.handle_message(body) is .Some(resp_body) {
+                let resp = vaeljs.lsp.encode_frame(resp_body)
                 let rb = std.bytes.Bytes.with_capacity(resp.len())
                 rb.push_str(resp)
                 std.sys.Stdio.write_out(rb.view_of()) catch {
@@ -185,6 +228,22 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.read = .AllowAll
         } else if a == "--deny-read" {
             perms.read = .DenyAll
+        } else if a == "--allow-write" {
+            perms.write = .AllowAll
+        } else if a == "--deny-write" {
+            perms.write = .DenyAll
+        } else if a == "--allow-env" {
+            perms.env = .AllowAll
+        } else if a == "--deny-env" {
+            perms.env = .DenyAll
+        } else if a == "--allow-net" {
+            perms.net = .AllowAll
+        } else if a == "--deny-net" {
+            perms.net = .DenyAll
+        } else if a == "--allow-run" {
+            perms.run = .AllowAll
+        } else if a == "--deny-run" {
+            perms.run = .DenyAll
         } else if a == "--module" || a == "-m" {
             as_module = true
         } else if target.is_empty() {

@@ -28,6 +28,13 @@ pub fn encode_frame(json_body: str) -> str {
 
 /// Decodes one LSP `Content-Length` framed message from `buffer`.
 pub fn decode_frame(buffer: str) -> str fails { FrameError } {
+    let (body, _) = decode_next_frame(buffer)?
+    body
+}
+
+/// Decodes one LSP `Content-Length` framed message from `buffer` and returns
+/// `(json_body, total_bytes_consumed)` so callers can loop over multiple frames.
+pub fn decode_next_frame(buffer: str) -> (str, u64) fails { FrameError } {
     let sep = buffer.find("\r\n\r\n") catch {
         NotFound { .. } => fail FrameError.Incomplete,
     }
@@ -55,12 +62,69 @@ pub fn decode_frame(buffer: str) -> str fails { FrameError } {
         fail FrameError.TooLarge { length: body_len }
     }
     let body_start = sep + 4
-    if buffer.len() < body_start + body_len {
+    let end = body_start + body_len
+    if buffer.len() < end {
         fail FrameError.Incomplete
     }
     let out_b = std.bytes.Bytes.with_capacity(body_len)
-    out_b.push_str(buffer[body_start..(body_start + body_len)])
-    out_b.to_str() ?? ""
+    out_b.push_str(buffer[body_start..end])
+    (out_b.to_str() ?? "", end)
+}
+
+priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
+    let needle = "\"$key\":\""
+    let start_idx = json.find(needle) catch { NotFound { .. } => return .None }
+    let i = start_idx + needle.len()
+    let out = std.bytes.Bytes.new()
+    while i < json.len() {
+        let b = json.byte(i)
+        if b == '\\' && i + 1 < json.len() {
+            let nxt = json.byte(i + 1)
+            if nxt == 'n' { out.push_byte('\n') }
+            else if nxt == 'r' { out.push_byte('\r') }
+            else if nxt == 't' { out.push_byte('\t') }
+            else { out.push_byte(nxt) }
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return .Some(out.to_str() ?? "")
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+/// Processes a single JSON-RPC LSP request or notification body and returns an
+/// optional JSON-RPC response/notification payload to write back to the client.
+pub fn handle_message(body: str) -> Option<str> {
+    if body.contains("\"initialize\"") && !body.contains("\"initialized\"") {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}")
+    }
+    if body.contains("\"shutdown\"") {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+    }
+    if body.contains("\"textDocument/didOpen\"") || body.contains("\"textDocument/didChange\"") {
+        let uri = extract_json_str_field(body, "uri") ?? "file:///untitled.ts"
+        let text = extract_json_str_field(body, "text") ?? ""
+        let diags = diagnose_document(uri, text)
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+        out.push_str(vaeljs.swc.js_string_literal(uri))
+        out.push_str(",\"diagnostics\":[")
+        for i in 0..diags.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"severity\":")
+            out.push_u64(diags[i].severity.to_u64())
+            out.push_str(",\"message\":")
+            out.push_str(vaeljs.swc.js_string_literal(diags[i].message))
+            out.push_byte('}')
+        }
+        out.push_str("]}}")
+        return .Some(out.to_str() ?? "")
+    }
+    .None
 }
 
 /// Validates a TypeScript/JavaScript document using `vaeljs.swc.strip_typescript`

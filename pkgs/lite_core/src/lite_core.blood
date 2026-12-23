@@ -46,7 +46,7 @@ pub fn Runtime.with_manifest(
         }
     }
     let boot_res = try {
-        install_host_ops(ctx)?
+        install_host_ops(ctx, permissions)?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
         let _ = ctx.eval("globalThis.Vael = Object.freeze({ engine: 'vael-lite', version: '0.0.0-blood' });", "<bootstrap:vael>")?
