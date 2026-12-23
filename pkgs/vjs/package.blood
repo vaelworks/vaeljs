@@ -10,5 +10,6 @@ Package {
         Dep { name: "vaeljs.core", allow_ffi: true, caps: [.Fs] }
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
         Dep { name: "vaeljs.module_policy" }
+        Dep { name: "vaeljs.dts", caps: [.Fs] }
     ]
 }

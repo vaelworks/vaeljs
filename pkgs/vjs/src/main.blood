@@ -46,6 +46,11 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return 0u8
     }
 
+    if first == "types" {
+        write_line(vaeljs.dts.render_bundle(.V8))
+        return 0u8
+    }
+
     if first == "task" {
         let task_name = raw_args.get(1) ?? ""
         if task_name.is_empty() {

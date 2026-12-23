@@ -1,0 +1,248 @@
+/// Engine-neutral TypeScript declaration (`.d.ts`) bundles for `vjs` (V8) and
+/// `vjs-lite` (QuickJS-NG) profiles, ported from `vaeljs-dts`.
+namespace vaeljs.dts
+
+/// Runtime target profile selecting globals and built-in module declarations.
+@derive(Copy, Eq, Show)
+pub enum Profile {
+    V8,
+    Lite,
+}
+
+/// One `.d.ts` declaration file entry.
+@derive(Eq, Show)
+pub struct DtsFile {
+    pub specifier: str,
+    pub rel_path: str,
+    pub content: str,
+}
+
+/// Declared exports for one `declare module "..."` block.
+@derive(Eq, Show)
+pub struct ModuleExports {
+    pub specifier: str,
+    pub exports: Vec<str>,
+}
+
+/// Error raised while reading or writing `.d.ts` bundles.
+@derive(Eq, Show)
+pub enum Error {
+    Io { path: str, detail: str },
+    InvalidPath { path: str },
+}
+
+/// Returns the runtime's `Vael.engine` identifier (`"vael"` or `"vael-lite"`).
+pub fn Profile.engine(p: Profile) -> str {
+    match p {
+        .V8 => "vael",
+        .Lite => "vael-lite",
+    }
+}
+
+/// Returns the canonical CLI binary name (`"vjs"` or `"vjs-lite"`).
+pub fn Profile.name(p: Profile) -> str {
+    match p {
+        .V8 => "vjs",
+        .Lite => "vjs-lite",
+    }
+}
+
+/// Returns the ambient global `.d.ts` declarations (`Vael` and `console`) for `profile`.
+pub fn globals_dts(profile: Profile) -> str {
+    let eng = profile.engine()
+    """
+declare namespace Vael {
+  readonly engine: "$eng";
+  readonly version: string;
+}
+
+declare interface Console {
+  log(...args: unknown[]): void;
+  debug(...args: unknown[]): void;
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+}
+
+declare const console: Console;
+"""
+}
+
+/// Returns the core built-in `vael:*` `.d.ts` files for `profile`.
+pub fn core_files(profile: Profile) -> Vec<DtsFile> {
+    let list = Vec.new<DtsFile>()
+    list.push(DtsFile {
+        specifier: "<globals>",
+        rel_path: "globals.d.ts",
+        content: globals_dts(profile),
+    })
+    list.push(DtsFile {
+        specifier: "vael:assert",
+        rel_path: "vael/assert.d.ts",
+        content: """
+declare module "vael:assert" {
+  export class AssertionError extends Error {}
+  export function assert(cond: unknown, message?: string): asserts cond;
+  export function assertEquals<T>(actual: T, expected: T, message?: string): void;
+}
+""",
+    })
+    list.push(DtsFile {
+        specifier: "vael:path",
+        rel_path: "vael/path.d.ts",
+        content: """
+declare module "vael:path" {
+  export function join(...parts: string[]): string;
+  export function dirname(p: string): string;
+  export function basename(p: string): string;
+  export function extname(p: string): string;
+}
+""",
+    })
+    list.push(DtsFile {
+        specifier: "vael:results",
+        rel_path: "vael/results.d.ts",
+        content: """
+declare module "vael:results" {
+  export function ok<T>(value: T): { ok: true; value: T };
+  export function err<E>(error: E): { ok: false; error: E };
+  export function isOk<T, E>(r: { ok: boolean }): boolean;
+  export function isErr<T, E>(r: { ok: boolean }): boolean;
+}
+""",
+    })
+    list.push(DtsFile {
+        specifier: "vael:error",
+        rel_path: "vael/error.d.ts",
+        content: """
+declare module "vael:error" {
+  export class VaelError extends Error {
+    readonly code: string;
+    constructor(code: string, message: string);
+  }
+}
+""",
+    })
+    list.push(DtsFile {
+        specifier: "vael:console",
+        rel_path: "vael/console.d.ts",
+        content: """
+declare module "vael:console" {
+  export const console: Console;
+}
+""",
+    })
+    list
+}
+
+/// Looks up the `.d.ts` declaration for a canonical `vael:*` specifier.
+pub fn module_dts(profile: Profile, specifier: str) -> Option<str> {
+    for f in core_files(profile) {
+        if f.specifier == specifier {
+            return .Some(f.content.clone())
+        }
+    }
+    .None
+}
+
+/// Renders a single self-contained `.d.ts` bundle for stdout (`vjs types`).
+pub fn render_bundle(profile: Profile) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for f in core_files(profile) {
+        out.push_str(f.content)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Materializes `profile`'s `.d.ts` files under `dir`, rejecting relative traversal.
+pub fn write_types_dir(profile: Profile, dir: str) needs { std.sys.Fs } fails { Error } {
+    if dir.contains("..") {
+        fail Error.InvalidPath { path: dir.clone() }
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: dir.clone(), detail: "failed to create types dir" },
+    }
+    for f in core_files(profile) {
+        let full = std.path.join(dir, f.rel_path)
+        let parent = std.path.parent(full) ?? ""
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail Error.Io { path: parent, detail: "failed to create subdir" },
+            }
+        }
+        std.sys.write_text(full, f.content) catch {
+            std.sys.IoError { .. } => fail Error.Io { path: full, detail: "failed to write d.ts file" },
+        }
+    }
+}
+
+priv fn extract_quoted(line: str) -> Option<str> {
+    let q1 = line.find("\"") catch { NotFound { .. } => return .None }
+    let q2 = line.find_from("\"", q1 + 1) catch { NotFound { .. } => return .None }
+    let b = std.bytes.Bytes.with_capacity(q2 - (q1 + 1))
+    b.push_str(line[(q1 + 1)..q2])
+    .Some(b.to_str() ?? "")
+}
+
+priv fn extract_export_ident(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("export ") {
+        return .None
+    }
+    let parts = trimmed.split(" ")
+    if parts.len() < 3 {
+        return .None
+    }
+    let kind = parts[1]
+    if kind != "function" && kind != "const" && kind != "class" && kind != "let" && kind != "var" {
+        return .None
+    }
+    let raw = parts[2]
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch == '(' || ch == '<' || ch == ':' || ch == '{' || ch == ';' {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        return .None
+    }
+    let b = std.bytes.Bytes.with_capacity(end)
+    b.push_str(raw[0..end])
+    .Some(b.to_str() ?? "")
+}
+
+/// Parses `declare module "..."` blocks and their exported runtime names from a `.d.ts` bundle.
+pub fn parse_declared_exports(bundle: str) -> Vec<ModuleExports> {
+    let result = Vec.new<ModuleExports>()
+    let lines = bundle.lines()
+    let cur_spec = ""
+    let cur_exports = Vec.new<str>()
+    let in_module = false
+
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("declare module ") {
+            if in_module {
+                result.push(ModuleExports { specifier: cur_spec.clone(), exports: std.mem.take(mut cur_exports) })
+            }
+            if extract_quoted(trimmed) is .Some(spec) {
+                cur_spec = spec
+                in_module = true
+            }
+        } else if in_module && trimmed == "}" {
+            result.push(ModuleExports { specifier: cur_spec.clone(), exports: std.mem.take(mut cur_exports) })
+            in_module = false
+        } else if in_module {
+            if extract_export_ident(trimmed) is .Some(name) {
+                if !cur_exports.contains(name) {
+                    cur_exports.push(move name)
+                }
+            }
+        }
+    }
+    result
+}

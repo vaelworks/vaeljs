@@ -1,0 +1,7 @@
+/// `vaeljs.dts`: Engine-neutral TypeScript declaration (`.d.ts`) bundle registry,
+/// profile renderer, directory materializer, and declared-export parser.
+Package {
+    name: "vaeljs.dts"
+    caps: [.Fs]
+    deps: []
+}

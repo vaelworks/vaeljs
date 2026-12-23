@@ -1,0 +1,36 @@
+/// Parity tests for `vaeljs.dts`.
+namespace vaeljs.dts
+
+test "profile bundles render V8 and Lite globals and parse declared exports" {
+    let v8_bundle = render_bundle(.V8)
+    assert(v8_bundle.contains("readonly engine: \"vael\""))
+
+    let lite_bundle = render_bundle(.Lite)
+    assert(lite_bundle.contains("readonly engine: \"vael-lite\""))
+
+    let declared = parse_declared_exports(v8_bundle)
+    assert(declared.len() == 5)
+    assert(declared[0].specifier == "vael:assert")
+    assert(declared[0].exports.contains("assert"))
+    assert(declared[0].exports.contains("assertEquals"))
+    assert(declared[0].exports.contains("AssertionError"))
+}
+
+test "write_types_dir materializes .d.ts tree via MemFs and rejects traversal" {
+    provide { std.sys.MemFs } {
+        write_types_dir(.V8, "/types")?
+        let g = std.sys.Fs.read_text("/types/globals.d.ts")?
+        assert(g.contains("readonly engine: \"vael\""))
+        let a = std.sys.Fs.read_text("/types/vael/assert.d.ts")?
+        assert(a.contains("declare module \"vael:assert\""))
+
+        let bad = try {
+            write_types_dir(.Lite, "/types/../escape")?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true,
+            _ => ?,
+        }
+        assert(bad)
+    }
+}
