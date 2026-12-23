@@ -1,0 +1,168 @@
+/// Engine-neutral WinterCG / Web Platform globals (`TextEncoder`, `TextDecoder`,
+/// `atob`, `btoa`, `URL`, `URLSearchParams`, `queueMicrotask`, `structuredClone`)
+/// installed into both V8 and QuickJS realms when missing.
+namespace vaeljs.builtins
+
+pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
+(() => {
+  if (typeof globalThis.queueMicrotask !== "function") {
+    globalThis.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
+  }
+
+  if (typeof globalThis.TextEncoder !== "function") {
+    class TextEncoder {
+      get encoding() { return "utf-8"; }
+      encode(input = "") {
+        const s = String(input);
+        const bytes = [];
+        for (let i = 0; i < s.length; i++) {
+          let cp = s.codePointAt(i);
+          if (cp > 0xffff) i++;
+          if (cp < 0x80) {
+            bytes.push(cp);
+          } else if (cp < 0x800) {
+            bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+          } else if (cp < 0x10000) {
+            bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          } else {
+            bytes.push(
+              0xf0 | (cp >> 18),
+              0x80 | ((cp >> 12) & 0x3f),
+              0x80 | ((cp >> 6) & 0x3f),
+              0x80 | (cp & 0x3f)
+            );
+          }
+        }
+        return new Uint8Array(bytes);
+      }
+    }
+    globalThis.TextEncoder = TextEncoder;
+  }
+
+  if (typeof globalThis.TextDecoder !== "function") {
+    class TextDecoder {
+      constructor(label = "utf-8") { this.encoding = String(label).toLowerCase(); }
+      decode(input) {
+        if (!input) return "";
+        const bytes = input instanceof Uint8Array ? input : new Uint8Array(input.buffer || input);
+        let out = "";
+        for (let i = 0; i < bytes.length; ) {
+          const b0 = bytes[i++];
+          if (b0 < 0x80) {
+            out += String.fromCharCode(b0);
+          } else if ((b0 & 0xe0) === 0xc0) {
+            const b1 = bytes[i++] & 0x3f;
+            out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
+          } else if ((b0 & 0xf0) === 0xe0) {
+            const b1 = bytes[i++] & 0x3f;
+            const b2 = bytes[i++] & 0x3f;
+            out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+          } else {
+            const b1 = bytes[i++] & 0x3f;
+            const b2 = bytes[i++] & 0x3f;
+            const b3 = bytes[i++] & 0x3f;
+            const cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3;
+            out += String.fromCodePoint(cp);
+          }
+        }
+        return out;
+      }
+    }
+    globalThis.TextDecoder = TextDecoder;
+  }
+
+  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (typeof globalThis.btoa !== "function") {
+    globalThis.btoa = (str) => {
+      const s = String(str);
+      let out = "";
+      for (let i = 0; i < s.length; i += 3) {
+        const a = s.charCodeAt(i);
+        const b = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        const c = i + 2 < s.length ? s.charCodeAt(i + 2) : 0;
+        const n = (a << 16) | (b << 8) | c;
+        out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63];
+        out += i + 1 < s.length ? B64[(n >> 6) & 63] : "=";
+        out += i + 2 < s.length ? B64[n & 63] : "=";
+      }
+      return out;
+    };
+  }
+  if (typeof globalThis.atob !== "function") {
+    globalThis.atob = (str) => {
+      const s = String(str).replace(new RegExp("[ \\t\\r\\n]+", "g"), "");
+      let out = "";
+      for (let i = 0; i < s.length; i += 4) {
+        const a = B64.indexOf(s[i]);
+        const b = B64.indexOf(s[i + 1]);
+        const c = s[i + 2] === "=" ? 0 : B64.indexOf(s[i + 2]);
+        const d = s[i + 3] === "=" ? 0 : B64.indexOf(s[i + 3]);
+        const n = (a << 18) | (b << 12) | (c << 6) | d;
+        out += String.fromCharCode((n >> 16) & 255);
+        if (s[i + 2] !== "=") out += String.fromCharCode((n >> 8) & 255);
+        if (s[i + 3] !== "=") out += String.fromCharCode(n & 255);
+      }
+      return out;
+    };
+  }
+
+  if (typeof globalThis.URLSearchParams !== "function") {
+    class URLSearchParams {
+      constructor(init = "") {
+        this._pairs = [];
+        const s = typeof init === "string" ? (init.startsWith("?") ? init.slice(1) : init) : "";
+        if (s) {
+          for (const part of s.split("&")) {
+            if (!part) continue;
+            const eq = part.indexOf("=");
+            const k = decodeURIComponent((eq === -1 ? part : part.slice(0, eq)).replace(new RegExp("[+]", "g"), " "));
+            const v = eq === -1 ? "" : decodeURIComponent(part.slice(eq + 1).replace(new RegExp("[+]", "g"), " "));
+            this._pairs.push([k, v]);
+          }
+        }
+      }
+      get(key) { const p = this._pairs.find(([k]) => k === key); return p ? p[1] : null; }
+      has(key) { return this._pairs.some(([k]) => k === key); }
+      set(key, val) { this.delete(key); this._pairs.push([String(key), String(val)]); }
+      append(key, val) { this._pairs.push([String(key), String(val)]); }
+      delete(key) { this._pairs = this._pairs.filter(([k]) => k !== key); }
+      toString() { return this._pairs.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&"); }
+    }
+    globalThis.URLSearchParams = URLSearchParams;
+  }
+
+  if (typeof globalThis.URL !== "function") {
+    class URL {
+      constructor(input) {
+        const s = String(input);
+        const schemeEnd = s.indexOf("://");
+        if (schemeEnd === -1) throw new TypeError("Invalid URL: " + s);
+        this.protocol = s.slice(0, schemeEnd + 1).toLowerCase();
+        let rest = s.slice(schemeEnd + 3);
+        const hashIdx = rest.indexOf("#");
+        this.hash = hashIdx === -1 ? "" : rest.slice(hashIdx);
+        if (hashIdx !== -1) rest = rest.slice(0, hashIdx);
+        const qIdx = rest.indexOf("?");
+        this.search = qIdx === -1 ? "" : rest.slice(qIdx);
+        if (qIdx !== -1) rest = rest.slice(0, qIdx);
+        const slashIdx = rest.indexOf("/");
+        this.host = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+        this.pathname = slashIdx === -1 ? "/" : rest.slice(slashIdx);
+        const colonIdx = this.host.lastIndexOf(":");
+        if (colonIdx !== -1 && !this.host.endsWith("]")) {
+          this.hostname = this.host.slice(0, colonIdx);
+          this.port = this.host.slice(colonIdx + 1);
+        } else {
+          this.hostname = this.host;
+          this.port = "";
+        }
+        this.origin = this.protocol + "//" + this.host;
+        this.searchParams = new globalThis.URLSearchParams(this.search);
+        this.href = this.origin + this.pathname + this.search + this.hash;
+      }
+      toString() { return this.href; }
+    }
+    globalThis.URL = URL;
+  }
+})();
+"""

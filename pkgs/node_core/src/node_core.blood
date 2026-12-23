@@ -203,6 +203,13 @@ pub fn all_node_modules() -> Vec<NodeModule> {
     mods.push(NodeModule { specifier: "node:util", source: MOD_NODE_UTIL_JS })
     mods.push(NodeModule { specifier: "node:sys", source: MOD_NODE_UTIL_JS })
     mods.push(NodeModule { specifier: "node:querystring", source: MOD_NODE_QUERYSTRING_JS })
+    mods.push(NodeModule { specifier: "node:buffer", source: MOD_NODE_BUFFER_JS })
+    mods.push(NodeModule { specifier: "node:url", source: MOD_NODE_URL_JS })
+    mods.push(NodeModule { specifier: "node:os", source: MOD_NODE_OS_JS })
+    mods.push(NodeModule { specifier: "node:process", source: MOD_NODE_PROCESS_JS })
+    mods.push(NodeModule { specifier: "node:fs", source: MOD_NODE_FS_JS })
+    mods.push(NodeModule { specifier: "node:fs/promises", source: MOD_NODE_FS_PROMISES_JS })
+    mods.push(NodeModule { specifier: "node:crypto", source: MOD_NODE_CRYPTO_JS })
     mods
 }
 
@@ -214,6 +221,13 @@ pub fn node_module_source(specifier: str) -> Option<str> {
         "node:assert" => .Some(MOD_NODE_ASSERT_JS),
         "node:util" | "node:sys" => .Some(MOD_NODE_UTIL_JS),
         "node:querystring" => .Some(MOD_NODE_QUERYSTRING_JS),
+        "node:buffer" => .Some(MOD_NODE_BUFFER_JS),
+        "node:url" => .Some(MOD_NODE_URL_JS),
+        "node:os" => .Some(MOD_NODE_OS_JS),
+        "node:process" => .Some(MOD_NODE_PROCESS_JS),
+        "node:fs" => .Some(MOD_NODE_FS_JS),
+        "node:fs/promises" => .Some(MOD_NODE_FS_PROMISES_JS),
+        "node:crypto" => .Some(MOD_NODE_CRYPTO_JS),
         _ => .None,
     }
 }

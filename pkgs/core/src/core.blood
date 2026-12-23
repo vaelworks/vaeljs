@@ -41,6 +41,7 @@ pub fn Runtime.with_manifest(
     let boot_res = try {
         install_host_ops(iso)?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
+        let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
         let _ = iso.eval("globalThis.Vael = Object.freeze({ engine: 'vael', version: '0.0.0-blood' });", "<bootstrap:vael>")?
         let mods = vaeljs.builtins.all_builtin_modules()
         for m in mods {

@@ -142,3 +142,32 @@ test "lite_core runtime executes native Blood host ops: vael:uuid, vael:dotenv, 
         assert(ns == "{\"out\":\"1:two:2cf24dba:16\"}")
     }
 }
+
+test "lite_core runtime provides Web globals and node:buffer, node:url, node:crypto" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { Buffer } from "node:buffer";
+            import { URL, fileURLToPath } from "node:url";
+            import { createHash, randomUUID } from "node:crypto";
+            import { strictEqual } from "node:assert";
+
+            const b = Buffer.from("hello", "utf8");
+            strictEqual(b.toString("base64"), "aGVsbG8=");
+            strictEqual(Buffer.from("aGVsbG8=", "base64").toString("utf8"), "hello");
+            const u = new URL("https://vaeljs.com:8443/docs?x=1#top");
+            strictEqual(u.hostname, "vaeljs.com");
+            strictEqual(u.searchParams.get("x"), "1");
+            strictEqual(fileURLToPath("file:///tmp/a.ts"), "/tmp/a.ts");
+            const h = createHash("sha256").update("hello").digest("hex").slice(0, 8);
+            const id = randomUUID();
+            export const out = h + ":" + id.length;
+            """,
+            "web_node.mjs",
+        )?
+        assert(ns == "{\"out\":\"2cf24dba:36\"}")
+    }
+}

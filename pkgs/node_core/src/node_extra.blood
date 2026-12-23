@@ -1,0 +1,139 @@
+/// Extended Node.js compatibility ES modules (`node:buffer`, `node:url`, `node:os`,
+/// `node:process`, `node:fs`, `node:fs/promises`, `node:crypto`).
+namespace vaeljs.node_core
+
+pub const MOD_NODE_BUFFER_JS: str = """
+export class Buffer extends Uint8Array {
+  static isBuffer(obj) { return obj instanceof Buffer; }
+  static alloc(size, fill = 0) {
+    const b = new Buffer(size);
+    if (fill !== 0) b.fill(fill);
+    return b;
+  }
+  static from(value, encoding = "utf8") {
+    if (typeof value === "string") {
+      const enc = String(encoding).toLowerCase();
+      if (enc === "hex") {
+        const out = new Buffer(Math.floor(value.length / 2));
+        for (let i = 0; i < out.length; i++) out[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
+        return out;
+      }
+      if (enc === "base64") {
+        const bin = globalThis.atob(value);
+        const out = new Buffer(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+      const encBytes = new globalThis.TextEncoder().encode(value);
+      const out = new Buffer(encBytes.length);
+      out.set(encBytes);
+      return out;
+    }
+    const src = new Uint8Array(value);
+    const out = new Buffer(src.length);
+    out.set(src);
+    return out;
+  }
+  static concat(list) {
+    let total = 0;
+    for (const b of list) total += b.length;
+    const out = new Buffer(total);
+    let off = 0;
+    for (const b of list) { out.set(b, off); off += b.length; }
+    return out;
+  }
+  static byteLength(str, encoding = "utf8") { return Buffer.from(str, encoding).length; }
+  toString(encoding = "utf8") {
+    const enc = String(encoding).toLowerCase();
+    if (enc === "hex") {
+      let s = "";
+      for (let i = 0; i < this.length; i++) s += this[i].toString(16).padStart(2, "0");
+      return s;
+    }
+    if (enc === "base64") {
+      let bin = "";
+      for (let i = 0; i < this.length; i++) bin += String.fromCharCode(this[i]);
+      return globalThis.btoa(bin);
+    }
+    return new globalThis.TextDecoder().decode(this);
+  }
+}
+export default { Buffer };
+"""
+
+pub const MOD_NODE_URL_JS: str = """
+export const URL = globalThis.URL;
+export const URLSearchParams = globalThis.URLSearchParams;
+export function fileURLToPath(url) {
+  const s = typeof url === "string" ? url : url.href;
+  if (!s.startsWith("file://")) throw new TypeError("URL must use file: scheme");
+  return decodeURIComponent(s.slice(7));
+}
+export function pathToFileURL(path) {
+  const p = String(path);
+  return new URL("file://" + (p.startsWith("/") ? p : "/" + p));
+}
+export default { URL, URLSearchParams, fileURLToPath, pathToFileURL };
+"""
+
+pub const MOD_NODE_OS_JS: str = """
+export const EOL = "\\n";
+export function platform() { return "linux"; }
+export function arch() { return "x64"; }
+export function tmpdir() { return "/tmp"; }
+export default { EOL, platform, arch, tmpdir };
+"""
+
+pub const MOD_NODE_PROCESS_JS: str = """
+export const platform = "linux";
+export const arch = "x64";
+export const versions = { vael: globalThis.Vael ? globalThis.Vael.version : "0.0.0-blood" };
+export const env = new Proxy({}, {
+  get(_t, prop) {
+    if (typeof prop !== "string") return undefined;
+    return globalThis.__vael_op(12, prop) ? globalThis.__vael_op(11, prop) : undefined;
+  },
+  has(_t, prop) {
+    return typeof prop === "string" && Boolean(globalThis.__vael_op(12, prop));
+  },
+});
+export default { platform, arch, versions, env };
+"""
+
+pub const MOD_NODE_FS_JS: str = """
+export function readFileSync(path, _opts) { return globalThis.__vael_op(7, String(path)); }
+export function writeFileSync(path, data) { globalThis.__vael_op(8, String(path), String(data)); }
+export function existsSync(path) { return Boolean(globalThis.__vael_op(9, String(path))); }
+export function mkdirSync(path) { globalThis.__vael_op(10, String(path)); }
+export const promises = {
+  readFile: async (p, o) => readFileSync(p, o),
+  writeFile: async (p, d) => writeFileSync(p, d),
+  mkdir: async (p) => mkdirSync(p),
+};
+export default { readFileSync, writeFileSync, existsSync, mkdirSync, promises };
+"""
+
+pub const MOD_NODE_FS_PROMISES_JS: str = """
+export async function readFile(path, _opts) { return globalThis.__vael_op(7, String(path)); }
+export async function writeFile(path, data) { globalThis.__vael_op(8, String(path), String(data)); }
+export async function mkdir(path) { globalThis.__vael_op(10, String(path)); }
+export default { readFile, writeFile, mkdir };
+"""
+
+pub const MOD_NODE_CRYPTO_JS: str = """
+export function randomUUID() { return globalThis.__vael_op(1); }
+export function randomBytes(n) { return globalThis.__vael_op(14, Number(n)); }
+export function createHash(alg) {
+  const a = String(alg).toLowerCase();
+  if (a !== "sha256" && a !== "sha-256") throw new Error("unsupported hash algorithm: " + alg);
+  let buf = "";
+  return {
+    update(chunk) { buf += String(chunk); return this; },
+    digest(enc = "hex") {
+      if (String(enc).toLowerCase() !== "hex") throw new Error("unsupported digest encoding: " + enc);
+      return globalThis.__vael_op(13, buf);
+    },
+  };
+}
+export default { randomUUID, randomBytes, createHash };
+"""
