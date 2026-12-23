@@ -102,3 +102,111 @@ test "v8 top-level await rejection propagates" {
         assert(err_msg.contains("v8-tla-boom"))
     }
 }
+
+test "v8 typed Value handles: object, array, Uint8Array, and function calls" {
+    provide { Native } {
+        let iso = Isolate.new()?
+        defer iso.close()
+
+        let obj = iso.new_object()?
+        defer obj.close()
+        let n = iso.new_number(99.5)?
+        defer n.close()
+        let s = iso.new_string("blood-v8")?
+        defer s.close()
+        obj.set("score", n)?
+        obj.set("name", s)?
+
+        let got_n = obj.get("score")?
+        defer got_n.close()
+        assert(got_n.kind() == .Number)
+        assert(got_n.as_f64()? == 99.5)
+
+        let got_s = obj.get("name")?
+        defer got_s.close()
+        assert(got_s.kind() == .String)
+        assert(got_s.as_str()? == "blood-v8")
+
+        let arr = iso.new_array()?
+        defer arr.close()
+        let b = iso.new_bool(true)?
+        defer b.close()
+        arr.set_index(0u32, b)?
+        assert(arr.array_len()? == 1)
+        let elem = arr.get_index(0u32)?
+        defer elem.close()
+        assert(elem.as_bool()?)
+
+        let raw_bytes: Vec<u8> = [1u8, 2u8, 3u8, 255u8]
+        let u8a = iso.new_uint8_array(raw_bytes.view_of())?
+        defer u8a.close()
+        let back = u8a.as_bytes()?
+        assert(back.len() == 4)
+        assert(back[0] == 1u8 && back[3] == 255u8)
+
+        let add_fn = iso.eval_value("(a, b) => a + b", "fn.js")?
+        defer add_fn.close()
+        assert(add_fn.kind() == .Function)
+        let a = iso.new_number(19.0)?
+        defer a.close()
+        let c = iso.new_number(23.0)?
+        defer c.close()
+        let sum = add_fn.call2(a, c)?
+        defer sum.close()
+        assert(sum.as_f64()? == 42.0)
+    }
+}
+
+priv extern service TestV8CbLookup {
+    @c_symbol("vael_v8_test_host_cb")
+    fn host_cb() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>
+}
+
+@c_fn("vael_v8_test_host_cb")
+pub fn test_v8_host_cb(cb_id: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
+    provide { Native } {
+        let info = CallInfo.from_raw(raw_info)
+        if cb_id == 1 {
+            return try {
+                let a = info.arg(0u32)?
+                defer a.close()
+                let b = info.arg(1u32)?
+                defer b.close()
+                let av = a.as_f64()?
+                let bv = b.as_f64()?
+                let res = info.new_number(av + bv)?
+                defer res.close()
+                info.set_return(res)
+                0i32
+            } catch {
+                e => {
+                    info.set_error(std.text.show(e))
+                    -1i32
+                }
+            }
+        }
+        info.set_error("v8-host-boom")
+        -1i32
+    }
+}
+
+test "v8 host @c_fn callback invocation and exception throwing" {
+    provide { Native } {
+        provide { TestV8CbLookup } {
+            let iso = Isolate.new()?
+            defer iso.close()
+
+            let cb = HostCallback { raw: TestV8CbLookup.host_cb() }
+            iso.register_function("hostAdd", 1, cb)?
+            iso.register_function("hostFail", 2, cb)?
+
+            let sum = iso.eval("hostAdd(17, 25)", "cb_add.js")?
+            assert(sum.kind == .Number)
+            assert(sum.text == "42")
+
+            let caught = iso.eval("try { hostFail(); 'no' } catch (e) { e.message }", "cb_err.js")?
+            assert(caught.kind == .String)
+            assert(caught.text.contains("v8-host-boom"))
+        }
+    }
+}

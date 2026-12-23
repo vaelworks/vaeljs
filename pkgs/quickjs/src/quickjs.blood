@@ -401,3 +401,335 @@ pub fn Context.eval_bytecode(ctx: Context, bytecode: [u8]) -> str needs { Native
     }
     slice_to_str(out.view_of(), out_len.to_u64(), "")
 }
+
+/// Typed, owned QuickJS value handle. Must be released with `Value.close` before its
+/// owning `Context` is closed.
+pub linear struct Value {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// C-ABI wrapper for a Blood `@c_fn` host callback invoked from QuickJS.
+@derive(Copy)
+pub struct HostCallback {
+    pub raw: std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>,
+}
+
+/// Borrowed view of a single host-callback invocation from QuickJS.
+@derive(Copy)
+pub struct CallInfo {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Wraps the raw `call_info` pointer passed into a `@c_fn` `HostCallback`.
+pub fn CallInfo.from_raw(ptr: std.ffi.MutPtr<u8>) -> CallInfo {
+    CallInfo { ptr }
+}
+
+/// Returns the number of JS arguments passed to this callback.
+pub fn CallInfo.argc(info: CallInfo) -> u64 needs { Native } {
+    Native.call_argc(info.ptr)
+}
+
+/// Returns the JS argument at `idx` as a typed `Value` handle.
+pub fn CallInfo.arg(info: CallInfo, idx: u32) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.call_arg(info.ptr, idx) else {
+        fail Error.InvalidArgument { detail: "argument index out of bounds" }
+    }
+    Value { ptr }
+}
+
+/// Sets the JS return value for this callback invocation.
+pub fn CallInfo.set_return(info: CallInfo, val: Value) needs { Native } {
+    Native.call_set_return(info.ptr, val.ptr)
+}
+
+/// Creates a JS number value inside the callback's active context.
+pub fn CallInfo.new_number(info: CallInfo, n: f64) -> Value needs { Native } fails { Error } {
+    let .Some(ctx_ptr) = Native.call_ctx(info.ptr) else {
+        fail Error.InvalidArgument { detail: "missing callback context" }
+    }
+    let .Some(ptr) = Native.val_f64(ctx_ptr, n) else {
+        fail Error.OutOfMemory { detail: "failed to allocate number" }
+    }
+    Value { ptr }
+}
+
+/// Sets a JS error message to throw when this callback returns non-zero.
+pub fn CallInfo.set_error(info: CallInfo, msg: str) needs { Native } {
+    let b = bytes_from_str(msg)
+    Native.call_set_error(info.ptr, b.view_of())
+}
+
+/// Frees a typed `Value` handle.
+pub fn Value.close(move v: Value) needs { Native } {
+    let Value { ptr } = move v
+    if !ptr.is_null() {
+        Native.val_free(ptr)
+    }
+}
+
+/// Creates a JS `undefined` value.
+pub fn Context.undefined(ctx: Context) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_undefined(ctx.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to allocate undefined" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS `null` value.
+pub fn Context.null(ctx: Context) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_null(ctx.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to allocate null" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS boolean value.
+pub fn Context.new_bool(ctx: Context, b: bool) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_bool(ctx.ptr, if b { 1u32 } else { 0u32 }) else {
+        fail Error.OutOfMemory { detail: "failed to allocate bool" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS number value.
+pub fn Context.new_number(ctx: Context, n: f64) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_f64(ctx.ptr, n) else {
+        fail Error.OutOfMemory { detail: "failed to allocate number" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS string value.
+pub fn Context.new_string(ctx: Context, s: str) -> Value needs { Native } fails { Error } {
+    let b = bytes_from_str(s)
+    let .Some(ptr) = Native.val_str(ctx.ptr, b.view_of()) else {
+        fail Error.OutOfMemory { detail: "failed to allocate string" }
+    }
+    Value { ptr }
+}
+
+/// Creates an empty JS object `{}`.
+pub fn Context.new_object(ctx: Context) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_object(ctx.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to allocate object" }
+    }
+    Value { ptr }
+}
+
+/// Creates an empty JS array `[]`.
+pub fn Context.new_array(ctx: Context) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_array(ctx.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to allocate array" }
+    }
+    Value { ptr }
+}
+
+/// Creates a JS `Uint8Array` copied from `data`.
+pub fn Context.new_uint8_array(ctx: Context, data: [u8]) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.val_uint8_array(ctx.ptr, data) else {
+        fail Error.OutOfMemory { detail: "failed to allocate Uint8Array" }
+    }
+    Value { ptr }
+}
+
+/// Returns a `Value` handle to `globalThis`.
+pub fn Context.global(ctx: Context) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.global_object(ctx.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to get global object" }
+    }
+    Value { ptr }
+}
+
+/// Evaluates classic JS and returns a typed `Value` handle.
+pub fn Context.eval_value(ctx: Context, code: str, filename: str) -> Value needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.eval_value(
+        ctx.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    ) else {
+        fail map_error(QJS_ERR_EXCEPTION, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+    Value { ptr }
+}
+
+/// Returns the JS `ValueKind` of `v`.
+pub fn Value.kind(v: Value) -> ValueKind needs { Native } {
+    kind_from_u32(Native.val_kind(v.ptr))
+}
+
+/// Converts `v` to a boolean via JS `ToBoolean`.
+pub fn Value.as_bool(v: Value) -> bool needs { Native } fails { Error } {
+    let out: u32 = 0u32
+    let rc = Native.val_as_bool(v.ptr, mut out)
+    if rc != QJS_OK {
+        fail Error.Exception { message: "failed to convert value to bool" }
+    }
+    out != 0u32
+}
+
+/// Converts `v` to an `f64` via JS `ToNumber`.
+pub fn Value.as_f64(v: Value) -> f64 needs { Native } fails { Error } {
+    let out: f64 = 0.0
+    let rc = Native.val_as_f64(v.ptr, mut out)
+    if rc != QJS_OK {
+        fail Error.Exception { message: "failed to convert value to number" }
+    }
+    out
+}
+
+/// Converts `v` to a UTF-8 `str` via JS `ToString`.
+pub fn Value.as_str(v: Value) -> str needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.val_as_str(v.ptr, mut out.slice_mut(0, DEFAULT_OUT_CAP), mut out_len)
+    if rc != QJS_OK {
+        fail Error.Exception { message: "failed to convert value to string" }
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "")
+}
+
+/// Extracts raw bytes from a JS `Uint8Array` or `ArrayBuffer`.
+pub fn Value.as_bytes(v: Value) -> Vec<u8> needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.val_as_bytes(v.ptr, mut out.slice_mut(0, DEFAULT_OUT_CAP), mut out_len)
+    if rc != QJS_OK {
+        fail Error.InvalidArgument { detail: "value is not a Uint8Array or ArrayBuffer" }
+    }
+    let len = out_len.to_u64()
+    let raw = std.bytes.Bytes.into_vec(move out)
+    raw.slice(0, len)
+}
+
+/// Reads named property `key` from object `v`.
+pub fn Value.get(v: Value, key: str) -> Value needs { Native } fails { Error } {
+    let key_b = bytes_from_str(key)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.val_get_prop(
+        v.ptr,
+        key_b.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    ) else {
+        fail map_error(QJS_ERR_EXCEPTION, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+    Value { ptr }
+}
+
+/// Sets named property `key` on object `v` to `prop`.
+pub fn Value.set(v: Value, key: str, prop: Value) needs { Native } fails { Error } {
+    let key_b = bytes_from_str(key)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.val_set_prop(
+        v.ptr,
+        key_b.view_of(),
+        prop.ptr,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Returns the `.length` of an array-like object.
+pub fn Value.array_len(v: Value) -> u64 needs { Native } fails { Error } {
+    let len: u64 = 0
+    let rc = Native.val_array_len(v.ptr, mut len)
+    if rc != QJS_OK {
+        fail Error.InvalidArgument { detail: "failed to read array length" }
+    }
+    len
+}
+
+/// Reads element at `idx` from an array/object.
+pub fn Value.get_index(v: Value, idx: u32) -> Value needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.val_get_index(
+        v.ptr,
+        idx,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    ) else {
+        fail map_error(QJS_ERR_EXCEPTION, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+    Value { ptr }
+}
+
+/// Sets element at `idx` on an array/object.
+pub fn Value.set_index(v: Value, idx: u32, elem: Value) needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.val_set_index(
+        v.ptr,
+        idx,
+        elem.ptr,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Calls a JS function `fn_val` with zero arguments.
+pub fn Value.call0(fn_val: Value) -> Value needs { Native } fails { Error } {
+    let empty: Vec<std.ffi.MutPtr<u8>> = []
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.val_call(
+        fn_val.ptr,
+        .None,
+        empty.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    ) else {
+        fail map_error(QJS_ERR_EXCEPTION, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+    Value { ptr }
+}
+
+/// Calls a JS function `fn_val` with two arguments.
+pub fn Value.call2(fn_val: Value, a: Value, b: Value) -> Value needs { Native } fails { Error } {
+    let args: Vec<std.ffi.MutPtr<u8>> = [a.ptr, b.ptr]
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.val_call(
+        fn_val.ptr,
+        .None,
+        args.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    ) else {
+        fail map_error(QJS_ERR_EXCEPTION, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+    Value { ptr }
+}
+
+/// Registers a global JS function backed by a Blood `@c_fn` `HostCallback`.
+pub fn Context.register_function(ctx: Context, name: str, callback_id: u64, cb: HostCallback) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.register_host_fn(
+        ctx.ptr,
+        name_b.view_of(),
+        callback_id,
+        cb.raw,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}

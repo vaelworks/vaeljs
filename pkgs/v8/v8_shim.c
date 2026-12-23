@@ -962,3 +962,553 @@ int32_t vael_v8_set_global_json(void *iso_ptr,
     v8__Isolate__Exit(vis->isolate);
     return rc;
 }
+
+/* --- Typed Value handle & host callback bridge --- */
+
+typedef struct V8MaybeDouble {
+    bool has_value;
+    double value;
+} V8MaybeDouble;
+
+extern const void *v8__Undefined(void *isolate);
+extern const void *v8__Null(void *isolate);
+extern const void *v8__Object__New(void *isolate);
+extern const void *v8__Object__GetIndex(const void *self, const void *context, uint32_t index);
+extern int v8__Object__SetIndex(const void *self, const void *context, uint32_t index, const void *value);
+extern const void *v8__Array__New(void *isolate, int length);
+extern uint32_t v8__Array__Length(const void *self);
+extern const void *v8__Function__Call(const void *self, const void *context, const void *recv, int argc, const void *const argv[]);
+extern bool v8__Value__BooleanValue(const void *self, void *isolate);
+extern void v8__Value__NumberValue(const void *self, const void *context, V8MaybeDouble *out);
+extern const void *v8__External__New(void *isolate, void *value);
+extern void *v8__External__Value(const void *self);
+extern const void *v8__FunctionCallbackInfo__Data(const void *info);
+extern uintptr_t *v8__FunctionCallbackInfo__GetReturnValue(const void *info);
+extern void v8__ReturnValue__Value__Set(uintptr_t **rv, const void *val);
+extern const void *v8__Exception__Error(const void *message);
+extern const void *v8__ArrayBuffer__New__with_byte_length(void *isolate, size_t byte_length);
+extern const void *v8__Uint8Array__New(const void *buf, size_t byte_offset, size_t length);
+extern void *v8__ArrayBuffer__Data(const void *self);
+extern size_t v8__ArrayBuffer__ByteLength(const void *self);
+extern const void *v8__ArrayBufferView__Buffer(const void *self);
+extern size_t v8__ArrayBufferView__ByteOffset(const void *self);
+extern size_t v8__ArrayBufferView__ByteLength(const void *self);
+extern bool v8__Value__IsArrayBufferView(const void *self);
+extern bool v8__Value__IsArrayBuffer(const void *self);
+extern bool v8__Value__IsArray(const void *self);
+
+typedef struct VaelV8Val {
+    VaelV8Isolate *vis;
+    const void *global;
+} VaelV8Val;
+
+typedef int32_t (*VaelV8HostCallback)(uint64_t callback_id, void *call_info);
+
+typedef struct VaelV8CbData {
+    uint64_t callback_id;
+    VaelV8HostCallback cb;
+    VaelV8Isolate *vis;
+} VaelV8CbData;
+
+typedef struct VaelV8CallInfo {
+    VaelV8Isolate *vis;
+    const void *ctx;
+    const void *fn_info;
+    const void *ret_global;
+    int has_err;
+    char err_msg[512];
+} VaelV8CallInfo;
+
+typedef struct VaelV8Scope {
+    VaelV8Isolate *vis;
+    bool entered_iso;
+    uintptr_t hs[8];
+    const void *ctx;
+    bool entered_ctx;
+} VaelV8Scope;
+
+static void v8_scope_enter(VaelV8Scope *sc, VaelV8Isolate *vis) {
+    sc->vis = vis;
+    sc->entered_iso = (v8__Isolate__GetCurrent() != vis->isolate);
+    if (sc->entered_iso) {
+        v8__Isolate__Enter(vis->isolate);
+    }
+    v8__HandleScope__CONSTRUCT(sc->hs, vis->isolate);
+    sc->ctx = vis->context_global;
+    sc->entered_ctx = sc->entered_iso;
+    if (sc->entered_ctx) {
+        v8__Context__Enter(sc->ctx);
+    }
+}
+
+static void v8_scope_leave(VaelV8Scope *sc) {
+    if (sc->entered_ctx) {
+        v8__Context__Exit(sc->ctx);
+    }
+    v8__HandleScope__DESTRUCT(sc->hs);
+    if (sc->entered_iso) {
+        v8__Isolate__Exit(sc->vis->isolate);
+    }
+}
+
+static void *box_v8_val(VaelV8Isolate *vis, const void *local_val) {
+    if (!local_val) return NULL;
+    VaelV8Val *box = (VaelV8Val *)malloc(sizeof(VaelV8Val));
+    if (!box) return NULL;
+    box->vis = vis;
+    box->global = v8__Global__New(vis->isolate, local_val);
+    return box;
+}
+
+void vael_v8_val_free(void *val_ptr) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box) return;
+    if (box->global) {
+        v8__Global__Reset(box->global);
+    }
+    free(box);
+}
+
+void *vael_v8_val_undefined(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Undefined(vis->isolate));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_null(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Null(vis->isolate));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_bool(void *iso_ptr, uint32_t b) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Boolean__New(vis->isolate, b != 0));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_f64(void *iso_ptr, double n) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Number__New(vis->isolate, n));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_str(void *iso_ptr, const uint8_t *s, size_t len) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8_str(vis->isolate, s ? (const char *)s : "", len));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_object(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Object__New(vis->isolate));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_array(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Array__New(vis->isolate, 0));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_val_uint8_array(void *iso_ptr, const uint8_t *data, size_t len) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    const void *ab = v8__ArrayBuffer__New__with_byte_length(vis->isolate, len);
+    void *res = NULL;
+    if (ab) {
+        if (len > 0 && data) {
+            void *dst = v8__ArrayBuffer__Data(ab);
+            if (dst) memcpy(dst, data, len);
+        }
+        const void *u8a = v8__Uint8Array__New(ab, 0, len);
+        res = box_v8_val(vis, u8a);
+    }
+    v8_scope_leave(&sc);
+    return res;
+}
+
+void *vael_v8_eval_value(void *iso_ptr,
+                         const uint8_t *code, size_t code_len,
+                         const uint8_t *filename, size_t filename_len,
+                         uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, vis->isolate);
+
+    const void *src_str = v8_str(vis->isolate, (const char *)code, code_len);
+    const void *name_str = v8_str(
+        vis->isolate,
+        filename && filename_len > 0 ? (const char *)filename : "<eval>",
+        filename && filename_len > 0 ? filename_len : 6);
+    uintptr_t origin_buf[16];
+    memset(origin_buf, 0, sizeof(origin_buf));
+    v8__ScriptOrigin__CONSTRUCT(
+        origin_buf, name_str, 0, 0, false, vis->next_script_id++,
+        NULL, false, false, false, NULL);
+
+    void *res = NULL;
+    const void *script = v8__Script__Compile(sc.ctx, src_str, origin_buf);
+    if (!script || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+    } else {
+        const void *val = v8__Script__Run(script, sc.ctx);
+        v8__Isolate__PerformMicrotaskCheckpoint(vis->isolate);
+        if (!val || v8__TryCatch__HasCaught(tc)) {
+            format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+        } else {
+            res = box_v8_val(vis, val);
+        }
+    }
+
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return res;
+}
+
+uint32_t vael_v8_val_kind(void *val_ptr) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box || !box->global) return VAEL_V8_KIND_UNDEFINED;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, box->vis);
+    uint32_t k = v8_value_kind(box->global);
+    v8_scope_leave(&sc);
+    return k;
+}
+
+int32_t vael_v8_val_as_bool(void *val_ptr, uint32_t *out) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box || !out) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, box->vis);
+    *out = v8__Value__BooleanValue(box->global, box->vis->isolate) ? 1u : 0u;
+    v8_scope_leave(&sc);
+    return VAEL_V8_OK;
+}
+
+int32_t vael_v8_val_as_f64(void *val_ptr, double *out) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box || !out) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, box->vis);
+    V8MaybeDouble md;
+    md.has_value = false;
+    md.value = 0.0;
+    v8__Value__NumberValue(box->global, sc.ctx, &md);
+    v8_scope_leave(&sc);
+    if (!md.has_value) return VAEL_V8_ERR_EXCEPTION;
+    *out = md.value;
+    return VAEL_V8_OK;
+}
+
+int32_t vael_v8_val_as_str(void *val_ptr,
+                           uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, box->vis);
+    const void *s = v8__Value__ToString(box->global, sc.ctx);
+    int32_t rc = s ? v8_string_to_buf(box->vis->isolate, s, out_buf, out_cap, out_len)
+                   : VAEL_V8_ERR_EXCEPTION;
+    v8_scope_leave(&sc);
+    return rc;
+}
+
+int32_t vael_v8_val_as_bytes(void *val_ptr,
+                             uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, box->vis);
+    int32_t rc = VAEL_V8_ERR_INVALID;
+    if (v8__Value__IsArrayBufferView(box->global)) {
+        const void *ab = v8__ArrayBufferView__Buffer(box->global);
+        size_t off = v8__ArrayBufferView__ByteOffset(box->global);
+        size_t len = v8__ArrayBufferView__ByteLength(box->global);
+        const uint8_t *ptr = ab ? (const uint8_t *)v8__ArrayBuffer__Data(ab) : NULL;
+        if (ptr || len == 0) {
+            rc = write_bytes((const char *)(ptr ? ptr + off : (const uint8_t *)""), len, out_buf, out_cap, out_len);
+        }
+    } else if (v8__Value__IsArrayBuffer(box->global)) {
+        size_t len = v8__ArrayBuffer__ByteLength(box->global);
+        const uint8_t *ptr = (const uint8_t *)v8__ArrayBuffer__Data(box->global);
+        if (ptr || len == 0) {
+            rc = write_bytes((const char *)(ptr ? ptr : (const uint8_t *)""), len, out_buf, out_cap, out_len);
+        }
+    }
+    v8_scope_leave(&sc);
+    return rc;
+}
+
+void *vael_v8_val_get_prop(void *obj_ptr, const uint8_t *key, size_t key_len,
+                           uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Val *obj = (VaelV8Val *)obj_ptr;
+    if (!obj || !key || key_len == 0) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, obj->vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, obj->vis->isolate);
+    const void *k = v8_str(obj->vis->isolate, (const char *)key, key_len);
+    const void *v = v8__Object__Get(obj->global, sc.ctx, k);
+    void *res = NULL;
+    if (!v || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(obj->vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+    } else {
+        res = box_v8_val(obj->vis, v);
+    }
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return res;
+}
+
+int32_t vael_v8_val_set_prop(void *obj_ptr, const uint8_t *key, size_t key_len,
+                             void *val_ptr,
+                             uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Val *obj = (VaelV8Val *)obj_ptr;
+    VaelV8Val *val = (VaelV8Val *)val_ptr;
+    if (!obj || !val || !key || key_len == 0) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, obj->vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, obj->vis->isolate);
+    const void *k = v8_str(obj->vis->isolate, (const char *)key, key_len);
+    int r = v8__Object__Set(obj->global, sc.ctx, k, val->global);
+    int32_t rc = VAEL_V8_OK;
+    if (r != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(obj->vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+        rc = VAEL_V8_ERR_EXCEPTION;
+    }
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return rc;
+}
+
+int32_t vael_v8_val_array_len(void *arr_ptr, uint64_t *out_len) {
+    VaelV8Val *arr = (VaelV8Val *)arr_ptr;
+    if (!arr || !out_len) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, arr->vis);
+    int32_t rc = VAEL_V8_ERR_INVALID;
+    if (v8__Value__IsArray(arr->global)) {
+        *out_len = (uint64_t)v8__Array__Length(arr->global);
+        rc = VAEL_V8_OK;
+    }
+    v8_scope_leave(&sc);
+    return rc;
+}
+
+void *vael_v8_val_get_index(void *arr_ptr, uint32_t idx,
+                            uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Val *arr = (VaelV8Val *)arr_ptr;
+    if (!arr) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, arr->vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, arr->vis->isolate);
+    const void *v = v8__Object__GetIndex(arr->global, sc.ctx, idx);
+    void *res = NULL;
+    if (!v || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(arr->vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+    } else {
+        res = box_v8_val(arr->vis, v);
+    }
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return res;
+}
+
+int32_t vael_v8_val_set_index(void *arr_ptr, uint32_t idx, void *val_ptr,
+                              uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Val *arr = (VaelV8Val *)arr_ptr;
+    VaelV8Val *val = (VaelV8Val *)val_ptr;
+    if (!arr || !val) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, arr->vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, arr->vis->isolate);
+    int r = v8__Object__SetIndex(arr->global, sc.ctx, idx, val->global);
+    int32_t rc = VAEL_V8_OK;
+    if (r != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(arr->vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+        rc = VAEL_V8_ERR_EXCEPTION;
+    }
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return rc;
+}
+
+void *vael_v8_val_call(void *fn_ptr, void *this_ptr,
+                       void *const *arg_ptrs, size_t argc,
+                       uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Val *fn = (VaelV8Val *)fn_ptr;
+    if (!fn) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, fn->vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, fn->vis->isolate);
+
+    const void *recv = this_ptr ? ((VaelV8Val *)this_ptr)->global : v8__Undefined(fn->vis->isolate);
+    const void **argv = NULL;
+    if (argc > 0) {
+        argv = (const void **)malloc(argc * sizeof(void *));
+        if (!argv) {
+            write_err_cstr("out of memory", err_buf, err_cap, err_len);
+            v8__TryCatch__DESTRUCT(tc);
+            v8_scope_leave(&sc);
+            return NULL;
+        }
+        for (size_t i = 0; i < argc; i++) {
+            argv[i] = arg_ptrs[i] ? ((VaelV8Val *)arg_ptrs[i])->global : v8__Undefined(fn->vis->isolate);
+        }
+    }
+    const void *v = v8__Function__Call(fn->global, sc.ctx, recv, (int)argc, argv);
+    free(argv);
+    void *res = NULL;
+    if (!v || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(fn->vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+    } else {
+        res = box_v8_val(fn->vis, v);
+    }
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return res;
+}
+
+uint64_t vael_v8_call_argc(void *info_ptr) {
+    VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
+    if (!info || !info->fn_info) return 0;
+    int n = v8__FunctionCallbackInfo__Length(info->fn_info);
+    return n > 0 ? (uint64_t)n : 0;
+}
+
+void *vael_v8_call_arg(void *info_ptr, uint32_t idx) {
+    VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
+    if (!info || !info->fn_info) return NULL;
+    if ((int)idx >= v8__FunctionCallbackInfo__Length(info->fn_info)) return NULL;
+    const void *v = v8__FunctionCallbackInfo__Get(info->fn_info, (int)idx);
+    return box_v8_val(info->vis, v);
+}
+
+void *vael_v8_call_iso(void *info_ptr) {
+    VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
+    return info ? (void *)info->vis : NULL;
+}
+
+void vael_v8_call_set_return(void *info_ptr, void *val_ptr) {
+    VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
+    VaelV8Val *v = (VaelV8Val *)val_ptr;
+    if (!info || !v || !v->global) return;
+    if (info->ret_global) {
+        v8__Global__Reset(info->ret_global);
+    }
+    info->ret_global = v8__Global__New(info->vis->isolate, v->global);
+}
+
+void vael_v8_call_set_error(void *info_ptr, const uint8_t *msg, size_t msg_len) {
+    VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
+    if (!info) return;
+    size_t copy = msg_len < sizeof(info->err_msg) - 1 ? msg_len : sizeof(info->err_msg) - 1;
+    if (copy > 0 && msg) memcpy(info->err_msg, msg, copy);
+    info->err_msg[copy] = '\0';
+    info->has_err = 1;
+}
+
+static void vael_v8_host_trampoline(const void *fn_info) {
+    const void *ext = v8__FunctionCallbackInfo__Data(fn_info);
+    if (!ext) return;
+    VaelV8CbData *cbd = (VaelV8CbData *)v8__External__Value(ext);
+    if (!cbd || !cbd->cb || !cbd->vis) return;
+
+    VaelV8CallInfo info;
+    memset(&info, 0, sizeof(info));
+    info.vis = cbd->vis;
+    info.ctx = v8__Isolate__GetCurrentContext(cbd->vis->isolate);
+    info.fn_info = fn_info;
+
+    int32_t rc = cbd->cb(cbd->callback_id, &info);
+    if (rc != VAEL_V8_OK || info.has_err) {
+        if (info.ret_global) v8__Global__Reset(info.ret_global);
+        const char *msg = info.err_msg[0] ? info.err_msg : "host callback failed";
+        const void *err = v8__Exception__Error(v8_str(cbd->vis->isolate, msg, strlen(msg)));
+        v8__Isolate__ThrowException(cbd->vis->isolate, err);
+        return;
+    }
+    if (info.ret_global) {
+        uintptr_t *rv = v8__FunctionCallbackInfo__GetReturnValue(fn_info);
+        v8__ReturnValue__Value__Set(&rv, info.ret_global);
+        v8__Global__Reset(info.ret_global);
+    }
+}
+
+int32_t vael_v8_register_host_fn(void *iso_ptr,
+                                 const uint8_t *name, size_t name_len,
+                                 uint64_t callback_id,
+                                 VaelV8HostCallback cb,
+                                 uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis || !name || name_len == 0 || !cb) return VAEL_V8_ERR_INVALID;
+
+    VaelV8CbData *cbd = (VaelV8CbData *)malloc(sizeof(VaelV8CbData));
+    if (!cbd) return VAEL_V8_ERR_NOMEM;
+    cbd->callback_id = callback_id;
+    cbd->cb = cb;
+    cbd->vis = vis;
+
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    uintptr_t tc[8];
+    v8__TryCatch__CONSTRUCT(tc, vis->isolate);
+
+    const void *ext = v8__External__New(vis->isolate, cbd);
+    const void *fn = v8__Function__New(sc.ctx, vael_v8_host_trampoline, ext, 0, 0, 0);
+    int32_t rc = VAEL_V8_OK;
+    if (!fn || v8__TryCatch__HasCaught(tc)) {
+        format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+        rc = VAEL_V8_ERR_EXCEPTION;
+    } else {
+        const void *global = v8__Context__Global(sc.ctx);
+        const void *key = v8_str(vis->isolate, (const char *)name, name_len);
+        int r = v8__Object__Set(global, sc.ctx, key, fn);
+        if (r != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
+            format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+            rc = VAEL_V8_ERR_EXCEPTION;
+        }
+    }
+
+    v8__TryCatch__DESTRUCT(tc);
+    v8_scope_leave(&sc);
+    return rc;
+}

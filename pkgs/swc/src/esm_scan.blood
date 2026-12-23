@@ -1,0 +1,123 @@
+/// Static ECMAScript module import/export specifier scanner (`vaeljs.swc`).
+///
+/// Uses `vaeljs.swc.lex` so comments, strings, regexes, and template literals are never
+/// falsely matched, and `import type` / `export type` declarations are skipped.
+namespace vaeljs.swc
+
+/// Kind of static module dependency edge.
+@derive(Copy, Eq, Show)
+pub enum EsmEdgeKind {
+    Import,
+    ExportFrom,
+}
+
+/// One static `import ... from "..."` or `export ... from "..."` edge.
+@derive(Eq, Show)
+pub struct EsmEdge {
+    pub kind: EsmEdgeKind,
+    pub specifier: str,
+    pub line: u32,
+}
+
+priv fn unquote_string(raw: str) -> str {
+    if raw.len() < 2 {
+        return raw.clone()
+    }
+    let inner = raw[1..(raw.len() - 1)]
+    let b = std.bytes.Bytes.with_capacity(inner.len())
+    b.push_str(inner)
+    b.to_str() ?? ""
+}
+
+/// Scans all static runtime `import` and `export ... from` specifiers in `source`.
+pub fn scan_esm_static(source: str) -> Vec<EsmEdge> fails { LexError } {
+    let tokens = lex(source)?
+    let edges = Vec.new<EsmEdge>()
+    let n = tokens.len()
+    let i: u64 = 0
+    let brace_depth: u32 = 0u32
+
+    while i < n && tokens[i].kind != .Eof {
+        let tok = tokens[i]
+        if tok.kind == .LBrace {
+            brace_depth += 1u32
+            i += 1
+            continue
+        }
+        if tok.kind == .RBrace {
+            if brace_depth > 0u32 { brace_depth -= 1u32 }
+            i += 1
+            continue
+        }
+        if brace_depth == 0u32 && tok.kind == .Ident {
+            let txt = token_text(source, tok)
+            if txt == "import" {
+                // Skip `import(...)` dynamic import and `import.meta`
+                if i + 1 < n && (tokens[i + 1].kind == .LParen || tokens[i + 1].kind == .Dot) {
+                    i += 1
+                    continue
+                }
+                // Skip `import type ...`
+                if i + 1 < n && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "type" {
+                    i += 2
+                    continue
+                }
+                // Side-effect `import "mod"`
+                if i + 1 < n && tokens[i + 1].kind == .String {
+                    edges.push(EsmEdge {
+                        kind: .Import,
+                        specifier: unquote_string(token_text(source, tokens[i + 1])),
+                        line: tok.line,
+                    })
+                    i += 2
+                    continue
+                }
+                // `import ... from "mod"`
+                let j = i + 1
+                while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+                    if tokens[j].kind == .Ident && token_text(source, tokens[j]) == "from"
+                        && j + 1 < n && tokens[j + 1].kind == .String {
+                        edges.push(EsmEdge {
+                            kind: .Import,
+                            specifier: unquote_string(token_text(source, tokens[j + 1])),
+                            line: tok.line,
+                        })
+                        j += 2
+                        break
+                    }
+                    j += 1
+                }
+                i = j
+                continue
+            }
+            if txt == "export" {
+                // Skip `export type ...`
+                if i + 1 < n && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "type" {
+                    i += 2
+                    continue
+                }
+                let j = i + 1
+                let d: u32 = 0u32
+                while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+                    if tokens[j].kind == .LBrace { d += 1u32 }
+                    else if tokens[j].kind == .RBrace { if d > 0u32 { d -= 1u32 } }
+                    else if d == 0u32 && tokens[j].kind == .Ident && token_text(source, tokens[j]) == "from"
+                        && j + 1 < n && tokens[j + 1].kind == .String {
+                        edges.push(EsmEdge {
+                            kind: .ExportFrom,
+                            specifier: unquote_string(token_text(source, tokens[j + 1])),
+                            line: tok.line,
+                        })
+                        j += 2
+                        break
+                    }
+                    j += 1
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    edges
+}

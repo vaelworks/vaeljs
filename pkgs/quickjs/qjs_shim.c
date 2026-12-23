@@ -775,3 +775,366 @@ int32_t vael_qjs_eval_bytecode(void *ctx_ptr,
     JS_FreeCString(ctx, s);
     return rc;
 }
+
+/* --- Typed Value handle & host callback bridge --- */
+
+typedef struct VaelQjsVal {
+    JSContext *ctx;
+    JSValue val;
+} VaelQjsVal;
+
+static void *box_js_val(JSContext *ctx, JSValue v);
+
+typedef struct VaelQjsCallInfo {
+    JSContext *ctx;
+    int argc;
+    JSValueConst *argv;
+    JSValue ret_val;
+    int has_ret;
+    int has_err;
+    char err_msg[512];
+} VaelQjsCallInfo;
+
+typedef int32_t (*VaelQjsHostCallback)(uint64_t callback_id, void *call_info);
+
+uint64_t vael_qjs_call_argc(void *info_ptr) {
+    VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
+    return (info && info->argc > 0) ? (uint64_t)info->argc : 0;
+}
+
+void *vael_qjs_call_arg(void *info_ptr, uint32_t index) {
+    VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
+    if (!info || (int)index >= info->argc) return NULL;
+    return box_js_val(info->ctx, JS_DupValue(info->ctx, info->argv[index]));
+}
+
+void *vael_qjs_call_ctx(void *info_ptr) {
+    VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
+    return info ? (void *)info->ctx : NULL;
+}
+
+void vael_qjs_call_set_return(void *info_ptr, void *val_ptr) {
+    VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
+    VaelQjsVal *v = (VaelQjsVal *)val_ptr;
+    if (!info || !v) return;
+    if (info->has_ret) {
+        JS_FreeValue(info->ctx, info->ret_val);
+    }
+    info->ret_val = JS_DupValue(info->ctx, v->val);
+    info->has_ret = 1;
+}
+
+void vael_qjs_call_set_error(void *info_ptr, const uint8_t *msg, size_t msg_len) {
+    VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
+    if (!info) return;
+    size_t copy = msg_len < sizeof(info->err_msg) - 1 ? msg_len : sizeof(info->err_msg) - 1;
+    if (copy > 0 && msg) {
+        memcpy(info->err_msg, msg, copy);
+    }
+    info->err_msg[copy] = '\0';
+    info->has_err = 1;
+}
+
+static void *box_js_val(JSContext *ctx, JSValue v) {
+    VaelQjsVal *box = (VaelQjsVal *)malloc(sizeof(VaelQjsVal));
+    if (!box) {
+        JS_FreeValue(ctx, v);
+        return NULL;
+    }
+    box->ctx = ctx;
+    box->val = v;
+    return box;
+}
+
+void vael_qjs_val_free(void *val_ptr) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box) return;
+    JS_FreeValue(box->ctx, box->val);
+    free(box);
+}
+
+void *vael_qjs_val_undefined(void *ctx_ptr) {
+    return ctx_ptr ? box_js_val((JSContext *)ctx_ptr, JS_UNDEFINED) : NULL;
+}
+
+void *vael_qjs_val_null(void *ctx_ptr) {
+    return ctx_ptr ? box_js_val((JSContext *)ctx_ptr, JS_NULL) : NULL;
+}
+
+void *vael_qjs_val_bool(void *ctx_ptr, uint32_t b) {
+    return ctx_ptr ? box_js_val((JSContext *)ctx_ptr, JS_NewBool((JSContext *)ctx_ptr, b != 0)) : NULL;
+}
+
+void *vael_qjs_val_f64(void *ctx_ptr, double n) {
+    return ctx_ptr ? box_js_val((JSContext *)ctx_ptr, JS_NewFloat64((JSContext *)ctx_ptr, n)) : NULL;
+}
+
+void *vael_qjs_val_str(void *ctx_ptr, const uint8_t *s, size_t len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return NULL;
+    return box_js_val(ctx, JS_NewStringLen(ctx, (const char *)(s ? s : (const uint8_t *)""), len));
+}
+
+void *vael_qjs_val_object(void *ctx_ptr) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    return ctx ? box_js_val(ctx, JS_NewObject(ctx)) : NULL;
+}
+
+void *vael_qjs_val_array(void *ctx_ptr) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    return ctx ? box_js_val(ctx, JS_NewArray(ctx)) : NULL;
+}
+
+void *vael_qjs_val_uint8_array(void *ctx_ptr, const uint8_t *data, size_t len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return NULL;
+    JSValue arr = JS_NewUint8ArrayCopy(ctx, data ? data : (const uint8_t *)"", len);
+    if (JS_IsException(arr)) return NULL;
+    return box_js_val(ctx, arr);
+}
+
+void *vael_qjs_global_object(void *ctx_ptr) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    return ctx ? box_js_val(ctx, JS_GetGlobalObject(ctx)) : NULL;
+}
+
+void *vael_qjs_eval_value(void *ctx_ptr,
+                          const uint8_t *code, size_t code_len,
+                          const uint8_t *filename, size_t filename_len,
+                          uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return NULL;
+    char *code_c = dup_cstr(code, code_len);
+    char *file_c = dup_cstr(filename && filename_len > 0 ? filename : (const uint8_t *)"<eval>",
+                            filename && filename_len > 0 ? filename_len : 6);
+    if (!code_c || !file_c) {
+        free(code_c);
+        free(file_c);
+        write_err_cstr("out of memory", err_buf, err_cap, err_len);
+        return NULL;
+    }
+    JSValue v = JS_Eval(ctx, code_c, code_len, file_c, JS_EVAL_TYPE_GLOBAL);
+    free(code_c);
+    free(file_c);
+    if (JS_IsException(v)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return NULL;
+    }
+    if (drain_jobs(JS_GetRuntime(ctx), err_buf, err_cap, err_len) != VAEL_QJS_OK) {
+        JS_FreeValue(ctx, v);
+        return NULL;
+    }
+    return box_js_val(ctx, v);
+}
+
+uint32_t vael_qjs_val_kind(void *val_ptr) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box) return VAEL_QJS_KIND_UNDEFINED;
+    return value_kind(box->ctx, box->val);
+}
+
+int32_t vael_qjs_val_as_bool(void *val_ptr, uint32_t *out) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box || !out) return VAEL_QJS_ERR_INVALID;
+    int b = JS_ToBool(box->ctx, box->val);
+    if (b < 0) return VAEL_QJS_ERR_EXCEPTION;
+    *out = b ? 1u : 0u;
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_val_as_f64(void *val_ptr, double *out) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box || !out) return VAEL_QJS_ERR_INVALID;
+    if (JS_ToFloat64(box->ctx, out, box->val) < 0) {
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_val_as_str(void *val_ptr,
+                            uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box) return VAEL_QJS_ERR_INVALID;
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(box->ctx, &slen, box->val);
+    if (!s) return VAEL_QJS_ERR_EXCEPTION;
+    int rc = write_bytes(s, slen, out_buf, out_cap, out_len);
+    JS_FreeCString(box->ctx, s);
+    return rc;
+}
+
+int32_t vael_qjs_val_as_bytes(void *val_ptr,
+                              uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box) return VAEL_QJS_ERR_INVALID;
+    size_t byte_offset = 0, byte_len = 0, bytes_per_elem = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(box->ctx, box->val, &byte_offset, &byte_len, &bytes_per_elem);
+    if (!JS_IsException(ab)) {
+        size_t ab_size = 0;
+        uint8_t *ptr = JS_GetArrayBuffer(box->ctx, &ab_size, ab);
+        JS_FreeValue(box->ctx, ab);
+        if (!ptr) return VAEL_QJS_ERR_INVALID;
+        return write_bytes((const char *)(ptr + byte_offset), byte_len, out_buf, out_cap, out_len);
+    }
+    JS_FreeValue(box->ctx, JS_GetException(box->ctx));
+    size_t ab_size = 0;
+    uint8_t *ptr = JS_GetArrayBuffer(box->ctx, &ab_size, box->val);
+    if (!ptr) return VAEL_QJS_ERR_INVALID;
+    return write_bytes((const char *)ptr, ab_size, out_buf, out_cap, out_len);
+}
+
+void *vael_qjs_val_get_prop(void *obj_ptr, const uint8_t *key, size_t key_len,
+                            uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelQjsVal *box = (VaelQjsVal *)obj_ptr;
+    if (!box || !key || key_len == 0) return NULL;
+    char *k = dup_cstr(key, key_len);
+    if (!k) return NULL;
+    JSValue v = JS_GetPropertyStr(box->ctx, box->val, k);
+    free(k);
+    if (JS_IsException(v)) {
+        format_pending_exception(box->ctx, err_buf, err_cap, err_len);
+        return NULL;
+    }
+    return box_js_val(box->ctx, v);
+}
+
+int32_t vael_qjs_val_set_prop(void *obj_ptr, const uint8_t *key, size_t key_len,
+                              void *val_ptr,
+                              uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelQjsVal *obj = (VaelQjsVal *)obj_ptr;
+    VaelQjsVal *val = (VaelQjsVal *)val_ptr;
+    if (!obj || !val || !key || key_len == 0) return VAEL_QJS_ERR_INVALID;
+    char *k = dup_cstr(key, key_len);
+    if (!k) return VAEL_QJS_ERR_NOMEM;
+    int r = JS_SetPropertyStr(obj->ctx, obj->val, k, JS_DupValue(obj->ctx, val->val));
+    free(k);
+    if (r < 0) {
+        format_pending_exception(obj->ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_val_array_len(void *arr_ptr, uint64_t *out_len) {
+    VaelQjsVal *arr = (VaelQjsVal *)arr_ptr;
+    if (!arr || !out_len) return VAEL_QJS_ERR_INVALID;
+    int64_t len = 0;
+    if (JS_GetLength(arr->ctx, arr->val, &len) < 0) {
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    *out_len = len > 0 ? (uint64_t)len : 0;
+    return VAEL_QJS_OK;
+}
+
+void *vael_qjs_val_get_index(void *arr_ptr, uint32_t idx,
+                             uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelQjsVal *arr = (VaelQjsVal *)arr_ptr;
+    if (!arr) return NULL;
+    JSValue v = JS_GetPropertyUint32(arr->ctx, arr->val, idx);
+    if (JS_IsException(v)) {
+        format_pending_exception(arr->ctx, err_buf, err_cap, err_len);
+        return NULL;
+    }
+    return box_js_val(arr->ctx, v);
+}
+
+int32_t vael_qjs_val_set_index(void *arr_ptr, uint32_t idx, void *val_ptr,
+                               uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelQjsVal *arr = (VaelQjsVal *)arr_ptr;
+    VaelQjsVal *val = (VaelQjsVal *)val_ptr;
+    if (!arr || !val) return VAEL_QJS_ERR_INVALID;
+    int r = JS_SetPropertyUint32(arr->ctx, arr->val, idx, JS_DupValue(arr->ctx, val->val));
+    if (r < 0) {
+        format_pending_exception(arr->ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+void *vael_qjs_val_call(void *fn_ptr, void *this_ptr,
+                        void *const *arg_ptrs, size_t argc,
+                        uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelQjsVal *fn = (VaelQjsVal *)fn_ptr;
+    if (!fn) return NULL;
+    JSValue this_val = this_ptr ? ((VaelQjsVal *)this_ptr)->val : JS_UNDEFINED;
+    JSValue *args = NULL;
+    if (argc > 0) {
+        args = (JSValue *)malloc(argc * sizeof(JSValue));
+        if (!args) {
+            write_err_cstr("out of memory", err_buf, err_cap, err_len);
+            return NULL;
+        }
+        for (size_t i = 0; i < argc; i++) {
+            args[i] = arg_ptrs[i] ? ((VaelQjsVal *)arg_ptrs[i])->val : JS_UNDEFINED;
+        }
+    }
+    JSValue res = JS_Call(fn->ctx, fn->val, this_val, (int)argc, args);
+    free(args);
+    if (JS_IsException(res)) {
+        format_pending_exception(fn->ctx, err_buf, err_cap, err_len);
+        return NULL;
+    }
+    return box_js_val(fn->ctx, res);
+}
+
+static JSValue vael_qjs_host_trampoline(JSContext *ctx, JSValueConst this_val,
+                                        int argc, JSValueConst *argv,
+                                        int magic, JSValue *func_data) {
+    (void)this_val;
+    (void)magic;
+    int64_t cb_id_i = 0;
+    int64_t fn_addr_i = 0;
+    JS_ToBigInt64(ctx, &cb_id_i, func_data[0]);
+    JS_ToBigInt64(ctx, &fn_addr_i, func_data[1]);
+    VaelQjsHostCallback cb = (VaelQjsHostCallback)(uintptr_t)(uint64_t)fn_addr_i;
+    if (!cb) return JS_UNDEFINED;
+
+    VaelQjsCallInfo info;
+    memset(&info, 0, sizeof(info));
+    info.ctx = ctx;
+    info.argc = argc;
+    info.argv = argv;
+
+    int32_t rc = cb((uint64_t)cb_id_i, &info);
+    if (rc != VAEL_QJS_OK || info.has_err) {
+        if (info.has_ret) JS_FreeValue(ctx, info.ret_val);
+        const char *msg = info.err_msg[0] ? info.err_msg : "host callback failed";
+        JSValue err = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, msg));
+        return JS_Throw(ctx, err);
+    }
+    return info.has_ret ? info.ret_val : JS_UNDEFINED;
+}
+
+int32_t vael_qjs_register_host_fn(void *ctx_ptr,
+                                  const uint8_t *name, size_t name_len,
+                                  uint64_t callback_id,
+                                  VaelQjsHostCallback cb,
+                                  uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !name || name_len == 0 || !cb) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    if (!name_c) return VAEL_QJS_ERR_NOMEM;
+
+    JSValue data[2];
+    data[0] = JS_NewBigInt64(ctx, (int64_t)callback_id);
+    data[1] = JS_NewBigInt64(ctx, (int64_t)(uintptr_t)cb);
+    JSValue fn = JS_NewCFunctionData(ctx, vael_qjs_host_trampoline, 0, 0, 2, data);
+    JS_FreeValue(ctx, data[0]);
+    JS_FreeValue(ctx, data[1]);
+    if (JS_IsException(fn)) {
+        free(name_c);
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    int r = JS_SetPropertyStr(ctx, global, name_c, fn);
+    JS_FreeValue(ctx, global);
+    free(name_c);
+    if (r < 0) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}

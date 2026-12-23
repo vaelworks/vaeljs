@@ -1,0 +1,7 @@
+/// `vaeljs.swc`: Pure-Blood ECMAScript and TypeScript lexer, erasable TypeScript
+/// type stripper, and static ESM import/export scanner.
+Package {
+    name: "vaeljs.swc"
+    caps: []
+    deps: []
+}

@@ -86,10 +86,15 @@ pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Na
             fail Error.UnsupportedFormat { path: path.clone(), ext: reason }
         }
     }
-    let _ = fmt
-    let source = std.sys.Fs.read_text(path) catch {
+    let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read module file" },
         std.Malformed { .. } => fail Error.Io { path: path.clone(), detail: "module file is not valid UTF-8" },
+    }
+    let source = match fmt {
+        .TypeScript => vaeljs.swc.strip_typescript(path, raw) catch {
+            vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
+        },
+        .JavaScript => raw,
     }
     rt.eval_module(source, path)?
 }

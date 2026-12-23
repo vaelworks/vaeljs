@@ -9,5 +9,6 @@ Package {
         Dep { name: "vaeljs.builtins" }
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
+        Dep { name: "vaeljs.swc" }
     ]
 }
