@@ -9,6 +9,7 @@ Usage:
   vjs-lite run [options] <file>
   vjs-lite eval [--module] <code>
   vjs-lite -e <code>
+  vjs-lite task <name>
   vjs-lite --version | --help
 
 Options:
@@ -45,6 +46,30 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return 0u8
     }
 
+    if first == "task" {
+        let task_name = raw_args.get(1) ?? ""
+        if task_name.is_empty() {
+            std.sys.Stdio.eprintln("vjs-lite: missing task name")
+            return 2u8
+        }
+        let .Some(mpath) = vaeljs.manifest.discover_manifest(".") else {
+            std.sys.Stdio.eprintln("vjs-lite: no vaeljs.jsonc / vael.jsonc manifest found")
+            return 1u8
+        }
+        let m = vaeljs.manifest.Manifest.from_path(mpath) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs-lite: failed to load manifest: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        let .Some(cmd) = m.get_task(task_name) else {
+            std.sys.Stdio.eprintln("vjs-lite: unknown task '$task_name'")
+            return 1u8
+        }
+        write_line(cmd)
+        return 0u8
+    }
+
     let perms = vaeljs.module_policy.Permissions.allow_all()
     let is_eval = first == "eval" || first == "-e" || first == "--eval"
     let as_module = false
@@ -70,7 +95,16 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return 2u8
     }
 
-    let rt = vaeljs.lite_core.Runtime.new(perms) catch {
+    let manifest = vaeljs.manifest.Manifest.empty()
+    let manifest_dir = "."
+    if vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
+        if (try vaeljs.manifest.Manifest.from_path(mpath)) is .Ok(parsed) {
+            manifest = parsed
+            manifest_dir = std.path.parent(mpath) catch { NotFound { .. } => "." }
+        }
+    }
+
+    let rt = vaeljs.lite_core.Runtime.with_manifest(perms, manifest, manifest_dir) catch {
         e => {
             std.sys.Stdio.eprintln("vjs-lite: failed to start QuickJS runtime: ${std.text.show(e)}")
             return 1u8

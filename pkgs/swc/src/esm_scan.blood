@@ -11,12 +11,14 @@ pub enum EsmEdgeKind {
     ExportFrom,
 }
 
-/// One static `import ... from "..."` or `export ... from "..."` edge.
+/// One static `import ... from "..."` or `export ... from "..."` edge,
+/// with optional `with { type: "..." }` attribute value.
 @derive(Eq, Show)
 pub struct EsmEdge {
     pub kind: EsmEdgeKind,
     pub specifier: str,
     pub line: u32,
+    pub attr_type: Option<str>,
 }
 
 priv fn unquote_string(raw: str) -> str {
@@ -27,6 +29,29 @@ priv fn unquote_string(raw: str) -> str {
     let b = std.bytes.Bytes.with_capacity(inner.len())
     b.push_str(inner)
     b.to_str() ?? ""
+}
+
+priv fn parse_with_attr_type(tokens: [Token], source: str, start: u64) -> Option<str> {
+    let n = tokens.len()
+    if start + 4 >= n {
+        return .None
+    }
+    if tokens[start].kind != .Ident || token_text(source, tokens[start]) != "with" {
+        return .None
+    }
+    if tokens[start + 1].kind != .LBrace {
+        return .None
+    }
+    let j = start + 2
+    while j + 2 < n && tokens[j].kind != .RBrace && tokens[j].kind != .Eof {
+        let key_ok = (tokens[j].kind == .Ident && token_text(source, tokens[j]) == "type")
+            || (tokens[j].kind == .String && unquote_string(token_text(source, tokens[j])) == "type")
+        if key_ok && tokens[j + 1].kind == .Colon && tokens[j + 2].kind == .String {
+            return .Some(unquote_string(token_text(source, tokens[j + 2])))
+        }
+        j += 1
+    }
+    .None
 }
 
 /// Scans all static runtime `import` and `export ... from` specifiers in `source`.
@@ -64,10 +89,12 @@ pub fn scan_esm_static(source: str) -> Vec<EsmEdge> fails { LexError } {
                 }
                 // Side-effect `import "mod"`
                 if i + 1 < n && tokens[i + 1].kind == .String {
+                    let at = parse_with_attr_type(tokens.view_of(), source, i + 2)
                     edges.push(EsmEdge {
                         kind: .Import,
                         specifier: unquote_string(token_text(source, tokens[i + 1])),
                         line: tok.line,
+                        attr_type: at,
                     })
                     i += 2
                     continue
@@ -77,10 +104,12 @@ pub fn scan_esm_static(source: str) -> Vec<EsmEdge> fails { LexError } {
                 while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
                     if tokens[j].kind == .Ident && token_text(source, tokens[j]) == "from"
                         && j + 1 < n && tokens[j + 1].kind == .String {
+                        let at = parse_with_attr_type(tokens.view_of(), source, j + 2)
                         edges.push(EsmEdge {
                             kind: .Import,
                             specifier: unquote_string(token_text(source, tokens[j + 1])),
                             line: tok.line,
+                            attr_type: at,
                         })
                         j += 2
                         break
@@ -103,10 +132,12 @@ pub fn scan_esm_static(source: str) -> Vec<EsmEdge> fails { LexError } {
                     else if tokens[j].kind == .RBrace { if d > 0u32 { d -= 1u32 } }
                     else if d == 0u32 && tokens[j].kind == .Ident && token_text(source, tokens[j]) == "from"
                         && j + 1 < n && tokens[j + 1].kind == .String {
+                        let at = parse_with_attr_type(tokens.view_of(), source, j + 2)
                         edges.push(EsmEdge {
                             kind: .ExportFrom,
                             specifier: unquote_string(token_text(source, tokens[j + 1])),
                             line: tok.line,
+                            attr_type: at,
                         })
                         j += 2
                         break

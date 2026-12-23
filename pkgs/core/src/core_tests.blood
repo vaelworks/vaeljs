@@ -52,3 +52,34 @@ test "core runtime loads multi-file TypeScript modules with top-level await via 
         }
     }
 }
+
+test "core runtime resolves vael.jsonc import maps and json/text/bytes import attributes" {
+    provide { std.sys.MemFs } {
+        provide { vaeljs.v8.Native } {
+            std.sys.Fs.make_dir_all("/proj/lib")?
+            std.sys.write_text("/proj/lib/util.ts", "export const tag: string = 'mapped';")?
+            std.sys.write_text("/proj/data.json", "{\"n\":7}")?
+            std.sys.write_text("/proj/note.txt", "hello")?
+            std.sys.write_text("/proj/bin.dat", "hello")?
+            std.sys.write_text(
+                "/proj/main.ts",
+                """
+                import { tag } from "@lib/util.ts";
+                import data from "./data.json" with { type: "json" };
+                import note from "./note.txt" with { type: "text" };
+                import raw from "./bin.dat" with { type: "bytes" };
+                export const out = tag + ":" + data.n + ":" + note + ":" + raw.length;
+                """,
+            )?
+
+            let manifest = vaeljs.manifest.Manifest.parse(
+                "{\"imports\": {\"@lib/\": \"./lib/\"}}",
+                false,
+            )?
+            let rt = Runtime.with_manifest(vaeljs.module_policy.Permissions.allow_all(), manifest, "/proj")?
+            defer rt.close()
+            let ns = rt.run_file("/proj/main.ts")?
+            assert(ns == "{\"out\":\"mapped:7:hello:5\"}")
+        }
+    }
+}

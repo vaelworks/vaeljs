@@ -10,11 +10,14 @@ pub enum Error {
     Permission { domain: str, target: str },
 }
 
-/// Owned QuickJS-backed VaelJS Lite runtime with `console` and `vael:*` built-ins installed.
+/// Owned QuickJS-backed VaelJS Lite runtime with `console`, `vael:*` built-ins,
+/// optional `vael.jsonc` import-map manifest, and permission enforcement.
 pub linear struct Runtime {
     priv rt: vaeljs.quickjs.Runtime,
     priv ctx: vaeljs.quickjs.Context,
     priv permissions: vaeljs.module_policy.Permissions,
+    priv manifest: vaeljs.manifest.Manifest,
+    priv manifest_dir: str,
 }
 
 /// Returns the underlying QuickJS-NG engine version string.
@@ -24,6 +27,15 @@ pub fn engine_version() -> str needs { vaeljs.quickjs.Native } {
 
 /// Creates a new QuickJS runtime with `console` and all `vael:*` built-in modules registered.
 pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime needs { vaeljs.quickjs.Native } fails { Error } {
+    Runtime.with_manifest(permissions, vaeljs.manifest.Manifest.empty(), ".")?
+}
+
+/// Creates a new QuickJS runtime with a parsed `Manifest` and its base directory for import maps.
+pub fn Runtime.with_manifest(
+    permissions: vaeljs.module_policy.Permissions,
+    manifest: vaeljs.manifest.Manifest,
+    manifest_dir: str,
+) -> Runtime needs { vaeljs.quickjs.Native } fails { Error } {
     let rt = vaeljs.quickjs.Runtime.new() catch {
         e => fail Error.Engine { detail: std.text.show(e) },
     }
@@ -48,7 +60,13 @@ pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime nee
         }
     }
     let _ = boot_res
-    Runtime { rt: move rt, ctx: move ctx, permissions: permissions.clone() }
+    Runtime {
+        rt: move rt,
+        ctx: move ctx,
+        permissions: permissions.clone(),
+        manifest: manifest.clone(),
+        manifest_dir: manifest_dir.clone(),
+    }
 }
 
 /// Registers an in-memory ES module on this runtime.
@@ -74,15 +92,63 @@ pub fn Runtime.eval_module(rt: Runtime, code: str, filename: str) -> str needs {
     }
 }
 
+priv fn render_bytes_facade(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 4 + 32)
+    out.push_str("export default new Uint8Array([")
+    for i in 0..raw.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(raw[i].to_u64())
+    }
+    out.push_str("]);\n")
+    out.to_str() ?? "export default new Uint8Array([]);\n"
+}
+
 priv fn load_and_prepare_file(
     perms: vaeljs.module_policy.Permissions,
     path: str,
+    attr_type: Option<str>,
 ) -> str needs { std.sys.Fs } fails { Error } {
     perms.check_read(path) catch {
         vaeljs.module_policy.PermissionError.Denied { domain, target } => {
             fail Error.Permission { domain, target }
         }
     }
+    if attr_type is .Some(at) {
+        let kind = vaeljs.module_policy.parse_type_value(at) catch {
+            vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+        }
+        let raw_bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read asset file" },
+        }
+        match kind {
+            .Json => {
+                vaeljs.module_policy.allow_json_body(path, .None) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+                let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+                vaeljs.module_policy.validate_json(text) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+                return vaeljs.module_policy.render_json_facade(vaeljs.module_policy.strip_utf8_bom(text))
+            }
+            .Text => {
+                let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+                let lit = vaeljs.swc.js_string_literal(text)
+                return "export default $lit;\n"
+            }
+            .Bytes => {
+                vaeljs.module_policy.enforce_size(raw_bytes.len()) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+                return render_bytes_facade(raw_bytes.view_of())
+            }
+        }
+    }
+
     let fmt = vaeljs.module_policy.module_format(path) catch {
         vaeljs.module_policy.FormatError { reason } => {
             fail Error.UnsupportedFormat { path: path.clone(), ext: reason }
@@ -116,18 +182,36 @@ priv fn register_dep_graph(
     for edge in edges {
         let spec = edge.specifier
         if vaeljs.module_policy.is_builtin_specifier(spec) {
+            if edge.attr_type is .Some(at) {
+                let kind = vaeljs.module_policy.parse_type_value(at) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+                vaeljs.module_policy.reject_builtin_attribute(spec, kind) catch {
+                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+                }
+            }
             continue
         }
-        if !vaeljs.module_policy.is_path_specifier(spec) {
+        let dep_path = ""
+        if vaeljs.module_policy.is_path_specifier(spec) {
+            dep_path = vaeljs.module_policy.resolve_relative_path(current_path, spec)
+        } else if rt.manifest.resolve_import(spec) is .Some(mapped) {
+            if vaeljs.module_policy.is_path_specifier(mapped) {
+                dep_path = std.path.normalize(std.path.join(rt.manifest_dir, mapped))
+            } else {
+                continue
+            }
+        } else {
             continue
         }
-        let dep_path = vaeljs.module_policy.resolve_relative_path(current_path, spec)
         if visited.contains(dep_path) {
             continue
         }
         let _ = visited.insert(dep_path.clone())
-        let dep_src = load_and_prepare_file(rt.permissions, dep_path)?
-        register_dep_graph(rt, dep_path, dep_src, mut visited, depth + 1u32)?
+        let dep_src = load_and_prepare_file(rt.permissions, dep_path, edge.attr_type)?
+        if edge.attr_type.is_none() {
+            register_dep_graph(rt, dep_path, dep_src, mut visited, depth + 1u32)?
+        }
         rt.register_module(dep_path, dep_src)?
         if dep_path != spec {
             rt.register_module(spec, dep_src)?
@@ -136,12 +220,13 @@ priv fn register_dep_graph(
 }
 
 /// Reads and executes a local JavaScript or erasable TypeScript module file,
-/// recursively loading its relative ES module dependencies with permission checks.
+/// recursively loading its relative and import-mapped ES module dependencies
+/// (including `with { type: "json" | "text" | "bytes" }` assets).
 pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Native, std.sys.Fs } fails { Error } {
     let norm = std.path.normalize(path)
     let visited = Set.new<str>()
     let _ = visited.insert(norm.clone())
-    let source = load_and_prepare_file(rt.permissions, norm)?
+    let source = load_and_prepare_file(rt.permissions, norm, .None)?
     register_dep_graph(rt, norm, source, mut visited, 0u32)?
     rt.eval_module(source, norm)?
 }
