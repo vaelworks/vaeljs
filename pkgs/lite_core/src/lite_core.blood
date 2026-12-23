@@ -91,10 +91,21 @@ pub fn Runtime.eval_script(rt: Runtime, code: str, filename: str) -> str needs {
     val.text
 }
 
-/// Evaluates an ES module (supporting top-level `await` and `vael:*` imports) and returns
+/// Evaluates an ES module (supporting top-level `await`, erasable TypeScript when
+/// `filename` is `.ts`/`.mts`/`.cts`, and `vael:*`/`node:*` imports) and returns
 /// its namespace as JSON.
 pub fn Runtime.eval_module(rt: Runtime, code: str, filename: str) -> str needs { vaeljs.quickjs.Native } fails { Error } {
-    rt.ctx.eval_module(code, filename) catch {
+    let fmt = vaeljs.module_policy.module_format(filename) catch {
+        vaeljs.module_policy.FormatError { .. } => .JavaScript,
+    }
+    let source = if fmt == .TypeScript {
+        vaeljs.swc.strip_typescript(filename, code) catch {
+            vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
+        }
+    } else {
+        code.clone()
+    }
+    rt.ctx.eval_module(source, filename) catch {
         e => fail Error.Engine { detail: std.text.show(e) },
     }
 }

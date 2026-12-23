@@ -126,3 +126,33 @@ test "scan_cjs_exports, looks_like_esm_syntax, and render_cjs_facade" {
     assert(facade.contains("export const alpha = __mod.alpha;"))
     assert(facade.contains("export const beta = __mod.beta;"))
 }
+
+test "strips declare ambient blocks, class modifiers/fields/methods, and generic calls" {
+    let source = """
+declare const GLOBAL_VERSION: string;
+declare namespace Ambient { export const x: number; }
+interface Greeter { greet(name: string): string; }
+class Base<T> { value!: T; }
+class Service<T> extends Base<T> implements Greeter {
+  private readonly prefix: string = "hi";
+  optional?: number;
+  greet<U>(name: U): string { return this.prefix + ":" + String(name); }
+}
+const m = new Map<string, number>();
+const s = new Service<number>();
+export const out: string = s.greet<string>("blood") + ":" + m.size;
+"""
+    let stripped = strip_typescript("file:///work/class.ts", source)?
+    let orig_lines = source.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+    assert(strip_lines[0].trim().is_empty())
+    assert(strip_lines[1].trim().is_empty())
+    assert(!stripped.contains("implements"))
+    assert(!stripped.contains("private"))
+    assert(!stripped.contains("readonly"))
+    assert(!stripped.contains("<string, number>"))
+    assert(!stripped.contains("<string>"))
+    assert(stripped.contains("new Map"))
+    assert(stripped.contains("s.greet"))
+}

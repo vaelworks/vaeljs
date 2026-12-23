@@ -227,3 +227,30 @@ test "core runtime executes timers, perf_hooks, sqlite, exec, stream, diagnostic
         assert(ns == "{\"out\":\"hello-blood:streamed:7\"}")
     }
 }
+
+test "core runtime executes stripped TypeScript classes, ambient declare, and generic calls" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            declare const AMBIENT: string;
+            declare namespace NS { export const k: number; }
+            interface Greeter { greet(name: string): string; }
+            class Base<T> { value!: T; }
+            class Service<T> extends Base<T> implements Greeter {
+              private readonly prefix: string = "hi";
+              optional?: number;
+              greet<U>(name: U): string { return this.prefix + ":" + String(name); }
+            }
+            const m = new Map<string, number>();
+            m.set("a", 1);
+            const s = new Service<number>();
+            export const out: string = s.greet<string>("v8") + ":" + m.size;
+            """,
+            "ts_class.ts",
+        )?
+        assert(ns == "{\"out\":\"hi:v8:1\"}")
+    }
+}

@@ -316,7 +316,9 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
     // Track whether the previous token puts us in expression-start position (for `<Type>expr`).
     let expr_start = true
     let in_var_decl = false
-    let in_class_body = false
+    let in_class_header = false
+    let class_brace_depth: u32 = 0u32
+    let brace_depth: u32 = 0u32
 
     while i < n && tokens[i].kind != .Eof {
         let tok = tokens[i]
@@ -329,6 +331,37 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
 
         if k == .Ident {
             let txt = token_text(source, tok)
+
+            // Ambient `declare ...` declarations are completely erasable!
+            if txt == "declare" && expr_start && i + 1 < n && tokens[i + 1].kind == .Ident {
+                let next_txt = token_text(source, tokens[i + 1])
+                if next_txt == "const" || next_txt == "let" || next_txt == "var"
+                    || next_txt == "function" || next_txt == "class" || next_txt == "interface"
+                    || next_txt == "type" || next_txt == "enum" || next_txt == "namespace"
+                    || next_txt == "module" || next_txt == "global" || next_txt == "abstract" {
+                    let j = i + 2
+                    let found_brace = false
+                    while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+                        if tokens[j].kind == .LBrace {
+                            j = skip_balanced(tokens, j, .LBrace, .RBrace)
+                            found_brace = true
+                            break
+                        }
+                        if tokens[j].had_newline_before && j > i + 2 {
+                            let pk = tokens[j - 1].kind
+                            if pk == .RParen || pk == .Ident || pk == .String || pk == .RBracket {
+                                break
+                            }
+                        }
+                        j += 1
+                    }
+                    let stop = if !found_brace && j < n && tokens[j].kind == .Semi { j + 1 } else { j }
+                    erase_range(mut out, tok.start, tokens[stop - 1].end)
+                    i = stop
+                    expr_start = true
+                    continue
+                }
+            }
 
             // Non-erasable `enum` or `const enum`
             if txt == "enum" && expr_start {
@@ -472,20 +505,77 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 continue
             }
 
-            // `class Foo<T> implements Bar { ... }`
+            // `class Foo<T> extends Base<T> implements Bar { ... }`
             if txt == "class" {
-                in_class_body = true
+                in_class_header = true
+                let j = i + 1
+                if j < n && tokens[j].kind == .Ident { j += 1 }
+                if j < n && tokens[j].kind == .Lt {
+                    if match_angle_group(tokens, source, j) is .Some(after_g) {
+                        erase_range(mut out, tokens[j].start, tokens[after_g - 1].end)
+                        j = after_g
+                    }
+                }
                 expr_start = false
-                i += 1
+                i = j
                 continue
             }
 
             // `constructor(...)` inside a class -> check for parameter properties!
-            if txt == "constructor" && in_class_body && i + 1 < n && tokens[i + 1].kind == .LParen {
+            if txt == "constructor" && class_brace_depth > 0u32 && i + 1 < n && tokens[i + 1].kind == .LParen {
                 let after_params = strip_param_list(tokens, source, specifier, i + 1, true, mut out)?
                 i = after_params
                 expr_start = false
                 continue
+            }
+
+            // Class member modifiers (`private`, `public`, `protected`, `readonly`, `override`, `abstract`)
+            if class_brace_depth > 0u32 && brace_depth == class_brace_depth
+                && (txt == "private" || txt == "public" || txt == "protected" || txt == "readonly" || txt == "override" || txt == "abstract")
+                && i + 1 < n && (tokens[i + 1].kind == .Ident || tokens[i + 1].kind == .LBracket) {
+                erase_range(mut out, tok.start, tok.end)
+                i += 1
+                continue
+            }
+
+            // Class fields (`foo?: T = v;`, `foo!: T;`, `foo: T;`) and class methods (`m<T>(a: T): R {`)
+            if class_brace_depth > 0u32 && brace_depth == class_brace_depth
+                && txt != "static" && txt != "async" && txt != "get" && txt != "set" {
+                let j = i + 1
+                // Optional `?` or definite assignment `!` before `:` or `;` or `=`
+                if j < n && (tokens[j].kind == .Question || tokens[j].kind == .Bang)
+                    && j + 1 < n && (tokens[j + 1].kind == .Colon || tokens[j + 1].kind == .Semi || tokens[j + 1].kind == .Eq) {
+                    erase_range(mut out, tokens[j].start, tokens[j].end)
+                    j += 1
+                }
+                if j < n && tokens[j].kind == .Colon {
+                    let end_i = scan_type_expr(tokens, source, specifier, j + 1, true, false, false, false, false)?
+                    erase_range(mut out, tokens[j].start, tokens[end_i - 1].end)
+                    i = end_i
+                    expr_start = false
+                    continue
+                }
+                // Method generic params + param list + return type
+                if j < n && tokens[j].kind == .Lt {
+                    if match_angle_group(tokens, source, j) is .Some(after_g) {
+                        if after_g < n && tokens[after_g].kind == .LParen {
+                            erase_range(mut out, tokens[j].start, tokens[after_g - 1].end)
+                            j = after_g
+                        }
+                    }
+                }
+                if j < n && tokens[j].kind == .LParen {
+                    let after_p = strip_param_list(tokens, source, specifier, j, false, mut out)?
+                    if after_p < n && tokens[after_p].kind == .Colon {
+                        let ret_end = scan_type_expr(tokens, source, specifier, after_p + 1, false, false, false, true, false)?
+                        erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
+                        i = ret_end
+                    } else {
+                        i = after_p
+                    }
+                    expr_start = false
+                    continue
+                }
             }
 
             // `function name<T>(a: T): R { ... }`
@@ -523,7 +613,7 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // `implements A, B` on class header
-            if txt == "implements" && in_class_body {
+            if txt == "implements" && in_class_header {
                 let j = i + 1
                 while j < n && tokens[j].kind != .Eof && tokens[j].kind != .LBrace {
                     j += 1
@@ -606,6 +696,37 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 }
                 // Otherwise `<Type>expr` in expression position is a non-erasable angle-bracket cast!
                 fail unsupported_err(specifier)
+            }
+        }
+
+        // Generic call / `new` / `extends` type arguments: `fn<T>(x)`, `new Map<K, V>()`, `extends Base<T> {`
+        if k == .Lt && !expr_start {
+            if match_angle_group(tokens, source, i) is .Some(after_g) {
+                if after_g < n && (tokens[after_g].kind == .LParen
+                    || tokens[after_g].kind == .TemplateNoSub
+                    || tokens[after_g].kind == .TemplateHead
+                    || (in_class_header && (tokens[after_g].kind == .LBrace
+                        || (tokens[after_g].kind == .Ident && token_text(source, tokens[after_g]) == "implements")))) {
+                    erase_range(mut out, tok.start, tokens[after_g - 1].end)
+                    i = after_g
+                    continue
+                }
+            }
+        }
+
+        // Track brace depth for class body detection
+        if k == .LBrace {
+            brace_depth += 1u32
+            if in_class_header {
+                class_brace_depth = brace_depth
+                in_class_header = false
+            }
+        } else if k == .RBrace {
+            if brace_depth > 0u32 {
+                if brace_depth == class_brace_depth {
+                    class_brace_depth = 0u32
+                }
+                brace_depth -= 1u32
             }
         }
 
