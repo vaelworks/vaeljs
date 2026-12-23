@@ -258,3 +258,32 @@ test "quickjs host @c_fn callback invocation and exception throwing" {
         }
     }
 }
+
+test "quickjs import.meta.url, dynamic import(), and PromiseResolver" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        rt.register_module("dyn_mod.mjs", "export const metaUrl = import.meta.url; export const x = 7;")?
+        let ns = ctx.eval_module(
+            "const m = await import('dyn_mod.mjs'); export const out = import.meta.url + '|' + m.metaUrl + '|' + m.x;",
+            "main_meta.mjs",
+        )?
+        assert(ns == "{\"out\":\"main_meta.mjs|dyn_mod.mjs|7\"}")
+
+        let pr = ctx.new_promise_resolver()?
+        defer pr.close()
+        let p = pr.promise()?
+        defer p.close()
+        let g = ctx.global()?
+        defer g.close()
+        g.set("extPromise", p)?
+        let v = ctx.new_number(100.0)?
+        defer v.close()
+        pr.resolve(v)?
+        let resolved = ctx.eval_module("export const got = await globalThis.extPromise;", "await_ext.mjs")?
+        assert(resolved == "{\"got\":100}")
+    }
+}

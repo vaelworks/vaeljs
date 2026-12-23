@@ -93,11 +93,13 @@ pub fn version() -> str needs { Native } {
     slice_to_str(out.view_of(), out_len.to_u64(), "unknown")
 }
 
-/// Creates a new V8 isolate (initializing the V8 platform once per process).
+/// Creates a new V8 isolate (initializing the V8 platform once per process)
+/// with `import.meta.url` and dynamic `import()` hooks enabled.
 pub fn Isolate.new() -> Isolate needs { Native } fails { Error } {
     let .Some(ptr) = Native.isolate_new() else {
         fail Error.OutOfMemory { detail: "v8__Isolate__New failed" }
     }
+    Native.enable_dynamic_import(ptr)
     Isolate { ptr }
 }
 
@@ -610,5 +612,66 @@ pub fn Isolate.register_function(iso: Isolate, name: str, callback_id: u64, cb: 
     )
     if rc != V8_OK {
         fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Returns a `Value` handle to `globalThis`.
+pub fn Isolate.global(iso: Isolate) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.global_object(iso.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to get global object" }
+    }
+    Value { ptr }
+}
+
+/// Terminates currently running JavaScript execution in `iso`.
+pub fn Isolate.terminate_execution(iso: Isolate) needs { Native } {
+    Native.isolate_terminate_execution(iso.ptr)
+}
+
+/// Cancels a pending execution termination request in `iso`.
+pub fn Isolate.cancel_terminate_execution(iso: Isolate) needs { Native } {
+    Native.isolate_cancel_terminate_execution(iso.ptr)
+}
+
+/// Owned V8 Promise resolver (`v8::Promise::Resolver`) for async host ops.
+pub linear struct PromiseResolver {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Creates a new pending JS Promise and its `PromiseResolver`.
+pub fn Isolate.new_promise_resolver(iso: Isolate) -> PromiseResolver needs { Native } fails { Error } {
+    let .Some(ptr) = Native.promise_resolver_new(iso.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to create PromiseResolver" }
+    }
+    PromiseResolver { ptr }
+}
+
+/// Returns the JS `Promise` object associated with `pr` as a typed `Value`.
+pub fn PromiseResolver.promise(pr: PromiseResolver) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.promise_resolver_promise(pr.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to get Promise handle" }
+    }
+    Value { ptr }
+}
+
+/// Resolves the Promise with `val`.
+pub fn PromiseResolver.resolve(pr: PromiseResolver, val: Value) needs { Native } fails { Error } {
+    if Native.promise_resolver_resolve(pr.ptr, val.ptr) != V8_OK {
+        fail Error.Exception { message: "failed to resolve Promise" }
+    }
+}
+
+/// Rejects the Promise with `reason`.
+pub fn PromiseResolver.reject(pr: PromiseResolver, reason: Value) needs { Native } fails { Error } {
+    if Native.promise_resolver_reject(pr.ptr, reason.ptr) != V8_OK {
+        fail Error.Exception { message: "failed to reject Promise" }
+    }
+}
+
+/// Releases the `PromiseResolver`.
+pub fn PromiseResolver.close(move pr: PromiseResolver) needs { Native } {
+    let PromiseResolver { ptr } = move pr
+    if !ptr.is_null() {
+        Native.promise_resolver_free(ptr)
     }
 }

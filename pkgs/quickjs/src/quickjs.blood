@@ -733,3 +733,46 @@ pub fn Context.register_function(ctx: Context, name: str, callback_id: u64, cb: 
         fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
     }
 }
+
+/// Owned QuickJS Promise capability (`resolve`/`reject` pair) for async host ops.
+pub linear struct PromiseResolver {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Creates a new pending JS Promise and its `PromiseResolver`.
+pub fn Context.new_promise_resolver(ctx: Context) -> PromiseResolver needs { Native } fails { Error } {
+    let .Some(ptr) = Native.promise_resolver_new(ctx.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to create PromiseResolver" }
+    }
+    PromiseResolver { ptr }
+}
+
+/// Returns the JS `Promise` object associated with `pr` as a typed `Value`.
+pub fn PromiseResolver.promise(pr: PromiseResolver) -> Value needs { Native } fails { Error } {
+    let .Some(ptr) = Native.promise_resolver_promise(pr.ptr) else {
+        fail Error.OutOfMemory { detail: "failed to get Promise handle" }
+    }
+    Value { ptr }
+}
+
+/// Resolves the Promise with `val`.
+pub fn PromiseResolver.resolve(pr: PromiseResolver, val: Value) needs { Native } fails { Error } {
+    if Native.promise_resolver_resolve(pr.ptr, val.ptr) != QJS_OK {
+        fail Error.Exception { message: "failed to resolve Promise" }
+    }
+}
+
+/// Rejects the Promise with `reason`.
+pub fn PromiseResolver.reject(pr: PromiseResolver, reason: Value) needs { Native } fails { Error } {
+    if Native.promise_resolver_reject(pr.ptr, reason.ptr) != QJS_OK {
+        fail Error.Exception { message: "failed to reject Promise" }
+    }
+}
+
+/// Releases the `PromiseResolver`.
+pub fn PromiseResolver.close(move pr: PromiseResolver) needs { Native } {
+    let PromiseResolver { ptr } = move pr
+    if !ptr.is_null() {
+        Native.promise_resolver_free(ptr)
+    }
+}

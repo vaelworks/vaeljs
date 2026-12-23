@@ -179,6 +179,11 @@ static JSModuleDef *vael_module_loader(JSContext *ctx,
                 return NULL;
             }
             JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
+            JSValue meta = JS_GetImportMeta(ctx, m);
+            if (!JS_IsException(meta)) {
+                JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, module_name));
+                JS_FreeValue(ctx, meta);
+            }
             JS_FreeValue(ctx, func_val);
             return m;
         }
@@ -503,6 +508,13 @@ int32_t vael_qjs_eval_module(void *ctx_ptr,
     }
 
     JSModuleDef *mod = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
+    JSValue meta = JS_GetImportMeta(ctx, mod);
+    if (!JS_IsException(meta)) {
+        const char *u = (filename && filename_len > 0) ? (const char *)filename : "<module>";
+        size_t ulen = (filename && filename_len > 0) ? filename_len : 8;
+        JS_SetPropertyStr(ctx, meta, "url", JS_NewStringLen(ctx, u, ulen));
+        JS_FreeValue(ctx, meta);
+    }
     JSValue eval_res = JS_EvalFunction(ctx, func_val);
     if (JS_IsException(eval_res)) {
         format_pending_exception(ctx, err_buf, err_cap, err_len);
@@ -1137,4 +1149,74 @@ int32_t vael_qjs_register_host_fn(void *ctx_ptr,
         return VAEL_QJS_ERR_EXCEPTION;
     }
     return VAEL_QJS_OK;
+}
+
+typedef struct VaelQjsPromiseResolver {
+    JSContext *ctx;
+    JSValue promise;
+    JSValue resolve_fn;
+    JSValue reject_fn;
+} VaelQjsPromiseResolver;
+
+void *vael_qjs_promise_resolver_new(void *ctx_ptr) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return NULL;
+    JSValue funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+    JSValue promise = JS_NewPromiseCapability(ctx, funcs);
+    if (JS_IsException(promise)) return NULL;
+    VaelQjsPromiseResolver *pr = (VaelQjsPromiseResolver *)malloc(sizeof(VaelQjsPromiseResolver));
+    if (!pr) {
+        JS_FreeValue(ctx, promise);
+        JS_FreeValue(ctx, funcs[0]);
+        JS_FreeValue(ctx, funcs[1]);
+        return NULL;
+    }
+    pr->ctx = ctx;
+    pr->promise = promise;
+    pr->resolve_fn = funcs[0];
+    pr->reject_fn = funcs[1];
+    return pr;
+}
+
+void *vael_qjs_promise_resolver_promise(void *pr_ptr) {
+    VaelQjsPromiseResolver *pr = (VaelQjsPromiseResolver *)pr_ptr;
+    if (!pr) return NULL;
+    return box_js_val(pr->ctx, JS_DupValue(pr->ctx, pr->promise));
+}
+
+int32_t vael_qjs_promise_resolver_resolve(void *pr_ptr, void *val_ptr) {
+    VaelQjsPromiseResolver *pr = (VaelQjsPromiseResolver *)pr_ptr;
+    VaelQjsVal *v = (VaelQjsVal *)val_ptr;
+    if (!pr || !v) return VAEL_QJS_ERR_INVALID;
+    JSValue args[1] = { v->val };
+    JSValue r = JS_Call(pr->ctx, pr->resolve_fn, JS_UNDEFINED, 1, args);
+    if (JS_IsException(r)) {
+        JS_FreeValue(pr->ctx, JS_GetException(pr->ctx));
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    JS_FreeValue(pr->ctx, r);
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_promise_resolver_reject(void *pr_ptr, void *val_ptr) {
+    VaelQjsPromiseResolver *pr = (VaelQjsPromiseResolver *)pr_ptr;
+    VaelQjsVal *v = (VaelQjsVal *)val_ptr;
+    if (!pr || !v) return VAEL_QJS_ERR_INVALID;
+    JSValue args[1] = { v->val };
+    JSValue r = JS_Call(pr->ctx, pr->reject_fn, JS_UNDEFINED, 1, args);
+    if (JS_IsException(r)) {
+        JS_FreeValue(pr->ctx, JS_GetException(pr->ctx));
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    JS_FreeValue(pr->ctx, r);
+    return VAEL_QJS_OK;
+}
+
+void vael_qjs_promise_resolver_free(void *pr_ptr) {
+    VaelQjsPromiseResolver *pr = (VaelQjsPromiseResolver *)pr_ptr;
+    if (!pr) return;
+    JS_FreeValue(pr->ctx, pr->promise);
+    JS_FreeValue(pr->ctx, pr->resolve_fn);
+    JS_FreeValue(pr->ctx, pr->reject_fn);
+    free(pr);
 }

@@ -210,3 +210,30 @@ test "v8 host @c_fn callback invocation and exception throwing" {
         }
     }
 }
+
+test "v8 import.meta.url, dynamic import(), and PromiseResolver" {
+    provide { Native } {
+        let iso = Isolate.new()?
+        defer iso.close()
+
+        iso.register_module("dyn_mod.mjs", "export const metaUrl = import.meta.url; export const x = 7;")?
+        let ns = iso.eval_module(
+            "const m = await import('dyn_mod.mjs'); export const out = m.metaUrl + '|' + m.x;",
+            "main_meta.mjs",
+        )?
+        assert(ns == "{\"out\":\"dyn_mod.mjs|7\"}")
+
+        let pr = iso.new_promise_resolver()?
+        defer pr.close()
+        let p = pr.promise()?
+        defer p.close()
+        let g = iso.global()?
+        defer g.close()
+        g.set("extPromise", p)?
+        let v = iso.new_number(100.0)?
+        defer v.close()
+        pr.resolve(v)?
+        let resolved = iso.eval_module("export const got = await globalThis.extPromise;", "await_ext.mjs")?
+        assert(resolved == "{\"got\":100}")
+    }
+}

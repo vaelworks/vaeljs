@@ -138,3 +138,42 @@ pub fn parse_package_type(package_json: str) -> vaeljs.module_policy.PackageType
         _ => .Unspecified,
     }
 }
+
+/// Returns `true` if `version` satisfies `req` using upstream Blood `semver`.
+pub fn matches_version(version: str, req: str) -> bool fails { Error } {
+    let v = semver.Version.parse(version) catch {
+        e => fail Error.InvalidSpecifier { specifier: version.clone(), reason: std.text.show(e) },
+    }
+    let r = semver.VersionReq.parse(req) catch {
+        e => fail Error.InvalidSpecifier { specifier: req.clone(), reason: std.text.show(e) },
+    }
+    r.matches(v)
+}
+
+/// Selects the highest semver string from `versions` matching `req`.
+pub fn select_highest_matching(versions: [str], req: str) -> Option<str> fails { Error } {
+    let r = semver.VersionReq.parse(req) catch {
+        e => fail Error.InvalidSpecifier { specifier: req.clone(), reason: std.text.show(e) },
+    }
+    let best_ver: Option<semver.Version> = .None
+    let best_str: Option<str> = .None
+    for raw in versions {
+        let .Ok(v) = try semver.Version.parse(raw) else { continue }
+        if !r.matches(v) {
+            continue
+        }
+        match best_ver {
+            .None => {
+                best_ver = .Some(v)
+                best_str = .Some(raw.clone())
+            }
+            .Some(cur) => {
+                if v.cmp_precedence(cur) == .Greater {
+                    best_ver = .Some(v)
+                    best_str = .Some(raw.clone())
+                }
+            }
+        }
+    }
+    best_str
+}

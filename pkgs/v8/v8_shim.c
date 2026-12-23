@@ -1512,3 +1512,176 @@ int32_t vael_v8_register_host_fn(void *iso_ptr,
     v8_scope_leave(&sc);
     return rc;
 }
+
+/* --- import.meta.url, dynamic import(), PromiseResolver, and global() --- */
+
+typedef void (*V8HostInitImportMetaCb)(const void *context, const void *module, const void *meta);
+typedef const void *(*V8HostImportDynamicallyCb)(
+    const void *context,
+    const void *host_defined_options,
+    const void *resource_name,
+    const void *specifier,
+    const void *import_attributes);
+
+extern void v8__Isolate__SetHostInitializeImportMetaObjectCallback(void *isolate, V8HostInitImportMetaCb cb);
+extern void v8__Isolate__SetHostImportModuleDynamicallyCallback(void *isolate, V8HostImportDynamicallyCb cb);
+extern int v8__Module__ScriptId(const void *self);
+extern const void *v8__Promise__Resolver__New(const void *context);
+extern const void *v8__Promise__Resolver__GetPromise(const void *self);
+extern int v8__Promise__Resolver__Resolve(const void *self, const void *context, const void *value);
+extern int v8__Promise__Resolver__Reject(const void *self, const void *context, const void *value);
+extern void v8__Isolate__TerminateExecution(void *isolate);
+extern void v8__Isolate__CancelTerminateExecution(void *isolate);
+
+static void vael_v8_init_import_meta(const void *context, const void *module, const void *meta) {
+    void *isolate = v8__Isolate__GetCurrent();
+    if (!isolate || !meta) return;
+    VaelV8Isolate *vis = (VaelV8Isolate *)v8__Isolate__GetData(isolate, 0);
+    const char *url = "<module>";
+    if (vis && module) {
+        int mid = v8__Module__ScriptId(module);
+        for (size_t i = 0; i < vis->module_count; i++) {
+            if (vis->modules[i].compiled_global && v8__Module__ScriptId(vis->modules[i].compiled_global) == mid) {
+                url = vis->modules[i].name;
+                break;
+            }
+        }
+    }
+    const void *k = v8_str(isolate, "url", 3);
+    const void *v = v8_str(isolate, url, strlen(url));
+    v8__Object__Set(meta, context, k, v);
+}
+
+static const void *vael_v8_import_dynamically(
+    const void *context,
+    const void *host_defined_options,
+    const void *resource_name,
+    const void *specifier,
+    const void *import_attributes) {
+    (void)host_defined_options;
+    (void)resource_name;
+    (void)import_attributes;
+    void *isolate = v8__Isolate__GetCurrent();
+    if (!isolate) return NULL;
+    const void *resolver = v8__Promise__Resolver__New(context);
+    if (!resolver) return NULL;
+    const void *promise = v8__Promise__Resolver__GetPromise(resolver);
+
+    const void *mod = vael_v8_resolve_module(context, specifier, NULL, NULL);
+    if (!mod) {
+        v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import failed", 21));
+        return promise;
+    }
+    int inst = v8__Module__InstantiateModule(mod, context, vael_v8_resolve_module, NULL);
+    if (inst != V8_MAYBE_TRUE) {
+        v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import instantiate failed", 33));
+        return promise;
+    }
+    const void *eval_val = v8__Module__Evaluate(mod, context);
+    v8__Isolate__PerformMicrotaskCheckpoint(isolate);
+    if (!eval_val) {
+        v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import evaluate failed", 30));
+        return promise;
+    }
+    if (v8__Value__IsPromise(eval_val) && v8__Promise__State(eval_val) == V8_PROMISE_REJECTED) {
+        v8__Promise__Resolver__Reject(resolver, context, v8__Promise__Result(eval_val));
+        return promise;
+    }
+    const void *ns = v8__Module__GetModuleNamespace(mod);
+    v8__Promise__Resolver__Resolve(resolver, context, ns ? ns : v8__Undefined(isolate));
+    return promise;
+}
+
+void vael_v8_enable_dynamic_import(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis || !vis->isolate) return;
+    v8__Isolate__SetHostInitializeImportMetaObjectCallback(vis->isolate, vael_v8_init_import_meta);
+    v8__Isolate__SetHostImportModuleDynamicallyCallback(vis->isolate, vael_v8_import_dynamically);
+}
+
+void *vael_v8_global_object(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    void *res = box_v8_val(vis, v8__Context__Global(sc.ctx));
+    v8_scope_leave(&sc);
+    return res;
+}
+
+typedef struct VaelV8PromiseResolver {
+    VaelV8Isolate *vis;
+    const void *resolver_global;
+} VaelV8PromiseResolver;
+
+void *vael_v8_promise_resolver_new(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (!vis) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, vis);
+    const void *r = v8__Promise__Resolver__New(sc.ctx);
+    VaelV8PromiseResolver *pr = NULL;
+    if (r) {
+        pr = (VaelV8PromiseResolver *)malloc(sizeof(VaelV8PromiseResolver));
+        if (pr) {
+            pr->vis = vis;
+            pr->resolver_global = v8__Global__New(vis->isolate, r);
+        }
+    }
+    v8_scope_leave(&sc);
+    return pr;
+}
+
+void *vael_v8_promise_resolver_promise(void *pr_ptr) {
+    VaelV8PromiseResolver *pr = (VaelV8PromiseResolver *)pr_ptr;
+    if (!pr || !pr->resolver_global) return NULL;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, pr->vis);
+    const void *p = v8__Promise__Resolver__GetPromise(pr->resolver_global);
+    void *res = box_v8_val(pr->vis, p);
+    v8_scope_leave(&sc);
+    return res;
+}
+
+int32_t vael_v8_promise_resolver_resolve(void *pr_ptr, void *val_ptr) {
+    VaelV8PromiseResolver *pr = (VaelV8PromiseResolver *)pr_ptr;
+    VaelV8Val *v = (VaelV8Val *)val_ptr;
+    if (!pr || !v || !pr->resolver_global || !v->global) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, pr->vis);
+    int r = v8__Promise__Resolver__Resolve(pr->resolver_global, sc.ctx, v->global);
+    v8__Isolate__PerformMicrotaskCheckpoint(pr->vis->isolate);
+    v8_scope_leave(&sc);
+    return r == V8_MAYBE_TRUE ? VAEL_V8_OK : VAEL_V8_ERR_EXCEPTION;
+}
+
+int32_t vael_v8_promise_resolver_reject(void *pr_ptr, void *val_ptr) {
+    VaelV8PromiseResolver *pr = (VaelV8PromiseResolver *)pr_ptr;
+    VaelV8Val *v = (VaelV8Val *)val_ptr;
+    if (!pr || !v || !pr->resolver_global || !v->global) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, pr->vis);
+    int r = v8__Promise__Resolver__Reject(pr->resolver_global, sc.ctx, v->global);
+    v8__Isolate__PerformMicrotaskCheckpoint(pr->vis->isolate);
+    v8_scope_leave(&sc);
+    return r == V8_MAYBE_TRUE ? VAEL_V8_OK : VAEL_V8_ERR_EXCEPTION;
+}
+
+void vael_v8_promise_resolver_free(void *pr_ptr) {
+    VaelV8PromiseResolver *pr = (VaelV8PromiseResolver *)pr_ptr;
+    if (!pr) return;
+    if (pr->resolver_global) {
+        v8__Global__Reset(pr->resolver_global);
+    }
+    free(pr);
+}
+
+void vael_v8_isolate_terminate_execution(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (vis && vis->isolate) v8__Isolate__TerminateExecution(vis->isolate);
+}
+
+void vael_v8_isolate_cancel_terminate_execution(void *iso_ptr) {
+    VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
+    if (vis && vis->isolate) v8__Isolate__CancelTerminateExecution(vis->isolate);
+}

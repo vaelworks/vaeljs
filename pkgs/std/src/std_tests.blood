@@ -1,0 +1,27 @@
+/// Tests for `vaeljs.std` verifying upstream Blood (`semver`, `regex`, `csv`)
+/// and `vendor/blood` (`neotales.uuid`, `neotales.dotenv`) integration.
+namespace vaeljs.std
+
+test "vaeljs.std uuid, semver, regex, dotenv, and csv" {
+    provide { std.sys.Host } {
+        let u4 = uuid_v4()?
+        assert(uuid_validate(u4))
+        assert(u4.len() == 36)
+
+        let u7 = uuid_v7()?
+        assert(uuid_validate(u7))
+        assert(!uuid_validate("not-a-uuid"))
+
+        assert(semver_valid("1.2.3-alpha.1"))
+        assert(!semver_valid("not.a.ver"))
+
+        assert(regex_is_match("^[a-z]+-[0-9]+$", "vael-42")?)
+        assert(!regex_is_match("^[a-z]+-[0-9]+$", "VAEL")?)
+
+        let env = dotenv_parse("PORT=8080\nHOST=\"localhost\"\n# comment\n")
+        assert(env.lookup("PORT") == .Some("8080"))
+        assert(env.lookup("HOST") == .Some("localhost"))
+
+        assert(csv_count_rows("a,b\n1,2\n3,4\n")? == 3)
+    }
+}

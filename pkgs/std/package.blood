@@ -1,0 +1,17 @@
+/// `vaeljs.std`: VaelJS standard library facade backed by upstream Blood packages
+/// (`semver`, `regex`, `csv`, `toml`, `yaml`) and `vendor/blood` (`neotales.uuid`,
+/// `neotales.dotenv`, `neotales.crypto`).
+Package {
+    name: "vaeljs.std"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "neotales.uuid", caps: [.Clock, .Random] }
+        Dep { name: "neotales.dotenv" }
+        Dep { name: "neotales.crypto" }
+    ]
+}

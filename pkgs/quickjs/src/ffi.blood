@@ -231,4 +231,10 @@ pub extern service Native {
         mut err_buf: [u8],
         mut err_len: std.ffi.CSize,
     ) -> i32 = "vael_qjs_register_host_fn"
+
+    priv fn promise_resolver_new(ctx: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_promise_resolver_new"
+    priv fn promise_resolver_promise(pr: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_promise_resolver_promise"
+    priv fn promise_resolver_resolve(pr: std.ffi.MutPtr<u8>, val: std.ffi.MutPtr<u8>) -> i32 = "vael_qjs_promise_resolver_resolve"
+    priv fn promise_resolver_reject(pr: std.ffi.MutPtr<u8>, val: std.ffi.MutPtr<u8>) -> i32 = "vael_qjs_promise_resolver_reject"
+    priv fn promise_resolver_free(pr: std.ffi.MutPtr<u8>) = "vael_qjs_promise_resolver_free"
 }

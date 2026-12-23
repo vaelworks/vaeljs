@@ -1,0 +1,63 @@
+/// `vaeljs.std`: Unified facade over upstream Blood packages (`semver`, `regex`,
+/// `csv`, `toml`, `yaml`) and `vendor/blood` (`neotales.uuid`, `neotales.dotenv`,
+/// `neotales.crypto`).
+namespace vaeljs.std
+
+/// Error raised by `vaeljs.std` operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str,
+}
+
+/// Generates a random RFC 9562 UUID v4 string via `neotales.uuid`.
+pub fn uuid_v4() -> str needs { std.sys.Random } fails { Error } {
+    let u = neotales.uuid.Uuid.v4() catch {
+        e => fail Error { message: e.describe() },
+    }
+    u.to_string()
+}
+
+/// Generates a time-ordered RFC 9562 UUID v7 string via `neotales.uuid`.
+pub fn uuid_v7() -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let u = neotales.uuid.Uuid.v7() catch {
+        e => fail Error { message: e.describe() },
+    }
+    u.to_string()
+}
+
+/// Returns `true` if `s` is a valid RFC 9562 UUID string.
+pub fn uuid_validate(s: str) -> bool {
+    (try neotales.uuid.Uuid.parse(s)).is_ok()
+}
+
+/// Validates a semantic version string via upstream Blood `semver`.
+pub fn semver_valid(s: str) -> bool {
+    (try semver.Version.parse(s)).is_ok()
+}
+
+/// Returns `true` if `text` matches regular expression `pattern` via upstream Blood `regex`.
+pub fn regex_is_match(pattern: str, text: str) -> bool fails { Error } {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+    regex.is_match(m, text)
+}
+
+/// Parses a `.env` document into key/value pairs via `neotales.dotenv`.
+pub fn dotenv_parse(source: str) -> Map<str, str> {
+    let doc = neotales.dotenv.parse(source)
+    let out = Map.new<str, str>()
+    for entry in doc.assignments() {
+        out.insert(entry.key.clone(), entry.value.clone())
+    }
+    out
+}
+
+/// Counts CSV rows using upstream Blood `csv`.
+pub fn csv_count_rows(data: str) -> u64 fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_str(data)
+    csv.count_rows(b.view_of(), csv.Options.rfc4180()) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}
