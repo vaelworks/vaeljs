@@ -1,0 +1,10 @@
+/// `vaeljs.sqlite`: Pure-Blood SQLite 3 database package over `neotales.db.sqlite`
+/// (backed by upstream Blood `bsqlite`).
+Package {
+    name: "vaeljs.sqlite"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "neotales.db" }
+        Dep { name: "neotales.db.sqlite", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

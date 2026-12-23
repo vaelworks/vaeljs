@@ -1,0 +1,80 @@
+/// `vaeljs.sqlite`: VaelJS SQLite database wrapper over `neotales.db.sqlite` (`bsqlite`).
+namespace vaeljs.sqlite
+
+/// Maximum SQL statement size accepted by `Database` (4 MiB DoS cap).
+pub const MAX_SQL_BYTES: u64 = 4 * 1024 * 1024
+
+/// Error raised by `vaeljs.sqlite.Database`.
+@derive(Eq, Show)
+pub enum Error {
+    SqlTooLarge { bytes: u64 },
+    Db { message: str },
+}
+
+/// Owned linear SQLite database connection. Release with `Database.close`.
+pub linear struct Database {
+    priv conn: neotales.db.sqlite.SqliteConnection,
+}
+
+/// Opens an in-memory SQLite database.
+pub fn Database.open_memory() -> Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let conn = neotales.db.sqlite.SqliteConnection.open_memory() catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+    Database { conn: move conn }
+}
+
+/// Opens a file-backed SQLite database at `path`.
+pub fn Database.open_file(path: str) -> Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let conn = neotales.db.sqlite.SqliteConnection.open_file(path) catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+    Database { conn: move conn }
+}
+
+/// Executes a SQL statement (DDL/DML) and returns the number of affected rows.
+pub fn Database.exec(mut db: Database, sql: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if sql.len() > MAX_SQL_BYTES {
+        fail Error.SqlTooLarge { bytes: sql.len() }
+    }
+    db.conn.execute(sql) catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+}
+
+/// Executes a SQL query and returns all matching `neotales.db.Row`s.
+pub fn Database.query(mut db: Database, sql: str) -> Vec<neotales.db.Row> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if sql.len() > MAX_SQL_BYTES {
+        fail Error.SqlTooLarge { bytes: sql.len() }
+    }
+    db.conn.query(sql) catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+}
+
+/// Begins a transaction.
+pub fn Database.begin(mut db: Database) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    db.conn.begin() catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+}
+
+/// Commits the current transaction.
+pub fn Database.commit(mut db: Database) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    db.conn.commit() catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+}
+
+/// Rolls back the current transaction.
+pub fn Database.rollback(mut db: Database) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    db.conn.rollback() catch {
+        e => fail Error.Db { message: e.describe() },
+    }
+}
+
+/// Closes the SQLite database connection.
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    let Database { conn } = move db
+    conn.close()
+}
