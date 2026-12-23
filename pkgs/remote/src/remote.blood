@@ -7,13 +7,21 @@ pub const MAX_REMOTE_MODULE_BYTES: u64 = 16 * 1024 * 1024
 /// Maximum HTTP redirects followed for a remote module fetch.
 pub const MAX_REDIRECTS: u32 = 10u32
 
-/// Error raised when a remote module URL is unsafe or malformed.
+/// Error raised when a remote module URL is unsafe, malformed, or fails to fetch.
 @derive(Eq, Show)
 pub enum Error {
     InsecureScheme { url: str },
     CredentialsForbidden { url: str },
     SsrfBlocked { host: str, reason: str },
     InvalidUrl { url: str, reason: str },
+    Http { detail: str },
+}
+
+/// Response returned by `fetch_https`.
+@derive(Eq, Show)
+pub struct FetchResponse {
+    pub status: u16,
+    pub body: str,
 }
 
 priv fn is_private_ipv4(host: str) -> bool {
@@ -96,4 +104,39 @@ pub fn validate_remote_url(url: str) -> str fails { Error } {
         fail Error.SsrfBlocked { host, reason: "private, loopback, or metadata IPv4 host blocked" }
     }
     host
+}
+
+/// Fetches a validated public `https://` URL using Blood's `http.Client`, enforcing
+/// SSRF checks before any network I/O and capping responses at `MAX_REMOTE_MODULE_BYTES`.
+pub fn fetch_https(url: str, method: str, body: str) -> FetchResponse needs { http.Client } fails { Error } {
+    let _ = validate_remote_url(url)?
+    let m = vaeljs.module_policy.to_ascii_lower(method)
+    let req = if m == "post" {
+        http.ClientRequest.post(url)
+    } else if m == "put" {
+        http.ClientRequest.put(url)
+    } else if m == "delete" {
+        http.ClientRequest.delete(url)
+    } else if m == "head" {
+        http.ClientRequest.head(url)
+    } else if m == "patch" {
+        http.ClientRequest.patch(url)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    let req2 = if body.is_empty() {
+        req.with_max_response_bytes(MAX_REMOTE_MODULE_BYTES)
+    } else {
+        req.with_text_body(body).with_max_response_bytes(MAX_REMOTE_MODULE_BYTES)
+    }
+    let resp = http.Client.execute(req2) catch {
+        e => fail Error.Http { detail: std.text.show(e) },
+    }
+    let text = resp.text() catch {
+        e => fail Error.Http { detail: std.text.show(e) },
+    }
+    FetchResponse {
+        status: resp.status,
+        body: text,
+    }
 }

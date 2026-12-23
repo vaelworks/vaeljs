@@ -70,3 +70,26 @@ export class Database {
 }
 export default { Database };
 """
+
+pub const MOD_TOML_JS: str = """
+export function parse(source) { return JSON.parse(globalThis.__vael_op(19, String(source))); }
+export default { parse };
+"""
+
+pub const MOD_YAML_JS: str = """
+export function parse(source) { return JSON.parse(globalThis.__vael_op(20, String(source))); }
+export default { parse };
+"""
+
+pub const MOD_CSV_JS: str = """
+export function parse(source) { return JSON.parse(globalThis.__vael_op(21, String(source))); }
+export default { parse };
+"""
+
+pub const MOD_HTTP_JS: str = """
+export const fetch = globalThis.fetch;
+export const Headers = globalThis.Headers;
+export const Request = globalThis.Request;
+export const Response = globalThis.Response;
+export default { fetch, Headers, Request, Response };
+"""

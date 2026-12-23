@@ -254,3 +254,46 @@ test "core runtime executes stripped TypeScript classes, ambient declare, and ge
         assert(ns == "{\"out\":\"hi:v8:1\"}")
     }
 }
+
+test "core runtime executes vael:toml, vael:yaml, vael:csv, Headers/Response, and fetch SSRF guard" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { parse as parseToml } from "vael:toml";
+            import { parse as parseYaml } from "vael:yaml";
+            import { parse as parseCsv } from "vael:csv";
+            import { Headers, Response, fetch } from "vael:http";
+            import { strictEqual } from "node:assert";
+
+            const t = parseToml("name = 'vael'\\nport = 8080\\n");
+            strictEqual(t.name, "vael");
+            strictEqual(t.port, 8080);
+
+            const y = parseYaml("env: prod\\nretries: 3\\n");
+            strictEqual(y.env, "prod");
+            strictEqual(y.retries, 3);
+
+            const rows = parseCsv("k,v\\na,1\\nb,2\\n");
+            strictEqual(rows.length, 3);
+            strictEqual(rows[2][0], "b");
+
+            const h = new Headers({ "X-Test": "ok" });
+            strictEqual(h.get("x-test"), "ok");
+            const r = Response.json({ ok: true }, { status: 201 });
+            strictEqual(r.status, 201);
+            strictEqual((await r.json()).ok, true);
+
+            let blocked = false;
+            try { await fetch("https://127.0.0.1/secret"); } catch { blocked = true; }
+            strictEqual(blocked, true);
+
+            export const out = t.name + ":" + y.env + ":" + rows.length + ":" + blocked;
+            """,
+            "data_http.mjs",
+        )?
+        assert(ns == "{\"out\":\"vael:prod:3:true\"}")
+    }
+}

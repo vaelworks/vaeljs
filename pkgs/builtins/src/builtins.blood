@@ -128,6 +128,10 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:os", source: MOD_OS_JS })
     mods.push(BuiltinModule { specifier: "vael:exec", source: MOD_EXEC_JS })
     mods.push(BuiltinModule { specifier: "vael:sqlite", source: MOD_SQLITE_JS })
+    mods.push(BuiltinModule { specifier: "vael:toml", source: MOD_TOML_JS })
+    mods.push(BuiltinModule { specifier: "vael:yaml", source: MOD_YAML_JS })
+    mods.push(BuiltinModule { specifier: "vael:csv", source: MOD_CSV_JS })
+    mods.push(BuiltinModule { specifier: "vael:http", source: MOD_HTTP_JS })
     mods
 }
 
@@ -156,6 +160,10 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:os" => .Some(MOD_OS_JS),
         "vael:exec" => .Some(MOD_EXEC_JS),
         "vael:sqlite" => .Some(MOD_SQLITE_JS),
+        "vael:toml" => .Some(MOD_TOML_JS),
+        "vael:yaml" => .Some(MOD_YAML_JS),
+        "vael:csv" => .Some(MOD_CSV_JS),
+        "vael:http" => .Some(MOD_HTTP_JS),
         _ => .None,
     }
 }

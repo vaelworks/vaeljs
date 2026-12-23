@@ -172,6 +172,55 @@ pub fn vael_core_host_op_cb(_cb_id: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
                     let r = info.new_number(affected.to_f64())?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 19 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let src = a1.as_str()?
+                    let json = vaeljs.std.toml_to_json(src) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 20 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let src = a1.as_str()?
+                    let json = vaeljs.std.yaml_to_json(src) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 21 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let src = a1.as_str()?
+                    let json = vaeljs.std.csv_to_json(src) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 22 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let a3 = info.arg(3u32)?
+                    defer a3.close()
+                    let url = a1.as_str()?
+                    let method = a2.as_str()?
+                    let body = a3.as_str()?
+                    let resp = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                        vaeljs.remote.fetch_https(url, method, body) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    }
+                    let json = "{\"status\":${resp.status},\"body\":${vaeljs.swc.js_string_literal(resp.body)}}"
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

@@ -194,5 +194,65 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   if (typeof globalThis.clearInterval !== "function") {
     globalThis.clearInterval = (id) => { _cancelledTimers.add(id); };
   }
+
+  if (typeof globalThis.Headers !== "function") {
+    class Headers {
+      constructor(init) {
+        this._map = new Map();
+        if (init && typeof init === "object") {
+          const entries = init instanceof Headers ? init.entries() : Object.entries(init);
+          for (const [k, v] of entries) this.set(k, v);
+        }
+      }
+      set(k, v) { this._map.set(String(k).toLowerCase(), String(v)); }
+      get(k) { const v = this._map.get(String(k).toLowerCase()); return v === undefined ? null : v; }
+      has(k) { return this._map.has(String(k).toLowerCase()); }
+      delete(k) { this._map.delete(String(k).toLowerCase()); }
+      entries() { return this._map.entries(); }
+      [Symbol.iterator]() { return this._map.entries(); }
+    }
+    globalThis.Headers = Headers;
+  }
+
+  if (typeof globalThis.Request !== "function") {
+    class Request {
+      constructor(input, init = {}) {
+        this.url = typeof input === "string" ? input : String(input.url || input);
+        this.method = String(init.method || (typeof input === "object" && input.method) || "GET").toUpperCase();
+        this.headers = new globalThis.Headers(init.headers || (typeof input === "object" ? input.headers : undefined));
+        this.body = init.body !== undefined ? String(init.body) : "";
+      }
+    }
+    globalThis.Request = Request;
+  }
+
+  if (typeof globalThis.Response !== "function") {
+    class Response {
+      constructor(body = "", init = {}) {
+        this._body = body === null || body === undefined ? "" : String(body);
+        this.status = init.status !== undefined ? Number(init.status) : 200;
+        this.ok = this.status >= 200 && this.status < 300;
+        this.headers = new globalThis.Headers(init.headers);
+      }
+      async text() { return this._body; }
+      async json() { return JSON.parse(this._body); }
+      async arrayBuffer() { return new globalThis.TextEncoder().encode(this._body).buffer; }
+      static json(data, init = {}) {
+        const headers = new globalThis.Headers(init.headers);
+        if (!headers.has("content-type")) headers.set("content-type", "application/json");
+        return new Response(JSON.stringify(data), { ...init, headers });
+      }
+    }
+    globalThis.Response = Response;
+  }
+
+  if (typeof globalThis.fetch !== "function") {
+    globalThis.fetch = async (input, init = {}) => {
+      const req = input instanceof globalThis.Request ? input : new globalThis.Request(input, init);
+      const raw = globalThis.__vael_op(22, req.url, req.method, req.body);
+      const parsed = JSON.parse(raw);
+      return new globalThis.Response(parsed.body, { status: parsed.status });
+    };
+  }
 })();
 """

@@ -24,3 +24,21 @@ test "validate_remote_url accepts public HTTPS and blocks HTTP, credentials, and
         assert(!ok)
     }
 }
+
+test "fetch_https executes over http.Client.Stub and blocks SSRF before network" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/pkg/hello.js", 200u16, "export const x = 42;")
+        let resp = fetch_https("https://esm.sh/pkg/hello.js", "GET", "")?
+        assert(resp.status == 200u16)
+        assert(resp.body == "export const x = 42;")
+
+        let ssrf_ok = try {
+            let _ = fetch_https("https://127.0.0.1/secret", "GET", "")?
+            true
+        } catch {
+            Error.SsrfBlocked { .. } => false,
+            _ => ?,
+        }
+        assert(!ssrf_ok)
+    }
+}

@@ -2,8 +2,9 @@
 /// IP blocking, credential redaction, and size/redirect caps ported from `vaeljs-remote`.
 Package {
     name: "vaeljs.remote"
-    caps: []
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaeljs.module_policy" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

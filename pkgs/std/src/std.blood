@@ -62,6 +62,166 @@ pub fn csv_count_rows(data: str) -> u64 fails { Error } {
     }
 }
 
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_DIGITS.byte((b >> 4u8).to_u64()))
+            out.push_byte(HEX_DIGITS.byte((b & 0x0fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Parses a TOML document via upstream Blood `toml` and returns RFC 8259 JSON.
+pub fn toml_to_json(source: str) -> str fails { Error } {
+    let v = toml.parse(source) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+    toml.encode_json(v, false)
+}
+
+/// Parses an RFC 4180 CSV document via upstream Blood `csv` and returns a JSON
+/// array of string arrays (`[["h1","h2"],["v1","v2"]]`).
+pub fn csv_to_json(source: str) -> str fails { Error } {
+    let raw = std.bytes.Bytes.with_capacity(source.len())
+    raw.push_str(source)
+    let data = raw.view_of()
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let out = std.bytes.Bytes.with_capacity(source.len() + 32)
+    out.push_byte('[')
+    let first_row = true
+    loop {
+        let maybe_row = cur.next_record(data, csv.Options.rfc4180(), mut rec) catch {
+            e => fail Error { message: std.text.show(e) },
+        }
+        if maybe_row.is_none() {
+            break
+        }
+        if !first_row { out.push_byte(',') }
+        first_row = false
+        out.push_byte('[')
+        for i in 0..rec.len() {
+            if i > 0 { out.push_byte(',') }
+            let fb = std.bytes.Bytes.with_capacity(rec.field(i).len())
+            fb.push_bytes(rec.field(i))
+            push_json_str(mut out, fb.to_str() ?? "")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32, mut out: std.bytes.Bytes) fails { Error } {
+    if depth > 128u32 {
+        fail Error { message: "YAML nesting depth exceeds 128" }
+    }
+    let kind = doc.kind(id)
+    match kind {
+        .Doc => {
+            if doc.first_child(id) is .Some(child) {
+                yaml_node_to_json(doc, child, depth + 1u32, mut out)?
+            } else {
+                out.push_str("null")
+            }
+        }
+        .Alias => {
+            if doc.resolve(id) is .Some(target) {
+                yaml_node_to_json(doc, target, depth + 1u32, mut out)?
+            } else {
+                out.push_str("null")
+            }
+        }
+        .Seq => {
+            out.push_byte('[')
+            let cur = doc.first_child(id)
+            let first = true
+            while cur is .Some(cid) {
+                if !first { out.push_byte(',') }
+                first = false
+                yaml_node_to_json(doc, cid, depth + 1u32, mut out)?
+                cur = doc.next_child(id, cid)
+            }
+            out.push_byte(']')
+        }
+        .Map => {
+            out.push_byte('{')
+            let cur = doc.first_child(id)
+            let first = true
+            while cur is .Some(kid) {
+                if !first { out.push_byte(',') }
+                first = false
+                let kstr = doc.as_str(kid) ?? ""
+                push_json_str(mut out, kstr)
+                out.push_byte(':')
+                if doc.next_child(id, kid) is .Some(vid) {
+                    yaml_node_to_json(doc, vid, depth + 1u32, mut out)?
+                    cur = doc.next_child(id, vid)
+                } else {
+                    out.push_str("null")
+                    cur = .None
+                }
+            }
+            out.push_byte('}')
+        }
+        .Scalar => {
+            let s = doc.as_str(id) ?? ""
+            if doc.scalar_style(id) == .Plain {
+                if s.is_empty() || s == "null" || s == "Null" || s == "NULL" || s == "~" {
+                    out.push_str("null")
+                    return
+                }
+                if s == "true" || s == "True" || s == "TRUE" {
+                    out.push_str("true")
+                    return
+                }
+                if s == "false" || s == "False" || s == "FALSE" {
+                    out.push_str("false")
+                    return
+                }
+                let iv_opt: Option<i64> = try std.num.parse_i64(s)
+                if iv_opt is .Some(iv) {
+                    out.push_str("$iv")
+                    return
+                }
+                let fv_opt: Option<f64> = try std.num.parse_f64(s)
+                if fv_opt is .Some(fv) {
+                    if fv == fv && s != "inf" && s != ".inf" && s != "-.inf" && s != ".nan" {
+                        out.push_str(s)
+                        return
+                    }
+                }
+            }
+            push_json_str(mut out, s)
+        }
+    }
+}
+
+/// Parses a YAML 1.2.2 document via upstream Blood `yaml` and returns RFC 8259 JSON.
+pub fn yaml_to_json(source: str) -> str fails { Error } {
+    let doc = yaml.parse(source) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+    let out = std.bytes.Bytes.with_capacity(source.len() + 32)
+    if doc.root_id() is .Some(root) {
+        yaml_node_to_json(doc, root, 0u32, mut out)?
+    } else {
+        out.push_str("null")
+    }
+    out.to_str() ?? "null"
+}
+
 priv const HEX_DIGITS: str = "0123456789abcdef"
 
 /// Computes the lowercase hex SHA-256 digest of `text` via `std.crypto.sha256`.
