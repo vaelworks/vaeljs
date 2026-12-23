@@ -1,0 +1,10 @@
+/// `vaeljs.lsp`: Language Server Protocol JSON-RPC 2.0 `Content-Length` framing
+/// and TypeScript/ESM diagnostics powered by `vaeljs.swc` and `vaeljs.dts`.
+Package {
+    name: "vaeljs.lsp"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "vaeljs.swc" }
+        Dep { name: "vaeljs.dts", caps: [.Fs] }
+    ]
+}

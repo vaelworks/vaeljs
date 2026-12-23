@@ -1,0 +1,24 @@
+/// Parity tests for `vaeljs.lsp`.
+namespace vaeljs.lsp
+
+test "LSP Content-Length encode/decode round-trip and size cap" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+    let frame = encode_frame(body)
+    assert(decode_frame(frame)? == body)
+
+    let too_big = try {
+        let _ = decode_frame("Content-Length: 999999999\r\n\r\n{}")?
+        false
+    } catch {
+        FrameError.TooLarge { .. } => true,
+        _ => ?,
+    }
+    assert(too_big)
+}
+
+test "diagnose_document reports syntax and non-erasable TS diagnostics" {
+    assert(diagnose_document("file:///ok.ts", "const x: number = 1;\n").is_empty())
+    let bad = diagnose_document("file:///bad.ts", "enum Color { Red }\n")
+    assert(bad.len() == 1)
+    assert(bad[0].message.contains("Unsupported syntax"))
+}

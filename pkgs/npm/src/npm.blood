@@ -1,0 +1,140 @@
+/// `vaeljs.npm`: `npm:` specifier parsing, package-name/subpath security validation,
+/// and `package.json` `"type"` extraction.
+namespace vaeljs.npm
+
+/// Parsed `npm:` specifier (`npm:[<@scope>/]<name>[@<req>][/<subpath>]`).
+@derive(Eq, Show)
+pub struct NpmSpecifier {
+    pub name: str,
+    pub version_req: Option<str>,
+    pub subpath: Option<str>,
+}
+
+/// Error raised while parsing or validating an `npm:` specifier.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidSpecifier { specifier: str, reason: str },
+}
+
+priv fn is_valid_npm_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.starts_with(".") || seg.starts_with("_") {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses and validates an `npm:` specifier, rejecting uppercase names, traversal,
+/// control characters, empty segments, and malformed scopes.
+pub fn parse_npm_specifier(specifier: str) -> NpmSpecifier fails { Error } {
+    if !specifier.starts_with("npm:") {
+        fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "must start with `npm:`" }
+    }
+    for i in 0..specifier.len() {
+        let b = specifier.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "contains invalid characters" }
+        }
+    }
+    let body_b = std.bytes.Bytes.with_capacity(specifier.len() - 4)
+    body_b.push_str(specifier[4..specifier.len()])
+    let body = body_b.to_str() ?? ""
+    if body.is_empty() {
+        fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "empty package name" }
+    }
+
+    // Split package+version from optional `/subpath`.
+    let head = body.clone()
+    let subpath: Option<str> = .None
+    if body.starts_with("@") {
+        let s1 = body.find("/") catch {
+            NotFound { .. } => fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "scoped package missing `/<name>`" },
+        }
+        let s2 = body.find_from("/", s1 + 1) catch { NotFound { .. } => body.len() }
+        if s2 < body.len() {
+            let hb = std.bytes.Bytes.with_capacity(s2)
+            hb.push_str(body[0..s2])
+            head = hb.to_str() ?? ""
+            let sb = std.bytes.Bytes.with_capacity(body.len() - s2 - 1)
+            sb.push_str(body[(s2 + 1)..body.len()])
+            subpath = .Some(sb.to_str() ?? "")
+        }
+    } else {
+        let s1 = body.find("/") catch { NotFound { .. } => body.len() }
+        if s1 < body.len() {
+            let hb = std.bytes.Bytes.with_capacity(s1)
+            hb.push_str(body[0..s1])
+            head = hb.to_str() ?? ""
+            let sb = std.bytes.Bytes.with_capacity(body.len() - s1 - 1)
+            sb.push_str(body[(s1 + 1)..body.len()])
+            subpath = .Some(sb.to_str() ?? "")
+        }
+    }
+
+    // Split optional `@version` from `head` (skipping leading `@` on scoped packages).
+    let at_search_start: u64 = if head.starts_with("@") { 1 } else { 0 }
+    let at_idx = head.find_from("@", at_search_start) catch { NotFound { .. } => head.len() }
+    let name = head.clone()
+    let version_req: Option<str> = .None
+    if at_idx < head.len() {
+        let nb = std.bytes.Bytes.with_capacity(at_idx)
+        nb.push_str(head[0..at_idx])
+        name = nb.to_str() ?? ""
+        let vb = std.bytes.Bytes.with_capacity(head.len() - at_idx - 1)
+        vb.push_str(head[(at_idx + 1)..head.len()])
+        let v = vb.to_str() ?? ""
+        if v.is_empty() {
+            fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "empty version requirement after `@`" }
+        }
+        version_req = .Some(v)
+    }
+
+    // Validate package name segments.
+    if name.starts_with("@") {
+        let slash = name.find("/") catch {
+            NotFound { .. } => fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "invalid scoped package name" },
+        }
+        let sc_b = std.bytes.Bytes.with_capacity(slash - 1)
+        sc_b.push_str(name[1..slash])
+        let pkg_b = std.bytes.Bytes.with_capacity(name.len() - slash - 1)
+        pkg_b.push_str(name[(slash + 1)..name.len()])
+        if !is_valid_npm_segment(sc_b.to_str() ?? "") || !is_valid_npm_segment(pkg_b.to_str() ?? "") {
+            fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "invalid scoped package name `$name`" }
+        }
+    } else if !is_valid_npm_segment(name) {
+        fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "invalid package name `$name`" }
+    }
+
+    // Validate subpath against traversal.
+    if subpath is .Some(sp) {
+        if sp.is_empty() || sp.starts_with("/") || sp.ends_with("/") {
+            fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "invalid empty or slash-bounded subpath" }
+        }
+        for seg in sp.split("/") {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                fail Error.InvalidSpecifier { specifier: specifier.clone(), reason: "subpath must not contain traversal segments" }
+            }
+        }
+    }
+
+    NpmSpecifier { name, version_req, subpath }
+}
+
+/// Extracts `PackageType` from a `package.json` document.
+pub fn parse_package_type(package_json: str) -> vaeljs.module_policy.PackageType {
+    let b = std.bytes.Bytes.with_capacity(package_json.len())
+    b.push_str(package_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let t = cur.opt_str("type") catch { std.json.Bad { .. } => return .Unspecified }
+    match t {
+        .Some("module") => .Module,
+        .Some("commonjs") => .CommonJs,
+        _ => .Unspecified,
+    }
+}

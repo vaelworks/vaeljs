@@ -1,0 +1,77 @@
+/// Language Server Protocol framing and diagnostics (`vaeljs-lsp` parity).
+namespace vaeljs.lsp
+
+/// Maximum single LSP message body size (16 MiB DoS cap).
+pub const MAX_LSP_CONTENT_LENGTH: u64 = 16 * 1024 * 1024
+
+/// One LSP diagnostic entry.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub uri: str,
+    pub message: str,
+    pub severity: u32,
+}
+
+/// Error raised while decoding an LSP JSON-RPC frame.
+@derive(Eq, Show)
+pub enum FrameError {
+    Incomplete,
+    InvalidHeader { detail: str },
+    TooLarge { length: u64 },
+}
+
+/// Encodes a JSON-RPC payload with standard LSP `Content-Length` framing.
+pub fn encode_frame(json_body: str) -> str {
+    let n = json_body.len()
+    "Content-Length: $n\r\n\r\n$json_body"
+}
+
+/// Decodes one LSP `Content-Length` framed message from `buffer`.
+pub fn decode_frame(buffer: str) -> str fails { FrameError } {
+    let sep = buffer.find("\r\n\r\n") catch {
+        NotFound { .. } => fail FrameError.Incomplete,
+    }
+    let header_b = std.bytes.Bytes.with_capacity(sep)
+    header_b.push_str(buffer[0..sep])
+    let header = header_b.to_str() ?? ""
+
+    let content_len: Option<u64> = .None
+    for line in header.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Content-Length:") || trimmed.starts_with("content-length:") {
+            let val_b = std.bytes.Bytes.with_capacity(trimmed.len() - 15)
+            val_b.push_str(trimmed[15..trimmed.len()])
+            let val = (val_b.to_str() ?? "").trim()
+            let parsed = std.num.parse_u64(val) catch {
+                _ => fail FrameError.InvalidHeader { detail: "invalid Content-Length value" },
+            }
+            content_len = .Some(parsed)
+        }
+    }
+    let .Some(body_len) = content_len else {
+        fail FrameError.InvalidHeader { detail: "missing Content-Length header" }
+    }
+    if body_len > MAX_LSP_CONTENT_LENGTH {
+        fail FrameError.TooLarge { length: body_len }
+    }
+    let body_start = sep + 4
+    if buffer.len() < body_start + body_len {
+        fail FrameError.Incomplete
+    }
+    let out_b = std.bytes.Bytes.with_capacity(body_len)
+    out_b.push_str(buffer[body_start..(body_start + body_len)])
+    out_b.to_str() ?? ""
+}
+
+/// Validates a TypeScript/JavaScript document using `vaeljs.swc.strip_typescript`
+/// and returns any syntax or non-erasable TypeScript diagnostics.
+pub fn diagnose_document(uri: str, source: str) -> Vec<Diagnostic> {
+    let diags = Vec.new<Diagnostic>()
+    let _ = vaeljs.swc.strip_typescript(uri, source) catch {
+        vaeljs.swc.StripError { message } => {
+            diags.push(Diagnostic { uri: uri.clone(), message, severity: 1u32 })
+            ""
+        }
+    }
+    diags
+}

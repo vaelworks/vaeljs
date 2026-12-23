@@ -1,0 +1,26 @@
+/// Parity tests for `vaeljs.remote`.
+namespace vaeljs.remote
+
+test "validate_remote_url accepts public HTTPS and blocks HTTP, credentials, and SSRF hosts" {
+    assert(validate_remote_url("https://esm.sh/zod@3.23.0")? == "esm.sh")
+
+    let http_ok = try { let _ = validate_remote_url("http://esm.sh/zod")?; true } catch { Error.InsecureScheme { .. } => false, _ => ? }
+    assert(!http_ok)
+
+    let cred_ok = try { let _ = validate_remote_url("https://user:pass@esm.sh/zod")?; true } catch { Error.CredentialsForbidden { .. } => false, _ => ? }
+    assert(!cred_ok)
+
+    let ssrf_urls: Vec<str> = [
+        "https://localhost/a.js",
+        "https://127.0.0.1/a.js",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/a.js",
+        "https://192.168.1.1/a.js",
+        "https://[::1]/a.js",
+        "https://[::ffff:127.0.0.1]/a.js",
+    ]
+    for u in ssrf_urls {
+        let ok = try { let _ = validate_remote_url(u)?; true } catch { Error.SsrfBlocked { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}

@@ -1,0 +1,9 @@
+/// `vaeljs.remote`: HTTPS-only remote module URL validation, SSRF private/loopback
+/// IP blocking, credential redaction, and size/redirect caps ported from `vaeljs-remote`.
+Package {
+    name: "vaeljs.remote"
+    caps: []
+    deps: [
+        Dep { name: "vaeljs.module_policy" }
+    ]
+}

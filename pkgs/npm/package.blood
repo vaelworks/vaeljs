@@ -1,0 +1,9 @@
+/// `vaeljs.npm`: npm specifier parsing, package-name/subpath security validation,
+/// and `package.json` boundary classification ported from `vaeljs-npm`.
+Package {
+    name: "vaeljs.npm"
+    caps: []
+    deps: [
+        Dep { name: "vaeljs.module_policy" }
+    ]
+}

@@ -1,0 +1,99 @@
+/// Remote module URL security validation and SSRF protection (`vaeljs-remote` parity).
+namespace vaeljs.remote
+
+/// Maximum remote module body size (16 MiB).
+pub const MAX_REMOTE_MODULE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum HTTP redirects followed for a remote module fetch.
+pub const MAX_REDIRECTS: u32 = 10u32
+
+/// Error raised when a remote module URL is unsafe or malformed.
+@derive(Eq, Show)
+pub enum Error {
+    InsecureScheme { url: str },
+    CredentialsForbidden { url: str },
+    SsrfBlocked { host: str, reason: str },
+    InvalidUrl { url: str, reason: str },
+}
+
+priv fn is_private_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let c = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let d = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    if a > 255 || b > 255 || c > 255 || d > 255 {
+        return false
+    }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+/// Validates a remote module URL:
+/// - Must use `https://`
+/// - Must not contain userinfo (`user:pass@`) or control chars
+/// - Must not target loopback, private IPv4/IPv6, link-local metadata (`169.254.169.254`),
+///   or IPv4-mapped IPv6 (`[::ffff:127.0.0.1]`)
+pub fn validate_remote_url(url: str) -> str fails { Error } {
+    if url.is_empty() {
+        fail Error.InvalidUrl { url: url.clone(), reason: "URL cannot be empty" }
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            fail Error.InvalidUrl { url: url.clone(), reason: "URL must not contain whitespace or control characters" }
+        }
+    }
+    if !url.starts_with("https://") {
+        fail Error.InsecureScheme { url: url.clone() }
+    }
+    let rest_b = std.bytes.Bytes.with_capacity(url.len() - 8)
+    rest_b.push_str(url[8..url.len()])
+    let rest = rest_b.to_str() ?? ""
+    let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let auth_b = std.bytes.Bytes.with_capacity(slash)
+    auth_b.push_str(rest[0..slash])
+    let authority = auth_b.to_str() ?? ""
+    if authority.is_empty() {
+        fail Error.InvalidUrl { url: url.clone(), reason: "missing host" }
+    }
+    if authority.contains("@") {
+        fail Error.CredentialsForbidden { url: url.clone() }
+    }
+
+    // Extract host (handling bracketed IPv6 `[::1]:443`).
+    let host = ""
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch {
+            NotFound { .. } => fail Error.InvalidUrl { url: url.clone(), reason: "unclosed IPv6 literal" },
+        }
+        let hb = std.bytes.Bytes.with_capacity(close - 1)
+        hb.push_str(authority[1..close])
+        host = vaeljs.module_policy.to_ascii_lower(hb.to_str() ?? "")
+    } else {
+        let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
+        let hb = std.bytes.Bytes.with_capacity(colon)
+        hb.push_str(authority[0..colon])
+        host = vaeljs.module_policy.to_ascii_lower(hb.to_str() ?? "")
+    }
+
+    if host.is_empty() {
+        fail Error.InvalidUrl { url: url.clone(), reason: "empty host" }
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "::"
+        || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:")
+        || host.starts_with("::ffff:") {
+        fail Error.SsrfBlocked { host, reason: "loopback, link-local, or private IPv6 host blocked" }
+    }
+    if is_private_ipv4(host) {
+        fail Error.SsrfBlocked { host, reason: "private, loopback, or metadata IPv4 host blocked" }
+    }
+    host
+}

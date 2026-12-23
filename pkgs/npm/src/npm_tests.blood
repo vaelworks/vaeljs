@@ -1,0 +1,26 @@
+/// Parity tests for `vaeljs.npm`.
+namespace vaeljs.npm
+
+test "parse_npm_specifier handles bare, scoped, versioned, and subpath forms" {
+    let a = parse_npm_specifier("npm:zod@^3.23.0")?
+    assert(a.name == "zod")
+    assert(a.version_req == .Some("^3.23.0"))
+    assert(a.subpath == .None)
+
+    let b = parse_npm_specifier("npm:@types/node@22/fs/promises")?
+    assert(b.name == "@types/node")
+    assert(b.version_req == .Some("22"))
+    assert(b.subpath == .Some("fs/promises"))
+
+    let upper = try { let _ = parse_npm_specifier("npm:BadCase")?; true } catch { Error.InvalidSpecifier { .. } => false }
+    assert(!upper)
+
+    let trav = try { let _ = parse_npm_specifier("npm:pkg/../etc/passwd")?; true } catch { Error.InvalidSpecifier { .. } => false }
+    assert(!trav)
+}
+
+test "parse_package_type classifies module, commonjs, and unspecified" {
+    assert(parse_package_type("{\"name\":\"a\",\"type\":\"module\"}") == .Module)
+    assert(parse_package_type("{\"name\":\"a\",\"type\":\"commonjs\"}") == .CommonJs)
+    assert(parse_package_type("{\"name\":\"a\"}") == .Unspecified)
+}
