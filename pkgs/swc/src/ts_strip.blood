@@ -558,6 +558,35 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             continue
         }
 
+        // Non-generic typed arrow function `(a: T, b?: U): R => ...`
+        if k == .LParen && expr_start {
+            let after_p = skip_balanced(tokens, i, .LParen, .RParen)
+            let is_arrow = after_p < n && tokens[after_p].kind == .Arrow
+            let has_ret_type = false
+            let ret_end: u64 = after_p
+            if !is_arrow && after_p < n && tokens[after_p].kind == .Colon {
+                let maybe_end = scan_type_expr(tokens, source, specifier, after_p + 1, false, false, false, false, true) catch {
+                    StripError { .. } => after_p,
+                }
+                if maybe_end < n && tokens[maybe_end].kind == .Arrow {
+                    is_arrow = true
+                    has_ret_type = true
+                    ret_end = maybe_end
+                }
+            }
+            if is_arrow {
+                let _ = strip_param_list(tokens, source, specifier, i, false, mut out)?
+                if has_ret_type {
+                    erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
+                    i = ret_end
+                } else {
+                    i = after_p
+                }
+                expr_start = false
+                continue
+            }
+        }
+
         // Generic arrow `<T,>(x: T): T => ...` vs non-erasable angle-bracket cast `<number>1`
         if k == .Lt && expr_start {
             if match_angle_group(tokens, source, i) is .Some(after_g) {

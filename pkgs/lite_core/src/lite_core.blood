@@ -74,9 +74,11 @@ pub fn Runtime.eval_module(rt: Runtime, code: str, filename: str) -> str needs {
     }
 }
 
-/// Reads and executes a local JavaScript or JSON module file with permission checks.
-pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Native, std.sys.Fs } fails { Error } {
-    rt.permissions.check_read(path) catch {
+priv fn load_and_prepare_file(
+    perms: vaeljs.module_policy.Permissions,
+    path: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    perms.check_read(path) catch {
         vaeljs.module_policy.PermissionError.Denied { domain, target } => {
             fail Error.Permission { domain, target }
         }
@@ -90,13 +92,58 @@ pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Na
         std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read module file" },
         std.Malformed { .. } => fail Error.Io { path: path.clone(), detail: "module file is not valid UTF-8" },
     }
-    let source = match fmt {
+    match fmt {
         .TypeScript => vaeljs.swc.strip_typescript(path, raw) catch {
             vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
         },
         .JavaScript => raw,
     }
-    rt.eval_module(source, path)?
+}
+
+priv fn register_dep_graph(
+    rt: Runtime,
+    current_path: str,
+    current_source: str,
+    mut visited: Set<str>,
+    depth: u32,
+) needs { vaeljs.quickjs.Native, std.sys.Fs } fails { Error } {
+    if depth > 64u32 {
+        return
+    }
+    let edges = vaeljs.swc.scan_esm_static(current_source) catch {
+        vaeljs.swc.LexError { message, .. } => fail Error.Engine { detail: message },
+    }
+    for edge in edges {
+        let spec = edge.specifier
+        if vaeljs.module_policy.is_builtin_specifier(spec) {
+            continue
+        }
+        if !vaeljs.module_policy.is_path_specifier(spec) {
+            continue
+        }
+        let dep_path = vaeljs.module_policy.resolve_relative_path(current_path, spec)
+        if visited.contains(dep_path) {
+            continue
+        }
+        let _ = visited.insert(dep_path.clone())
+        let dep_src = load_and_prepare_file(rt.permissions, dep_path)?
+        register_dep_graph(rt, dep_path, dep_src, mut visited, depth + 1u32)?
+        rt.register_module(dep_path, dep_src)?
+        if dep_path != spec {
+            rt.register_module(spec, dep_src)?
+        }
+    }
+}
+
+/// Reads and executes a local JavaScript or erasable TypeScript module file,
+/// recursively loading its relative ES module dependencies with permission checks.
+pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Native, std.sys.Fs } fails { Error } {
+    let norm = std.path.normalize(path)
+    let visited = Set.new<str>()
+    let _ = visited.insert(norm.clone())
+    let source = load_and_prepare_file(rt.permissions, norm)?
+    register_dep_graph(rt, norm, source, mut visited, 0u32)?
+    rt.eval_module(source, norm)?
 }
 
 /// Releases the QuickJS context and runtime in the required teardown order.

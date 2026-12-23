@@ -93,3 +93,36 @@ const s = "import x from './string.js'";
     assert(edges[1].specifier == "./side.js" && edges[1].kind == .Import)
     assert(edges[2].specifier == "./b.js" && edges[2].kind == .ExportFrom)
 }
+
+test "scan_cjs_exports, looks_like_esm_syntax, and render_cjs_facade" {
+    assert(looks_like_esm_syntax("import x from './a.js';"))
+    assert(looks_like_esm_syntax("export const y = 1;"))
+    assert(!looks_like_esm_syntax("// import x from './a.js'\nconst m = require('./a.js');"))
+    assert(!looks_like_esm_syntax("const p = import('./dynamic.js');"))
+
+    let cjs = """
+    exports.alpha = 1;
+    module.exports.beta = 2;
+    exports["gamma"] = 3;
+    Object.defineProperty(exports, "delta", { value: 4 });
+    """
+    let scan = scan_cjs_exports(cjs)
+    assert(scan.exports.contains("alpha"))
+    assert(scan.exports.contains("beta"))
+    assert(scan.exports.contains("gamma"))
+    assert(scan.exports.contains("delta"))
+
+    let obj_cjs = "module.exports = { foo, bar: 1, get baz() { return 2; } };"
+    let obj_scan = scan_cjs_exports(obj_cjs)
+    assert(obj_scan.exports.contains("foo"))
+    assert(obj_scan.exports.contains("bar"))
+    assert(obj_scan.exports.contains("baz"))
+
+    let reexp = scan_cjs_exports("module.exports = require('./impl.cjs');")
+    assert(reexp.reexports.len() == 1 && reexp.reexports[0] == "./impl.cjs")
+
+    let facade = render_cjs_facade("npm:pkg/index.cjs", ["alpha", "beta"])
+    assert(facade.contains("export default __mod;"))
+    assert(facade.contains("export const alpha = __mod.alpha;"))
+    assert(facade.contains("export const beta = __mod.beta;"))
+}

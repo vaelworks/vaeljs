@@ -22,3 +22,33 @@ test "core runtime runs scripts, console, vael:* builtins, and top-level await" 
         assert(ns == "{\"out\":\"a/b\"}")
     }
 }
+
+test "core runtime loads multi-file TypeScript modules with top-level await via MemFs" {
+    provide { std.sys.MemFs } {
+        provide { vaeljs.v8.Native } {
+            std.sys.Fs.make_dir_all("/app")?
+            std.sys.write_text(
+                "/app/math.ts",
+                """
+                export type Num = number;
+                export const add = (a: Num, b: Num): Num => a + b;
+                export const asyncVal: Num = await Promise.resolve(40);
+                """,
+            )?
+            std.sys.write_text(
+                "/app/main.ts",
+                """
+                import type { Num } from "./math.ts";
+                import { add, asyncVal } from "./math.ts";
+                const extra: Num = 2 as Num;
+                export const answer: Num = add(asyncVal, extra);
+                """,
+            )?
+
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.run_file("/app/main.ts")?
+            assert(ns == "{\"answer\":42}")
+        }
+    }
+}

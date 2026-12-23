@@ -1,0 +1,249 @@
+/// CommonJS static named-export scanner, ESM-syntax detector, and facade renderer
+/// ported with parity from `vaeljs-module-policy/src/cjs_exports.rs`.
+namespace vaeljs.swc
+
+/// Maximum source bytes scanned for static CommonJS named exports (4 MiB).
+pub const MAX_CJS_EXPORT_SOURCE_BYTES: u64 = 4 * 1024 * 1024
+
+/// Result of statically scanning a CommonJS module for named exports.
+@derive(Eq, Show)
+pub struct CjsExportScan {
+    pub exports: Vec<str>,
+    pub reexports: Vec<str>,
+}
+
+priv fn is_valid_js_export_ident(name: str) -> bool {
+    if name.is_empty() || name == "default" || name == "__esModule" {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first == '$') {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_unique_export(mut list: Vec<str>, name: str) {
+    if is_valid_js_export_ident(name) && !list.contains(name) {
+        list.push(name.clone())
+    }
+}
+
+priv fn unquote_cjs_str(raw: str) -> str {
+    if raw.len() < 2 {
+        return ""
+    }
+    let inner = raw[1..(raw.len() - 1)]
+    let b = std.bytes.Bytes.with_capacity(inner.len())
+    b.push_str(inner)
+    b.to_str() ?? ""
+}
+
+/// Returns `true` if `source` contains top-level ECMAScript module syntax
+/// (`import ... from`, `import "..."`, `export ...`), ignoring comments and strings.
+pub fn looks_like_esm_syntax(source: str) -> bool {
+    let tokens = lex(source) catch {
+        LexError { .. } => return false,
+    }
+    let n = tokens.len()
+    let i: u64 = 0
+    let brace_depth: u32 = 0u32
+
+    while i < n && tokens[i].kind != .Eof {
+        let tok = tokens[i]
+        if tok.kind == .LBrace {
+            brace_depth += 1u32
+        } else if tok.kind == .RBrace {
+            if brace_depth > 0u32 { brace_depth -= 1u32 }
+        } else if brace_depth == 0u32 && tok.kind == .Ident {
+            let txt = token_text(source, tok)
+            if txt == "import" {
+                if i + 1 < n && tokens[i + 1].kind != .LParen && tokens[i + 1].kind != .Dot {
+                    return true
+                }
+            } else if txt == "export" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Statically scans CommonJS `source` for named exports:
+/// - `exports.foo = ...` / `module.exports.foo = ...`
+/// - `exports["foo"] = ...` / `module.exports["foo"] = ...`
+/// - `module.exports = { a, b: ..., "c": ... }`
+/// - `Object.defineProperty(exports, "foo", ...)` / `Object.defineProperty(module.exports, "foo", ...)`
+/// - `module.exports = require("./other")` (recorded in `reexports`)
+pub fn scan_cjs_exports(source: str) -> CjsExportScan {
+    let exports = Vec.new<str>()
+    let reexports = Vec.new<str>()
+    if source.len() > MAX_CJS_EXPORT_SOURCE_BYTES {
+        return CjsExportScan { exports, reexports }
+    }
+    let tokens = lex(source) catch {
+        LexError { .. } => return CjsExportScan { exports, reexports },
+    }
+    let n = tokens.len()
+    let i: u64 = 0
+
+    while i < n && tokens[i].kind != .Eof {
+        let tok = tokens[i]
+        if tok.kind == .Ident {
+            let txt = token_text(source, tok)
+
+            // `module.exports ...`
+            if txt == "module" && i + 2 < n && tokens[i + 1].kind == .Dot
+                && tokens[i + 2].kind == .Ident && token_text(source, tokens[i + 2]) == "exports" {
+                let after = i + 3
+                // `module.exports.foo = ...`
+                if after + 2 < n && tokens[after].kind == .Dot && tokens[after + 1].kind == .Ident && tokens[after + 2].kind == .Eq {
+                    push_unique_export(mut exports, token_text(source, tokens[after + 1]))
+                    i = after + 3
+                    continue
+                }
+                // `module.exports["foo"] = ...`
+                if after + 3 < n && tokens[after].kind == .LBracket && tokens[after + 1].kind == .String
+                    && tokens[after + 2].kind == .RBracket && tokens[after + 3].kind == .Eq {
+                    push_unique_export(mut exports, unquote_cjs_str(token_text(source, tokens[after + 1])))
+                    i = after + 4
+                    continue
+                }
+                // `module.exports = { ... }` or `module.exports = require("...")`
+                if after + 1 < n && tokens[after].kind == .Eq {
+                    let rhs = after + 1
+                    if tokens[rhs].kind == .LBrace {
+                        let j = rhs + 1
+                        let depth: u32 = 1u32
+                        let at_key = true
+                        while j < n && tokens[j].kind != .Eof && depth > 0u32 {
+                            let k = tokens[j].kind
+                            if k == .LBrace || k == .LParen || k == .LBracket {
+                                depth += 1u32
+                                at_key = false
+                            } else if k == .RBrace || k == .RParen || k == .RBracket {
+                                depth -= 1u32
+                            } else if depth == 1u32 {
+                                if k == .Comma {
+                                    at_key = true
+                                } else if at_key && k == .Ident {
+                                    let key_name = token_text(source, tokens[j])
+                                    if (key_name == "get" || key_name == "set") && j + 1 < n && tokens[j + 1].kind == .Ident {
+                                        push_unique_export(mut exports, token_text(source, tokens[j + 1]))
+                                        j += 1
+                                    } else {
+                                        push_unique_export(mut exports, key_name)
+                                    }
+                                    at_key = false
+                                } else if at_key && k == .String {
+                                    push_unique_export(mut exports, unquote_cjs_str(token_text(source, tokens[j])))
+                                    at_key = false
+                                }
+                            }
+                            j += 1
+                        }
+                        i = j
+                        continue
+                    }
+                    if tokens[rhs].kind == .Ident && token_text(source, tokens[rhs]) == "require"
+                        && rhs + 3 < n && tokens[rhs + 1].kind == .LParen
+                        && tokens[rhs + 2].kind == .String && tokens[rhs + 3].kind == .RParen {
+                        let spec = unquote_cjs_str(token_text(source, tokens[rhs + 2]))
+                        if !spec.is_empty() && !reexports.contains(spec) {
+                            reexports.push(move spec)
+                        }
+                        i = rhs + 4
+                        continue
+                    }
+                }
+            }
+
+            // `exports.foo = ...` or `exports["foo"] = ...`
+            if txt == "exports" {
+                let prev_is_dot = i > 0 && tokens[i - 1].kind == .Dot
+                if !prev_is_dot {
+                    if i + 3 < n && tokens[i + 1].kind == .Dot && tokens[i + 2].kind == .Ident && tokens[i + 3].kind == .Eq {
+                        push_unique_export(mut exports, token_text(source, tokens[i + 2]))
+                        i += 4
+                        continue
+                    }
+                    if i + 4 < n && tokens[i + 1].kind == .LBracket && tokens[i + 2].kind == .String
+                        && tokens[i + 3].kind == .RBracket && tokens[i + 4].kind == .Eq {
+                        push_unique_export(mut exports, unquote_cjs_str(token_text(source, tokens[i + 2])))
+                        i += 5
+                        continue
+                    }
+                }
+            }
+
+            // `Object.defineProperty(exports | module.exports, "foo", ...)`
+            if txt == "Object" && i + 4 < n && tokens[i + 1].kind == .Dot
+                && tokens[i + 2].kind == .Ident && token_text(source, tokens[i + 2]) == "defineProperty"
+                && tokens[i + 3].kind == .LParen {
+                let p = i + 4
+                let comma_idx: Option<u64> = .None
+                if tokens[p].kind == .Ident && token_text(source, tokens[p]) == "exports"
+                    && p + 1 < n && tokens[p + 1].kind == .Comma {
+                    comma_idx = .Some(p + 1)
+                } else if p + 3 < n && tokens[p].kind == .Ident && token_text(source, tokens[p]) == "module"
+                    && tokens[p + 1].kind == .Dot && tokens[p + 2].kind == .Ident
+                    && token_text(source, tokens[p + 2]) == "exports" && tokens[p + 3].kind == .Comma {
+                    comma_idx = .Some(p + 3)
+                }
+                if comma_idx is .Some(ci) {
+                    if ci + 1 < n && tokens[ci + 1].kind == .String {
+                        push_unique_export(mut exports, unquote_cjs_str(token_text(source, tokens[ci + 1])))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    CjsExportScan { exports, reexports }
+}
+
+/// Escapes `value` as a safe JavaScript double-quoted string literal (escaping quotes,
+/// backslashes, control characters, and U+2028/U+2029 line separators).
+pub fn js_string_literal(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4)
+    out.push_byte('"')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == 0u8 { out.push_str("\\u0000") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Renders an ESM facade module wrapping a CommonJS module evaluated via `loader_expr`.
+pub fn render_cjs_facade(specifier: str, named_exports: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("import { __loadCjs } from \"vael-npm-cjs:runtime\";\n")
+    out.push_str("const __mod = __loadCjs(")
+    out.push_str(js_string_literal(specifier))
+    out.push_str(");\nexport default __mod;\n")
+    for name in named_exports {
+        if is_valid_js_export_ident(name) {
+            out.push_str("export const ")
+            out.push_str(name)
+            out.push_str(" = __mod.")
+            out.push_str(name)
+            out.push_str(";\n")
+        }
+    }
+    out.to_str() ?? ""
+}
