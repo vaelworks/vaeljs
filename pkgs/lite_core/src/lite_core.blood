@@ -51,6 +51,10 @@ pub fn Runtime.with_manifest(
         for m in mods {
             rt.register_module(m.specifier, m.source)?
         }
+        let nmods = vaeljs.node_core.all_node_modules()
+        for nm in nmods {
+            rt.register_module(nm.specifier, nm.source)?
+        }
         true
     } catch {
         e => {

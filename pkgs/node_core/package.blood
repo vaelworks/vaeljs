@@ -1,0 +1,8 @@
+/// `vaeljs.node_core`: Engine-neutral Node.js compatibility modules (`node:path`,
+/// `node:assert`, `node:events`, `node:util`, `node:sys`, `node:querystring`,
+/// `node:buffer`, `node:url`) shared by `vaeljs.core` (V8) and `vaeljs.lite_core` (QuickJS).
+Package {
+    name: "vaeljs.node_core"
+    caps: []
+    deps: []
+}

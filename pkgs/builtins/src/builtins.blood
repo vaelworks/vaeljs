@@ -111,6 +111,15 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:path", source: MOD_PATH_JS })
     mods.push(BuiltinModule { specifier: "vael:console", source: MOD_CONSOLE_JS })
     mods.push(BuiltinModule { specifier: "vael:error", source: MOD_ERROR_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt/bytes", source: MOD_FMT_BYTES_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt/duration", source: MOD_FMT_DURATION_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt/strip-ansi-code", source: MOD_STRIP_ANSI_JS })
+    mods.push(BuiltinModule { specifier: "vael:ansi", source: MOD_ANSI_JS })
+    mods.push(BuiltinModule { specifier: "vael:slices", source: MOD_SLICES_JS })
+    mods.push(BuiltinModule { specifier: "vael:strings", source: MOD_STRINGS_JS })
+    mods.push(BuiltinModule { specifier: "vael:resilience", source: MOD_RESILIENCE_JS })
+    mods.push(BuiltinModule { specifier: "vael:concurrency", source: MOD_CONCURRENCY_JS })
+    mods.push(BuiltinModule { specifier: "vael:test", source: MOD_TEST_JS })
     mods
 }
 
@@ -122,6 +131,15 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:path" => .Some(MOD_PATH_JS),
         "vael:console" => .Some(MOD_CONSOLE_JS),
         "vael:error" => .Some(MOD_ERROR_JS),
+        "vael:fmt/bytes" => .Some(MOD_FMT_BYTES_JS),
+        "vael:fmt/duration" => .Some(MOD_FMT_DURATION_JS),
+        "vael:fmt/strip-ansi-code" => .Some(MOD_STRIP_ANSI_JS),
+        "vael:ansi" => .Some(MOD_ANSI_JS),
+        "vael:slices" => .Some(MOD_SLICES_JS),
+        "vael:strings" => .Some(MOD_STRINGS_JS),
+        "vael:resilience" => .Some(MOD_RESILIENCE_JS),
+        "vael:concurrency" => .Some(MOD_CONCURRENCY_JS),
+        "vael:test" => .Some(MOD_TEST_JS),
         _ => .None,
     }
 }

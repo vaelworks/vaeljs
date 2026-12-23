@@ -83,3 +83,35 @@ test "lite_core runtime resolves vael.jsonc import maps and json/text/bytes impo
         }
     }
 }
+
+test "lite_core runtime executes vael:* extra builtins and node:* compat modules" {
+    provide { vaeljs.quickjs.Native } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { formatBytes } from "vael:fmt/bytes";
+            import { kebabCase } from "vael:strings";
+            import { chunk } from "vael:slices";
+            import { mapConcurrent } from "vael:concurrency";
+            import { EventEmitter } from "node:events";
+            import { strictEqual } from "node:assert";
+            import { parse } from "node:querystring";
+            import { format } from "node:util";
+
+            strictEqual(formatBytes(1024), "1.00 KB");
+            strictEqual(kebabCase("helloWorld"), "hello-world");
+            strictEqual(chunk([1, 2, 3, 4], 2).length, 2);
+            const doubled = await mapConcurrent([1, 2, 3], async (x) => x * 2, 2);
+            const ee = new EventEmitter();
+            let got = "";
+            ee.on("ping", (v) => { got = v; });
+            ee.emit("ping", format("%s=%d", "n", Number(parse("n=9").n)));
+            export const result = got + ":" + doubled.join(",");
+            """,
+            "compat.mjs",
+        )?
+        assert(ns == "{\"result\":\"n=9:2,4,6\"}")
+    }
+}

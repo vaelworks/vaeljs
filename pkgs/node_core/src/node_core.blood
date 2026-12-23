@@ -1,0 +1,219 @@
+/// Engine-neutral Node.js compatibility ES modules shared by V8 and QuickJS runtimes.
+namespace vaeljs.node_core
+
+/// One `node:*` compatibility module descriptor.
+@derive(Eq, Show)
+pub struct NodeModule {
+    pub specifier: str,
+    pub source: str,
+}
+
+pub const MOD_NODE_PATH_JS: str = """
+export const sep = "/";
+export const delimiter = ":";
+export function join(...parts) {
+  const joined = parts.filter((p) => typeof p === "string" && p.length > 0).join("/");
+  return normalize(joined || ".");
+}
+export function normalize(p) {
+  if (!p) return ".";
+  const abs = p.startsWith("/");
+  const out = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!abs) out.push("..");
+    } else {
+      out.push(seg);
+    }
+  }
+  const res = (abs ? "/" : "") + out.join("/");
+  return res || (abs ? "/" : ".");
+}
+export function dirname(p) {
+  const n = normalize(p);
+  const i = n.lastIndexOf("/");
+  if (i === -1) return ".";
+  if (i === 0) return "/";
+  return n.slice(0, i);
+}
+export function basename(p, suffix) {
+  const n = normalize(p);
+  const i = n.lastIndexOf("/");
+  let b = i === -1 ? n : n.slice(i + 1);
+  if (suffix && b.endsWith(suffix)) b = b.slice(0, b.length - suffix.length);
+  return b;
+}
+export function extname(p) {
+  const b = basename(p);
+  const i = b.lastIndexOf(".");
+  return i <= 0 ? "" : b.slice(i);
+}
+export function isAbsolute(p) { return typeof p === "string" && p.startsWith("/"); }
+export const posix = { sep, delimiter, join, normalize, dirname, basename, extname, isAbsolute };
+export default { sep, delimiter, join, normalize, dirname, basename, extname, isAbsolute, posix };
+"""
+
+pub const MOD_NODE_EVENTS_JS: str = """
+export class EventEmitter {
+  constructor() { this._events = new Map(); }
+  on(event, fn) {
+    let list = this._events.get(event);
+    if (!list) { list = []; this._events.set(event, list); }
+    list.push(fn);
+    return this;
+  }
+  addListener(event, fn) { return this.on(event, fn); }
+  once(event, fn) {
+    const wrapped = (...args) => { this.off(event, wrapped); fn(...args); };
+    return this.on(event, wrapped);
+  }
+  off(event, fn) {
+    const list = this._events.get(event);
+    if (!list) return this;
+    const next = list.filter((f) => f !== fn);
+    if (next.length === 0) this._events.delete(event);
+    else this._events.set(event, next);
+    return this;
+  }
+  removeListener(event, fn) { return this.off(event, fn); }
+  removeAllListeners(event) {
+    if (event === undefined) this._events.clear();
+    else this._events.delete(event);
+    return this;
+  }
+  emit(event, ...args) {
+    const list = this._events.get(event);
+    if (!list || list.length === 0) return false;
+    for (const fn of list.slice()) fn(...args);
+    return true;
+  }
+  listenerCount(event) {
+    const list = this._events.get(event);
+    return list ? list.length : 0;
+  }
+}
+export default EventEmitter;
+"""
+
+pub const MOD_NODE_ASSERT_JS: str = """
+export class AssertionError extends Error {
+  constructor(opts = {}) {
+    super(opts.message || "AssertionError");
+    this.name = "AssertionError";
+    this.actual = opts.actual;
+    this.expected = opts.expected;
+    this.operator = opts.operator;
+  }
+}
+export function ok(value, message) {
+  if (!value) throw new AssertionError({ message: message || "The expression evaluated to a falsy value", actual: value, expected: true, operator: "==" });
+}
+export function strictEqual(actual, expected, message) {
+  if (!Object.is(actual, expected)) throw new AssertionError({ message: message || "Expected values to be strictly equal", actual, expected, operator: "strictEqual" });
+}
+export function notStrictEqual(actual, expected, message) {
+  if (Object.is(actual, expected)) throw new AssertionError({ message: message || "Expected values not to be strictly equal", actual, expected, operator: "notStrictEqual" });
+}
+export function deepStrictEqual(actual, expected, message) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new AssertionError({ message: message || "Expected values to be deeply strictly equal", actual, expected, operator: "deepStrictEqual" });
+  }
+}
+export function throws(fn, message) {
+  let threw = false;
+  try { fn(); } catch { threw = true; }
+  if (!threw) throw new AssertionError({ message: message || "Missing expected exception", operator: "throws" });
+}
+export default Object.assign(ok, { AssertionError, ok, strictEqual, notStrictEqual, deepStrictEqual, throws });
+"""
+
+pub const MOD_NODE_UTIL_JS: str = """
+export function format(fmt, ...args) {
+  if (typeof fmt !== "string") return [fmt, ...args].map(String).join(" ");
+  let i = 0;
+  let out = fmt.replace(new RegExp("%[sdj%]", "g"), (m) => {
+    if (m === "%%") return "%";
+    if (i >= args.length) return m;
+    const v = args[i++];
+    if (m === "%s") return String(v);
+    if (m === "%d") return String(Number(v));
+    if (m === "%j") { try { return JSON.stringify(v); } catch { return "[Circular]"; } }
+    return m;
+  });
+  while (i < args.length) out += " " + String(args[i++]);
+  return out;
+}
+export function inspect(value) {
+  if (typeof value === "string") return JSON.stringify(value);
+  try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+export const types = {
+  isDate: (v) => v instanceof Date,
+  isRegExp: (v) => v instanceof RegExp,
+  isPromise: (v) => v instanceof Promise,
+  isUint8Array: (v) => v instanceof Uint8Array,
+  isArrayBuffer: (v) => v instanceof ArrayBuffer,
+};
+export default { format, inspect, types };
+"""
+
+pub const MOD_NODE_QUERYSTRING_JS: str = """
+export function parse(str, sep = "&", eq = "=") {
+  const out = Object.create(null);
+  if (!str) return out;
+  for (const part of String(str).split(sep)) {
+    if (!part) continue;
+    const idx = part.indexOf(eq);
+    const k = decodeURIComponent((idx === -1 ? part : part.slice(0, idx)).replace(new RegExp("[+]", "g"), " "));
+    const v = idx === -1 ? "" : decodeURIComponent(part.slice(idx + eq.length).replace(new RegExp("[+]", "g"), " "));
+    if (Object.prototype.hasOwnProperty.call(out, k)) {
+      out[k] = Array.isArray(out[k]) ? [...out[k], v] : [out[k], v];
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+export function stringify(obj, sep = "&", eq = "=") {
+  if (!obj || typeof obj !== "object") return "";
+  const parts = [];
+  for (const [k, v] of Object.entries(obj)) {
+    const ek = encodeURIComponent(k);
+    if (Array.isArray(v)) {
+      for (const item of v) parts.push(ek + eq + encodeURIComponent(String(item)));
+    } else if (v !== undefined) {
+      parts.push(ek + eq + encodeURIComponent(String(v)));
+    }
+  }
+  return parts.join(sep);
+}
+export const encode = stringify;
+export const decode = parse;
+export default { parse, stringify, encode, decode };
+"""
+
+/// Returns all built-in `node:*` compatibility ES modules (including `node:sys` alias).
+pub fn all_node_modules() -> Vec<NodeModule> {
+    let mods = Vec.new<NodeModule>()
+    mods.push(NodeModule { specifier: "node:path", source: MOD_NODE_PATH_JS })
+    mods.push(NodeModule { specifier: "node:events", source: MOD_NODE_EVENTS_JS })
+    mods.push(NodeModule { specifier: "node:assert", source: MOD_NODE_ASSERT_JS })
+    mods.push(NodeModule { specifier: "node:util", source: MOD_NODE_UTIL_JS })
+    mods.push(NodeModule { specifier: "node:sys", source: MOD_NODE_UTIL_JS })
+    mods.push(NodeModule { specifier: "node:querystring", source: MOD_NODE_QUERYSTRING_JS })
+    mods
+}
+
+/// Looks up a `node:*` compatibility module source by canonical specifier.
+pub fn node_module_source(specifier: str) -> Option<str> {
+    match specifier {
+        "node:path" => .Some(MOD_NODE_PATH_JS),
+        "node:events" => .Some(MOD_NODE_EVENTS_JS),
+        "node:assert" => .Some(MOD_NODE_ASSERT_JS),
+        "node:util" | "node:sys" => .Some(MOD_NODE_UTIL_JS),
+        "node:querystring" => .Some(MOD_NODE_QUERYSTRING_JS),
+        _ => .None,
+    }
+}

@@ -3,9 +3,12 @@ namespace vaeljs.builtins
 
 test "builtin modules lookup and inventory" {
     let mods = all_builtin_modules()
-    assert(mods.len() == 5)
+    assert(mods.len() == 14)
     assert(builtin_module_source("vael:assert").is_some())
     assert(builtin_module_source("vael:path").is_some())
+    assert(builtin_module_source("vael:fmt/bytes").is_some())
+    assert(builtin_module_source("vael:resilience").is_some())
+    assert(builtin_module_source("vael:concurrency").is_some())
     assert(builtin_module_source("vael:unknown").is_none())
     assert(BOOTSTRAP_CONSOLE_JS.contains("__vael_write"))
 }
