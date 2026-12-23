@@ -9,15 +9,20 @@ Usage:
   vjs run [options] <file>
   vjs eval [--module] <code>
   vjs -e <code>
+  vjs test [options] <file...>
   vjs task <name>
+  vjs types
+  vjs lsp
   vjs --version | --help
 
 Options:
-  --allow-all       Grant all runtime permissions
-  --allow-read      Allow filesystem reads
-  --module, -m      Evaluate `eval` input as an ES module (enables top-level await)
-  -V, --version     Print version information
-  -h, --help        Print this help message
+  --allow-all         Grant all runtime permissions
+  --deny-all          Deny all runtime permissions
+  --allow-read[=...]  Allow filesystem reads
+  --deny-read[=...]   Deny filesystem reads
+  --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
+  -V, --version       Print version information
+  -h, --help          Print this help message
 """
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -49,6 +54,82 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     if first == "types" {
         write_line(vaeljs.dts.render_bundle(.V8))
         return 0u8
+    }
+
+    if first == "lsp" {
+        let in_buf = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
+        let raw = in_buf.to_str() ?? ""
+        if !raw.is_empty() {
+            let body = vaeljs.lsp.decode_frame(raw) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs lsp: frame error: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            if body.contains("\"initialize\"") {
+                let resp = vaeljs.lsp.encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}")
+                let rb = std.bytes.Bytes.with_capacity(resp.len())
+                rb.push_str(resp)
+                std.sys.Stdio.write_out(rb.view_of()) catch {
+                    e => std.sys.Stdio.eprintln("vjs lsp: write failed: ${std.text.show(e)}"),
+                }
+            }
+        }
+        return 0u8
+    }
+
+    if first == "test" {
+        let manifest = vaeljs.manifest.Manifest.empty()
+        let manifest_dir = "."
+        if vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
+            if (try vaeljs.manifest.Manifest.from_path(mpath)) is .Ok(parsed) {
+                manifest = parsed
+                manifest_dir = std.path.parent(mpath) ?? "."
+            }
+        }
+        let files = Vec.new<str>()
+        for idx in 1..raw_args.len() {
+            let a = raw_args.get(idx) ?? ""
+            if !a.starts_with("-") && !a.is_empty() {
+                files.push(move a)
+            }
+        }
+        if files.is_empty() {
+            std.sys.Stdio.eprintln("vjs test: specify one or more test files")
+            return 2u8
+        }
+        let failed: u64 = 0
+        for f in files {
+            let rt = vaeljs.core.Runtime.with_manifest(vaeljs.module_policy.Permissions.allow_all(), manifest, manifest_dir) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs test: runtime init failed: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            defer rt.close()
+            let _ = rt.run_file(f) catch {
+                e => {
+                    std.sys.Stdio.eprintln("FAIL $f: ${std.text.show(e)}")
+                    failed += 1
+                    continue
+                }
+            }
+            let summary = rt.eval_module("import { runTests } from 'vael:test'; export const res = await runTests();", "<test-runner>") catch {
+                e => {
+                    std.sys.Stdio.eprintln("FAIL $f: ${std.text.show(e)}")
+                    failed += 1
+                    continue
+                }
+            }
+            if summary.contains("\"failed\":0") {
+                write_line("ok $f")
+            } else {
+                std.sys.Stdio.eprintln("FAIL $f: $summary")
+                failed += 1
+            }
+        }
+        return if failed == 0 { 0u8 } else { 1u8 }
     }
 
     if first == "task" {
@@ -85,8 +166,14 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let i = start_idx
     while i < n {
         let a = raw_args.get(i) ?? ""
-        if a == "--allow-all" || a == "--allow-read" {
+        if a == "--allow-all" || a == "-A" {
+            perms = vaeljs.module_policy.Permissions.allow_all()
+        } else if a == "--deny-all" {
+            perms = vaeljs.module_policy.Permissions.deny_all()
+        } else if a == "--allow-read" {
             perms.read = .AllowAll
+        } else if a == "--deny-read" {
+            perms.read = .DenyAll
         } else if a == "--module" || a == "-m" {
             as_module = true
         } else if target.is_empty() {

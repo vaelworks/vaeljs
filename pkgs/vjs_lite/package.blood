@@ -11,5 +11,6 @@ Package {
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "vaeljs.dts", caps: [.Fs] }
+        Dep { name: "vaeljs.lsp", caps: [.Fs] }
     ]
 }
