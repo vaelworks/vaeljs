@@ -1,0 +1,105 @@
+/// QuickJS-NG-backed VaelJS Lite runtime (`vaeljs.lite_core`).
+namespace vaeljs.lite_core
+
+/// Error raised by `vaeljs.lite_core.Runtime`.
+@derive(Eq, Show)
+pub enum Error {
+    Engine { detail: str },
+    Io { path: str, detail: str },
+    UnsupportedFormat { path: str, ext: str },
+    Permission { domain: str, target: str },
+}
+
+/// Owned QuickJS-backed VaelJS Lite runtime with `console` and `vael:*` built-ins installed.
+pub linear struct Runtime {
+    priv rt: vaeljs.quickjs.Runtime,
+    priv ctx: vaeljs.quickjs.Context,
+    priv permissions: vaeljs.module_policy.Permissions,
+}
+
+/// Returns the underlying QuickJS-NG engine version string.
+pub fn engine_version() -> str needs { vaeljs.quickjs.Native } {
+    vaeljs.quickjs.version()
+}
+
+/// Creates a new QuickJS runtime with `console` and all `vael:*` built-in modules registered.
+pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime needs { vaeljs.quickjs.Native } fails { Error } {
+    let rt = vaeljs.quickjs.Runtime.new() catch {
+        e => fail Error.Engine { detail: std.text.show(e) },
+    }
+    let ctx = rt.new_context() catch {
+        e => {
+            rt.close()
+            fail Error.Engine { detail: std.text.show(e) }
+        }
+    }
+    let boot_res = try {
+        let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
+        let mods = vaeljs.builtins.all_builtin_modules()
+        for m in mods {
+            rt.register_module(m.specifier, m.source)?
+        }
+        true
+    } catch {
+        e => {
+            ctx.close()
+            rt.close()
+            fail Error.Engine { detail: std.text.show(e) }
+        }
+    }
+    let _ = boot_res
+    Runtime { rt: move rt, ctx: move ctx, permissions: permissions.clone() }
+}
+
+/// Registers an in-memory ES module on this runtime.
+pub fn Runtime.register_module(rt: Runtime, name: str, source: str) needs { vaeljs.quickjs.Native } fails { Error } {
+    rt.rt.register_module(name, source) catch {
+        e => fail Error.Engine { detail: std.text.show(e) },
+    }
+}
+
+/// Evaluates classic JavaScript source code and returns its stringified result.
+pub fn Runtime.eval_script(rt: Runtime, code: str, filename: str) -> str needs { vaeljs.quickjs.Native } fails { Error } {
+    let val = rt.ctx.eval(code, filename) catch {
+        e => fail Error.Engine { detail: std.text.show(e) },
+    }
+    val.text
+}
+
+/// Evaluates an ES module (supporting top-level `await` and `vael:*` imports) and returns
+/// its namespace as JSON.
+pub fn Runtime.eval_module(rt: Runtime, code: str, filename: str) -> str needs { vaeljs.quickjs.Native } fails { Error } {
+    rt.ctx.eval_module(code, filename) catch {
+        e => fail Error.Engine { detail: std.text.show(e) },
+    }
+}
+
+/// Reads and executes a local JavaScript or JSON module file with permission checks.
+pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Native, std.sys.Fs } fails { Error } {
+    rt.permissions.check_read(path) catch {
+        vaeljs.module_policy.PermissionError.Denied { domain, target } => {
+            fail Error.Permission { domain, target }
+        }
+    }
+    let fmt = vaeljs.module_policy.module_format(path)
+    match fmt {
+        .Unsupported { ext } => fail Error.UnsupportedFormat { path: path.clone(), ext: ext.clone() },
+        _ => {}
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read module file" },
+        std.Malformed { .. } => fail Error.Io { path: path.clone(), detail: "module file is not valid UTF-8" },
+    }
+    let source = match fmt {
+        .Json => vaeljs.module_policy.render_json_facade(raw),
+        _ => raw,
+    }
+    rt.eval_module(source, path)?
+}
+
+/// Releases the QuickJS context and runtime in the required teardown order.
+pub fn Runtime.close(move rt: Runtime) needs { vaeljs.quickjs.Native } {
+    let Runtime { rt: raw_rt, ctx, .. } = move rt
+    ctx.close()
+    raw_rt.close()
+}

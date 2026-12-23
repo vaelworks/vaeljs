@@ -1,0 +1,123 @@
+/// `vjs`: VaelJS CLI entry point backed by V8 (`vaeljs.core`).
+namespace vaeljs.vjs
+
+priv const USAGE: str = """
+vjs - VaelJS runtime (Blood / V8)
+
+Usage:
+  vjs [options] <file>
+  vjs run [options] <file>
+  vjs eval [--module] <code>
+  vjs -e <code>
+  vjs --version | --help
+
+Options:
+  --allow-all       Grant all runtime permissions
+  --allow-read      Allow filesystem reads
+  --module, -m      Evaluate `eval` input as an ES module (enables top-level await)
+  -V, --version     Print version information
+  -h, --help        Print this help message
+"""
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) catch {
+        e => std.sys.Stdio.eprintln("vjs: stdout write failed: ${std.text.show(e)}"),
+    }
+}
+
+priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, vaeljs.v8.Native } {
+    if raw_args.is_empty() {
+        write_line(USAGE)
+        return 0u8
+    }
+
+    let first = raw_args.get(0) ?? ""
+    if first == "-h" || first == "--help" || first == "help" {
+        write_line(USAGE)
+        return 0u8
+    }
+    if first == "-V" || first == "--version" || first == "version" {
+        let ver = vaeljs.core.engine_version()
+        write_line("vjs 0.0.0-blood (V8 $ver)")
+        return 0u8
+    }
+
+    let perms = vaeljs.module_policy.Permissions.allow_all()
+    let is_eval = first == "eval" || first == "-e" || first == "--eval"
+    let as_module = false
+    let start_idx: u64 = if is_eval || first == "run" { 1 } else { 0 }
+    let target = ""
+
+    let n = raw_args.len()
+    let i = start_idx
+    while i < n {
+        let a = raw_args.get(i) ?? ""
+        if a == "--allow-all" || a == "--allow-read" {
+            perms.read = .AllowAll
+        } else if a == "--module" || a == "-m" {
+            as_module = true
+        } else if target.is_empty() {
+            target = a
+        }
+        i += 1
+    }
+
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("vjs: missing script or file argument")
+        return 2u8
+    }
+
+    let rt = vaeljs.core.Runtime.new(perms) catch {
+        e => {
+            std.sys.Stdio.eprintln("vjs: failed to start V8 runtime: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    defer rt.close()
+
+    if is_eval {
+        if as_module {
+            let ns = rt.eval_module(target, "<eval>") catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            if ns != "{}" {
+                write_line(ns)
+            }
+            return 0u8
+        }
+        let out = rt.eval_script(target, "<eval>") catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        if out != "undefined" {
+            write_line(out)
+        }
+        return 0u8
+    }
+
+    let _ = rt.run_file(target) catch {
+        e => {
+            std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+/// Binary entry point for `vjs`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native } {
+            let cli_args = neotales.args.Args.from_vec(std.os.args())
+            run_cli(cli_args)
+        }
+    }
+}

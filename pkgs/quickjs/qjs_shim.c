@@ -327,10 +327,39 @@ int32_t vael_qjs_rt_register_module(void *rt_ptr,
     return VAEL_QJS_OK;
 }
 
+static JSValue vael_qjs_host_write(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv) {
+    (void)this_val;
+    int32_t stream = 1;
+    if (argc >= 1) {
+        JS_ToInt32(ctx, &stream, argv[0]);
+    }
+    if (argc >= 2) {
+        size_t len = 0;
+        const char *s = JS_ToCStringLen(ctx, &len, argv[1]);
+        if (s) {
+            FILE *fp = (stream == 2) ? stderr : stdout;
+            if (len > 0) {
+                fwrite(s, 1, len, fp);
+            }
+            fflush(fp);
+            JS_FreeCString(ctx, s);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
 void *vael_qjs_ctx_new(void *rt_ptr) {
     VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
     if (!vrt || !vrt->rt) return NULL;
-    return JS_NewContext(vrt->rt);
+    JSContext *ctx = JS_NewContext(vrt->rt);
+    if (!ctx) return NULL;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(
+        ctx, global, "__vael_write",
+        JS_NewCFunction(ctx, vael_qjs_host_write, "__vael_write", 2));
+    JS_FreeValue(ctx, global);
+    return ctx;
 }
 
 void vael_qjs_ctx_free(void *ctx_ptr) {

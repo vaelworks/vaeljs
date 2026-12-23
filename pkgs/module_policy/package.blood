@@ -1,0 +1,7 @@
+/// `vaeljs.module_policy`: engine-independent module format classification, specifier
+/// rules, permission checks, and erasable TypeScript stripping shared by VaelJS runtimes.
+Package {
+    name: "vaeljs.module_policy"
+    caps: []
+    deps: []
+}

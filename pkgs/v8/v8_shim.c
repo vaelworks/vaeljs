@@ -179,6 +179,19 @@ extern const void *v8__Boolean__New(void *isolate, bool value);
 extern const void *v8__Object__Get(const void *self, const void *context, const void *key);
 extern int v8__Object__Set(const void *self, const void *context, const void *key, const void *value);
 
+typedef void (*V8FunctionCallback)(const void *info);
+extern const void *v8__Function__New(
+    const void *context,
+    V8FunctionCallback callback,
+    const void *data_or_null,
+    int length,
+    int constructor_behavior,
+    int side_effect_type);
+extern void *v8__FunctionCallbackInfo__GetIsolate(const void *info);
+extern int v8__FunctionCallbackInfo__Length(const void *info);
+extern const void *v8__FunctionCallbackInfo__Get(const void *info, int index);
+extern const void *v8__Isolate__GetCurrentContext(void *isolate);
+
 extern const void *v8__JSON__Parse(const void *context, const void *json_string);
 extern const void *v8__JSON__Stringify(const void *context, const void *json_object);
 
@@ -406,6 +419,42 @@ int32_t vael_v8_version(uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     return write_bytes(v, strlen(v), out_buf, out_cap, out_len);
 }
 
+static void vael_v8_host_write(const void *info) {
+    void *isolate = v8__FunctionCallbackInfo__GetIsolate(info);
+    if (!isolate) return;
+    const void *ctx = v8__Isolate__GetCurrentContext(isolate);
+    if (!ctx) return;
+    int argc = v8__FunctionCallbackInfo__Length(info);
+    int stream = 1;
+    if (argc >= 1) {
+        const void *s0 = v8__Value__ToString(v8__FunctionCallbackInfo__Get(info, 0), ctx);
+        if (s0) {
+            char buf[16];
+            size_t proc = 0;
+            size_t n = v8__String__WriteUtf8_v2(s0, isolate, buf, sizeof(buf) - 1, 0, &proc);
+            buf[n < sizeof(buf) ? n : sizeof(buf) - 1] = '\0';
+            if (buf[0] == '2') stream = 2;
+        }
+    }
+    if (argc >= 2) {
+        const void *s1 = v8__Value__ToString(v8__FunctionCallbackInfo__Get(info, 1), ctx);
+        if (s1) {
+            int utf8_len = v8__String__Utf8Length(s1, isolate);
+            if (utf8_len > 0) {
+                char *buf = (char *)malloc((size_t)utf8_len);
+                if (buf) {
+                    size_t proc = 0;
+                    v8__String__WriteUtf8_v2(s1, isolate, buf, (size_t)utf8_len, 0, &proc);
+                    FILE *fp = (stream == 2) ? stderr : stdout;
+                    fwrite(buf, 1, (size_t)utf8_len, fp);
+                    fflush(fp);
+                    free(buf);
+                }
+            }
+        }
+    }
+}
+
 void *vael_v8_isolate_new(void) {
     ensure_v8_initialized();
     if (v8__Isolate__CreateParams__SIZEOF() != sizeof(V8CreateParams)) {
@@ -434,6 +483,14 @@ void *vael_v8_isolate_new(void) {
     uintptr_t hs[8];
     v8__HandleScope__CONSTRUCT(hs, vis->isolate);
     const void *ctx = v8__Context__New(vis->isolate, NULL, NULL, NULL);
+    v8__Context__Enter(ctx);
+    const void *global = v8__Context__Global(ctx);
+    const void *fn = v8__Function__New(ctx, vael_v8_host_write, NULL, 2, 0, 0);
+    if (global && fn) {
+        const void *key = v8_str(vis->isolate, "__vael_write", 12);
+        v8__Object__Set(global, ctx, key, fn);
+    }
+    v8__Context__Exit(ctx);
     vis->context_global = v8__Global__New(vis->isolate, ctx);
     v8__HandleScope__DESTRUCT(hs);
     v8__Isolate__Exit(vis->isolate);

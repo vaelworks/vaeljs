@@ -1,0 +1,195 @@
+/// Engine-independent module policy shared by `vaeljs.core` (V8) and `vaeljs.lite_core` (QuickJS).
+namespace vaeljs.module_policy
+
+/// Module source format inferred from a file path or specifier.
+@derive(Eq, Show)
+pub enum ModuleFormat {
+    JavaScript,
+    TypeScript,
+    Json,
+    Unsupported { ext: str },
+}
+
+/// Permission error raised when a runtime operation is denied by policy.
+@derive(Eq, Show)
+pub enum PermissionError {
+    Denied { domain: str, target: str },
+}
+
+/// Allow/deny rule for a single permission domain.
+@derive(Eq, Show)
+pub enum PermissionRule {
+    DenyAll,
+    AllowAll,
+    AllowList { entries: Vec<str> },
+}
+
+/// Runtime capability policy matching VaelJS's `--allow-*` permission model.
+@derive(Eq, Show)
+pub struct Permissions {
+    pub read: PermissionRule,
+    pub write: PermissionRule,
+    pub env: PermissionRule,
+    pub net: PermissionRule,
+    pub run: PermissionRule,
+    pub ffi: bool,
+}
+
+/// Returns a deny-by-default permission set.
+pub fn Permissions.deny_all() -> Permissions {
+    Permissions {
+        read: .DenyAll,
+        write: .DenyAll,
+        env: .DenyAll,
+        net: .DenyAll,
+        run: .DenyAll,
+        ffi: false,
+    }
+}
+
+/// Returns a fully permissive permission set (`--allow-all`).
+pub fn Permissions.allow_all() -> Permissions {
+    Permissions {
+        read: .AllowAll,
+        write: .AllowAll,
+        env: .AllowAll,
+        net: .AllowAll,
+        run: .AllowAll,
+        ffi: true,
+    }
+}
+
+priv fn rule_allows(rule: PermissionRule, target: str, prefix_match: bool) -> bool {
+    match rule {
+        .AllowAll => true,
+        .DenyAll => false,
+        .AllowList { entries } => {
+            for entry in entries {
+                if entry == target {
+                    return true
+                }
+                if prefix_match && !entry.is_empty() && target.starts_with(entry) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Checks whether reading `path` is permitted.
+pub fn Permissions.check_read(p: Permissions, path: str) fails { PermissionError } {
+    if !rule_allows(p.read, path, true) {
+        fail PermissionError.Denied { domain: "read", target: path.clone() }
+    }
+}
+
+/// Checks whether writing `path` is permitted.
+pub fn Permissions.check_write(p: Permissions, path: str) fails { PermissionError } {
+    if !rule_allows(p.write, path, true) {
+        fail PermissionError.Denied { domain: "write", target: path.clone() }
+    }
+}
+
+/// Checks whether reading environment variable `name` is permitted.
+pub fn Permissions.check_env(p: Permissions, name: str) fails { PermissionError } {
+    if !rule_allows(p.env, name, false) {
+        fail PermissionError.Denied { domain: "env", target: name.clone() }
+    }
+}
+
+/// Checks whether connecting to network host `host` is permitted.
+pub fn Permissions.check_net(p: Permissions, host: str) fails { PermissionError } {
+    if !rule_allows(p.net, host, false) {
+        fail PermissionError.Denied { domain: "net", target: host.clone() }
+    }
+}
+
+/// Checks whether executing subprocess `cmd` is permitted.
+pub fn Permissions.check_run(p: Permissions, cmd: str) fails { PermissionError } {
+    if !rule_allows(p.run, cmd, false) {
+        fail PermissionError.Denied { domain: "run", target: cmd.clone() }
+    }
+}
+
+/// Checks whether native FFI access is permitted.
+pub fn Permissions.check_ffi(p: Permissions) fails { PermissionError } {
+    if !p.ffi {
+        fail PermissionError.Denied { domain: "ffi", target: "native" }
+    }
+}
+
+/// Extracts the lowercase file extension (without leading `.`), or `""` if none.
+pub fn file_extension(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            return ""
+        }
+        if ch == '.' {
+            if i + 1 >= n {
+                return ""
+            }
+            let out = std.bytes.Bytes.with_capacity(n - (i + 1))
+            for j in (i + 1)..n {
+                let b = path.byte(j)
+                if b >= 'A' && b <= 'Z' {
+                    out.push_byte(b + 32u8)
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            return out.to_str() ?? ""
+        }
+    }
+    ""
+}
+
+/// Classifies a module file path into its executable format.
+pub fn module_format(path: str) -> ModuleFormat {
+    let ext = file_extension(path)
+    match ext {
+        "js" | "mjs" | "cjs" | "vjs" => .JavaScript,
+        "ts" | "mts" | "cts" | "vts" => .TypeScript,
+        "json" => .Json,
+        _ => ModuleFormat.Unsupported { ext },
+    }
+}
+
+/// Returns `true` if `specifier` is a relative, absolute, or `file://` path.
+pub fn is_file_specifier(specifier: str) -> bool {
+    specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with("/")
+        || specifier.starts_with("file://")
+}
+
+/// Returns `true` if `specifier` names a built-in `vael:*` or `node:*` module.
+pub fn is_builtin_specifier(specifier: str) -> bool {
+    specifier.starts_with("vael:") || specifier.starts_with("node:")
+}
+
+/// Wraps a JSON document as an ES module default export.
+pub fn render_json_facade(json_src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json_src.len() + 24)
+    out.push_str("export default ")
+    out.push_str(json_src.trim())
+    out.push_str(";\n")
+    out.to_str() catch {
+        std.Malformed { .. } => "export default null;\n",
+    }
+}
+
+/// Normalizes a specifier relative to `base_file` when `specifier` is relative.
+pub fn resolve_relative_path(base_file: str, specifier: str) -> str {
+    if !specifier.starts_with("./") && !specifier.starts_with("../") {
+        return specifier.clone()
+    }
+    let dir = std.path.parent(base_file) catch {
+        NotFound { .. } => ".",
+    }
+    std.path.normalize(std.path.join(dir, specifier))
+}

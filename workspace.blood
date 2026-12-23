@@ -1,3 +1,11 @@
 Workspace {
-    members: ["pkgs/**"]
+    members: [
+        "pkgs/**",
+        "vendor/blood/lib/args",
+        "vendor/blood/lib/crypto",
+        "vendor/blood/lib/dotenv",
+        "vendor/blood/lib/os/env",
+        "vendor/blood/lib/exec",
+        "vendor/blood/lib/uuid",
+    ]
 }

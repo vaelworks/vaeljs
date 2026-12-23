@@ -1,0 +1,24 @@
+/// Tests for `vaeljs.core` (V8 runtime).
+namespace vaeljs.core
+
+test "core runtime runs scripts, console, vael:* builtins, and top-level await" {
+    provide { vaeljs.v8.Native } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let sum = rt.eval_script("20 + 22", "calc.js")?
+        assert(sum == "42")
+
+        let ns = rt.eval_module(
+            """
+            import { assertEquals } from "vael:assert";
+            import { join } from "vael:path";
+            const x = await Promise.resolve(join("a", "b"));
+            assertEquals(x, "a/b");
+            export const out = x;
+            """,
+            "app.mjs",
+        )?
+        assert(ns == "{\"out\":\"a/b\"}")
+    }
+}

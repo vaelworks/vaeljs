@@ -1,0 +1,290 @@
+/// `vael.jsonc` / `vaeljs.jsonc` manifest discovery, JSONC stripping, task lookup,
+/// and import-map resolution.
+namespace vaeljs.manifest
+
+/// Manifest filenames in discovery priority order.
+pub const MANIFEST_FILE_NAMES: [str; 4] = [
+    "vaeljs.jsonc",
+    "vaeljs.json",
+    "vael.jsonc",
+    "vael.json",
+]
+
+/// Error raised while reading or parsing a VaelJS manifest.
+@derive(Eq, Show)
+pub enum Error {
+    Io { path: str, detail: str },
+    InvalidJsonc { detail: str },
+    InvalidManifest { detail: str },
+}
+
+/// Parsed VaelJS project manifest.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub name: Option<str>,
+    pub version: Option<str>,
+    pub entry: Option<str>,
+    pub tasks: Map<str, str>,
+    pub imports: Map<str, str>,
+}
+
+/// Returns an empty manifest.
+pub fn Manifest.empty() -> Manifest {
+    Manifest {
+        name: .None,
+        version: .None,
+        entry: .None,
+        tasks: Map.new<str, str>(),
+        imports: Map.new<str, str>(),
+    }
+}
+
+/// Strips `//` line comments, `/* ... */` block comments, and trailing commas from JSONC,
+/// returning valid strict JSON.
+pub fn strip_jsonc(input: str) -> str fails { Error } {
+    let n = input.len()
+    let pass1 = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let in_str = false
+    let escaped = false
+
+    while i < n {
+        let b = input.byte(i)
+        if in_str {
+            pass1.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+        } else if b == '"' {
+            in_str = true
+            pass1.push_byte(b)
+            i += 1
+        } else if b == '/' && i + 1 < n && input.byte(i + 1) == '/' {
+            i += 2
+            while i < n && input.byte(i) != '\n' {
+                i += 1
+            }
+        } else if b == '/' && i + 1 < n && input.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if input.byte(i) == '*' && input.byte(i + 1) == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                if input.byte(i) == '\n' {
+                    pass1.push_byte('\n')
+                }
+                i += 1
+            }
+            if !closed {
+                fail Error.InvalidJsonc { detail: "unterminated block comment" }
+            }
+        } else {
+            pass1.push_byte(b)
+            i += 1
+        }
+    }
+
+    // Pass 2: remove trailing commas before `}` or `]`.
+    let p1 = pass1.view_of()
+    let m = p1.len()
+    let out = std.bytes.Bytes.with_capacity(m)
+    let j: u64 = 0
+    let s2 = false
+    let esc2 = false
+
+    while j < m {
+        let b = p1[j]
+        if s2 {
+            out.push_byte(b)
+            if esc2 {
+                esc2 = false
+            } else if b == '\\' {
+                esc2 = true
+            } else if b == '"' {
+                s2 = false
+            }
+            j += 1
+        } else if b == '"' {
+            s2 = true
+            out.push_byte(b)
+            j += 1
+        } else if b == ',' {
+            let k = j + 1
+            while k < m && (p1[k] == ' ' || p1[k] == '\t' || p1[k] == '\r' || p1[k] == '\n') {
+                k += 1
+            }
+            if k < m && (p1[k] == '}' || p1[k] == ']') {
+                j += 1
+            } else {
+                out.push_byte(b)
+                j += 1
+            }
+        } else {
+            out.push_byte(b)
+            j += 1
+        }
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error.InvalidJsonc { detail: "invalid UTF-8 in JSONC" },
+    }
+}
+
+priv fn parse_string_map(mut cur: std.json.Cursor, field_name: str) -> Map<str, str> fails { Error } {
+    let out = Map.new<str, str>()
+    loop () {
+        let next = cur.next_field() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name' must be a JSON object" },
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            std.Malformed { .. } => fail Error.InvalidManifest { detail: "invalid UTF-8 key in '$field_name'" },
+        }
+        let val = f.value.as_str() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name.$key' must be a string" },
+        }
+        out.insert(move key, move val)
+        continue()
+    }
+    out
+}
+
+/// Parses a `vael.jsonc` or `vael.json` document into a `Manifest`.
+pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
+    let json_text = if strict_json { src.clone() } else { strip_jsonc(src)? }
+    let b = std.bytes.Bytes.with_capacity(json_text.len())
+    b.push_str(json_text)
+    let root = std.json.Cursor.new(b.view_of())
+    let kind = root.kind() catch {
+        std.json.Bad { .. } => fail Error.InvalidManifest { detail: "manifest root must be valid JSON" },
+    }
+    if kind != .Object {
+        fail Error.InvalidManifest { detail: "manifest root must be a JSON object" }
+    }
+
+    let m = Manifest.empty()
+    loop () {
+        let next = root.next_field() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "malformed JSON object in manifest" },
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            std.Malformed { .. } => fail Error.InvalidManifest { detail: "invalid UTF-8 key in manifest" },
+        }
+        match key {
+            "name" => {
+                let v = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'name' must be a string" },
+                }
+                m.name = .Some(v)
+            }
+            "version" => {
+                let v = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'version' must be a string" },
+                }
+                m.version = .Some(v)
+            }
+            "entry" => {
+                let v = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'entry' must be a string" },
+                }
+                m.entry = .Some(v)
+            }
+            "tasks" => {
+                let fc = f.value
+                m.tasks = parse_string_map(mut fc, "tasks")?
+            }
+            "imports" => {
+                let fc = f.value
+                m.imports = parse_string_map(mut fc, "imports")?
+            }
+            _ => {}
+        }
+        continue()
+    }
+    m
+}
+
+/// Loads and parses a manifest from disk.
+pub fn Manifest.from_path(path: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read manifest" },
+        std.Malformed { .. } => fail Error.InvalidJsonc { detail: "manifest is not valid UTF-8" },
+    }
+    let strict = path.ends_with(".json")
+    Manifest.parse(text, strict)?
+}
+
+/// Walks upward from `start_dir` looking for a VaelJS manifest file.
+pub fn discover_manifest(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = std.path.normalize(start_dir)
+    loop (steps: u64 = 0) {
+        if steps > 64 {
+            return .None
+        }
+        for fname in MANIFEST_FILE_NAMES {
+            let candidate = std.path.join(cur, fname)
+            let ok = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                return .Some(candidate)
+            }
+        }
+        let next = std.path.parent(cur) catch {
+            NotFound { .. } => return .None,
+        }
+        if next == cur || next.is_empty() {
+            return .None
+        }
+        cur = next
+        continue(steps + 1)
+    }
+}
+
+/// Resolves a bare or prefix specifier against `m.imports`.
+pub fn Manifest.resolve_import(m: Manifest, specifier: str) -> Option<str> {
+    if m.imports.lookup(specifier) is .Some(hit) {
+        return .Some(hit)
+    }
+    let best_prefix = ""
+    let best_target = ""
+    let keys = m.imports.keys_view()
+    for key in keys {
+        if key.ends_with("/") && specifier.starts_with(key) && key.len() > best_prefix.len() {
+            let target = m.imports.get(key) catch {
+                NotFound { .. } => continue,
+            }
+            best_prefix = key.clone()
+            best_target = target
+        }
+    }
+    if !best_prefix.is_empty() {
+        let tail = specifier[best_prefix.len()..specifier.len()]
+        let out = std.bytes.Bytes.with_capacity(best_target.len() + tail.len())
+        out.push_str(best_target)
+        out.push_str(tail)
+        let joined = out.to_str() catch {
+            std.Malformed { .. } => return .None,
+        }
+        return .Some(joined)
+    }
+    .None
+}
+
+/// Looks up a named task command in `m.tasks`.
+pub fn Manifest.get_task(m: Manifest, name: str) -> Option<str> {
+    m.tasks.lookup(name)
+}

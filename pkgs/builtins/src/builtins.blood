@@ -1,0 +1,127 @@
+/// Engine-neutral JavaScript bootstrap and `vael:*` ES module sources.
+namespace vaeljs.builtins
+
+/// Installs `globalThis.console` wired to the native `__vael_write(stream, text)` hook.
+pub const BOOTSTRAP_CONSOLE_JS: str = """
+(() => {
+  const fmt = (v) => {
+    if (typeof v === "string") return v;
+    if (v === null) return "null";
+    if (v === undefined) return "undefined";
+    if (typeof v === "object") {
+      try { return JSON.stringify(v); } catch { return String(v); }
+    }
+    return String(v);
+  };
+  const emit = (stream, args) => {
+    if (typeof globalThis.__vael_write === "function") {
+      globalThis.__vael_write(stream, args.map(fmt).join(" ") + "\\n");
+    }
+  };
+  globalThis.console = {
+    log: (...a) => emit(1, a),
+    info: (...a) => emit(1, a),
+    debug: (...a) => emit(1, a),
+    warn: (...a) => emit(2, a),
+    error: (...a) => emit(2, a),
+  };
+})();
+"""
+
+/// Built-in `vael:assert` ES module source.
+pub const MOD_ASSERT_JS: str = """
+export class AssertionError extends Error {
+  constructor(message) {
+    super(message || "Assertion failed");
+    this.name = "AssertionError";
+  }
+}
+export function assert(cond, message) {
+  if (!cond) throw new AssertionError(message || "Assertion failed");
+}
+export function assertEquals(actual, expected, message) {
+  if (actual !== expected) {
+    throw new AssertionError(message || ("Expected " + String(expected) + ", got " + String(actual)));
+  }
+}
+export default { AssertionError, assert, assertEquals };
+"""
+
+/// Built-in `vael:results` ES module source.
+pub const MOD_RESULTS_JS: str = """
+export function ok(value) { return { ok: true, value }; }
+export function err(error) { return { ok: false, error }; }
+export function isOk(r) { return Boolean(r && r.ok === true); }
+export function isErr(r) { return Boolean(r && r.ok === false); }
+export default { ok, err, isOk, isErr };
+"""
+
+/// Built-in `vael:path` ES module source.
+pub const MOD_PATH_JS: str = """
+export function join(...parts) {
+  return parts.filter(Boolean).join("/").replace(new RegExp("/+", "g"), "/");
+}
+export function dirname(p) {
+  const i = p.lastIndexOf("/");
+  if (i <= 0) return i === 0 ? "/" : ".";
+  return p.slice(0, i);
+}
+export function basename(p) {
+  const i = p.lastIndexOf("/");
+  return i === -1 ? p : p.slice(i + 1);
+}
+export function extname(p) {
+  const b = basename(p);
+  const i = b.lastIndexOf(".");
+  return i <= 0 ? "" : b.slice(i);
+}
+export default { join, dirname, basename, extname };
+"""
+
+/// Built-in `vael:console` ES module source.
+pub const MOD_CONSOLE_JS: str = """
+export const console = globalThis.console;
+export default globalThis.console;
+"""
+
+/// Built-in `vael:error` ES module source.
+pub const MOD_ERROR_JS: str = """
+export class VaelError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "VaelError";
+    this.code = code;
+  }
+}
+export default { VaelError };
+"""
+
+/// Built-in module descriptor (`specifier`, `source`).
+@derive(Eq, Show)
+pub struct BuiltinModule {
+    pub specifier: str,
+    pub source: str,
+}
+
+/// Returns all built-in `vael:*` ES modules.
+pub fn all_builtin_modules() -> Vec<BuiltinModule> {
+    let mods = Vec.new<BuiltinModule>()
+    mods.push(BuiltinModule { specifier: "vael:assert", source: MOD_ASSERT_JS })
+    mods.push(BuiltinModule { specifier: "vael:results", source: MOD_RESULTS_JS })
+    mods.push(BuiltinModule { specifier: "vael:path", source: MOD_PATH_JS })
+    mods.push(BuiltinModule { specifier: "vael:console", source: MOD_CONSOLE_JS })
+    mods.push(BuiltinModule { specifier: "vael:error", source: MOD_ERROR_JS })
+    mods
+}
+
+/// Looks up a built-in module source by `specifier`.
+pub fn builtin_module_source(specifier: str) -> Option<str> {
+    match specifier {
+        "vael:assert" => .Some(MOD_ASSERT_JS),
+        "vael:results" => .Some(MOD_RESULTS_JS),
+        "vael:path" => .Some(MOD_PATH_JS),
+        "vael:console" => .Some(MOD_CONSOLE_JS),
+        "vael:error" => .Some(MOD_ERROR_JS),
+        _ => .None,
+    }
+}

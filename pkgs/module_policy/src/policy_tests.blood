@@ -1,0 +1,67 @@
+/// Tests for `vaeljs.module_policy`.
+namespace vaeljs.module_policy
+
+test "module_format classifies js, ts, json, and unsupported extensions" {
+    assert(module_format("app.js") == .JavaScript)
+    assert(module_format("dir/mod.mjs") == .JavaScript)
+    assert(module_format("script.vjs") == .JavaScript)
+    assert(module_format("main.ts") == .TypeScript)
+    assert(module_format("tool.vts") == .TypeScript)
+    assert(module_format("config.JSON") == .Json)
+    assert(module_format("view.tsx") == ModuleFormat.Unsupported { ext: "tsx" })
+    assert(module_format("noext") == ModuleFormat.Unsupported { ext: "" })
+}
+
+test "specifier classification and relative path resolution" {
+    assert(is_file_specifier("./foo.js"))
+    assert(is_file_specifier("../bar.ts"))
+    assert(is_file_specifier("/abs/a.mjs"))
+    assert(!is_file_specifier("vael:assert"))
+    assert(is_builtin_specifier("vael:assert"))
+    assert(is_builtin_specifier("node:path"))
+    assert(!is_builtin_specifier("./local.js"))
+
+    assert(resolve_relative_path("src/main.js", "./util.js") == "src/util.js")
+    assert(resolve_relative_path("src/sub/a.js", "../b.js") == "src/b.js")
+}
+
+test "permissions enforce allow-all, deny-all, and allow-lists" {
+    let deny = Permissions.deny_all()
+    let read_denied = try {
+        deny.check_read("/etc/passwd")?
+        false
+    } catch {
+        PermissionError.Denied { domain, .. } => domain == "read",
+    }
+    assert(read_denied)
+
+    let all = Permissions.allow_all()
+    all.check_read("/tmp/a.txt")?
+    all.check_write("/tmp/b.txt")?
+    all.check_env("HOME")?
+    all.check_net("example.com")?
+    all.check_run("ls")?
+    all.check_ffi()?
+
+    let scoped = Permissions {
+        read: PermissionRule.AllowList { entries: ["/app/"] },
+        write: .DenyAll,
+        env: PermissionRule.AllowList { entries: ["PORT"] },
+        net: .DenyAll,
+        run: .DenyAll,
+        ffi: false,
+    }
+    scoped.check_read("/app/config.json")?
+    scoped.check_env("PORT")?
+    let env_denied = try {
+        scoped.check_env("SECRET")?
+        false
+    } catch {
+        PermissionError.Denied { domain, .. } => domain == "env",
+    }
+    assert(env_denied)
+}
+
+test "render_json_facade wraps JSON as default export" {
+    assert(render_json_facade("{\"ok\":true}") == "export default {\"ok\":true};\n")
+}

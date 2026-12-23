@@ -1,0 +1,9 @@
+/// `vaeljs.manifest`: JSONC stripping, `vael.jsonc`/`vaeljs.jsonc` discovery,
+/// manifest parsing, task lookup, and import-map specifier resolution.
+Package {
+    name: "vaeljs.manifest"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "vaeljs.module_policy" }
+    ]
+}

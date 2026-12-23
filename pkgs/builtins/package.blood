@@ -1,0 +1,7 @@
+/// `vaeljs.builtins`: engine-neutral JavaScript bootstrap and `vael:*` built-in
+/// ES module sources shared by `vaeljs.core` (V8) and `vaeljs.lite_core` (QuickJS).
+Package {
+    name: "vaeljs.builtins"
+    caps: []
+    deps: []
+}

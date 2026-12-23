@@ -1,0 +1,13 @@
+/// `vaeljs.lite_core`: QuickJS-NG-backed VaelJS Lite runtime integrating `vaeljs.quickjs`,
+/// `vaeljs.builtins`, `vaeljs.module_policy`, and `vaeljs.manifest`.
+Package {
+    name: "vaeljs.lite_core"
+    caps: [.Fs]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "vaeljs.quickjs", allow_ffi: true }
+        Dep { name: "vaeljs.builtins" }
+        Dep { name: "vaeljs.module_policy" }
+        Dep { name: "vaeljs.manifest", caps: [.Fs] }
+    ]
+}
