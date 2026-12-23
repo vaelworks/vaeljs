@@ -34,8 +34,11 @@ in `release.yml`, `publish` in `publish-crates.yml`, and `codeql` in
 
 Runs on pushes to `dev` and `main` and on pull requests targeting `dev` or `main`,
 ignoring non-code docs/repo metadata (`CHANGELOG.md`, `EMBEDDING.md`, `LICENSE.md`,
-`THIRD_PARTY_NOTICES.md`, `docs/**`, `.gitignore`, `.gitattributes`) while keeping crate `README.md` doctests
-and all workflow/Rust/JS/TS files gated. Stale pull-request runs are cancelled
+`README.md`, `THIRD_PARTY_NOTICES.md`, `docs/**`, `.gitignore`, `.gitattributes`). The
+`README.md` ignore is the exact root path only (not `**/README.md`): crate-level
+`*/README.md` files are included via `#[doc = include_str!("../README.md")]`, so
+crate `README.md` doctests are still run and changes to them still trigger CI, as do
+all workflow/Rust/JS/TS files. Stale pull-request runs are cancelled
 automatically; `dev` and `main` push runs are never cancelled.
 
 Build & test speed and hardening highlights:
