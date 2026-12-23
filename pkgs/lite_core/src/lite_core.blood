@@ -81,18 +81,15 @@ pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Na
             fail Error.Permission { domain, target }
         }
     }
-    let fmt = vaeljs.module_policy.module_format(path)
-    match fmt {
-        .Unsupported { ext } => fail Error.UnsupportedFormat { path: path.clone(), ext: ext.clone() },
-        _ => {}
+    let fmt = vaeljs.module_policy.module_format(path) catch {
+        vaeljs.module_policy.FormatError { reason } => {
+            fail Error.UnsupportedFormat { path: path.clone(), ext: reason }
+        }
     }
-    let raw = std.sys.Fs.read_text(path) catch {
+    let _ = fmt
+    let source = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read module file" },
         std.Malformed { .. } => fail Error.Io { path: path.clone(), detail: "module file is not valid UTF-8" },
-    }
-    let source = match fmt {
-        .Json => vaeljs.module_policy.render_json_facade(raw),
-        _ => raw,
     }
     rt.eval_module(source, path)?
 }

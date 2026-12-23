@@ -1,0 +1,516 @@
+/// Import-attribute policy (`with { type: "json" | "text" | "bytes" }`) ported
+/// with full edge-case and security parity from `vaeljs-module-policy/src/import_attr.rs`.
+namespace vaeljs.module_policy
+
+/// Maximum bytes accepted for a `json`, `text`, or `bytes` import (16 MiB).
+pub const MAX_ATTRIBUTE_MODULE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Node-compatible code for a JSON import that omitted `with { type: "json" }`.
+pub const ERR_IMPORT_ATTRIBUTE_MISSING: str = "ERR_IMPORT_ATTRIBUTE_MISSING"
+
+/// Node-compatible code for a `type` that does not match the file.
+pub const ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE: str = "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"
+
+/// Code for an attribute key or `type` value vaeljs does not implement.
+pub const ERR_IMPORT_ATTRIBUTE_UNSUPPORTED: str = "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"
+
+priv const MAX_JSON_DEPTH: u32 = 256u32
+
+/// Module representation requested by `with { type: ... }`.
+@derive(Copy, Eq, Show)
+pub enum ImportAttrKind {
+    Json,
+    Text,
+    Bytes,
+}
+
+/// One `(key, value)` entry from an import attribute bag.
+@derive(Eq, Show)
+pub struct ImportAttrPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Why an attribute bag or typed load was refused.
+@derive(Eq, Show)
+pub struct ImportAttrError {
+    pub code: str,
+    pub message: str,
+}
+
+priv fn attr_err(code: str, detail: str) -> ImportAttrError {
+    ImportAttrError {
+        code: code.clone(),
+        message: "$code: $detail",
+    }
+}
+
+/// Returns the `type` attribute value string.
+pub fn ImportAttrKind.as_str(kind: ImportAttrKind) -> str {
+    match kind {
+        .Json => "json",
+        .Text => "text",
+        .Bytes => "bytes",
+    }
+}
+
+/// Parses a `type` attribute value (case-sensitive, matching Node.js).
+pub fn parse_type_value(value: str) -> ImportAttrKind fails { ImportAttrError } {
+    match value {
+        "json" => .Json,
+        "text" => .Text,
+        "bytes" => .Bytes,
+        _ => fail attr_err(
+            ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+            "import attribute `type: \"$value\"` is not supported",
+        ),
+    }
+}
+
+/// Validates an import attribute bag. Rejects unknown keys and duplicate `type` keys.
+pub fn validate_attributes(pairs: [ImportAttrPair]) -> Option<ImportAttrKind> fails { ImportAttrError } {
+    let kind: Option<ImportAttrKind> = .None
+    let saw_type = false
+    for pair in pairs {
+        if pair.key != "type" {
+            fail attr_err(
+                ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+                "import attribute `${pair.key}` is not supported",
+            )
+        }
+        if saw_type {
+            fail attr_err(
+                ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+                "import attribute `type` is duplicated",
+            )
+        }
+        saw_type = true
+        kind = .Some(parse_type_value(pair.value)?)
+    }
+    kind
+}
+
+priv fn scheme_is(specifier: str, scheme: str) -> bool {
+    let idx = specifier.find(":") catch {
+        NotFound { .. } => return false,
+    }
+    let head = specifier[0..idx]
+    let b = std.bytes.Bytes.with_capacity(head.len())
+    b.push_str(head)
+    to_ascii_lower(b.to_str() ?? "") == scheme
+}
+
+/// Returns whether `specifier` names a built-in or internal host module.
+pub fn is_builtin_or_host_specifier(specifier: str) -> bool {
+    scheme_is(specifier, "vael")
+        || scheme_is(specifier, "node")
+        || scheme_is(specifier, "vael-host-native")
+        || scheme_is(specifier, "vael-npm-cjs")
+}
+
+/// Refuses import attributes on built-in and internal host specifiers.
+pub fn reject_builtin_attribute(specifier: str, kind: ImportAttrKind) fails { ImportAttrError } {
+    if is_builtin_or_host_specifier(specifier) {
+        fail attr_err(
+            ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE,
+            "import attribute `type: \"${kind.as_str()}\"` is not supported on `$specifier`",
+        )
+    }
+}
+
+/// Diagnostic for importing `.json` without `with { type: "json" }`.
+pub fn missing_json_attribute() -> ImportAttrError {
+    attr_err(
+        ERR_IMPORT_ATTRIBUTE_MISSING,
+        "JSON modules require an import attribute `with { type: \"json\" }`",
+    )
+}
+
+/// Diagnostic when `type: "json"` is applied to a non-JSON file.
+pub fn json_type_incompatible(path: str) -> ImportAttrError {
+    attr_err(
+        ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE,
+        "`type: \"json\"` cannot load `$path`; only a `.json` file, or a remote JSON content type, is a JSON module",
+    )
+}
+
+/// Returns whether a file name is a `.json` module, case-insensitively.
+pub fn is_json_path(path: str) -> bool {
+    let .Some(ext) = file_extension(path) else {
+        return false
+    }
+    if ext.contains(":") {
+        return false
+    }
+    ext == "json"
+}
+
+/// Returns whether an npm package-relative path may be resolved as an import-attribute asset.
+pub fn is_import_attribute_asset(path: str) -> bool {
+    if is_declaration_file(path) {
+        return false
+    }
+    let .Some(ext) = file_extension(path) else {
+        return false
+    }
+    match ext {
+        "js" | "mjs" | "cjs" | "vjs" | "ts" | "mts" | "cts" | "vts" | "jsx" | "tsx" | "node" => false,
+        _ => true,
+    }
+}
+
+/// Refuses a body exceeding `MAX_ATTRIBUTE_MODULE_BYTES`.
+pub fn enforce_size(len: u64) fails { ImportAttrError } {
+    if len > MAX_ATTRIBUTE_MODULE_BYTES {
+        fail attr_err(
+            ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+            "the module is $len bytes, over the $MAX_ATTRIBUTE_MODULE_BYTES-byte import attribute limit",
+        )
+    }
+}
+
+/// Requires UTF-8 and the size cap. Used by `json` and `text`.
+pub fn require_utf8(bytes: [u8]) -> str fails { ImportAttrError } {
+    enforce_size(bytes.len())?
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail attr_err(
+            ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE,
+            "the module is not valid UTF-8",
+        ),
+    }
+}
+
+/// Strips a leading UTF-8 BOM (EF BB BF).
+pub fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 0xefu8 && text.byte(1) == 0xbbu8 && text.byte(2) == 0xbfu8 {
+        let rest = text[3..text.len()]
+        let b = std.bytes.Bytes.with_capacity(rest.len())
+        b.push_str(rest)
+        return b.to_str() ?? ""
+    }
+    text.clone()
+}
+
+priv struct JsonScanner {
+    data: std.bytes.Bytes,
+    index: u64,
+    depth: u32,
+}
+
+priv fn invalid_json() -> ImportAttrError {
+    attr_err("SyntaxError", "invalid JSON")
+}
+
+priv fn JsonScanner.eof(s: JsonScanner) -> bool {
+    s.index >= s.data.len()
+}
+
+priv fn JsonScanner.peek(s: JsonScanner) -> Option<u8> {
+    if s.index >= s.data.len() {
+        return .None
+    }
+    let v = s.data.view_of()
+    .Some(v[s.index])
+}
+
+priv fn JsonScanner.bump(mut s: JsonScanner) -> Option<u8> {
+    let .Some(b) = s.peek() else {
+        return .None
+    }
+    s.index += 1
+    .Some(b)
+}
+
+priv fn JsonScanner.skip_ws(mut s: JsonScanner) {
+    loop () {
+        let .Some(b) = s.peek() else {
+            break
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            s.index += 1
+            continue()
+        }
+        break
+    }
+}
+
+priv fn JsonScanner.enter(mut s: JsonScanner) fails { ImportAttrError } {
+    if s.depth >= MAX_JSON_DEPTH {
+        fail invalid_json()
+    }
+    s.depth += 1u32
+}
+
+priv fn JsonScanner.leave(mut s: JsonScanner) {
+    if s.depth > 0u32 {
+        s.depth -= 1u32
+    }
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn JsonScanner.string(mut s: JsonScanner) fails { ImportAttrError } {
+    if s.bump() != .Some('"') {
+        fail invalid_json()
+    }
+    loop () {
+        let .Some(b) = s.bump() else {
+            fail invalid_json()
+        }
+        if b == '"' {
+            return
+        }
+        if b == '\\' {
+            let .Some(esc) = s.bump() else {
+                fail invalid_json()
+            }
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                continue()
+            }
+            if esc == 'u' {
+                for _ in 0..4 {
+                    let .Some(h) = s.bump() else {
+                        fail invalid_json()
+                    }
+                    if !is_hex_digit(h) {
+                        fail invalid_json()
+                    }
+                }
+                continue()
+            }
+            fail invalid_json()
+        }
+        if b < 0x20u8 {
+            fail invalid_json()
+        }
+        continue()
+    }
+}
+
+priv fn JsonScanner.literal(mut s: JsonScanner, expected: str) fails { ImportAttrError } {
+    for i in 0..expected.len() {
+        if s.bump() != .Some(expected.byte(i)) {
+            fail invalid_json()
+        }
+    }
+}
+
+priv fn JsonScanner.number(mut s: JsonScanner) fails { ImportAttrError } {
+    if s.peek() == .Some('-') {
+        let _ = s.bump()
+    }
+    let .Some(first) = s.bump() else {
+        fail invalid_json()
+    }
+    if first == '0' {
+    } else if first >= '1' && first <= '9' {
+        loop () {
+            let .Some(d) = s.peek() else { break }
+            if d >= '0' && d <= '9' {
+                let _ = s.bump()
+                continue()
+            }
+            break
+        }
+    } else {
+        fail invalid_json()
+    }
+    if s.peek() == .Some('.') {
+        let _ = s.bump()
+        let .Some(fd) = s.bump() else { fail invalid_json() }
+        if fd < '0' || fd > '9' {
+            fail invalid_json()
+        }
+        loop () {
+            let .Some(d) = s.peek() else { break }
+            if d >= '0' && d <= '9' {
+                let _ = s.bump()
+                continue()
+            }
+            break
+        }
+    }
+    if s.peek() == .Some('e') || s.peek() == .Some('E') {
+        let _ = s.bump()
+        if s.peek() == .Some('+') || s.peek() == .Some('-') {
+            let _ = s.bump()
+        }
+        let .Some(ed) = s.bump() else { fail invalid_json() }
+        if ed < '0' || ed > '9' {
+            fail invalid_json()
+        }
+        loop () {
+            let .Some(d) = s.peek() else { break }
+            if d >= '0' && d <= '9' {
+                let _ = s.bump()
+                continue()
+            }
+            break
+        }
+    }
+}
+
+priv fn JsonScanner.object(mut s: JsonScanner) fails { ImportAttrError } {
+    s.enter()?
+    let _ = s.bump()
+    s.skip_ws()
+    if s.peek() == .Some('}') {
+        let _ = s.bump()
+        s.leave()
+        return
+    }
+    loop () {
+        if s.peek() != .Some('"') {
+            fail invalid_json()
+        }
+        s.string()?
+        s.skip_ws()
+        if s.bump() != .Some(':') {
+            fail invalid_json()
+        }
+        s.skip_ws()
+        s.value()?
+        s.skip_ws()
+        let .Some(sep) = s.bump() else {
+            fail invalid_json()
+        }
+        if sep == '}' {
+            s.leave()
+            return
+        }
+        if sep == ',' {
+            s.skip_ws()
+            if s.peek() == .Some('}') {
+                fail invalid_json()
+            }
+            continue()
+        }
+        fail invalid_json()
+    }
+}
+
+priv fn JsonScanner.array(mut s: JsonScanner) fails { ImportAttrError } {
+    s.enter()?
+    let _ = s.bump()
+    s.skip_ws()
+    if s.peek() == .Some(']') {
+        let _ = s.bump()
+        s.leave()
+        return
+    }
+    loop () {
+        s.value()?
+        s.skip_ws()
+        let .Some(sep) = s.bump() else {
+            fail invalid_json()
+        }
+        if sep == ']' {
+            s.leave()
+            return
+        }
+        if sep == ',' {
+            s.skip_ws()
+            if s.peek() == .Some(']') {
+                fail invalid_json()
+            }
+            continue()
+        }
+        fail invalid_json()
+    }
+}
+
+priv fn JsonScanner.value(mut s: JsonScanner) fails { ImportAttrError } {
+    let .Some(b) = s.peek() else {
+        fail invalid_json()
+    }
+    if b == '{' {
+        s.object()?
+    } else if b == '[' {
+        s.array()?
+    } else if b == '"' {
+        s.string()?
+    } else if b == 't' {
+        s.literal("true")?
+    } else if b == 'f' {
+        s.literal("false")?
+    } else if b == 'n' {
+        s.literal("null")?
+    } else if b == '-' || (b >= '0' && b <= '9') {
+        s.number()?
+    } else {
+        fail invalid_json()
+    }
+}
+
+/// Validates that `text` is a single RFC 8259 JSON value (matching `JSON.parse`,
+/// stripping a leading UTF-8 BOM, rejecting trailing commas, and capping nesting depth at 256).
+pub fn validate_json(text: str) fails { ImportAttrError } {
+    let clean = strip_utf8_bom(text)
+    let buf = std.bytes.Bytes.with_capacity(clean.len())
+    buf.push_str(clean)
+    let scanner = JsonScanner { data: move buf, index: 0, depth: 0u32 }
+    scanner.skip_ws()
+    if scanner.eof() {
+        fail invalid_json()
+    }
+    scanner.value()?
+    scanner.skip_ws()
+    if !scanner.eof() {
+        fail invalid_json()
+    }
+}
+
+priv fn media_type(content_type: str) -> str {
+    let head = match content_type.find(";") catch { NotFound { .. } => content_type.len() } {
+        idx => {
+            let s = content_type[0..idx]
+            let b = std.bytes.Bytes.with_capacity(s.len())
+            b.push_str(s)
+            b.to_str() ?? ""
+        }
+    }
+    to_ascii_lower(head.trim())
+}
+
+/// Whether a remote `Content-Type` (ignoring parameters) is JSON.
+pub fn content_type_is_json(content_type: str) -> bool {
+    let m = media_type(content_type)
+    m == "application/json" || m == "text/json" || m.ends_with("+json")
+}
+
+/// Whether a remote `Content-Type` is HTML.
+pub fn content_type_is_html(content_type: str) -> bool {
+    let m = media_type(content_type)
+    m == "text/html" || m == "application/xhtml+xml"
+}
+
+/// Whether a remote `Content-Type` is JavaScript.
+pub fn content_type_is_javascript(content_type: str) -> bool {
+    let m = media_type(content_type)
+    m == "text/javascript"
+        || m == "application/javascript"
+        || m == "application/ecmascript"
+        || m == "text/ecmascript"
+        || m == "application/x-javascript"
+}
+
+/// Decides whether a remote or locked body may be imported as JSON.
+pub fn allow_json_body(path: str, content_type: Option<str>) fails { ImportAttrError } {
+    if content_type is .Some(ct) {
+        if !ct.is_empty() {
+            if content_type_is_json(ct) {
+                return
+            }
+            if is_json_path(path) && !content_type_is_html(ct) && !content_type_is_javascript(ct) {
+                return
+            }
+            fail json_type_incompatible(path)
+        }
+    }
+    if is_json_path(path) {
+        return
+    }
+    fail json_type_incompatible(path)
+}

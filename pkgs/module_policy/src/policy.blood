@@ -1,13 +1,40 @@
-/// Engine-independent module policy shared by `vaeljs.core` (V8) and `vaeljs.lite_core` (QuickJS).
+/// Engine-independent module format, blocked-builtin, specifier, and permission policy
+/// ported with full parity from `vaeljs-module-policy`.
 namespace vaeljs.module_policy
 
-/// Module source format inferred from a file path or specifier.
-@derive(Eq, Show)
+/// How a file would be executed, decided by its name alone.
+@derive(Copy, Eq, Show)
 pub enum ModuleFormat {
+    /// ECMAScript, passed to the engine unchanged.
     JavaScript,
+    /// TypeScript, which a runtime must reduce to ECMAScript before evaluating.
     TypeScript,
+}
+
+/// The module type declared by the nearest `package.json` `"type"` field.
+@derive(Copy, Eq, Show)
+pub enum PackageType {
+    /// `"type": "module"` — `.js` and `.ts` files are treated as ESM/TS modules.
+    Module,
+    /// `"type": "commonjs"` — `.js` files are CommonJS.
+    CommonJs,
+    /// `"type"` is omitted — `.js` defaults to CommonJS in npm packages.
+    Unspecified,
+}
+
+/// How an `npm:` package file is loaded when confined CommonJS is enabled.
+@derive(Copy, Eq, Show)
+pub enum NpmLoadKind {
+    Esm { format: ModuleFormat },
+    CommonJs,
     Json,
-    Unsupported { ext: str },
+    Asset,
+}
+
+/// Error raised when a module path is not an executable module format.
+@derive(Eq, Show)
+pub struct FormatError {
+    pub reason: str,
 }
 
 /// Permission error raised when a runtime operation is denied by policy.
@@ -33,6 +60,313 @@ pub struct Permissions {
     pub net: PermissionRule,
     pub run: PermissionRule,
     pub ffi: bool,
+}
+
+priv const JSX_REASON: str = "JSX and TSX are not implemented; use .ts, .mts, or .vts, or transpile the JSX first"
+priv const CTS_REASON: str = "CommonJS TypeScript (.cts) is not supported; use .ts, .mts, or .vts instead"
+priv const DECLARATION_REASON: str = "declaration files (.d.ts, .d.mts, .d.vts, and .d.cts) describe types and contain no runnable code"
+priv const COMMONJS_REASON: str = "the .cjs extension is not supported; vaeljs runs ECMAScript modules"
+priv const PACKAGE_COMMONJS_REASON: str = "CommonJS modules (.js without \"type\": \"module\") are not supported; vaeljs runs ECMAScript modules"
+priv const PACKAGE_EXPLICIT_COMMONJS_REASON: str = "CommonJS modules (.js under \"type\": \"commonjs\") are not supported; vaeljs runs ECMAScript modules"
+priv const PACKAGE_TS_TYPE_REASON: str = "TypeScript (.ts) inside a package requires \"type\": \"module\" in the nearest package.json"
+priv const PACKAGE_EXTENSIONLESS_REASON: str = "extensionless files inside a package are not supported; use .mjs, .vjs, .mts, .vts, or .js/.ts under \"type\": \"module\""
+priv const JSON_REASON: str = "ERR_IMPORT_ATTRIBUTE_MISSING: JSON modules require an import attribute `with { type: \"json\" }`"
+priv const WASM_REASON: str = "WebAssembly modules are not implemented; only ECMAScript modules are loaded"
+priv const NATIVE_REASON: str = "native addons are not implemented"
+
+/// ASCII-lowercases a string without touching non-ASCII bytes.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    let tail = s[prefix.len()..s.len()]
+    let b = std.bytes.Bytes.with_capacity(tail.len())
+    b.push_str(tail)
+    .Some(b.to_str() ?? "")
+}
+
+priv fn normalize_blocked_entry(entry: str) -> str {
+    let lower = to_ascii_lower(entry)
+    let end = lower.len()
+    while end > 0 && lower.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slice = lower[0..end]
+    let b = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_str(slice)
+    b.to_str() ?? ""
+}
+
+priv fn blocked_aliases(specifier: str) -> Option<str> {
+    let prefix = if specifier.starts_with("node:") { "node:" } else { "" }
+    let rest = if specifier.starts_with("node:") {
+        strip_prefix_str(specifier, "node:") ?? ""
+    } else {
+        specifier.clone()
+    }
+    if rest == "sys" || rest.starts_with("sys/") {
+        let tail = strip_prefix_str(rest, "sys") ?? ""
+        return .Some("${prefix}util$tail")
+    }
+    if rest == "util" || rest.starts_with("util/") {
+        let tail = strip_prefix_str(rest, "util") ?? ""
+        return .Some("${prefix}sys$tail")
+    }
+    .None
+}
+
+priv fn push_unique(mut out: Vec<str>, val: str) {
+    if !out.contains(val) {
+        out.push(val.clone())
+    }
+}
+
+priv fn push_blocked_variants(specifier: str, include_prefixes: bool, mut out: Vec<str>) {
+    let current = specifier.clone()
+    loop () {
+        push_unique(mut out, current)
+        if strip_prefix_str(current, "node:") is .Some(bare) {
+            push_unique(mut out, bare)
+        }
+        if blocked_aliases(current) is .Some(alias) {
+            push_unique(mut out, alias)
+            if strip_prefix_str(alias, "node:") is .Some(bare_alias) {
+                push_unique(mut out, bare_alias)
+            }
+        }
+        if !include_prefixes {
+            break
+        }
+        let pos = last_slash(current)
+        let .Some(idx) = pos else {
+            break
+        }
+        let head = current[0..idx]
+        let b = std.bytes.Bytes.with_capacity(head.len())
+        b.push_str(head)
+        current = b.to_str() ?? ""
+        continue()
+    }
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when canonical builtin `canonical` is disabled by `blocked`.
+///
+/// Blocking a parent module also blocks every `/`-separated subpath (`node:fs` blocks
+/// `node:fs/promises`, `vael:db` blocks `vael:db/migrate`), bare and `node:`-prefixed
+/// forms match alike, and `node:sys` is treated as an alias of `node:util` (including
+/// subpaths). Blocking a subpath does not block its parent.
+pub fn is_builtin_blocked(canonical: str, blocked: [str]) -> bool {
+    let norm = normalize_blocked_entry(canonical)
+    let canonical_forms = Vec.new<str>()
+    push_blocked_variants(norm, true, mut canonical_forms)
+    for raw_entry in blocked {
+        let entry = normalize_blocked_entry(raw_entry)
+        if entry.is_empty() {
+            continue
+        }
+        let entry_forms = Vec.new<str>()
+        push_blocked_variants(entry, false, mut entry_forms)
+        for cand in canonical_forms {
+            if entry_forms.contains(cand) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns the filename component of a POSIX or Windows path.
+pub fn file_name(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            let tail = path[(i + 1)..n]
+            let b = std.bytes.Bytes.with_capacity(tail.len())
+            b.push_str(tail)
+            return b.to_str() ?? ""
+        }
+    }
+    path.clone()
+}
+
+/// Returns whether a path is a TypeScript declaration file (`.d.ts`, `.d.mts`, `.d.vts`, `.d.cts`).
+pub fn is_declaration_file(path: str) -> bool {
+    let lower = to_ascii_lower(file_name(path))
+    lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.vts")
+        || lower.ends_with(".d.cts")
+}
+
+/// Extracts the lowercase file extension (without leading `.`), or `.None` if absent.
+/// Leading dotfiles like `.bashrc` have no extension (matching Rust `Path::extension`).
+pub fn file_extension(path: str) -> Option<str> {
+    let name = file_name(path)
+    let n = name.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i == 0 || i + 1 >= n {
+                return .None
+            }
+            let tail = name[(i + 1)..n]
+            let b = std.bytes.Bytes.with_capacity(tail.len())
+            b.push_str(tail)
+            return .Some(to_ascii_lower(b.to_str() ?? ""))
+        }
+    }
+    .None
+}
+
+/// Returns the format of a file, or fails with the exact VaelJS diagnostic reason.
+pub fn module_format(path: str) -> ModuleFormat fails { FormatError } {
+    if is_declaration_file(path) {
+        fail FormatError { reason: DECLARATION_REASON }
+    }
+    let .Some(ext) = file_extension(path) else {
+        return .JavaScript
+    }
+    match ext {
+        "js" | "mjs" | "vjs" => .JavaScript,
+        "ts" | "mts" | "vts" => .TypeScript,
+        "tsx" | "jsx" => fail FormatError { reason: JSX_REASON },
+        "cts" => fail FormatError { reason: CTS_REASON },
+        "cjs" => fail FormatError { reason: COMMONJS_REASON },
+        "json" => fail FormatError { reason: JSON_REASON },
+        "wasm" => fail FormatError { reason: WASM_REASON },
+        "node" => fail FormatError { reason: NATIVE_REASON },
+        _ => fail FormatError {
+            reason: "unknown module extension `.$ext`; vaeljs loads ECMAScript modules (.js, .mjs, or .vjs) and erasable TypeScript (.ts, .mts, or .vts)",
+        },
+    }
+}
+
+/// Returns the format of a file inside a package whose nearest `package.json` declares `nearest_type`.
+pub fn package_module_format(path: str, nearest_type: PackageType) -> ModuleFormat fails { FormatError } {
+    if is_declaration_file(path) {
+        fail FormatError { reason: DECLARATION_REASON }
+    }
+    let .Some(ext) = file_extension(path) else {
+        fail FormatError { reason: PACKAGE_EXTENSIONLESS_REASON }
+    }
+    match ext {
+        "mjs" | "vjs" => .JavaScript,
+        "mts" | "vts" => .TypeScript,
+        "js" => match nearest_type {
+            .Module => .JavaScript,
+            .CommonJs => fail FormatError { reason: PACKAGE_EXPLICIT_COMMONJS_REASON },
+            .Unspecified => fail FormatError { reason: PACKAGE_COMMONJS_REASON },
+        },
+        "ts" => match nearest_type {
+            .Module => .TypeScript,
+            .CommonJs | .Unspecified => fail FormatError { reason: PACKAGE_TS_TYPE_REASON },
+        },
+        "tsx" | "jsx" => fail FormatError { reason: JSX_REASON },
+        "cts" => fail FormatError { reason: CTS_REASON },
+        "cjs" => fail FormatError { reason: COMMONJS_REASON },
+        "json" => fail FormatError { reason: JSON_REASON },
+        "wasm" => fail FormatError { reason: WASM_REASON },
+        "node" => fail FormatError { reason: NATIVE_REASON },
+        _ => fail FormatError {
+            reason: "unknown module extension `.$ext`; vaeljs loads ECMAScript modules (.mjs, .vjs, or .js under \"type\": \"module\") and erasable TypeScript (.mts, .vts, or .ts under \"type\": \"module\")",
+        },
+    }
+}
+
+/// Classifies a file inside an `npm:` package for the confined CommonJS loader.
+pub fn npm_load_kind(path: str, nearest_type: PackageType) -> NpmLoadKind fails { FormatError } {
+    if is_declaration_file(path) {
+        fail FormatError { reason: DECLARATION_REASON }
+    }
+    let .Some(ext) = file_extension(path) else {
+        fail FormatError { reason: PACKAGE_EXTENSIONLESS_REASON }
+    }
+    match ext {
+        "mjs" | "vjs" => NpmLoadKind.Esm { format: .JavaScript },
+        "mts" | "vts" => NpmLoadKind.Esm { format: .TypeScript },
+        "js" => match nearest_type {
+            .Module => NpmLoadKind.Esm { format: .JavaScript },
+            .CommonJs | .Unspecified => .CommonJs,
+        },
+        "ts" => match nearest_type {
+            .Module => NpmLoadKind.Esm { format: .TypeScript },
+            .CommonJs | .Unspecified => fail FormatError { reason: PACKAGE_TS_TYPE_REASON },
+        },
+        "cjs" => .CommonJs,
+        "json" => .Json,
+        "tsx" | "jsx" => fail FormatError { reason: JSX_REASON },
+        "cts" => fail FormatError { reason: CTS_REASON },
+        "wasm" => fail FormatError { reason: WASM_REASON },
+        "node" => fail FormatError { reason: NATIVE_REASON },
+        _ => fail FormatError {
+            reason: "unknown module extension `.$ext`; vaeljs loads ECMAScript modules (.mjs, .vjs, or .js under \"type\": \"module\") and erasable TypeScript (.mts, .vts, or .ts under \"type\": \"module\")",
+        },
+    }
+}
+
+/// Returns whether a specifier is written as a filesystem path rather than a bare module name.
+/// Recognizes POSIX absolute/relative paths and Windows relative/UNC paths.
+pub fn is_path_specifier(specifier: str) -> bool {
+    specifier.starts_with("/")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\")
+        || specifier.starts_with("\\\\")
+}
+
+/// Returns `true` if `specifier` names a built-in `vael:*` or `node:*` module.
+pub fn is_builtin_specifier(specifier: str) -> bool {
+    specifier.starts_with("vael:") || specifier.starts_with("node:")
+}
+
+/// Wraps a JSON document as an ES module default export.
+pub fn render_json_facade(json_src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json_src.len() + 24)
+    out.push_str("export default ")
+    out.push_str(json_src.trim())
+    out.push_str(";\n")
+    out.to_str() ?? "export default null;\n"
+}
+
+/// Normalizes a specifier relative to `base_file` when `specifier` is relative.
+pub fn resolve_relative_path(base_file: str, specifier: str) -> str {
+    if !specifier.starts_with("./") && !specifier.starts_with("../") {
+        return specifier.clone()
+    }
+    let dir = std.path.parent(base_file) catch {
+        NotFound { .. } => ".",
+    }
+    std.path.normalize(std.path.join(dir, specifier))
 }
 
 /// Returns a deny-by-default permission set.
@@ -117,79 +451,4 @@ pub fn Permissions.check_ffi(p: Permissions) fails { PermissionError } {
     if !p.ffi {
         fail PermissionError.Denied { domain: "ffi", target: "native" }
     }
-}
-
-/// Extracts the lowercase file extension (without leading `.`), or `""` if none.
-pub fn file_extension(path: str) -> str {
-    let n = path.len()
-    let i = n
-    while i > 0 {
-        i -= 1
-        let ch = path.byte(i)
-        if ch == '/' || ch == '\\' {
-            return ""
-        }
-        if ch == '.' {
-            if i + 1 >= n {
-                return ""
-            }
-            let out = std.bytes.Bytes.with_capacity(n - (i + 1))
-            for j in (i + 1)..n {
-                let b = path.byte(j)
-                if b >= 'A' && b <= 'Z' {
-                    out.push_byte(b + 32u8)
-                } else {
-                    out.push_byte(b)
-                }
-            }
-            return out.to_str() ?? ""
-        }
-    }
-    ""
-}
-
-/// Classifies a module file path into its executable format.
-pub fn module_format(path: str) -> ModuleFormat {
-    let ext = file_extension(path)
-    match ext {
-        "js" | "mjs" | "cjs" | "vjs" => .JavaScript,
-        "ts" | "mts" | "cts" | "vts" => .TypeScript,
-        "json" => .Json,
-        _ => ModuleFormat.Unsupported { ext },
-    }
-}
-
-/// Returns `true` if `specifier` is a relative, absolute, or `file://` path.
-pub fn is_file_specifier(specifier: str) -> bool {
-    specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier.starts_with("/")
-        || specifier.starts_with("file://")
-}
-
-/// Returns `true` if `specifier` names a built-in `vael:*` or `node:*` module.
-pub fn is_builtin_specifier(specifier: str) -> bool {
-    specifier.starts_with("vael:") || specifier.starts_with("node:")
-}
-
-/// Wraps a JSON document as an ES module default export.
-pub fn render_json_facade(json_src: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(json_src.len() + 24)
-    out.push_str("export default ")
-    out.push_str(json_src.trim())
-    out.push_str(";\n")
-    out.to_str() catch {
-        std.Malformed { .. } => "export default null;\n",
-    }
-}
-
-/// Normalizes a specifier relative to `base_file` when `specifier` is relative.
-pub fn resolve_relative_path(base_file: str, specifier: str) -> str {
-    if !specifier.starts_with("./") && !specifier.starts_with("../") {
-        return specifier.clone()
-    }
-    let dir = std.path.parent(base_file) catch {
-        NotFound { .. } => ".",
-    }
-    std.path.normalize(std.path.join(dir, specifier))
 }

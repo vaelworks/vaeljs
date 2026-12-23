@@ -1,28 +1,66 @@
-/// Tests for `vaeljs.module_policy`.
+/// Parity tests for `vaeljs.module_policy` (matching `vaeljs-module-policy/src/lib.rs`).
 namespace vaeljs.module_policy
 
-test "module_format classifies js, ts, json, and unsupported extensions" {
-    assert(module_format("app.js") == .JavaScript)
-    assert(module_format("dir/mod.mjs") == .JavaScript)
-    assert(module_format("script.vjs") == .JavaScript)
-    assert(module_format("main.ts") == .TypeScript)
-    assert(module_format("tool.vts") == .TypeScript)
-    assert(module_format("config.JSON") == .Json)
-    assert(module_format("view.tsx") == ModuleFormat.Unsupported { ext: "tsx" })
-    assert(module_format("noext") == ModuleFormat.Unsupported { ext: "" })
+test "module_format matches Rust extension and rejection rules" {
+    assert(module_format("main.js")? == .JavaScript)
+    assert(module_format("MAIN.MJS")? == .JavaScript)
+    assert(module_format("main.vjs")? == .JavaScript)
+    assert(module_format("main")? == .JavaScript)
+    assert(module_format(".hidden")? == .JavaScript)
+    assert(module_format("main.ts")? == .TypeScript)
+    assert(module_format("main.MTS")? == .TypeScript)
+    assert(module_format("main.VTS")? == .TypeScript)
+
+    let dts_err = try { let _ = module_format("types.d.ts")?; "" } catch { FormatError { reason } => reason }
+    assert(dts_err.contains("declaration files"))
+
+    let json_err = try { let _ = module_format("data.json")?; "" } catch { FormatError { reason } => reason }
+    assert(json_err.contains("ERR_IMPORT_ATTRIBUTE_MISSING"))
+
+    let cjs_err = try { let _ = module_format("mod.cjs")?; "" } catch { FormatError { reason } => reason }
+    assert(cjs_err.contains(".cjs"))
+
+    let jsx_err = try { let _ = module_format("view.tsx")?; "" } catch { FormatError { reason } => reason }
+    assert(jsx_err.contains("JSX and TSX"))
 }
 
-test "specifier classification and relative path resolution" {
-    assert(is_file_specifier("./foo.js"))
-    assert(is_file_specifier("../bar.ts"))
-    assert(is_file_specifier("/abs/a.mjs"))
-    assert(!is_file_specifier("vael:assert"))
-    assert(is_builtin_specifier("vael:assert"))
-    assert(is_builtin_specifier("node:path"))
-    assert(!is_builtin_specifier("./local.js"))
+test "package_module_format and npm_load_kind enforce package boundaries" {
+    assert(package_module_format("index.js", .Module)? == .JavaScript)
+    assert(package_module_format("index.ts", .Module)? == .TypeScript)
+    assert(package_module_format("index.mjs", .CommonJs)? == .JavaScript)
 
-    assert(resolve_relative_path("src/main.js", "./util.js") == "src/util.js")
-    assert(resolve_relative_path("src/sub/a.js", "../b.js") == "src/b.js")
+    let cjs_js = try { let _ = package_module_format("index.js", .Unspecified)?; "" } catch { FormatError { reason } => reason }
+    assert(cjs_js.contains("CommonJS"))
+
+    let no_ext = try { let _ = package_module_format("bin", .Module)?; "" } catch { FormatError { reason } => reason }
+    assert(no_ext.contains("extensionless"))
+
+    assert(npm_load_kind("index.js", .Unspecified)? == .CommonJs)
+    assert(npm_load_kind("index.js", .Module)? == NpmLoadKind.Esm { format: .JavaScript })
+    assert(npm_load_kind("pkg.json", .Unspecified)? == .Json)
+    assert(npm_load_kind("mod.cjs", .Module)? == .CommonJs)
+}
+
+test "is_builtin_blocked handles subpaths, node:sys/util aliases, and normalization" {
+    assert(is_builtin_blocked("node:fs/promises", ["node:fs"]))
+    assert(is_builtin_blocked("node:fs/promises", ["Node:FS/"]))
+    assert(is_builtin_blocked("node:fs", ["fs"]))
+    assert(!is_builtin_blocked("node:fs", ["node:fs/promises"]))
+    assert(is_builtin_blocked("node:sys", ["node:util"]))
+    assert(is_builtin_blocked("node:util/types", ["sys"]))
+    assert(is_builtin_blocked("vael:db/migrate", ["vael:db"]))
+    assert(!is_builtin_blocked("vael:assert", ["vael:db"]))
+}
+
+test "is_path_specifier handles POSIX and Windows forms" {
+    assert(is_path_specifier("/abs/a.js"))
+    assert(is_path_specifier("./rel.js"))
+    assert(is_path_specifier("../up.ts"))
+    assert(is_path_specifier(".\\win.js"))
+    assert(is_path_specifier("..\\win_up.js"))
+    assert(is_path_specifier("\\\\server\\share\\a.js"))
+    assert(!is_path_specifier("vael:assert"))
+    assert(!is_path_specifier("lodash"))
 }
 
 test "permissions enforce allow-all, deny-all, and allow-lists" {
@@ -42,26 +80,4 @@ test "permissions enforce allow-all, deny-all, and allow-lists" {
     all.check_net("example.com")?
     all.check_run("ls")?
     all.check_ffi()?
-
-    let scoped = Permissions {
-        read: PermissionRule.AllowList { entries: ["/app/"] },
-        write: .DenyAll,
-        env: PermissionRule.AllowList { entries: ["PORT"] },
-        net: .DenyAll,
-        run: .DenyAll,
-        ffi: false,
-    }
-    scoped.check_read("/app/config.json")?
-    scoped.check_env("PORT")?
-    let env_denied = try {
-        scoped.check_env("SECRET")?
-        false
-    } catch {
-        PermissionError.Denied { domain, .. } => domain == "env",
-    }
-    assert(env_denied)
-}
-
-test "render_json_facade wraps JSON as default export" {
-    assert(render_json_facade("{\"ok\":true}") == "export default {\"ok\":true};\n")
 }

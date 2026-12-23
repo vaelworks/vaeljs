@@ -1,0 +1,68 @@
+/// Parity tests for `vaeljs.module_policy` import attributes (`import_attr.rs`).
+namespace vaeljs.module_policy
+
+test "import attribute validation rejects unknown keys, duplicates, and wrong case" {
+    assert(validate_attributes([])? == .None)
+    assert(validate_attributes([ImportAttrPair { key: "type", value: "json" }])? == .Some(.Json))
+    assert(validate_attributes([ImportAttrPair { key: "type", value: "text" }])? == .Some(.Text))
+    assert(validate_attributes([ImportAttrPair { key: "type", value: "bytes" }])? == .Some(.Bytes))
+
+    let upper_code = try {
+        let _ = parse_type_value("JSON")?
+        ""
+    } catch {
+        ImportAttrError { code, .. } => code,
+    }
+    assert(upper_code == ERR_IMPORT_ATTRIBUTE_UNSUPPORTED)
+
+    let dup_code = try {
+        let _ = validate_attributes([
+            ImportAttrPair { key: "type", value: "json" },
+            ImportAttrPair { key: "type", value: "json" },
+        ])?
+        ""
+    } catch {
+        ImportAttrError { code, .. } => code,
+    }
+    assert(dup_code == ERR_IMPORT_ATTRIBUTE_UNSUPPORTED)
+}
+
+test "reject_builtin_attribute blocks vael:, node:, and internal host schemes" {
+    let c1 = try { reject_builtin_attribute("VAEL:assert", .Text)?; "" } catch { ImportAttrError { code, .. } => code }
+    assert(c1 == ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE)
+
+    let c2 = try { reject_builtin_attribute("vael-npm-cjs:runtime", .Bytes)?; "" } catch { ImportAttrError { code, .. } => code }
+    assert(c2 == ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE)
+
+    reject_builtin_attribute("./data.json", .Json)?
+}
+
+test "validate_json enforces RFC 8259, BOM stripping, and 256-depth cap" {
+    validate_json("{\"a\":1,\"__proto__\":[true,false,null,-1.5e+2]}")?
+    validate_json("\u{feff}{\"bom\":true}")?
+
+    let trailing_ok = try { validate_json("{\"a\":1,}")?; true } catch { ImportAttrError { .. } => false }
+    assert(!trailing_ok)
+
+    let deep = std.bytes.Bytes.with_capacity(600)
+    for _ in 0..260 { deep.push_byte('[') }
+    for _ in 0..260 { deep.push_byte(']') }
+    let deep_str = deep.to_str() ?? ""
+    let deep_ok = try { validate_json(deep_str)?; true } catch { ImportAttrError { .. } => false }
+    assert(!deep_ok)
+}
+
+test "content type and allow_json_body prevent HTML/JS confusion" {
+    assert(content_type_is_json("Application/Problem+JSON; charset=utf-8"))
+    assert(content_type_is_html("Text/HTML; charset=utf-8"))
+    assert(content_type_is_javascript("application/javascript"))
+
+    allow_json_body("data.json", .None)?
+    allow_json_body("api/items", .Some("application/json"))?
+
+    let html_ok = try { allow_json_body("fake.json", .Some("text/html"))?; true } catch { ImportAttrError { .. } => false }
+    assert(!html_ok)
+
+    let js_ok = try { allow_json_body("fake.json", .Some("text/javascript"))?; true } catch { ImportAttrError { .. } => false }
+    assert(!js_ok)
+}
