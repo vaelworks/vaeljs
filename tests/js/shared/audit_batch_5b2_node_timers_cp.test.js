@@ -557,28 +557,43 @@ test("NCP-04/09/13/18 child ids are private; unread streams still close and rele
     });
     assert.deepEqual(events, [["exit", 0], ["close", 0]]);
     // Throwing close listener must not leak the native slot (NCP-13):
-    // spawn many unread children sequentially; slot cap is 256, so a leak
+    // spawn many unread children; slot cap is 256, so a leak
     // would brick spawn well before 300 iterations.
     const { file: spamFile } = tempScript("spam.mjs", `import process from "node:process";\nprocess.stdout.write("y".repeat(20000));\n`);
-    // Fast native writer on Unix keeps this loop well inside test timeouts;
-    // the point is >256 sequential unread children (the old bricking cap).
+    // Fast native writer on Unix keeps this well inside test timeouts;
+    // the point is >256 unread children (the old bricking cap).
     // On Windows, spawning this engine 270 times blows the harness
     // per-test timeout (each self-spawn costs a full engine startup), so
     // use cmd.exe as the fast native writer (the /bin/dd equivalent):
     // it emits ~6KB of unread stdout and exits immediately.
+    // 270 strictly-sequential cmd.exe spawns also exceed the 90s timeout
+    // on loaded Windows CI, so run in concurrent batches of 8 (still
+    // 32x below the 256 slot cap, so a native slot leak still triggers
+    // EMFILE well before 270).
     const spamCmd = isWin ? (process.env.ComSpec || "cmd.exe") : "/bin/dd";
     const spamArgs = isWin ? ["/d", "/s", "/c", `echo ${"y".repeat(6000)}`] : ["if=/dev/zero", "bs=1024", "count=20"];
-    // REV-7: every sequential unread child must close cleanly with
+    // REV-7: every unread child must close cleanly with
     // code 0. Resolving on 'error' would mask EMFILE slot leaks (the
     // exact regression this loop exists to catch), so reject instead.
-    for (let i = 0; i < 270; i++) {
-        const child = spawn(spamCmd, spamArgs, { stdio: ["ignore", "pipe", "ignore"] });
-        const code = await new Promise((resolve, reject) => {
-            child.on("close", resolve);
-            child.on("error", reject);
-            cbSetTimeout(() => reject(new Error(`unread child #${i} close never fired`)), 8000).unref();
+    let done = 0;
+    while (done < 270) {
+        const batchSize = Math.min(8, 270 - done);
+        const batchStart = done;
+        const codes = await Promise.all(
+            Array.from({ length: batchSize }, (_, j) => {
+                const i = batchStart + j;
+                const child = spawn(spamCmd, spamArgs, { stdio: ["ignore", "pipe", "ignore"] });
+                return new Promise((resolve, reject) => {
+                    child.on("close", resolve);
+                    child.on("error", reject);
+                    cbSetTimeout(() => reject(new Error(`unread child #${i} close never fired`)), 8000).unref();
+                });
+            }),
+        );
+        codes.forEach((code, j) => {
+            assert.strictEqual(code, 0, `unread child #${batchStart + j} closed with code ${code} (slot leak / EMFILE?)`);
         });
-        assert.strictEqual(code, 0, `unread child #${i} closed with code ${code} (slot leak / EMFILE?)`);
+        done += batchSize;
     }
     const ok = spawnSync(process.execPath, ["-e", "console.log(1)"], { encoding: "utf8" });
     assert.strictEqual(ok.status, 0);
