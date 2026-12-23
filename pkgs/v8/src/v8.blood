@@ -1,0 +1,307 @@
+/// Safe Blood bindings to V8 via Deno's `rusty_v8` (`v8` 158.1.0) C ABI.
+///
+/// `Isolate` is a linear handle that owns a V8 isolate, default `ArrayBuffer::Allocator`,
+/// primary `v8::Context`, and virtual ES module registry. Call `Isolate.close` (typically
+/// via `defer iso.close()`) to release native resources deterministically.
+namespace vaeljs.v8
+
+/// Error raised by V8 isolate or evaluation operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidArgument { detail: str },
+    OutOfMemory { detail: str },
+    Exception { message: str },
+    PendingPromise { detail: str },
+    BufferTooSmall { required: u64 },
+}
+
+/// JavaScript value kind returned alongside stringified evaluation results.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Undefined,
+    Null,
+    Bool,
+    Number,
+    String,
+    Object,
+    Function,
+    Symbol,
+    BigInt,
+}
+
+/// Result of evaluating a script or reading a global property.
+@derive(Eq, Show)
+pub struct EvalValue {
+    pub kind: ValueKind,
+    pub text: str,
+}
+
+/// Owned V8 isolate handle with a primary execution context.
+pub linear struct Isolate {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+priv const DEFAULT_OUT_CAP: u64 = 65_536
+priv const DEFAULT_ERR_CAP: u64 = 4_096
+
+priv fn kind_from_u32(k: u32) -> ValueKind {
+    match k {
+        V8_KIND_NULL => .Null,
+        V8_KIND_BOOL => .Bool,
+        V8_KIND_NUMBER => .Number,
+        V8_KIND_STRING => .String,
+        V8_KIND_OBJECT => .Object,
+        V8_KIND_FUNCTION => .Function,
+        V8_KIND_SYMBOL => .Symbol,
+        V8_KIND_BIGINT => .BigInt,
+        _ => .Undefined,
+    }
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn slice_to_str(buf: [u8], n: u64, fallback: str) -> str {
+    let clamped = if n < buf.len() { n } else { buf.len() }
+    std.text.from_utf8_slice(buf[0..clamped]) catch {
+        std.Malformed { .. } => fallback,
+    }
+}
+
+priv fn map_error(rc: i32, err_buf: [u8], err_len: u64, out_len: u64) -> Error {
+    let msg = slice_to_str(err_buf, err_len, "V8 error")
+    match rc {
+        V8_ERR_INVALID => Error.InvalidArgument { detail: msg },
+        V8_ERR_NOMEM => Error.OutOfMemory { detail: msg },
+        V8_ERR_PENDING => Error.PendingPromise { detail: msg },
+        V8_ERR_BUF_SMALL => Error.BufferTooSmall { required: out_len },
+        _ => Error.Exception { message: msg },
+    }
+}
+
+/// Returns the linked V8 engine version string.
+pub fn version() -> str needs { Native } {
+    let out = std.bytes.Bytes.zeroed(64)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.version(mut out.slice_mut(0, 64), mut out_len)
+    if rc != V8_OK {
+        return "unknown"
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "unknown")
+}
+
+/// Creates a new V8 isolate (initializing the V8 platform once per process).
+pub fn Isolate.new() -> Isolate needs { Native } fails { Error } {
+    let .Some(ptr) = Native.isolate_new() else {
+        fail Error.OutOfMemory { detail: "v8__Isolate__New failed" }
+    }
+    Isolate { ptr }
+}
+
+/// Runs V8's microtask checkpoint on the isolate.
+pub fn Isolate.perform_microtask_checkpoint(iso: Isolate) needs { Native } {
+    Native.isolate_perform_microtask_checkpoint(iso.ptr)
+}
+
+/// Sends a low-memory notification to trigger garbage collection in the isolate.
+pub fn Isolate.low_memory_notification(iso: Isolate) needs { Native } {
+    Native.isolate_low_memory_notification(iso.ptr)
+}
+
+/// Registers (or replaces) an in-memory ES module available to `import` statements.
+pub fn Isolate.register_module(iso: Isolate, name: str, source: str) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let src_b = bytes_from_str(source)
+    let rc = Native.isolate_register_module(iso.ptr, name_b.view_of(), src_b.view_of())
+    if rc != V8_OK {
+        fail Error.InvalidArgument { detail: "failed to register module '$name'" }
+    }
+}
+
+/// Removes all registered virtual ES modules from the isolate.
+pub fn Isolate.clear_modules(iso: Isolate) needs { Native } {
+    Native.isolate_clear_modules(iso.ptr)
+}
+
+/// Disposes the V8 isolate and releases its allocator and context.
+pub fn Isolate.close(move iso: Isolate) needs { Native } {
+    let Isolate { ptr } = move iso
+    if !ptr.is_null() {
+        Native.isolate_free(ptr)
+    }
+}
+
+/// Evaluates classic JavaScript source code, runs microtasks, and returns its value.
+pub fn Isolate.eval(iso: Isolate, code: str, filename: str) -> EvalValue needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let out_kind: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_script(
+        iso.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut out_kind,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    EvalValue {
+        kind: kind_from_u32(out_kind),
+        text: slice_to_str(out.view_of(), out_len.to_u64(), ""),
+    }
+}
+
+/// Evaluates JavaScript source code and returns `JSON.stringify` of the result.
+pub fn Isolate.eval_json(iso: Isolate, code: str, filename: str) -> str needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_json(
+        iso.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "")
+}
+
+/// Evaluates an ES module (supporting top-level `await` and `import` of registered modules),
+/// drains microtasks, verifies Promise settlement, and returns the module namespace as JSON.
+pub fn Isolate.eval_module(iso: Isolate, code: str, filename: str) -> str needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_module(
+        iso.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "{}")
+}
+
+/// Reads a property from `globalThis` as an `EvalValue`.
+pub fn Isolate.get_global(iso: Isolate, name: str) -> EvalValue needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let out_kind: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.get_global_str(
+        iso.ptr,
+        name_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut out_kind,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    EvalValue {
+        kind: kind_from_u32(out_kind),
+        text: slice_to_str(out.view_of(), out_len.to_u64(), ""),
+    }
+}
+
+/// Sets a string property on `globalThis`.
+pub fn Isolate.set_global_str(iso: Isolate, name: str, val: str) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let val_b = bytes_from_str(val)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.set_global_str(
+        iso.ptr,
+        name_b.view_of(),
+        val_b.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Sets a numeric (`f64`) property on `globalThis`.
+pub fn Isolate.set_global_f64(iso: Isolate, name: str, val: f64) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.set_global_f64(
+        iso.ptr,
+        name_b.view_of(),
+        val,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Sets a boolean property on `globalThis`.
+pub fn Isolate.set_global_bool(iso: Isolate, name: str, val: bool) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let v: u32 = if val { 1u32 } else { 0u32 }
+    let rc = Native.set_global_bool(
+        iso.ptr,
+        name_b.view_of(),
+        v,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Parses `json` and binds the resulting value as a property on `globalThis`.
+pub fn Isolate.set_global_json(iso: Isolate, name: str, json: str) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let json_b = bytes_from_str(json)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.set_global_json(
+        iso.ptr,
+        name_b.view_of(),
+        json_b.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != V8_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}

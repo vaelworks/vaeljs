@@ -1,0 +1,403 @@
+/// Safe Blood bindings to NeoTales' patched QuickJS-NG 0.18.0 JavaScript engine.
+///
+/// Linear handles (`Runtime`, `Context`) enforce deterministic teardown via `close`.
+/// ES modules support top-level `await` (including the fork's TLA settlement and
+/// rejection-order patches) and virtual module resolution via `Runtime.register_module`.
+namespace vaeljs.quickjs
+
+/// Error raised by QuickJS runtime or evaluation operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidArgument { detail: str },
+    OutOfMemory { detail: str },
+    Exception { message: str },
+    PendingPromise { detail: str },
+    BufferTooSmall { required: u64 },
+}
+
+/// JavaScript value kind returned alongside stringified evaluation results.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Undefined,
+    Null,
+    Bool,
+    Number,
+    String,
+    Object,
+    Function,
+    Symbol,
+    BigInt,
+}
+
+/// Result of evaluating a script or reading a global property.
+@derive(Eq, Show)
+pub struct EvalValue {
+    pub kind: ValueKind,
+    pub text: str,
+}
+
+/// Owned QuickJS runtime handle. Must be released with `Runtime.close` after all
+/// `Context` handles created from it have been closed.
+pub linear struct Runtime {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Owned QuickJS execution context handle. Must be released with `Context.close`
+/// before its parent `Runtime` is closed.
+pub linear struct Context {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+priv const DEFAULT_OUT_CAP: u64 = 65_536
+priv const DEFAULT_ERR_CAP: u64 = 4_096
+
+priv fn kind_from_u32(k: u32) -> ValueKind {
+    match k {
+        QJS_KIND_NULL => .Null,
+        QJS_KIND_BOOL => .Bool,
+        QJS_KIND_NUMBER => .Number,
+        QJS_KIND_STRING => .String,
+        QJS_KIND_OBJECT => .Object,
+        QJS_KIND_FUNCTION => .Function,
+        QJS_KIND_SYMBOL => .Symbol,
+        QJS_KIND_BIGINT => .BigInt,
+        _ => .Undefined,
+    }
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn slice_to_str(buf: [u8], n: u64, fallback: str) -> str {
+    let clamped = if n < buf.len() { n } else { buf.len() }
+    std.text.from_utf8_slice(buf[0..clamped]) catch {
+        std.Malformed { .. } => fallback,
+    }
+}
+
+priv fn map_error(rc: i32, err_buf: [u8], err_len: u64, out_len: u64) -> Error {
+    let msg = slice_to_str(err_buf, err_len, "QuickJS error")
+    match rc {
+        QJS_ERR_INVALID => Error.InvalidArgument { detail: msg },
+        QJS_ERR_NOMEM => Error.OutOfMemory { detail: msg },
+        QJS_ERR_PENDING => Error.PendingPromise { detail: msg },
+        QJS_ERR_BUF_SMALL => Error.BufferTooSmall { required: out_len },
+        _ => Error.Exception { message: msg },
+    }
+}
+
+/// Returns the vendored QuickJS-NG engine version string.
+pub fn version() -> str needs { Native } {
+    let out = std.bytes.Bytes.zeroed(64)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.version(mut out.slice_mut(0, 64), mut out_len)
+    if rc != QJS_OK {
+        return "unknown"
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "unknown")
+}
+
+/// Creates a new QuickJS runtime with the virtual ES module loader installed.
+pub fn Runtime.new() -> Runtime needs { Native } fails { Error } {
+    let .Some(ptr) = Native.rt_new() else {
+        fail Error.OutOfMemory { detail: "JS_NewRuntime returned NULL" }
+    }
+    Runtime { ptr }
+}
+
+/// Sets the runtime heap memory limit in bytes (0 disables the limit).
+pub fn Runtime.set_memory_limit(rt: Runtime, limit: u64) needs { Native } {
+    Native.rt_set_memory_limit(rt.ptr, std.ffi.CSize.from_u64(limit))
+}
+
+/// Sets the maximum JS call stack size in bytes (0 disables the limit).
+pub fn Runtime.set_max_stack_size(rt: Runtime, stack_size: u64) needs { Native } {
+    Native.rt_set_max_stack_size(rt.ptr, std.ffi.CSize.from_u64(stack_size))
+}
+
+/// Sets the GC trigger threshold in bytes.
+pub fn Runtime.set_gc_threshold(rt: Runtime, threshold: u64) needs { Native } {
+    Native.rt_set_gc_threshold(rt.ptr, std.ffi.CSize.from_u64(threshold))
+}
+
+/// Triggers a garbage collection cycle.
+pub fn Runtime.run_gc(rt: Runtime) needs { Native } {
+    Native.rt_run_gc(rt.ptr)
+}
+
+/// Returns `true` if there is at least one pending microtask / Promise job.
+pub fn Runtime.is_job_pending(rt: Runtime) -> bool needs { Native } {
+    Native.rt_is_job_pending(rt.ptr) != 0i32
+}
+
+/// Executes one pending job. Returns `true` if a job was executed, `false` if none were queued.
+pub fn Runtime.execute_pending_job(rt: Runtime) -> bool needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.rt_execute_pending_job(rt.ptr, mut err_buf.slice_mut(0, DEFAULT_ERR_CAP), mut err_len)
+    if rc < 0i32 {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+    rc > 0i32
+}
+
+/// Registers (or replaces) an in-memory ES module available to `import` statements.
+pub fn Runtime.register_module(rt: Runtime, name: str, source: str) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let src_b = bytes_from_str(source)
+    let rc = Native.rt_register_module(rt.ptr, name_b.view_of(), src_b.view_of())
+    if rc != QJS_OK {
+        fail Error.InvalidArgument { detail: "failed to register module '$name'" }
+    }
+}
+
+/// Removes all registered virtual ES modules from the runtime.
+pub fn Runtime.clear_modules(rt: Runtime) needs { Native } {
+    Native.rt_clear_modules(rt.ptr)
+}
+
+/// Creates a new JavaScript execution context inside `rt`.
+pub fn Runtime.new_context(rt: Runtime) -> Context needs { Native } fails { Error } {
+    let .Some(ptr) = Native.ctx_new(rt.ptr) else {
+        fail Error.OutOfMemory { detail: "JS_NewContext returned NULL" }
+    }
+    Context { ptr }
+}
+
+/// Frees the QuickJS runtime. All contexts created from it must already be closed.
+pub fn Runtime.close(move rt: Runtime) needs { Native } {
+    let Runtime { ptr } = move rt
+    if !ptr.is_null() {
+        Native.rt_free(ptr)
+    }
+}
+
+/// Frees the QuickJS execution context.
+pub fn Context.close(move ctx: Context) needs { Native } {
+    let Context { ptr } = move ctx
+    if !ptr.is_null() {
+        Native.ctx_free(ptr)
+    }
+}
+
+/// Evaluates classic JavaScript source code, drains pending jobs, and returns its value.
+pub fn Context.eval(ctx: Context, code: str, filename: str) -> EvalValue needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let out_kind: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_script(
+        ctx.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut out_kind,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    EvalValue {
+        kind: kind_from_u32(out_kind),
+        text: slice_to_str(out.view_of(), out_len.to_u64(), ""),
+    }
+}
+
+/// Evaluates JavaScript source code and returns `JSON.stringify` of the result.
+pub fn Context.eval_json(ctx: Context, code: str, filename: str) -> str needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_json(
+        ctx.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "")
+}
+
+/// Evaluates an ES module (supporting top-level `await` and `import` of registered modules),
+/// drains pending jobs, checks Promise settlement, and returns the module namespace as JSON.
+pub fn Context.eval_module(ctx: Context, code: str, filename: str) -> str needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_module(
+        ctx.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "{}")
+}
+
+/// Reads a property from `globalThis` as an `EvalValue`.
+pub fn Context.get_global(ctx: Context, name: str) -> EvalValue needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let out_kind: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.get_global_str(
+        ctx.ptr,
+        name_b.view_of(),
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut out_kind,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    EvalValue {
+        kind: kind_from_u32(out_kind),
+        text: slice_to_str(out.view_of(), out_len.to_u64(), ""),
+    }
+}
+
+/// Sets a string property on `globalThis`.
+pub fn Context.set_global_str(ctx: Context, name: str, val: str) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let val_b = bytes_from_str(val)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.set_global_str(
+        ctx.ptr,
+        name_b.view_of(),
+        val_b.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Sets a numeric (`f64`) property on `globalThis`.
+pub fn Context.set_global_f64(ctx: Context, name: str, val: f64) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.set_global_f64(
+        ctx.ptr,
+        name_b.view_of(),
+        val,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Sets a boolean property on `globalThis`.
+pub fn Context.set_global_bool(ctx: Context, name: str, val: bool) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let v: u32 = if val { 1u32 } else { 0u32 }
+    let rc = Native.set_global_bool(
+        ctx.ptr,
+        name_b.view_of(),
+        v,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Parses `json` and binds the resulting value as a property on `globalThis`.
+pub fn Context.set_global_json(ctx: Context, name: str, json: str) needs { Native } fails { Error } {
+    let name_b = bytes_from_str(name)
+    let json_b = bytes_from_str(json)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.set_global_json(
+        ctx.ptr,
+        name_b.view_of(),
+        json_b.view_of(),
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), 0)
+    }
+}
+
+/// Compiles JavaScript source (script or ES module) into QuickJS bytecode.
+pub fn Context.compile_bytecode(ctx: Context, code: str, filename: str, is_module: bool) -> Vec<u8> needs { Native } fails { Error } {
+    let code_b = bytes_from_str(code)
+    let file_b = bytes_from_str(filename)
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let mod_flag: u32 = if is_module { 1u32 } else { 0u32 }
+    let rc = Native.compile_bytecode(
+        ctx.ptr,
+        code_b.view_of(),
+        file_b.view_of(),
+        mod_flag,
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    let len = out_len.to_u64()
+    let raw = std.bytes.Bytes.into_vec(move out)
+    raw.slice(0, len)
+}
+
+/// Evaluates QuickJS bytecode previously compiled by `compile_bytecode`.
+pub fn Context.eval_bytecode(ctx: Context, bytecode: [u8]) -> str needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(DEFAULT_ERR_CAP)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.eval_bytecode(
+        ctx.ptr,
+        bytecode,
+        mut out.slice_mut(0, DEFAULT_OUT_CAP),
+        mut out_len,
+        mut err_buf.slice_mut(0, DEFAULT_ERR_CAP),
+        mut err_len,
+    )
+    if rc != QJS_OK {
+        fail map_error(rc, err_buf.view_of(), err_len.to_u64(), out_len.to_u64())
+    }
+    slice_to_str(out.view_of(), out_len.to_u64(), "")
+}

@@ -1,0 +1,748 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#include "quickjs.h"
+
+#define VAEL_QJS_OK             0
+#define VAEL_QJS_ERR_INVALID   -1
+#define VAEL_QJS_ERR_NOMEM     -2
+#define VAEL_QJS_ERR_EXCEPTION -3
+#define VAEL_QJS_ERR_PENDING   -4
+#define VAEL_QJS_ERR_BUF_SMALL -5
+
+#define VAEL_QJS_KIND_UNDEFINED 0
+#define VAEL_QJS_KIND_NULL      1
+#define VAEL_QJS_KIND_BOOL      2
+#define VAEL_QJS_KIND_NUMBER    3
+#define VAEL_QJS_KIND_STRING    4
+#define VAEL_QJS_KIND_OBJECT    5
+#define VAEL_QJS_KIND_FUNCTION  6
+#define VAEL_QJS_KIND_SYMBOL    7
+#define VAEL_QJS_KIND_BIGINT    8
+
+typedef struct VaelQjsModuleEntry {
+    char *name;
+    char *source;
+    size_t source_len;
+} VaelQjsModuleEntry;
+
+typedef struct VaelQjsRuntime {
+    JSRuntime *rt;
+    VaelQjsModuleEntry *modules;
+    size_t module_count;
+    size_t module_cap;
+} VaelQjsRuntime;
+
+static int write_bytes(const char *src, size_t src_len,
+                       uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (out_len) {
+        *out_len = src_len;
+    }
+    if (!out || out_cap == 0) {
+        return src_len == 0 ? VAEL_QJS_OK : VAEL_QJS_ERR_BUF_SMALL;
+    }
+    if (src_len > out_cap) {
+        memcpy(out, src, out_cap);
+        return VAEL_QJS_ERR_BUF_SMALL;
+    }
+    if (src_len > 0) {
+        memcpy(out, src, src_len);
+    }
+    return VAEL_QJS_OK;
+}
+
+static void write_err_cstr(const char *msg, uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    if (!msg) msg = "unknown error";
+    size_t n = strlen(msg);
+    if (err_len) *err_len = n;
+    if (err_buf && err_cap > 0) {
+        size_t copy = n < err_cap ? n : err_cap;
+        memcpy(err_buf, msg, copy);
+    }
+}
+
+static void format_js_value_err(JSContext *ctx, JSValueConst exc,
+                                uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    const char *str = JS_ToCString(ctx, exc);
+    if (!str) {
+        write_err_cstr("JavaScript exception", err_buf, err_cap, err_len);
+        return;
+    }
+    JSValue stack = JS_UNDEFINED;
+    if (JS_IsError(exc)) {
+        stack = JS_GetPropertyStr(ctx, exc, "stack");
+    }
+    if (!JS_IsUndefined(stack) && !JS_IsNull(stack) && !JS_IsException(stack)) {
+        const char *stack_str = JS_ToCString(ctx, stack);
+        if (stack_str && stack_str[0] != '\0') {
+            size_t s1 = strlen(str);
+            size_t s2 = strlen(stack_str);
+            size_t total = s1 + 1 + s2;
+            char *combined = (char *)malloc(total + 1);
+            if (combined) {
+                memcpy(combined, str, s1);
+                combined[s1] = '\n';
+                memcpy(combined + s1 + 1, stack_str, s2);
+                combined[total] = '\0';
+                write_err_cstr(combined, err_buf, err_cap, err_len);
+                free(combined);
+                JS_FreeCString(ctx, stack_str);
+                JS_FreeValue(ctx, stack);
+                JS_FreeCString(ctx, str);
+                return;
+            }
+            JS_FreeCString(ctx, stack_str);
+        } else if (stack_str) {
+            JS_FreeCString(ctx, stack_str);
+        }
+    }
+    JS_FreeValue(ctx, stack);
+    write_err_cstr(str, err_buf, err_cap, err_len);
+    JS_FreeCString(ctx, str);
+}
+
+static void format_pending_exception(JSContext *ctx,
+                                     uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSValue exc = JS_GetException(ctx);
+    format_js_value_err(ctx, exc, err_buf, err_cap, err_len);
+    JS_FreeValue(ctx, exc);
+}
+
+static uint32_t value_kind(JSContext *ctx, JSValueConst val) {
+    if (JS_IsUndefined(val)) return VAEL_QJS_KIND_UNDEFINED;
+    if (JS_IsNull(val)) return VAEL_QJS_KIND_NULL;
+    if (JS_IsBool(val)) return VAEL_QJS_KIND_BOOL;
+    if (JS_IsNumber(val)) return VAEL_QJS_KIND_NUMBER;
+    if (JS_IsString(val)) return VAEL_QJS_KIND_STRING;
+    if (JS_IsSymbol(val)) return VAEL_QJS_KIND_SYMBOL;
+    if (JS_IsBigInt(val)) return VAEL_QJS_KIND_BIGINT;
+    if (JS_IsFunction(ctx, val)) return VAEL_QJS_KIND_FUNCTION;
+    return VAEL_QJS_KIND_OBJECT;
+}
+
+static char *dup_cstr(const uint8_t *data, size_t len) {
+    char *s = (char *)malloc(len + 1);
+    if (!s) return NULL;
+    if (len > 0 && data) {
+        memcpy(s, data, len);
+    }
+    s[len] = '\0';
+    return s;
+}
+
+static char *vael_module_normalize(JSContext *ctx,
+                                   const char *base_name,
+                                   const char *name,
+                                   void *opaque) {
+    (void)opaque;
+    if (name[0] != '.') {
+        return js_strdup(ctx, name);
+    }
+    const char *slash = base_name ? strrchr(base_name, '/') : NULL;
+    size_t dir_len = slash ? (size_t)(slash - base_name + 1) : 0;
+    const char *rel = name;
+    if (rel[0] == '.' && rel[1] == '/') {
+        rel += 2;
+    }
+    size_t rel_len = strlen(rel);
+    char *out = (char *)js_malloc(ctx, dir_len + rel_len + 1);
+    if (!out) return NULL;
+    if (dir_len > 0) {
+        memcpy(out, base_name, dir_len);
+    }
+    memcpy(out + dir_len, rel, rel_len);
+    out[dir_len + rel_len] = '\0';
+    return out;
+}
+
+static JSModuleDef *vael_module_loader(JSContext *ctx,
+                                       const char *module_name,
+                                       void *opaque) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)opaque;
+    if (!vrt) {
+        JS_ThrowReferenceError(ctx, "module loader unavailable for '%s'", module_name);
+        return NULL;
+    }
+    for (size_t i = 0; i < vrt->module_count; i++) {
+        if (strcmp(vrt->modules[i].name, module_name) == 0) {
+            JSValue func_val = JS_Eval(
+                ctx,
+                vrt->modules[i].source,
+                vrt->modules[i].source_len,
+                module_name,
+                JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
+            );
+            if (JS_IsException(func_val)) {
+                return NULL;
+            }
+            JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
+            JS_FreeValue(ctx, func_val);
+            return m;
+        }
+    }
+    JS_ThrowReferenceError(ctx, "could not load module '%s'", module_name);
+    return NULL;
+}
+
+static int drain_jobs(JSRuntime *rt, uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *job_ctx = NULL;
+    for (;;) {
+        int r = JS_ExecutePendingJob(rt, &job_ctx);
+        if (r == 0) {
+            return VAEL_QJS_OK;
+        }
+        if (r < 0) {
+            if (job_ctx) {
+                format_pending_exception(job_ctx, err_buf, err_cap, err_len);
+            } else {
+                write_err_cstr("exception in pending job", err_buf, err_cap, err_len);
+            }
+            return VAEL_QJS_ERR_EXCEPTION;
+        }
+    }
+}
+
+int32_t vael_qjs_version(uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    const char *v = JS_GetVersion();
+    if (!v) v = "unknown";
+    return write_bytes(v, strlen(v), out_buf, out_cap, out_len);
+}
+
+void *vael_qjs_rt_new(void) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)calloc(1, sizeof(VaelQjsRuntime));
+    if (!vrt) return NULL;
+    vrt->rt = JS_NewRuntime();
+    if (!vrt->rt) {
+        free(vrt);
+        return NULL;
+    }
+    JS_SetModuleLoaderFunc(vrt->rt, vael_module_normalize, vael_module_loader, vrt);
+    return vrt;
+}
+
+void vael_qjs_rt_clear_modules(void *rt_ptr) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (!vrt) return;
+    for (size_t i = 0; i < vrt->module_count; i++) {
+        free(vrt->modules[i].name);
+        free(vrt->modules[i].source);
+    }
+    vrt->module_count = 0;
+}
+
+void vael_qjs_rt_free(void *rt_ptr) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (!vrt) return;
+    if (vrt->rt) {
+        JS_FreeRuntime(vrt->rt);
+    }
+    vael_qjs_rt_clear_modules(vrt);
+    free(vrt->modules);
+    free(vrt);
+}
+
+void vael_qjs_rt_set_memory_limit(void *rt_ptr, size_t limit) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (vrt && vrt->rt) JS_SetMemoryLimit(vrt->rt, limit);
+}
+
+void vael_qjs_rt_set_max_stack_size(void *rt_ptr, size_t stack_size) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (vrt && vrt->rt) JS_SetMaxStackSize(vrt->rt, stack_size);
+}
+
+void vael_qjs_rt_set_gc_threshold(void *rt_ptr, size_t threshold) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (vrt && vrt->rt) JS_SetGCThreshold(vrt->rt, threshold);
+}
+
+void vael_qjs_rt_run_gc(void *rt_ptr) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (vrt && vrt->rt) JS_RunGC(vrt->rt);
+}
+
+int32_t vael_qjs_rt_is_job_pending(void *rt_ptr) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (!vrt || !vrt->rt) return 0;
+    return JS_IsJobPending(vrt->rt) ? 1 : 0;
+}
+
+int32_t vael_qjs_rt_execute_pending_job(void *rt_ptr,
+                                        uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (!vrt || !vrt->rt) return VAEL_QJS_ERR_INVALID;
+    JSContext *job_ctx = NULL;
+    int r = JS_ExecutePendingJob(vrt->rt, &job_ctx);
+    if (r < 0) {
+        if (job_ctx) {
+            format_pending_exception(job_ctx, err_buf, err_cap, err_len);
+        } else {
+            write_err_cstr("exception in pending job", err_buf, err_cap, err_len);
+        }
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return r;
+}
+
+int32_t vael_qjs_rt_register_module(void *rt_ptr,
+                                    const uint8_t *name, size_t name_len,
+                                    const uint8_t *src, size_t src_len) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (!vrt || !name || name_len == 0) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    char *src_c = dup_cstr(src, src_len);
+    if (!name_c || !src_c) {
+        free(name_c);
+        free(src_c);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < vrt->module_count; i++) {
+        if (strcmp(vrt->modules[i].name, name_c) == 0) {
+            free(name_c);
+            free(vrt->modules[i].source);
+            vrt->modules[i].source = src_c;
+            vrt->modules[i].source_len = src_len;
+            return VAEL_QJS_OK;
+        }
+    }
+    if (vrt->module_count == vrt->module_cap) {
+        size_t next_cap = vrt->module_cap == 0 ? 8 : vrt->module_cap * 2;
+        VaelQjsModuleEntry *next = (VaelQjsModuleEntry *)realloc(
+            vrt->modules, next_cap * sizeof(VaelQjsModuleEntry));
+        if (!next) {
+            free(name_c);
+            free(src_c);
+            return VAEL_QJS_ERR_NOMEM;
+        }
+        vrt->modules = next;
+        vrt->module_cap = next_cap;
+    }
+    vrt->modules[vrt->module_count].name = name_c;
+    vrt->modules[vrt->module_count].source = src_c;
+    vrt->modules[vrt->module_count].source_len = src_len;
+    vrt->module_count++;
+    return VAEL_QJS_OK;
+}
+
+void *vael_qjs_ctx_new(void *rt_ptr) {
+    VaelQjsRuntime *vrt = (VaelQjsRuntime *)rt_ptr;
+    if (!vrt || !vrt->rt) return NULL;
+    return JS_NewContext(vrt->rt);
+}
+
+void vael_qjs_ctx_free(void *ctx_ptr) {
+    if (ctx_ptr) {
+        JS_FreeContext((JSContext *)ctx_ptr);
+    }
+}
+
+int32_t vael_qjs_eval_script(void *ctx_ptr,
+                             const uint8_t *code, size_t code_len,
+                             const uint8_t *filename, size_t filename_len,
+                             uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                             uint32_t *out_kind,
+                             uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return VAEL_QJS_ERR_INVALID;
+    char *code_c = dup_cstr(code, code_len);
+    char *file_c = dup_cstr(filename && filename_len > 0 ? filename : (const uint8_t *)"<eval>",
+                            filename && filename_len > 0 ? filename_len : 6);
+    if (!code_c || !file_c) {
+        free(code_c);
+        free(file_c);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+
+    JSValue val = JS_Eval(ctx, code_c, code_len, file_c, JS_EVAL_TYPE_GLOBAL);
+    free(code_c);
+    free(file_c);
+
+    if (JS_IsException(val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    int drain_rc = drain_jobs(JS_GetRuntime(ctx), err_buf, err_cap, err_len);
+    if (drain_rc != VAEL_QJS_OK) {
+        JS_FreeValue(ctx, val);
+        return drain_rc;
+    }
+
+    if (out_kind) {
+        *out_kind = value_kind(ctx, val);
+    }
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(ctx, &slen, val);
+    JS_FreeValue(ctx, val);
+    if (!s) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    int rc = write_bytes(s, slen, out_buf, out_cap, out_len);
+    JS_FreeCString(ctx, s);
+    return rc;
+}
+
+int32_t vael_qjs_eval_json(void *ctx_ptr,
+                           const uint8_t *code, size_t code_len,
+                           const uint8_t *filename, size_t filename_len,
+                           uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                           uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return VAEL_QJS_ERR_INVALID;
+    char *code_c = dup_cstr(code, code_len);
+    char *file_c = dup_cstr(filename && filename_len > 0 ? filename : (const uint8_t *)"<eval>",
+                            filename && filename_len > 0 ? filename_len : 6);
+    if (!code_c || !file_c) {
+        free(code_c);
+        free(file_c);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+
+    JSValue val = JS_Eval(ctx, code_c, code_len, file_c, JS_EVAL_TYPE_GLOBAL);
+    free(code_c);
+    free(file_c);
+
+    if (JS_IsException(val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    int drain_rc = drain_jobs(JS_GetRuntime(ctx), err_buf, err_cap, err_len);
+    if (drain_rc != VAEL_QJS_OK) {
+        JS_FreeValue(ctx, val);
+        return drain_rc;
+    }
+
+    JSValue json_val = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+    JS_FreeValue(ctx, val);
+    if (JS_IsException(json_val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    if (JS_IsUndefined(json_val)) {
+        JS_FreeValue(ctx, json_val);
+        return write_bytes("undefined", 9, out_buf, out_cap, out_len);
+    }
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(ctx, &slen, json_val);
+    JS_FreeValue(ctx, json_val);
+    if (!s) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    int rc = write_bytes(s, slen, out_buf, out_cap, out_len);
+    JS_FreeCString(ctx, s);
+    return rc;
+}
+
+int32_t vael_qjs_eval_module(void *ctx_ptr,
+                             const uint8_t *code, size_t code_len,
+                             const uint8_t *filename, size_t filename_len,
+                             uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                             uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return VAEL_QJS_ERR_INVALID;
+    char *code_c = dup_cstr(code, code_len);
+    char *file_c = dup_cstr(filename && filename_len > 0 ? filename : (const uint8_t *)"<module>",
+                            filename && filename_len > 0 ? filename_len : 8);
+    if (!code_c || !file_c) {
+        free(code_c);
+        free(file_c);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+
+    JSValue func_val = JS_Eval(
+        ctx, code_c, code_len, file_c,
+        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
+    );
+    free(code_c);
+    free(file_c);
+
+    if (JS_IsException(func_val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    if (JS_ResolveModule(ctx, func_val) < 0) {
+        JS_FreeValue(ctx, func_val);
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    JSModuleDef *mod = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
+    JSValue eval_res = JS_EvalFunction(ctx, func_val);
+    if (JS_IsException(eval_res)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    int drain_rc = drain_jobs(JS_GetRuntime(ctx), err_buf, err_cap, err_len);
+    if (drain_rc != VAEL_QJS_OK) {
+        JS_FreeValue(ctx, eval_res);
+        return drain_rc;
+    }
+
+    JSPromiseStateEnum state = JS_PromiseState(ctx, eval_res);
+    if (state == JS_PROMISE_REJECTED) {
+        JSValue reason = JS_PromiseResult(ctx, eval_res);
+        format_js_value_err(ctx, reason, err_buf, err_cap, err_len);
+        JS_FreeValue(ctx, reason);
+        JS_FreeValue(ctx, eval_res);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    if (state == JS_PROMISE_PENDING) {
+        JS_FreeValue(ctx, eval_res);
+        write_err_cstr("top-level await promise remained pending", err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_PENDING;
+    }
+    JS_FreeValue(ctx, eval_res);
+
+    /* Serialize the module's namespace exports as JSON for the caller. */
+    JSValue ns = JS_GetModuleNamespace(ctx, mod);
+    if (JS_IsException(ns)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    JSValue json_val = JS_JSONStringify(ctx, ns, JS_UNDEFINED, JS_UNDEFINED);
+    JS_FreeValue(ctx, ns);
+    if (JS_IsException(json_val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(ctx, &slen, json_val);
+    JS_FreeValue(ctx, json_val);
+    if (!s) {
+        return write_bytes("{}", 2, out_buf, out_cap, out_len);
+    }
+    int rc = write_bytes(s, slen, out_buf, out_cap, out_len);
+    JS_FreeCString(ctx, s);
+    return rc;
+}
+
+int32_t vael_qjs_get_global_str(void *ctx_ptr,
+                                const uint8_t *name, size_t name_len,
+                                uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                                uint32_t *out_kind,
+                                uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !name || name_len == 0) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    if (!name_c) return VAEL_QJS_ERR_NOMEM;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue val = JS_GetPropertyStr(ctx, global, name_c);
+    JS_FreeValue(ctx, global);
+    free(name_c);
+
+    if (JS_IsException(val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    if (out_kind) *out_kind = value_kind(ctx, val);
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(ctx, &slen, val);
+    JS_FreeValue(ctx, val);
+    if (!s) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    int rc = write_bytes(s, slen, out_buf, out_cap, out_len);
+    JS_FreeCString(ctx, s);
+    return rc;
+}
+
+int32_t vael_qjs_set_global_str(void *ctx_ptr,
+                                const uint8_t *name, size_t name_len,
+                                const uint8_t *val, size_t val_len,
+                                uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !name || name_len == 0) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    if (!name_c) return VAEL_QJS_ERR_NOMEM;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue js_val = JS_NewStringLen(ctx, (const char *)(val ? val : (const uint8_t *)""), val_len);
+    int r = JS_SetPropertyStr(ctx, global, name_c, js_val);
+    JS_FreeValue(ctx, global);
+    free(name_c);
+    if (r < 0) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_set_global_f64(void *ctx_ptr,
+                                const uint8_t *name, size_t name_len,
+                                double val,
+                                uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !name || name_len == 0) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    if (!name_c) return VAEL_QJS_ERR_NOMEM;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    int r = JS_SetPropertyStr(ctx, global, name_c, JS_NewFloat64(ctx, val));
+    JS_FreeValue(ctx, global);
+    free(name_c);
+    if (r < 0) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_set_global_bool(void *ctx_ptr,
+                                 const uint8_t *name, size_t name_len,
+                                 uint32_t val,
+                                 uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !name || name_len == 0) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    if (!name_c) return VAEL_QJS_ERR_NOMEM;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    int r = JS_SetPropertyStr(ctx, global, name_c, JS_NewBool(ctx, val != 0));
+    JS_FreeValue(ctx, global);
+    free(name_c);
+    if (r < 0) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_set_global_json(void *ctx_ptr,
+                                 const uint8_t *name, size_t name_len,
+                                 const uint8_t *json, size_t json_len,
+                                 uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !name || name_len == 0 || !json) return VAEL_QJS_ERR_INVALID;
+    char *name_c = dup_cstr(name, name_len);
+    char *json_c = dup_cstr(json, json_len);
+    if (!name_c || !json_c) {
+        free(name_c);
+        free(json_c);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+
+    JSValue parsed = JS_ParseJSON(ctx, json_c, json_len, "<json>");
+    free(json_c);
+    if (JS_IsException(parsed)) {
+        free(name_c);
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    int r = JS_SetPropertyStr(ctx, global, name_c, parsed);
+    JS_FreeValue(ctx, global);
+    free(name_c);
+    if (r < 0) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    return VAEL_QJS_OK;
+}
+
+int32_t vael_qjs_compile_bytecode(void *ctx_ptr,
+                                  const uint8_t *code, size_t code_len,
+                                  const uint8_t *filename, size_t filename_len,
+                                  uint32_t is_module,
+                                  uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                                  uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx) return VAEL_QJS_ERR_INVALID;
+    char *code_c = dup_cstr(code, code_len);
+    char *file_c = dup_cstr(filename && filename_len > 0 ? filename : (const uint8_t *)"<bc>",
+                            filename && filename_len > 0 ? filename_len : 4);
+    if (!code_c || !file_c) {
+        free(code_c);
+        free(file_c);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+
+    int eval_flags = (is_module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) | JS_EVAL_FLAG_COMPILE_ONLY;
+    JSValue obj = JS_Eval(ctx, code_c, code_len, file_c, eval_flags);
+    free(code_c);
+    free(file_c);
+    if (JS_IsException(obj)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    size_t bc_len = 0;
+    uint8_t *bc = JS_WriteObject(ctx, &bc_len, obj, JS_WRITE_OBJ_BYTECODE);
+    JS_FreeValue(ctx, obj);
+    if (!bc) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    int rc = write_bytes((const char *)bc, bc_len, out_buf, out_cap, out_len);
+    js_free(ctx, bc);
+    return rc;
+}
+
+int32_t vael_qjs_eval_bytecode(void *ctx_ptr,
+                               const uint8_t *bc, size_t bc_len,
+                               uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                               uint8_t *err_buf, size_t err_cap, size_t *err_len) {
+    JSContext *ctx = (JSContext *)ctx_ptr;
+    if (!ctx || !bc || bc_len == 0) return VAEL_QJS_ERR_INVALID;
+
+    JSValue obj = JS_ReadObject(ctx, bc, bc_len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(obj)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE) {
+        if (JS_ResolveModule(ctx, obj) < 0) {
+            JS_FreeValue(ctx, obj);
+            format_pending_exception(ctx, err_buf, err_cap, err_len);
+            return VAEL_QJS_ERR_EXCEPTION;
+        }
+    }
+
+    JSValue val = JS_EvalFunction(ctx, obj);
+    if (JS_IsException(val)) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+
+    int drain_rc = drain_jobs(JS_GetRuntime(ctx), err_buf, err_cap, err_len);
+    if (drain_rc != VAEL_QJS_OK) {
+        JS_FreeValue(ctx, val);
+        return drain_rc;
+    }
+
+    JSPromiseStateEnum state = JS_PromiseState(ctx, val);
+    if (state == JS_PROMISE_REJECTED) {
+        JSValue reason = JS_PromiseResult(ctx, val);
+        format_js_value_err(ctx, reason, err_buf, err_cap, err_len);
+        JS_FreeValue(ctx, reason);
+        JS_FreeValue(ctx, val);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    if (state == JS_PROMISE_PENDING) {
+        JS_FreeValue(ctx, val);
+        write_err_cstr("bytecode promise remained pending", err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_PENDING;
+    }
+
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(ctx, &slen, val);
+    JS_FreeValue(ctx, val);
+    if (!s) {
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    }
+    int rc = write_bytes(s, slen, out_buf, out_cap, out_len);
+    JS_FreeCString(ctx, s);
+    return rc;
+}

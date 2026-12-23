@@ -1,0 +1,44 @@
+/// `vaeljs.quickjs`: Blood bindings to NeoTales' patched QuickJS-NG 0.18.0 engine.
+///
+/// Vendors the patched QuickJS-NG C sources from `vaeljs-quickjs-sys`, including:
+/// 1. `0001-tla-clear-async-evaluation.patch` — clears `async_evaluation` on settlement,
+///    including synchronous parents of top-level `await` dependencies.
+/// 2. `0002-tla-rejection-order.patch` — rejects a module's capability before propagating
+///    rejection to its async parents.
+/// 3. `0003-libregexp-v-inclass.patch` — applies RegExp `/v` class restrictions only inside
+///    character classes.
+Package {
+    name: "vaeljs.quickjs"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "vael_qjs_*",
+        ]
+        common: Link {
+            c_sources: [
+                "vendor/quickjs/quickjs.c",
+                "vendor/quickjs/libregexp.c",
+                "vendor/quickjs/libunicode.c",
+                "vendor/quickjs/dtoa.c",
+                "qjs_shim.c",
+            ]
+            include_dirs: ["vendor/quickjs"]
+            c_flags: [
+                "-std=c11",
+                "-D_GNU_SOURCE",
+                "-Wno-implicit-const-int-float-conversion",
+                "-O2",
+            ]
+        }
+        linux: Link {
+            libs: ["m", "pthread"]
+        }
+        macos: Link {
+            libs: ["m"]
+        }
+        windows: Link {
+            c_flags: ["-DWIN32_LEAN_AND_MEAN"]
+        }
+    }
+}

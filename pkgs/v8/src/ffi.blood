@@ -1,0 +1,112 @@
+/// Narrow C-ABI bindings to `v8_shim.c` and Deno's `librusty_v8.a` (`v8` 158.1.0).
+namespace vaeljs.v8
+
+priv const V8_OK: i32 = 0i32
+priv const V8_ERR_INVALID: i32 = -1i32
+priv const V8_ERR_NOMEM: i32 = -2i32
+priv const V8_ERR_EXCEPTION: i32 = -3i32
+priv const V8_ERR_PENDING: i32 = -4i32
+priv const V8_ERR_BUF_SMALL: i32 = -5i32
+
+priv const V8_KIND_UNDEFINED: u32 = 0u32
+priv const V8_KIND_NULL: u32 = 1u32
+priv const V8_KIND_BOOL: u32 = 2u32
+priv const V8_KIND_NUMBER: u32 = 3u32
+priv const V8_KIND_STRING: u32 = 4u32
+priv const V8_KIND_OBJECT: u32 = 5u32
+priv const V8_KIND_FUNCTION: u32 = 6u32
+priv const V8_KIND_SYMBOL: u32 = 7u32
+priv const V8_KIND_BIGINT: u32 = 8u32
+
+pub extern service Native {
+    priv fn version(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_version"
+
+    priv fn isolate_new() -> Option<std.ffi.MutPtr<u8>> = "vael_v8_isolate_new"
+    priv fn isolate_free(iso: std.ffi.MutPtr<u8>) = "vael_v8_isolate_free"
+    priv fn isolate_perform_microtask_checkpoint(iso: std.ffi.MutPtr<u8>) = "vael_v8_isolate_perform_microtask_checkpoint"
+    priv fn isolate_low_memory_notification(iso: std.ffi.MutPtr<u8>) = "vael_v8_isolate_low_memory_notification"
+
+    priv fn isolate_register_module(
+        iso: std.ffi.MutPtr<u8>,
+        name: [u8],
+        src: [u8],
+    ) -> i32 = "vael_v8_isolate_register_module"
+
+    priv fn isolate_clear_modules(iso: std.ffi.MutPtr<u8>) = "vael_v8_isolate_clear_modules"
+
+    priv fn eval_script(
+        iso: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut out_kind: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_eval_script"
+
+    priv fn eval_json(
+        iso: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_eval_json"
+
+    priv fn eval_module(
+        iso: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_eval_module"
+
+    priv fn get_global_str(
+        iso: std.ffi.MutPtr<u8>,
+        name: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut out_kind: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_get_global_str"
+
+    priv fn set_global_str(
+        iso: std.ffi.MutPtr<u8>,
+        name: [u8],
+        val: [u8],
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_set_global_str"
+
+    priv fn set_global_f64(
+        iso: std.ffi.MutPtr<u8>,
+        name: [u8],
+        val: f64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_set_global_f64"
+
+    priv fn set_global_bool(
+        iso: std.ffi.MutPtr<u8>,
+        name: [u8],
+        val: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_set_global_bool"
+
+    priv fn set_global_json(
+        iso: std.ffi.MutPtr<u8>,
+        name: [u8],
+        json: [u8],
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_v8_set_global_json"
+}

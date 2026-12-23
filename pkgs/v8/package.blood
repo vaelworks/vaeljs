@@ -1,0 +1,28 @@
+/// `vaeljs.v8`: Blood bindings to V8 via Deno's `rusty_v8` (`v8` 158.1.0) C ABI.
+///
+/// Links against prebuilt `librusty_v8.a` in `pkgs/v8/lib/` (see `pkgs/v8/README.md`
+/// for fetching the platform archive).
+Package {
+    name: "vaeljs.v8"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "vael_v8_*",
+        ]
+        common: Link {
+            c_sources: ["v8_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            lib_dirs: ["lib"]
+        }
+        linux: Link {
+            libs: ["rusty_v8", "temporal_capi", "stdc++", "m", "pthread", "dl"]
+        }
+        macos: Link {
+            libs: ["rusty_v8", "temporal_capi", "c++", "m"]
+        }
+        windows: Link {
+            libs: ["rusty_v8", "temporal_capi", "winmm", "dbghelp"]
+        }
+    }
+}

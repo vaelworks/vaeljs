@@ -1,0 +1,148 @@
+/// Tests for `vaeljs.quickjs`, including verification of the NeoTales fork patches:
+/// - Patch 0001: TLA `async_evaluation` cleared on settlement (sync parent of async dep)
+/// - Patch 0002: TLA rejection propagation order
+/// - Patch 0003: RegExp `/v` class restrictions only inside character classes
+namespace vaeljs.quickjs
+
+test "quickjs version and basic script eval" {
+    provide { Native } {
+        let ver = version()
+        assert(!ver.is_empty())
+
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        let r = ctx.eval("1 + 2 * 20", "math.js")?
+        assert(r.kind == .Number)
+        assert(r.text == "41")
+
+        let j = ctx.eval_json("({ a: 1, b: [true, 'hi'] })", "obj.js")?
+        assert(j == "{\"a\":1,\"b\":[true,\"hi\"]}")
+    }
+}
+
+test "quickjs globals round-trip" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        ctx.set_global_str("greeting", "hello blood")?
+        ctx.set_global_f64("answer", 42.0)?
+        ctx.set_global_bool("enabled", true)?
+        ctx.set_global_json("cfg", "{\"port\":8080}")?
+
+        let res = ctx.eval(r"`${greeting}:${answer}:${enabled}:${cfg.port}`", "globals.js")?
+        assert(res.kind == .String)
+        assert(res.text == "hello blood:42:true:8080")
+
+        let g = ctx.get_global("greeting")?
+        assert(g.kind == .String)
+        assert(g.text == "hello blood")
+    }
+}
+
+test "quickjs top-level await direct module" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        let ns = ctx.eval_module(
+            "const v = await Promise.resolve(123); export const result = v + 1;",
+            "tla_direct.mjs",
+        )?
+        assert(ns == "{\"result\":124}")
+    }
+}
+
+test "quickjs fork patch 0001: sync parent of TLA dependency clears async_evaluation" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        // Async leaf module using top-level await.
+        rt.register_module(
+            "dep_async.mjs",
+            "export const value = await Promise.resolve('settled');",
+        )?
+        // Synchronous parent importing the TLA dependency (no `await` of its own).
+        rt.register_module(
+            "sync_parent.mjs",
+            r"import { value } from 'dep_async.mjs'; export const wrapped = `parent:${value}`;",
+        )?
+
+        let ns1 = ctx.eval_module(
+            "import { wrapped } from 'sync_parent.mjs'; export const out = wrapped;",
+            "entry1.mjs",
+        )?
+        assert(ns1 == "{\"out\":\"parent:settled\"}")
+
+        // Re-importing the already-settled sync parent in a second module must succeed
+        // cleanly (this triggers an assertion failure / hang without Patch 0001).
+        let ns2 = ctx.eval_module(
+            "import { wrapped } from 'sync_parent.mjs'; export const out2 = wrapped + '!';",
+            "entry2.mjs",
+        )?
+        assert(ns2 == "{\"out2\":\"parent:settled!\"}")
+    }
+}
+
+test "quickjs fork patch 0002: TLA rejection propagates cleanly to async parent" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        rt.register_module(
+            "failing_tla.mjs",
+            "await Promise.reject(new Error('tla-boom')); export const x = 1;",
+        )?
+
+        let err_msg = try {
+            let _ = ctx.eval_module(
+                "import { x } from 'failing_tla.mjs'; export const y = x;",
+                "parent_of_fail.mjs",
+            )?
+            ""
+        } catch {
+            Error.Exception { message } => message,
+            _ => ?,
+        }
+        assert(err_msg.contains("tla-boom"))
+    }
+}
+
+test "quickjs fork patch 0003: regexp /v allows ordinary pattern atoms" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        let r = ctx.eval("/a-b/v.test('a-b')", "re_v.js")?
+        assert(r.kind == .Bool)
+        assert(r.text == "true")
+    }
+}
+
+test "quickjs bytecode compile and eval" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        let bc = ctx.compile_bytecode("const x = 6; x * 7", "bc.js", false)?
+        assert(bc.len() > 0)
+        let out = ctx.eval_bytecode(bc.view_of())?
+        assert(out == "42")
+    }
+}

@@ -1,0 +1,144 @@
+/// Narrow C-ABI bindings to `qjs_shim.c` and the vendored patched QuickJS-NG 0.18.0 engine.
+namespace vaeljs.quickjs
+
+priv const QJS_OK: i32 = 0i32
+priv const QJS_ERR_INVALID: i32 = -1i32
+priv const QJS_ERR_NOMEM: i32 = -2i32
+priv const QJS_ERR_EXCEPTION: i32 = -3i32
+priv const QJS_ERR_PENDING: i32 = -4i32
+priv const QJS_ERR_BUF_SMALL: i32 = -5i32
+
+priv const QJS_KIND_UNDEFINED: u32 = 0u32
+priv const QJS_KIND_NULL: u32 = 1u32
+priv const QJS_KIND_BOOL: u32 = 2u32
+priv const QJS_KIND_NUMBER: u32 = 3u32
+priv const QJS_KIND_STRING: u32 = 4u32
+priv const QJS_KIND_OBJECT: u32 = 5u32
+priv const QJS_KIND_FUNCTION: u32 = 6u32
+priv const QJS_KIND_SYMBOL: u32 = 7u32
+priv const QJS_KIND_BIGINT: u32 = 8u32
+
+pub extern service Native {
+    priv fn version(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_version"
+
+    priv fn rt_new() -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_rt_new"
+    priv fn rt_free(rt: std.ffi.MutPtr<u8>) = "vael_qjs_rt_free"
+    priv fn rt_set_memory_limit(rt: std.ffi.MutPtr<u8>, limit: std.ffi.CSize) = "vael_qjs_rt_set_memory_limit"
+    priv fn rt_set_max_stack_size(rt: std.ffi.MutPtr<u8>, stack_size: std.ffi.CSize) = "vael_qjs_rt_set_max_stack_size"
+    priv fn rt_set_gc_threshold(rt: std.ffi.MutPtr<u8>, threshold: std.ffi.CSize) = "vael_qjs_rt_set_gc_threshold"
+    priv fn rt_run_gc(rt: std.ffi.MutPtr<u8>) = "vael_qjs_rt_run_gc"
+    priv fn rt_is_job_pending(rt: std.ffi.MutPtr<u8>) -> i32 = "vael_qjs_rt_is_job_pending"
+
+    priv fn rt_execute_pending_job(
+        rt: std.ffi.MutPtr<u8>,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_rt_execute_pending_job"
+
+    priv fn rt_register_module(
+        rt: std.ffi.MutPtr<u8>,
+        name: [u8],
+        src: [u8],
+    ) -> i32 = "vael_qjs_rt_register_module"
+
+    priv fn rt_clear_modules(rt: std.ffi.MutPtr<u8>) = "vael_qjs_rt_clear_modules"
+
+    priv fn ctx_new(rt: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_ctx_new"
+    priv fn ctx_free(ctx: std.ffi.MutPtr<u8>) = "vael_qjs_ctx_free"
+
+    priv fn eval_script(
+        ctx: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut out_kind: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_eval_script"
+
+    priv fn eval_json(
+        ctx: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_eval_json"
+
+    priv fn eval_module(
+        ctx: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_eval_module"
+
+    priv fn get_global_str(
+        ctx: std.ffi.MutPtr<u8>,
+        name: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut out_kind: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_get_global_str"
+
+    priv fn set_global_str(
+        ctx: std.ffi.MutPtr<u8>,
+        name: [u8],
+        val: [u8],
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_set_global_str"
+
+    priv fn set_global_f64(
+        ctx: std.ffi.MutPtr<u8>,
+        name: [u8],
+        val: f64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_set_global_f64"
+
+    priv fn set_global_bool(
+        ctx: std.ffi.MutPtr<u8>,
+        name: [u8],
+        val: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_set_global_bool"
+
+    priv fn set_global_json(
+        ctx: std.ffi.MutPtr<u8>,
+        name: [u8],
+        json: [u8],
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_set_global_json"
+
+    priv fn compile_bytecode(
+        ctx: std.ffi.MutPtr<u8>,
+        code: [u8],
+        filename: [u8],
+        is_module: u32,
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_compile_bytecode"
+
+    priv fn eval_bytecode(
+        ctx: std.ffi.MutPtr<u8>,
+        bc: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_eval_bytecode"
+}

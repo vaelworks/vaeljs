@@ -3,3 +3,5 @@
 /vaeljs-playground-wasm/target/
 /examples/embed-v8/target/
 /examples/embed-lite-tokio/target/
+/.blood/
+/pkgs/v8/lib/
