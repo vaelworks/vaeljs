@@ -1,0 +1,94 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-manifest/src/{jsonc.rs,manifest.rs,specifier.rs}`.
+namespace vaeljs.manifest
+
+test "strict JSON mode rejects comments and trailing commas while JSONC accepts them" {
+    let jsonc = "{\n  // comment\n  \"name\": \"app\",\n}\n"
+    let m = Manifest.parse(jsonc, false)?
+    assert(m.name == .Some("app"))
+
+    let strict_comment = try { let _ = Manifest.parse("{\"name\":\"a\" /* c */}", true)?; true } catch { e => { let _ = e; false } }
+    assert(!strict_comment)
+
+    let strict_trailing = try { let _ = Manifest.parse("{\"name\":\"a\",}", true)?; true } catch { e => { let _ = e; false } }
+    assert(!strict_trailing)
+}
+
+test "JSONC rejects unterminated block comments and preserves comment-like text inside strings" {
+    let unterm = try { let _ = Manifest.parse("{\"name\":\"a\" /* unclosed", false)?; true } catch { e => { let _ = e; false } }
+    assert(!unterm)
+
+    let src = """
+    {
+        "name": "http://not-a-comment/*still-string*/",
+        "tasks": {
+            "a": "echo // keep /* too */",
+            "b": "printf \\"quoted // text\\""
+        }
+    }
+    """
+    let m = Manifest.parse(src, false)?
+    assert(m.name == .Some("http://not-a-comment/*still-string*/"))
+    assert(m.get_task("a") == .Some("echo // keep /* too */"))
+}
+
+test "manifest enforces MAX_MANIFEST_BYTES DoS cap and rejects non-object root" {
+    let huge = std.bytes.Bytes.with_capacity(MAX_MANIFEST_BYTES + 16)
+    huge.push_str("{\"name\":\"")
+    for _ in 0..MAX_MANIFEST_BYTES { huge.push_byte('a') }
+    huge.push_str("\"}")
+    let huge_ok = try { let _ = Manifest.parse(huge.to_str() ?? "", false)?; true } catch { Error.InvalidManifest { .. } => false, _ => ? }
+    assert(!huge_ok)
+
+    let arr_ok = try { let _ = Manifest.parse("[]", false)?; true } catch { e => { let _ = e; false } }
+    assert(!arr_ok)
+}
+
+test "manifest import map prefers exact match and longest prefix match" {
+    let src = """
+    {
+        "imports": {
+            "@app/": "./src/",
+            "@app/ui/": "./packages/ui/",
+            "@app/ui/button": "./overrides/button.ts",
+            "zod": "npm:zod@3.23.0"
+        }
+    }
+    """
+    let m = Manifest.parse(src, false)?
+    assert(m.resolve_import("@app/ui/button") == .Some("./overrides/button.ts"))
+    assert(m.resolve_import("@app/ui/card.ts") == .Some("./packages/ui/card.ts"))
+    assert(m.resolve_import("@app/util.ts") == .Some("./src/util.ts"))
+    assert(m.resolve_import("zod") == .Some("npm:zod@3.23.0"))
+    assert(m.resolve_import("@other/x") == .None)
+}
+
+test "discover_manifest walks upward and prefers vael.jsonc / vaeljs.jsonc" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/web/src")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"monorepo\",\"tasks\":{\"dev\":\"vjs run src/main.ts\"}}")?
+
+        let found = discover_manifest("/repo/packages/web/src")
+        assert(found == .Some("/repo/vael.jsonc"))
+
+        let m = Manifest.from_path("/repo/vael.jsonc")?
+        assert(m.name == .Some("monorepo"))
+        assert(m.get_task("dev") == .Some("vjs run src/main.ts"))
+    }
+}
+
+test "specifier classification rejects insecure http and validates allowed targets" {
+    assert(classify_specifier("https://esm.sh/preact") == .Https)
+    assert(classify_specifier("http://esm.sh/preact") == .InsecureHttp)
+    assert(classify_specifier("npm:@scope/pkg@1.2.3/sub") == .Npm)
+    assert(classify_specifier("vael:sqlite") == .Builtin)
+    assert(classify_specifier("node:crypto") == .Builtin)
+
+    let http_err = try {
+        let _ = Manifest.parse("{\"imports\":{\"x\":\"http://evil.example/a.js\"}}", false)?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(http_err)
+}
