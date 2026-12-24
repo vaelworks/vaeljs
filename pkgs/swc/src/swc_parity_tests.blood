@@ -112,3 +112,318 @@ test "cjs_exports filters unsafe names, escapes facade URLs, and handles Object.
     assert(!facade.contains("export const return"))
     assert(facade.contains("\\\"quotes\\\""))
 }
+
+test "strips abstract classes and abstract members while preserving line and column positions" {
+    let src = """
+abstract class Base<T> {
+  abstract id: number;
+  protected abstract readonly tag: string;
+  abstract bar(x: number): string;
+  public abstract map<U>(x: T): U;
+  protected abstract get name(): string;
+  abstract set name(v: string);
+  abstract asiField: boolean
+  concrete(v: number): number { return v + 1; }
+}
+export abstract class Named extends Base<string> {
+  abstract label(): string;
+  ping(): string { return "ok"; }
+}
+export default abstract class DefaultAbs {
+  abstract run(): void;
+  go(): number { return 42; }
+}
+"""
+    let stripped = strip_typescript("file:///work/abstract.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+
+    // `abstract` keyword erased before `class`, exact column of `class` preserved
+    assert(!strip_lines[0].contains("abstract"))
+    assert(strip_lines[0].find("class Base")? == orig_lines[0].find("class Base")?)
+    assert(!strip_lines[0].contains("<T>"))
+
+    // All abstract field/method/accessor declarations completely erased
+    assert(strip_lines[1].trim().is_empty())
+    assert(strip_lines[2].trim().is_empty())
+    assert(strip_lines[3].trim().is_empty())
+    assert(strip_lines[4].trim().is_empty())
+    assert(strip_lines[5].trim().is_empty())
+    assert(strip_lines[6].trim().is_empty())
+    assert(strip_lines[7].trim().is_empty())
+
+    // Concrete method retained at exact column with types stripped
+    assert(strip_lines[8].find("concrete(")? == orig_lines[8].find("concrete(")?)
+    assert(strip_lines[8].find("{ return v + 1; }")? == orig_lines[8].find("{ return v + 1; }")?)
+    assert(!strip_lines[8].contains(": number"))
+
+    // `export abstract class` and `export default abstract class`
+    assert(!strip_lines[10].contains("abstract"))
+    assert(strip_lines[10].starts_with("export"))
+    assert(strip_lines[10].find("class Named extends Base")? == orig_lines[10].find("class Named extends Base")?)
+    assert(strip_lines[11].trim().is_empty())
+    assert(strip_lines[12].find("ping()")? == orig_lines[12].find("ping()")?)
+
+    assert(!strip_lines[14].contains("abstract"))
+    assert(strip_lines[14].starts_with("export default"))
+    assert(strip_lines[14].find("class DefaultAbs")? == orig_lines[14].find("class DefaultAbs")?)
+    assert(strip_lines[15].trim().is_empty())
+    assert(strip_lines[16].find("go()")? == orig_lines[16].find("go()")?)
+}
+
+test "strips top-level, exported, generic, async, and generator function overloads" {
+    let src = """
+function f(x: string): string;
+function f(x: number): number;
+function f(x: any): any { return x; }
+export function g<T>(x: T): T;
+export function g(x: any): any { return x; }
+export async function fetchItem(id: string): Promise<string>;
+export async function fetchItem(id: number): Promise<number>;
+export async function fetchItem(id: any): Promise<any> { return id; }
+async function load(k: string): Promise<void>;
+async function load(k: any): Promise<void> { return k; }
+function* gen(n: number): Generator<number>;
+function* gen(n: any): any { yield n; }
+export default function def(a: string): string;
+export default function def(a: any): any { return a; }
+"""
+    let stripped = strip_typescript("file:///work/overloads.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+
+    // Overloads completely erased
+    assert(strip_lines[0].trim().is_empty())
+    assert(strip_lines[1].trim().is_empty())
+    assert(strip_lines[3].trim().is_empty())
+    assert(strip_lines[5].trim().is_empty())
+    assert(strip_lines[6].trim().is_empty())
+    assert(strip_lines[8].trim().is_empty())
+    assert(strip_lines[10].trim().is_empty())
+    assert(strip_lines[12].trim().is_empty())
+
+    // Implementations retained at exact columns with types stripped
+    assert(strip_lines[2].starts_with("function f("))
+    assert(strip_lines[2].find("{ return x; }")? == orig_lines[2].find("{ return x; }")?)
+    assert(!strip_lines[2].contains(": any"))
+
+    assert(strip_lines[4].starts_with("export function g("))
+    assert(strip_lines[4].find("{ return x; }")? == orig_lines[4].find("{ return x; }")?)
+
+    assert(strip_lines[7].starts_with("export async function fetchItem("))
+    assert(strip_lines[7].find("{ return id; }")? == orig_lines[7].find("{ return id; }")?)
+    assert(!strip_lines[7].contains("Promise"))
+
+    assert(strip_lines[9].starts_with("async function load("))
+    assert(strip_lines[9].find("{ return k; }")? == orig_lines[9].find("{ return k; }")?)
+
+    assert(strip_lines[11].starts_with("function* gen("))
+    assert(strip_lines[11].find("{ yield n; }")? == orig_lines[11].find("{ yield n; }")?)
+
+    assert(strip_lines[13].starts_with("export default function def("))
+    assert(strip_lines[13].find("{ return a; }")? == orig_lines[13].find("{ return a; }")?)
+}
+
+test "strips class method and constructor overloads while retaining implementations and field initializers" {
+    let src = """
+class Calc {
+  seed: number = initSeed(1);
+  constructor(x: string);
+  constructor(x: number);
+  constructor(x: any) { this.seed = x; }
+  add(a: string, b: string): string;
+  add(a: number, b: number): number;
+  add(a: any, b: any): any { return a + b; }
+  public static parse(raw: string): number;
+  public static parse(raw: number): number;
+  public static parse(raw: any): number { return Number(raw); }
+  protected async fetch<T>(url: string): Promise<T>;
+  protected async fetch(url: string): Promise<any> { return url; }
+}
+"""
+    let stripped = strip_typescript("file:///work/class_overloads.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+
+    // Field initializer call `initSeed(1)` MUST NOT be mistaken for a method overload
+    assert(strip_lines[1].find("= initSeed(1);")? == orig_lines[1].find("= initSeed(1);")?)
+    assert(!strip_lines[1].contains(": number"))
+
+    // Constructor overloads erased; constructor impl retained
+    assert(strip_lines[2].trim().is_empty())
+    assert(strip_lines[3].trim().is_empty())
+    assert(strip_lines[4].find("constructor(")? == orig_lines[4].find("constructor(")?)
+    assert(strip_lines[4].find("{ this.seed = x; }")? == orig_lines[4].find("{ this.seed = x; }")?)
+
+    // Instance method overloads erased; impl retained
+    assert(strip_lines[5].trim().is_empty())
+    assert(strip_lines[6].trim().is_empty())
+    assert(strip_lines[7].find("add(")? == orig_lines[7].find("add(")?)
+    assert(strip_lines[7].find("{ return a + b; }")? == orig_lines[7].find("{ return a + b; }")?)
+
+    // `public static` overloads erased completely (including `public static`); impl keeps `static` without `public`
+    assert(strip_lines[8].trim().is_empty())
+    assert(strip_lines[9].trim().is_empty())
+    assert(!strip_lines[10].contains("public"))
+    assert(strip_lines[10].find("static parse(")? == orig_lines[10].find("static parse(")?)
+    assert(strip_lines[10].find("{ return Number(raw); }")? == orig_lines[10].find("{ return Number(raw); }")?)
+
+    // `protected async` generic overload erased; impl keeps `async` without `protected`
+    assert(strip_lines[11].trim().is_empty())
+    assert(!strip_lines[12].contains("protected"))
+    assert(strip_lines[12].find("async fetch(")? == orig_lines[12].find("async fetch(")?)
+    assert(strip_lines[12].find("{ return url; }")? == orig_lines[12].find("{ return url; }")?)
+}
+
+test "strips readonly tuple/array types and keyof/typeof type expressions" {
+    let src = """
+const obj = { a: 1, b: "two" };
+type Keys = keyof typeof obj;
+type Val = (typeof obj)[keyof typeof obj];
+type RoArr = readonly string[] | null;
+type RoTuple = readonly [number, string];
+const xs: readonly string[] = ["a", "b"];
+const pair: readonly [number, string] = [1, "x"];
+const mixed: readonly (string | number)[] = [1, "x"];
+const k: keyof typeof obj = "a";
+const prop: typeof obj.a = obj.a;
+const v: (typeof obj)[keyof typeof obj] = obj.b;
+function pick<T>(item: T, key: keyof T): T[keyof T] { return item[key]; }
+const res = xs as readonly string[] satisfies readonly (string | number)[];
+const genericCall = pick<typeof obj>(obj, "a" as keyof typeof obj);
+const runtimeType = typeof obj;
+"""
+    let stripped = strip_typescript("file:///work/readonly_keyof_typeof.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+
+    // Type aliases completely erased
+    assert(strip_lines[1].trim().is_empty())
+    assert(strip_lines[2].trim().is_empty())
+    assert(strip_lines[3].trim().is_empty())
+    assert(strip_lines[4].trim().is_empty())
+
+    // Variable annotations stripped with column preservation
+    assert(!strip_lines[5].contains("readonly"))
+    assert(strip_lines[5].find("= [\"a\", \"b\"];")? == orig_lines[5].find("= [\"a\", \"b\"];")?)
+
+    assert(!strip_lines[6].contains("readonly"))
+    assert(strip_lines[6].find("= [1, \"x\"];")? == orig_lines[6].find("= [1, \"x\"];")?)
+
+    assert(!strip_lines[7].contains("readonly"))
+    assert(strip_lines[7].find("= [1, \"x\"];")? == orig_lines[7].find("= [1, \"x\"];")?)
+
+    assert(!strip_lines[8].contains("keyof"))
+    assert(!strip_lines[8].contains("typeof"))
+    assert(strip_lines[8].find("= \"a\";")? == orig_lines[8].find("= \"a\";")?)
+
+    assert(!strip_lines[9].contains("typeof"))
+    assert(strip_lines[9].find("= obj.a;")? == orig_lines[9].find("= obj.a;")?)
+
+    assert(!strip_lines[10].contains("keyof"))
+    assert(!strip_lines[10].contains("typeof"))
+    assert(strip_lines[10].find("= obj.b;")? == orig_lines[10].find("= obj.b;")?)
+
+    // Parameter and return types
+    assert(!strip_lines[11].contains("keyof"))
+    assert(strip_lines[11].find("{ return item[key]; }")? == orig_lines[11].find("{ return item[key]; }")?)
+
+    // `as` and `satisfies` with readonly array/union
+    assert(!strip_lines[12].contains(" as "))
+    assert(!strip_lines[12].contains("satisfies"))
+    assert(!strip_lines[12].contains("readonly"))
+    assert(strip_lines[12].starts_with("const res = xs"))
+    assert(strip_lines[12].ends_with(";"))
+
+    // Generic type argument with `typeof` and `as keyof typeof`
+    assert(!strip_lines[13].contains("<typeof obj>"))
+    assert(!strip_lines[13].contains("keyof"))
+    assert(strip_lines[13].contains("pick"))
+    assert(strip_lines[13].contains("(obj, \"a\""))
+
+    // Runtime JS `typeof` expression MUST be preserved untouched
+    assert(strip_lines[14] == orig_lines[14])
+}
+
+test "reports syntax errors and rejects non-erasable constructs including constructor parameter properties" {
+    let syntax_cases: Vec<str> = [
+        "const x: = 1;\n",
+        "function f(a: ): void {}\n",
+        "type Bad = ;\n",
+    ]
+    for src in syntax_cases {
+        let err = try {
+            let _ = strip_typescript("file:///work/syntax.ts", src)?
+            ""
+        } catch {
+            StripError { message } => message,
+        }
+        assert(err.contains("SyntaxError"))
+        assert(err.contains("file:///work/syntax.ts:1:"))
+    }
+
+    let unsupported_cases: Vec<str> = [
+        "enum Dir { Up, Down }\n",
+        "const enum Flags { A = 1 }\n",
+        "namespace NS { export const v = 1; }\n",
+        "class P { constructor(private x: number) {} }\n",
+        "class Q { constructor(x: string); constructor(public x: any) {} }\n",
+        "const n = <number>42;\n",
+        "function log(t: any) {}\n@log class Logged {}\n",
+    ]
+    for src in unsupported_cases {
+        let err = try {
+            let _ = strip_typescript("file:///work/unsupported.ts", src)?
+            ""
+        } catch {
+            StripError { message } => message,
+        }
+        assert(err.contains("Unsupported syntax"))
+        assert(err.contains("file:///work/unsupported.ts"))
+    }
+}
+
+test "preserves class field initializers containing object literals and multiline calls" {
+    let s1 = strip_typescript("file:///work/f1.ts", "class C { x = { a: 1 } as const; }\n")?
+    assert(!s1.contains("as const"))
+    assert(s1.contains("x = { a: 1 }"))
+
+    let s2 = strip_typescript("file:///work/f2.ts", "class C { x = { a: 1 } ?? makeDefault(); }\n")?
+    assert(s2.contains("?? makeDefault();"))
+
+    let s3_src = "class C {\n  x = wrap(\n    { a: 1 },\n    makeDefault()\n  );\n}\n"
+    let s3 = strip_typescript("file:///work/f3.ts", s3_src)?
+    assert(s3.contains("makeDefault()"))
+    assert(s3.lines().len() == s3_src.lines().len())
+}
+
+test "preserves member access calls named function and async function" {
+    let src = "obj.function(1);\nobj?.function(1);\nobj.async(2);\n"
+    let stripped = strip_typescript("file:///work/member_fn.ts", src)?
+    assert(stripped == src)
+}
+
+test "js_string_literal escapes control bytes and U+2028/U+2029 line separators" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(8u8)    // \b
+    raw.push_byte(12u8)   // \f
+    raw.push_byte(1u8)    // 0x01
+    raw.push_byte(0xE2u8)
+    raw.push_byte(0x80u8)
+    raw.push_byte(0xA8u8) // U+2028
+    raw.push_byte(0xE2u8)
+    raw.push_byte(0x80u8)
+    raw.push_byte(0xA9u8) // U+2029
+    let s = raw.to_str() ?? ""
+    assert(js_string_literal(s) == "\"\\b\\f\\u0001\\u2028\\u2029\"")
+}
+
+test "for-of destructuring does not erase ternary colon after array literal" {
+    let src = "for (const [k, v] of items) { return cond ? [1] : [2]; }\n"
+    let stripped = strip_typescript("file:///work/for_of.ts", src)?
+    assert(stripped == src)
+}

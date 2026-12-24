@@ -1,4 +1,5 @@
-/// Language Server Protocol framing and diagnostics (`vaeljs-lsp` parity).
+/// Language Server Protocol framing, stateful document store, diagnostics,
+/// hover, contextual completion, and go-to-definition (`vaeljs-lsp` parity).
 namespace vaeljs.lsp
 
 /// Maximum single LSP message body size (16 MiB DoS cap).
@@ -20,6 +21,39 @@ pub enum FrameError {
     TooLarge { length: u64 },
 }
 
+/// Stateful Language Server Protocol session tracking open documents.
+pub struct LspServer {
+    documents: Map<str, str>,
+}
+
+/// One locally declared symbol extracted from an open TypeScript/JavaScript document.
+priv struct SymbolDecl {
+    name: str,
+    kind: u32,
+    line: u64,
+    start_char: u64,
+    end_char: u64,
+    decl_line: str,
+}
+
+/// One LSP completion item.
+priv struct CompletionItem {
+    label: str,
+    kind: u32,
+}
+
+/// Creates a new empty `LspServer` with no open documents.
+pub fn LspServer.new() -> LspServer {
+    LspServer {
+        documents: Map.new(),
+    }
+}
+
+/// Returns the current text of an open document by `uri`, if present.
+pub fn LspServer.document(srv: LspServer, uri: str) -> Option<str> {
+    srv.documents.lookup(uri)
+}
+
 /// Encodes a JSON-RPC payload with standard LSP `Content-Length` framing.
 pub fn encode_frame(json_body: str) -> str {
     let n = json_body.len()
@@ -38,17 +72,13 @@ pub fn decode_next_frame(buffer: str) -> (str, u64) fails { FrameError } {
     let sep = buffer.find("\r\n\r\n") catch {
         NotFound { .. } => fail FrameError.Incomplete,
     }
-    let header_b = std.bytes.Bytes.with_capacity(sep)
-    header_b.push_str(buffer[0..sep])
-    let header = header_b.to_str() ?? ""
+    let header = slice_str(buffer, 0, sep)
 
     let content_len: Option<u64> = .None
     for line in header.lines() {
         let trimmed = line.trim()
         if trimmed.starts_with("Content-Length:") || trimmed.starts_with("content-length:") {
-            let val_b = std.bytes.Bytes.with_capacity(trimmed.len() - 15)
-            val_b.push_str(trimmed[15..trimmed.len()])
-            let val = (val_b.to_str() ?? "").trim()
+            let val = slice_str(trimmed, 15, trimmed.len()).trim()
             let parsed = std.num.parse_u64(val) catch {
                 _ => fail FrameError.InvalidHeader { detail: "invalid Content-Length value" },
             }
@@ -66,15 +96,185 @@ pub fn decode_next_frame(buffer: str) -> (str, u64) fails { FrameError } {
     if buffer.len() < end {
         fail FrameError.Incomplete
     }
-    let out_b = std.bytes.Bytes.with_capacity(body_len)
-    out_b.push_str(buffer[body_start..end])
-    (out_b.to_str() ?? "", end)
+    (slice_str(buffer, body_start, end), end)
 }
 
-priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
-    let needle = "\"$key\":\""
-    let start_idx = json.find(needle) catch { NotFound { .. } => return .None }
-    let i = start_idx + needle.len()
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let clamped_end = if end > s.len() { s.len() } else { end }
+    let safe_start = s.floor_char_boundary(start)
+    let safe_end = s.floor_char_boundary(clamped_end)
+    if safe_start >= safe_end {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(safe_end - safe_start)
+    b.push_str(s[safe_start..safe_end])
+    b.to_str() ?? ""
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_json_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_json_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn find_json_value_start_at_depth(json: str, key: str, target_depth: Option<u32>) -> Option<u64> {
+    let i: u64 = 0
+    let n = json.len()
+    let depth: u32 = 0u32
+    while i < n {
+        let ch = json.byte(i)
+        if ch == '{' || ch == '[' {
+            depth += 1u32
+            i += 1
+            continue
+        }
+        if ch == '}' || ch == ']' {
+            if depth > 0u32 { depth -= 1u32 }
+            i += 1
+            continue
+        }
+        if ch == '"' {
+            let str_start = i + 1
+            i += 1
+            while i < n {
+                let b = json.byte(i)
+                if b == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if b == '"' {
+                    break
+                }
+                i += 1
+            }
+            if i < n && json.byte(i) == '"' {
+                let str_end = i
+                i += 1
+                let after = skip_json_ws(json, i)
+                if after < n && json.byte(after) == ':' {
+                    let depth_ok = match target_depth {
+                        .Some(d) => depth == d,
+                        .None => true,
+                    }
+                    if depth_ok && str_end - str_start == key.len() {
+                        let matched = for k in 0..key.len() {
+                            if json.byte(str_start + k) != key.byte(k) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if matched {
+                            return .Some(skip_json_ws(json, after + 1))
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn extract_json_object_field_at_depth(json: str, key: str, depth: u32) -> Option<str> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, .Some(depth)) else {
+        return .None
+    }
+    if pos >= json.len() || (json.byte(pos) != '{' && json.byte(pos) != '[') {
+        return .None
+    }
+    let i = pos
+    let n = json.len()
+    let nested: u32 = 0u32
+    while i < n {
+        let b = json.byte(i)
+        if b == '"' {
+            i += 1
+            while i < n {
+                let sb = json.byte(i)
+                if sb == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if sb == '"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '{' || b == '[' {
+            nested += 1u32
+        } else if b == '}' || b == ']' {
+            if nested <= 1u32 {
+                return .Some(slice_str(json, pos, i + 1))
+            }
+            nested -= 1u32
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_hex_u16(s: str, start: u64) -> Option<u32> {
+    if start + 4 > s.len() {
+        return .None
+    }
+    let val: u32 = 0u32
+    for offset in 0..4 {
+        let b = s.byte(start + offset)
+        let digit = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4u32) | digit
+    }
+    .Some(val)
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+priv fn extract_json_str_at(json: str, pos: u64) -> Option<str> {
+    if pos >= json.len() || json.byte(pos) != '"' {
+        return .None
+    }
+    let i = pos + 1
     let out = std.bytes.Bytes.new()
     while i < json.len() {
         let b = json.byte(i)
@@ -83,6 +283,36 @@ priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
             if nxt == 'n' { out.push_byte('\n') }
             else if nxt == 'r' { out.push_byte('\r') }
             else if nxt == 't' { out.push_byte('\t') }
+            else if nxt == 'b' { out.push_byte(8u8) }
+            else if nxt == 'f' { out.push_byte(12u8) }
+            else if nxt == 'u' {
+                if parse_hex_u16(json, i + 2) is .Some(code_unit) {
+                    if code_unit >= 0xD800u32 && code_unit <= 0xDBFFu32 {
+                        if i + 12 <= json.len() && json.byte(i + 6) == '\\' && json.byte(i + 7) == 'u' {
+                            if parse_hex_u16(json, i + 8) is .Some(low) {
+                                if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                                    let cp = 0x10000u32 + ((code_unit - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                                    push_utf8_codepoint(mut out, cp)
+                                    i += 12
+                                    continue
+                                }
+                            }
+                        }
+                        push_utf8_codepoint(mut out, 0xFFFDu32)
+                        i += 6
+                        continue
+                    }
+                    if code_unit >= 0xDC00u32 && code_unit <= 0xDFFFu32 {
+                        push_utf8_codepoint(mut out, 0xFFFDu32)
+                        i += 6
+                        continue
+                    }
+                    push_utf8_codepoint(mut out, code_unit)
+                    i += 6
+                    continue
+                }
+                out.push_byte(nxt)
+            }
             else { out.push_byte(nxt) }
             i += 2
             continue
@@ -96,41 +326,663 @@ priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
     .None
 }
 
-/// Processes a single JSON-RPC LSP request or notification body and returns an
-/// optional JSON-RPC response/notification payload to write back to the client.
-pub fn handle_message(body: str) -> Option<str> {
-    if body.contains("\"initialize\"") && !body.contains("\"initialized\"") {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\":\",\"/\"]}}}}")
+priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, .None) else {
+        return .None
     }
-    if body.contains("\"shutdown\"") {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+    extract_json_str_at(json, pos)
+}
+
+priv fn extract_json_str_field_at_depth(json: str, key: str, depth: u32) -> Option<str> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, .Some(depth)) else {
+        return .None
     }
-    if body.contains("\"textDocument/completion\"") {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"label\":\"vael:assert\",\"kind\":9},{\"label\":\"vael:path\",\"kind\":9},{\"label\":\"vael:fs\",\"kind\":9},{\"label\":\"vael:sqlite\",\"kind\":9},{\"label\":\"vael:http\",\"kind\":9},{\"label\":\"vael:compress\",\"kind\":9},{\"label\":\"vael:db\",\"kind\":9},{\"label\":\"vael:messaging\",\"kind\":9},{\"label\":\"node:fs\",\"kind\":9},{\"label\":\"node:path\",\"kind\":9},{\"label\":\"node:crypto\",\"kind\":9},{\"label\":\"node:sqlite\",\"kind\":9}]}")
+    extract_json_str_at(json, pos)
+}
+
+priv fn extract_json_u64_field(json: str, key: str) -> Option<u64> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, .None) else {
+        return .None
     }
-    if body.contains("\"textDocument/hover\"") {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"**VaelJS Runtime** — erasable TypeScript + `vael:*` & `node:*` built-in modules\"}}}")
-    }
-    if body.contains("\"textDocument/didOpen\"") || body.contains("\"textDocument/didChange\"") {
-        let uri = extract_json_str_field(body, "uri") ?? "file:///untitled.ts"
-        let text = extract_json_str_field(body, "text") ?? ""
-        let diags = diagnose_document(uri, text)
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
-        out.push_str(vaeljs.swc.js_string_literal(uri))
-        out.push_str(",\"diagnostics\":[")
-        for i in 0..diags.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str("{\"severity\":")
-            out.push_u64(diags[i].severity.to_u64())
-            out.push_str(",\"message\":")
-            out.push_str(vaeljs.swc.js_string_literal(diags[i].message))
-            out.push_byte('}')
+    let end = pos
+    while end < json.len() {
+        let b = json.byte(end)
+        if b >= '0' && b <= '9' {
+            end += 1
+        } else {
+            break
         }
-        out.push_str("]}}")
-        return .Some(out.to_str() ?? "")
+    }
+    if end == pos {
+        return .None
+    }
+    let digits = slice_str(json, pos, end)
+    let parsed = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn extract_json_id(json: str) -> str {
+    let .Some(pos) = find_json_value_start_at_depth(json, "id", .Some(1u32)) else {
+        return "null"
+    }
+    if pos >= json.len() {
+        return "null"
+    }
+    let first = json.byte(pos)
+    if first == '"' {
+        let i = pos + 1
+        while i < json.len() {
+            let b = json.byte(i)
+            if b == '\\' && i + 1 < json.len() {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                return slice_str(json, pos, i + 1)
+            }
+            i += 1
+        }
+        return "null"
+    }
+    if first == '-' || (first >= '0' && first <= '9') {
+        let end = pos
+        if end < json.len() && json.byte(end) == '-' {
+            end += 1
+        }
+        let int_start = end
+        if end < json.len() && json.byte(end) == '0' {
+            end += 1
+            if end < json.len() && json.byte(end) >= '0' && json.byte(end) <= '9' {
+                return "null"
+            }
+        } else if end < json.len() && json.byte(end) >= '1' && json.byte(end) <= '9' {
+            end += 1
+            while end < json.len() && json.byte(end) >= '0' && json.byte(end) <= '9' {
+                end += 1
+            }
+        }
+        if end == int_start {
+            return "null"
+        }
+        if end < json.len() && json.byte(end) == '.' {
+            end += 1
+            let frac_start = end
+            while end < json.len() && json.byte(end) >= '0' && json.byte(end) <= '9' {
+                end += 1
+            }
+            if end == frac_start {
+                return "null"
+            }
+        }
+        if end < json.len() && (json.byte(end) == 'e' || json.byte(end) == 'E') {
+            end += 1
+            if end < json.len() && (json.byte(end) == '+' || json.byte(end) == '-') {
+                end += 1
+            }
+            let exp_start = end
+            while end < json.len() && json.byte(end) >= '0' && json.byte(end) <= '9' {
+                end += 1
+            }
+            if end == exp_start {
+                return "null"
+            }
+        }
+        if end < json.len() {
+            let after = json.byte(end)
+            if !is_json_ws(after) && after != ',' && after != '}' && after != ']' {
+                return "null"
+            }
+        }
+        return slice_str(json, pos, end)
+    }
+    "null"
+}
+
+priv fn split_doc_lines(doc: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let n = doc.len()
+    for i in 0..n {
+        if doc.byte(i) == '\n' {
+            let end = if i > start && doc.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push(slice_str(doc, start, end))
+            start = i + 1
+        }
+    }
+    let tail_end = if n > start && doc.byte(n - 1) == '\r' { n - 1 } else { n }
+    lines.push(slice_str(doc, start, tail_end))
+    lines
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_space_or_tab(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn skip_spaces(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_space_or_tab(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn match_keyword(s: str, pos: u64, kw: str) -> Option<u64> {
+    let end = pos + kw.len()
+    if end > s.len() {
+        return .None
+    }
+    for k in 0..kw.len() {
+        if s.byte(pos + k) != kw.byte(k) {
+            return .None
+        }
+    }
+    if end < s.len() && is_ident_char(s.byte(end)) {
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn scan_declarations(doc: str) -> Vec<SymbolDecl> {
+    let decls = Vec.new<SymbolDecl>()
+    let lines = split_doc_lines(doc)
+    for line_idx in 0..lines.len() {
+        let raw = lines[line_idx]
+        let pos = skip_spaces(raw, 0)
+        if pos >= raw.len() {
+            continue
+        }
+        if match_keyword(raw, pos, "export") is .Some(after_exp) {
+            pos = skip_spaces(raw, after_exp)
+            if match_keyword(raw, pos, "default") is .Some(after_def) {
+                pos = skip_spaces(raw, after_def)
+            }
+        }
+        if match_keyword(raw, pos, "declare") is .Some(after_decl) {
+            pos = skip_spaces(raw, after_decl)
+        }
+
+        let kind: u32 = 0u32
+        let after_kw = pos
+
+        if match_keyword(raw, pos, "async") is .Some(after_async) {
+            let p2 = skip_spaces(raw, after_async)
+            if match_keyword(raw, p2, "function") is .Some(after_fn) {
+                kind = 3u32
+                after_kw = skip_spaces(raw, after_fn)
+                if after_kw < raw.len() && raw.byte(after_kw) == '*' {
+                    after_kw = skip_spaces(raw, after_kw + 1)
+                }
+            }
+        } else if match_keyword(raw, pos, "function") is .Some(after_fn) {
+            kind = 3u32
+            after_kw = skip_spaces(raw, after_fn)
+            if after_kw < raw.len() && raw.byte(after_kw) == '*' {
+                after_kw = skip_spaces(raw, after_kw + 1)
+            }
+        } else if match_keyword(raw, pos, "const") is .Some(after_const) {
+            kind = 6u32
+            after_kw = skip_spaces(raw, after_const)
+        } else if match_keyword(raw, pos, "let") is .Some(after_let) {
+            kind = 6u32
+            after_kw = skip_spaces(raw, after_let)
+        } else if match_keyword(raw, pos, "var") is .Some(after_var) {
+            kind = 6u32
+            after_kw = skip_spaces(raw, after_var)
+        } else if match_keyword(raw, pos, "abstract") is .Some(after_abs) {
+            let p2 = skip_spaces(raw, after_abs)
+            if match_keyword(raw, p2, "class") is .Some(after_cls) {
+                kind = 7u32
+                after_kw = skip_spaces(raw, after_cls)
+            }
+        } else if match_keyword(raw, pos, "class") is .Some(after_cls) {
+            kind = 7u32
+            after_kw = skip_spaces(raw, after_cls)
+        } else if match_keyword(raw, pos, "interface") is .Some(after_iface) {
+            kind = 8u32
+            after_kw = skip_spaces(raw, after_iface)
+        } else if match_keyword(raw, pos, "type") is .Some(after_type) {
+            kind = 8u32
+            after_kw = skip_spaces(raw, after_type)
+        }
+
+        if kind == 0u32 || after_kw >= raw.len() {
+            continue
+        }
+        if !is_ident_start(raw.byte(after_kw)) {
+            continue
+        }
+        let name_start = after_kw
+        let name_end = name_start + 1
+        while name_end < raw.len() && is_ident_char(raw.byte(name_end)) {
+            name_end += 1
+        }
+        decls.push(SymbolDecl {
+            name: slice_str(raw, name_start, name_end),
+            kind,
+            line: line_idx,
+            start_char: name_start,
+            end_char: name_end,
+            decl_line: raw.trim(),
+        })
+    }
+    decls
+}
+
+priv fn string_literal_at(line_text: str, character: u64) -> Option<str> {
+    let i: u64 = 0
+    let n = line_text.len()
+    while i < n {
+        let b = line_text.byte(i)
+        if b == '"' || b == '\'' {
+            let quote = b
+            let q_start = i
+            let content_start = i + 1
+            i += 1
+            while i < n {
+                let c = line_text.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if c == quote {
+                    break
+                }
+                i += 1
+            }
+            let content_end = i
+            let q_end = if i < n { i } else { n }
+            if character >= q_start && character <= q_end {
+                return .Some(slice_str(line_text, content_start, content_end))
+            }
+            if i < n {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
     }
     .None
+}
+
+priv fn open_string_prefix(line_text: str, character: u64) -> Option<str> {
+    let col = if character > line_text.len() { line_text.len() } else { character }
+    let i: u64 = 0
+    let in_quote: u8 = 0u8
+    let content_start: u64 = 0
+    while i < col {
+        let b = line_text.byte(i)
+        if in_quote == 0u8 {
+            if b == '"' || b == '\'' {
+                in_quote = b
+                content_start = i + 1
+            }
+            i += 1
+        } else {
+            if b == '\\' && i + 1 < col {
+                i += 2
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0u8
+            }
+            i += 1
+        }
+    }
+    if in_quote != 0u8 {
+        return .Some(slice_str(line_text, content_start, col))
+    }
+    .None
+}
+
+priv fn identifier_at(line_text: str, character: u64) -> Option<str> {
+    if character >= line_text.len() {
+        return .None
+    }
+    if !is_ident_char(line_text.byte(character)) {
+        return .None
+    }
+    let start = character
+    while start > 0 && is_ident_char(line_text.byte(start - 1)) {
+        start -= 1
+    }
+    let end = character + 1
+    while end < line_text.len() && is_ident_char(line_text.byte(end)) {
+        end += 1
+    }
+    if !is_ident_start(line_text.byte(start)) {
+        return .None
+    }
+    .Some(slice_str(line_text, start, end))
+}
+
+priv fn vael_module_specifiers() -> Vec<str> {
+    let specs = Vec.new<str>()
+    let core = vaeljs.dts.core_files(.V8)
+    for i in 0..core.len() {
+        let s = core[i].specifier.clone()
+        if s != "<globals>" && !specs.contains(s) {
+            specs.push(s)
+        }
+    }
+    let extras = [
+        "vael:fs",
+        "vael:sqlite",
+        "vael:http",
+        "vael:compress",
+        "vael:db",
+        "vael:messaging",
+    ]
+    for i in 0..extras.len() {
+        let s = extras[i].clone()
+        if !specs.contains(s) {
+            specs.push(s)
+        }
+    }
+    specs
+}
+
+priv fn node_module_specifiers() -> Vec<str> {
+    [
+        "node:assert",
+        "node:buffer",
+        "node:child_process",
+        "node:crypto",
+        "node:events",
+        "node:fs",
+        "node:http",
+        "node:net",
+        "node:os",
+        "node:path",
+        "node:process",
+        "node:sqlite",
+        "node:stream",
+        "node:test",
+        "node:timers",
+        "node:url",
+        "node:util",
+    ]
+}
+
+priv fn vael_module_docs(spec: str) -> Option<str> {
+    if vaeljs.dts.module_dts(.V8, spec) is .Some(dts) {
+        let body = dts.trim()
+        return .Some("**`$spec`** — VaelJS built-in module\n\n```ts\n$body\n```")
+    }
+    match spec {
+        "vael:fs" => .Some("**`vael:fs`** — VaelJS filesystem APIs (`readTextFile`, `writeTextFile`, `readFile`, `writeFile`, `stat`, `readDir`, `mkdir`, `remove`)."),
+        "vael:sqlite" => .Some("**`vael:sqlite`** — VaelJS embedded SQLite database driver (`Database`, `Statement`, `open`, `exec`, `prepare`)."),
+        "vael:http" => .Some("**`vael:http`** — VaelJS HTTP server and client (`serve`, `fetch`, `Request`, `Response`, `Headers`)."),
+        "vael:compress" => .Some("**`vael:compress`** — VaelJS compression streams and codecs (`gzip`, `gunzip`, `deflate`, `inflate`, `zstd`)."),
+        "vael:db" => .Some("**`vael:db`** — VaelJS unified SQL database client (`connect`, `query`, `execute`, `transaction`)."),
+        "vael:messaging" => .Some("**`vael:messaging`** — VaelJS pub/sub and queue messaging (`Channel`, `publish`, `subscribe`)."),
+        _ => .None,
+    }
+}
+
+priv fn node_module_docs(spec: str) -> Option<str> {
+    match spec {
+        "node:assert" => .Some("**`node:assert`** — Node.js compatibility assertion library (`strictEqual`, `deepStrictEqual`, `ok`, `throws`, `rejects`)."),
+        "node:buffer" => .Some("**`node:buffer`** — Node.js compatibility binary data buffer (`Buffer`, `Blob`, `atob`, `btoa`)."),
+        "node:child_process" => .Some("**`node:child_process`** — Node.js compatibility subprocess spawning (`spawn`, `spawnSync`, `exec`, `execFile`)."),
+        "node:crypto" => .Some("**`node:crypto`** — Node.js compatibility cryptography (`createHash`, `createHmac`, `randomBytes`, `randomUUID`, `webcrypto`)."),
+        "node:events" => .Some("**`node:events`** — Node.js compatibility event emitter (`EventEmitter`, `once`, `on`)."),
+        "node:fs" => .Some("**`node:fs`** — Node.js compatibility filesystem (`readFileSync`, `writeFileSync`, `existsSync`, `mkdirSync`, `promises`)."),
+        "node:http" => .Some("**`node:http`** — Node.js compatibility HTTP server and client (`createServer`, `request`, `get`, `IncomingMessage`, `ServerResponse`)."),
+        "node:net" => .Some("**`node:net`** — Node.js compatibility TCP/IPC networking (`createServer`, `createConnection`, `Socket`, `Server`)."),
+        "node:os" => .Some("**`node:os`** — Node.js compatibility operating system info (`platform`, `arch`, `cpus`, `homedir`, `tmpdir`, `EOL`)."),
+        "node:path" => .Some("**`node:path`** — Node.js compatibility path utilities (`join`, `resolve`, `dirname`, `basename`, `extname`, `parse`, `posix`, `win32`)."),
+        "node:process" => .Some("**`node:process`** — Node.js compatibility process info (`argv`, `env`, `cwd`, `exit`, `pid`, `platform`, `version`)."),
+        "node:sqlite" => .Some("**`node:sqlite`** — Node.js compatibility SQLite module (`DatabaseSync`, `StatementSync`)."),
+        "node:stream" => .Some("**`node:stream`** — Node.js compatibility streams (`Readable`, `Writable`, `Transform`, `Duplex`, `pipeline`)."),
+        "node:test" => .Some("**`node:test`** — Node.js compatibility test runner (`test`, `describe`, `it`, `before`, `after`, `mock`)."),
+        "node:timers" => .Some("**`node:timers`** — Node.js compatibility timers (`setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `setImmediate`)."),
+        "node:url" => .Some("**`node:url`** — Node.js compatibility URL utilities (`URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL`)."),
+        "node:util" => .Some("**`node:util`** — Node.js compatibility utilities (`format`, `inspect`, `promisify`, `TextEncoder`, `TextDecoder`, `types`)."),
+        _ => .None,
+    }
+}
+
+priv fn hover_at(doc: str, line: u64, character: u64) -> Option<str> {
+    let lines = split_doc_lines(doc)
+    if line >= lines.len() {
+        return .None
+    }
+    let line_text = lines[line]
+    if string_literal_at(line_text, character) is .Some(spec) {
+        if spec.starts_with("vael:") {
+            return vael_module_docs(spec)
+        }
+        if spec.starts_with("node:") {
+            return node_module_docs(spec)
+        }
+        return .None
+    }
+    let .Some(ident) = identifier_at(line_text, character) else {
+        return .None
+    }
+    let decls = scan_declarations(doc)
+    for i in 0..decls.len() {
+        if decls[i].name == ident {
+            let decl_line = decls[i].decl_line
+            return .Some("```ts\n$decl_line\n```")
+        }
+    }
+    .None
+}
+
+priv fn completions_at(doc: str, line: u64, character: u64) -> Vec<CompletionItem> {
+    let items = Vec.new<CompletionItem>()
+    let lines = split_doc_lines(doc)
+    if line < lines.len() {
+        if open_string_prefix(lines[line], character) is .Some(prefix) {
+            if prefix.starts_with("vael:") {
+                let specs = vael_module_specifiers()
+                for i in 0..specs.len() {
+                    items.push(CompletionItem { label: specs[i].clone(), kind: 9u32 })
+                }
+                return items
+            }
+            if prefix.starts_with("node:") {
+                let specs = node_module_specifiers()
+                for i in 0..specs.len() {
+                    items.push(CompletionItem { label: specs[i].clone(), kind: 9u32 })
+                }
+                return items
+            }
+        }
+    }
+    let decls = scan_declarations(doc)
+    let seen = Vec.new<str>()
+    for i in 0..decls.len() {
+        let name = decls[i].name.clone()
+        if !seen.contains(name) {
+            seen.push(name.clone())
+            items.push(CompletionItem { label: name, kind: decls[i].kind })
+        }
+    }
+    items
+}
+
+priv fn definition_at(doc: str, line: u64, character: u64) -> Option<SymbolDecl> {
+    let lines = split_doc_lines(doc)
+    if line >= lines.len() {
+        return .None
+    }
+    let .Some(ident) = identifier_at(lines[line], character) else {
+        return .None
+    }
+    let decls = scan_declarations(doc)
+    for i in 0..decls.len() {
+        if decls[i].name == ident {
+            return .Some(SymbolDecl {
+                name: decls[i].name.clone(),
+                kind: decls[i].kind,
+                line: decls[i].line,
+                start_char: decls[i].start_char,
+                end_char: decls[i].end_char,
+                decl_line: decls[i].decl_line.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn build_null_result(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}"
+}
+
+priv fn build_hover_response(id: str, markdown: str) -> str {
+    let md_json = vaeljs.swc.js_string_literal(markdown)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":$md_json}}}"
+}
+
+priv fn build_completion_response(id: str, items: Vec<CompletionItem>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"result\":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"label\":")
+        out.push_str(vaeljs.swc.js_string_literal(items[i].label))
+        out.push_str(",\"kind\":")
+        out.push_u64(items[i].kind.to_u64())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn build_fallback_completions() -> Vec<CompletionItem> {
+    let items = Vec.new<CompletionItem>()
+    let vael_specs = vael_module_specifiers()
+    for i in 0..vael_specs.len() {
+        items.push(CompletionItem { label: vael_specs[i].clone(), kind: 9u32 })
+    }
+    let node_specs = node_module_specifiers()
+    for i in 0..node_specs.len() {
+        items.push(CompletionItem { label: node_specs[i].clone(), kind: 9u32 })
+    }
+    items
+}
+
+priv fn build_definition_response(id: str, uri: str, line: u64, start_char: u64, end_char: u64) -> str {
+    let uri_json = vaeljs.swc.js_string_literal(uri)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"uri\":$uri_json,\"range\":{\"start\":{\"line\":$line,\"character\":$start_char},\"end\":{\"line\":$line,\"character\":$end_char}}}}"
+}
+
+priv fn build_diagnostics_notification(uri: str, diags: Vec<Diagnostic>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    out.push_str(vaeljs.swc.js_string_literal(uri))
+    out.push_str(",\"diagnostics\":[")
+    for i in 0..diags.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"severity\":")
+        out.push_u64(diags[i].severity.to_u64())
+        out.push_str(",\"message\":")
+        out.push_str(vaeljs.swc.js_string_literal(diags[i].message))
+        out.push_byte('}')
+    }
+    out.push_str("]}}")
+    out.to_str() ?? ""
+}
+
+/// Processes a single JSON-RPC LSP request or notification against this
+/// stateful `LspServer`, updating open documents as needed and returning an
+/// optional JSON-RPC response or notification payload.
+pub fn LspServer.handle_message(mut srv: LspServer, body: str) -> Option<str> {
+    let method = extract_json_str_field_at_depth(body, "method", 1u32) ?? ""
+    let id = extract_json_id(body)
+    let params = extract_json_object_field_at_depth(body, "params", 1u32) ?? ""
+
+    if method == "initialize" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\":\",\"/\",\"\\\"\"]}}}}")
+    }
+    if method == "shutdown" {
+        return .Some(build_null_result(id))
+    }
+    if method == "textDocument/didOpen" {
+        let uri = extract_json_str_field(params, "uri") ?? "file:///untitled.ts"
+        let text = extract_json_str_field(params, "text") ?? ""
+        srv.documents.insert(uri.clone(), text.clone())
+        let diags = diagnose_document(uri, text)
+        return .Some(build_diagnostics_notification(uri, diags))
+    }
+    if method == "textDocument/didChange" {
+        let uri = extract_json_str_field(params, "uri") ?? "file:///untitled.ts"
+        if extract_json_str_field(params, "text") is .Some(text) {
+            srv.documents.insert(uri.clone(), text.clone())
+            let diags = diagnose_document(uri, text)
+            return .Some(build_diagnostics_notification(uri, diags))
+        }
+        let current = srv.documents.lookup(uri) ?? ""
+        let diags = diagnose_document(uri, current)
+        return .Some(build_diagnostics_notification(uri, diags))
+    }
+    if method == "textDocument/didClose" {
+        let uri = extract_json_str_field(params, "uri") ?? "file:///untitled.ts"
+        let _ = srv.documents.remove(uri)
+        return .Some(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+    }
+    if method == "textDocument/hover" {
+        let .Some(uri) = extract_json_str_field(params, "uri") else {
+            return .Some(build_hover_response(id, "**VaelJS Runtime** — erasable TypeScript + `vael:*` & `node:*` built-in modules"))
+        }
+        let .Some(doc) = srv.documents.lookup(uri) else {
+            return .Some(build_null_result(id))
+        }
+        let line = extract_json_u64_field(params, "line") ?? 0
+        let character = extract_json_u64_field(params, "character") ?? 0
+        if hover_at(doc, line, character) is .Some(md) {
+            return .Some(build_hover_response(id, md))
+        }
+        return .Some(build_null_result(id))
+    }
+    if method == "textDocument/completion" {
+        let .Some(uri) = extract_json_str_field(params, "uri") else {
+            return .Some(build_completion_response(id, build_fallback_completions()))
+        }
+        let .Some(doc) = srv.documents.lookup(uri) else {
+            return .Some(build_completion_response(id, Vec.new<CompletionItem>()))
+        }
+        let line = extract_json_u64_field(params, "line") ?? 0
+        let character = extract_json_u64_field(params, "character") ?? 0
+        return .Some(build_completion_response(id, completions_at(doc, line, character)))
+    }
+    if method == "textDocument/definition" {
+        let .Some(uri) = extract_json_str_field(params, "uri") else {
+            return .Some(build_null_result(id))
+        }
+        let .Some(doc) = srv.documents.lookup(uri) else {
+            return .Some(build_null_result(id))
+        }
+        let line = extract_json_u64_field(params, "line") ?? 0
+        let character = extract_json_u64_field(params, "character") ?? 0
+        if definition_at(doc, line, character) is .Some(decl) {
+            return .Some(build_definition_response(id, uri, decl.line, decl.start_char, decl.end_char))
+        }
+        return .Some(build_null_result(id))
+    }
+    .None
+}
+
+/// Processes a single JSON-RPC LSP request or notification body using a fresh
+/// stateless `LspServer` and returns an optional JSON-RPC response/notification.
+pub fn handle_message(body: str) -> Option<str> {
+    let srv = LspServer.new()
+    srv.handle_message(body)
 }
 
 /// Validates a TypeScript/JavaScript document using `vaeljs.swc.strip_typescript`

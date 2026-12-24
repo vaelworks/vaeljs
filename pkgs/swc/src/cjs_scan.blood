@@ -220,20 +220,43 @@ pub fn scan_cjs_exports(source: str) -> CjsExportScan {
     CjsExportScan { exports, reexports }
 }
 
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
 /// Escapes `value` as a safe JavaScript double-quoted string literal (escaping quotes,
 /// backslashes, control characters, and U+2028/U+2029 line separators).
 pub fn js_string_literal(value: str) -> str {
     let out = std.bytes.Bytes.with_capacity(value.len() + 4)
     out.push_byte('"')
-    for i in 0..value.len() {
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
         let b = value.byte(i)
         if b == '"' { out.push_str("\\\"") }
         else if b == '\\' { out.push_str("\\\\") }
         else if b == '\n' { out.push_str("\\n") }
         else if b == '\r' { out.push_str("\\r") }
         else if b == '\t' { out.push_str("\\t") }
-        else if b == 0u8 { out.push_str("\\u0000") }
-        else { out.push_byte(b) }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 0x0Fu8))
+        } else if b == 0xE2u8 && i + 2 < n && value.byte(i + 1) == 0x80u8
+            && (value.byte(i + 2) == 0xA8u8 || value.byte(i + 2) == 0xA9u8) {
+            if value.byte(i + 2) == 0xA8u8 {
+                out.push_str("\\u2028")
+            } else {
+                out.push_str("\\u2029")
+            }
+            i += 3
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
     }
     out.push_byte('"')
     out.to_str() ?? "\"\""
