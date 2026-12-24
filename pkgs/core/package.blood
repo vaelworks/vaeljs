@@ -16,6 +16,8 @@ Package {
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.std", caps: [.Clock, .Random] }
         Dep { name: "vaeljs.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "vaeljs.dbapi" }
+        Dep { name: "vaeljs.messaging" }
         Dep { name: "vaeljs.npm" }
         Dep { name: "vaeljs.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

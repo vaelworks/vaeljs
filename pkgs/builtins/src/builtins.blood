@@ -133,6 +133,8 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:csv", source: MOD_CSV_JS })
     mods.push(BuiltinModule { specifier: "vael:http", source: MOD_HTTP_JS })
     mods.push(BuiltinModule { specifier: "vael:ffi", source: MOD_FFI_JS })
+    mods.push(BuiltinModule { specifier: "vael:db", source: MOD_DB_JS })
+    mods.push(BuiltinModule { specifier: "vael:messaging", source: MOD_MESSAGING_JS })
     mods
 }
 
@@ -166,6 +168,8 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:csv" => .Some(MOD_CSV_JS),
         "vael:http" => .Some(MOD_HTTP_JS),
         "vael:ffi" => .Some(MOD_FFI_JS),
+        "vael:db" => .Some(MOD_DB_JS),
+        "vael:messaging" => .Some(MOD_MESSAGING_JS),
         _ => .None,
     }
 }

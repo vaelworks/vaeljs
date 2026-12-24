@@ -78,3 +78,104 @@ pub fn Database.close(move db: Database) needs { std.sys.Fs } {
     let Database { conn } = move db
     conn.close()
 }
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+/// Executes a SQL query and encodes all matching rows as a JSON array of objects.
+pub fn Database.query_json(mut db: Database, sql: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let rows = db.query(sql)?
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('[')
+    for r in 0..rows.len() {
+        if r > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        let row = rows[r]
+        for c in 0..row.columns.len() {
+            if c > 0 { out.push_byte(',') }
+            push_json_str(mut out, row.columns[c])
+            out.push_byte(':')
+            if c < row.values.len() {
+                match row.values[c] {
+                    .Null => out.push_str("null"),
+                    .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                    .Int(i) => out.push_str("$i"),
+                    .Float(f) => out.push_str("$f"),
+                    .Text(s) => push_json_str(mut out, s),
+                    .Blob(bytes) => {
+                        out.push_byte('[')
+                        for bi in 0..bytes.len() {
+                            if bi > 0 { out.push_byte(',') }
+                            out.push_u64(bytes[bi].to_u64())
+                        }
+                        out.push_byte(']')
+                    }
+                }
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Executes optional setup SQL statements followed by `sql` on `db_path`
+/// (`:memory:` or file path) and returns the affected row count of `sql`.
+pub fn exec_batch(
+    db_path: str,
+    setup_sql: str,
+    sql: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = if db_path == ":memory:" || db_path.is_empty() {
+        Database.open_memory()?
+    } else {
+        Database.open_file(db_path)?
+    }
+    defer db.close()
+    if !setup_sql.is_empty() {
+        for stmt in setup_sql.split("\n--VAEL_STMT--\n") {
+            let trimmed = stmt.trim()
+            if !trimmed.is_empty() {
+                let _ = db.exec(trimmed)?
+            }
+        }
+    }
+    db.exec(sql)?
+}
+
+/// Executes optional semicolon-delimited setup SQL statements followed by `query_sql`
+/// on `db_path` (`:memory:` or file path) and returns the query rows as JSON.
+pub fn query_batch_json(
+    db_path: str,
+    setup_sql: str,
+    query_sql: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = if db_path == ":memory:" || db_path.is_empty() {
+        Database.open_memory()?
+    } else {
+        Database.open_file(db_path)?
+    }
+    defer db.close()
+    if !setup_sql.is_empty() {
+        for stmt in setup_sql.split("\n--VAEL_STMT--\n") {
+            let trimmed = stmt.trim()
+            if !trimmed.is_empty() {
+                let _ = db.exec(trimmed)?
+            }
+        }
+    }
+    db.query_json(query_sql)?
+}

@@ -49,11 +49,8 @@ export default { execSync, execFileSync, spawnSync };
 """
 
 pub const MOD_NODE_SQLITE_JS: str = """
-export class DatabaseSync {
-  constructor(path = ":memory:") { this.path = String(path); }
-  exec(sql) { return Number(globalThis.__vael_op(18, this.path, String(sql))); }
-  close() {}
-}
+import { Database } from "vael:sqlite";
+export class DatabaseSync extends Database {}
 export default { DatabaseSync };
 """
 

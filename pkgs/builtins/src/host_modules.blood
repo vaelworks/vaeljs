@@ -71,9 +71,40 @@ export default { execSync, exec };
 
 pub const MOD_SQLITE_JS: str = """
 export class Database {
-  constructor(path = ":memory:") { this.path = String(path); }
-  exec(sql) { return Number(globalThis.__vael_op(18, this.path, String(sql))); }
-  close() {}
+  constructor(path = ":memory:") {
+    this.path = String(path);
+    this._closed = false;
+    this._memLog = [];
+  }
+  _ensureOpen() {
+    if (this._closed) throw new Error("SQLite database is closed");
+  }
+  exec(sql) {
+    this._ensureOpen();
+    const s = String(sql);
+    if (this.path === ":memory:" || this.path === "") {
+      const setup = this._memLog.join("\\n--VAEL_STMT--\\n");
+      const res = Number(globalThis.__vael_op(18, this.path, s, setup));
+      this._memLog.push(s);
+      return res;
+    }
+    return Number(globalThis.__vael_op(18, this.path, s, ""));
+  }
+  query(sql) {
+    this._ensureOpen();
+    const setup = (this.path === ":memory:" || this.path === "") ? this._memLog.join("\\n--VAEL_STMT--\\n") : "";
+    return JSON.parse(globalThis.__vael_op(25, this.path, setup, String(sql)));
+  }
+  prepare(sql) {
+    const self = this;
+    const stmtSql = String(sql);
+    return {
+      all() { return self.query(stmtSql); },
+      get() { const rows = self.query(stmtSql); return rows.length > 0 ? rows[0] : undefined; },
+      run() { return { changes: self.exec(stmtSql) }; },
+    };
+  }
+  close() { this._closed = true; this._memLog = []; }
 }
 export default { Database };
 """
@@ -156,4 +187,30 @@ export function dlopen(path, defs = {}) {
 }
 
 export default { types, dlopen };
+"""
+
+pub const MOD_DB_JS: str = """
+export function parseDsn(dsn) {
+  return JSON.parse(globalThis.__vael_op(26, "parse", String(dsn)));
+}
+export function redactDsn(dsn) {
+  return String(globalThis.__vael_op(26, "redact", String(dsn)));
+}
+export function parseMigrationFilename(name) {
+  return JSON.parse(globalThis.__vael_op(26, "migration", String(name)));
+}
+export default { parseDsn, redactDsn, parseMigrationFilename };
+"""
+
+pub const MOD_MESSAGING_JS: str = """
+export function validateNatsSubject(subject, allowWildcards = false) {
+  return Boolean(globalThis.__vael_op(27, "nats", String(subject), Boolean(allowWildcards)));
+}
+export function validateAmqpName(name) {
+  return Boolean(globalThis.__vael_op(27, "amqp", String(name), false));
+}
+export function validateRedisToken(token) {
+  return Boolean(globalThis.__vael_op(27, "redis", String(token), false));
+}
+export default { validateNatsSubject, validateAmqpName, validateRedisToken };
 """

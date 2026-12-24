@@ -181,17 +181,14 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer a2.close()
                     let db_path = a1.as_str()?
                     let sql = a2.as_str()?
-                    let db = if db_path == ":memory:" || db_path.is_empty() {
-                        vaeljs.sqlite.Database.open_memory() catch {
-                            e => { info.set_error(std.text.show(e)); return -1i32 }
-                        }
+                    let setup = if info.argc() >= 4u32 {
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        a3.as_str()?
                     } else {
-                        vaeljs.sqlite.Database.open_file(db_path) catch {
-                            e => { info.set_error(std.text.show(e)); return -1i32 }
-                        }
+                        ""
                     }
-                    defer db.close()
-                    let affected = db.exec(sql) catch {
+                    let affected = vaeljs.sqlite.exec_batch(db_path, setup, sql) catch {
                         e => { info.set_error(std.text.show(e)); return -1i32 }
                     }
                     let r = info.new_number(affected.to_f64())?
@@ -283,6 +280,77 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                 } else if op_id == 24 {
                     let json = provide { vaeljs.ffi.Native } { vaeljs.ffi.host_platform_json() }
                     let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 25 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let a3 = info.arg(3u32)?
+                    defer a3.close()
+                    let db_path = a1.as_str()?
+                    let setup = a2.as_str()?
+                    let query_sql = a3.as_str()?
+                    let json = vaeljs.sqlite.query_batch_json(db_path, setup, query_sql) catch {
+                        e => { info.set_error(std.text.show(e)); return -1i32 }
+                    }
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 26 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let sub = a1.as_str()?
+                    let arg = a2.as_str()?
+                    let out_str = if sub == "redact" {
+                        vaeljs.dbapi.redact_dsn(arg)
+                    } else if sub == "parse" {
+                        let parsed = vaeljs.dbapi.parse_dsn(arg) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        "{\"dialect\":${vaeljs.swc.js_string_literal(parsed.dialect.as_str())},\"redacted\":${vaeljs.swc.js_string_literal(parsed.redacted)}}"
+                    } else if sub == "migration" {
+                        let m = vaeljs.dbapi.parse_migration_filename(arg) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        "{\"version\":${m.version},\"name\":${vaeljs.swc.js_string_literal(m.name)}}"
+                    } else {
+                        info.set_error("unknown db sub-op")
+                        return -1i32
+                    }
+                    let r = info.new_string(out_str)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 27 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let a3 = info.arg(3u32)?
+                    defer a3.close()
+                    let sub = a1.as_str()?
+                    let arg = a2.as_str()?
+                    let flag = a3.as_bool()?
+                    if sub == "nats" {
+                        vaeljs.messaging.validate_nats_subject(arg, flag) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else if sub == "amqp" {
+                        vaeljs.messaging.validate_amqp_name(arg) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else if sub == "redis" {
+                        vaeljs.messaging.validate_redis_token(arg) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else {
+                        info.set_error("unknown messaging sub-op")
+                        return -1i32
+                    }
+                    let r = info.new_bool(true)?
                     defer r.close()
                     info.set_return(r)
                 } else {

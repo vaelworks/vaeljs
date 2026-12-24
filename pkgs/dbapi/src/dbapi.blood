@@ -14,6 +14,19 @@ pub enum Dialect {
     D1,
 }
 
+/// Returns the canonical lowercase dialect name (`"postgres"`, `"sqlite"`, etc.).
+pub fn Dialect.as_str(d: Dialect) -> str {
+    match d {
+        .Sqlite => "sqlite",
+        .Postgres => "postgres",
+        .Mysql => "mysql",
+        .Mssql => "mssql",
+        .Clickhouse => "clickhouse",
+        .Libsql => "libsql",
+        .D1 => "d1",
+    }
+}
+
 /// Parsed database connection descriptor (with redacted display form).
 @derive(Eq, Show)
 pub struct ParsedDsn {
