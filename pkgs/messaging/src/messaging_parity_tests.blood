@@ -1,0 +1,39 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-messaging-core`.
+namespace vaeljs.messaging
+
+test "validate_nats_subject rejects leading/trailing dots, whitespace, control chars, and invalid wildcards" {
+    validate_nats_subject("a", false)?
+    validate_nats_subject("a.b.c", false)?
+    validate_nats_subject("*", true)?
+    validate_nats_subject(">", true)?
+    validate_nats_subject("a.*.c.>", true)?
+
+    for bad_pub in ["", ".a", "a.", "a..b", "a b", "a\tb", "a\nb", "a.*", "a.>"] {
+        let ok = try { validate_nats_subject(bad_pub, false)?; true } catch { MessagingError { .. } => false }
+        assert(!ok)
+    }
+    for bad_sub in ["", ".a", "a.", "a..b", "a.>.b", "a.b*c", "a\r\nPING"] {
+        let ok = try { validate_nats_subject(bad_sub, true)?; true } catch { MessagingError { .. } => false }
+        assert(!ok)
+    }
+}
+
+test "validate_amqp_name and validate_redis_token reject oversized and control-char inputs" {
+    validate_amqp_name("")?
+    validate_amqp_name("amq.topic")?
+    validate_amqp_name("orders-dlq_1")?
+    let too_long = std.bytes.Bytes.with_capacity(260)
+    for _ in 0..256 { too_long.push_byte('a') }
+    let too_long_ok = try { validate_amqp_name(too_long.to_str() ?? "")?; true } catch { MessagingError { .. } => false }
+    assert(!too_long_ok)
+    for bad in ["bad\rname", "bad\nname"] {
+        let ok = try { validate_amqp_name(bad)?; true } catch { MessagingError { .. } => false }
+        assert(!ok)
+    }
+
+    validate_redis_token("cache:user:42")?
+    for bad in ["", "k\r\nDEL x", "k\nDEL x", "k\rDEL x"] {
+        let ok = try { validate_redis_token(bad)?; true } catch { MessagingError { .. } => false }
+        assert(!ok)
+    }
+}

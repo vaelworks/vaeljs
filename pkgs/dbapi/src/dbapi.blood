@@ -41,9 +41,14 @@ pub enum Error {
 pub fn redact_dsn(dsn: str) -> str {
     let scheme_end = dsn.find("://") catch { NotFound { .. } => return dsn.clone() }
     let after_scheme = scheme_end + 3
-    let at_idx = dsn.find_from("@", after_scheme) catch { NotFound { .. } => return dsn.clone() }
     let slash_idx = dsn.find_from("/", after_scheme) catch { NotFound { .. } => dsn.len() }
-    if at_idx > slash_idx {
+    let last_at: Option<u64> = .None
+    for i in after_scheme..slash_idx {
+        if dsn.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+    }
+    let .Some(at_idx) = last_at else {
         return dsn.clone()
     }
     let out = std.bytes.Bytes.with_capacity(dsn.len())

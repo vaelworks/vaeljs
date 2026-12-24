@@ -1,0 +1,34 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-lsp`.
+namespace vaeljs.lsp
+
+test "decode_frame rejects incomplete frames, missing headers, and non-numeric lengths" {
+    let inc = try { let _ = decode_frame("Content-Length: 50\r\n\r\n{}")?; true } catch { FrameError.Incomplete => false, _ => ? }
+    assert(!inc)
+
+    let no_hdr = try { let _ = decode_frame("X-Other: 1\r\n\r\n{}")?; true } catch { FrameError.InvalidHeader { .. } => false, _ => ? }
+    assert(!no_hdr)
+
+    let bad_len = try { let _ = decode_frame("Content-Length: abc\r\n\r\n{}")?; true } catch { FrameError.InvalidHeader { .. } => false, _ => ? }
+    assert(!bad_len)
+
+    // Case-insensitive header name
+    let body = "{\"ok\":1}"
+    assert(decode_frame("content-length: 8\r\n\r\n$body")? == body)
+}
+
+test "handle_message covers initialize, shutdown, valid didOpen, and invalid didChange" {
+    let init = handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ?? ""
+    assert(init.contains("capabilities"))
+
+    let shut = handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") ?? ""
+    assert(shut.contains("\"result\":null"))
+
+    let ok_open = handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ok.ts\",\"text\":\"export const n: number = 1;\"}}}") ?? ""
+    assert(ok_open.contains("\"diagnostics\":[]"))
+
+    let bad_change = handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.ts\"},\"contentChanges\":[{\"text\":\"namespace N {}\"}]}}") ?? ""
+    assert(bad_change.contains("publishDiagnostics"))
+    assert(bad_change.contains("Unsupported syntax"))
+
+    assert(handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}").is_none())
+}

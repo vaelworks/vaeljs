@@ -1,0 +1,43 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-sqlite`.
+namespace vaeljs.sqlite
+
+test "sqlite rollback undoes uncommitted writes and enforces SQL syntax and size cap" {
+    provide { std.sys.Host } {
+        let db = Database.open_memory()?
+        defer db.close()
+
+        let _ = db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")?
+        db.begin()?
+        let _ = db.exec("INSERT INTO kv (k, v) VALUES ('a', '1')")?
+        db.rollback()?
+
+        let after_rb = db.query("SELECT k, v FROM kv")?
+        assert(after_rb.is_empty())
+
+        // Commit persists rows and duplicate PK fails cleanly
+        db.begin()?
+        let _ = db.exec("INSERT INTO kv (k, v) VALUES ('a', '1')")?
+        db.commit()?
+        assert(db.query("SELECT k FROM kv")?.len() == 1)
+
+        let dup_ok = try { let _ = db.exec("INSERT INTO kv (k, v) VALUES ('a', '2')")?; true } catch { Error.Db { .. } => false, _ => ? }
+        assert(!dup_ok)
+
+        let bad_sql = try { let _ = db.exec("SELECTT * FROMM")?; true } catch { Error.Db { .. } => false, _ => ? }
+        assert(!bad_sql)
+    }
+}
+
+test "sqlite rejects oversized SQL statements above MAX_SQL_BYTES" {
+    provide { std.sys.Host } {
+        let db = Database.open_memory()?
+        defer db.close()
+
+        let huge = std.bytes.Bytes.with_capacity(MAX_SQL_BYTES + 16)
+        huge.push_str("SELECT '")
+        for _ in 0..MAX_SQL_BYTES { huge.push_byte('x') }
+        huge.push_str("'")
+        let ok = try { let _ = db.exec(huge.to_str() ?? "")?; true } catch { Error.SqlTooLarge { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}

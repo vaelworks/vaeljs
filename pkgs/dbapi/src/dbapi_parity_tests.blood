@@ -1,0 +1,42 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-dbapi`.
+namespace vaeljs.dbapi
+
+test "parse_dsn handles all dialects, redaction edge cases, and rejects malformed DSNs" {
+    let pg = parse_dsn("postgresql://user:p@ss:word@host.internal:5432/prod?sslmode=require")?
+    assert(pg.dialect == .Postgres)
+    assert(!pg.redacted.contains("p@ss"))
+    assert(!pg.redacted.contains("word"))
+
+    let sq_file = parse_dsn("sqlite:///var/lib/app.db")?
+    assert(sq_file.dialect == .Sqlite)
+
+    let my = parse_dsn("mysql://root:secret@127.0.0.1:3306/db")?
+    assert(my.dialect == .Mysql)
+    assert(!my.redacted.contains("secret"))
+
+    for bad in ["", "   ", "http://host/db", "unknown://host/db"] {
+        let ok = try { let _ = parse_dsn(bad)?; true } catch { Error.InvalidDsn { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}
+
+test "parse_migration_filename validates ordering, rejects non-sql, empty names, and path separators" {
+    let m1 = parse_migration_filename("0001_init.sql")?
+    let m2 = parse_migration_filename("0010_add_index.sql")?
+    assert(m1.version < m2.version)
+    assert(m2.version == 10 && m2.name == "add_index")
+
+    for bad in [
+        "",
+        "init.sql",
+        "0001_.sql",
+        "0001_init.txt",
+        "dir/0001_init.sql",
+        "0001_init\\bad.sql",
+        "../0001_init.sql",
+        "abcd_init.sql",
+    ] {
+        let ok = try { let _ = parse_migration_filename(bad)?; true } catch { Error.InvalidMigration { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}

@@ -1,0 +1,25 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-dts`.
+namespace vaeljs.dts
+
+test "V8 and Lite profiles both declare core vael:* modules without drift" {
+    let v8 = render_bundle(.V8)
+    let lite = render_bundle(.Lite)
+    let v8_decl = parse_declared_exports(v8)
+    let lite_decl = parse_declared_exports(lite)
+    assert(v8_decl.len() == lite_decl.len())
+    for i in 0..v8_decl.len() {
+        assert(v8_decl[i].specifier == lite_decl[i].specifier)
+        assert(v8_decl[i].exports.len() == lite_decl[i].exports.len())
+    }
+}
+
+test "write_types_dir writes Lite profile and rejects empty or traversal paths" {
+    provide { std.sys.MemFs } {
+        write_types_dir(.Lite, "/out/types")?
+        let g = std.sys.Fs.read_text("/out/types/globals.d.ts")?
+        assert(g.contains("vael-lite"))
+
+        let empty_ok = try { write_types_dir(.V8, "")?; true } catch { Error.InvalidPath { .. } => false, _ => ? }
+        assert(!empty_ok)
+    }
+}

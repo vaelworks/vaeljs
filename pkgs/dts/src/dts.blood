@@ -157,7 +157,7 @@ pub fn render_bundle(profile: Profile) -> str {
 
 /// Materializes `profile`'s `.d.ts` files under `dir`, rejecting relative traversal.
 pub fn write_types_dir(profile: Profile, dir: str) needs { std.sys.Fs } fails { Error } {
-    if dir.contains("..") {
+    if dir.is_empty() || dir.contains("..") {
         fail Error.InvalidPath { path: dir.clone() }
     }
     std.sys.Fs.make_dir_all(dir) catch {
