@@ -74,3 +74,128 @@ test "fetch_https supports POST/PUT/DELETE over http.Client.Stub and blocks inse
         assert(!insecure_ok)
     }
 }
+
+test "cache_key produces deterministic 64-char lowercase hex SHA-256" {
+    let url = "https://esm.sh/preact@10.22.0/hooks/index.mjs"
+    let k1 = cache_key(url)
+    let k2 = cache_key(url)
+    assert(k1 == k2)
+    assert(k1.len() == 64)
+    for i in 0..k1.len() {
+        let b = k1.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        assert(is_hex)
+    }
+    assert(k1 != cache_key("https://esm.sh/preact@10.22.1/hooks/index.mjs"))
+}
+
+test "fetch_remote_module_cached caches on miss, serves from MemFs on hit, and blocks SSRF/http before cache" {
+    provide { std.sys.MemFs } {
+        let url = "https://esm.sh/pkg/cached.mjs"
+        let cache_dir = "/cache/remote"
+        let expected_path = std.path.join(cache_dir, "${cache_key(url)}.mod")
+
+        // Miss: fetches from stub and populates disk cache.
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/pkg/cached.mjs", 200u16, "export const cached = 1;")
+            let r1 = fetch_remote_module_cached(url, cache_dir)?
+            assert(r1.status == 200u16)
+            assert(r1.body == "export const cached = 1;")
+        }
+        assert(std.sys.Fs.exists(expected_path)?)
+        assert(std.sys.Fs.read_text(expected_path)? == "export const cached = 1;")
+
+        // Hit: fresh empty HTTP stub with zero routes registered serves from MemFs cache.
+        provide { http.Client.Stub(.empty()) } {
+            let r2 = fetch_remote_module_cached(url, cache_dir)?
+            assert(r2.status == 200u16)
+            assert(r2.body == "export const cached = 1;")
+
+            // SSRF and insecure http:// are blocked before cache/network even if cache entry exists.
+            let ssrf_url = "https://127.0.0.1/a.js"
+            std.sys.write_text(std.path.join(cache_dir, "${cache_key(ssrf_url)}.mod"), "poison")?
+            let ssrf_ok = try { let _ = fetch_remote_module_cached(ssrf_url, cache_dir)?; true } catch { Error.SsrfBlocked { .. } => false, _ => ? }
+            assert(!ssrf_ok)
+
+            let http_url = "http://esm.sh/pkg/cached.mjs"
+            std.sys.write_text(std.path.join(cache_dir, "${cache_key(http_url)}.mod"), "poison")?
+            let http_ok = try { let _ = fetch_remote_module_cached(http_url, cache_dir)?; true } catch { Error.InsecureScheme { .. } => false, _ => ? }
+            assert(!http_ok)
+        }
+    }
+}
+
+test "resolve_remote_specifier resolves relative, parent, root-relative, query strings, and blocks SSRF/http" {
+    let base = "https://esm.sh/a/b/c.js?v=1#top"
+    assert(resolve_remote_specifier(base, "./sibling.js")? == "https://esm.sh/a/b/sibling.js")
+    assert(resolve_remote_specifier(base, "../parent.js")? == "https://esm.sh/a/parent.js")
+    assert(resolve_remote_specifier(base, "../../root.js")? == "https://esm.sh/root.js")
+    assert(resolve_remote_specifier(base, "../../../still-root.js")? == "https://esm.sh/still-root.js")
+    assert(resolve_remote_specifier(base, "/abs/mod.js")? == "https://esm.sh/abs/mod.js")
+    assert(resolve_remote_specifier(base, "./sibling.js?foo=bar#sec")? == "https://esm.sh/a/b/sibling.js?foo=bar#sec")
+    assert(resolve_remote_specifier(base, "/abs/mod.js?k=v")? == "https://esm.sh/abs/mod.js?k=v")
+    assert(resolve_remote_specifier(base, "https://cdn.example.com/lib.mjs")? == "https://cdn.example.com/lib.mjs")
+
+    // SSRF and http:// blocking
+    let ssrf_spec = try { let _ = resolve_remote_specifier(base, "https://127.0.0.1/evil.js")?; true } catch { Error.SsrfBlocked { .. } => false, _ => ? }
+    assert(!ssrf_spec)
+
+    let ssrf_base = try { let _ = resolve_remote_specifier("https://127.0.0.1/a/b.js", "./c.js")?; true } catch { Error.SsrfBlocked { .. } => false, _ => ? }
+    assert(!ssrf_base)
+
+    let http_spec = try { let _ = resolve_remote_specifier(base, "http://esm.sh/mod.js")?; true } catch { Error.InsecureScheme { .. } => false, _ => ? }
+    assert(!http_spec)
+
+    // Invalid specifiers
+    for bad in ["", " ", "./a b.js", "lodash", "npm:zod", "//evil.com/x.js", "./a\\b.js", "\\evil.js"] {
+        let ok = try { let _ = resolve_remote_specifier(base, bad)?; true } catch { Error.InvalidUrl { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}
+
+test "validate_remote_url blocks authority ?/# bypasses, backslashes, trailing-dot localhost, non-canonical IPv4, and expanded IPv6 SSRF" {
+    // Authority delimited at ? and # (cannot bypass SSRF)
+    for u in [
+        "https://127.0.0.1?x",
+        "https://127.0.0.1#x",
+        "https://localhost?x",
+        "https://169.254.169.254#meta",
+        "https://localhost./x.js",
+        "https://sub.localhost./x.js",
+        "https://[0:0:0:0:0:0:0:1]/x.js",
+        "https://[::0001]/x.js",
+        "https://[0:0:0:0:0:0:0:0]/x.js",
+        "https://[fe90::1]/x.js",
+        "https://[febf::1]/x.js",
+        "https://[0:0:0:0:0:ffff:127.0.0.1]/x.js",
+        "https://[::ffff:7f00:1]/x.js",
+        "https://[::127.0.0.1]/x.js",
+    ] {
+        let ok = try { let _ = validate_remote_url(u)?; true } catch { Error.SsrfBlocked { .. } => false, _ => ? }
+        assert(!ok)
+    }
+
+    // Backslashes, non-canonical IPv4 literals, and malformed IPv6 ports rejected
+    for bad in [
+        "https://example.com\\x.js",
+        "https://127.0.0.1\\@example.com/x.js",
+        "https://2130706433/x.js",
+        "https://0x7f000001/x.js",
+        "https://127.1/x.js",
+        "https://127.0.1/x.js",
+        "https://0177.0.0.1/x.js",
+        "https://0x7f.0.0.1/x.js",
+        "https://[2606:4700:4700::1111]garbage/mod.js",
+        "https://[2606:4700:4700::1111]:abc/mod.js",
+        "https://[2606:4700:4700::1111]:/mod.js",
+    ] {
+        let ok = try { let _ = validate_remote_url(bad)?; true } catch { Error.InvalidUrl { .. } | Error.SsrfBlocked { .. } => false, _ => ? }
+        assert(!ok)
+    }
+
+    // DNS hosts starting with fc/fd/fe80 are NOT falsely blocked; public IPv6 is accepted
+    assert(validate_remote_url("https://fcdn.example.com/mod.js")? == "fcdn.example.com")
+    assert(validate_remote_url("https://fd-assets.example.com/mod.js")? == "fd-assets.example.com")
+    assert(validate_remote_url("https://[2606:4700:4700::1111]/mod.js")? == "2606:4700:4700::1111")
+    assert(validate_remote_url("https://[2606:4700:4700::1111]:443/mod.js")? == "2606:4700:4700::1111")
+}

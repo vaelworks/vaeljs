@@ -62,3 +62,123 @@ test "parse_package_type handles whitespace, missing type, and invalid type valu
     assert(parse_package_type("{\"type\":\"unknown\"}") == .Unspecified)
     assert(parse_package_type("") == .Unspecified)
 }
+
+test "resolve_package_export handles string shorthand" {
+    let pkg = "{\"name\":\"demo\",\"exports\":\"./dist/index.mjs\"}"
+    assert(resolve_package_export(pkg, .None) == .Some("./dist/index.mjs"))
+    assert(resolve_package_export(pkg, .Some("")) == .Some("./dist/index.mjs"))
+    assert(resolve_package_export(pkg, .Some(".")) == .Some("./dist/index.mjs"))
+    assert(resolve_package_export(pkg, .Some("utils")) == .None)
+    assert(resolve_package_export(pkg, .Some("./utils")) == .None)
+}
+
+test "resolve_package_export handles subpath maps" {
+    let pkg = "{\"exports\":{\".\":\"./index.js\",\"./utils\":\"./dist/utils.js\",\"./nested/mod\":\"./dist/nested/mod.mjs\"}}"
+    assert(resolve_package_export(pkg, .None) == .Some("./index.js"))
+    assert(resolve_package_export(pkg, .Some(".")) == .Some("./index.js"))
+    assert(resolve_package_export(pkg, .Some("utils")) == .Some("./dist/utils.js"))
+    assert(resolve_package_export(pkg, .Some("./utils")) == .Some("./dist/utils.js"))
+    assert(resolve_package_export(pkg, .Some("nested/mod")) == .Some("./dist/nested/mod.mjs"))
+    assert(resolve_package_export(pkg, .Some("missing")) == .None)
+    assert(resolve_package_export(pkg, .Some("./missing")) == .None)
+}
+
+test "resolve_package_export handles conditional priority, nested conditions, and root conditionals" {
+    // Priority: import > module > default > require
+    let all_conds = "{\"exports\":{\".\":{\"require\":\"./cjs.js\",\"default\":\"./def.js\",\"module\":\"./mod.js\",\"import\":\"./esm.mjs\"}}}"
+    assert(resolve_package_export(all_conds, .None) == .Some("./esm.mjs"))
+
+    let mod_cond = "{\"exports\":{\".\":{\"require\":\"./cjs.js\",\"default\":\"./def.js\",\"module\":\"./mod.js\"}}}"
+    assert(resolve_package_export(mod_cond, .None) == .Some("./mod.js"))
+
+    let def_cond = "{\"exports\":{\".\":{\"require\":\"./cjs.js\",\"default\":\"./def.js\"}}}"
+    assert(resolve_package_export(def_cond, .None) == .Some("./def.js"))
+
+    let req_cond = "{\"exports\":{\".\":{\"require\":\"./cjs.js\"}}}"
+    assert(resolve_package_export(req_cond, .None) == .Some("./cjs.js"))
+
+    // Nested conditional objects
+    let nested = "{\"exports\":{\".\":{\"import\":{\"types\":\"./index.d.ts\",\"default\":\"./esm/index.mjs\"},\"require\":\"./cjs/index.cjs\"},\"./sub\":{\"import\":{\"module\":\"./esm/sub.mjs\"},\"default\":\"./def/sub.js\"}}}"
+    assert(resolve_package_export(nested, .None) == .Some("./esm/index.mjs"))
+    assert(resolve_package_export(nested, .Some("sub")) == .Some("./esm/sub.mjs"))
+
+    // Fallback when higher-priority condition object has no matching inner condition
+    let fallback = "{\"exports\":{\".\":{\"import\":{\"types\":\"./index.d.ts\"},\"default\":\"./fallback.js\"}}}"
+    assert(resolve_package_export(fallback, .None) == .Some("./fallback.js"))
+
+    // Root-level conditional object (no "."-prefixed subpath keys)
+    let root_cond = "{\"exports\":{\"import\":\"./esm.js\",\"default\":\"./cjs.js\"}}"
+    assert(resolve_package_export(root_cond, .None) == .Some("./esm.js"))
+    assert(resolve_package_export(root_cond, .Some(".")) == .Some("./esm.js"))
+    assert(resolve_package_export(root_cond, .Some("utils")) == .None)
+}
+
+test "resolve_package_export rejects path traversal, backslashes, control chars, and non-relative targets" {
+    let bad_targets: Vec<str> = [
+        "{\"exports\":\"../escape.js\"}",
+        "{\"exports\":\"./../escape.js\"}",
+        "{\"exports\":\"./dist/../../etc/passwd\"}",
+        "{\"exports\":\"./a\\\\b.js\"}",
+        "{\"exports\":\"/etc/passwd\"}",
+        "{\"exports\":\"./a//b.js\"}",
+        "{\"exports\":\"./a/./b.js\"}",
+        "{\"exports\":\"./\"}",
+        "{\"exports\":\"./a\\nb.js\"}",
+        "{\"exports\":{\".\":{\"import\":\"../escape.js\",\"default\":\"./ok.js\"}}}",
+        "{\"exports\":{\".\":\"./dist/../../etc/passwd\"}}",
+    ]
+    for pkg in bad_targets {
+        assert(resolve_package_export(pkg, .None) == .None)
+    }
+
+    let valid_pkg = "{\"exports\":{\".\":\"./index.js\",\"./utils\":\"./dist/utils.js\"}}"
+    assert(resolve_package_export(valid_pkg, .Some("..")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("../utils")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("./../utils")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("a/../utils")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("a\\utils")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("/utils")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("a//b")) == .None)
+    assert(resolve_package_export(valid_pkg, .Some("utils\n")) == .None)
+}
+
+test "resolve_package_export rejects percent-encoded traversal in targets and subpaths" {
+    let bad_encoded_targets: Vec<str> = [
+        "{\"exports\":\"./dist/%2e%2e/%2e%2e/etc/passwd\"}",
+        "{\"exports\":\"./dist/%2E%2E/%2E%2E/etc/passwd\"}",
+        "{\"exports\":\"./a%2f..%2fb\"}",
+        "{\"exports\":\"./a%2F..%2Fb\"}",
+        "{\"exports\":\"./a%5c..%5cb\"}",
+        "{\"exports\":\"./a%5C..%5Cb\"}",
+        "{\"exports\":\"./dist/index%00.js\"}",
+    ]
+    for pkg in bad_encoded_targets {
+        assert(resolve_package_export(pkg, .None) == .None)
+    }
+
+    let encoded_subpath_pkg = "{\"exports\":{\".\":\"./index.js\",\"./%2e%2e/secret\":\"./index.js\",\"./%2E%2E/secret\":\"./index.js\",\"./a%2fb\":\"./index.js\",\"./a%2Fb\":\"./index.js\",\"./a%5cb\":\"./index.js\",\"./a%5Cb\":\"./index.js\",\"./a%00b\":\"./index.js\"}}"
+    let bad_encoded_subpaths: Vec<str> = [
+        "%2e%2e/secret",
+        "%2E%2E/secret",
+        "./%2e%2e/secret",
+        "a%2fb",
+        "a%2Fb",
+        "a%5cb",
+        "a%5Cb",
+        "a%00b",
+    ]
+    for sp in bad_encoded_subpaths {
+        assert(resolve_package_export(encoded_subpath_pkg, .Some(sp.clone())) == .None)
+    }
+}
+
+test "resolve_package_export handles missing exports, null exports, and malformed JSON" {
+    assert(resolve_package_export("{\"name\":\"no-exports\"}", .None) == .None)
+    assert(resolve_package_export("{\"exports\":null}", .None) == .None)
+    assert(resolve_package_export("{\"exports\":{\".\":null}}", .None) == .None)
+    assert(resolve_package_export("{\"exports\":[\"./a.js\"]}", .None) == .None)
+    assert(resolve_package_export("[]", .None) == .None)
+    assert(resolve_package_export("", .None) == .None)
+    assert(resolve_package_export("{invalid json", .None) == .None)
+    assert(resolve_package_export("{\"exports\":\"./index.js\"} trailing", .None) == .None)
+}

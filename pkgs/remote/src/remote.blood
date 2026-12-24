@@ -24,18 +24,87 @@ pub struct FetchResponse {
     pub body: str,
 }
 
-priv fn is_private_ipv4(host: str) -> bool {
-    let parts = host.split(".")
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn validate_port_suffix(after: str, url: str) fails { Error } {
+    if after.is_empty() {
+        return
+    }
+    if !after.starts_with(":") || after.len() == 1 {
+        fail Error.InvalidUrl { url: url.clone(), reason: "invalid port" }
+    }
+    let port_str = slice_str(after, 1, after.len())
+    for i in 0..port_str.len() {
+        if !is_ascii_digit(port_str.byte(i)) {
+            fail Error.InvalidUrl { url: url.clone(), reason: "invalid port" }
+        }
+    }
+    let port = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Error.InvalidUrl { url: url.clone(), reason: "invalid port" },
+    }
+    if port > 65535 {
+        fail Error.InvalidUrl { url: url.clone(), reason: "port out of range" }
+    }
+}
+
+priv fn is_numeric_ipv4_label(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.starts_with("0x") {
+        if s.len() == 2 {
+            return false
+        }
+        for i in 2..s.len() {
+            if hex_val(s.byte(i)) < 0i32 {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_canonical_ipv4_octets(s: str, url: str) -> Vec<u64> fails { Error } {
+    let parts = s.split(".")
     if parts.len() != 4 {
-        return false
+        fail Error.InvalidUrl { url: url.clone(), reason: "non-canonical IPv4 host is not allowed" }
     }
-    let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-    let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-    let c = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-    let d = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-    if a > 255 || b > 255 || c > 255 || d > 255 {
-        return false
+    let octets: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.starts_with("0x") || (p.len() > 1 && p.byte(0) == '0') {
+            fail Error.InvalidUrl { url: url.clone(), reason: "non-canonical IPv4 octet is not allowed" }
+        }
+        for i in 0..p.len() {
+            if !is_ascii_digit(p.byte(i)) {
+                fail Error.InvalidUrl { url: url.clone(), reason: "invalid IPv4 octet" }
+            }
+        }
+        let v = std.num.parse_u64(p) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Error.InvalidUrl { url: url.clone(), reason: "invalid IPv4 octet" },
+        }
+        if v > 255 {
+            fail Error.InvalidUrl { url: url.clone(), reason: "IPv4 octet out of range" }
+        }
+        octets.push(v)
     }
+    octets
+}
+
+priv fn is_private_ipv4_octets(a: u64, b: u64) -> bool {
     if a == 0 || a == 10 || a == 127 { return true }
     if a == 169 && b == 254 { return true }
     if a == 172 && b >= 16 && b <= 31 { return true }
@@ -44,31 +113,111 @@ priv fn is_private_ipv4(host: str) -> bool {
     false
 }
 
+priv fn parse_ipv6_segment_list(s: str, allow_ipv4_tail: bool, url: str) -> Vec<u16> fails { Error } {
+    let out: Vec<u16> = []
+    if s.is_empty() {
+        return out
+    }
+    let parts = s.split(":")
+    let count = parts.len()
+    for idx in 0..count {
+        let tok = parts[idx]
+        if tok.is_empty() {
+            fail Error.InvalidUrl { url: url.clone(), reason: "empty IPv6 group" }
+        }
+        if tok.contains(".") {
+            if !allow_ipv4_tail || idx + 1 != count {
+                fail Error.InvalidUrl { url: url.clone(), reason: "misplaced IPv4 tail in IPv6 literal" }
+            }
+            let octs = parse_canonical_ipv4_octets(tok, url)?
+            let hi = ((octs[0] << 8) | octs[1]).to_u16()
+            let lo = ((octs[2] << 8) | octs[3]).to_u16()
+            out.push(hi)
+            out.push(lo)
+        } else {
+            if tok.len() > 4 {
+                fail Error.InvalidUrl { url: url.clone(), reason: "IPv6 group exceeds 4 hex digits" }
+            }
+            let acc: u32 = 0u32
+            for j in 0..tok.len() {
+                let dv = hex_val(tok.byte(j))
+                if dv < 0i32 {
+                    fail Error.InvalidUrl { url: url.clone(), reason: "invalid hex digit in IPv6 literal" }
+                }
+                acc = (acc << 4u32) | dv.to_u32()
+            }
+            out.push(acc.to_u16())
+        }
+    }
+    out
+}
+
+priv fn parse_ipv6_groups(host: str, url: str) -> Vec<u16> fails { Error } {
+    if host.is_empty() || host.contains("%") {
+        fail Error.InvalidUrl { url: url.clone(), reason: "invalid IPv6 literal" }
+    }
+    let dcolon = host.find("::") catch { NotFound { .. } => host.len() }
+    if dcolon < host.len() {
+        let left_str = slice_str(host, 0, dcolon)
+        let right_str = slice_str(host, dcolon + 2, host.len())
+        if right_str.contains("::") {
+            fail Error.InvalidUrl { url: url.clone(), reason: "multiple :: in IPv6 literal" }
+        }
+        let left = parse_ipv6_segment_list(left_str, false, url)?
+        let right = parse_ipv6_segment_list(right_str, true, url)?
+        let total = left.len() + right.len()
+        if total >= 8 {
+            fail Error.InvalidUrl { url: url.clone(), reason: "too many groups in IPv6 literal" }
+        }
+        let groups: Vec<u16> = []
+        for g in left { groups.push(g) }
+        for _ in 0..(8 - total) { groups.push(0u16) }
+        for g in right { groups.push(g) }
+        return groups
+    }
+    let groups = parse_ipv6_segment_list(host, true, url)?
+    if groups.len() != 8 {
+        fail Error.InvalidUrl { url: url.clone(), reason: "IPv6 literal must have 8 groups" }
+    }
+    groups
+}
+
+priv fn is_blocked_ipv6(g: Vec<u16>) -> bool {
+    let all_zero_0_5 = g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16
+        && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16
+    // Unspecified (::), loopback (::1), and IPv4-compatible (::/96)
+    if all_zero_0_5 { return true }
+    // IPv4-mapped (::ffff:0:0/96)
+    let mapped_prefix = g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16
+        && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0xffffu16
+    if mapped_prefix { return true }
+    // ULA (fc00::/7)
+    if (g[0] & 0xfe00u16) == 0xfc00u16 { return true }
+    // Link-local (fe80::/10: fe80..=febf)
+    if (g[0] & 0xffc0u16) == 0xfe80u16 { return true }
+    false
+}
+
 /// Validates a remote module URL:
 /// - Must use `https://`
-/// - Must not contain userinfo (`user:pass@`) or control chars
-/// - Must not target loopback, private IPv4/IPv6, link-local metadata (`169.254.169.254`),
-///   or IPv4-mapped IPv6 (`[::ffff:127.0.0.1]`)
+/// - Must not contain userinfo (`user:pass@`), backslashes, whitespace, or control chars
+/// - Must not target loopback, private/non-canonical IPv4, or loopback/unspecified/ULA/
+///   link-local/IPv4-mapped/IPv4-compatible IPv6 hosts
 pub fn validate_remote_url(url: str) -> str fails { Error } {
     if url.is_empty() {
         fail Error.InvalidUrl { url: url.clone(), reason: "URL cannot be empty" }
     }
     for i in 0..url.len() {
         let b = url.byte(i)
-        if b <= 0x20u8 || b == 0x7fu8 {
-            fail Error.InvalidUrl { url: url.clone(), reason: "URL must not contain whitespace or control characters" }
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail Error.InvalidUrl { url: url.clone(), reason: "URL must not contain whitespace, backslashes, or control characters" }
         }
     }
     if !url.starts_with("https://") {
         fail Error.InsecureScheme { url: url.clone() }
     }
-    let rest_b = std.bytes.Bytes.with_capacity(url.len() - 8)
-    rest_b.push_str(url[8..url.len()])
-    let rest = rest_b.to_str() ?? ""
-    let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
-    let auth_b = std.bytes.Bytes.with_capacity(slash)
-    auth_b.push_str(rest[0..slash])
-    let authority = auth_b.to_str() ?? ""
+    let auth_end = find_authority_end(url, 8)
+    let authority = slice_str(url, 8, auth_end)
     if authority.is_empty() {
         fail Error.InvalidUrl { url: url.clone(), reason: "missing host" }
     }
@@ -76,32 +225,55 @@ pub fn validate_remote_url(url: str) -> str fails { Error } {
         fail Error.CredentialsForbidden { url: url.clone() }
     }
 
-    // Extract host (handling bracketed IPv6 `[::1]:443`).
-    let host = ""
+    // Bracketed IPv6 literal (`[::1]:443`).
     if authority.starts_with("[") {
         let close = authority.find("]") catch {
             NotFound { .. } => fail Error.InvalidUrl { url: url.clone(), reason: "unclosed IPv6 literal" },
         }
-        let hb = std.bytes.Bytes.with_capacity(close - 1)
-        hb.push_str(authority[1..close])
-        host = vaeljs.module_policy.to_ascii_lower(hb.to_str() ?? "")
-    } else {
-        let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
-        let hb = std.bytes.Bytes.with_capacity(colon)
-        hb.push_str(authority[0..colon])
-        host = vaeljs.module_policy.to_ascii_lower(hb.to_str() ?? "")
+        let after = slice_str(authority, close + 1, authority.len())
+        validate_port_suffix(after, url)?
+        let host = vaeljs.module_policy.to_ascii_lower(slice_str(authority, 1, close))
+        let groups = parse_ipv6_groups(host, url)?
+        if is_blocked_ipv6(groups) {
+            fail Error.SsrfBlocked { host, reason: "loopback, unspecified, link-local, ULA, or IPv4-mapped/compatible IPv6 host blocked" }
+        }
+        return host
     }
 
+    // Non-bracketed host (DNS name or IPv4 literal).
+    let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
+    if colon < authority.len() {
+        let after = slice_str(authority, colon, authority.len())
+        validate_port_suffix(after, url)?
+    }
+    let raw_host = vaeljs.module_policy.to_ascii_lower(slice_str(authority, 0, colon))
+    let host_end = raw_host.len()
+    while host_end > 0 && raw_host.byte(host_end - 1) == '.' {
+        host_end = host_end - 1
+    }
+    let host = slice_str(raw_host, 0, host_end)
     if host.is_empty() {
         fail Error.InvalidUrl { url: url.clone(), reason: "empty host" }
     }
-    if host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "::"
-        || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:")
-        || host.starts_with("::ffff:") {
-        fail Error.SsrfBlocked { host, reason: "loopback, link-local, or private IPv6 host blocked" }
+    if host == "localhost" || host.ends_with(".localhost") {
+        fail Error.SsrfBlocked { host, reason: "loopback host blocked" }
     }
-    if is_private_ipv4(host) {
-        fail Error.SsrfBlocked { host, reason: "private, loopback, or metadata IPv4 host blocked" }
+
+    // Check IPv4 (canonical or non-canonical numeric/hex/octal forms).
+    let parts = host.split(".")
+    let all_numeric = for p in parts {
+        if !is_numeric_ipv4_label(p) {
+            break false
+        }
+    } else {
+        true
+    }
+    let last_numeric = parts.len() > 0 && is_numeric_ipv4_label(parts[parts.len() - 1])
+    if all_numeric || last_numeric {
+        let octets = parse_canonical_ipv4_octets(host, url)?
+        if is_private_ipv4_octets(octets[0], octets[1]) {
+            fail Error.SsrfBlocked { host, reason: "private, loopback, or metadata IPv4 host blocked" }
+        }
     }
     host
 }
@@ -139,4 +311,171 @@ pub fn fetch_https(url: str, method: str, body: str) -> FetchResponse needs { ht
         status: resp.status,
         body: text,
     }
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let clamped_end = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(clamped_end - start)
+    b.push_str(s[start..clamped_end])
+    b.to_str() ?? ""
+}
+
+priv fn find_query_or_frag(s: str, start: u64) -> u64 {
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            return i
+        }
+    }
+    s.len()
+}
+
+priv fn find_authority_end(s: str, start: u64) -> u64 {
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+    }
+    s.len()
+}
+
+priv fn normalize_url_path(raw: str, keep_trailing_slash: bool) -> str {
+    let parts = raw.split("/")
+    let segments: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !segments.is_empty() {
+                segments.truncate(segments.len() - 1)
+            }
+        } else {
+            segments.push(seg.clone())
+        }
+    }
+    if segments.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    for seg in segments {
+        out.push_byte('/')
+        out.push_str(seg)
+    }
+    if keep_trailing_slash {
+        out.push_byte('/')
+    }
+    out.to_str() ?? "/"
+}
+
+/// Resolves a remote module `specifier` (`https://...`, `./...`, `../...`, or `/...`)
+/// against a validated `base_url`, normalizing path segments and re-validating the
+/// resolved URL for HTTPS-only, credential, and SSRF safety.
+pub fn resolve_remote_specifier(base_url: str, specifier: str) -> str fails { Error } {
+    let _ = validate_remote_url(base_url)?
+    if specifier.is_empty() {
+        fail Error.InvalidUrl { url: specifier.clone(), reason: "specifier cannot be empty" }
+    }
+    for i in 0..specifier.len() {
+        let b = specifier.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail Error.InvalidUrl { url: specifier.clone(), reason: "specifier must not contain whitespace, backslashes, or control characters" }
+        }
+    }
+    if specifier.starts_with("https://") {
+        let _ = validate_remote_url(specifier)?
+        return specifier.clone()
+    }
+    if specifier.starts_with("http://") {
+        fail Error.InsecureScheme { url: specifier.clone() }
+    }
+    if specifier.starts_with("//") {
+        fail Error.InvalidUrl { url: specifier.clone(), reason: "protocol-relative specifiers are not supported" }
+    }
+    let is_root_rel = specifier.starts_with("/")
+    let is_dot_rel = specifier.starts_with("./") || specifier.starts_with("../")
+    if !is_root_rel && !is_dot_rel {
+        fail Error.InvalidUrl { url: specifier.clone(), reason: "unsupported remote specifier" }
+    }
+
+    let auth_end = find_authority_end(base_url, 8)
+    let origin = slice_str(base_url, 0, auth_end)
+
+    let base_path = if auth_end < base_url.len() && base_url.byte(auth_end) == '/' {
+        let qf = find_query_or_frag(base_url, auth_end)
+        slice_str(base_url, auth_end, qf)
+    } else {
+        "/"
+    }
+
+    let spec_qf = find_query_or_frag(specifier, 0)
+    let spec_path = slice_str(specifier, 0, spec_qf)
+    let spec_suffix = slice_str(specifier, spec_qf, specifier.len())
+    let keep_trailing_slash = spec_path.ends_with("/")
+
+    let raw_path = if is_root_rel {
+        spec_path
+    } else {
+        // Directory of `base_path` (up to and including the last '/').
+        let last_slash: u64 = 0
+        for i in 0..base_path.len() {
+            if base_path.byte(i) == '/' {
+                last_slash = i
+            }
+        }
+        let base_dir = slice_str(base_path, 0, last_slash + 1)
+        "${base_dir}${spec_path}"
+    }
+
+    let norm_path = normalize_url_path(raw_path, keep_trailing_slash)
+    let resolved = "${origin}${norm_path}${spec_suffix}"
+    let _ = validate_remote_url(resolved)?
+    resolved
+}
+
+/// Computes the deterministic 64-character lowercase hex SHA-256 cache key for `url`.
+pub fn cache_key(url: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(url.len())
+    b.push_str(url)
+    let digest = std.crypto.sha256(b.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte = digest[i]
+        out.push_byte(HEX_DIGITS.byte((byte >> 4u8).to_u64()))
+        out.push_byte(HEX_DIGITS.byte((byte & 0x0fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Fetches a validated public `https://` remote module with deterministic on-disk caching
+/// under `cache_dir` (`<cache_dir>/<cache_key(url)>.mod`).
+pub fn fetch_remote_module_cached(url: str, cache_dir: str) -> FetchResponse needs { http.Client, std.sys.Fs } fails { Error } {
+    let _ = validate_remote_url(url)?
+    let cache_path = std.path.join(cache_dir, "${cache_key(url)}.mod")
+    let exists = std.sys.Fs.exists(cache_path) catch {
+        e => fail Error.Http { detail: std.text.show(e) },
+    }
+    if exists {
+        let body = std.sys.Fs.read_text(cache_path) catch {
+            std.sys.IoError { .. } => fail Error.Http { detail: "failed to read cached remote module" },
+            std.Malformed { .. } => fail Error.Http { detail: "cached remote module is not valid UTF-8" },
+        }
+        return FetchResponse { status: 200u16, body }
+    }
+    let resp = fetch_https(url, "GET", "")?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        std.sys.Fs.make_dir_all(cache_dir) catch {
+            e => fail Error.Http { detail: std.text.show(e) },
+        }
+        std.sys.write_text(cache_path, resp.body) catch {
+            e => fail Error.Http { detail: std.text.show(e) },
+        }
+    }
+    resp
 }

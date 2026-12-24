@@ -17,6 +17,23 @@ pub enum SpecifierKind {
     Bare,
 }
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ascii_ignore_case(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    for i in 0..plen {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
 /// Classifies an import specifier or manifest `imports` target.
 pub fn classify_specifier(specifier: str) -> SpecifierKind {
     if specifier.starts_with("./") || specifier.starts_with("../") {
@@ -28,10 +45,10 @@ pub fn classify_specifier(specifier: str) -> SpecifierKind {
     if specifier.starts_with("file://") {
         return .FileUrl
     }
-    if specifier.starts_with("https://") {
+    if starts_with_ascii_ignore_case(specifier, "https://") {
         return .Https
     }
-    if specifier.starts_with("http://") {
+    if starts_with_ascii_ignore_case(specifier, "http://") {
         return .InsecureHttp
     }
     if specifier.starts_with("npm:") {
@@ -49,13 +66,19 @@ pub fn classify_specifier(specifier: str) -> SpecifierKind {
     .Bare
 }
 
-/// Validates a manifest `imports` target value (rejects empty targets, control characters,
-/// and insecure `http://` remote URLs).
+/// Validates a manifest `imports` target value (rejects empty targets, leading/trailing
+/// ASCII whitespace, control characters, and insecure `http://` remote URLs).
 pub fn validate_import_target(key: str, target: str) fails { Error } {
-    if target.is_empty() {
+    let n = target.len()
+    if n == 0 {
         fail Error.InvalidManifest { detail: "import target for '$key' cannot be empty" }
     }
-    for i in 0..target.len() {
+    let first = target.byte(0)
+    let last = target.byte(n - 1)
+    if first == ' ' || first == '\t' || last == ' ' || last == '\t' {
+        fail Error.InvalidManifest { detail: "import target for '$key' cannot have leading or trailing whitespace" }
+    }
+    for i in 0..n {
         let b = target.byte(i)
         if b < 0x20u8 || b == 0x7fu8 {
             fail Error.InvalidManifest { detail: "import target for '$key' contains control characters" }
