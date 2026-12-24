@@ -1,0 +1,225 @@
+/// `vaeljs.os_native`: Native OS, TTY, DNS, and filesystem helpers for VaelJS.
+namespace vaeljs.os_native
+
+/// Native C ABI service wrapping `os_native_shim.c`.
+pub extern service Native {
+    priv fn isatty(fd: i32) -> i32 = "vael_os_isatty"
+
+    priv fn hostname(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_hostname"
+
+    priv fn cpu_count() -> u32 = "vael_os_cpu_count"
+
+    priv fn dns_lookup(
+        host: [u8],
+        mut out_addr: [u8],
+        mut out_len: std.ffi.CSize,
+        mut out_family: u8,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_dns_lookup"
+}
+
+/// Result of a DNS hostname lookup (`family` is `4` for IPv4 or `6` for IPv6).
+@derive(Eq, Show)
+pub struct DnsResult {
+    pub address: str,
+    pub family: u8,
+}
+
+/// Error raised by `vaeljs.os_native` operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidInput { detail: str },
+    DnsLookupFailed { detail: str },
+    IoFailed { detail: str },
+}
+
+priv fn bytes_to_str(buf: [u8], len: u64, fallback: str) -> str {
+    let n = if len < buf.len() { len } else { buf.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0..n])
+    out.to_str() ?? fallback
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn io_failed(op: str, err: std.sys.IoError) -> Error {
+    Error.IoFailed { detail: "$op failed: $err" }
+}
+
+/// Returns `true` if file descriptor `fd` refers to a terminal (TTY).
+pub fn is_tty(fd: i32) -> bool needs { Native } {
+    Native.isatty(fd) != 0i32
+}
+
+/// Returns the host's network name, or `""` if the OS call fails.
+pub fn hostname() -> str needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.hostname(mut buf.slice_mut(0, 256), mut out_len)
+    if rc != 0i32 {
+        return ""
+    }
+    bytes_to_str(buf.view_of(), out_len.to_u64(), "")
+}
+
+/// Returns the number of online logical CPUs (always at least `1`).
+pub fn cpu_count() -> u32 needs { Native } {
+    Native.cpu_count()
+}
+
+/// Returns the current user's home directory from `HOME` or `USERPROFILE`, or `""` if unset.
+pub fn homedir() -> str needs { std.sys.Env } {
+    match non_empty_env("HOME") {
+        .Some(v) => v,
+        .None => non_empty_env("USERPROFILE") ?? "",
+    }
+}
+
+/// Returns the system temporary directory from `TMPDIR`, `TEMP`, or `TMP`,
+/// falling back to `"C:\\Windows\\Temp"` when `USERPROFILE` is set without `HOME`, else `"/tmp"`.
+pub fn tmpdir() -> str needs { std.sys.Env } {
+    match non_empty_env("TMPDIR") {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match non_empty_env("TEMP") {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match non_empty_env("TMP") {
+        .Some(v) => return v,
+        .None => {}
+    }
+    if non_empty_env("HOME").is_none() && non_empty_env("USERPROFILE").is_some() {
+        "C:\\Windows\\Temp"
+    } else {
+        "/tmp"
+    }
+}
+
+/// Resolves `hostname` via the OS resolver and returns the first IPv4 or IPv6 address.
+pub fn dns_lookup(hostname: str) -> DnsResult needs { Native } fails { Error } {
+    if hostname.is_empty() || hostname.len() > 253 {
+        fail Error.InvalidInput { detail: "hostname must be 1..=253 bytes" }
+    }
+    for i in 0..hostname.len() {
+        let b = hostname.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == ' ' {
+            fail Error.InvalidInput { detail: "hostname contains invalid control or space character" }
+        }
+    }
+
+    let host_bytes = std.bytes.Bytes.with_capacity(hostname.len())
+    host_bytes.push_str(hostname)
+    let addr_buf = std.bytes.Bytes.zeroed(64)
+    let addr_len = std.ffi.CSize.from_u64(0)
+    let family: u8 = 0u8
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.dns_lookup(
+        host_bytes.view_of(),
+        mut addr_buf.slice_mut(0, 64),
+        mut addr_len,
+        mut family,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail Error.DnsLookupFailed {
+            detail: bytes_to_str(err_buf.view_of(), err_len.to_u64(), "DNS lookup failed"),
+        }
+    }
+    DnsResult {
+        address: bytes_to_str(addr_buf.view_of(), addr_len.to_u64(), ""),
+        family,
+    }
+}
+
+/// Returns JSON file metadata `{"isFile":<bool>,"isDirectory":<bool>,"size":<u64>}` for `path`.
+/// Follows symbolic links (matching Node's `fs.statSync` semantics).
+pub fn stat_json(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail io_failed("stat", e) }
+    let is_file = if st.kind == .File { "true" } else { "false" }
+    let is_dir = if st.kind == .Dir { "true" } else { "false" }
+    "{\"isFile\":$is_file,\"isDirectory\":$is_dir,\"size\":${st.len}}"
+}
+
+/// Returns a JSON array of escaped entry names in directory `path`.
+pub fn readdir_json(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(path) catch { e => fail io_failed("readdir", e) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_escaped(mut out, entries[i].name)
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Removes a file or directory at `path`.
+/// When `recursive` is `true`, delegates to `std.sys.Fs.remove_tree` (which is idempotent and
+/// succeeds if `path` does not exist). When `recursive` is `false`, delegates to `std.sys.Fs.remove`
+/// (which fails with `Error.IoFailed` if `path` does not exist).
+pub fn remove_path(path: str, recursive: bool) needs { std.sys.Fs } fails { Error } {
+    if recursive {
+        std.sys.Fs.remove_tree(path) catch { e => fail io_failed("remove_tree", e) }
+    } else {
+        std.sys.Fs.remove(path) catch { e => fail io_failed("remove", e) }
+    }
+}
+
+/// Renames or moves `src` to `dst`.
+pub fn rename_path(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.rename(src, dst) catch { e => fail io_failed("rename", e) }
+}
+
+/// Copies the file contents from `src` to `dst`.
+pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
+    let _ = std.sys.Fs.copy_file(src, dst) catch { e => fail io_failed("copy_file", e) }
+}
