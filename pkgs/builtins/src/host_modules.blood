@@ -93,3 +93,60 @@ export const Request = globalThis.Request;
 export const Response = globalThis.Response;
 export default { fetch, Headers, Request, Response };
 """
+
+pub const MOD_FFI_JS: str = """
+export const types = Object.freeze({
+  Void: "void",
+  Bool: "bool",
+  Char: "char",
+  Int8: "int8",
+  Uint8: "uint8",
+  Int16: "int16",
+  Uint16: "uint16",
+  Int32: "int32",
+  Uint32: "uint32",
+  Int64: "int64",
+  Uint64: "uint64",
+  Float: "float",
+  Double: "double",
+  Float32: "float32",
+  Float64: "float64",
+  Pointer: "pointer",
+  Buffer: "buffer",
+  ArrayBuffer: "arraybuffer",
+  Function: "function",
+  String: "string",
+});
+
+export function dlopen(path, defs = {}) {
+  const libPath = path === null || path === undefined ? "" : String(path);
+  let closed = false;
+  const symbols = {};
+  for (const [name, spec] of Object.entries(defs)) {
+    const argTypes = Array.isArray(spec.args) ? spec.args.map(String) : [];
+    const retType = spec.returns ? String(spec.returns) : "void";
+    symbols[name] = (...callArgs) => {
+      if (closed) {
+        const err = new Error("Library handle is closed");
+        err.code = "ERR_FFI_LIBRARY_CLOSED";
+        throw err;
+      }
+      const raw = globalThis.__vael_op(
+        23,
+        libPath,
+        name,
+        retType,
+        argTypes.join(","),
+        JSON.stringify(callArgs),
+      );
+      return JSON.parse(raw).value;
+    };
+  }
+  return {
+    symbols,
+    close() { closed = true; },
+  };
+}
+
+export default { types, dlopen };
+"""

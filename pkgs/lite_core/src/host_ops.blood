@@ -28,6 +28,7 @@ priv const PERM_WRITE: u64 = 2u64
 priv const PERM_ENV: u64 = 4u64
 priv const PERM_RUN: u64 = 8u64
 priv const PERM_NET: u64 = 16u64
+priv const PERM_FFI: u64 = 32u64
 
 priv fn encode_perm_mask(perms: vaeljs.module_policy.Permissions) -> u64 {
     let m: u64 = 0u64
@@ -36,6 +37,7 @@ priv fn encode_perm_mask(perms: vaeljs.module_policy.Permissions) -> u64 {
     if perms.env != .DenyAll { m |= PERM_ENV }
     if perms.run != .DenyAll { m |= PERM_RUN }
     if perms.net != .DenyAll { m |= PERM_NET }
+    if perms.ffi { m |= PERM_FFI }
     m
 }
 
@@ -242,6 +244,39 @@ pub fn vael_lite_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         }
                     }
                     let json = "{\"status\":${resp.status},\"body\":${vaeljs.swc.js_string_literal(resp.body)}}"
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 23 {
+                    let allow_ffi = (perm_mask & PERM_FFI) != 0u64
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let a3 = info.arg(3u32)?
+                    defer a3.close()
+                    let a4 = info.arg(4u32)?
+                    defer a4.close()
+                    let a5 = info.arg(5u32)?
+                    defer a5.close()
+                    let lib_path = a1.as_str()?
+                    let sym_name = a2.as_str()?
+                    let ret_ty = a3.as_str()?
+                    let arg_tys = a4.as_str()?
+                    let args_json = a5.as_str()?
+                    let json = provide { vaeljs.ffi.Native } {
+                        let req = vaeljs.ffi.FfiJsonCall {
+                            allow: allow_ffi,
+                            lib_path,
+                            sym_name,
+                            ret_type_name: ret_ty,
+                            arg_types_csv: arg_tys,
+                            args_json,
+                        }
+                        vaeljs.ffi.call_from_json(req) catch {
+                            e => { info.set_error("${e.code()}: ${std.text.show(e)}"); return -1i32 }
+                        }
+                    }
                     let r = info.new_string(json)?
                     defer r.close()
                     info.set_return(r)

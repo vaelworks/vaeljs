@@ -428,3 +428,172 @@ pub fn FfiRuntime.close(mut rt: FfiRuntime, lib_id: u64) needs { Native } fails 
     let _ = Native.close(lib.handle, is_self)
     rt.libs[lib_id].closed = true
 }
+
+priv fn skip_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1 } else { break }
+    }
+    i
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn parse_json_args(args_json: str, arg_types: [FfiType]) -> Vec<FfiArg> fails { FfiError } {
+    let pos = skip_ws(args_json, 0)
+    if pos >= args_json.len() || args_json.byte(pos) != '[' {
+        fail FfiError.InvalidArgType { detail: "FFI args must be a JSON array" }
+    }
+    pos += 1
+    let out = Vec.new<FfiArg>()
+    let idx: u64 = 0
+    pos = skip_ws(args_json, pos)
+    if pos < args_json.len() && args_json.byte(pos) == ']' {
+        if !arg_types.is_empty() {
+            fail FfiError.InvalidArgValue { detail: "FFI argument count mismatch" }
+        }
+        return out
+    }
+    loop {
+        if idx >= arg_types.len() {
+            fail FfiError.InvalidArgValue { detail: "FFI argument count mismatch" }
+        }
+        pos = skip_ws(args_json, pos)
+        if pos >= args_json.len() {
+            fail FfiError.InvalidArgValue { detail: "unexpected end of FFI args JSON" }
+        }
+        let ty = arg_types[idx]
+        let b = args_json.byte(pos)
+        if b == '"' {
+            pos += 1
+            let sb = std.bytes.Bytes.new()
+            while pos < args_json.len() && args_json.byte(pos) != '"' {
+                let c = args_json.byte(pos)
+                if c == '\\' && pos + 1 < args_json.len() {
+                    let nxt = args_json.byte(pos + 1)
+                    if nxt == 'n' { sb.push_byte('\n') }
+                    else if nxt == 'r' { sb.push_byte('\r') }
+                    else if nxt == 't' { sb.push_byte('\t') }
+                    else { sb.push_byte(nxt) }
+                    pos += 2
+                } else {
+                    sb.push_byte(c)
+                    pos += 1
+                }
+            }
+            if pos >= args_json.len() {
+                fail FfiError.InvalidArgValue { detail: "unterminated string in FFI args JSON" }
+            }
+            pos += 1
+            if ty != .String {
+                fail FfiError.InvalidArgType { detail: "unexpected string FFI argument" }
+            }
+            out.push(FfiArg.String { value: sb.to_str() ?? "" })
+        } else {
+            let start = pos
+            while pos < args_json.len() {
+                let c = args_json.byte(pos)
+                if c == ',' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' { break }
+                pos += 1
+            }
+            let tok_b = std.bytes.Bytes.with_capacity(pos - start)
+            tok_b.push_str(args_json[start..pos])
+            let tok = tok_b.to_str() ?? ""
+            match ty {
+                .Bool => {
+                    if tok == "true" { out.push(FfiArg.Bool { value: true }) }
+                    else if tok == "false" { out.push(FfiArg.Bool { value: false }) }
+                    else { fail FfiError.InvalidArgType { detail: "expected bool FFI argument" } }
+                }
+                .Float | .Double => {
+                    let v = std.num.parse_f64(tok) catch { _ => fail FfiError.InvalidArgType { detail: "expected float FFI argument" } }
+                    out.push(FfiArg.F64 { value: v })
+                }
+                .Uint8 | .Uint16 | .Uint32 | .Uint64 | .Pointer => {
+                    let v = std.num.parse_u64(tok) catch { _ => fail FfiError.InvalidArgType { detail: "expected unsigned integer FFI argument" } }
+                    out.push(FfiArg.U64 { value: v })
+                }
+                .String => fail FfiError.InvalidArgType { detail: "expected string FFI argument" },
+                _ => {
+                    let v = std.num.parse_i64(tok) catch { _ => fail FfiError.InvalidArgType { detail: "expected integer FFI argument" } }
+                    out.push(FfiArg.I64 { value: v })
+                }
+            }
+        }
+        idx += 1
+        pos = skip_ws(args_json, pos)
+        if pos < args_json.len() && args_json.byte(pos) == ',' {
+            pos += 1
+            continue
+        }
+        if pos < args_json.len() && args_json.byte(pos) == ']' {
+            break
+        }
+        fail FfiError.InvalidArgValue { detail: "expected ',' or ']' in FFI args JSON" }
+    }
+    if idx != arg_types.len() {
+        fail FfiError.InvalidArgValue { detail: "FFI argument count mismatch" }
+    }
+    out
+}
+
+/// Request payload for `call_from_json`.
+@derive(Eq, Show)
+pub struct FfiJsonCall {
+    pub allow: bool,
+    pub lib_path: str,
+    pub sym_name: str,
+    pub ret_type_name: str,
+    pub arg_types_csv: str,
+    pub args_json: str,
+}
+
+/// Convenience one-shot FFI call helper for JS host-op bridges (`vael:ffi` / `node:ffi`).
+/// Opens `lib_path` (empty = current process), resolves `sym_name`, invokes it via `libffi`,
+/// closes the handle, and returns a JSON object `{"value": ...}`.
+pub fn call_from_json(req: FfiJsonCall) -> str needs { Native } fails { FfiError } {
+    let rt = FfiRuntime.new(req.allow)
+    let path_opt: Option<str> = if req.lib_path.is_empty() { .None } else { .Some(req.lib_path.clone()) }
+    let lib_id = rt.open(path_opt)?
+    let out = try {
+        let sym = rt.symbol(lib_id, req.sym_name)?
+        let ret_ty = FfiType.parse(req.ret_type_name)?
+        let arg_tys = Vec.new<FfiType>()
+        if !req.arg_types_csv.is_empty() {
+            for part in req.arg_types_csv.split(",") {
+                arg_tys.push(FfiType.parse(part.trim())?)
+            }
+        }
+        let call_args = parse_json_args(req.args_json, arg_tys.view_of())?
+        rt.call(FfiSignature { args: arg_tys, ret: ret_ty }, sym, call_args.view_of())?
+    }
+    rt.close(lib_id)?
+    let res = match out {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    match res {
+        .Void => "{\"value\":null}",
+        .Bool { value } => if value { "{\"value\":true}" } else { "{\"value\":false}" },
+        .I64 { value } => "{\"value\":$value}",
+        .U64 { value } => "{\"value\":$value}",
+        .F64 { value } => "{\"value\":$value}",
+        .Pointer { addr } => "{\"value\":$addr}",
+        .String { value } => "{\"value\":${escape_json_str(value)}}",
+    }
+}

@@ -280,8 +280,9 @@ export default { REPLServer, start };
 """
 
 pub const MOD_NODE_FFI_JS: str = """
-export function dlopen() { throw new Error("ERR_FFI_UNSUPPORTED: native dynamic FFI is not available in this build"); }
-export default { dlopen };
+import { types, dlopen } from "vael:ffi";
+export { types, dlopen };
+export default { types, dlopen };
 """
 
 pub const MOD_NODE_WORKER_THREADS_JS: str = """

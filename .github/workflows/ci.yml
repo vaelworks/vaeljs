@@ -60,9 +60,11 @@ jobs:
               ;;
             Linux)
               major="$(clang --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)"
+              sudo apt-get update
               if [ -z "$major" ] || [ "$major" -lt 16 ]; then
-                sudo apt-get update
-                sudo apt-get install -y clang
+                sudo apt-get install -y clang libffi-dev
+              else
+                sudo apt-get install -y libffi-dev
               fi
               clang --version
               ;;
@@ -92,11 +94,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
-          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
-          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
 
-      - name: Build and smoke-test vjs-lite
+      - name: Build and smoke-test vjs-lite + portable JS conformance suite
         shell: bash
         run: |
           set -euo pipefail
@@ -106,6 +108,7 @@ jobs:
           test "$(./dist/vjs-lite eval '20 + 22')" = "42"
           test "$(./dist/vjs-lite eval -m 'export const x = await Promise.resolve(7);')" = '{"x":7}'
           printf 'const a = 6;\na * 7\n.exit\n' | ./dist/vjs-lite repl | grep -qx '42'
+          ./dist/vjs-lite test tests/js/01_web_globals.test.mjs tests/js/02_vael_builtins.test.mjs tests/js/03_node_core.test.mjs tests/js/04_typescript_and_esm.test.ts tests/js/05_ffi.test.mjs
 
       - name: Fetch and verify pinned rusty_v8 archive
         shell: bash

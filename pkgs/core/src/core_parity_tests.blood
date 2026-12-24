@@ -223,3 +223,64 @@ test "core parity: RegExp /v set notation, TLA rejection handling, import.meta.u
         assert(ns == "{\"ok\":true}")
     }
 }
+
+test "core parity: node:ffi dlopen calls C strlen/abs and denies when Permissions.ffi is false" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { dlopen, types } from "node:ffi";
+            import { strictEqual, throws } from "node:assert/strict";
+
+            const lib = dlopen(null, {
+              strlen: { args: [types.String], returns: types.Uint64 },
+              abs: { args: [types.Int32], returns: types.Int32 },
+            });
+            strictEqual(lib.symbols.strlen("vaeljs-v8"), 9);
+            strictEqual(lib.symbols.abs(-77), 77);
+            lib.close();
+            throws(() => lib.symbols.abs(-1));
+            export const ok = true;
+            """,
+            "ffi_v8.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+
+        let denied_rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+        defer denied_rt.close()
+        let denied_ns = denied_rt.eval_module(
+            """
+            import { dlopen, types } from "node:ffi";
+            const lib = dlopen(null, { abs: { args: [types.Int32], returns: types.Int32 } });
+            let denied = false;
+            try { lib.symbols.abs(-5); } catch (e) { denied = String(e).includes("ERR_ACCESS_DENIED"); }
+            export const blocked = denied;
+            """,
+            "ffi_denied.mjs",
+        )?
+        assert(denied_ns == "{\"blocked\":true}")
+    }
+}
+
+test "core parity: executes portable JS/TS conformance suite under tests/js/" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, HostOps } {
+            let files: Vec<str> = [
+                "tests/js/01_web_globals.test.mjs",
+                "tests/js/02_vael_builtins.test.mjs",
+                "tests/js/03_node_core.test.mjs",
+                "tests/js/04_typescript_and_esm.test.ts",
+                "tests/js/05_ffi.test.mjs",
+            ]
+            for f in files {
+                let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+                defer rt.close()
+                let _ = rt.run_file(f)?
+                let summary = rt.eval_module("import { runTests } from 'vael:test'; export const res = await runTests();", "<conformance>")?
+                assert(summary.contains("\"failed\":0"))
+            }
+        }
+    }
+}

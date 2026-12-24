@@ -335,6 +335,10 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.run = .AllowAll
         } else if a == "--deny-run" {
             perms.run = .DenyAll
+        } else if a == "--allow-ffi" {
+            perms.ffi = true
+        } else if a == "--deny-ffi" {
+            perms.ffi = false
         } else if a == "--module" || a == "-m" {
             as_module = true
         } else if target.is_empty() {

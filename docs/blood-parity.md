@@ -2,10 +2,11 @@
 
 This document tracks the Blood rewrite of `vaeljs` under `pkgs/` (branch `blood`), backed by upstream Blood packages (`source: .Blood` in `package.lock`) and `vendor/blood` (`neotales/blood`).
 
-## Workspace Packages (`pkgs/`, 19 Packages)
+## Workspace Packages (`pkgs/`, 20 Packages)
 
 | Blood Package | Path | Backing | Status |
 |---|---|---|---|
+| `vaeljs.ffi` | `pkgs/ffi/` | C shim (`dlopen`/`LoadLibrary` + `libffi`) | Engine-neutral dynamic FFI (`FfiRuntime`, `FfiType`, `FfiError` with exact `ERR_*` codes, DoS caps, `vael:ffi` & `node:ffi` `dlopen`/`types` gated by `Permissions.ffi`) |
 | `vaeljs.quickjs` | `pkgs/quickjs/` | Vendored patched QuickJS-NG 0.18.0 | All 3 NeoTales TLA + RegExp `/v` patches, linear `Runtime`/`Context`/`Value`/`PromiseResolver`, bytecode, `import.meta.url`, dynamic `import()`, `@c_fn` host callbacks + catchable JS exceptions |
 | `vaeljs.v8` | `pkgs/v8/` | Deno `rusty_v8` v158.1.0 + `temporal_capi` 0.2.3 | Linear `Isolate`/`Value`/`PromiseResolver`, ES modules + TLA, `import.meta.url`, dynamic `import()`, `terminate_execution`, `@c_fn` host callbacks + catchable JS exceptions |
 | `vaeljs.swc` | `pkgs/swc/` | Pure Blood | ECMAScript/TS lexer (nested templates, regex-vs-division), line/col-preserving erasable TS stripper (ambient `declare`, class modifiers/fields/methods, typed arrow functions, generic calls/`extends`, non-erasable rejections), static ESM scanner (with import attributes), static CJS named-export scanner & facade renderer |
@@ -28,8 +29,8 @@ This document tracks the Blood rewrite of `vaeljs` under `pkgs/` (branch `blood`
 
 ## Remaining Hard Platform / Native Blockers
 
-1. **Native Addons (`vaeljs-napi`) & Dynamic FFI (`vaeljs-ffi`):**
-   - Requires `dlopen`/`dlsym` + `@export` of `napi_*` C symbols and `libffi` runtime marshaling not yet exposed in Blood stdlib.
+1. **Native Addons (`vaeljs-napi`):**
+   - Requires exporting ~200+ `napi_*` C symbols from the host executable (`-rdynamic` / Windows `.def`) and a non-blocking async event loop (`napi_create_async_work`, `napi_create_threadsafe_function`). (`vaeljs-ffi` / `node:ffi` is now implemented via `pkgs/ffi` over `libffi`.)
 2. **True Non-Blocking Async Reactor & Multi-Threaded Workers:**
    - Concurrent `setInterval` / TCP & HTTP servers (`node:http.createServer`, `node:net.createServer`, `node:tls.createServer`), `node:worker_threads`, and streaming `fetch` bodies driven by a shared `std.tasks` / `std.sys.Poller` event loop resolving `PromiseResolver` handles across ticks.
 3. **V8 Snapshots, Inspector Protocol, & Remaining Niche `node:*` Modules:**
