@@ -175,6 +175,84 @@ priv fn load_and_prepare_file(
     }
 }
 
+priv fn wrap_cjs_as_esm(raw: str) -> str {
+    let scan = vaeljs.swc.scan_cjs_exports(raw)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 256)
+    out.push_str("const __module = { exports: {} };\nconst __exports = __module.exports;\n(function(exports, require, module) {\n")
+    out.push_str(raw)
+    out.push_str("\n})(__exports, () => { throw new Error('dynamic require unsupported in ESM CJS facade'); }, __module);\nconst __mod = __module.exports;\nexport default __mod;\n")
+    for name in scan.exports {
+        if name != "default" {
+            out.push_str("export const $name = __mod.$name;\n")
+        }
+    }
+    out.to_str() ?? "export default {};\n"
+}
+
+priv fn extract_pkg_entry(pkg_json: str) -> Option<str> {
+    let keys: Vec<str> = ["\"module\":\"", "\"main\":\""]
+    for key in keys {
+        let idx = pkg_json.find(key) catch { NotFound { .. } => continue }
+        let start = idx + key.len()
+        let i = start
+        while i < pkg_json.len() && pkg_json.byte(i) != '"' { i += 1 }
+        if i > start {
+            let b = std.bytes.Bytes.with_capacity(i - start)
+            b.push_str(pkg_json[start..i])
+            return .Some(b.to_str() ?? "")
+        }
+    }
+    .None
+}
+
+priv fn load_npm_module(
+    perms: vaeljs.module_policy.Permissions,
+    manifest_dir: str,
+    spec: str,
+) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let parsed = vaeljs.npm.parse_npm_specifier(spec) catch {
+        vaeljs.npm.Error.InvalidSpecifier { reason, .. } => fail Error.Engine { detail: reason },
+    }
+    let pkg_dir = std.path.normalize(std.path.join(manifest_dir, "node_modules/${parsed.name}"))
+    let pkg_json_path = std.path.join(pkg_dir, "package.json")
+    let pkg_type = vaeljs.module_policy.PackageType.CommonJs
+    let main_rel = "index.js"
+    let has_pkg_json = std.sys.Fs.exists(pkg_json_path) catch { std.sys.IoError { .. } => false }
+    if has_pkg_json {
+        let pj = std.sys.Fs.read_text(pkg_json_path) catch {
+            std.sys.IoError { .. } => fail Error.Io { path: pkg_json_path.clone(), detail: "failed to read package.json" },
+            std.Malformed { .. } => fail Error.Io { path: pkg_json_path.clone(), detail: "package.json is not valid UTF-8" },
+        }
+        pkg_type = vaeljs.npm.parse_package_type(pj)
+        if extract_pkg_entry(pj) is .Some(entry) {
+            main_rel = entry
+        }
+    }
+    let entry_path = if parsed.subpath is .Some(sub) {
+        std.path.normalize(std.path.join(pkg_dir, sub))
+    } else {
+        std.path.normalize(std.path.join(pkg_dir, main_rel))
+    }
+    perms.check_read(entry_path) catch {
+        vaeljs.module_policy.PermissionError.Denied { domain, target } => fail Error.Permission { domain, target },
+    }
+    let raw = std.sys.Fs.read_text(entry_path) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: entry_path.clone(), detail: "failed to read npm module file" },
+        std.Malformed { .. } => fail Error.Io { path: entry_path.clone(), detail: "npm module file is not valid UTF-8" },
+    }
+    let is_cjs = entry_path.ends_with(".cjs") || (pkg_type == .CommonJs && !vaeljs.swc.looks_like_esm_syntax(raw))
+    if is_cjs {
+        return (entry_path, wrap_cjs_as_esm(raw))
+    }
+    if entry_path.ends_with(".ts") || entry_path.ends_with(".mts") {
+        let stripped = vaeljs.swc.strip_typescript(entry_path, raw) catch {
+            vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
+        }
+        return (entry_path, stripped)
+    }
+    (entry_path, raw)
+}
+
 priv fn register_dep_graph(
     rt: Runtime,
     current_path: str,
@@ -201,10 +279,35 @@ priv fn register_dep_graph(
             }
             continue
         }
+        if spec.starts_with("http://") || spec.starts_with("https://") {
+            if rt.permissions.net == .DenyAll {
+                fail Error.Permission { domain: "net", target: spec.clone() }
+            }
+            let _ = vaeljs.remote.validate_remote_url(spec) catch {
+                e => fail Error.Engine { detail: std.text.show(e) },
+            }
+            continue
+        }
+        if spec.starts_with("npm:") {
+            if visited.contains(spec) { continue }
+            let _ = visited.insert(spec.clone())
+            let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, spec)?
+            register_dep_graph(rt, entry_path, dep_src, mut visited, depth + 1u32)?
+            rt.register_module(spec, dep_src)?
+            continue
+        }
         let dep_path = ""
         if vaeljs.module_policy.is_path_specifier(spec) {
             dep_path = vaeljs.module_policy.resolve_relative_path(current_path, spec)
         } else if rt.manifest.resolve_import(spec) is .Some(mapped) {
+            if mapped.starts_with("npm:") {
+                if visited.contains(spec) { continue }
+                let _ = visited.insert(spec.clone())
+                let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, mapped)?
+                register_dep_graph(rt, entry_path, dep_src, mut visited, depth + 1u32)?
+                rt.register_module(spec, dep_src)?
+                continue
+            }
             if vaeljs.module_policy.is_path_specifier(mapped) {
                 dep_path = std.path.normalize(std.path.join(rt.manifest_dir, mapped))
             } else {

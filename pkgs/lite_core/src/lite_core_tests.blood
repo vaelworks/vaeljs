@@ -398,3 +398,32 @@ test "lite_core runtime executes async_hooks, stream/web, stream/consumers, work
         assert(ns == "{\"out\":\"99:ping:7\"}")
     }
 }
+
+test "lite_core runtime loads npm: CommonJS packages via ESM facade and enforces remote SSRF guard" {
+    provide { std.sys.MemFs } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            std.sys.Fs.make_dir_all("/proj/node_modules/tiny-math")?
+            std.sys.write_text("/proj/node_modules/tiny-math/package.json", "{\"name\":\"tiny-math\",\"main\":\"index.cjs\"}")?
+            std.sys.write_text("/proj/node_modules/tiny-math/index.cjs", "exports.double = function(x) { return x * 2; };\nexports.BASE = 21;\n")?
+            std.sys.write_text(
+                "/proj/app.ts",
+                """
+                import pkg, { double, BASE } from "npm:tiny-math";
+                export const answer: number = double(BASE) + (pkg.BASE - 21);
+                """,
+            )?
+            std.sys.write_text(
+                "/proj/ssrf.ts",
+                "import x from \"https://127.0.0.1/evil.js\"; export const y = x;\n",
+            )?
+
+            let rt = Runtime.with_manifest(vaeljs.module_policy.Permissions.allow_all(), vaeljs.manifest.Manifest.empty(), "/proj")?
+            defer rt.close()
+            let ns = rt.run_file("/proj/app.ts")?
+            assert(ns == "{\"answer\":42}")
+
+            let ssrf_blocked = try { let _ = rt.run_file("/proj/ssrf.ts")?; false } catch { Error.Engine { .. } => true, _ => ? }
+            assert(ssrf_blocked)
+        }
+    }
+}
