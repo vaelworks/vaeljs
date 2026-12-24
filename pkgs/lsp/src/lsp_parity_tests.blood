@@ -19,6 +19,9 @@ test "decode_frame rejects incomplete frames, missing headers, and non-numeric l
 test "handle_message covers initialize, shutdown, valid didOpen, and invalid didChange" {
     let init = handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ?? ""
     assert(init.contains("capabilities"))
+    assert(init.contains("\"definitionProvider\":true"))
+    assert(init.contains("\"hoverProvider\":true"))
+    assert(init.contains("\"textDocumentSync\":1"))
 
     let shut = handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") ?? ""
     assert(shut.contains("\"result\":null"))
@@ -37,4 +40,218 @@ test "handle_message covers initialize, shutdown, valid didOpen, and invalid did
     assert(hov.contains("VaelJS Runtime"))
 
     assert(handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}").is_none())
+}
+
+test "LspServer preserves dynamic numeric and string JSON-RPC ids and advertises capabilities" {
+    let srv = LspServer.new()
+
+    let init = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"initialize\"}") ?? ""
+    assert(init.contains("\"id\":42"))
+    assert(init.contains("\"definitionProvider\":true"))
+    assert(init.contains("\"triggerCharacters\":[\":\",\"/\",\"\\\"\"]"))
+
+    let shut = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"req-shutdown-9\",\"method\":\"shutdown\"}") ?? ""
+    assert(shut.contains("\"id\":\"req-shutdown-9\""))
+    assert(shut.contains("\"result\":null"))
+}
+
+test "LspServer lifecycle tracks didOpen, didChange, and didClose" {
+    let srv = LspServer.new()
+    let uri = "file:///workspace/app.ts"
+
+    // Open with an invalid TS construct -> reports diagnostic and stores document
+    let open_resp = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"text\":\"enum Broken { A }\"}}}") ?? ""
+    assert(open_resp.contains("publishDiagnostics"))
+    assert(open_resp.contains("Unsupported syntax"))
+    assert(srv.document(uri) == .Some("enum Broken { A }"))
+
+    // Change to valid TS with a function -> clears diagnostic and updates symbols
+    let src_v2 = "export function greet(name: string): string { return name; }\\nconst res = greet(\\\"hi\\\");"
+    let change_resp = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"contentChanges\":[{\"text\":\"$src_v2\"}]}}") ?? ""
+    assert(change_resp.contains("\"diagnostics\":[]"))
+    assert(srv.document(uri).is_some())
+
+    let hov_open = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":13}}}") ?? ""
+    assert(hov_open.contains("\"id\":10"))
+    assert(hov_open.contains("export function greet(name: string): string"))
+
+    // Close -> removes document, publishes empty diagnostics, subsequent requests return null / []
+    let close_resp = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"}}}") ?? ""
+    assert(close_resp.contains("publishDiagnostics"))
+    assert(close_resp.contains("\"diagnostics\":[]"))
+    assert(srv.document(uri).is_none())
+
+    let hov_closed = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":13}}}") ?? ""
+    assert(hov_closed == "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":null}")
+
+    let def_closed = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":13}}}") ?? ""
+    assert(def_closed == "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":null}")
+
+    let comp_closed = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":0}}}") ?? ""
+    assert(comp_closed == "{\"jsonrpc\":\"2.0\",\"id\":13,\"result\":[]}")
+}
+
+test "LspServer position-aware hover resolves vael:*, node:*, local declarations, and null" {
+    let srv = LspServer.new()
+    let uri = "file:///workspace/hover.ts"
+    let doc_json = "import { assertEquals } from \\\"vael:assert\\\";\\nimport { join } from \\\"vael:path\\\";\\nimport { readFileSync } from \\\"node:fs\\\";\\nimport { createHash } from \\\"node:crypto\\\";\\nexport async function fetchData(id: number): Promise<string> { return \\\"ok\\\"; }\\nconst MAX_RETRIES: number = 3;\\nclass SessionStore {}\\nfetchData(MAX_RETRIES);\\nconst s = new SessionStore();\\nunknownSymbol();"
+    let _ = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"text\":\"$doc_json\"}}}")
+
+    // Hover on "vael:assert" -> real .d.ts from vaeljs.dts
+    let hov_assert = srv.handle_message("{\"jsonrpc\": \"2.0\", \"id\": 20, \"method\": \"textDocument/hover\", \"params\": {\"textDocument\": {\"uri\": \"$uri\"}, \"position\": {\"line\": 0, \"character\": 33}}}") ?? ""
+    assert(hov_assert.contains("\"id\":20"))
+    assert(hov_assert.contains("vael:assert"))
+    assert(hov_assert.contains("AssertionError"))
+    assert(hov_assert.contains("assertEquals"))
+
+    // Hover on "vael:path" -> real .d.ts from vaeljs.dts
+    let hov_path = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":25}}}") ?? ""
+    assert(hov_path.contains("vael:path"))
+    assert(hov_path.contains("dirname"))
+    assert(hov_path.contains("basename"))
+
+    // Hover on "node:fs" -> real node:* compatibility docs
+    let hov_fs = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":2,\"character\":32}}}") ?? ""
+    assert(hov_fs.contains("node:fs"))
+    assert(hov_fs.contains("readFileSync"))
+
+    // Hover on "node:crypto" -> real node:* compatibility docs
+    let hov_crypto = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":3,\"character\":31}}}") ?? ""
+    assert(hov_crypto.contains("node:crypto"))
+    assert(hov_crypto.contains("createHash"))
+
+    // Hover on local function call `fetchData` at line 7, col 2
+    let hov_fn = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":7,\"character\":2}}}") ?? ""
+    assert(hov_fn.contains("export async function fetchData(id: number): Promise<string>"))
+
+    // Hover on local const `MAX_RETRIES` at line 7, col 12
+    let hov_const = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":7,\"character\":12}}}") ?? ""
+    assert(hov_const.contains("const MAX_RETRIES: number = 3;"))
+
+    // Hover on local class `SessionStore` at line 8, col 16
+    let hov_cls = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":8,\"character\":16}}}") ?? ""
+    assert(hov_cls.contains("class SessionStore {}"))
+
+    // Hover on undeclared symbol `unknownSymbol` at line 9, col 3 -> null
+    let hov_unk = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":9,\"character\":3}}}") ?? ""
+    assert(hov_unk == "{\"jsonrpc\":\"2.0\",\"id\":27,\"result\":null}")
+}
+
+test "LspServer contextual completion differentiates vael:*, node:*, and local symbols" {
+    let srv = LspServer.new()
+    let uri = "file:///workspace/comp.ts"
+    let doc_v1 = "import { x } from \\\"vael:\\nimport { y } from \\\"node:\\nfunction alpha() {}\\nconst beta = 1;\\nclass Gamma {}\\ninterface Delta {}\\n"
+    let _ = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"text\":\"$doc_v1\"}}}")
+
+    // Inside "vael: -> only vael:* specifiers, no node:*, no <globals>
+    let comp_vael = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":0,\"character\":24}}}") ?? ""
+    assert(comp_vael.contains("\"id\":30"))
+    assert(comp_vael.contains("\"label\":\"vael:assert\",\"kind\":9"))
+    assert(comp_vael.contains("\"label\":\"vael:path\",\"kind\":9"))
+    assert(comp_vael.contains("\"label\":\"vael:fs\",\"kind\":9"))
+    assert(comp_vael.contains("\"label\":\"vael:sqlite\",\"kind\":9"))
+    assert(!comp_vael.contains("node:fs"))
+    assert(!comp_vael.contains("<globals>"))
+
+    // Inside "node: -> only node:* specifiers, no vael:*
+    let comp_node = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":24}}}") ?? ""
+    assert(comp_node.contains("\"id\":31"))
+    assert(comp_node.contains("\"label\":\"node:fs\",\"kind\":9"))
+    assert(comp_node.contains("\"label\":\"node:crypto\",\"kind\":9"))
+    assert(comp_node.contains("\"label\":\"node:sqlite\",\"kind\":9"))
+    assert(comp_node.contains("\"label\":\"node:assert\",\"kind\":9"))
+    assert(!comp_node.contains("vael:assert"))
+
+    // Normal code context on line 6 -> local symbols with accurate LSP kinds
+    let comp_local = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":6,\"character\":0}}}") ?? ""
+    assert(comp_local.contains("\"label\":\"alpha\",\"kind\":3"))
+    assert(comp_local.contains("\"label\":\"beta\",\"kind\":6"))
+    assert(comp_local.contains("\"label\":\"Gamma\",\"kind\":7"))
+    assert(comp_local.contains("\"label\":\"Delta\",\"kind\":8"))
+    assert(!comp_local.contains("vael:assert"))
+
+    // After didChange, local symbols reflect updated document
+    let doc_v2 = "export function renamedFn() {}\\ntype MyAlias = string;\\n"
+    let _ = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"contentChanges\":[{\"text\":\"$doc_v2\"}]}}")
+    let comp_updated = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":2,\"character\":0}}}") ?? ""
+    assert(comp_updated.contains("\"label\":\"renamedFn\",\"kind\":3"))
+    assert(comp_updated.contains("\"label\":\"MyAlias\",\"kind\":8"))
+    assert(!comp_updated.contains("\"label\":\"alpha\""))
+}
+
+test "LspServer definition resolves exact Location ranges for local declarations" {
+    let srv = LspServer.new()
+    let uri = "file:///workspace/def.ts"
+    // Line 0: "export function compute(x: number): number {" -> `compute` at cols 16..23
+    // Line 1: "  let acc = x;" -> `acc` at cols 6..9
+    // Line 2: "  return acc;"
+    // Line 3: "}"
+    // Line 4: "const FACTOR = 10;" -> `FACTOR` at cols 6..12
+    // Line 5: "class Runner {}" -> `Runner` at cols 6..12
+    // Line 6: "const r = new Runner();"
+    // Line 7: "const v = compute(FACTOR);"
+    // Line 8: "missingRef();"
+    let doc = "export function compute(x: number): number {\\n  let acc = x;\\n  return acc;\\n}\\nconst FACTOR = 10;\\nclass Runner {}\\nconst r = new Runner();\\nconst v = compute(FACTOR);\\nmissingRef();"
+    let _ = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"text\":\"$doc\"}}}")
+
+    // Definition of `compute` from line 7, col 12 -> line 0, chars 16..23
+    let def_fn = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":7,\"character\":12}}}") ?? ""
+    assert(def_fn == "{\"jsonrpc\":\"2.0\",\"id\":40,\"result\":{\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":23}}}}")
+
+    // Definition of `FACTOR` from line 7, col 20 -> line 4, chars 6..12
+    let def_const = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":7,\"character\":20}}}") ?? ""
+    assert(def_const == "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":4,\"character\":6},\"end\":{\"line\":4,\"character\":12}}}}")
+
+    // Definition of `acc` from line 2, col 10 -> line 1, chars 6..9
+    let def_let = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":2,\"character\":10}}}") ?? ""
+    assert(def_let == "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":1,\"character\":6},\"end\":{\"line\":1,\"character\":9}}}}")
+
+    // Definition of `Runner` from line 6, col 15 -> line 5, chars 6..12
+    let def_cls = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":6,\"character\":15}}}") ?? ""
+    assert(def_cls == "{\"jsonrpc\":\"2.0\",\"id\":43,\"result\":{\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":5,\"character\":6},\"end\":{\"line\":5,\"character\":12}}}}")
+
+    // Undeclared symbol `missingRef` at line 8, col 2 -> null
+    let def_missing = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"def-miss\",\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":8,\"character\":2}}}") ?? ""
+    assert(def_missing == "{\"jsonrpc\":\"2.0\",\"id\":\"def-miss\",\"result\":null}")
+}
+
+test "LspServer matches top-level id/method when params appears first or contains nested id/method" {
+    let srv = LspServer.new()
+    let uri = "file:///workspace/order.ts"
+
+    // Open with params appearing BEFORE method and containing nested id/method keys
+    let open_msg = "{\"jsonrpc\":\"2.0\",\"params\":{\"id\":999,\"method\":\"shutdown\",\"textDocument\":{\"uri\":\"$uri\",\"text\":\"const alpha = 1;\"}},\"method\":\"textDocument/didOpen\"}"
+    let open_resp = srv.handle_message(open_msg) ?? ""
+    assert(open_resp.contains("publishDiagnostics"))
+    assert(open_resp.contains("\"diagnostics\":[]"))
+    assert(srv.document(uri) == .Some("const alpha = 1;"))
+
+    // Hover with params before id/method and nested id/method inside params
+    let hov_msg = "{\"jsonrpc\":\"2.0\",\"params\":{\"id\":999,\"method\":\"shutdown\",\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":0,\"character\":7}},\"id\":77,\"method\":\"textDocument/hover\"}"
+    let hov_resp = srv.handle_message(hov_msg) ?? ""
+    assert(hov_resp.contains("\"id\":77"))
+    assert(!hov_resp.contains("\"id\":999"))
+    assert(hov_resp.contains("const alpha = 1;"))
+
+    // didChange without `text` preserves existing document
+    let noop_change = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"contentChanges\":[]}}"
+    let _ = srv.handle_message(noop_change)
+    assert(srv.document(uri) == .Some("const alpha = 1;"))
+
+    // Bare `-` id is rejected as null; decimal/exponent JSON numbers are preserved
+    let bad_id_resp = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":-,\"method\":\"shutdown\"}") ?? ""
+    assert(bad_id_resp == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}")
+
+    let exp_id_resp = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1.5e2,\"method\":\"shutdown\"}") ?? ""
+    assert(exp_id_resp == "{\"jsonrpc\":\"2.0\",\"id\":1.5e2,\"result\":null}")
+}
+
+test "LspServer decodes \\uXXXX and UTF-16 surrogate pairs in didOpen text" {
+    let srv = LspServer.new()
+    let uri = "file:///workspace/unicode.ts"
+    // \u0022 -> ", \u00e9 -> é, \uD83D\uDE00 -> 😀
+    let open_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"text\":\"const s = \\u0022caf\\u00e9 \\uD83D\\uDE00\\u0022;\"}}}"
+    let resp = srv.handle_message(open_msg) ?? ""
+    assert(resp.contains("\"diagnostics\":[]"))
+    assert(srv.document(uri) == .Some("const s = \"café 😀\";"))
 }
