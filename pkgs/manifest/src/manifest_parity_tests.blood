@@ -92,3 +92,212 @@ test "specifier classification rejects insecure http and validates allowed targe
     }
     assert(http_err)
 }
+
+test "edit_set_import preserves comments, trailing commas, and sibling keys on insert and update" {
+    let fixture = "{\n  // header comment\n  \"name\": \"@scope/pkg\",\n  \"imports\": {\n    /* block comment */\n    \"kept\": \"npm:kept@1.0.0\", // inside imports\n  },\n  \"tasks\": {\n    \"build\": \"echo hi\",\n  },\n}\n"
+
+    let inserted = edit_set_import(fixture, "lodash", "npm:lodash@^4.17.21")?
+    assert(inserted.contains("// header comment"))
+    assert(inserted.contains("/* block comment */"))
+    assert(inserted.contains("// inside imports"))
+    assert(inserted.contains("\"lodash\": \"npm:lodash@^4.17.21\","))
+    assert(inserted.contains("\"build\": \"echo hi\","))
+
+    let m1 = Manifest.parse(inserted, false)?
+    assert(m1.resolve_import("kept") == .Some("npm:kept@1.0.0"))
+    assert(m1.resolve_import("lodash") == .Some("npm:lodash@^4.17.21"))
+    assert(m1.get_task("build") == .Some("echo hi"))
+
+    let updated = edit_set_import(inserted, "kept", "npm:kept@2.0.0")?
+    assert(updated.contains("// header comment"))
+    assert(updated.contains("/* block comment */"))
+    assert(updated.contains("// inside imports"))
+    assert(updated.contains("\"kept\": \"npm:kept@2.0.0\","))
+    assert(updated.contains("\"lodash\": \"npm:lodash@^4.17.21\","))
+
+    let m2 = Manifest.parse(updated, false)?
+    assert(m2.resolve_import("kept") == .Some("npm:kept@2.0.0"))
+    assert(m2.resolve_import("lodash") == .Some("npm:lodash@^4.17.21"))
+}
+
+test "edit_set_import is byte-for-byte idempotent when value is unchanged" {
+    let text = "{\r\n  // keep\r\n  \"imports\": {\r\n    \"lodash\": \"npm:lodash@^4\"\r\n  }\r\n}\r\n"
+    let edited = edit_set_import(text, "lodash", "npm:lodash@^4")?
+    assert(edited == text)
+}
+
+test "edit_set_import inserts missing imports block into non-empty and empty manifests" {
+    let non_empty = "{\n  \"name\": \"@scope/pkg\",\n  \"tasks\": { \"dev\": \"vjs run main.ts\" }\n}\n"
+    let edited = edit_set_import(non_empty, "lodash", "npm:lodash@^1.0.0")?
+    assert(edited.contains("\"name\": \"@scope/pkg\""))
+    assert(edited.contains("\"tasks\": { \"dev\": \"vjs run main.ts\" }"))
+    assert(edited.contains("\"lodash\": \"npm:lodash@^1.0.0\""))
+    let m1 = Manifest.parse(edited, false)?
+    assert(m1.resolve_import("lodash") == .Some("npm:lodash@^1.0.0"))
+
+    let empty_edited = edit_set_import("{}", "zod", "npm:zod@3.23.0")?
+    let m2 = Manifest.parse(empty_edited, false)?
+    assert(m2.resolve_import("zod") == .Some("npm:zod@3.23.0"))
+
+    let bom_crlf = "\u{feff}{\r\n  \"name\": \"pkg\"\r\n}\r\n"
+    let bom_edited = edit_set_import(bom_crlf, "zod", "npm:zod@3")?
+    assert(bom_edited.starts_with("\u{feff}"))
+    assert(bom_edited.contains("\r\n"))
+    assert(bom_edited.contains("\"zod\": \"npm:zod@3\""))
+    // Every LF must be preceded by CR (no bare LF introduced).
+    for i in 0..bom_edited.len() {
+        if bom_edited.byte(i) == '\n' {
+            assert(i > 0 && bom_edited.byte(i - 1) == '\r')
+        }
+    }
+}
+
+test "edit_remove_import removes first, middle, and last entries while preserving comments" {
+    // 1. Keep inline block comment between value and trailing comma.
+    let with_inline = "{\n  \"imports\": {\n    \"remove-me\": \"npm:x@1\" /* keep me */ ,\n    \"kept\": \"npm:y@1\"\n  }\n}\n"
+    let r_inline = edit_remove_import(with_inline, "remove-me")?
+    assert(r_inline.contains("/* keep me */"))
+    assert(!r_inline.contains("remove-me"))
+    assert(r_inline.contains("\"kept\""))
+    let m_inline = Manifest.parse(r_inline, false)?
+    assert(m_inline.resolve_import("remove-me") == .None)
+    assert(m_inline.resolve_import("kept") == .Some("npm:y@1"))
+
+    // 2. Remove middle, last (without trailing comma), and first in strict JSON.
+    let three = "{\n  \"imports\": {\n    \"aaa\": \"npm:aaa@1\",\n    \"bbb\": \"npm:bbb@2\",\n    \"ccc\": \"npm:ccc@3\"\n  }\n}\n"
+    let no_mid = edit_remove_import(three, "bbb")?
+    let m_mid = Manifest.parse(no_mid, true)?
+    assert(m_mid.resolve_import("aaa") == .Some("npm:aaa@1"))
+    assert(m_mid.resolve_import("bbb") == .None)
+    assert(m_mid.resolve_import("ccc") == .Some("npm:ccc@3"))
+
+    let no_last = edit_remove_import(no_mid, "ccc")?
+    let m_last = Manifest.parse(no_last, true)?
+    assert(m_last.resolve_import("aaa") == .Some("npm:aaa@1"))
+    assert(m_last.resolve_import("ccc") == .None)
+
+    let no_first = edit_remove_import(no_last, "aaa")?
+    let m_first = Manifest.parse(no_first, true)?
+    assert(m_first.resolve_import("aaa") == .None)
+
+    // 3. Remove last entry when it HAS a trailing comma, preserving comments elsewhere.
+    let trailing = "{\n  // top\n  \"imports\": {\n    \"a\": \"npm:a@1\",\n    \"b\": \"npm:b@2\",\n  },\n}\n"
+    let r_trailing = edit_remove_import(trailing, "b")?
+    assert(r_trailing.contains("// top"))
+    assert(!r_trailing.contains("\"b\""))
+    let m_trailing = Manifest.parse(r_trailing, false)?
+    assert(m_trailing.resolve_import("a") == .Some("npm:a@1"))
+    assert(m_trailing.resolve_import("b") == .None)
+}
+
+test "edit_set_import and edit_remove_import reject invalid inputs" {
+    let base = "{\n  \"imports\": {\n    \"ok\": \"npm:ok@1\"\n  }\n}\n"
+
+    // Reject http:// target (case-insensitive and with leading/trailing whitespace).
+    let http_rejected = try {
+        let _ = edit_set_import(base, "bad", "http://evil.example/mod.js")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(http_rejected)
+
+    let http_upper_rejected = try {
+        let _ = edit_set_import(base, "bad", "HTTP://evil.example/a.js")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(http_upper_rejected)
+
+    let http_mixed_rejected = try {
+        let _ = edit_set_import(base, "bad", "Http://evil.example/a.js")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(http_mixed_rejected)
+
+    let http_space_rejected = try {
+        let _ = edit_set_import(base, "bad", " http://evil.example/a.js")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(http_space_rejected)
+
+    assert(classify_specifier("HTTPS://esm.sh/preact") == .Https)
+    assert(classify_specifier("HTTP://evil.example/a.js") == .InsecureHttp)
+
+    // Reject empty key.
+    let empty_key_rejected = try {
+        let _ = edit_set_import(base, "", "npm:ok@1")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(empty_key_rejected)
+
+    // Reject non-string existing entry.
+    let non_str = "{\n  \"imports\": {\n    \"lodash\": { \"npm\": \"lodash\" }\n  }\n}\n"
+    let non_str_rejected = try {
+        let _ = edit_set_import(non_str, "lodash", "npm:lodash@1")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(non_str_rejected)
+
+    // Reject duplicate keys.
+    let dup = "{\n  \"imports\": {\n    \"a\": \"npm:a@1\",\n    \"a\": \"npm:a@2\"\n  }\n}\n"
+    let dup_rejected = try {
+        let _ = edit_set_import(dup, "b", "npm:b@1")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(dup_rejected)
+
+    // Reject missing key on remove.
+    let missing_key = try {
+        let _ = edit_remove_import(base, "nope")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(missing_key)
+
+    // Reject missing imports object on remove.
+    let missing_imports = try {
+        let _ = edit_remove_import("{\n  \"name\": \"x\"\n}\n", "nope")?
+        false
+    } catch {
+        Error.InvalidManifest { .. } => true,
+        _ => ?,
+    }
+    assert(missing_imports)
+
+    // Reject nesting beyond depth cap (128).
+    let deep = std.bytes.Bytes.with_capacity(512)
+    deep.push_str("{\"deep\": ")
+    for _ in 0..140 { deep.push_byte('[') }
+    deep.push_byte('1')
+    for _ in 0..140 { deep.push_byte(']') }
+    deep.push_str(", \"imports\": {}}")
+    let deep_rejected = try {
+        let _ = edit_set_import(deep.to_str() ?? "", "x", "npm:x@1")?
+        false
+    } catch {
+        Error.InvalidJsonc { .. } => true,
+        _ => ?,
+    }
+    assert(deep_rejected)
+}

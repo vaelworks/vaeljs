@@ -177,3 +177,169 @@ pub fn select_highest_matching(versions: [str], req: str) -> Option<str> fails {
     }
     best_str
 }
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn has_invalid_path_chars(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return true
+        }
+        if b == '%' && i + 2 < n {
+            let h1 = ascii_lower(s.byte(i + 1))
+            let h2 = ascii_lower(s.byte(i + 2))
+            if (h1 == '2' && (h2 == 'e' || h2 == 'f'))
+                || (h1 == '5' && h2 == 'c')
+                || (h1 == '0' && h2 == '0')
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_invalid_relative_segments(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") {
+        return true
+    }
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_export_subpath(subpath: Option<str>) -> Option<str> {
+    let .Some(sp) = subpath else { return .Some(".") }
+    if sp.is_empty() || sp == "." {
+        return .Some(".")
+    }
+    if has_invalid_path_chars(sp) {
+        return .None
+    }
+    if sp.starts_with("./") {
+        let rb = std.bytes.Bytes.with_capacity(sp.len() - 2)
+        rb.push_str(sp[2..sp.len()])
+        let rest = rb.to_str() ?? ""
+        if has_invalid_relative_segments(rest) {
+            return .None
+        }
+        return .Some(sp.clone())
+    }
+    if has_invalid_relative_segments(sp) {
+        return .None
+    }
+    .Some("./$sp")
+}
+
+priv fn is_safe_export_target(target: str) -> bool {
+    if !target.starts_with("./") || target.len() <= 2 {
+        return false
+    }
+    if has_invalid_path_chars(target) {
+        return false
+    }
+    let rb = std.bytes.Bytes.with_capacity(target.len() - 2)
+    rb.push_str(target[2..target.len()])
+    let rest = rb.to_str() ?? ""
+    !has_invalid_relative_segments(rest)
+}
+
+priv fn resolve_export_target(cur: std.json.Cursor, depth: u64) -> Option<str> {
+    if depth > 32 {
+        return .None
+    }
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Str => {
+            let target = cur.as_str() catch { std.json.Bad { .. } => return .None }
+            if is_safe_export_target(target) { .Some(target) } else { .None }
+        }
+        .Object => {
+            let conditions: Vec<str> = ["import", "module", "default", "require"]
+            for cond in conditions {
+                let cond_opt = cur.opt_field(cond) catch { std.json.Bad { .. } => return .None }
+                let .Some(cond_cur) = cond_opt else { continue }
+                let cond_kind = cond_cur.kind() catch { std.json.Bad { .. } => return .None }
+                if cond_kind == .Str {
+                    let target = cond_cur.as_str() catch { std.json.Bad { .. } => return .None }
+                    return if is_safe_export_target(target) { .Some(target) } else { .None }
+                }
+                let resolved = resolve_export_target(cond_cur, depth + 1)
+                if resolved is .Some(_) {
+                    return resolved
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Resolves an entry point from a `package.json` `"exports"` field for `subpath`.
+///
+/// Supports string shorthand, subpath maps, root conditional objects, and nested
+/// conditional exports (`"import"` > `"module"` > `"default"` > `"require"`).
+/// Rejects malformed JSON, missing or `null` exports, and any subpath or target
+/// containing path traversal, backslashes, control characters, empty segments, or
+/// non-`"./"` targets.
+pub fn resolve_package_export(package_json: str, subpath: Option<str>) -> Option<str> {
+    let .Some(norm_subpath) = normalize_export_subpath(subpath) else { return .None }
+
+    let b = std.bytes.Bytes.with_capacity(package_json.len())
+    b.push_str(package_json)
+    let cur = std.json.Cursor.new(b.view_of())
+
+    let root_kind = cur.kind() catch { std.json.Bad { .. } => return .None }
+    if root_kind != .Object {
+        return .None
+    }
+    let check_cur = cur
+    check_cur.skip_value() catch { std.json.Bad { .. } => return .None }
+    if !check_cur.at_end() {
+        return .None
+    }
+
+    let exports_opt = cur.opt_field("exports") catch { std.json.Bad { .. } => return .None }
+    let .Some(exports_cur) = exports_opt else { return .None }
+    let exports_kind = exports_cur.kind() catch { std.json.Bad { .. } => return .None }
+
+    match exports_kind {
+        .Str => {
+            if norm_subpath != "." {
+                return .None
+            }
+            resolve_export_target(exports_cur, 0)
+        }
+        .Object => {
+            let scan = exports_cur
+            let has_subpath_key = false
+            loop {
+                let field_opt = scan.next_field() catch { std.json.Bad { .. } => return .None }
+                let .Some(field) = field_opt else { break }
+                let key = field.key_str() catch { std.json.Bad { .. } => return .None }
+                if key == "." || key.starts_with("./") {
+                    has_subpath_key = true
+                    break
+                }
+            }
+            if has_subpath_key {
+                let entry_opt = exports_cur.opt_field(norm_subpath) catch { std.json.Bad { .. } => return .None }
+                let .Some(entry_cur) = entry_opt else { return .None }
+                resolve_export_target(entry_cur, 0)
+            } else {
+                if norm_subpath != "." {
+                    return .None
+                }
+                resolve_export_target(exports_cur, 0)
+            }
+        }
+        _ => .None,
+    }
+}

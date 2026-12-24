@@ -1,0 +1,845 @@
+/// Surgical, comment-preserving JSONC edits for `vael.jsonc` `imports` entries.
+///
+/// Ported with parity from `vaeljs-manifest/src/edit.rs` (`edit_string_member`
+/// and `remove_string_member` targeting `["imports"]`).
+namespace vaeljs.manifest
+
+/// Maximum container nesting depth accepted by the JSONC scanner.
+priv const MAX_JSON_DEPTH: u64 = 128
+
+@derive(Copy, Eq)
+priv enum ValueKind {
+    String,
+    Object,
+    Other,
+}
+
+@derive(Copy, Eq)
+priv struct ByteSpan {
+    start: u64,
+    end: u64,
+}
+
+priv struct MemberSpan {
+    key: str,
+    key_quote: u64,
+    value_start: u64,
+    value_end: u64,
+    kind: ValueKind,
+    decoded: Option<str>,
+    comma: Option<u64>,
+    obj_open: u64,
+    obj_close: u64,
+    obj_members: Vec<MemberSpan>,
+}
+
+priv struct ObjectSpan {
+    open: u64,
+    close: u64,
+    members: Vec<MemberSpan>,
+}
+
+priv struct ValueResult {
+    start: u64,
+    end: u64,
+    kind: ValueKind,
+    decoded: Option<str>,
+    obj_open: u64,
+    obj_close: u64,
+    obj_members: Vec<MemberSpan>,
+}
+
+priv struct RootScan {
+    root: ObjectSpan,
+    saw_trailing_comma: bool,
+}
+
+priv struct Scanner {
+    text: str,
+    len: u64,
+    pos: u64,
+    saw_trailing_comma: bool,
+    depth: u64,
+}
+
+priv fn Scanner.new(text: str) -> Scanner {
+    let n = text.len()
+    let start: u64 = if n >= 3 && text.byte(0) == 0xefu8 && text.byte(1) == 0xbbu8 && text.byte(2) == 0xbfu8 {
+        3
+    } else {
+        0
+    }
+    Scanner {
+        text: text.clone(),
+        len: n,
+        pos: start,
+        saw_trailing_comma: false,
+        depth: 0,
+    }
+}
+
+priv fn Scanner.peek(s: Scanner) -> Option<u8> {
+    if s.pos < s.len {
+        .Some(s.text.byte(s.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn Scanner.starts_with(s: Scanner, pat: str) -> bool {
+    let plen = pat.len()
+    if s.pos + plen > s.len {
+        return false
+    }
+    for i in 0..plen {
+        if s.text.byte(s.pos + i) != pat.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn line_column_at(text: str, offset: u64) -> (u64, u64) {
+    let limit = if offset < text.len() { offset } else { text.len() }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..limit {
+        if text.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+priv fn syntax_at(text: str, offset: u64, msg: str) -> Error {
+    let (line, col) = line_column_at(text, offset)
+    Error.InvalidJsonc { detail: "$msg (line $line, column $col)" }
+}
+
+priv fn Scanner.syntax(s: Scanner, offset: u64, msg: str) -> Error {
+    syntax_at(s.text, offset, msg)
+}
+
+priv fn Scanner.enter_container(mut s: Scanner) fails { Error } {
+    s.depth += 1
+    if s.depth > MAX_JSON_DEPTH {
+        s.depth -= 1
+        fail s.syntax(s.pos, "JSON nesting exceeds the maximum depth")
+    }
+}
+
+priv fn Scanner.exit_container(mut s: Scanner) {
+    s.depth -= 1
+}
+
+priv fn Scanner.skip_trivia(mut s: Scanner) fails { Error } {
+    loop () {
+        while s.pos < s.len {
+            let b = s.text.byte(s.pos)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                s.pos += 1
+            } else {
+                break
+            }
+        }
+        if s.starts_with("//") {
+            s.pos += 2
+            while s.pos < s.len {
+                let b = s.text.byte(s.pos)
+                s.pos += 1
+                if b == '\n' {
+                    break
+                }
+            }
+            continue()
+        } else if s.starts_with("/*") {
+            let start = s.pos
+            s.pos += 2
+            loop () {
+                if s.starts_with("*/") {
+                    s.pos += 2
+                    break
+                }
+                if s.pos >= s.len {
+                    fail s.syntax(start, "unterminated block comment")
+                }
+                s.pos += 1
+                continue()
+            }
+            continue()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn Scanner.parse_string(mut s: Scanner) -> str fails { Error } {
+    let start = s.pos
+    s.pos += 1
+    while s.pos < s.len {
+        let b = s.text.byte(s.pos)
+        if b == '"' {
+            s.pos += 1
+            let raw = s.text[start..s.pos]
+            let decoded = std.json.decode<str>(raw) catch {
+                std.json.Bad { .. } => fail s.syntax(start, "invalid string literal"),
+            }
+            return decoded
+        } else if b == '\\' {
+            s.pos += 1
+            if s.pos >= s.len {
+                fail s.syntax(start, "unterminated string")
+            }
+            s.pos += 1
+        } else if b == '\n' || b == '\r' {
+            fail s.syntax(s.pos, "a string contains an unescaped newline")
+        } else if b < 0x20u8 {
+            fail s.syntax(s.pos, "a string contains an unescaped control character")
+        } else {
+            s.pos += 1
+        }
+    }
+    fail s.syntax(start, "unterminated string")
+}
+
+priv fn Scanner.skip_literal(mut s: Scanner, lit: str) -> ValueResult fails { Error } {
+    let start = s.pos
+    if s.starts_with(lit) {
+        s.pos += lit.len()
+        return ValueResult {
+            start: start,
+            end: s.pos,
+            kind: .Other,
+            decoded: .None,
+            obj_open: 0,
+            obj_close: 0,
+            obj_members: Vec.new<MemberSpan>(),
+        }
+    }
+    fail s.syntax(s.pos, "expected '$lit'")
+}
+
+priv fn Scanner.skip_number(mut s: Scanner) -> ValueResult fails { Error } {
+    let start = s.pos
+    if s.peek() == .Some('-') {
+        s.pos += 1
+    }
+    let first = s.peek()
+    if first == .Some('0') {
+        s.pos += 1
+    } else if first is .Some(d) && is_ascii_digit(d) {
+        s.pos += 1
+        while s.pos < s.len && is_ascii_digit(s.text.byte(s.pos)) {
+            s.pos += 1
+        }
+    } else {
+        fail s.syntax(s.pos, "expected a digit in a number")
+    }
+    if s.peek() == .Some('.') {
+        s.pos += 1
+        let digits = s.pos
+        while s.pos < s.len && is_ascii_digit(s.text.byte(s.pos)) {
+            s.pos += 1
+        }
+        if s.pos == digits {
+            fail s.syntax(start, "a number has a decimal point with no digits")
+        }
+    }
+    if s.peek() == .Some('e') || s.peek() == .Some('E') {
+        s.pos += 1
+        if s.peek() == .Some('+') || s.peek() == .Some('-') {
+            s.pos += 1
+        }
+        let digits = s.pos
+        while s.pos < s.len && is_ascii_digit(s.text.byte(s.pos)) {
+            s.pos += 1
+        }
+        if s.pos == digits {
+            fail s.syntax(start, "a number has an exponent with no digits")
+        }
+    }
+    ValueResult {
+        start: start,
+        end: s.pos,
+        kind: .Other,
+        decoded: .None,
+        obj_open: 0,
+        obj_close: 0,
+        obj_members: Vec.new<MemberSpan>(),
+    }
+}
+
+priv fn Scanner.skip_value(mut s: Scanner) fails { Error } {
+    s.skip_trivia()?
+    let p = s.peek()
+    if p == .Some('{') {
+        s.skip_container(false)?
+    } else if p == .Some('[') {
+        s.skip_container(true)?
+    } else if p == .Some('"') {
+        let _ = s.parse_string()?
+    } else if p == .Some('t') {
+        let _ = s.skip_literal("true")?
+    } else if p == .Some('f') {
+        let _ = s.skip_literal("false")?
+    } else if p == .Some('n') {
+        let _ = s.skip_literal("null")?
+    } else if p is .Some(b) && (b == '-' || is_ascii_digit(b)) {
+        let _ = s.skip_number()?
+    } else {
+        fail s.syntax(s.pos, "expected a JSON value")
+    }
+}
+
+priv fn Scanner.skip_container(mut s: Scanner, is_array: bool) fails { Error } {
+    let want_open: u8 = if is_array { '[' } else { '{' }
+    let want_close: u8 = if is_array { ']' } else { '}' }
+    if s.peek() != .Some(want_open) {
+        fail s.syntax(s.pos, "expected a container")
+    }
+    s.enter_container()?
+    s.pos += 1
+    s.skip_trivia()?
+    if s.peek() == .Some(want_close) {
+        s.pos += 1
+        s.exit_container()
+        return
+    }
+    loop () {
+        if !is_array {
+            s.skip_trivia()?
+            if s.peek() != .Some('"') {
+                fail s.syntax(s.pos, "expected a quoted object key")
+            }
+            let _ = s.parse_string()?
+            s.skip_trivia()?
+            if s.peek() != .Some(':') {
+                fail s.syntax(s.pos, "expected ':' after an object key")
+            }
+            s.pos += 1
+        }
+        s.skip_value()?
+        s.skip_trivia()?
+        let next = s.peek()
+        if next == .Some(',') {
+            s.pos += 1
+            s.skip_trivia()?
+            if s.peek() == .Some(want_close) {
+                s.saw_trailing_comma = true
+                s.pos += 1
+                break
+            }
+            continue()
+        } else if next == .Some(want_close) {
+            s.pos += 1
+            break
+        } else {
+            fail s.syntax(s.pos, "expected ',' or a closer")
+        }
+    }
+    s.exit_container()
+}
+
+priv fn Scanner.parse_value(mut s: Scanner) -> ValueResult fails { Error } {
+    s.skip_trivia()?
+    let p = s.peek()
+    if p == .Some('{') {
+        let obj = s.parse_object()?
+        return ValueResult {
+            start: obj.open,
+            end: obj.close + 1,
+            kind: .Object,
+            decoded: .None,
+            obj_open: obj.open,
+            obj_close: obj.close,
+            obj_members: move obj.members,
+        }
+    } else if p == .Some('[') {
+        let start = s.pos
+        s.skip_container(true)?
+        return ValueResult {
+            start: start,
+            end: s.pos,
+            kind: .Other,
+            decoded: .None,
+            obj_open: 0,
+            obj_close: 0,
+            obj_members: Vec.new<MemberSpan>(),
+        }
+    } else if p == .Some('"') {
+        let start = s.pos
+        let decoded = s.parse_string()?
+        return ValueResult {
+            start: start,
+            end: s.pos,
+            kind: .String,
+            decoded: .Some(decoded),
+            obj_open: 0,
+            obj_close: 0,
+            obj_members: Vec.new<MemberSpan>(),
+        }
+    } else if p == .Some('t') {
+        return s.skip_literal("true")?
+    } else if p == .Some('f') {
+        return s.skip_literal("false")?
+    } else if p == .Some('n') {
+        return s.skip_literal("null")?
+    } else if p is .Some(b) && (b == '-' || is_ascii_digit(b)) {
+        return s.skip_number()?
+    } else {
+        fail s.syntax(s.pos, "expected a JSON value")
+    }
+}
+
+priv fn Scanner.parse_object(mut s: Scanner) -> ObjectSpan fails { Error } {
+    s.enter_container()?
+    let open = s.pos
+    s.pos += 1
+    let members = Vec.new<MemberSpan>()
+    s.skip_trivia()?
+    if s.peek() == .Some('}') {
+        s.pos += 1
+        s.exit_container()
+        return ObjectSpan {
+            open: open,
+            close: s.pos - 1,
+            members: move members,
+        }
+    }
+    loop () {
+        s.skip_trivia()?
+        if s.peek() != .Some('"') {
+            fail s.syntax(s.pos, "expected a quoted object key")
+        }
+        let key_quote = s.pos
+        let key = s.parse_string()?
+        for i in 0..members.len() {
+            if members.get_view(i) is .Some(existing) && existing.key == key {
+                let (line, col) = line_column_at(s.text, key_quote)
+                fail Error.InvalidManifest { detail: "duplicate key '$key' (line $line, column $col)" }
+            }
+        }
+        s.skip_trivia()?
+        if s.peek() != .Some(':') {
+            fail s.syntax(s.pos, "expected ':' after an object key")
+        }
+        s.pos += 1
+        let val = s.parse_value()?
+        s.skip_trivia()?
+        let next = s.peek()
+        if next == .Some(',') {
+            let at = s.pos
+            s.pos += 1
+            s.skip_trivia()?
+            if s.peek() == .Some('}') {
+                s.saw_trailing_comma = true
+                s.pos += 1
+                members.push(MemberSpan {
+                    key: move key,
+                    key_quote: key_quote,
+                    value_start: val.start,
+                    value_end: val.end,
+                    kind: val.kind,
+                    decoded: move val.decoded,
+                    comma: .Some(at),
+                    obj_open: val.obj_open,
+                    obj_close: val.obj_close,
+                    obj_members: move val.obj_members,
+                })
+                break
+            }
+            members.push(MemberSpan {
+                key: move key,
+                key_quote: key_quote,
+                value_start: val.start,
+                value_end: val.end,
+                kind: val.kind,
+                decoded: move val.decoded,
+                comma: .Some(at),
+                obj_open: val.obj_open,
+                obj_close: val.obj_close,
+                obj_members: move val.obj_members,
+            })
+            continue()
+        } else if next == .Some('}') {
+            s.pos += 1
+            members.push(MemberSpan {
+                key: move key,
+                key_quote: key_quote,
+                value_start: val.start,
+                value_end: val.end,
+                kind: val.kind,
+                decoded: move val.decoded,
+                comma: .None,
+                obj_open: val.obj_open,
+                obj_close: val.obj_close,
+                obj_members: move val.obj_members,
+            })
+            break
+        } else {
+            fail s.syntax(s.pos, "expected ',' or '}' in an object")
+        }
+    }
+    s.exit_container()
+    ObjectSpan {
+        open: open,
+        close: s.pos - 1,
+        members: move members,
+    }
+}
+
+priv fn parse_root_object(source: str) -> RootScan fails { Error } {
+    let s = Scanner.new(source)
+    s.skip_trivia()?
+    if s.pos >= s.len {
+        fail s.syntax(s.pos, "the document contains no JSON value")
+    }
+    let root_val = s.parse_value()?
+    s.skip_trivia()?
+    if s.pos != s.len {
+        fail s.syntax(s.pos, "unexpected content after the top-level value")
+    }
+    if root_val.kind != .Object {
+        fail s.syntax(0, "the top-level value must be an object")
+    }
+    RootScan {
+        root: ObjectSpan {
+            open: root_val.obj_open,
+            close: root_val.obj_close,
+            members: move root_val.obj_members,
+        },
+        saw_trailing_comma: s.saw_trailing_comma,
+    }
+}
+
+priv fn encode_json_string(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn splice(text: str, start: u64, end: u64, replacement: str) -> str fails { Error } {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n - (end - start) + replacement.len())
+    out.push_str_range(text, 0, start)
+    out.push_str(replacement)
+    out.push_str_range(text, end, n - end)
+    out.into_str() catch {
+        std.Malformed { .. } => fail Error.InvalidJsonc { detail: "invalid UTF-8 after edit splice" },
+    }
+}
+
+priv fn detect_newline(text: str) -> str {
+    let n = text.len()
+    let has_crlf = false
+    let has_bare_lf = false
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\r' && i + 1 < n && text.byte(i + 1) == '\n' {
+            has_crlf = true
+            i += 2
+        } else if text.byte(i) == '\n' {
+            has_bare_lf = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if has_crlf && !has_bare_lf { "\r\n" } else { "\n" }
+}
+
+priv fn line_start(text: str, index: u64) -> u64 {
+    let i = index
+    while i > 0 {
+        if text.byte(i - 1) == '\n' {
+            return i
+        }
+        i -= 1
+    }
+    0
+}
+
+priv fn is_all_blanks(text: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_all_ws(text: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn indent_of_index(text: str, index: u64) -> str {
+    let start = line_start(text, index)
+    let end = start
+    while end < index {
+        let b = text.byte(end)
+        if b == ' ' || b == '\t' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    text[start..end].clone()
+}
+
+priv fn member_indent(text: str, open: u64, members: Vec<MemberSpan>) -> str {
+    if members.get_view(0) is .Some(first) {
+        let start = line_start(text, first.key_quote)
+        if start < first.key_quote && is_all_blanks(text, start, first.key_quote) {
+            return text[start..first.key_quote].clone()
+        }
+    }
+    let parent = indent_of_index(text, open)
+    "$parent  "
+}
+
+priv fn trivia_before_closer(text: str, close: u64) -> u64 {
+    let idx = close
+    while idx > 0 {
+        let prev = text.byte(idx - 1)
+        if prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    idx
+}
+
+priv fn insert_member(
+    text: str,
+    open: u64,
+    close: u64,
+    members: Vec<MemberSpan>,
+    quoted_key: str,
+    encoded_value: str,
+    newline: str,
+    trailing_commas: bool,
+) -> str fails { Error } {
+    let indent = member_indent(text, open, members)
+    let trailing = if trailing_commas { "," } else { "" }
+    let member_str = "$quoted_key: $encoded_value$trailing"
+
+    if members.is_empty() {
+        let parent_indent = indent_of_index(text, open)
+        if !is_all_ws(text, open + 1, close) {
+            fail syntax_at(text, open, "the object interior is not empty")
+        }
+        let body = "$newline$indent$member_str$newline$parent_indent"
+        return splice(text, open + 1, close, body)?
+    }
+
+    let last_idx = members.len() - 1
+    let last_has_comma = false
+    let last_value_end: u64 = 0
+    if members.get_view(last_idx) is .Some(last) {
+        last_has_comma = last.comma is .Some(_)
+        last_value_end = last.value_end
+    }
+    let out = if !last_has_comma {
+        splice(text, last_value_end, last_value_end, ",")?
+    } else {
+        text.clone()
+    }
+    let adj_close = if !last_has_comma { close + 1 } else { close }
+    let insert_at = trivia_before_closer(out, adj_close)
+    let insertion = "$newline$indent$member_str"
+    splice(out, insert_at, insert_at, insertion)?
+}
+
+priv fn find_member_index(members: Vec<MemberSpan>, key: str) -> Option<u64> {
+    for i in 0..members.len() {
+        if members.get_view(i) is .Some(m) && m.key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Surgically sets or inserts `imports[key] = target` in a JSONC manifest document.
+///
+/// Preserves comments, formatting, key order, UTF-8 BOM, newline style, and trailing-comma style.
+/// Returns `source` byte-for-byte unchanged when `imports[key]` already decodes to `target`.
+pub fn edit_set_import(source: str, key: str, target: str) -> str fails { Error } {
+    if key.is_empty() {
+        fail Error.InvalidManifest { detail: "import key cannot be empty" }
+    }
+    validate_import_target(key, target)?
+    if source.len() > MAX_MANIFEST_BYTES {
+        fail Error.InvalidManifest { detail: "manifest exceeds MAX_MANIFEST_BYTES ($MAX_MANIFEST_BYTES)" }
+    }
+
+    let scan = parse_root_object(source)?
+    let newline = detect_newline(source)
+    let encoded = encode_json_string(target)
+
+    let edited = match find_member_index(scan.root.members, "imports") {
+        .Some(imp_idx) => {
+            let .Some(imp) = scan.root.members.get_view(imp_idx) else {
+                fail Error.InvalidManifest { detail: "'imports' entry could not be accessed" }
+            }
+            if imp.kind != .Object {
+                fail Error.InvalidManifest { detail: "'imports' entry is not an object; refusing to edit it" }
+            }
+            match find_member_index(imp.obj_members, key) {
+                .Some(entry_idx) => {
+                    let .Some(entry) = imp.obj_members.get_view(entry_idx) else {
+                        fail Error.InvalidManifest { detail: "'imports' entry '$key' could not be accessed" }
+                    }
+                    if entry.kind != .String {
+                        fail Error.InvalidManifest { detail: "'imports' entry '$key' is not a string; refusing to edit it" }
+                    }
+                    if entry.decoded is .Some(d) && d == target {
+                        return source.clone()
+                    }
+                    splice(source, entry.value_start, entry.value_end, encoded)?
+                }
+                .None => {
+                    let quoted_key = encode_json_string(key)
+                    insert_member(
+                        source,
+                        imp.obj_open,
+                        imp.obj_close,
+                        imp.obj_members,
+                        quoted_key,
+                        encoded,
+                        newline,
+                        scan.saw_trailing_comma,
+                    )?
+                }
+            }
+        }
+        .None => {
+            let inner_indent = member_indent(source, scan.root.open, scan.root.members)
+            let inner = "$inner_indent  "
+            let comma = if scan.saw_trailing_comma { "," } else { "" }
+            let quoted_key = encode_json_string(key)
+            let quoted_imports = encode_json_string("imports")
+            let value = "{$newline$inner$quoted_key: $encoded$comma$newline$inner_indent}"
+            insert_member(
+                source,
+                scan.root.open,
+                scan.root.close,
+                scan.root.members,
+                quoted_imports,
+                value,
+                newline,
+                scan.saw_trailing_comma,
+            )?
+        }
+    }
+
+    if edited.len() > MAX_MANIFEST_BYTES {
+        fail Error.InvalidManifest { detail: "manifest exceeds MAX_MANIFEST_BYTES ($MAX_MANIFEST_BYTES)" }
+    }
+    edited
+}
+
+/// Surgically removes `imports[key]` from a JSONC manifest document.
+///
+/// Preserves comments, formatting, and sibling keys. Fails with `Error.InvalidManifest`
+/// when `"imports"` or `key` is absent.
+pub fn edit_remove_import(source: str, key: str) -> str fails { Error } {
+    if source.len() > MAX_MANIFEST_BYTES {
+        fail Error.InvalidManifest { detail: "manifest exceeds MAX_MANIFEST_BYTES ($MAX_MANIFEST_BYTES)" }
+    }
+
+    let scan = parse_root_object(source)?
+    let .Some(imp_idx) = find_member_index(scan.root.members, "imports") else {
+        fail Error.InvalidManifest { detail: "'imports' entry is not present; refusing to remove it" }
+    }
+    let .Some(imp) = scan.root.members.get_view(imp_idx) else {
+        fail Error.InvalidManifest { detail: "'imports' entry is not present; refusing to remove it" }
+    }
+    if imp.kind != .Object {
+        fail Error.InvalidManifest { detail: "'imports' entry is not an object; refusing to edit it" }
+    }
+    let .Some(entry_idx) = find_member_index(imp.obj_members, key) else {
+        fail Error.InvalidManifest { detail: "'imports' entry '$key' is not present; refusing to remove it" }
+    }
+    let .Some(member) = imp.obj_members.get_view(entry_idx) else {
+        fail Error.InvalidManifest { detail: "'imports' entry '$key' is not present; refusing to remove it" }
+    }
+
+    let ls = line_start(source, member.key_quote)
+    let own_line = is_all_blanks(source, ls, member.key_quote)
+    let ranges = Vec.new<ByteSpan>()
+
+    if member.comma is .None && entry_idx > 0 {
+        if imp.obj_members.get_view(entry_idx - 1) is .Some(prev) {
+            if prev.comma is .Some(prev_comma) {
+                ranges.push(ByteSpan { start: prev_comma, end: prev_comma + 1 })
+            }
+        }
+    }
+
+    let start = if own_line { ls } else { member.key_quote }
+    ranges.push(ByteSpan { start: start, end: member.value_end })
+
+    let after = match member.comma {
+        .Some(c) => {
+            ranges.push(ByteSpan { start: c, end: c + 1 })
+            c + 1
+        }
+        .None => member.value_end,
+    }
+
+    let n = source.len()
+    if own_line {
+        let probe = after
+        while probe < n && (source.byte(probe) == ' ' || source.byte(probe) == '\t') {
+            probe += 1
+        }
+        if probe + 1 < n && source.byte(probe) == '\r' && source.byte(probe + 1) == '\n' {
+            ranges.push(ByteSpan { start: after, end: probe + 2 })
+        } else if probe < n && source.byte(probe) == '\n' {
+            ranges.push(ByteSpan { start: after, end: probe + 1 })
+        }
+    } else if member.comma is .Some(_) {
+        let probe = after
+        while probe < n && (source.byte(probe) == ' ' || source.byte(probe) == '\t') {
+            probe += 1
+        }
+        if probe > after {
+            ranges.push(ByteSpan { start: after, end: probe })
+        }
+    }
+
+    // Sort ranges in descending order of `start` so earlier splices do not shift later offsets.
+    let rlen = ranges.len()
+    for i in 0..rlen {
+        for j in (i + 1)..rlen {
+            let si = ranges.get_view(i)
+            let sj = ranges.get_view(j)
+            if si is .Some(a) && sj is .Some(b) && b.start > a.start {
+                ranges.swap(i, j)
+            }
+        }
+    }
+
+    let edited = source.clone()
+    for i in 0..rlen {
+        if ranges.get_view(i) is .Some(r) {
+            edited = splice(edited, r.start, r.end, "")?
+        }
+    }
+    edited
+}
