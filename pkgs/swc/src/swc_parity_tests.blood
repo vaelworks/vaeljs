@@ -1,0 +1,114 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-module-policy/src/{typescript.rs,esm_static.rs,cjs_exports.rs}`.
+namespace vaeljs.swc
+
+test "strips .vts erasable TypeScript and reports .vts diagnostics with specifier" {
+    let ok_src = "export type Id = string;\nexport const make = (x: Id): Id => x;\n"
+    let stripped = strip_typescript("file:///work/app.vts", ok_src)?
+    assert(stripped.lines().len() == ok_src.lines().len())
+    assert(!stripped.contains("export type"))
+    assert(stripped.contains("export const make"))
+
+    let bad_err = try {
+        let _ = strip_typescript("file:///work/bad.vts", "enum Mode { Fast }\n")?
+        ""
+    } catch {
+        StripError { message } => message,
+    }
+    assert(bad_err.contains("Unsupported syntax"))
+    assert(bad_err.contains("file:///work/bad.vts"))
+}
+
+test "strips inline import type specifiers and export type re-exports" {
+    let src = """
+import { type Alpha, beta, type Gamma as G, delta } from "./mod.ts";
+export type { Alpha, G } from "./mod.ts";
+export type Alias<T> = { inner: T };
+export const sum = (a: number, b?: number): number => a + (b ?? 0);
+"""
+    let stripped = strip_typescript("file:///work/inline.ts", src)?
+    assert(!stripped.contains("type Alpha"))
+    assert(!stripped.contains("type Gamma"))
+    assert(!stripped.contains("export type"))
+    assert(stripped.contains("beta"))
+    assert(stripped.contains("delta"))
+    assert(stripped.contains("export const sum"))
+}
+
+test "lexer handles regex after return, keywords, ternary, and division after identifiers" {
+    let src = """
+function f(flag) {
+  if (flag) return /foo\\/bar/gi;
+  const a = flag ? /yes/i : /no/m;
+  const b = 100 / 5 / 2;
+  return a.test("yes") ? b : 0;
+}
+"""
+    let toks = lex(src)?
+    let regex_count: u64 = 0
+    let slash_count: u64 = 0
+    for t in toks {
+        if t.kind == .Regex { regex_count += 1 }
+        if t.kind == .Slash { slash_count += 1 }
+    }
+    assert(regex_count == 3)
+    assert(slash_count == 2)
+}
+
+test "scan_esm_static preserves import attributes and distinguishes import vs export-from" {
+    let src = """
+import data from "./data.json" with { type: "json" };
+import note from "./note.txt" with { type: "text" };
+import bin from "./raw.bin" with { type: "bytes" };
+export * from "./reexport.ts";
+export { x as y } from "./named.ts";
+import "./polyfill.js";
+"""
+    let edges = scan_esm_static(src)?
+    assert(edges.len() == 6)
+    assert(edges[0].specifier == "./data.json" && edges[0].attr_type == .Some("json") && edges[0].kind == .Import)
+    assert(edges[1].specifier == "./note.txt" && edges[1].attr_type == .Some("text"))
+    assert(edges[2].specifier == "./raw.bin" && edges[2].attr_type == .Some("bytes"))
+    assert(edges[3].specifier == "./reexport.ts" && edges[3].kind == .ExportFrom)
+    assert(edges[4].specifier == "./named.ts" && edges[4].kind == .ExportFrom)
+    assert(edges[5].specifier == "./polyfill.js" && edges[5].kind == .Import)
+}
+
+test "looks_like_esm_syntax ignores comments, strings, and dynamic import()" {
+    assert(looks_like_esm_syntax("import foo from 'bar';"))
+    assert(looks_like_esm_syntax("export default 42;"))
+    assert(looks_like_esm_syntax("export * from './a.js';"))
+    assert(looks_like_esm_syntax("export { a };"))
+    assert(!looks_like_esm_syntax("/* export const x = 1; */\nmodule.exports = 1;"))
+    assert(!looks_like_esm_syntax("const s = \"import x from 'y'\";\nexports.s = s;"))
+    assert(!looks_like_esm_syntax("async function load() { return await import('./x.js'); }"))
+    assert(!looks_like_esm_syntax("const meta = { import: 1, export: 2 };"))
+}
+
+test "cjs_exports filters unsafe names, escapes facade URLs, and handles Object.assign/defineProperty" {
+    let cjs = """
+    // exports.commented = 1;
+    const str = "exports.inString = 2;";
+    exports.validOne = 1;
+    exports["validTwo"] = 2;
+    exports.eval = 3;
+    exports.arguments = 4;
+    exports.default = 5;
+    Object.defineProperty(exports, "definedProp", { value: 6 });
+    Object.assign(exports, { assignedA: 7, assignedB: 8 });
+    """
+    let scan = scan_cjs_exports(cjs)
+    assert(scan.exports.contains("validOne"))
+    assert(scan.exports.contains("validTwo"))
+    assert(scan.exports.contains("definedProp"))
+    assert(!scan.exports.contains("commented"))
+    assert(!scan.exports.contains("inString"))
+
+    let facade = render_cjs_facade("file:///path/with \"quotes\"\\and\\slash.cjs", ["validOne", "default", "class", "return", "validTwo"])
+    assert(facade.contains("export default __mod;"))
+    assert(facade.contains("export const validOne = __mod.validOne;"))
+    assert(facade.contains("export const validTwo = __mod.validTwo;"))
+    assert(!facade.contains("export const default"))
+    assert(!facade.contains("export const class"))
+    assert(!facade.contains("export const return"))
+    assert(facade.contains("\\\"quotes\\\""))
+}

@@ -16,6 +16,16 @@ priv fn is_valid_js_export_ident(name: str) -> bool {
     if name.is_empty() || name == "default" || name == "__esModule" {
         return false
     }
+    match name {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
+        | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false"
+        | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof"
+        | "new" | "null" | "return" | "super" | "switch" | "this" | "throw"
+        | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield"
+        | "let" | "static" | "implements" | "interface" | "package" | "private"
+        | "protected" | "public" | "await" | "eval" | "arguments" => return false,
+        _ => {}
+    }
     let first = name.byte(0)
     if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first == '$') {
         return false

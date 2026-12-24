@@ -1,0 +1,207 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-module-policy/src/{lib.rs,import_attr.rs,host.rs,permissions/*}`.
+namespace vaeljs.module_policy
+
+test "module_format handles all declaration, jsx, cts, and unknown extensions" {
+    let decls: Vec<str> = ["a.d.ts", "a.d.mts", "a.d.cts", "a.d.vts", "A.D.TS", "dir/types.d.mts"]
+    for p in decls {
+        let err = try { let _ = module_format(p)?; "" } catch { FormatError { reason } => reason }
+        assert(err.contains("declaration files"))
+    }
+    let jsxs: Vec<str> = ["a.jsx", "a.tsx", "A.JSX", "A.TSX"]
+    for p in jsxs {
+        let err = try { let _ = module_format(p)?; "" } catch { FormatError { reason } => reason }
+        assert(err.contains("JSX and TSX"))
+    }
+    let cts = try { let _ = module_format("mod.cts")?; "" } catch { FormatError { reason } => reason }
+    assert(cts.contains(".cts"))
+
+    let unknowns: Vec<str> = ["a.wasm", "a.txt", "a.css", "a.toml", "a.yaml"]
+    for p in unknowns {
+        let ok = try { let _ = module_format(p)?; true } catch { FormatError { .. } => false }
+        assert(!ok)
+    }
+}
+
+test "package_module_format and npm_load_kind matrix across PackageType variants" {
+    assert(package_module_format("a.mjs", .CommonJs)? == .JavaScript)
+    assert(package_module_format("a.mjs", .Unspecified)? == .JavaScript)
+    assert(package_module_format("a.mts", .CommonJs)? == .TypeScript)
+    assert(package_module_format("a.vts", .CommonJs)? == .TypeScript)
+    assert(package_module_format("a.vjs", .CommonJs)? == .JavaScript)
+
+    for pt in [PackageType.CommonJs, PackageType.Unspecified] {
+        let ok_js = try { let _ = package_module_format("a.js", pt)?; true } catch { FormatError { .. } => false }
+        assert(!ok_js)
+        let ok_ts = try { let _ = package_module_format("a.ts", pt)?; true } catch { FormatError { .. } => false }
+        assert(!ok_ts)
+    }
+
+    assert(npm_load_kind("a.js", .CommonJs)? == .CommonJs)
+    assert(npm_load_kind("a.cjs", .CommonJs)? == .CommonJs)
+    assert(npm_load_kind("a.cjs", .Module)? == .CommonJs)
+    assert(npm_load_kind("a.mjs", .CommonJs)? == NpmLoadKind.Esm { format: .JavaScript })
+    assert(npm_load_kind("a.ts", .Module)? == NpmLoadKind.Esm { format: .TypeScript })
+    assert(npm_load_kind("a.json", .Module)? == .Json)
+
+    let dts_ok = try { let _ = npm_load_kind("a.d.ts", .Module)?; true } catch { FormatError { .. } => false }
+    assert(!dts_ok)
+    let jsx_ok = try { let _ = npm_load_kind("a.jsx", .Module)?; true } catch { FormatError { .. } => false }
+    assert(!jsx_ok)
+}
+
+test "is_builtin_blocked handles trailing slashes, uppercase, and exact prefix boundaries" {
+    assert(is_builtin_blocked("node:fs", ["node:fs/"]))
+    assert(is_builtin_blocked("node:fs/promises", ["node:fs///"]))
+    assert(!is_builtin_blocked("node:fs_extra", ["node:fs"]))
+    assert(is_builtin_blocked("node:util", ["NODE:SYS"]))
+    assert(is_builtin_blocked("node:sys", ["UTIL"]))
+    assert(is_builtin_blocked("vael:http/server", ["VAEL:HTTP/"]))
+    assert(!is_builtin_blocked("vael:http2", ["vael:http"]))
+    assert(!is_builtin_blocked("node:path", []))
+}
+
+test "import_attr JSON accepts __proto__ and rejects trailing commas, comments, and bad escapes" {
+    validate_json("{\"__proto__\":{\"admin\":true},\"ok\":[1,2,3],\"n\":-0.5e+2}")?
+    validate_json("{\"unicode\":\"\\u0041\\n\\t\\\"\\\\\"}")?
+    validate_json("true")?
+    validate_json("false")?
+    validate_json("null")?
+    validate_json("0")?
+
+    let bad_json: Vec<str> = [
+        "",
+        "   ",
+        "{\"a\":1,}",
+        "[1,2,]",
+        "// comment\n{}",
+        "{a:1}",
+        "01",
+        "+1",
+        "1.",
+        "\"unterminated",
+        "\"bad\\xescape\"",
+        "{} extra",
+        "{\"a\":undefined}",
+    ]
+    for src in bad_json {
+        let ok = try { validate_json(src)?; true } catch { ImportAttrError { .. } => false }
+        assert(!ok)
+    }
+}
+
+test "import_attr JSON enforces depth-256 cap, size cap, and BOM stripping" {
+    let deep = std.bytes.Bytes.with_capacity(600)
+    for _ in 0..260 { deep.push_byte('[') }
+    for _ in 0..260 { deep.push_byte(']') }
+    let deep_str = deep.to_str() ?? ""
+    let deep_ok = try { validate_json(deep_str)?; true } catch { ImportAttrError { .. } => false }
+    assert(!deep_ok)
+
+    let bom_json = std.bytes.Bytes.new()
+    bom_json.push_byte(0xEFu8)
+    bom_json.push_byte(0xBBu8)
+    bom_json.push_byte(0xBFu8)
+    bom_json.push_str("{\"bom\":true}")
+    let text = require_utf8(bom_json.view_of())?
+    let stripped = strip_utf8_bom(text)
+    assert(stripped == "{\"bom\":true}")
+    validate_json(stripped)?
+
+    enforce_size(1024)?
+    let over = try { enforce_size(16 * 1024 * 1024 + 1)?; true } catch { ImportAttrError { .. } => false }
+    assert(!over)
+}
+
+test "import_attr content_type policy covers JSON, structured +json, HTML/JS rejections, and asset extensions" {
+    assert(content_type_is_json("application/json"))
+    assert(content_type_is_json("application/json; charset=utf-8"))
+    assert(content_type_is_json("application/problem+json"))
+    assert(content_type_is_json("APPLICATION/LD+JSON; charset=UTF-8"))
+    assert(!content_type_is_json("text/html"))
+    assert(content_type_is_html("text/html; charset=utf-8"))
+    assert(content_type_is_javascript("text/javascript"))
+    assert(content_type_is_javascript("application/javascript"))
+
+    allow_json_body("data.json", .Some("application/json"))?
+    allow_json_body("data.json", .None)?
+    let bad_ct = try { allow_json_body("data.json", .Some("text/html"))?; true } catch { ImportAttrError { .. } => false }
+    assert(!bad_ct)
+
+    assert(is_json_path("config.json"))
+    assert(!is_json_path("app.ts"))
+    assert(is_import_attribute_asset("note.txt"))
+    assert(!is_import_attribute_asset("app.ts"))
+    assert(!is_import_attribute_asset("view.tsx"))
+}
+
+test "import_attr parse_type_value rejects unknown types and rejects builtin attributes" {
+    assert(parse_type_value("json")? == .Json)
+    assert(parse_type_value("text")? == .Text)
+    assert(parse_type_value("bytes")? == .Bytes)
+    for bad in ["", "css", "wasm", "JSON", "javascript"] {
+        let ok = try { let _ = parse_type_value(bad)?; true } catch { ImportAttrError { .. } => false }
+        assert(!ok)
+    }
+    let builtin_ok = try { reject_builtin_attribute("vael:fs", .Json)?; true } catch { ImportAttrError { .. } => false }
+    assert(!builtin_ok)
+}
+
+test "host specifier and op-name validation rejects reserved schemes, traversal, and invalid identifiers" {
+    validate_host_specifier("app:auth")?
+    validate_host_specifier("my-org:billing/v2")?
+    for bad_spec in [
+        "",
+        "no_colon",
+        ":empty_scheme",
+        "data:reserved",
+        "jsr:reserved",
+        "node:reserved",
+        "http:reserved",
+        "https:reserved",
+        "file:reserved",
+        "npm:reserved",
+        "app:../escape",
+        "app:bad space",
+        "app:bad\\slash",
+    ] {
+        let ok = try { validate_host_specifier(bad_spec)?; true } catch { e => { let _ = e; false } }
+        assert(!ok)
+    }
+
+    validate_host_op_name("app:auth", "getUser")?
+    validate_host_op_name("app:auth", "_private_op1")?
+    for bad_op in ["", "1starts_with_digit", "has-dash", "has space", "a.b", "class", "return", "default"] {
+        let ok = try { validate_host_op_name("app:auth", bad_op)?; true } catch { e => { let _ = e; false } }
+        assert(!ok)
+    }
+}
+
+test "PermissionPolicy layered deny-overrides-allow, sealing, revocation, and CLI flag parsing" {
+    let policy = PermissionPolicy.new()
+    let base = PermissionLayer.new("cli")
+    base.add_rule(PolicyRule { domain: .Fs, verb: .FsRead, effect: .Allow, selector: .Some("/app"), universal: false })?
+    base.add_rule(PolicyRule { domain: .Fs, verb: .FsRead, effect: .Deny, selector: .Some("/app/secrets"), universal: false })?
+    policy.push_layer(move base)?
+
+    assert(policy.is_allowed(.FsRead, "/app/main.ts"))
+    assert(!policy.is_allowed(.FsRead, "/app2/main.ts"))
+    assert(!policy.is_allowed(.FsRead, "/app/secrets/key.pem"))
+    assert(!policy.is_allowed(.FsWrite, "/app/main.ts"))
+
+    policy.revoke(.Fs, .FsRead, .Some("/app/main.ts"))?
+    assert(!policy.is_allowed(.FsRead, "/app/main.ts"))
+
+    policy.seal()
+    let extra = PermissionLayer.new("late")
+    let push_after_seal = try { policy.push_layer(move extra)?; true } catch { PolicyError.Sealed { .. } => false, _ => ? }
+    assert(!push_after_seal)
+
+    let r1 = parse_cli_permission_flag("--allow-read=/tmp/data")?
+    assert(r1.len() == 1 && r1[0].domain == .Fs && r1[0].verb == .FsRead && r1[0].effect == .Allow && r1[0].selector == .Some("/tmp/data"))
+    let r2 = parse_cli_permission_flag("--deny-net=169.254.169.254")?
+    assert(r2.len() == 1 && r2[0].domain == .Net && r2[0].effect == .Deny && r2[0].selector == .Some("169.254.169.254"))
+    let r3 = parse_cli_permission_flag("--allow-env=HOME")?
+    assert(r3.len() == 2 && r3[0].domain == .Env && r3[0].effect == .Allow && r3[0].selector == .Some("HOME"))
+    let bad_flag = try { let _ = parse_cli_permission_flag("--allow-bogus=1")?; true } catch { PolicyError.InvalidFlag { .. } => false, _ => ? }
+    assert(!bad_flag)
+}
