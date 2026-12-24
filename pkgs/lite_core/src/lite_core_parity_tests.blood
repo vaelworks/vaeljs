@@ -1,0 +1,212 @@
+/// Expanded Rust-parity JS edge-case test suite for `vaeljs.lite_core` (QuickJS-NG),
+/// symmetric with `vaeljs.core` and covering NeoTales QuickJS TLA & RegExp `/v` patches.
+namespace vaeljs.lite_core
+
+test "lite_core parity: Web globals UTF-8 emoji, URL/URLSearchParams, atob/btoa, Headers/Response" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+
+            const enc = new TextEncoder();
+            const dec = new TextDecoder();
+            const sample = "Hello, café 🚀 日本語";
+            strictEqual(dec.decode(enc.encode(sample)), sample);
+
+            strictEqual(btoa("vaeljs"), "dmFlbGpz");
+            strictEqual(atob("dmFl bGpz\\n"), "vaeljs");
+            strictEqual(btoa("a"), "YQ==");
+            strictEqual(atob("YQ=="), "a");
+
+            const u = new URL("https://example.com:8443/a/b?k=1+2&k=3#sec");
+            strictEqual(u.protocol, "https:");
+            strictEqual(u.hostname, "example.com");
+            strictEqual(u.port, "8443");
+            strictEqual(u.pathname, "/a/b");
+            strictEqual(u.hash, "#sec");
+            strictEqual(u.searchParams.get("k"), "1 2");
+            u.searchParams.set("x", "y");
+            strictEqual(u.searchParams.has("x"), true);
+            u.searchParams.delete("k");
+            strictEqual(u.searchParams.has("k"), false);
+
+            const h = new Headers({ "Content-Type": "text/plain", "X-Custom": "42" });
+            strictEqual(h.get("content-type"), "text/plain");
+            strictEqual(h.has("x-custom"), true);
+            const resp = Response.json({ a: [1, 2] }, { status: 202 });
+            strictEqual(resp.ok, true);
+            strictEqual((await resp.json()).a.length, 2);
+
+            export const ok = true;
+            """,
+            "web_parity.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}
+
+test "lite_core parity: vael:* builtins edge cases (results, resilience, concurrency, slices, strings, fmt, ansi)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { ok, err, isOk, isErr } from "vael:results";
+            import { VaelError } from "vael:error";
+            import { formatBytes } from "vael:fmt/bytes";
+            import { formatDuration } from "vael:fmt/duration";
+            import { stripAnsiCode } from "vael:fmt/strip-ansi-code";
+            import { red, bold } from "vael:ansi";
+            import { chunk, unique } from "vael:slices";
+            import { camelCase, snakeCase, kebabCase } from "vael:strings";
+            import { retry } from "vael:resilience";
+            import { mapConcurrent } from "vael:concurrency";
+            import { strictEqual, deepStrictEqual } from "node:assert/strict";
+
+            strictEqual(isOk(ok(1)), true);
+            strictEqual(isErr(err("boom")), true);
+            const ve = new VaelError("E_TEST", "msg");
+            strictEqual(ve.code, "E_TEST");
+
+            strictEqual(formatBytes(0), "0 B");
+            strictEqual(formatBytes(1024 * 1024), "1.00 MB");
+            strictEqual(typeof formatDuration(1500), "string");
+            strictEqual(stripAnsiCode(bold(red("alert"))), "alert");
+
+            deepStrictEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+            deepStrictEqual(unique([1, 2, 2, 3, 1]), [1, 2, 3]);
+            strictEqual(camelCase("hello_world-test"), "helloWorldTest");
+            strictEqual(snakeCase("helloWorld"), "hello_world");
+            strictEqual(kebabCase("helloWorld"), "hello-world");
+
+            let attempts = 0;
+            const val = await retry(async () => {
+              attempts++;
+              if (attempts < 3) throw new Error("transient");
+              return "recovered";
+            }, { maxAttempts: 4, delayMs: 0 });
+            strictEqual(val, "recovered");
+            strictEqual(attempts, 3);
+
+            const mapped = await mapConcurrent([1, 2, 3, 4], async (n) => n * n, 2);
+            deepStrictEqual(mapped, [1, 4, 9, 16]);
+
+            export const done = true;
+            """,
+            "builtins_parity.mjs",
+        )?
+        assert(ns == "{\"done\":true}")
+    }
+}
+
+test "lite_core parity: node:* edge cases (events, path, buffer, querystring, util, net, zlib, async_hooks, stream)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { EventEmitter } from "node:events";
+            import path from "node:path";
+            import { Buffer } from "node:buffer";
+            import qs from "node:querystring";
+            import util from "node:util";
+            import net from "node:net";
+            import zlib from "node:zlib";
+            import { AsyncLocalStorage } from "node:async_hooks";
+            import { Readable, PassThrough } from "node:stream";
+            import { pipeline } from "node:stream/promises";
+            import { strictEqual, deepStrictEqual, throws } from "node:assert/strict";
+
+            const ee = new EventEmitter();
+            let hits = 0;
+            const fn = () => { hits++; };
+            ee.once("x", fn);
+            ee.emit("x");
+            ee.emit("x");
+            strictEqual(hits, 1);
+            strictEqual(ee.listenerCount("x"), 0);
+
+            strictEqual(path.normalize("/a/b/../c/./d"), "/a/c/d");
+            strictEqual(path.basename("/a/b/file.ts", ".ts"), "file");
+            strictEqual(path.extname("archive.tar.gz"), ".gz");
+            strictEqual(path.isAbsolute("/etc"), true);
+            strictEqual(path.isAbsolute("rel/path"), false);
+
+            const b1 = Buffer.from("68656c6c6f", "hex");
+            strictEqual(b1.toString("utf8"), "hello");
+            const b2 = Buffer.concat([b1, Buffer.from("!", "utf8")]);
+            strictEqual(b2.toString("utf8"), "hello!");
+
+            const parsed = qs.parse("a=1&a=2&msg=hi+there");
+            deepStrictEqual(parsed.a, ["1", "2"]);
+            strictEqual(parsed.msg, "hi there");
+
+            strictEqual(util.format("%% %s %d %j", "ok", 7, { a: 1 }), '% ok 7 {"a":1}');
+            strictEqual(util.types.isDate(new Date()), true);
+            strictEqual(util.types.isRegExp(/abc/), true);
+
+            strictEqual(net.isIPv4("01.2.3.4"), false);
+            strictEqual(net.isIPv4("256.0.0.1"), false);
+            strictEqual(net.isIPv6("1::2::3"), false);
+            strictEqual(net.isIP("::1"), 6);
+
+            const c1 = zlib.crc32("hel");
+            const c2 = zlib.crc32("lo", c1);
+            strictEqual(c2, zlib.crc32("hello"));
+
+            const als = new AsyncLocalStorage();
+            als.run("outer", () => {
+              throws(() => als.run("inner", () => { throw new Error("boom"); }));
+              strictEqual(als.getStore(), "outer");
+            });
+
+            const pt = new PassThrough();
+            let collected = "";
+            pt.on("data", (d) => { collected += d; });
+            await pipeline(Readable.from(["a", "b", "c"]), pt);
+            strictEqual(collected, "abc");
+
+            export const ok = true;
+            """,
+            "node_parity.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}
+
+test "lite_core parity: RegExp /v set notation, TLA rejection handling, import.meta.url, dynamic import" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+
+            // RegExp /v Unicode set notation (NeoTales patch 0003)
+            const re = /[\\p{ASCII}--[0-9]]+/v;
+            strictEqual(re.test("abc"), true);
+            strictEqual(re.test("123"), false);
+
+            // import.meta.url & dynamic import()
+            strictEqual(import.meta.url, "qjs_parity.mjs");
+            const mod = await import("vael:path");
+            strictEqual(mod.join("x", "y"), "x/y");
+
+            // TLA rejection caught cleanly
+            let caught = false;
+            try { await Promise.reject(new Error("tla-err")); } catch (e) { caught = e.message === "tla-err"; }
+            strictEqual(caught, true);
+
+            export const ok = true;
+            """,
+            "qjs_parity.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}

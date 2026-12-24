@@ -232,6 +232,8 @@ typedef struct VaelV8ModuleEntry {
     const void *compiled_global; /* v8::Global<v8::Module> pointer */
 } VaelV8ModuleEntry;
 
+extern int v8__Module__ScriptId(const void *self);
+
 typedef struct VaelV8Isolate {
     void *isolate;
     void *allocator;
@@ -240,6 +242,9 @@ typedef struct VaelV8Isolate {
     size_t module_count;
     size_t module_cap;
     int next_script_id;
+    int root_mod_script_id;
+    const char *root_mod_name;
+    size_t root_mod_name_len;
 } VaelV8Isolate;
 
 static int write_bytes(const char *src, size_t src_len,
@@ -733,6 +738,9 @@ int32_t vael_v8_eval_module(void *iso_ptr,
         format_try_catch(vis->isolate, ctx, tc, err_buf, err_cap, err_len);
         rc = VAEL_V8_ERR_EXCEPTION;
     } else {
+        vis->root_mod_script_id = v8__Module__ScriptId(mod);
+        vis->root_mod_name = fname;
+        vis->root_mod_name_len = flen;
         int inst = v8__Module__InstantiateModule(mod, ctx, vael_v8_resolve_module, NULL);
         if (inst != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
             format_try_catch(vis->isolate, ctx, tc, err_buf, err_cap, err_len);
@@ -1540,6 +1548,12 @@ static void vael_v8_init_import_meta(const void *context, const void *module, co
     const char *url = "<module>";
     if (vis && module) {
         int mid = v8__Module__ScriptId(module);
+        if (vis->root_mod_name && vis->root_mod_script_id == mid) {
+            const void *k = v8_str(isolate, "url", 3);
+            const void *v = v8_str(isolate, vis->root_mod_name, vis->root_mod_name_len);
+            v8__Object__Set(meta, context, k, v);
+            return;
+        }
         for (size_t i = 0; i < vis->module_count; i++) {
             if (vis->modules[i].compiled_global && v8__Module__ScriptId(vis->modules[i].compiled_global) == mid) {
                 url = vis->modules[i].name;

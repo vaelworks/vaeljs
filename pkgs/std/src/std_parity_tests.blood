@@ -1,0 +1,49 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-std`.
+namespace vaeljs.std
+
+test "vaeljs.std SHA-256 NIST vectors and random_bytes DoS cap" {
+    provide { std.sys.Host } {
+        // NIST FIPS 180-4 test vectors
+        assert(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        assert(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert(sha256_hex("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+
+        let b0 = random_bytes(0)?
+        assert(b0.is_empty())
+        let b32 = random_bytes(32)?
+        assert(b32.len() == 32)
+        let too_big = try { let _ = random_bytes(65_537)?; true } catch { Error { .. } => false }
+        assert(!too_big)
+    }
+}
+
+test "vaeljs.std TOML, YAML, CSV, regex, and dotenv edge cases and error handling" {
+    // TOML nested tables, arrays, and invalid syntax rejection
+    let tj = toml_to_json("[server]\nhost = \"0.0.0.0\"\nports = [80, 443]\n")?
+    assert(tj.contains("\"host\":\"0.0.0.0\""))
+    assert(tj.contains("[80,443]"))
+    let bad_toml = try { let _ = toml_to_json("key = [1, 2")?; true } catch { Error { .. } => false }
+    assert(!bad_toml)
+
+    // YAML anchors, aliases, null, booleans, floats, and invalid syntax rejection
+    let yj = yaml_to_json("defaults: &def\n  enabled: true\n  empty: null\n  pi: 3.14\napp: *def\n")?
+    assert(yj.contains("\"enabled\":true"))
+    assert(yj.contains("\"empty\":null"))
+    assert(yj.contains("\"pi\":3.14"))
+    let bad_yaml = try { let _ = yaml_to_json("a: [1, 2\n")?; true } catch { Error { .. } => false }
+    assert(!bad_yaml)
+
+    // CSV RFC 4180 escaped quotes, CRLF, and empty fields
+    let cj = csv_to_json("a,b,c\r\n\"x\"\"y\",,3\r\n")?
+    assert(cj == "[[\"a\",\"b\",\"c\"],[\"x\\\"y\",\"\",\"3\"]]")
+
+    // Regex invalid pattern rejection
+    let bad_re = try { let _ = regex_is_match("[unclosed", "abc")?; true } catch { Error { .. } => false }
+    assert(!bad_re)
+
+    // Dotenv comments, single/double quotes, empty values
+    let env = dotenv_parse("# header\nEMPTY=\nSINGLE='a=b'\nDOUBLE=\"hello\"\n")
+    assert(env.lookup("EMPTY") == .Some(""))
+    assert(env.lookup("SINGLE") == .Some("a=b"))
+    assert(env.lookup("DOUBLE") == .Some("hello"))
+}
