@@ -1,0 +1,307 @@
+/// Batch 4 Node.js compatibility ES modules completing the full 54-module canonical
+/// `SUPPORTED_NODE_MODULES` registry from `vaeljs-node-core/src/canonical.rs`.
+namespace vaeljs.node_core
+
+pub const MOD_NODE_PATH_WIN32_JS: str = """
+export const sep = "\\\\";
+export const delimiter = ";";
+export function join(...parts) {
+  return parts.filter((p) => typeof p === "string" && p.length > 0).join("\\\\").replace(new RegExp("[/\\\\\\\\]+", "g"), "\\\\") || ".";
+}
+export function normalize(p) { return join(p); }
+export function basename(p, suffix) {
+  const s = String(p).replace(new RegExp("/", "g"), "\\\\");
+  const i = s.lastIndexOf("\\\\");
+  let b = i === -1 ? s : s.slice(i + 1);
+  if (suffix && b.endsWith(suffix)) b = b.slice(0, b.length - suffix.length);
+  return b;
+}
+export function dirname(p) {
+  const s = String(p).replace(new RegExp("/", "g"), "\\\\");
+  const i = s.lastIndexOf("\\\\");
+  return i <= 0 ? (i === 0 ? "\\\\" : ".") : s.slice(0, i);
+}
+export function extname(p) {
+  const b = basename(p);
+  const i = b.lastIndexOf(".");
+  return i <= 0 ? "" : b.slice(i);
+}
+export function isAbsolute(p) {
+  if (typeof p !== "string" || p.length === 0) return false;
+  return p[0] === "\\\\" || p[0] === "/" || (p.length >= 2 && p[1] === ":");
+}
+export default { sep, delimiter, join, normalize, dirname, basename, extname, isAbsolute };
+"""
+
+pub const MOD_NODE_UTIL_TYPES_JS: str = """
+import { types } from "node:util";
+export const { isDate, isRegExp, isPromise, isUint8Array, isArrayBuffer } = types;
+export default types;
+"""
+
+pub const MOD_NODE_STREAM_PROMISES_JS: str = """
+export async function pipeline(source, ...dests) {
+  let cur = source;
+  for (const dest of dests) {
+    if (cur && typeof cur[Symbol.asyncIterator] === "function") {
+      for await (const chunk of cur) dest.write(chunk);
+      if (typeof dest.end === "function") dest.end();
+    }
+    cur = dest;
+  }
+  return cur;
+}
+export async function finished(_stream) { return undefined; }
+export default { pipeline, finished };
+"""
+
+pub const MOD_NODE_STREAM_WEB_JS: str = """
+export class ReadableStream {
+  constructor(underlying = {}) {
+    this._chunks = [];
+    this._closed = false;
+    const ctrl = {
+      enqueue: (c) => this._chunks.push(c),
+      close: () => { this._closed = true; },
+    };
+    if (typeof underlying.start === "function") underlying.start(ctrl);
+  }
+  getReader() {
+    let i = 0;
+    const chunks = this._chunks;
+    return {
+      async read() {
+        if (i < chunks.length) return { value: chunks[i++], done: false };
+        return { value: undefined, done: true };
+      },
+      releaseLock() {},
+    };
+  }
+  async *[Symbol.asyncIterator]() { for (const c of this._chunks) yield c; }
+}
+export class WritableStream {
+  constructor(underlying = {}) { this._underlying = underlying; }
+  getWriter() {
+    const u = this._underlying;
+    return {
+      async write(chunk) { if (typeof u.write === "function") await u.write(chunk); },
+      async close() { if (typeof u.close === "function") await u.close(); },
+      releaseLock() {},
+    };
+  }
+}
+export class TransformStream {
+  constructor(transformer = {}) {
+    const chunks = [];
+    this.writable = new WritableStream({
+      write: (chunk) => {
+        if (typeof transformer.transform === "function") {
+          transformer.transform(chunk, { enqueue: (c) => chunks.push(c) });
+        } else {
+          chunks.push(chunk);
+        }
+      },
+    });
+    this.readable = new ReadableStream({ start: (ctrl) => { this._ctrl = ctrl; } });
+    this.readable._chunks = chunks;
+  }
+}
+export default { ReadableStream, WritableStream, TransformStream };
+"""
+
+pub const MOD_NODE_STREAM_CONSUMERS_JS: str = """
+export async function text(stream) {
+  let out = "";
+  const dec = new globalThis.TextDecoder();
+  for await (const chunk of stream) {
+    out += typeof chunk === "string" ? chunk : dec.decode(chunk);
+  }
+  return out;
+}
+export async function json(stream) { return JSON.parse(await text(stream)); }
+export async function buffer(stream) {
+  const s = await text(stream);
+  return new globalThis.TextEncoder().encode(s);
+}
+export async function arrayBuffer(stream) { return (await buffer(stream)).buffer; }
+export default { text, json, buffer, arrayBuffer };
+"""
+
+pub const MOD_NODE_DNS_PROMISES_JS: str = """
+import { promises } from "node:dns";
+export const lookup = promises.lookup;
+export default promises;
+"""
+
+pub const MOD_NODE_CONSOLE_JS: str = """
+export const console = globalThis.console;
+export class Console {
+  constructor() {}
+  log(...args) { globalThis.console.log(...args); }
+  info(...args) { globalThis.console.info(...args); }
+  warn(...args) { globalThis.console.warn(...args); }
+  error(...args) { globalThis.console.error(...args); }
+}
+export default globalThis.console;
+"""
+
+pub const MOD_NODE_TTY_JS: str = """
+export function isatty(_fd) { return false; }
+export class ReadStream { constructor() { this.isTTY = false; } }
+export class WriteStream { constructor() { this.isTTY = false; } }
+export default { isatty, ReadStream, WriteStream };
+"""
+
+pub const MOD_NODE_DGRAM_JS: str = """
+import { EventEmitter } from "node:events";
+export class Socket extends EventEmitter {
+  constructor(type = "udp4") { super(); this.type = type; }
+  close(cb) { this.emit("close"); if (typeof cb === "function") cb(); }
+}
+export function createSocket(type) { return new Socket(type); }
+export default { Socket, createSocket };
+"""
+
+pub const MOD_NODE_HTTP2_JS: str = """
+export const constants = {
+  HTTP2_HEADER_STATUS: ":status",
+  HTTP2_HEADER_METHOD: ":method",
+  HTTP2_HEADER_PATH: ":path",
+  HTTP2_HEADER_SCHEME: ":scheme",
+  HTTP2_HEADER_AUTHORITY: ":authority",
+  HTTP_STATUS_OK: 200,
+  HTTP_STATUS_NOT_FOUND: 404,
+};
+export default { constants };
+"""
+
+pub const MOD_NODE_READLINE_JS: str = """
+import { EventEmitter } from "node:events";
+export class Interface extends EventEmitter {
+  constructor(opts = {}) { super(); this.options = opts; }
+  close() { this.emit("close"); }
+  question(_query, cb) { if (typeof cb === "function") cb(""); }
+}
+export function createInterface(opts) { return new Interface(opts); }
+export default { Interface, createInterface };
+"""
+
+pub const MOD_NODE_READLINE_PROMISES_JS: str = """
+import { Interface as BaseInterface } from "node:readline";
+export class Interface extends BaseInterface {
+  async question(_query) { return ""; }
+}
+export function createInterface(opts) { return new Interface(opts); }
+export default { Interface, createInterface };
+"""
+
+pub const MOD_NODE_ASYNC_HOOKS_JS: str = """
+export class AsyncLocalStorage {
+  constructor() { this._store = undefined; }
+  getStore() { return this._store; }
+  run(store, fn, ...args) {
+    const prev = this._store;
+    this._store = store;
+    try { return fn(...args); } finally { this._store = prev; }
+  }
+  enterWith(store) { this._store = store; }
+  disable() { this._store = undefined; }
+}
+export class AsyncResource {
+  constructor(type) { this.type = String(type); }
+  runInAsyncScope(fn, thisArg, ...args) { return fn.apply(thisArg, args); }
+}
+export function executionAsyncId() { return 1; }
+export function triggerAsyncId() { return 0; }
+export default { AsyncLocalStorage, AsyncResource, executionAsyncId, triggerAsyncId };
+"""
+
+pub const MOD_NODE_CONSTANTS_JS: str = """
+export const errno = { ENOENT: 2, EACCES: 13, EEXIST: 17, EINVAL: 22 };
+export const signals = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
+export const fs = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 };
+export default { errno, signals, fs };
+"""
+
+pub const MOD_NODE_V8_JS: str = """
+export function getHeapStatistics() {
+  return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 };
+}
+export function serialize(value) {
+  return new globalThis.TextEncoder().encode(JSON.stringify(value));
+}
+export function deserialize(buf) {
+  return JSON.parse(new globalThis.TextDecoder().decode(buf));
+}
+export default { getHeapStatistics, serialize, deserialize };
+"""
+
+pub const MOD_NODE_PUNYCODE_JS: str = """
+export const ucs2 = {
+  decode(str) {
+    const out = [];
+    for (const ch of String(str)) out.push(ch.codePointAt(0));
+    return out;
+  },
+  encode(arr) { return String.fromCodePoint(...arr); },
+};
+export function toASCII(domain) { return String(domain); }
+export function toUnicode(domain) { return String(domain); }
+export default { ucs2, toASCII, toUnicode };
+"""
+
+pub const MOD_NODE_TEST_JS: str = """
+import { test as vaelTest } from "vael:test";
+export const test = vaelTest;
+export const it = vaelTest;
+export function describe(_name, fn) { fn(); }
+export function before(fn) { fn(); }
+export function after(fn) { fn(); }
+export default test;
+"""
+
+pub const MOD_NODE_TEST_REPORTERS_JS: str = """
+export async function* spec(source) { for await (const ev of source) yield String(ev) + "\\n"; }
+export async function* tap(source) { yield "TAP version 13\\n"; for await (const ev of source) yield "# " + String(ev) + "\\n"; }
+export async function* dot(source) { for await (const _ev of source) yield "."; }
+export default { spec, tap, dot };
+"""
+
+pub const MOD_NODE_SEA_JS: str = """
+export function isSea() { return false; }
+export function getAsset(_key) { throw new Error("ERR_NOT_SINGLE_EXECUTABLE_APPLICATION"); }
+export default { isSea, getAsset };
+"""
+
+pub const MOD_NODE_REPL_JS: str = """
+export class REPLServer {}
+export function start() { return new REPLServer(); }
+export default { REPLServer, start };
+"""
+
+pub const MOD_NODE_FFI_JS: str = """
+export function dlopen() { throw new Error("ERR_FFI_UNSUPPORTED: native dynamic FFI is not available in this build"); }
+export default { dlopen };
+"""
+
+pub const MOD_NODE_WORKER_THREADS_JS: str = """
+import { EventEmitter } from "node:events";
+export const isMainThread = true;
+export const threadId = 0;
+export const parentPort = null;
+export const workerData = null;
+export class MessagePort extends EventEmitter {
+  constructor() { super(); this._peer = null; }
+  postMessage(msg) { if (this._peer) this._peer.emit("message", msg); }
+  close() { this.emit("close"); }
+}
+export class MessageChannel {
+  constructor() {
+    this.port1 = new MessagePort();
+    this.port2 = new MessagePort();
+    this.port1._peer = this.port2;
+    this.port2._peer = this.port1;
+  }
+}
+export default { isMainThread, threadId, parentPort, workerData, MessagePort, MessageChannel };
+"""

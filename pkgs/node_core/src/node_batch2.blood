@@ -155,11 +155,15 @@ export default { Channel, channel, hasSubscribers };
 
 pub const MOD_NODE_MODULE_JS: str = """
 export const builtinModules = [
-  "assert", "buffer", "child_process", "crypto", "diagnostics_channel",
-  "dns", "events", "fs", "fs/promises", "http", "https", "module",
-  "net", "os", "path", "perf_hooks", "process", "querystring", "sqlite",
-  "stream", "string_decoder", "sys", "timers", "timers/promises", "tls",
-  "url", "util", "vm", "zlib"
+  "assert", "assert/strict", "async_hooks", "buffer", "child_process",
+  "console", "constants", "crypto", "dgram", "diagnostics_channel",
+  "dns", "dns/promises", "events", "ffi", "fs", "fs/promises",
+  "http", "http2", "https", "module", "net", "os",
+  "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode",
+  "querystring", "readline", "readline/promises", "repl", "sea", "sqlite",
+  "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder",
+  "sys", "test", "test/reporters", "timers", "timers/promises", "tls", "tty",
+  "url", "util", "util/types", "v8", "vm", "worker_threads", "zlib"
 ];
 export function isBuiltin(specifier) {
   const s = String(specifier);

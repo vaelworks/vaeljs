@@ -356,3 +356,45 @@ test "lite_core runtime executes node:http, node:vm, node:zlib, node:net, node:d
         assert(ns == "{\"ok\":true}")
     }
 }
+
+test "lite_core runtime executes async_hooks, stream/web, stream/consumers, worker_threads, v8, path/win32" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { AsyncLocalStorage } from "node:async_hooks";
+            import { ReadableStream } from "node:stream/web";
+            import { text } from "node:stream/consumers";
+            import { MessageChannel, isMainThread } from "node:worker_threads";
+            import { serialize, deserialize } from "node:v8";
+            import win32 from "node:path/win32";
+            import { strictEqual } from "node:assert/strict";
+
+            const als = new AsyncLocalStorage();
+            const gotAls = als.run({ reqId: 99 }, () => als.getStore().reqId);
+            strictEqual(gotAls, 99);
+            strictEqual(als.getStore(), undefined);
+
+            const rs = new ReadableStream({ start(c) { c.enqueue("a"); c.enqueue("b"); c.close(); } });
+            strictEqual(await text(rs), "ab");
+
+            const ch = new MessageChannel();
+            let msg = "";
+            ch.port2.on("message", (m) => { msg = m; });
+            ch.port1.postMessage("ping");
+            strictEqual(msg, "ping");
+            strictEqual(isMainThread, true);
+
+            const round = deserialize(serialize({ k: 7 }));
+            strictEqual(round.k, 7);
+            strictEqual(win32.basename("C:\\\\foo\\\\bar.ts"), "bar.ts");
+
+            export const out = gotAls + ":" + msg + ":" + round.k;
+            """,
+            "batch4.mjs",
+        )?
+        assert(ns == "{\"out\":\"99:ping:7\"}")
+    }
+}

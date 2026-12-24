@@ -226,6 +226,30 @@ pub fn all_node_modules() -> Vec<NodeModule> {
     mods.push(NodeModule { specifier: "node:dns", source: MOD_NODE_DNS_JS })
     mods.push(NodeModule { specifier: "node:net", source: MOD_NODE_NET_JS })
     mods.push(NodeModule { specifier: "node:tls", source: MOD_NODE_TLS_JS })
+    mods.push(NodeModule { specifier: "node:path/posix", source: MOD_NODE_PATH_JS })
+    mods.push(NodeModule { specifier: "node:path/win32", source: MOD_NODE_PATH_WIN32_JS })
+    mods.push(NodeModule { specifier: "node:util/types", source: MOD_NODE_UTIL_TYPES_JS })
+    mods.push(NodeModule { specifier: "node:assert/strict", source: MOD_NODE_ASSERT_JS })
+    mods.push(NodeModule { specifier: "node:stream/promises", source: MOD_NODE_STREAM_PROMISES_JS })
+    mods.push(NodeModule { specifier: "node:stream/web", source: MOD_NODE_STREAM_WEB_JS })
+    mods.push(NodeModule { specifier: "node:stream/consumers", source: MOD_NODE_STREAM_CONSUMERS_JS })
+    mods.push(NodeModule { specifier: "node:dns/promises", source: MOD_NODE_DNS_PROMISES_JS })
+    mods.push(NodeModule { specifier: "node:console", source: MOD_NODE_CONSOLE_JS })
+    mods.push(NodeModule { specifier: "node:tty", source: MOD_NODE_TTY_JS })
+    mods.push(NodeModule { specifier: "node:dgram", source: MOD_NODE_DGRAM_JS })
+    mods.push(NodeModule { specifier: "node:http2", source: MOD_NODE_HTTP2_JS })
+    mods.push(NodeModule { specifier: "node:readline", source: MOD_NODE_READLINE_JS })
+    mods.push(NodeModule { specifier: "node:readline/promises", source: MOD_NODE_READLINE_PROMISES_JS })
+    mods.push(NodeModule { specifier: "node:async_hooks", source: MOD_NODE_ASYNC_HOOKS_JS })
+    mods.push(NodeModule { specifier: "node:constants", source: MOD_NODE_CONSTANTS_JS })
+    mods.push(NodeModule { specifier: "node:v8", source: MOD_NODE_V8_JS })
+    mods.push(NodeModule { specifier: "node:punycode", source: MOD_NODE_PUNYCODE_JS })
+    mods.push(NodeModule { specifier: "node:test", source: MOD_NODE_TEST_JS })
+    mods.push(NodeModule { specifier: "node:test/reporters", source: MOD_NODE_TEST_REPORTERS_JS })
+    mods.push(NodeModule { specifier: "node:sea", source: MOD_NODE_SEA_JS })
+    mods.push(NodeModule { specifier: "node:repl", source: MOD_NODE_REPL_JS })
+    mods.push(NodeModule { specifier: "node:ffi", source: MOD_NODE_FFI_JS })
+    mods.push(NodeModule { specifier: "node:worker_threads", source: MOD_NODE_WORKER_THREADS_JS })
     mods
 }
 
@@ -260,6 +284,30 @@ pub fn node_module_source(specifier: str) -> Option<str> {
         "node:dns" => .Some(MOD_NODE_DNS_JS),
         "node:net" => .Some(MOD_NODE_NET_JS),
         "node:tls" => .Some(MOD_NODE_TLS_JS),
+        "node:path/posix" => .Some(MOD_NODE_PATH_JS),
+        "node:path/win32" => .Some(MOD_NODE_PATH_WIN32_JS),
+        "node:util/types" => .Some(MOD_NODE_UTIL_TYPES_JS),
+        "node:assert/strict" => .Some(MOD_NODE_ASSERT_JS),
+        "node:stream/promises" => .Some(MOD_NODE_STREAM_PROMISES_JS),
+        "node:stream/web" => .Some(MOD_NODE_STREAM_WEB_JS),
+        "node:stream/consumers" => .Some(MOD_NODE_STREAM_CONSUMERS_JS),
+        "node:dns/promises" => .Some(MOD_NODE_DNS_PROMISES_JS),
+        "node:console" => .Some(MOD_NODE_CONSOLE_JS),
+        "node:tty" => .Some(MOD_NODE_TTY_JS),
+        "node:dgram" => .Some(MOD_NODE_DGRAM_JS),
+        "node:http2" => .Some(MOD_NODE_HTTP2_JS),
+        "node:readline" => .Some(MOD_NODE_READLINE_JS),
+        "node:readline/promises" => .Some(MOD_NODE_READLINE_PROMISES_JS),
+        "node:async_hooks" => .Some(MOD_NODE_ASYNC_HOOKS_JS),
+        "node:constants" => .Some(MOD_NODE_CONSTANTS_JS),
+        "node:v8" => .Some(MOD_NODE_V8_JS),
+        "node:punycode" => .Some(MOD_NODE_PUNYCODE_JS),
+        "node:test" => .Some(MOD_NODE_TEST_JS),
+        "node:test/reporters" => .Some(MOD_NODE_TEST_REPORTERS_JS),
+        "node:sea" => .Some(MOD_NODE_SEA_JS),
+        "node:repl" => .Some(MOD_NODE_REPL_JS),
+        "node:ffi" => .Some(MOD_NODE_FFI_JS),
+        "node:worker_threads" => .Some(MOD_NODE_WORKER_THREADS_JS),
         _ => .None,
     }
 }
