@@ -77,16 +77,18 @@ export default { URL, URLSearchParams, fileURLToPath, pathToFileURL };
 """
 
 pub const MOD_NODE_OS_JS: str = """
-export const EOL = "\\n";
-export function platform() { return "linux"; }
-export function arch() { return "x64"; }
-export function tmpdir() { return "/tmp"; }
+import { platform as _plat, arch as _arch, isWindows, EOL as _eol } from "vael:os";
+export const EOL = _eol;
+export function platform() { return _plat; }
+export function arch() { return _arch; }
+export function tmpdir() { return isWindows ? "C:\\\\Windows\\\\Temp" : "/tmp"; }
 export default { EOL, platform, arch, tmpdir };
 """
 
 pub const MOD_NODE_PROCESS_JS: str = """
-export const platform = "linux";
-export const arch = "x64";
+import { platform as _plat, arch as _arch } from "vael:os";
+export const platform = _plat;
+export const arch = _arch;
 export const versions = { vael: globalThis.Vael ? globalThis.Vael.version : "0.0.0-blood" };
 export const env = new Proxy({}, {
   get(_t, prop) {

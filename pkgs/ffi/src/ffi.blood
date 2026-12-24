@@ -57,6 +57,11 @@ pub extern service Native {
         mut out_buf: [u8],
         mut out_len: std.ffi.CSize,
     ) -> i32 = "vael_ffi_read_cstring"
+
+    priv fn platform_json(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_platform_json"
 }
 
 /// One C ABI type accepted by `vael:ffi` / `node:ffi`.
@@ -550,6 +555,18 @@ priv fn parse_json_args(args_json: str, arg_types: [FfiType]) -> Vec<FfiArg> fai
         fail FfiError.InvalidArgValue { detail: "FFI argument count mismatch" }
     }
     out
+}
+
+/// Returns a JSON object `{"platform":"linux"|"darwin"|"win32","arch":"x64"|"arm64"}`
+/// reflecting the compiled host OS and CPU architecture.
+pub fn host_platform_json() -> str needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(64)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.platform_json(mut buf.slice_mut(0, 64), mut out_len)
+    if rc != 0i32 {
+        return "{\"platform\":\"linux\",\"arch\":\"x64\"}"
+    }
+    bytes_to_str(buf.view_of(), out_len.to_u64())
 }
 
 /// Request payload for `call_from_json`.

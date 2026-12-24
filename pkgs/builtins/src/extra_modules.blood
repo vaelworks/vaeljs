@@ -129,16 +129,30 @@ export async function mapConcurrent(items, fn, concurrency = 4) {
 export default { mapConcurrent };
 """
 
-/// Built-in `vael:test` ES module.
+/// Built-in `vael:test` ES module with platform/criteria skipping (`test.skip`, `test.skipIf`, `test.runIf`).
 pub const MOD_TEST_JS: str = """
 const registered = [];
 export function test(name, fn) {
-  registered.push({ name, fn });
+  registered.push({ name, fn, skip: false });
 }
+test.skip = function skip(name, fn) {
+  registered.push({ name, fn, skip: true });
+};
+test.skipIf = function skipIf(condition, name, fn) {
+  registered.push({ name, fn, skip: Boolean(condition) });
+};
+test.runIf = function runIf(condition, name, fn) {
+  registered.push({ name, fn, skip: !Boolean(condition) });
+};
 export async function runTests() {
   let passed = 0;
   let failed = 0;
+  let skipped = 0;
   for (const t of registered) {
+    if (t.skip) {
+      skipped++;
+      continue;
+    }
     try {
       await t.fn();
       passed++;
@@ -147,7 +161,7 @@ export async function runTests() {
       console.error("FAIL:", t.name, err);
     }
   }
-  return { passed, failed, total: registered.length };
+  return { passed, failed, skipped, total: registered.length };
 }
 export default { test, runTests };
 """

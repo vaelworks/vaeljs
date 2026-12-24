@@ -47,9 +47,16 @@ export default { sha256Hex, randomBytes };
 """
 
 pub const MOD_OS_JS: str = """
-export const platform = "linux";
-export const arch = "x86_64";
-export default { platform, arch };
+const _info = typeof globalThis.__vael_op === "function"
+  ? JSON.parse(globalThis.__vael_op(24))
+  : { platform: "linux", arch: "x64" };
+export const platform = _info.platform;
+export const arch = _info.arch;
+export const isWindows = platform === "win32";
+export const isMacOS = platform === "darwin";
+export const isLinux = platform === "linux";
+export const EOL = isWindows ? "\\r\\n" : "\\n";
+export default { platform, arch, isWindows, isMacOS, isLinux, EOL };
 """
 
 pub const MOD_EXEC_JS: str = """

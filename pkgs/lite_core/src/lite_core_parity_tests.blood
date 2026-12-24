@@ -256,14 +256,18 @@ test "lite_core parity: executes portable JS conformance suite under tests/js/" 
         provide { vaeljs.quickjs.Native, HostOps } {
             let files: Vec<str> = [
                 "tests/js/web/encoding.test.js",
+                "tests/js/web/encoding_edge.test.js",
                 "tests/js/web/url.test.js",
+                "tests/js/web/url_edge.test.js",
                 "tests/js/web/fetch.test.js",
+                "tests/js/web/fetch_ssrf_edge.test.js",
                 "tests/js/web/timers.test.js",
                 "tests/js/vael/core.test.js",
                 "tests/js/vael/fmt_strings.test.js",
                 "tests/js/vael/async.test.js",
                 "tests/js/vael/crypto_uuid.test.js",
                 "tests/js/vael/data_formats.test.js",
+                "tests/js/vael/data_formats_edge.test.js",
                 "tests/js/vael/sqlite_exec.test.js",
                 "tests/js/node/path_url.test.js",
                 "tests/js/node/events_util.test.js",
@@ -271,6 +275,8 @@ test "lite_core parity: executes portable JS conformance suite under tests/js/" 
                 "tests/js/node/streams.test.js",
                 "tests/js/node/runtime.test.js",
                 "tests/js/node/net_vm_zlib.test.js",
+                "tests/js/node/net_path_edge.test.js",
+                "tests/js/node/test_skip.test.js",
                 "tests/js/ffi/ffi.test.js",
                 "tests/js/esm/esm_regexp.test.js",
             ]

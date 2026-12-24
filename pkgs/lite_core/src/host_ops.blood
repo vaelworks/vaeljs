@@ -280,6 +280,11 @@ pub fn vael_lite_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let r = info.new_string(json)?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 24 {
+                    let json = provide { vaeljs.ffi.Native } { vaeljs.ffi.host_platform_json() }
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

@@ -332,3 +332,34 @@ int32_t vael_ffi_read_cstring(
     if (out_len) *out_len = n;
     return 0;
 }
+
+int32_t vael_ffi_platform_json(
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+#if defined(_WIN32)
+    const char *plat = "win32";
+#elif defined(__APPLE__)
+    const char *plat = "darwin";
+#else
+    const char *plat = "linux";
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const char *arch = "arm64";
+#else
+    const char *arch = "x64";
+#endif
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "{\"platform\":\"%s\",\"arch\":\"%s\"}", plat, arch);
+    if (n < 0) return -1;
+    size_t len = (size_t)n;
+    if (out_buf && out_cap > 0) {
+        size_t copy = len < out_cap ? len : out_cap;
+        memcpy(out_buf, tmp, copy);
+        if (out_len) *out_len = copy;
+    } else if (out_len) {
+        *out_len = 0;
+    }
+    return 0;
+}
