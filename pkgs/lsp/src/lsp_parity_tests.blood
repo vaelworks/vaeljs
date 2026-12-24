@@ -30,5 +30,11 @@ test "handle_message covers initialize, shutdown, valid didOpen, and invalid did
     assert(bad_change.contains("publishDiagnostics"))
     assert(bad_change.contains("Unsupported syntax"))
 
+    let comp = handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\"}") ?? ""
+    assert(comp.contains("vael:sqlite") && comp.contains("node:fs"))
+
+    let hov = handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\"}") ?? ""
+    assert(hov.contains("VaelJS Runtime"))
+
     assert(handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}").is_none())
 }

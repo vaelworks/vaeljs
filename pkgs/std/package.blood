@@ -10,6 +10,7 @@ Package {
         Dep { name: "csv", source: .Blood }
         Dep { name: "toml", source: .Blood }
         Dep { name: "yaml", source: .Blood }
+        Dep { name: "lz4", source: .Blood }
         Dep { name: "neotales.uuid", caps: [.Clock, .Random] }
         Dep { name: "neotales.dotenv" }
         Dep { name: "neotales.crypto" }

@@ -353,6 +353,24 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let r = info.new_bool(true)?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 28 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let comp = vaeljs.std.lz4_compress(raw.view_of())
+                    let r = info.new_uint8_array(comp.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 29 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let decomp = vaeljs.std.lz4_decompress(raw.view_of()) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_uint8_array(decomp.view_of())?
+                    defer r.close()
+                    info.set_return(r)
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

@@ -214,3 +214,18 @@ export function validateRedisToken(token) {
 }
 export default { validateNatsSubject, validateAmqpName, validateRedisToken };
 """
+
+pub const MOD_COMPRESS_JS: str = """
+function toBytes(input) {
+  if (typeof input === "string") return new globalThis.TextEncoder().encode(input);
+  if (input instanceof Uint8Array) return input;
+  return new Uint8Array(input);
+}
+export function lz4Compress(input) {
+  return globalThis.__vael_op(28, toBytes(input));
+}
+export function lz4Decompress(input) {
+  return globalThis.__vael_op(29, toBytes(input));
+}
+export default { lz4Compress, lz4Decompress };
+"""

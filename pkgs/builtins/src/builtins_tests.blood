@@ -3,7 +3,8 @@ namespace vaeljs.builtins
 
 test "builtin modules lookup and inventory" {
     let mods = all_builtin_modules()
-    assert(mods.len() == 29)
+    assert(mods.len() == 30)
+    assert(builtin_module_source("vael:compress").is_some())
     assert(builtin_module_source("vael:db").is_some())
     assert(builtin_module_source("vael:messaging").is_some())
     assert(builtin_module_source("vael:ffi").is_some())

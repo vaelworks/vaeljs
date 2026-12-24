@@ -317,18 +317,50 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms = vaeljs.module_policy.Permissions.deny_all()
         } else if a == "--allow-read" {
             perms.read = .AllowAll
+        } else if a.starts_with("--allow-read=") {
+            let list = Vec.new<str>()
+            let rest = std.bytes.Bytes.with_capacity(a.len() - 13)
+            rest.push_str(a[13..a.len()])
+            for item in (rest.to_str() ?? "").split(",") {
+                if !item.is_empty() { list.push(item.clone()) }
+            }
+            perms.read = .AllowList { entries: list }
         } else if a == "--deny-read" {
             perms.read = .DenyAll
         } else if a == "--allow-write" {
             perms.write = .AllowAll
+        } else if a.starts_with("--allow-write=") {
+            let list = Vec.new<str>()
+            let rest = std.bytes.Bytes.with_capacity(a.len() - 14)
+            rest.push_str(a[14..a.len()])
+            for item in (rest.to_str() ?? "").split(",") {
+                if !item.is_empty() { list.push(item.clone()) }
+            }
+            perms.write = .AllowList { entries: list }
         } else if a == "--deny-write" {
             perms.write = .DenyAll
         } else if a == "--allow-env" {
             perms.env = .AllowAll
+        } else if a.starts_with("--allow-env=") {
+            let list = Vec.new<str>()
+            let rest = std.bytes.Bytes.with_capacity(a.len() - 12)
+            rest.push_str(a[12..a.len()])
+            for item in (rest.to_str() ?? "").split(",") {
+                if !item.is_empty() { list.push(item.clone()) }
+            }
+            perms.env = .AllowList { entries: list }
         } else if a == "--deny-env" {
             perms.env = .DenyAll
         } else if a == "--allow-net" {
             perms.net = .AllowAll
+        } else if a.starts_with("--allow-net=") {
+            let list = Vec.new<str>()
+            let rest = std.bytes.Bytes.with_capacity(a.len() - 12)
+            rest.push_str(a[12..a.len()])
+            for item in (rest.to_str() ?? "").split(",") {
+                if !item.is_empty() { list.push(item.clone()) }
+            }
+            perms.net = .AllowList { entries: list }
         } else if a == "--deny-net" {
             perms.net = .DenyAll
         } else if a == "--allow-run" {

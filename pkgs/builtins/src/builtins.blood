@@ -135,6 +135,7 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:ffi", source: MOD_FFI_JS })
     mods.push(BuiltinModule { specifier: "vael:db", source: MOD_DB_JS })
     mods.push(BuiltinModule { specifier: "vael:messaging", source: MOD_MESSAGING_JS })
+    mods.push(BuiltinModule { specifier: "vael:compress", source: MOD_COMPRESS_JS })
     mods
 }
 
@@ -170,6 +171,7 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:ffi" => .Some(MOD_FFI_JS),
         "vael:db" => .Some(MOD_DB_JS),
         "vael:messaging" => .Some(MOD_MESSAGING_JS),
+        "vael:compress" => .Some(MOD_COMPRESS_JS),
         _ => .None,
     }
 }

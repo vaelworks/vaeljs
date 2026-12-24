@@ -100,10 +100,16 @@ priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
 /// optional JSON-RPC response/notification payload to write back to the client.
 pub fn handle_message(body: str) -> Option<str> {
     if body.contains("\"initialize\"") && !body.contains("\"initialized\"") {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}")
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\":\",\"/\"]}}}}")
     }
     if body.contains("\"shutdown\"") {
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}")
+    }
+    if body.contains("\"textDocument/completion\"") {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"label\":\"vael:assert\",\"kind\":9},{\"label\":\"vael:path\",\"kind\":9},{\"label\":\"vael:fs\",\"kind\":9},{\"label\":\"vael:sqlite\",\"kind\":9},{\"label\":\"vael:http\",\"kind\":9},{\"label\":\"vael:compress\",\"kind\":9},{\"label\":\"vael:db\",\"kind\":9},{\"label\":\"vael:messaging\",\"kind\":9},{\"label\":\"node:fs\",\"kind\":9},{\"label\":\"node:path\",\"kind\":9},{\"label\":\"node:crypto\",\"kind\":9},{\"label\":\"node:sqlite\",\"kind\":9}]}")
+    }
+    if body.contains("\"textDocument/hover\"") {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"**VaelJS Runtime** — erasable TypeScript + `vael:*` & `node:*` built-in modules\"}}}")
     }
     if body.contains("\"textDocument/didOpen\"") || body.contains("\"textDocument/didChange\"") {
         let uri = extract_json_str_field(body, "uri") ?? "file:///untitled.ts"

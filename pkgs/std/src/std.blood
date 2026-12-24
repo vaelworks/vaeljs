@@ -247,3 +247,15 @@ pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } 
         e => fail Error { message: std.text.show(e) },
     }
 }
+
+/// Compresses `data` into an LZ4 frame via upstream Blood `lz4`.
+pub fn lz4_compress(data: [u8]) -> Vec<u8> {
+    lz4.compress_frame(data)
+}
+
+/// Decompresses an LZ4 frame via upstream Blood `lz4` (capped at 16 MiB output to prevent bombs).
+pub fn lz4_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    lz4.decompress_frame(data, 16 * 1024 * 1024) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}
