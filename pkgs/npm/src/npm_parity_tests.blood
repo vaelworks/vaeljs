@@ -1,0 +1,64 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-npm`.
+namespace vaeljs.npm
+
+test "parse_npm_specifier rejects malformed names, empty scopes, dot-segments, and traversal" {
+    let valid_cases: Vec<(str, str)> = [
+        ("npm:lodash", "lodash"),
+        ("npm:lodash@4.17.21", "lodash"),
+        ("npm:lodash@4.17.21/fp/map", "lodash"),
+        ("npm:@scope/pkg", "@scope/pkg"),
+        ("npm:@scope/pkg@^1.0.0", "@scope/pkg"),
+        ("npm:@scope/pkg@~2.3.4/dist/index.mjs", "@scope/pkg"),
+        ("npm:my-pkg.js", "my-pkg.js"),
+        ("npm:a_b-c", "a_b-c"),
+    ]
+    for pair in valid_cases {
+        let parsed = parse_npm_specifier(pair.0)?
+        assert(parsed.name == pair.1)
+    }
+
+    let invalid_cases: Vec<str> = [
+        "",
+        "lodash",
+        "npm:",
+        "npm:@scope",
+        "npm:@scope/",
+        "npm:@/pkg",
+        "npm:.hidden",
+        "npm:_internal",
+        "npm:UPPERCASE",
+        "npm:pkg/../escape",
+        "npm:pkg/./dot",
+        "npm:pkg//empty",
+        "npm:pkg/a\\b",
+        "npm:pkg name",
+    ]
+    for bad in invalid_cases {
+        let ok = try { let _ = parse_npm_specifier(bad)?; true } catch { Error.InvalidSpecifier { .. } => false }
+        assert(!ok)
+    }
+}
+
+test "semver matching supports exact, caret, tilde, range, and wildcard requirements" {
+    assert(matches_version("1.2.3", "=1.2.3")?)
+    assert(!matches_version("1.2.4", "=1.2.3")?)
+    assert(matches_version("1.9.0", "^1.2.3")?)
+    assert(!matches_version("2.0.0", "^1.2.3")?)
+    assert(matches_version("1.2.9", "~1.2.3")?)
+    assert(!matches_version("1.3.0", "~1.2.3")?)
+    assert(matches_version("2.5.0", ">=2.0.0, <3.0.0")?)
+    assert(!matches_version("3.0.0", ">=2.0.0, <3.0.0")?)
+
+    let versions: Vec<str> = ["0.9.0", "1.0.0", "1.2.0", "1.2.5", "1.3.0", "2.0.0"]
+    assert(select_highest_matching(versions.view_of(), "~1.2.0")? == .Some("1.2.5"))
+    assert(select_highest_matching(versions.view_of(), "^1.0.0")? == .Some("1.3.0"))
+    assert(select_highest_matching(versions.view_of(), "^5.0.0")? == .None)
+}
+
+test "parse_package_type handles whitespace, missing type, and invalid type values" {
+    assert(parse_package_type("{\n  \"type\" : \"module\"\n}") == .Module)
+    assert(parse_package_type("{\n  \"type\" : \"commonjs\"\n}") == .CommonJs)
+    assert(parse_package_type("{\"name\":\"x\"}") == .Unspecified)
+    assert(parse_package_type("{\"type\":\"unknown\"}") == .Unspecified)
+    assert(parse_package_type("") == .Unspecified)
+}

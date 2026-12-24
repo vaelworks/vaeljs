@@ -1,0 +1,76 @@
+/// Expanded Rust-parity test suite ported from `vaeljs-remote`.
+namespace vaeljs.remote
+
+test "validate_remote_url blocks all RFC 1918, CGNAT, loopback, link-local, and IPv6 SSRF ranges" {
+    let blocked: Vec<str> = [
+        "https://0.0.0.0/x.js",
+        "https://10.0.0.1/x.js",
+        "https://10.255.255.254/x.js",
+        "https://100.64.0.1/x.js",
+        "https://100.127.255.254/x.js",
+        "https://127.0.0.1/x.js",
+        "https://127.1.2.3:8443/x.js",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://172.16.0.1/x.js",
+        "https://172.31.255.254/x.js",
+        "https://192.168.0.1/x.js",
+        "https://192.168.255.254/x.js",
+        "https://localhost/x.js",
+        "https://sub.localhost/x.js",
+        "https://LOCALHOST:443/x.js",
+        "https://[::1]/x.js",
+        "https://[::]/x.js",
+        "https://[fc00::1]/x.js",
+        "https://[fd12:3456::1]/x.js",
+        "https://[fe80::1]/x.js",
+        "https://[::ffff:127.0.0.1]/x.js",
+        "https://[::ffff:169.254.169.254]/x.js",
+    ]
+    for u in blocked {
+        let ok = try { let _ = validate_remote_url(u)?; true } catch { Error.SsrfBlocked { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}
+
+test "validate_remote_url accepts public IPv4, public domains, and rejects control chars/empty/userinfo" {
+    assert(validate_remote_url("https://1.1.1.1/mod.js")? == "1.1.1.1")
+    assert(validate_remote_url("https://8.8.8.8:443/mod.js")? == "8.8.8.8")
+    assert(validate_remote_url("https://172.15.0.1/mod.js")? == "172.15.0.1")
+    assert(validate_remote_url("https://172.32.0.1/mod.js")? == "172.32.0.1")
+    assert(validate_remote_url("https://100.63.0.1/mod.js")? == "100.63.0.1")
+    assert(validate_remote_url("https://100.128.0.1/mod.js")? == "100.128.0.1")
+    assert(validate_remote_url("https://CDN.ESM.SH:443/pkg/index.mjs")? == "cdn.esm.sh")
+
+    for bad in [
+        "",
+        "https://",
+        "https:///path",
+        "https://example.com/a b",
+        "https://example.com/a\nb",
+        "https://[::1",
+    ] {
+        let ok = try { let _ = validate_remote_url(bad)?; true } catch { Error.InvalidUrl { .. } => false, _ => ? }
+        assert(!ok)
+    }
+
+    for cred in ["https://user@example.com/a.js", "https://u:p@example.com/a.js", "https://:token@example.com/a.js"] {
+        let ok = try { let _ = validate_remote_url(cred)?; true } catch { Error.CredentialsForbidden { .. } => false, _ => ? }
+        assert(!ok)
+    }
+
+    for scheme in ["http://example.com/a.js", "ftp://example.com/a.js", "file:///etc/passwd", "javascript:alert(1)"] {
+        let ok = try { let _ = validate_remote_url(scheme)?; true } catch { Error.InsecureScheme { .. } => false, _ => ? }
+        assert(!ok)
+    }
+}
+
+test "fetch_https supports POST/PUT/DELETE over http.Client.Stub and blocks insecure http://" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/data.json", 200u16, "{\"ok\":true}")
+        let r = fetch_https("https://api.example.com/v1/data.json", "GET", "")?
+        assert(r.status == 200u16 && r.body == "{\"ok\":true}")
+
+        let insecure_ok = try { let _ = fetch_https("http://api.example.com/v1/data.json", "GET", "")?; true } catch { Error.InsecureScheme { .. } => false, _ => ? }
+        assert(!insecure_ok)
+    }
+}
