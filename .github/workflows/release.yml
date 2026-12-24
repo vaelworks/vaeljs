@@ -1,0 +1,209 @@
+# Tag-only Blood release pipeline for vaeljs (`vjs-lite` and `vjs`).
+# Builds, tests, packages, attests provenance, and publishes immutable GitHub Releases.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  RUSTY_V8_VERSION: "v158.1.0"
+
+jobs:
+  verify-tag:
+    name: Verify Annotated Tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify annotated tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${tag}" != v* ]]; then
+            echo "ERROR: tag '${tag}' must start with 'v'" >&2
+            exit 1
+          fi
+          git fetch --force --no-tags origin "+refs/tags/${tag}:refs/tags/${tag}"
+          obj_type="$(git cat-file -t "refs/tags/${tag}")"
+          if [ "${obj_type}" != "tag" ]; then
+            echo "ERROR: tag '${tag}' is '${obj_type}'; release builds require an annotated tag." >&2
+            exit 1
+          fi
+
+  build-unix:
+    name: Build (${{ matrix.slug }})
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            runs-on: ubuntu-24.04
+          - slug: linux-arm64
+            runs-on: ubuntu-24.04-arm
+          - slug: macos-arm64
+            runs-on: macos-15
+          - slug: macos-amd64
+            runs-on: macos-15-intel
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, test, and package vjs-lite
+        shell: bash
+        env:
+          SLUG: ${{ matrix.slug }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core
+          mkdir -p release-out/stage
+          blood build pkgs/vjs_lite -o release-out/stage/vjs-lite
+          ./release-out/stage/vjs-lite --version
+          test "$(./release-out/stage/vjs-lite eval '20 + 22')" = "42"
+          archive="vjs-lite-${TAG}-${SLUG}.tar.gz"
+          tar -C release-out/stage -czf "release-out/${archive}" vjs-lite
+          rm -rf release-out/stage
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.slug }}
+          path: release-out/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (${{ matrix.slug }})
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: windows-amd64
+            runs-on: windows-2025
+          - slug: windows-arm64
+            runs-on: windows-11-arm
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          curl.exe --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 `
+            "https://raw.githubusercontent.com/neotales/blood-lang/${env:BLOOD_INSTALLER_REF}/install.ps1" `
+            -o "$env:RUNNER_TEMP\install-blood.ps1"
+          $env:BLOOD_INSTALL_DIR = "$env:RUNNER_TEMP\blood-bin"
+          $env:BLOOD_TOOLCHAIN_DIR = "$env:RUNNER_TEMP\blood-toolchains"
+          & "$env:RUNNER_TEMP\install-blood.ps1"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\blood-bin" -Encoding utf8
+
+      - name: Check, lint, test, and package vjs-lite
+        env:
+          SLUG: ${{ matrix.slug }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core
+          New-Item -ItemType Directory -Force -Path release-out\stage | Out-Null
+          blood build pkgs/vjs_lite -o release-out\stage\vjs-lite.exe
+          .\release-out\stage\vjs-lite.exe --version
+          $archive = "release-out\vjs-lite-$($env:TAG)-$($env:SLUG).zip"
+          Compress-Archive -Path release-out\stage\vjs-lite.exe -DestinationPath $archive
+          Remove-Item -Recurse -Force release-out\stage
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.slug }}
+          path: release-out/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-unix, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-all
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist-all/*"
+
+      - name: Publish GitHub Release (fail-closed if tag already exists)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "ERROR: GitHub release '${TAG}' already exists." >&2
+            exit 1
+          fi
+          gh release create "${TAG}" dist-all/* \
+            --title "vaeljs ${TAG} (Blood)" \
+            --generate-notes

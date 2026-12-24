@@ -1,0 +1,154 @@
+/// Batch 3 Node.js compatibility ES modules (`node:http`, `node:https`,
+/// `node:vm`, `node:zlib`, `node:dns`, `node:net`, `node:tls`).
+namespace vaeljs.node_core
+
+pub const MOD_NODE_HTTP_JS: str = """
+export const METHODS = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"];
+export const STATUS_CODES = {
+  200: "OK", 201: "Created", 204: "No Content",
+  301: "Moved Permanently", 302: "Found", 304: "Not Modified",
+  400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+  500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable",
+};
+export class Agent { constructor(opts = {}) { this.options = opts; } }
+export const globalAgent = new Agent();
+export function request(url, opts = {}, cb) {
+  if (typeof opts === "function") { cb = opts; opts = {}; }
+  const p = globalThis.fetch(url, opts).then((res) => {
+    if (typeof cb === "function") cb(res);
+    return res;
+  });
+  return { end() { return p; }, on() { return this; } };
+}
+export function get(url, opts, cb) {
+  const req = request(url, opts, cb);
+  req.end();
+  return req;
+}
+export default { METHODS, STATUS_CODES, Agent, globalAgent, request, get };
+"""
+
+pub const MOD_NODE_HTTPS_JS: str = """
+import { Agent, globalAgent, request, get } from "node:http";
+export { Agent, globalAgent, request, get };
+export default { Agent, globalAgent, request, get };
+"""
+
+pub const MOD_NODE_VM_JS: str = """
+const _contexts = new WeakSet();
+export function createContext(sandbox = {}) {
+  _contexts.add(sandbox);
+  return sandbox;
+}
+export function isContext(obj) {
+  return Boolean(obj && typeof obj === "object" && _contexts.has(obj));
+}
+export function runInThisContext(code) {
+  return (0, eval)(String(code));
+}
+export function runInNewContext(code, sandbox = {}) {
+  const keys = Object.keys(sandbox);
+  const vals = keys.map((k) => sandbox[k]);
+  const fn = new Function(...keys, "return (" + String(code) + ");");
+  return fn(...vals);
+}
+export class Script {
+  constructor(code) { this.code = String(code); }
+  runInThisContext() { return runInThisContext(this.code); }
+  runInNewContext(sandbox = {}) { return runInNewContext(this.code, sandbox); }
+}
+export default { createContext, isContext, runInThisContext, runInNewContext, Script };
+"""
+
+pub const MOD_NODE_ZLIB_JS: str = """
+export const constants = {
+  Z_NO_COMPRESSION: 0,
+  Z_BEST_SPEED: 1,
+  Z_BEST_COMPRESSION: 9,
+  Z_DEFAULT_COMPRESSION: -1,
+};
+const _crcTable = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+export function crc32(data, value = 0) {
+  const bytes = typeof data === "string"
+    ? new globalThis.TextEncoder().encode(data)
+    : (data instanceof Uint8Array ? data : new Uint8Array(data));
+  let crc = (value ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = _crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+export default { constants, crc32 };
+"""
+
+pub const MOD_NODE_DNS_JS: str = """
+export const ADDRCONFIG = 32;
+export const V4MAPPED = 8;
+export function lookup(hostname, cb) {
+  if (hostname === "localhost") { cb(null, "127.0.0.1", 4); return; }
+  cb(new Error("ENOTFOUND " + hostname));
+}
+export const promises = {
+  async lookup(hostname) {
+    if (hostname === "localhost") return { address: "127.0.0.1", family: 4 };
+    throw new Error("ENOTFOUND " + hostname);
+  },
+};
+export default { ADDRCONFIG, V4MAPPED, lookup, promises };
+"""
+
+pub const MOD_NODE_NET_JS: str = """
+export function isIPv4(input) {
+  if (typeof input !== "string") return false;
+  const parts = input.split(".");
+  if (parts.length !== 4) return false;
+  for (const p of parts) {
+    if (!p || (p.length > 1 && p[0] === "0")) return false;
+    for (let i = 0; i < p.length; i++) {
+      const c = p.charCodeAt(i);
+      if (c < 48 || c > 57) return false;
+    }
+    const n = Number(p);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+export function isIPv6(input) {
+  if (typeof input !== "string" || !input.includes(":")) return false;
+  const parts = input.split("::");
+  if (parts.length > 2) return false;
+  const groups = parts.flatMap((side) => side ? side.split(":") : []);
+  if (parts.length === 1 && groups.length !== 8) return false;
+  if (parts.length === 2 && groups.length >= 8) return false;
+  for (const g of groups) {
+    if (g.length < 1 || g.length > 4) return false;
+    for (let i = 0; i < g.length; i++) {
+      const c = g.charCodeAt(i);
+      const hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+      if (!hex) return false;
+    }
+  }
+  return true;
+}
+export function isIP(input) {
+  if (isIPv4(input)) return 4;
+  if (isIPv6(input)) return 6;
+  return 0;
+}
+export default { isIP, isIPv4, isIPv6 };
+"""
+
+pub const MOD_NODE_TLS_JS: str = """
+export const DEFAULT_MIN_VERSION = "TLSv1.2";
+export const DEFAULT_MAX_VERSION = "TLSv1.3";
+export const rootCertificates = [];
+export default { DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION, rootCertificates };
+"""

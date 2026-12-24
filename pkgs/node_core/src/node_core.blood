@@ -219,6 +219,13 @@ pub fn all_node_modules() -> Vec<NodeModule> {
     mods.push(NodeModule { specifier: "node:string_decoder", source: MOD_NODE_STRING_DECODER_JS })
     mods.push(NodeModule { specifier: "node:diagnostics_channel", source: MOD_NODE_DIAGNOSTICS_CHANNEL_JS })
     mods.push(NodeModule { specifier: "node:module", source: MOD_NODE_MODULE_JS })
+    mods.push(NodeModule { specifier: "node:http", source: MOD_NODE_HTTP_JS })
+    mods.push(NodeModule { specifier: "node:https", source: MOD_NODE_HTTPS_JS })
+    mods.push(NodeModule { specifier: "node:vm", source: MOD_NODE_VM_JS })
+    mods.push(NodeModule { specifier: "node:zlib", source: MOD_NODE_ZLIB_JS })
+    mods.push(NodeModule { specifier: "node:dns", source: MOD_NODE_DNS_JS })
+    mods.push(NodeModule { specifier: "node:net", source: MOD_NODE_NET_JS })
+    mods.push(NodeModule { specifier: "node:tls", source: MOD_NODE_TLS_JS })
     mods
 }
 
@@ -246,6 +253,13 @@ pub fn node_module_source(specifier: str) -> Option<str> {
         "node:string_decoder" => .Some(MOD_NODE_STRING_DECODER_JS),
         "node:diagnostics_channel" => .Some(MOD_NODE_DIAGNOSTICS_CHANNEL_JS),
         "node:module" => .Some(MOD_NODE_MODULE_JS),
+        "node:http" => .Some(MOD_NODE_HTTP_JS),
+        "node:https" => .Some(MOD_NODE_HTTPS_JS),
+        "node:vm" => .Some(MOD_NODE_VM_JS),
+        "node:zlib" => .Some(MOD_NODE_ZLIB_JS),
+        "node:dns" => .Some(MOD_NODE_DNS_JS),
+        "node:net" => .Some(MOD_NODE_NET_JS),
+        "node:tls" => .Some(MOD_NODE_TLS_JS),
         _ => .None,
     }
 }

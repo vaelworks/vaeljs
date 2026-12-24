@@ -322,3 +322,37 @@ test "lite_core runtime enforces Permissions.deny_all on fs, env, exec, and net 
         assert(ns == "{\"count\":4}")
     }
 }
+
+test "lite_core runtime executes node:http, node:vm, node:zlib, node:net, node:dns, node:tls" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { STATUS_CODES } from "node:http";
+            import { runInNewContext } from "node:vm";
+            import { crc32 } from "node:zlib";
+            import { isIP, isIPv4, isIPv6 } from "node:net";
+            import { promises as dns } from "node:dns";
+            import { DEFAULT_MAX_VERSION } from "node:tls";
+            import { strictEqual } from "node:assert";
+
+            strictEqual(STATUS_CODES[200], "OK");
+            strictEqual(runInNewContext("a + b", { a: 20, b: 22 }), 42);
+            strictEqual(crc32("hello"), 907060870);
+            strictEqual(isIP("127.0.0.1"), 4);
+            strictEqual(isIP("::1"), 6);
+            strictEqual(isIP("nope"), 0);
+            strictEqual(isIPv4("10.0.0.1"), true);
+            strictEqual(isIPv6("2001:db8::1"), true);
+            const loc = await dns.lookup("localhost");
+            strictEqual(loc.address, "127.0.0.1");
+            strictEqual(DEFAULT_MAX_VERSION, "TLSv1.3");
+            export const ok = true;
+            """,
+            "batch3.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}

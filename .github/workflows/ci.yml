@@ -1,0 +1,187 @@
+# Blood-only CI for vaeljs (`vjs` V8 + `vjs-lite` QuickJS-NG).
+# Replaces all legacy Rust workflows on the `blood` branch.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'blood' && github.ref_name != 'dev' }}
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  RUSTY_V8_VERSION: "v158.1.0"
+
+jobs:
+  blood-unix:
+    name: blood (${{ matrix.slug }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            runs-on: ubuntu-24.04
+            v8_archive: librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
+            v8_sha256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+          - slug: linux-arm64
+            runs-on: ubuntu-24.04-arm
+            v8_archive: librusty_v8_release_aarch64-unknown-linux-gnu.a.gz
+            v8_sha256: cba08428385cbcd7f62e0ebd47646a65656372d6e762356f7212cb0d5dfafbe7
+          - slug: macos-arm64
+            runs-on: macos-15
+            v8_archive: librusty_v8_release_aarch64-apple-darwin.a.gz
+            v8_sha256: f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985
+          - slug: macos-amd64
+            runs-on: macos-15-intel
+            v8_archive: librusty_v8_release_x86_64-apple-darwin.a.gz
+            v8_sha256: 7df8397d1e516232b0d773368c346f9d1e242bc6819a1304391d3e565708e603
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Ensure clang >= 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -s)" in
+            Darwin)
+              clang --version
+              ;;
+            Linux)
+              major="$(clang --version 2>/dev/null | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)"
+              if [ -z "$major" ] || [ "$major" -lt 16 ]; then
+                sudo apt-get update
+                sudo apt-get install -y clang
+              fi
+              clang --version
+              ;;
+          esac
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version & fetch locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+
+      - name: Check, lint, and test QuickJS-NG & pure-Blood packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core
+
+      - name: Build and smoke-test vjs-lite
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build pkgs/vjs_lite -o dist/vjs-lite
+          ./dist/vjs-lite --version
+          test "$(./dist/vjs-lite eval '20 + 22')" = "42"
+          test "$(./dist/vjs-lite eval -m 'export const x = await Promise.resolve(7);')" = '{"x":7}'
+          printf 'const a = 6;\na * 7\n.exit\n' | ./dist/vjs-lite repl | grep -qx '42'
+
+      - name: Fetch and verify pinned rusty_v8 archive
+        shell: bash
+        env:
+          V8_ARCHIVE: ${{ matrix.v8_archive }}
+          V8_SHA256: ${{ matrix.v8_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p pkgs/v8/lib
+          url="https://github.com/denoland/rusty_v8/releases/download/${RUSTY_V8_VERSION}/${V8_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "$url" -o "$RUNNER_TEMP/${V8_ARCHIVE}"
+          case "$(uname -s)" in
+            Darwin) echo "${V8_SHA256}  $RUNNER_TEMP/${V8_ARCHIVE}" | shasum -a 256 -c ;;
+            Linux)  echo "${V8_SHA256}  $RUNNER_TEMP/${V8_ARCHIVE}" | sha256sum --check --strict ;;
+          esac
+          gzip -dc "$RUNNER_TEMP/${V8_ARCHIVE}" > pkgs/v8/lib/librusty_v8.a
+
+      - name: Check and lint V8 packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check pkgs/v8 pkgs/core pkgs/vjs
+          blood lint pkgs/v8 pkgs/core pkgs/vjs
+
+  blood-windows:
+    name: blood (${{ matrix.slug }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: windows-amd64
+            runs-on: windows-2025
+          - slug: windows-arm64
+            runs-on: windows-11-arm
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git for LF endings
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          curl.exe --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 `
+            "https://raw.githubusercontent.com/neotales/blood-lang/${env:BLOOD_INSTALLER_REF}/install.ps1" `
+            -o "$env:RUNNER_TEMP\install-blood.ps1"
+          $env:BLOOD_INSTALL_DIR = "$env:RUNNER_TEMP\blood-bin"
+          $env:BLOOD_TOOLCHAIN_DIR = "$env:RUNNER_TEMP\blood-toolchains"
+          & "$env:RUNNER_TEMP\install-blood.ps1"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\blood-bin" -Encoding utf8
+
+      - name: Check, lint, test, and build vjs-lite
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood --version
+          blood pkg fetch
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood build pkgs/vjs_lite -o dist/vjs-lite.exe
+          .\dist\vjs-lite.exe --version
+          $sum = .\dist\vjs-lite.exe eval "20 + 22"
+          if ($sum.Trim() -ne "42") { throw "Expected 42, got '$sum'" }
