@@ -1,6 +1,9 @@
 # GitHub Actions Workflows (`blood` Branch)
 
-All legacy Rust/Cargo workflows have been removed on the `blood` branch and replaced with Blood-only pipelines:
+All compilation runs on `ubuntu-24.04` runners, and target OS runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-2025`) only download the pre-built binary and execute the portable JS conformance suite (`tests/js/*/*.test.js`):
 
-- **[ci.yml](ci.yml)**: Runs on pushes, pull requests, and manual dispatch across Linux (`amd64`, `arm64`), macOS (`arm64`, `amd64`), and Windows (`amd64`, `arm64`). Installs pinned Blood `0.0.19` via `neotales/blood-lang`, fetches locked `.Blood` dependencies, runs `blood check`, `blood lint`, `blood test`, verifies pinned `rusty_v8` `v158.1.0` archives, and builds + smoke-tests `vjs-lite`.
-- **[release.yml](release.yml)**: Tag-only (`v*`) release workflow. Verifies annotated tags, builds & tests across all 6 target platforms, generates `SHA256SUMS.txt`, attests SLSA build provenance, and publishes an immutable GitHub Release.
+- **[ci.yml](ci.yml)**:
+  - `check-and-unit-tests` (`ubuntu-24.04`): runs `blood check`, `blood lint`, and `blood test` across all Blood packages, plus verifies pinned `rusty_v8` `v158.1.0`.
+  - `cross-build` (`ubuntu-24.04`): builds `linux-amd64` natively, cross-builds `linux-arm64` and `macos-arm64` via `zig cc` (`scripts/blood-zig-cc.sh`), and cross-builds `windows-amd64` via `clang` + `lld-link` + `xwin` (`scripts/blood-win-cc.sh`).
+  - `e2e` (native OS runners): downloads the pre-built binary and runs `vjs-lite test tests/js/*/*.test.js` with zero compiler/Blood installation on macOS/Windows/Linux-arm64.
+- **[release.yml](release.yml)**: Tag-only (`v*`) release pipeline using the same Ubuntu cross-build + native-OS e2e verification flow, followed by `SHA256SUMS.txt`, SLSA build provenance attestation, and immutable GitHub Release publishing.

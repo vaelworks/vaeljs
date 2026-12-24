@@ -1,5 +1,4 @@
-/* Cross-platform dynamic FFI shim for vaeljs.ffi (dlopen/LoadLibrary + libffi). */
-#include <ffi.h>
+/* Cross-platform zero-dependency dynamic FFI shim for vaeljs.ffi (dlopen/LoadLibrary). */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +12,6 @@
 
 #define VAEL_FFI_MAX_ARGS 64
 
-/* Type tags matching vaeljs.ffi.FfiType */
 enum {
     TY_VOID = 0,
     TY_BOOL = 1,
@@ -44,25 +42,12 @@ static void write_err(const char *msg, uint8_t *buf, size_t cap, size_t *out_len
     }
 }
 
-static ffi_type *to_libffi_type(uint8_t tag) {
-    switch (tag) {
-        case TY_VOID: return &ffi_type_void;
-        case TY_BOOL: return &ffi_type_uint8;
-        case TY_CHAR: return &ffi_type_schar;
-        case TY_I8:   return &ffi_type_sint8;
-        case TY_U8:   return &ffi_type_uint8;
-        case TY_I16:  return &ffi_type_sint16;
-        case TY_U16:  return &ffi_type_uint16;
-        case TY_I32:  return &ffi_type_sint32;
-        case TY_U32:  return &ffi_type_uint32;
-        case TY_I64:  return &ffi_type_sint64;
-        case TY_U64:  return &ffi_type_uint64;
-        case TY_F32:  return &ffi_type_float;
-        case TY_F64:  return &ffi_type_double;
-        case TY_PTR:  return &ffi_type_pointer;
-        case TY_STR:  return &ffi_type_pointer;
-        default:      return NULL;
-    }
+static int is_valid_type(uint8_t tag) {
+    return tag <= TY_STR;
+}
+
+static int is_float_type(uint8_t tag) {
+    return tag == TY_F32 || tag == TY_F64;
 }
 
 int32_t vael_ffi_open(
@@ -187,38 +172,25 @@ int32_t vael_ffi_call(
     (void)str_blob_len;
     (void)str_offsets_len;
     (void)str_lens_len;
+
     if (sym_addr == 0) {
         write_err("null symbol address", err_buf, err_cap, err_len);
         return -1;
     }
-    if (argc > VAEL_FFI_MAX_ARGS) {
-        write_err("too many FFI arguments", err_buf, err_cap, err_len);
+    if (argc > 8 || argc > VAEL_FFI_MAX_ARGS) {
+        write_err("FFI call exceeds supported argument count (max 8)", err_buf, err_cap, err_len);
         return -1;
     }
-
-    ffi_type *rtype = to_libffi_type(ret_tag);
-    if (!rtype) {
+    if (!is_valid_type(ret_tag)) {
         write_err("unsupported return type", err_buf, err_cap, err_len);
         return -1;
     }
 
-    ffi_type *atypes[VAEL_FFI_MAX_ARGS];
-    void *avalues[VAEL_FFI_MAX_ARGS];
-
-    /* Storage slots for each argument */
-    uint8_t  v_u8[VAEL_FFI_MAX_ARGS];
-    int8_t   v_i8[VAEL_FFI_MAX_ARGS];
-    uint16_t v_u16[VAEL_FFI_MAX_ARGS];
-    int16_t  v_i16[VAEL_FFI_MAX_ARGS];
-    uint32_t v_u32[VAEL_FFI_MAX_ARGS];
-    int32_t  v_i32[VAEL_FFI_MAX_ARGS];
-    uint64_t v_u64[VAEL_FFI_MAX_ARGS];
-    int64_t  v_i64[VAEL_FFI_MAX_ARGS];
-    float    v_f32[VAEL_FFI_MAX_ARGS];
-    double   v_f64[VAEL_FFI_MAX_ARGS];
-    void    *v_ptr[VAEL_FFI_MAX_ARGS];
-    char    *owned_strs[VAEL_FFI_MAX_ARGS];
-    memset(owned_strs, 0, sizeof(owned_strs));
+    uintptr_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double fa[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    char *owned_strs[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    int all_float = (argc > 0);
+    int any_float = 0;
 
     for (uint32_t i = 0; i < argc; i++) {
         uint8_t tag = arg_tags[i];
@@ -226,26 +198,16 @@ int32_t vael_ffi_call(
             write_err("void is not valid in argument position", err_buf, err_cap, err_len);
             goto cleanup_err;
         }
-        atypes[i] = to_libffi_type(tag);
-        if (!atypes[i]) {
+        if (!is_valid_type(tag)) {
             write_err("unsupported argument type", err_buf, err_cap, err_len);
             goto cleanup_err;
         }
-        switch (tag) {
-            case TY_BOOL: v_u8[i] = arg_bits[i] ? 1 : 0; avalues[i] = &v_u8[i]; break;
-            case TY_CHAR:
-            case TY_I8:   v_i8[i] = (int8_t)arg_bits[i]; avalues[i] = &v_i8[i]; break;
-            case TY_U8:   v_u8[i] = (uint8_t)arg_bits[i]; avalues[i] = &v_u8[i]; break;
-            case TY_I16:  v_i16[i] = (int16_t)arg_bits[i]; avalues[i] = &v_i16[i]; break;
-            case TY_U16:  v_u16[i] = (uint16_t)arg_bits[i]; avalues[i] = &v_u16[i]; break;
-            case TY_I32:  v_i32[i] = (int32_t)arg_bits[i]; avalues[i] = &v_i32[i]; break;
-            case TY_U32:  v_u32[i] = (uint32_t)arg_bits[i]; avalues[i] = &v_u32[i]; break;
-            case TY_I64:  v_i64[i] = (int64_t)arg_bits[i]; avalues[i] = &v_i64[i]; break;
-            case TY_U64:  v_u64[i] = arg_bits[i]; avalues[i] = &v_u64[i]; break;
-            case TY_F32:  v_f32[i] = (float)arg_f64s[i]; avalues[i] = &v_f32[i]; break;
-            case TY_F64:  v_f64[i] = arg_f64s[i]; avalues[i] = &v_f64[i]; break;
-            case TY_PTR:  v_ptr[i] = (void *)(uintptr_t)arg_bits[i]; avalues[i] = &v_ptr[i]; break;
-            case TY_STR: {
+        if (is_float_type(tag)) {
+            any_float = 1;
+            fa[i] = arg_f64s[i];
+        } else {
+            all_float = 0;
+            if (tag == TY_STR) {
                 uint64_t off = str_offsets[i];
                 uint64_t slen = str_lens[i];
                 char *s = (char *)malloc((size_t)slen + 1);
@@ -253,68 +215,77 @@ int32_t vael_ffi_call(
                     write_err("out of memory", err_buf, err_cap, err_len);
                     goto cleanup_err;
                 }
-                if (slen > 0 && str_blob) {
-                    memcpy(s, str_blob + off, (size_t)slen);
-                }
+                if (slen > 0 && str_blob) memcpy(s, str_blob + off, (size_t)slen);
                 s[slen] = '\0';
                 owned_strs[i] = s;
-                v_ptr[i] = s;
-                avalues[i] = &v_ptr[i];
-                break;
+                a[i] = (uintptr_t)s;
+            } else {
+                a[i] = (uintptr_t)arg_bits[i];
             }
-            default:
-                write_err("unsupported argument type", err_buf, err_cap, err_len);
-                goto cleanup_err;
         }
-    }
-
-    ffi_cif cif;
-    if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, argc, rtype, argc > 0 ? atypes : NULL) != FFI_OK) {
-        write_err("ffi_prep_cif failed", err_buf, err_cap, err_len);
-        goto cleanup_err;
     }
 
     if (out_bits) *out_bits = 0;
     if (out_f64) *out_f64 = 0.0;
 
-    union {
-        ffi_arg arg;
-        ffi_sarg sarg;
-        uint64_t u64;
-        int64_t i64;
-        float f32;
-        double f64;
-        void *ptr;
-    } rval;
-    memset(&rval, 0, sizeof(rval));
-
-    void (*fn)(void) = (void (*)(void))(uintptr_t)sym_addr;
-    ffi_call(&cif, fn, &rval, argc > 0 ? avalues : NULL);
-
-    switch (ret_tag) {
-        case TY_VOID: break;
-        case TY_BOOL: if (out_bits) *out_bits = (uint8_t)rval.arg ? 1 : 0; break;
-        case TY_CHAR:
-        case TY_I8:   if (out_bits) *out_bits = (uint64_t)(int64_t)(int8_t)rval.sarg; break;
-        case TY_U8:   if (out_bits) *out_bits = (uint64_t)(uint8_t)rval.arg; break;
-        case TY_I16:  if (out_bits) *out_bits = (uint64_t)(int64_t)(int16_t)rval.sarg; break;
-        case TY_U16:  if (out_bits) *out_bits = (uint64_t)(uint16_t)rval.arg; break;
-        case TY_I32:  if (out_bits) *out_bits = (uint64_t)(int64_t)(int32_t)rval.sarg; break;
-        case TY_U32:  if (out_bits) *out_bits = (uint64_t)(uint32_t)rval.arg; break;
-        case TY_I64:  if (out_bits) *out_bits = (uint64_t)rval.i64; break;
-        case TY_U64:  if (out_bits) *out_bits = rval.u64; break;
-        case TY_F32:  if (out_f64) *out_f64 = (double)rval.f32; break;
-        case TY_F64:  if (out_f64) *out_f64 = rval.f64; break;
-        case TY_PTR:
-        case TY_STR:  if (out_bits) *out_bits = (uint64_t)(uintptr_t)rval.ptr; break;
-        default: break;
+    if (any_float && !all_float) {
+        write_err("mixed float and integer FFI signatures are not supported in zero-dep mode", err_buf, err_cap, err_len);
+        goto cleanup_err;
     }
 
-    for (uint32_t i = 0; i < argc; i++) free(owned_strs[i]);
+    if (is_float_type(ret_tag)) {
+        double r = 0.0;
+        if (all_float) {
+            if (argc == 1) r = ((double (*)(double))(uintptr_t)sym_addr)(fa[0]);
+            else if (argc == 2) r = ((double (*)(double, double))(uintptr_t)sym_addr)(fa[0], fa[1]);
+            else if (argc == 3) r = ((double (*)(double, double, double))(uintptr_t)sym_addr)(fa[0], fa[1], fa[2]);
+            else {
+                write_err("unsupported float argument arity", err_buf, err_cap, err_len);
+                goto cleanup_err;
+            }
+        } else {
+            if (argc == 0) r = ((double (*)(void))(uintptr_t)sym_addr)();
+            else if (argc == 1) r = ((double (*)(uintptr_t))(uintptr_t)sym_addr)(a[0]);
+            else if (argc == 2) r = ((double (*)(uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1]);
+            else {
+                write_err("unsupported integer-to-float argument arity", err_buf, err_cap, err_len);
+                goto cleanup_err;
+            }
+        }
+        if (out_f64) *out_f64 = r;
+    } else {
+        uint64_t r = 0;
+        switch (argc) {
+            case 0: r = ((uint64_t (*)(void))(uintptr_t)sym_addr)(); break;
+            case 1: r = ((uint64_t (*)(uintptr_t))(uintptr_t)sym_addr)(a[0]); break;
+            case 2: r = ((uint64_t (*)(uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1]); break;
+            case 3: r = ((uint64_t (*)(uintptr_t, uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1], a[2]); break;
+            case 4: r = ((uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1], a[2], a[3]); break;
+            case 5: r = ((uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1], a[2], a[3], a[4]); break;
+            case 6: r = ((uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+            case 7: r = ((uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]); break;
+            case 8: r = ((uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))(uintptr_t)sym_addr)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]); break;
+            default: break;
+        }
+        switch (ret_tag) {
+            case TY_VOID: break;
+            case TY_BOOL: if (out_bits) *out_bits = (r & 0xff) ? 1 : 0; break;
+            case TY_CHAR:
+            case TY_I8:   if (out_bits) *out_bits = (uint64_t)(int64_t)(int8_t)(r & 0xff); break;
+            case TY_U8:   if (out_bits) *out_bits = (uint64_t)(uint8_t)(r & 0xff); break;
+            case TY_I16:  if (out_bits) *out_bits = (uint64_t)(int64_t)(int16_t)(r & 0xffff); break;
+            case TY_U16:  if (out_bits) *out_bits = (uint64_t)(uint16_t)(r & 0xffff); break;
+            case TY_I32:  if (out_bits) *out_bits = (uint64_t)(int64_t)(int32_t)(r & 0xffffffffu); break;
+            case TY_U32:  if (out_bits) *out_bits = (uint64_t)(uint32_t)(r & 0xffffffffu); break;
+            default:      if (out_bits) *out_bits = r; break;
+        }
+    }
+
+    for (uint32_t i = 0; i < 8; i++) free(owned_strs[i]);
     return 0;
 
 cleanup_err:
-    for (uint32_t i = 0; i < argc; i++) free(owned_strs[i]);
+    for (uint32_t i = 0; i < 8; i++) free(owned_strs[i]);
     return -1;
 }
 
