@@ -1,0 +1,290 @@
+/// Tests for `vaeljs.os_native`.
+namespace vaeljs.os_native
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+test "is_tty returns false for negative fd and handles stdio fds" {
+    provide { Native } {
+        assert(!is_tty(-1i32))
+        let _stdin_tty = is_tty(0i32)
+        let _stdout_tty = is_tty(1i32)
+    }
+}
+
+test "hostname is non-empty and cpu_count is at least 1" {
+    provide { Native } {
+        let host = hostname()
+        assert(!host.is_empty())
+        assert(cpu_count() >= 1u32)
+    }
+}
+
+test "homedir and tmpdir resolve env variables and fallbacks" {
+    provide { std.sys.Env.Empty } {
+        assert(homedir() == "")
+        assert(tmpdir() == "/tmp")
+    }
+
+    let posix_map = std.sys.EnvMap.from([
+        ("HOME", "/home/tester"),
+        ("TMPDIR", "/var/tmp/custom"),
+    ])?
+    provide { std.sys.Env.Fixed(posix_map) } {
+        assert(homedir() == "/home/tester")
+        assert(tmpdir() == "/var/tmp/custom")
+    }
+
+    let win_map = std.sys.EnvMap.from([
+        ("HOME", ""),
+        ("USERPROFILE", "C:\\Users\\tester"),
+        ("TMPDIR", ""),
+    ])?
+    provide { std.sys.Env.Fixed(win_map) } {
+        assert(homedir() == "C:\\Users\\tester")
+        assert(tmpdir() == "C:\\Windows\\Temp")
+    }
+
+    let temp_fallback_map = std.sys.EnvMap.from([
+        ("TMPDIR", ""),
+        ("TEMP", "/tmp/from-temp"),
+        ("TMP", "/tmp/from-tmp"),
+    ])?
+    provide { std.sys.Env.Fixed(temp_fallback_map) } {
+        assert(tmpdir() == "/tmp/from-temp")
+    }
+
+    let tmp_only_map = std.sys.EnvMap.from([
+        ("TMP", "/tmp/only-tmp"),
+    ])?
+    provide { std.sys.Env.Fixed(tmp_only_map) } {
+        assert(tmpdir() == "/tmp/only-tmp")
+    }
+}
+
+test "dns_lookup resolves localhost and rejects invalid hostnames" {
+    provide { Native } {
+        let res = dns_lookup("localhost")?
+        let is_v4 = res.address == "127.0.0.1" && res.family == 4u8
+        let is_v6 = res.address == "::1" && res.family == 6u8
+        assert(is_v4 || is_v6)
+
+        let empty_invalid = try {
+            let _ = dns_lookup("")?
+            false
+        } catch {
+            e => match e {
+                .InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert(empty_invalid)
+
+        let ctrl_invalid = try {
+            let _ = dns_lookup("local\nhost")?
+            false
+        } catch {
+            e => match e {
+                .InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert(ctrl_invalid)
+
+        let long_buf = std.bytes.Bytes.with_capacity(254)
+        for _ in 0..254 {
+            long_buf.push_byte('a')
+        }
+        let long_host = long_buf.to_str() ?? ""
+        assert(long_host.len() == 254)
+        let long_invalid = try {
+            let _ = dns_lookup(long_host)?
+            false
+        } catch {
+            e => match e {
+                .InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert(long_invalid)
+
+        // Embedded NUL byte
+        let nul_buf = std.bytes.Bytes.new()
+        nul_buf.push_str("local")
+        nul_buf.push_byte(0x00u8)
+        nul_buf.push_str("host")
+        let nul_host = nul_buf.to_str() ?? ""
+        let nul_invalid = try {
+            let _ = dns_lookup(nul_host)?
+            false
+        } catch {
+            e => match e {
+                .InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert(nul_invalid)
+
+        // DEL (0x7f) byte
+        let del_buf = std.bytes.Bytes.new()
+        del_buf.push_str("local")
+        del_buf.push_byte(0x7fu8)
+        del_buf.push_str("host")
+        let del_host = del_buf.to_str() ?? ""
+        let del_invalid = try {
+            let _ = dns_lookup(del_host)?
+            false
+        } catch {
+            e => match e {
+                .InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert(del_invalid)
+
+        // Space byte
+        let space_invalid = try {
+            let _ = dns_lookup("local host")?
+            false
+        } catch {
+            e => match e {
+                .InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert(space_invalid)
+    }
+}
+
+test "stat_json, readdir_json, copy_file, rename_path, and remove_path work via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/work")?
+        std.sys.Fs.create_dir("/work/sub")?
+        std.sys.Fs.write("/work/a.txt", str_bytes("hello"))?
+        std.sys.Fs.write("/work/sub/nested.txt", str_bytes("nested"))?
+
+        assert(stat_json("/work/a.txt")? == "{\"isFile\":true,\"isDirectory\":false,\"size\":5}")
+        assert(stat_json("/work")? == "{\"isFile\":false,\"isDirectory\":true,\"size\":0}")
+
+        let listing = readdir_json("/work")?
+        assert(listing == "[\"a.txt\",\"sub\"]" || listing == "[\"sub\",\"a.txt\"]")
+
+        copy_file("/work/a.txt", "/work/b.txt")?
+        assert(stat_json("/work/b.txt")? == "{\"isFile\":true,\"isDirectory\":false,\"size\":5}")
+        assert(std.sys.Fs.read_text("/work/b.txt")? == "hello")
+
+        rename_path("/work/b.txt", "/work/c.txt")?
+        assert(stat_json("/work/c.txt")? == "{\"isFile\":true,\"isDirectory\":false,\"size\":5}")
+        let old_missing = try {
+            let _ = stat_json("/work/b.txt")?
+            false
+        } catch {
+            e => match e {
+                .IoFailed { .. } => true,
+                _ => false,
+            },
+        }
+        assert(old_missing)
+
+        remove_path("/work/c.txt", false)?
+        let removed_file = try {
+            let _ = stat_json("/work/c.txt")?
+            false
+        } catch {
+            e => match e {
+                .IoFailed { .. } => true,
+                _ => false,
+            },
+        }
+        assert(removed_file)
+
+        remove_path("/work/sub", true)?
+        let removed_dir = try {
+            let _ = stat_json("/work/sub")?
+            false
+        } catch {
+            e => match e {
+                .IoFailed { .. } => true,
+                _ => false,
+            },
+        }
+        assert(removed_dir)
+
+        // Error cases on missing paths
+        let stat_missing = try {
+            let _ = stat_json("/does/not/exist")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(stat_missing)
+
+        let readdir_missing = try {
+            let _ = readdir_json("/does/not/exist")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(readdir_missing)
+
+        let copy_missing = try {
+            copy_file("/does/not/exist", "/work/out.txt")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_missing)
+
+        let rename_missing = try {
+            rename_path("/does/not/exist", "/work/out.txt")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(rename_missing)
+
+        let remove_missing = try {
+            remove_path("/does/not/exist", false)?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(remove_missing)
+
+        // Recursive remove is idempotent on missing paths
+        remove_path("/does/not/exist", true)?
+    }
+}
+
+test "stat_json follows symlinks and readdir_json escapes special characters via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/links")?
+        std.sys.Fs.write("/links/target.txt", str_bytes("symlinked"))?
+        std.sys.Fs.symlink("/links/target.txt", "/links/alias.txt")?
+        assert(stat_json("/links/alias.txt")? == "{\"isFile\":true,\"isDirectory\":false,\"size\":9}")
+
+        std.sys.Fs.create_dir("/esc")?
+        let weird_buf = std.bytes.Bytes.new()
+        weird_buf.push_str("/esc/q\"t\t")
+        weird_buf.push_byte(0x01u8)
+        let weird_path = weird_buf.to_str() ?? ""
+        std.sys.Fs.write(weird_path, str_bytes("x"))?
+        let listing = readdir_json("/esc")?
+        assert(listing == "[\"q\\\"t\\t\\u0001\"]")
+    }
+
+    // Exercise backslash, quote, and control-character JSON escaping directly
+    let esc = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a\"b\\c\n\r\t")
+    raw.push_byte(0x08u8)
+    raw.push_byte(0x0cu8)
+    raw.push_byte(0x01u8)
+    push_json_escaped(mut esc, raw.to_str() ?? "")
+    assert((esc.to_str() ?? "") == "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\"")
+}
