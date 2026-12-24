@@ -251,15 +251,28 @@ test "lite_core parity: node:ffi dlopen calls C strlen/abs and denies when Permi
     }
 }
 
-test "lite_core parity: executes portable JS/TS conformance suite under tests/js/" {
+test "lite_core parity: executes portable JS conformance suite under tests/js/" {
     provide { std.sys.Host } {
         provide { vaeljs.quickjs.Native, HostOps } {
             let files: Vec<str> = [
-                "tests/js/01_web_globals.test.mjs",
-                "tests/js/02_vael_builtins.test.mjs",
-                "tests/js/03_node_core.test.mjs",
-                "tests/js/04_typescript_and_esm.test.ts",
-                "tests/js/05_ffi.test.mjs",
+                "tests/js/web/encoding.test.js",
+                "tests/js/web/url.test.js",
+                "tests/js/web/fetch.test.js",
+                "tests/js/web/timers.test.js",
+                "tests/js/vael/core.test.js",
+                "tests/js/vael/fmt_strings.test.js",
+                "tests/js/vael/async.test.js",
+                "tests/js/vael/crypto_uuid.test.js",
+                "tests/js/vael/data_formats.test.js",
+                "tests/js/vael/sqlite_exec.test.js",
+                "tests/js/node/path_url.test.js",
+                "tests/js/node/events_util.test.js",
+                "tests/js/node/buffer_crypto.test.js",
+                "tests/js/node/streams.test.js",
+                "tests/js/node/runtime.test.js",
+                "tests/js/node/net_vm_zlib.test.js",
+                "tests/js/ffi/ffi.test.js",
+                "tests/js/esm/esm_regexp.test.js",
             ]
             for f in files {
                 let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?

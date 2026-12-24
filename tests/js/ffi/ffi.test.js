@@ -1,4 +1,3 @@
-// System-language-agnostic node:ffi & vael:ffi dynamic FFI conformance tests.
 import { test } from "vael:test";
 import { strictEqual, throws } from "node:assert/strict";
 import { dlopen, types } from "node:ffi";
