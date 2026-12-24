@@ -1,0 +1,281 @@
+/// Tests for `vaeljs.std` real compression (raw DEFLATE, zlib, gzip, Brotli,
+/// CRC-32): round-trips, compression ratio, RFC 1952/RFC 7932 interop vectors,
+/// and checksum/truncation rejection.
+namespace vaeljs.std
+
+/// RFC 7932 Brotli stream for the empty input (reference encoder, quality 11).
+priv const BROTLI_EMPTY: [u8; 1] = b";"
+
+/// RFC 7932 Brotli stream for `hello world\n` (reference encoder).
+priv const BROTLI_HELLO: [u8; 16] = b"\x8b\x05\x80hello world\x0a\x03"
+
+/// RFC 7932 Brotli stream for `The quick brown fox jumps over the lazy dog.\n`.
+priv const BROTLI_SMALL: [u8; 49] = b"\x0b\x16\x80The quick brown fox jumps over the lazy dog.\x0a\x03"
+
+/// RFC 7932 Brotli stream (quality 11) for the 60x-repeated prose sentence in
+/// the Brotli tests below; exercises backreferences and the static dictionary.
+priv const BROTLI_PROSE: [u8; 91] = b"\x1b\xfb0\x80\x05tc\xfd%\xbdd[\x1b\x08\xf2\xa0A\x9d\x1c\xb0\xff{A\x80-\xb0\x04\x0a,a\xcbml}\x03\xeb\x15B\xa2t\x00\xc4\xcc(\x90\x08\x88\xf2\x10\xe9~8\x92\xeb\xfc\x90:\xcb$\x97\xf9\x8b/\xf2\xd4\x1b\xa2\xbf0S+\x02\xc32\xeflH\x9a\xe8=\xbb\xb9>\xe0\xa7\xf9\x97\x9f\x00\xa8\x11"
+
+/// RFC 7932 Brotli stream (reference encoder `brotli -q 11`) for exactly
+/// 16 MiB (16_777_216) zero bytes; the decompression-bomb boundary success case.
+priv const BROTLI_ZEROS_16MIB: [u8; 14] = b"\xcf\xff\xff\x7f\xf8\x27\x00\xe2\xb1\x40\x20\xf7\xfe\x7f"
+
+/// RFC 7932 Brotli stream (reference encoder `brotli -q 11`) for 16 MiB + 1
+/// (16_777_217) zero bytes; the decompression-bomb boundary rejection case.
+priv const BROTLI_ZEROS_16MIB_PLUS_1: [u8; 19] = b"\xcf\xff\xff\x7f\xf8\x27\x00\xe2\xb1\x40\x20\xf7\xfe\x1f\x00\x00\x01\x00\x03"
+
+/// RFC 1952 gzip member for `hello` (MTIME=0, OS=255): 10-byte header, one
+/// fixed-Huffman DEFLATE block, CRC-32 trailer, ISIZE trailer.
+priv const GZIP_HELLO: [u8; 25] = [31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 255u8, 203u8, 72u8, 205u8, 201u8, 201u8, 7u8, 0u8, 134u8, 166u8, 16u8, 54u8, 5u8, 0u8, 0u8, 0u8]
+
+priv fn cb_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Asserts `payload` survives a round-trip through each of the raw-DEFLATE,
+/// zlib, and gzip codec pairs.
+priv fn cb_roundtrip(payload: [u8]) fails { Error } {
+    assert(cb_eq(inflate_raw(deflate_raw(payload))?, payload))
+    assert(cb_eq(inflate_zlib(deflate_zlib(payload))?, payload))
+    assert(cb_eq(gunzip_decompress(gzip_compress(payload))?, payload))
+}
+
+/// Returns a copy of `src` with the byte at `idx` bit-flipped.
+priv fn cb_flipped(src: [u8], idx: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len)
+    out.push_bytes(src)
+    out[idx] = out[idx] ^ 0xffu8
+    out
+}
+
+/// Returns 4 KiB of the repeating pattern `abcdabcd...`.
+priv fn cb_repetitive() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(4096)
+    let n: u64 = 0u64
+    while n < 1024u64 {
+        out.push_bytes(b"abcd")
+        n += 1u64
+    }
+    out
+}
+
+/// Returns `n` zero bytes, built a 4 KiB chunk at a time so the 16 MiB
+/// boundary tests stay fast.
+priv fn cb_zeroes(n: u64) -> Vec<u8> {
+    let chunk: Vec<u8> = Vec.with_capacity_u8(4096)
+    let ci: u64 = 0u64
+    while ci < 4096u64 {
+        chunk.push_bytes(b"\x00")
+        ci += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let remaining: u64 = n
+    while remaining >= 4096u64 {
+        out.push_bytes(chunk.view_of())
+        remaining = remaining - 4096u64
+    }
+    while remaining > 0u64 {
+        out.push_bytes(b"\x00")
+        remaining = remaining - 1u64
+    }
+    out
+}
+
+/// Reports whether every byte of `data` is zero.
+priv fn cb_all_zero(data: [u8]) -> bool {
+    for i in 0..data.len {
+        if data[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Returns every byte value `0..=255` in order.
+priv fn cb_binary() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(256)
+    for i in 0u64..256u64 {
+        out.push(i.to_u8())
+    }
+    out
+}
+
+test "vaeljs.std compression round-trips empty, small, binary, and UTF-8 payloads" {
+    let empty: Vec<u8> = []
+    cb_roundtrip(empty.view_of())?
+
+    cb_roundtrip(b"hello")?
+    cb_roundtrip(b"The quick brown fox jumps over the lazy dog.\n")?
+
+    let binary = cb_binary()
+    assert(binary.len() == 256)
+    cb_roundtrip(binary.view_of())?
+
+    let utf8 = std.bytes.of_str("héllo — ünïcödé wörld, こんにちは世界 🎉\n")
+    assert(utf8.len() > 16)
+    cb_roundtrip(utf8.view_of())?
+}
+
+test "vaeljs.std compression shrinks repetitive payloads below 50 percent" {
+    let payload = cb_repetitive()
+    assert(payload.len() == 4096)
+
+    let raw = deflate_raw(payload.view_of())
+    assert(raw.len() * 2 < payload.len())
+    assert(cb_eq(inflate_raw(raw.view_of())?, payload.view_of()))
+
+    let zl = deflate_zlib(payload.view_of())
+    assert(zl.len() * 2 < payload.len())
+    assert(cb_eq(inflate_zlib(zl.view_of())?, payload.view_of()))
+
+    let gz = gzip_compress(payload.view_of())
+    assert(gz.len() * 2 < payload.len())
+    assert(cb_eq(gunzip_decompress(gz.view_of())?, payload.view_of()))
+}
+
+test "vaeljs.std gunzip_decompress decodes the RFC 1952 hello vector" {
+    assert(cb_eq(gunzip_decompress(GZIP_HELLO)?, b"hello"))
+}
+
+test "vaeljs.std compression rejects corrupt checksums and truncated streams" {
+    let payload: Vec<u8> = std.bytes.of_str("hello vaeljs compression\n")
+    let gz = gzip_compress(payload.view_of())
+    let zl = deflate_zlib(payload.view_of())
+
+    // Flipped gzip CRC-32 trailer byte (first trailer byte, little-endian).
+    let bad_crc = cb_flipped(gz.view_of(), gz.len() - 8)
+    let crc_rejected = try { let _ = gunzip_decompress(bad_crc.view_of())?; false } catch { Error { .. } => true }
+    assert(crc_rejected)
+
+    // Flipped gzip ISIZE trailer byte (last byte of the member).
+    let bad_isize = cb_flipped(gz.view_of(), gz.len() - 1)
+    let isize_rejected = try { let _ = gunzip_decompress(bad_isize.view_of())?; false } catch { Error { .. } => true }
+    assert(isize_rejected)
+
+    // Flipped zlib Adler-32 trailer byte (last byte of the stream).
+    let bad_adler = cb_flipped(zl.view_of(), zl.len() - 1)
+    let adler_rejected = try { let _ = inflate_zlib(bad_adler.view_of())?; false } catch { Error { .. } => true }
+    assert(adler_rejected)
+
+    // Truncated raw DEFLATE stream (final byte removed).
+    let raw = deflate_raw(payload.view_of())
+    let raw_trunc: [u8] = raw.view_of()[0..raw.len() - 1]
+    let raw_rejected = try { let _ = inflate_raw(raw_trunc)?; false } catch { Error { .. } => true }
+    assert(raw_rejected)
+
+    // Truncated zlib stream (final Adler-32 byte removed).
+    let zl_trunc: [u8] = zl.view_of()[0..zl.len() - 1]
+    let zl_rejected = try { let _ = inflate_zlib(zl_trunc)?; false } catch { Error { .. } => true }
+    assert(zl_rejected)
+
+    // Truncated gzip stream (final ISIZE byte removed).
+    let gz_trunc: [u8] = gz.view_of()[0..gz.len() - 1]
+    let gz_rejected = try { let _ = gunzip_decompress(gz_trunc)?; false } catch { Error { .. } => true }
+    assert(gz_rejected)
+
+    // Truncated Brotli stream (only the window header and part of a literal).
+    let br_trunc: [u8] = BROTLI_SMALL[0..10]
+    let br_rejected = try { let _ = brotli_decompress(br_trunc)?; false } catch { Error { .. } => true }
+    assert(br_rejected)
+}
+
+test "vaeljs.std brotli_decompress decodes RFC 7932 vectors" {
+    assert(brotli_decompress(BROTLI_EMPTY)?.is_empty())
+    assert(cb_eq(brotli_decompress(BROTLI_HELLO)?, b"hello world\n"))
+    assert(cb_eq(brotli_decompress(BROTLI_SMALL)?, b"The quick brown fox jumps over the lazy dog.\n"))
+
+    // Backreference/dictionary vector: one sentence repeated 60 times.
+    let sentence: str = "Stories about the information of the world: the night was still, and the world of the imagination is a place where the first and last words of the book are written down in the middle of the time of the year. \n"
+    assert(sentence.len() == 209)
+    let got = brotli_decompress(BROTLI_PROSE)?
+    assert(got.len() == 12540)
+    for i in 0..sentence.len() {
+        assert(got[i] == sentence.byte(i))
+    }
+    for i in 0..got.len() {
+        assert(got[i] == got[i % sentence.len()])
+    }
+    assert(crc32(got.view_of(), 0u32) == 0x5d0b_345fu32)
+}
+
+test "vaeljs.std crc32 IEEE 802.3 vector, empty input, and chaining" {
+    assert(crc32(b"123456789", 0u32) == 0xcbf4_3926u32)
+    assert(crc32(b"", 0u32) == 0u32)
+
+    // Incremental chaining from a non-zero initial value.
+    let first = crc32(b"123", 0u32)
+    assert(first != 0u32)
+    assert(crc32(b"456789", first) == 0xcbf4_3926u32)
+    assert(crc32(b"", first) == first)
+    assert(crc32(b"123456789", 0u32) == crc32(b"456789", crc32(b"123", 0u32)))
+}
+
+test "vaeljs.std inflate_raw decompression bomb cap boundary at 16 MiB" {
+    // Exact cap: 16_777_216 zero bytes succeeds and returns 16_777_216 bytes.
+    let exact = cb_zeroes(16_777_216)
+    assert(exact.len() == 16_777_216)
+    let got = inflate_raw(deflate_raw(exact.view_of()))?
+    assert(got.len() == 16_777_216)
+    assert(cb_all_zero(got.view_of()))
+
+    // One byte over the cap: 16_777_217 zero bytes fails with Error.
+    let over = cb_zeroes(16_777_217)
+    let over_compressed = deflate_raw(over.view_of())
+    let rejected = try { let _ = inflate_raw(over_compressed.view_of())?; false } catch { Error { .. } => true }
+    assert(rejected)
+}
+
+test "vaeljs.std inflate_zlib decompression bomb cap boundary at 16 MiB" {
+    // Exact cap: 16_777_216 zero bytes succeeds and returns 16_777_216 bytes.
+    let exact = cb_zeroes(16_777_216)
+    assert(exact.len() == 16_777_216)
+    let got = inflate_zlib(deflate_zlib(exact.view_of()))?
+    assert(got.len() == 16_777_216)
+    assert(cb_all_zero(got.view_of()))
+
+    // One byte over the cap: 16_777_217 zero bytes fails with Error.
+    let over = cb_zeroes(16_777_217)
+    let over_compressed = deflate_zlib(over.view_of())
+    let rejected = try { let _ = inflate_zlib(over_compressed.view_of())?; false } catch { Error { .. } => true }
+    assert(rejected)
+}
+
+test "vaeljs.std gunzip_decompress decompression bomb cap boundary at 16 MiB" {
+    // Exact cap: 16_777_216 zero bytes succeeds and returns 16_777_216 bytes.
+    let exact = cb_zeroes(16_777_216)
+    assert(exact.len() == 16_777_216)
+    let got = gunzip_decompress(gzip_compress(exact.view_of()))?
+    assert(got.len() == 16_777_216)
+    assert(cb_all_zero(got.view_of()))
+
+    // One byte over the cap: 16_777_217 zero bytes fails with Error.
+    let over = cb_zeroes(16_777_217)
+    let over_compressed = gzip_compress(over.view_of())
+    let rejected = try { let _ = gunzip_decompress(over_compressed.view_of())?; false } catch { Error { .. } => true }
+    assert(rejected)
+
+    // Concatenated members: the cap applies to the combined output, not
+    // per member. Two members of 8 MiB + 1 byte each expand to
+    // 16_777_218 bytes in total, which fails with Error.
+    let half = cb_zeroes(8_388_609)
+    let member = gzip_compress(half.view_of())
+    let joined: Vec<u8> = Vec.with_capacity_u8(member.len() * 2)
+    joined.push_bytes(member.view_of())
+    joined.push_bytes(member.view_of())
+    let joined_rejected = try { let _ = gunzip_decompress(joined.view_of())?; false } catch { Error { .. } => true }
+    assert(joined_rejected)
+}
+
+test "vaeljs.std brotli_decompress decompression bomb cap boundary at 16 MiB" {
+    // Exact cap: RFC 7932 stream expanding to 16_777_216 zero bytes succeeds.
+    let got = brotli_decompress(BROTLI_ZEROS_16MIB)?
+    assert(got.len() == 16_777_216)
+    assert(cb_all_zero(got.view_of()))
+
+    // One byte over the cap: RFC 7932 stream expanding to 16_777_217 zero
+    // bytes fails with Error.
+    let rejected = try { let _ = brotli_decompress(BROTLI_ZEROS_16MIB_PLUS_1)?; false } catch { Error { .. } => true }
+    assert(rejected)
+}

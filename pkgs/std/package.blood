@@ -1,6 +1,8 @@
 /// `vaeljs.std`: VaelJS standard library facade backed by upstream Blood packages
-/// (`semver`, `regex`, `csv`, `toml`, `yaml`) and `vendor/blood` (`neotales.uuid`,
-/// `neotales.dotenv`, `neotales.crypto`).
+/// (`semver`, `regex`, `csv`, `toml`, `yaml`, `lz4`, `brotli`) and `vendor/blood`
+/// (`neotales.uuid`, `neotales.dotenv`, `neotales.crypto`). Compression beyond
+/// `lz4`/`brotli` (`deflate`/`inflate`/`gzip`/`crc32`) uses the Blood standard
+/// library (`std.compress.deflate`, `std.compress.gzip`, `std.hash`).
 Package {
     name: "vaeljs.std"
     caps: [.Clock, .Random]
@@ -11,6 +13,7 @@ Package {
         Dep { name: "toml", source: .Blood }
         Dep { name: "yaml", source: .Blood }
         Dep { name: "lz4", source: .Blood }
+        Dep { name: "brotli", source: .Blood }
         Dep { name: "neotales.uuid", caps: [.Clock, .Random] }
         Dep { name: "neotales.dotenv" }
         Dep { name: "neotales.crypto" }

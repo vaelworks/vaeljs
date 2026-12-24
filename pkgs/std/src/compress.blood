@@ -1,0 +1,64 @@
+/// `vaeljs.std` real compression: RFC 1951 raw DEFLATE, RFC 1950 zlib,
+/// RFC 1952 gzip, RFC 7932 Brotli decoding, and IEEE 802.3 CRC-32. Thin
+/// wrappers over the pure-Blood upstream codecs (`std.compress.deflate`,
+/// `std.compress.gzip`, `std.hash`) and the upstream `brotli` package, mapping
+/// every underlying error onto [[Error]].
+namespace vaeljs.std
+
+/// Hard cap on decompressed output (16 MiB) enforced by every decompressor
+/// here, so a crafted stream cannot expand without bound (a zip bomb).
+priv const MAX_DECOMPRESS_BYTES: u64 = 16_777_216
+
+/// Compresses `data` as a raw RFC 1951 DEFLATE stream via `std.compress.deflate`.
+pub fn deflate_raw(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate(data)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream via `std.compress.deflate`
+/// (capped at 16 MiB output to prevent bombs).
+pub fn inflate_raw(data: [u8]) -> Vec<u8> fails { Error } {
+    std.compress.deflate.inflate_raw(data, MAX_DECOMPRESS_BYTES) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}
+
+/// Compresses `data` as an RFC 1950 zlib stream via `std.compress.deflate`.
+pub fn deflate_zlib(data: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(data)
+}
+
+/// Decompresses an RFC 1950 zlib stream (verifying its Adler-32 trailer) via
+/// `std.compress.deflate` (capped at 16 MiB output to prevent bombs).
+pub fn inflate_zlib(data: [u8]) -> Vec<u8> fails { Error } {
+    std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: MAX_DECOMPRESS_BYTES }) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}
+
+/// Compresses `data` as an RFC 1952 gzip member via `std.compress.gzip`.
+pub fn gzip_compress(data: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress(data)
+}
+
+/// Decompresses an RFC 1952 gzip stream (verifying each member's CRC-32 and
+/// ISIZE trailer) via `std.compress.gzip` (capped at 16 MiB output to prevent bombs).
+pub fn gunzip_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    std.compress.gzip.decompress(data, MAX_DECOMPRESS_BYTES) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}
+
+/// Decompresses an RFC 7932 Brotli stream via the upstream `brotli` package
+/// (capped at 16 MiB output to prevent bombs).
+pub fn brotli_decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    brotli.decompress(data, MAX_DECOMPRESS_BYTES) catch {
+        e => fail Error { message: std.text.show(e) },
+    }
+}
+
+/// Computes the IEEE 802.3 CRC-32 of `data` continuing from `initial` via
+/// `std.hash.crc32_from`, so `crc32(b, crc32(a, 0))` is the CRC-32 of `a`
+/// followed by `b` and `crc32(b"", 0)` is `0`.
+pub fn crc32(data: [u8], initial: u32) -> u32 {
+    std.hash.crc32_from(initial, data)
+}
