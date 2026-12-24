@@ -1,0 +1,75 @@
+/// Parity tests for `vaeljs.ffi` mirroring `vaeljs-ffi`.
+namespace vaeljs.ffi
+
+test "FfiType.parse accepts canonical names and aliases and rejects unknown types" {
+    assert(FfiType.parse("void")? == .Void)
+    assert(FfiType.parse("bool")? == .Bool)
+    assert(FfiType.parse("char")? == .Char)
+    assert(FfiType.parse("int8")? == .Int8 && FfiType.parse("i8")? == .Int8)
+    assert(FfiType.parse("uint8")? == .Uint8 && FfiType.parse("u8")? == .Uint8)
+    assert(FfiType.parse("int32")? == .Int32 && FfiType.parse("i32")? == .Int32)
+    assert(FfiType.parse("uint64")? == .Uint64 && FfiType.parse("u64")? == .Uint64)
+    assert(FfiType.parse("float")? == .Float && FfiType.parse("f32")? == .Float)
+    assert(FfiType.parse("double")? == .Double && FfiType.parse("f64")? == .Double)
+    assert(FfiType.parse("pointer")? == .Pointer && FfiType.parse("ptr")? == .Pointer)
+    assert(FfiType.parse("string")? == .String && FfiType.parse("str")? == .String)
+
+    let bad = try { let _ = FfiType.parse("i128")?; "" } catch { e => e.code() }
+    assert(bad == "ERR_INVALID_ARG_VALUE")
+}
+
+test "FfiRuntime enforces allow=false permission denial and rejects null pointers" {
+    provide { Native } {
+        let denied = FfiRuntime.new(false)
+        let code = try { let _ = denied.open(.None)?; "" } catch { e => e.code() }
+        assert(code == "ERR_ACCESS_DENIED")
+
+        let ptr_code = try { let _ = read_cstring(0u64, 64)?; "" } catch { e => e.code() }
+        assert(ptr_code == "ERR_FFI_INVALID_POINTER")
+    }
+}
+
+test "FfiRuntime opens process namespace and calls C strlen, abs, and atoi via libffi" {
+    provide { Native } {
+        let rt = FfiRuntime.new(true)
+        let lib = rt.open(.None)?
+
+        let sym_strlen = rt.symbol(lib, "strlen")?
+        let len_res = rt.call(
+            FfiSignature { args: [.String], ret: .Uint64 },
+            sym_strlen,
+            [FfiArg.String { value: "vaeljs-blood" }],
+        )?
+        assert(len_res == FfiValue.U64 { value: 12u64 })
+
+        let sym_abs = rt.symbol(lib, "abs")?
+        let abs_res = rt.call(
+            FfiSignature { args: [.Int32], ret: .Int32 },
+            sym_abs,
+            [FfiArg.I64 { value: -42i64 }],
+        )?
+        assert(abs_res == FfiValue.I64 { value: 42i64 })
+
+        let sym_atoi = rt.symbol(lib, "atoi")?
+        let atoi_res = rt.call(
+            FfiSignature { args: [.String], ret: .Int32 },
+            sym_atoi,
+            [FfiArg.String { value: "12345" }],
+        )?
+        assert(atoi_res == FfiValue.I64 { value: 12345i64 })
+
+        // Rejects void in argument position
+        let void_arg = try {
+            let _ = rt.call(FfiSignature { args: [.Void], ret: .Void }, sym_abs, [FfiArg.I64 { value: 0i64 }])?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(void_arg == "ERR_INVALID_ARG_VALUE")
+
+        // Closing library invalidates handle
+        rt.close(lib)?
+        let closed_code = try { let _ = rt.symbol(lib, "strlen")?; "" } catch { e => e.code() }
+        assert(closed_code == "ERR_FFI_LIBRARY_CLOSED")
+    }
+}

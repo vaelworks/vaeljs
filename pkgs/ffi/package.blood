@@ -1,0 +1,25 @@
+/// `vaeljs.ffi`: Engine-neutral native dynamic FFI backend over `dlopen`/`LoadLibrary`
+/// and `libffi`, ported with parity from `vaeljs-ffi`.
+Package {
+    name: "vaeljs.ffi"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "vael_ffi_*",
+        ]
+        common: Link {
+            c_sources: ["ffi_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        linux: Link {
+            libs: ["ffi", "dl"]
+        }
+        macos: Link {
+            libs: ["ffi"]
+        }
+        windows: Link {
+            libs: ["ffi"]
+        }
+    }
+}

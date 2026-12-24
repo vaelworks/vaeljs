@@ -1,0 +1,430 @@
+/// `vaeljs.ffi`: Engine-neutral native dynamic FFI backend over `dlopen`/`LoadLibrary`
+/// and `libffi`, ported with parity from `vaeljs-ffi`.
+namespace vaeljs.ffi
+
+/// Maximum number of arguments accepted by one FFI call.
+pub const MAX_CALL_ARGUMENTS: u64 = 64
+
+/// Maximum number of simultaneously open shared libraries.
+pub const MAX_OPEN_LIBRARIES: u64 = 64
+
+/// Maximum library path byte length (4 KiB).
+pub const MAX_LIBRARY_PATH_BYTES: u64 = 4096
+
+/// Maximum symbol name byte length (256 B).
+pub const MAX_SYMBOL_NAME_BYTES: u64 = 256
+
+/// Maximum C string / memory transfer length (16 MiB).
+pub const MAX_TRANSFER_BYTES: u64 = 16 * 1024 * 1024
+
+/// Native C ABI service wrapping `ffi_shim.c`.
+pub extern service Native {
+    priv fn open(
+        path: [u8],
+        mut out_handle: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_open"
+
+    priv fn close(handle: u64, is_self: u8) -> i32 = "vael_ffi_close"
+
+    priv fn symbol(
+        handle: u64,
+        name: [u8],
+        mut out_addr: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_symbol"
+
+    priv fn call(
+        sym_addr: u64,
+        ret_tag: u8,
+        arg_tags: [u8],
+        arg_bits: [u64],
+        arg_f64s: [f64],
+        str_blob: [u8],
+        str_offsets: [u64],
+        str_lens: [u64],
+        argc: u32,
+        mut out_bits: u64,
+        mut out_f64: f64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_call"
+
+    priv fn read_cstring(
+        ptr: u64,
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_read_cstring"
+}
+
+/// One C ABI type accepted by `vael:ffi` / `node:ffi`.
+@derive(Copy, Eq, Show)
+pub enum FfiType {
+    Void,
+    Bool,
+    Char,
+    Int8,
+    Uint8,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Int64,
+    Uint64,
+    Float,
+    Double,
+    Pointer,
+    String,
+}
+
+/// Error raised by `vaeljs.ffi` with exact Node/VaelJS error codes.
+@derive(Eq, Show)
+pub enum FfiError {
+    InvalidArgType { detail: str },
+    InvalidArgValue { detail: str },
+    OutOfRange { detail: str },
+    CallFailed { detail: str },
+    LibraryClosed,
+    InvalidPointer,
+    AccessDenied { detail: str },
+    TooManyLibraries,
+}
+
+/// Returns the machine-readable `error.code` string matching `vaeljs-ffi`.
+pub fn FfiError.code(err: FfiError) -> str {
+    match err {
+        .InvalidArgType { .. } => "ERR_INVALID_ARG_TYPE",
+        .InvalidArgValue { .. } => "ERR_INVALID_ARG_VALUE",
+        .OutOfRange { .. } | .TooManyLibraries => "ERR_OUT_OF_RANGE",
+        .CallFailed { .. } => "ERR_FFI_CALL_FAILED",
+        .LibraryClosed => "ERR_FFI_LIBRARY_CLOSED",
+        .InvalidPointer => "ERR_FFI_INVALID_POINTER",
+        .AccessDenied { .. } => "ERR_ACCESS_DENIED",
+    }
+}
+
+/// Parses a canonical or short-alias FFI type name (e.g. `"int32"` / `"i32"`, `"string"` / `"str"`).
+pub fn FfiType.parse(name: str) -> FfiType fails { FfiError } {
+    match name {
+        "void" => .Void,
+        "bool" => .Bool,
+        "char" => .Char,
+        "int8" | "i8" => .Int8,
+        "uint8" | "u8" => .Uint8,
+        "int16" | "i16" => .Int16,
+        "uint16" | "u16" => .Uint16,
+        "int32" | "i32" => .Int32,
+        "uint32" | "u32" => .Uint32,
+        "int64" | "i64" => .Int64,
+        "uint64" | "u64" => .Uint64,
+        "float" | "float32" | "f32" => .Float,
+        "double" | "float64" | "f64" => .Double,
+        "pointer" | "ptr" | "buffer" | "arraybuffer" | "function" => .Pointer,
+        "string" | "str" | "cstring" => .String,
+        _ => fail FfiError.InvalidArgValue { detail: "unknown FFI type '$name'" },
+    }
+}
+
+priv fn type_tag(t: FfiType) -> u8 {
+    match t {
+        .Void => 0u8,
+        .Bool => 1u8,
+        .Char => 2u8,
+        .Int8 => 3u8,
+        .Uint8 => 4u8,
+        .Int16 => 5u8,
+        .Uint16 => 6u8,
+        .Int32 => 7u8,
+        .Uint32 => 8u8,
+        .Int64 => 9u8,
+        .Uint64 => 10u8,
+        .Float => 11u8,
+        .Double => 12u8,
+        .Pointer => 13u8,
+        .String => 14u8,
+    }
+}
+
+/// One typed argument passed to an FFI call.
+@derive(Eq, Show)
+pub enum FfiArg {
+    Bool { value: bool },
+    I64 { value: i64 },
+    U64 { value: u64 },
+    F64 { value: f64 },
+    Pointer { addr: u64 },
+    String { value: str },
+}
+
+/// One typed return value produced by an FFI call.
+@derive(Eq, Show)
+pub enum FfiValue {
+    Void,
+    Bool { value: bool },
+    I64 { value: i64 },
+    U64 { value: u64 },
+    F64 { value: f64 },
+    Pointer { addr: u64 },
+    String { value: str },
+}
+
+/// Function call signature (`args` types and `ret` type).
+@derive(Eq, Show)
+pub struct FfiSignature {
+    pub args: Vec<FfiType>,
+    pub ret: FfiType,
+}
+
+@derive(Copy)
+priv struct OpenLib {
+    handle: u64,
+    is_self: bool,
+    closed: bool,
+}
+
+/// Permission-gated, bounded dynamic FFI runtime.
+pub struct FfiRuntime {
+    priv allow: bool,
+    priv libs: Vec<OpenLib>,
+}
+
+/// Creates a new `FfiRuntime`. When `allow` is `false`, all operations fail with `AccessDenied`.
+pub fn FfiRuntime.new(allow: bool) -> FfiRuntime {
+    FfiRuntime {
+        allow,
+        libs: Vec.new<OpenLib>(),
+    }
+}
+
+priv fn bytes_to_str(buf: [u8], len: u64) -> str {
+    let n = if len < buf.len() { len } else { buf.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0..n])
+    out.to_str() ?? "FFI error"
+}
+
+/// Opens a shared library (`None` opens the current process namespace) and returns a handle ID.
+pub fn FfiRuntime.open(mut rt: FfiRuntime, path: Option<str>) -> u64 needs { Native } fails { FfiError } {
+    if !rt.allow {
+        fail FfiError.AccessDenied { detail: "FFI access denied; pass --allow-ffi" }
+    }
+    let open_count: u64 = 0
+    for lib in rt.libs {
+        if !lib.closed { open_count += 1 }
+    }
+    if open_count >= MAX_OPEN_LIBRARIES {
+        fail FfiError.TooManyLibraries
+    }
+    let path_str = path ?? ""
+    if path_str.len() > MAX_LIBRARY_PATH_BYTES {
+        fail FfiError.OutOfRange { detail: "library path exceeds 4096-byte limit" }
+    }
+    let pbytes = std.bytes.Bytes.with_capacity(path_str.len())
+    pbytes.push_str(path_str)
+    let raw_handle: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.open(
+        pbytes.view_of(),
+        mut raw_handle,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail FfiError.CallFailed { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+    let id = rt.libs.len()
+    rt.libs.push(OpenLib { handle: raw_handle, is_self: path.is_none(), closed: false })
+    id
+}
+
+/// Looks up a symbol address in an open library handle.
+pub fn FfiRuntime.symbol(rt: FfiRuntime, lib_id: u64, name: str) -> u64 needs { Native } fails { FfiError } {
+    if !rt.allow {
+        fail FfiError.AccessDenied { detail: "FFI access denied; pass --allow-ffi" }
+    }
+    if lib_id >= rt.libs.len() || rt.libs[lib_id].closed {
+        fail FfiError.LibraryClosed
+    }
+    if name.is_empty() || name.len() > MAX_SYMBOL_NAME_BYTES {
+        fail FfiError.OutOfRange { detail: "symbol name must be 1..=256 bytes" }
+    }
+    let nbytes = std.bytes.Bytes.with_capacity(name.len())
+    nbytes.push_str(name)
+    let addr: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.symbol(
+        rt.libs[lib_id].handle,
+        nbytes.view_of(),
+        mut addr,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail FfiError.CallFailed { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+    addr
+}
+
+/// Reads a NUL-terminated UTF-8 C string from `ptr` (up to `max_bytes`, capped at `MAX_TRANSFER_BYTES`).
+pub fn read_cstring(ptr: u64, max_bytes: u64) -> str needs { Native } fails { FfiError } {
+    if ptr == 0u64 {
+        fail FfiError.InvalidPointer
+    }
+    let cap = if max_bytes > MAX_TRANSFER_BYTES { MAX_TRANSFER_BYTES } else { max_bytes }
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.read_cstring(
+        ptr,
+        mut buf.slice_mut(0, cap),
+        mut out_len,
+    )
+    if rc != 0i32 {
+        fail FfiError.InvalidPointer
+    }
+    bytes_to_str(buf.view_of(), out_len.to_u64())
+}
+
+/// Invokes a resolved native function pointer using `libffi`.
+pub fn FfiRuntime.call(
+    rt: FfiRuntime,
+    sig: FfiSignature,
+    sym_addr: u64,
+    args: [FfiArg],
+) -> FfiValue needs { Native } fails { FfiError } {
+    if !rt.allow {
+        fail FfiError.AccessDenied { detail: "FFI access denied; pass --allow-ffi" }
+    }
+    if sym_addr == 0u64 {
+        fail FfiError.InvalidPointer
+    }
+    if sig.args.len() > MAX_CALL_ARGUMENTS {
+        fail FfiError.OutOfRange { detail: "too many FFI arguments (max 64)" }
+    }
+    if sig.args.len() != args.len() {
+        fail FfiError.InvalidArgValue { detail: "argument count mismatch" }
+    }
+
+    let n = args.len()
+    let tags = Vec.new<u8>()
+    let bits = Vec.new<u64>()
+    let f64s = Vec.new<f64>()
+    let str_blob = std.bytes.Bytes.new()
+    let str_offs = Vec.new<u64>()
+    let str_lens = Vec.new<u64>()
+
+    for i in 0..n {
+        let t = sig.args[i]
+        if t == .Void {
+            fail FfiError.InvalidArgValue { detail: "void is not valid as an FFI argument type" }
+        }
+        tags.push(type_tag(t))
+        match args[i] {
+            .Bool { value } => {
+                bits.push(if value { 1u64 } else { 0u64 })
+                f64s.push(0.0)
+                str_offs.push(0u64)
+                str_lens.push(0u64)
+            }
+            .I64 { value } => {
+                bits.push(value.to_u64())
+                f64s.push(value.to_f64())
+                str_offs.push(0u64)
+                str_lens.push(0u64)
+            }
+            .U64 { value } => {
+                bits.push(value)
+                f64s.push(value.to_f64())
+                str_offs.push(0u64)
+                str_lens.push(0u64)
+            }
+            .F64 { value } => {
+                bits.push(value.to_i64().to_u64())
+                f64s.push(value)
+                str_offs.push(0u64)
+                str_lens.push(0u64)
+            }
+            .Pointer { addr } => {
+                bits.push(addr)
+                f64s.push(0.0)
+                str_offs.push(0u64)
+                str_lens.push(0u64)
+            }
+            .String { value } => {
+                let off = str_blob.len()
+                str_blob.push_str(value)
+                bits.push(0u64)
+                f64s.push(0.0)
+                str_offs.push(off)
+                str_lens.push(value.len())
+            }
+        }
+    }
+    // Ensure non-empty backing slices for Ptr.of_slice when n == 0
+    if n == 0 {
+        tags.push(0u8)
+        bits.push(0u64)
+        f64s.push(0.0)
+        str_offs.push(0u64)
+        str_lens.push(0u64)
+    }
+    if str_blob.len() == 0 {
+        str_blob.push_byte(0u8)
+    }
+
+    let out_bits: u64 = 0u64
+    let out_f64: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.call(
+        sym_addr,
+        type_tag(sig.ret),
+        tags.view_of(),
+        bits.view_of(),
+        f64s.view_of(),
+        str_blob.view_of(),
+        str_offs.view_of(),
+        str_lens.view_of(),
+        n.to_u32(),
+        mut out_bits,
+        mut out_f64,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail FfiError.CallFailed { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+
+    match sig.ret {
+        .Void => .Void,
+        .Bool => .Bool { value: out_bits != 0u64 },
+        .Char | .Int8 | .Int16 | .Int32 | .Int64 => .I64 { value: out_bits.to_i64() },
+        .Uint8 | .Uint16 | .Uint32 | .Uint64 => .U64 { value: out_bits },
+        .Float | .Double => .F64 { value: out_f64 },
+        .Pointer => .Pointer { addr: out_bits },
+        .String => {
+            if out_bits == 0u64 {
+                .String { value: "" }
+            } else {
+                .String { value: read_cstring(out_bits, 65_536)? }
+            }
+        }
+    }
+}
+
+/// Closes an open library handle.
+pub fn FfiRuntime.close(mut rt: FfiRuntime, lib_id: u64) needs { Native } fails { FfiError } {
+    if lib_id >= rt.libs.len() || rt.libs[lib_id].closed {
+        fail FfiError.LibraryClosed
+    }
+    let lib = rt.libs[lib_id]
+    let is_self: u8 = if lib.is_self { 1u8 } else { 0u8 }
+    let _ = Native.close(lib.handle, is_self)
+    rt.libs[lib_id].closed = true
+}
