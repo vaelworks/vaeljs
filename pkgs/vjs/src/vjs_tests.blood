@@ -1,0 +1,38 @@
+/// CLI parity tests for `vaeljs.vjs` (`vjs` V8 binary).
+namespace vaeljs.vjs
+
+test "vjs CLI handles --help, --version, eval, eval -m, and missing-arg exit codes" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            assert(run_cli(neotales.args.Args.from_vec([])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["--help"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["--version"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["eval", "20 + 22"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["eval", "-m", "export const x = await Promise.resolve(7);"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["eval"])) == 2u8)
+            assert(run_cli(neotales.args.Args.from_vec(["eval", "throw new Error('boom')"])) == 1u8)
+        }
+    }
+}
+
+test "vjs CLI handles run, check, info, types --out, test, and --deny-all via MemFs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+                std.sys.Fs.make_dir_all("/cli")?
+                std.sys.write_text("/cli/ok.ts", "import { join } from 'vael:path';\nexport const p: string = join('a', 'b');\n")?
+                std.sys.write_text("/cli/bad.ts", "enum Bad { A }\n")?
+                std.sys.write_text("/cli/unit.test.ts", "import { test } from 'vael:test';\nimport { assertEquals } from 'vael:assert';\ntest('math', () => assertEquals(2 + 2, 4));\n")?
+
+                assert(run_cli(neotales.args.Args.from_vec(["run", "/cli/ok.ts"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["run", "--deny-all", "/cli/ok.ts"])) == 1u8)
+                assert(run_cli(neotales.args.Args.from_vec(["check", "/cli/ok.ts"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["check", "/cli/bad.ts"])) == 1u8)
+                assert(run_cli(neotales.args.Args.from_vec(["info", "/cli/ok.ts"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["test", "/cli/unit.test.ts"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["types", "--out", "/cli/types"])) == 0u8)
+                assert(std.sys.Fs.exists("/cli/types/globals.d.ts")?)
+            }
+        }
+    }
+}
