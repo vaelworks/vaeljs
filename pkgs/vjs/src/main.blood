@@ -10,9 +10,12 @@ Usage:
   vjs eval [--module] <code>
   vjs -e <code>
   vjs test [options] <file...>
-  vjs task <name>
+  vjs check <file...>
+  vjs info <file>
+  vjs task [name]
+  vjs tasks
   vjs repl
-  vjs types
+  vjs types [--out <dir>]
   vjs lsp
   vjs --version | --help
 
@@ -61,7 +64,91 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     }
 
     if first == "types" {
+        if raw_args.len() >= 3 && (raw_args.get(1) ?? "") == "--out" {
+            let out_dir = raw_args.get(2) ?? ""
+            vaeljs.dts.write_types_dir(.V8, out_dir) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs types: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            write_line("wrote types to $out_dir")
+            return 0u8
+        }
         write_line(vaeljs.dts.render_bundle(.V8))
+        return 0u8
+    }
+
+    if first == "check" {
+        if raw_args.len() < 2 {
+            std.sys.Stdio.eprintln("vjs check: specify one or more files")
+            return 2u8
+        }
+        let errors: u64 = 0
+        for idx in 1..raw_args.len() {
+            let f = raw_args.get(idx) ?? ""
+            if f.starts_with("-") || f.is_empty() { continue }
+            let src = std.sys.Fs.read_text(f) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vjs check: $f: I/O error reading file")
+                    errors += 1
+                    continue
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("vjs check: $f: file is not valid UTF-8")
+                    errors += 1
+                    continue
+                }
+            }
+            let _ = vaeljs.swc.strip_typescript(f, src) catch {
+                vaeljs.swc.StripError { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    errors += 1
+                    continue
+                }
+            }
+            let _ = vaeljs.swc.scan_esm_static(src) catch {
+                vaeljs.swc.LexError { message, .. } => {
+                    std.sys.Stdio.eprintln("vjs check: $f: $message")
+                    errors += 1
+                    continue
+                }
+            }
+            write_line("ok $f")
+        }
+        return if errors == 0 { 0u8 } else { 1u8 }
+    }
+
+    if first == "info" {
+        let f = raw_args.get(1) ?? ""
+        if f.is_empty() {
+            std.sys.Stdio.eprintln("vjs info: specify a file")
+            return 2u8
+        }
+        let src = std.sys.Fs.read_text(f) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vjs info: $f: I/O error reading file")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("vjs info: $f: file is not valid UTF-8")
+                return 1u8
+            }
+        }
+        write_line("file: $f")
+        if vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
+            write_line("manifest: $mpath")
+        }
+        let edges = vaeljs.swc.scan_esm_static(src) catch {
+            vaeljs.swc.LexError { message, .. } => {
+                std.sys.Stdio.eprintln("vjs info: $f: $message")
+                return 1u8
+            }
+        }
+        write_line("imports: ${edges.len()}")
+        for edge in edges {
+            write_line("  - ${edge.specifier}")
+        }
         return 0u8
     }
 
@@ -175,12 +262,8 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return if failed == 0 { 0u8 } else { 1u8 }
     }
 
-    if first == "task" {
+    if first == "task" || first == "tasks" {
         let task_name = raw_args.get(1) ?? ""
-        if task_name.is_empty() {
-            std.sys.Stdio.eprintln("vjs: missing task name")
-            return 2u8
-        }
         let .Some(mpath) = vaeljs.manifest.discover_manifest(".") else {
             std.sys.Stdio.eprintln("vjs: no vaeljs.jsonc / vael.jsonc manifest found")
             return 1u8
@@ -190,6 +273,14 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 std.sys.Stdio.eprintln("vjs: failed to load manifest: ${std.text.show(e)}")
                 return 1u8
             }
+        }
+        if first == "tasks" || task_name.is_empty() {
+            let keys = m.tasks.keys_view()
+            for k in keys {
+                let v = m.tasks.lookup(k) ?? ""
+                write_line("$k: $v")
+            }
+            return 0u8
         }
         let .Some(cmd_line) = m.get_task(task_name) else {
             std.sys.Stdio.eprintln("vjs: unknown task '$task_name'")
