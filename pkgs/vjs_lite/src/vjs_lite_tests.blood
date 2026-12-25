@@ -36,3 +36,87 @@ test "vjs-lite CLI handles run, check, info, types --out, test, and --deny-all v
         }
     }
 }
+
+test "vjs-lite CLI add creates vael.jsonc when missing and supports --init" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
+                assert(run_cli(neotales.args.Args.from_vec(["add"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "--init"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "only_key"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["remove", "missing"])) == 1u8)
+
+                assert(run_cli(neotales.args.Args.from_vec(["add", "--init", "std/", "https://example.com/std/"])) == 0u8)
+                assert(std.sys.Fs.exists("vael.jsonc")?)
+                let content = std.sys.Fs.read_text("vael.jsonc")?
+                assert(content.contains("\"std/\": \"https://example.com/std/\""))
+
+                assert(run_cli(neotales.args.Args.from_vec(["add", "util/", "./src/util/", "--init"])) == 0u8)
+                let content2 = std.sys.Fs.read_text("vael.jsonc")?
+                assert(content2.contains("\"util/\": \"./src/util/\""))
+            }
+        }
+    }
+}
+
+test "vjs-lite CLI add and remove preserve JSONC comments and reject http:// targets" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
+                let initial = """
+{
+  // header comment
+  "imports": {
+    /* keep this comment */
+    "existing": "https://example.com/existing.ts"
+  }
+}
+"""
+                std.sys.write_text("vael.jsonc", initial)?
+
+                assert(run_cli(neotales.args.Args.from_vec(["add", "insecure", "http://example.com/mod.ts"])) == 1u8)
+                assert(std.sys.Fs.read_text("vael.jsonc")? == initial)
+
+                assert(run_cli(neotales.args.Args.from_vec(["add", "newpkg", "https://example.com/newpkg.ts"])) == 0u8)
+                let after_add = std.sys.Fs.read_text("vael.jsonc")?
+                assert(after_add.contains("// header comment"))
+                assert(after_add.contains("/* keep this comment */"))
+                assert(after_add.contains("\"existing\": \"https://example.com/existing.ts\""))
+                assert(after_add.contains("\"newpkg\": \"https://example.com/newpkg.ts\""))
+
+                assert(run_cli(neotales.args.Args.from_vec(["remove"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["remove", "absent"])) == 1u8)
+                assert(run_cli(neotales.args.Args.from_vec(["remove", "newpkg"])) == 0u8)
+                let after_rm = std.sys.Fs.read_text("vael.jsonc")?
+                assert(after_rm.contains("// header comment"))
+                assert(after_rm.contains("/* keep this comment */"))
+                assert(after_rm.contains("\"existing\": \"https://example.com/existing.ts\""))
+                assert(!after_rm.contains("\"newpkg\""))
+            }
+        }
+    }
+}
+
+test "vjs-lite CLI db handles parse, redact, migration, errors, and missing args" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
+                assert(run_cli(neotales.args.Args.from_vec(["db"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "parse"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "redact"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "migration"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "unknown", "arg"])) == 2u8)
+
+                assert(run_cli(neotales.args.Args.from_vec(["db", "parse", "postgres://alice:secret@localhost:5432/app"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "parse", ":memory:"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "parse", "ftp://user:pass@host/db"])) == 1u8)
+
+                assert(run_cli(neotales.args.Args.from_vec(["db", "redact", "postgres://alice:secret@localhost:5432/app"])) == 0u8)
+
+                assert(run_cli(neotales.args.Args.from_vec(["db", "migration", "0001_init.sql"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "migration", "../0001_init.sql"])) == 1u8)
+                assert(run_cli(neotales.args.Args.from_vec(["db", "migration", "bad_name.txt"])) == 1u8)
+            }
+        }
+    }
+}

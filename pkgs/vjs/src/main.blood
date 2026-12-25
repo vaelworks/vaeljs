@@ -14,6 +14,9 @@ Usage:
   vjs info <file>
   vjs task [name]
   vjs tasks
+  vjs add [--init] <key> <target>
+  vjs remove <key>
+  vjs db <parse|redact|migration> <arg>
   vjs repl
   vjs types [--out <dir>]
   vjs lsp
@@ -261,6 +264,136 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             }
         }
         return if failed == 0 { 0u8 } else { 1u8 }
+    }
+
+    if first == "add" {
+        let key = ""
+        let target = ""
+        for idx in 1..raw_args.len() {
+            let a = raw_args.get(idx) ?? ""
+            if a == "--init" {
+                continue
+            } else if key.is_empty() {
+                key = a
+            } else if target.is_empty() {
+                target = a
+            }
+        }
+        if key.is_empty() || target.is_empty() {
+            std.sys.Stdio.eprintln("vjs add: usage: vjs add [--init] <key> <target>")
+            return 2u8
+        }
+        let mpath = "vael.jsonc"
+        let src = "{}\n"
+        if vaeljs.manifest.discover_manifest(".") is .Some(found) {
+            mpath = found
+            src = std.sys.Fs.read_text(mpath) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vjs add: $mpath: I/O error reading manifest")
+                    return 1u8
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("vjs add: $mpath: manifest is not valid UTF-8")
+                    return 1u8
+                }
+            }
+        }
+        let edited = vaeljs.manifest.edit_set_import(src, key, target) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs add: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        std.sys.write_text(mpath, edited) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs add: $mpath: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        write_line("added $key -> $target ($mpath)")
+        return 0u8
+    }
+
+    if first == "remove" {
+        let key = raw_args.get(1) ?? ""
+        if key.is_empty() {
+            std.sys.Stdio.eprintln("vjs remove: usage: vjs remove <key>")
+            return 2u8
+        }
+        let .Some(mpath) = vaeljs.manifest.discover_manifest(".") else {
+            std.sys.Stdio.eprintln("vjs remove: no vaeljs.jsonc / vael.jsonc manifest found")
+            return 1u8
+        }
+        let src = std.sys.Fs.read_text(mpath) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vjs remove: $mpath: I/O error reading manifest")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("vjs remove: $mpath: manifest is not valid UTF-8")
+                return 1u8
+            }
+        }
+        let edited = vaeljs.manifest.edit_remove_import(src, key) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs remove: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        std.sys.write_text(mpath, edited) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs remove: $mpath: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
+        write_line("removed $key ($mpath)")
+        return 0u8
+    }
+
+    if first == "db" {
+        let sub = raw_args.get(1) ?? ""
+        let arg = raw_args.get(2) ?? ""
+        if sub.is_empty() || arg.is_empty() {
+            std.sys.Stdio.eprintln("vjs db: usage: vjs db <parse|redact|migration> <arg>")
+            return 2u8
+        }
+        if sub == "parse" {
+            let parsed = vaeljs.dbapi.parse_dsn(arg) catch {
+                vaeljs.dbapi.Error.InvalidDsn { detail } => {
+                    std.sys.Stdio.eprintln("vjs db parse: $detail")
+                    return 1u8
+                }
+                vaeljs.dbapi.Error.InvalidMigration { detail, .. } => {
+                    std.sys.Stdio.eprintln("vjs db parse: $detail")
+                    return 1u8
+                }
+            }
+            write_line("dialect: ${parsed.dialect.as_str()}")
+            write_line("dsn: ${parsed.redacted}")
+            return 0u8
+        }
+        if sub == "redact" {
+            write_line(vaeljs.dbapi.redact_dsn(arg))
+            return 0u8
+        }
+        if sub == "migration" {
+            let spec = vaeljs.dbapi.parse_migration_filename(arg) catch {
+                vaeljs.dbapi.Error.InvalidMigration { detail, .. } => {
+                    std.sys.Stdio.eprintln("vjs db migration: $detail")
+                    return 1u8
+                }
+                vaeljs.dbapi.Error.InvalidDsn { detail } => {
+                    std.sys.Stdio.eprintln("vjs db migration: $detail")
+                    return 1u8
+                }
+            }
+            write_line("version: ${spec.version}")
+            write_line("name: ${spec.name}")
+            write_line("filename: ${spec.filename}")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("vjs db: unknown subcommand '$sub' (expected parse, redact, or migration)")
+        return 2u8
     }
 
     if first == "task" || first == "tasks" {
