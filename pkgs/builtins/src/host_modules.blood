@@ -43,7 +43,36 @@ export default { get, has };
 pub const MOD_CRYPTO_JS: str = """
 export function sha256Hex(text) { return globalThis.__vael_op(13, String(text)); }
 export function randomBytes(n) { return globalThis.__vael_op(14, Number(n)); }
-export default { sha256Hex, randomBytes };
+export function ageKeygen() {
+  return JSON.parse(globalThis.__vael_op(41, "crypto_ext", "age_keygen"));
+}
+export function ageEncrypt(recipient, plaintext) {
+  return globalThis.__vael_op(41, "crypto_ext", "age_encrypt", String(recipient), String(plaintext));
+}
+export function ageDecrypt(identity, ciphertext) {
+  return globalThis.__vael_op(41, "crypto_ext", "age_decrypt", String(identity), String(ciphertext));
+}
+export function inspectX509(pem) {
+  return JSON.parse(globalThis.__vael_op(41, "crypto_ext", "x509_inspect_pem", String(pem)));
+}
+export function aesGcmEncrypt(params, plaintext) {
+  const paramsJson = typeof params === "string" ? params : JSON.stringify(params ?? {});
+  return globalThis.__vael_op(41, "crypto_ext", "aes_gcm_encrypt", paramsJson, String(plaintext));
+}
+export function aesGcmDecrypt(params, ciphertextHex) {
+  const paramsJson = typeof params === "string" ? params : JSON.stringify(params ?? {});
+  return globalThis.__vael_op(41, "crypto_ext", "aes_gcm_decrypt", paramsJson, String(ciphertextHex));
+}
+export default {
+  sha256Hex,
+  randomBytes,
+  ageKeygen,
+  ageEncrypt,
+  ageDecrypt,
+  inspectX509,
+  aesGcmEncrypt,
+  aesGcmDecrypt,
+};
 """
 
 pub const MOD_OS_JS: str = """
@@ -52,11 +81,36 @@ const _info = typeof globalThis.__vael_op === "function"
   : { platform: "linux", arch: "x64" };
 export const platform = _info.platform;
 export const arch = _info.arch;
-export const isWindows = platform === "win32";
-export const isMacOS = platform === "darwin";
-export const isLinux = platform === "linux";
-export const EOL = isWindows ? "\\r\\n" : "\\n";
-export default { platform, arch, isWindows, isMacOS, isLinux, EOL };
+export const DARWIN = platform === "darwin";
+export const LINUX = platform === "linux";
+export const WINDOWS = platform === "win32";
+export const FREEBSD = platform === "freebsd";
+export const UNIX = !WINDOWS;
+export const isWindows = WINDOWS;
+export const isMacOS = DARWIN;
+export const isLinux = LINUX;
+export const EOL = WINDOWS ? "\\r\\n" : "\\n";
+export const PATH_SEP = WINDOWS ? ";" : ":";
+export const DIR_SEP = WINDOWS ? "\\\\" : "/";
+export const DEV_NULL = WINDOWS ? "\\\\\\\\.\\\\NUL" : "/dev/null";
+export const EXE_EXT = WINDOWS ? ".exe" : "";
+export default {
+  platform,
+  arch,
+  DARWIN,
+  LINUX,
+  WINDOWS,
+  FREEBSD,
+  UNIX,
+  isWindows,
+  isMacOS,
+  isLinux,
+  EOL,
+  PATH_SEP,
+  DIR_SEP,
+  DEV_NULL,
+  EXE_EXT,
+};
 """
 
 pub const MOD_EXEC_JS: str = """

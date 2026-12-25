@@ -24,6 +24,35 @@ pub fn engine_version() -> str needs { vaeljs.v8.Native } {
     vaeljs.v8.version()
 }
 
+priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..mods.len() {
+        let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
+        out.push_str("import * as _m${i} from ${spec_lit};\n")
+    }
+    out.push_str("const _list = Object.freeze([")
+    for i in 0..mods.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(vaeljs.swc.js_string_literal(mods[i].specifier))
+    }
+    out.push_str("]);\nconst _reg = Object.create(null);\n")
+    for i in 0..mods.len() {
+        let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
+        out.push_str("_reg[${spec_lit}] = Object.freeze({ ..._m${i} });\n")
+    }
+    let eng_lit = vaeljs.swc.js_string_literal(engine)
+    out.push_str("globalThis.Vael = Object.freeze({\n")
+    out.push_str("  engine: ${eng_lit},\n")
+    out.push_str("  version: \"0.0.0-blood\",\n")
+    out.push_str("  getBuiltInModulesList() { return Array.from(_list); },\n")
+    out.push_str("  getBuiltInModule(spec) {\n")
+    out.push_str("    if (typeof spec !== \"string\" || !spec.startsWith(\"vael:\")) return undefined;\n")
+    out.push_str("    return Object.prototype.hasOwnProperty.call(_reg, spec) ? _reg[spec] : undefined;\n")
+    out.push_str("  },\n")
+    out.push_str("});\nexport const ok = true;\n")
+    out.to_str() ?? ""
+}
+
 /// Creates a new V8 runtime with `console` and all `vael:*` built-in modules registered.
 pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime needs { vaeljs.v8.Native, HostOps } fails { Error } {
     Runtime.with_manifest(permissions, vaeljs.manifest.Manifest.empty(), ".")?
@@ -42,7 +71,6 @@ pub fn Runtime.with_manifest(
         install_host_ops(iso, permissions)?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
-        let _ = iso.eval("globalThis.Vael = Object.freeze({ engine: 'vael', version: '0.0.0-blood' });", "<bootstrap:vael>")?
         let mods = vaeljs.builtins.all_builtin_modules()
         for m in mods {
             iso.register_module(m.specifier, m.source)?
@@ -51,6 +79,7 @@ pub fn Runtime.with_manifest(
         for nm in nmods {
             iso.register_module(nm.specifier, nm.source)?
         }
+        let _ = iso.eval_module(build_vael_bootstrap_module("vael", mods), "<bootstrap:vael>")?
         true
     } catch {
         e => {
