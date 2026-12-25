@@ -291,6 +291,7 @@ export const isMainThread = true;
 export const threadId = 0;
 export const parentPort = null;
 export const workerData = null;
+let _nextThreadId = 1;
 export class MessagePort extends EventEmitter {
   constructor() { super(); this._peer = null; }
   postMessage(msg) { if (this._peer) this._peer.emit("message", msg); }
@@ -304,5 +305,40 @@ export class MessageChannel {
     this.port2._peer = this.port1;
   }
 }
-export default { isMainThread, threadId, parentPort, workerData, MessagePort, MessageChannel };
+export class Worker extends EventEmitter {
+  constructor(filename, options = {}) {
+    super();
+    this.threadId = _nextThreadId++;
+    this._terminated = false;
+    const isEval = Boolean(options.eval);
+    const code = isEval ? String(filename) : String(globalThis.__vael_op(1, String(filename)));
+    const fname = isEval ? (options.filename || "worker.js") : String(filename);
+    const wdJson = options.workerData !== undefined ? JSON.stringify(options.workerData) : "null";
+    const isMod = Boolean(options.isModule || fname.endsWith(".mjs") || fname.endsWith(".mts"));
+    this._done = Promise.resolve().then(() => {
+      if (this._terminated) return 0;
+      this.emit("online");
+      const raw = globalThis.__vael_op(40, code, fname, wdJson, isMod);
+      const res = JSON.parse(raw);
+      for (const m of res.messages || []) {
+        let val = m;
+        try { val = JSON.parse(m); } catch { val = m; }
+        this.emit("message", val);
+      }
+      if (!res.ok) {
+        const err = new Error(res.error || "Worker execution failed");
+        this.emit("error", err);
+        this.emit("exit", 1);
+        return 1;
+      }
+      this.emit("exit", 0);
+      return 0;
+    });
+  }
+  async terminate() {
+    this._terminated = true;
+    return 0;
+  }
+}
+export default { isMainThread, threadId, parentPort, workerData, MessagePort, MessageChannel, Worker };
 """

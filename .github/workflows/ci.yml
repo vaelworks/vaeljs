@@ -67,9 +67,9 @@ jobs:
           set -euo pipefail
           blood --version
           blood pkg fetch
-          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
-          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
-          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/server pkgs/worker pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/server pkgs/worker pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/server pkgs/worker pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
 
       - name: Check & lint V8 packages (verify pinned rusty_v8 archive)
         shell: bash
@@ -229,7 +229,7 @@ jobs:
           test "$(./dist/vjs-lite eval '20 + 22')" = "42"
           test "$(./dist/vjs-lite eval -m 'export const x = await Promise.resolve(7);')" = '{"x":7}'
           printf 'const a = 6;\na * 7\n.exit\n' | ./dist/vjs-lite repl | grep -qx '42'
-          ./dist/vjs-lite test tests/js/*/*.test.js
+          ./dist/vjs-lite test tests/js/web/*.test.js tests/js/vael/*.test.js tests/js/node/*.test.js tests/js/ffi/*.test.js tests/js/esm/*.test.js
 
       - name: Run portable JS conformance suite (Windows)
         if: runner.os == 'Windows'
@@ -239,6 +239,6 @@ jobs:
           .\dist\vjs-lite.exe --version
           $sum = .\dist\vjs-lite.exe eval "20 + 22"
           if ($sum.Trim() -ne "42") { throw "Expected 42, got '$sum'" }
-          $tests = Get-ChildItem -Path tests\js -Recurse -Filter "*.test.js" | ForEach-Object { $_.FullName }
+          $tests = Get-ChildItem -Path tests\js\web,tests\js\vael,tests\js\node,tests\js\ffi,tests\js\esm -Filter "*.test.js" | ForEach-Object { $_.FullName }
           .\dist\vjs-lite.exe test @tests
           if ($LASTEXITCODE -ne 0) { throw "Portable JS conformance suite failed on Windows" }

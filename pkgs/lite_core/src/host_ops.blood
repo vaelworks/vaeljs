@@ -533,6 +533,37 @@ pub fn vael_lite_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         info.set_error("unknown fs_extra sub-op")
                         return -1i32
                     }
+                } else if op_id == 40 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let a3 = info.arg(3u32)?
+                    defer a3.close()
+                    let a4 = info.arg(4u32)?
+                    defer a4.close()
+                    let cfg = vaeljs.worker.WorkerConfig {
+                        code: a1.as_str()?,
+                        filename: a2.as_str()?,
+                        worker_data_json: a3.as_str()?,
+                        is_module: a4.as_bool()?,
+                    }
+                    let res = provide { vaeljs.quickjs.Native } {
+                        vaeljs.worker.run_worker(cfg)
+                    }
+                    let msgs_buf = std.bytes.Bytes.new()
+                    msgs_buf.push_str("[")
+                    for i in 0..res.messages.len() {
+                        if i > 0u64 { msgs_buf.push_str(",") }
+                        msgs_buf.push_str(vaeljs.swc.js_string_literal(res.messages[i]))
+                    }
+                    msgs_buf.push_str("]")
+                    let msgs_json = msgs_buf.to_str() ?? "[]"
+                    let ok_str = if res.ok { "true" } else { "false" }
+                    let json = "{\"ok\":${ok_str},\"output\":${vaeljs.swc.js_string_literal(res.output)},\"messages\":${msgs_json},\"error\":${vaeljs.swc.js_string_literal(res.error)}}"
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

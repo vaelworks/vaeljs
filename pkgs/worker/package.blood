@@ -3,6 +3,7 @@
 Package {
     name: "vaeljs.worker"
     caps: [.Scheduler]
+    ffi: Ffi {}
     deps: [
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "vaeljs.quickjs", allow_ffi: true }

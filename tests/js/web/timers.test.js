@@ -14,3 +14,17 @@ test("performance.now, queueMicrotask, and setTimeout/clearTimeout work", async 
   strictEqual(cancelledRan, false);
   strictEqual(t1 >= t0, true);
 });
+
+test("setInterval ticks repeatedly until clearInterval is called", async () => {
+  let count = 0;
+  await new Promise((resolve) => {
+    const id = setInterval(() => {
+      count += 1;
+      if (count >= 3) {
+        clearInterval(id);
+        resolve();
+      }
+    }, 0);
+  });
+  strictEqual(count, 3);
+});

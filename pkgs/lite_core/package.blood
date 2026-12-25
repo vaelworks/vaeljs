@@ -8,6 +8,7 @@ Package {
     }
     deps: [
         Dep { name: "vaeljs.quickjs", allow_ffi: true }
+        Dep { name: "vaeljs.worker", allow_ffi: true, caps: [.Scheduler] }
         Dep { name: "vaeljs.ffi", allow_ffi: true }
         Dep { name: "vaeljs.os_native", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "vaeljs.builtins" }
