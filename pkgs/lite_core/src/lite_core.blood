@@ -75,6 +75,7 @@ priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.Built
         out.push_str("import * as _m${i} from ${spec_lit};\n")
     }
     out.push_str("""
+const _installedConsole = globalThis.console;
 const _JSONParse = JSON.parse;
 const _JSONStringify = JSON.stringify;
 const _Uint8Array = Uint8Array;
@@ -87,6 +88,8 @@ const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectHasOwn = Object.hasOwn;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectPrototype = Object.prototype;
 const _TypeError = TypeError;
 const _SyntaxError = SyntaxError;
 const _Error = Error;
@@ -375,6 +378,10 @@ function _validateDescriptor(desc) {
   if (desc === null || typeof desc !== "object" || _ArrayIsArray(desc)) {
     throw new _TypeError("permission descriptor must be a plain object");
   }
+  const _descProto = _ObjectGetPrototypeOf(desc);
+  if (_descProto !== _ObjectPrototype && _descProto !== null) {
+    throw new _TypeError("permission descriptor must be a plain object");
+  }
   if (_ObjectGetOwnPropertySymbols(desc).length > 0) {
     throw new _TypeError("permission descriptor must not contain symbol keys");
   }
@@ -500,10 +507,18 @@ const _permissions = _ObjectFreeze({
     out.push_str("]);\nconst _reg = _ObjectCreate(null);\n")
     for i in 0..mods.len() {
         let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
-        out.push_str("_reg[${spec_lit}] = _ObjectFreeze({ ..._m${i} });\n")
+        if mods[i].specifier == "vael:console" {
+            out.push_str("_reg[${spec_lit}] = _installedConsole;\n")
+        } else if mods[i].specifier == "vael:assert" {
+            out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_m${i}.default);\n")
+        } else if mods[i].specifier == "vael:template" {
+            out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_m${i}.default);\n")
+        } else {
+            out.push_str("_reg[${spec_lit}] = _ObjectFreeze({ ..._m${i} });\n")
+        }
     }
     let eng_lit = vaeljs.swc.js_string_literal(engine)
-    out.push_str("globalThis.Vael = _ObjectFreeze({\n")
+    out.push_str("_ObjectDefineProperty(globalThis, \"Vael\", { value: _ObjectFreeze({\n")
     out.push_str("  engine: ${eng_lit},\n")
     out.push_str("  version: \"0.0.0-blood\",\n")
     out.push_str("  permissions: _permissions,\n")
@@ -512,7 +527,7 @@ const _permissions = _ObjectFreeze({
     out.push_str("    if (typeof spec !== \"string\" || !spec.startsWith(\"vael:\")) return undefined;\n")
     out.push_str("    return _ObjectHasOwn(_reg, spec) ? _reg[spec] : undefined;\n")
     out.push_str("  },\n")
-    out.push_str("});\nexport const ok = true;\n")
+    out.push_str("}), writable: true, enumerable: true, configurable: true });\nexport const ok = true;\n")
     out.to_str() ?? ""
 }
 

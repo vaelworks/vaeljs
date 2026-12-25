@@ -836,3 +836,211 @@ test "lite_core parity: Vael.permissions querySync/query across allow_all, deny_
         assert(ns_scoped == "{\"ok\":true}")
     }
 }
+
+test "lite_core parity: host ops 37 (user/sysinfo/release/proc/netif) and 39 (mkdtemp/chmod) with write gating" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                import { writeTextFileSync } from "vael:fs";
+
+                const user = JSON.parse(globalThis.__vael_op(37, "user"));
+                strictEqual(typeof user.uid, "number");
+                strictEqual(typeof user.username, "string");
+                strictEqual(user.username.length > 0, true);
+
+                const sysinfo = JSON.parse(globalThis.__vael_op(37, "sysinfo"));
+                strictEqual(typeof sysinfo.totalmem, "number");
+                strictEqual(typeof sysinfo.cpus, "number");
+                strictEqual(sysinfo.cpus > 0, true);
+
+                const release = JSON.parse(globalThis.__vael_op(37, "release"));
+                strictEqual(typeof release.sysname, "string");
+                strictEqual(typeof release.release, "string");
+
+                const proc = JSON.parse(globalThis.__vael_op(37, "proc"));
+                strictEqual(typeof proc.pid, "number");
+                strictEqual(typeof proc.cwd, "string");
+
+                const netif = JSON.parse(globalThis.__vael_op(37, "netif"));
+                strictEqual(typeof netif, "object");
+                strictEqual(netif === null, false);
+                strictEqual(Array.isArray(netif), false);
+                strictEqual(Object.keys(netif).length > 0, true);
+
+                const created = globalThis.__vael_op(39, "mkdtemp", "/tmp/vael_v21_lite_core_");
+                strictEqual(typeof created, "string");
+                strictEqual(created.startsWith("/tmp/vael_v21_lite_core_"), true);
+                const file = created + "/probe.txt";
+                writeTextFileSync(file, "v21");
+                globalThis.__vael_op(39, "chmod", file, 0o640);
+
+                for (const badMode of [0.5, -1, NaN]) {
+                  let badModeRejected = false;
+                  try { globalThis.__vael_op(39, "chmod", file, badMode); } catch (e) {
+                    badModeRejected = String(e).includes("invalid chmod mode");
+                  }
+                  strictEqual(badModeRejected, true);
+                }
+
+                export const ok = true;
+                export const createdDir = created;
+                export const probeFile = file;
+                """,
+                "ops37_39_v21_qjs.mjs",
+            )?
+            let parsed = std.json.Value.parse(ns)?
+            let created_dir = parsed.get("createdDir") catch { std.NotFound { .. } => std.json.Value.Null }
+            let probe_file = parsed.get("probeFile") catch { std.NotFound { .. } => std.json.Value.Null }
+            let created_path = created_dir.as_str() ?? ""
+            defer {
+                if !created_path.is_empty() {
+                    let _ = try {
+                        std.sys.Fs.remove_tree(created_path)?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                }
+            }
+            let probe_path = probe_file.as_str() ?? ""
+            assert(created_path.starts_with("/tmp/vael_v21_lite_core_"))
+            assert(probe_path.starts_with("/tmp/vael_v21_lite_core_"))
+            let probe_stat = std.sys.Fs.stat(probe_path)?
+            assert((probe_stat.mode.to_u64() & 511u64) == 416u64)
+            std.sys.Fs.remove_tree(created_path)?
+
+            let denied_rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+            defer denied_rt.close()
+            let denied_ns = denied_rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                let mkDenied = false;
+                try { globalThis.__vael_op(39, "mkdtemp", "/tmp/vael_v21_lite_core_denied_"); } catch (e) {
+                  mkDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(mkDenied, true);
+                let chmodDenied = false;
+                try { globalThis.__vael_op(39, "chmod", "/tmp/vael_v21_lite_core_denied_/probe.txt", 0o640); } catch (e) {
+                  chmodDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(chmodDenied, true);
+                export const ok = true;
+                """,
+                "ops37_39_v21_denied_qjs.mjs",
+            )?
+            assert(denied_ns == "{\"ok\":true}")
+
+            let scoped = vaeljs.module_policy.Permissions {
+                read: .AllowList { entries: ["/tmp/vael_v21_lite_core_allowed_only"] },
+                write: .AllowList { entries: ["/tmp/vael_v21_lite_core_allowed_only"] },
+                env: .DenyAll,
+                net: .DenyAll,
+                run: .DenyAll,
+                ffi: false,
+            }
+            let scoped_rt = Runtime.new(scoped)?
+            defer scoped_rt.close()
+            let scoped_ns = scoped_rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                let mkDenied = false;
+                try { globalThis.__vael_op(39, "mkdtemp", "/tmp/vael_v21_lite_core_denied_"); } catch (e) {
+                  mkDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(mkDenied, true);
+                let chmodDenied = false;
+                try { globalThis.__vael_op(39, "chmod", "/tmp/vael_v21_lite_core_denied_/probe.txt", 0o640); } catch (e) {
+                  chmodDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(chmodDenied, true);
+                let mkNoSlashDenied = false;
+                try { globalThis.__vael_op(39, "mkdtemp", "/tmp/vael_v21_lite_core_allowed_only"); } catch (e) {
+                  mkNoSlashDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(mkNoSlashDenied, true);
+                export const ok = true;
+                """,
+                "ops37_39_v21_scoped_qjs.mjs",
+            )?
+            assert(scoped_ns == "{\"ok\":true}")
+        }
+    }
+}
+
+test "lite_core parity: Vael.getBuiltInModule frozen identity (assert/template/console/os/uuid)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+            import assertDefault, * as assertNs from "vael:assert";
+            import templateDefault, * as templateNs from "vael:template";
+            import * as osNs from "vael:os";
+            import * as uuidNs from "vael:uuid";
+            import * as uuidV4Ns from "vael:uuid/v4";
+
+            strictEqual(Object.isFrozen(Vael), true);
+            strictEqual(typeof Vael.permissions, "object");
+            strictEqual(Object.isFrozen(Vael.permissions), true);
+            let protoRejected = false;
+            try { Vael.permissions.querySync(Object.create({ domain: "env" })); } catch (e) {
+              protoRejected = e.name === "TypeError";
+            }
+            strictEqual(protoRejected, true);
+
+            const _origObject = globalThis.Object;
+            let replacedObjectState;
+            try {
+              globalThis.Object = function () {};
+              replacedObjectState = Vael.permissions.querySync({ domain: "env", verb: "read", target: "key:X" }).state;
+            } finally {
+              globalThis.Object = _origObject;
+            }
+            strictEqual(replacedObjectState, "granted");
+
+            const assertReg = Vael.getBuiltInModule("vael:assert");
+            strictEqual(typeof assertReg, "function");
+            strictEqual(Object.isFrozen(assertReg), true);
+            strictEqual(assertDefault, assertReg);
+            strictEqual(assertReg === assertNs, false);
+
+            const templateReg = Vael.getBuiltInModule("vael:template");
+            strictEqual(Object.isFrozen(templateReg), true);
+            strictEqual(templateDefault, templateReg);
+            strictEqual(templateReg === templateNs, false);
+            strictEqual(Object.keys(templateReg).includes("default"), false);
+            strictEqual(templateReg.render, templateNs.render);
+            strictEqual(templateReg.compile, templateNs.compile);
+
+            const consoleReg = Vael.getBuiltInModule("vael:console");
+            strictEqual(consoleReg, globalThis.console);
+            strictEqual(Object.isFrozen(consoleReg), false);
+
+            const osReg = Vael.getBuiltInModule("vael:os");
+            strictEqual(Object.isFrozen(osReg), true);
+            strictEqual(osReg === osNs, false);
+            strictEqual(osReg.platform, osNs.platform);
+            for (const k of Object.keys(osNs)) strictEqual(osReg[k], osNs[k]);
+
+            const uuidReg = Vael.getBuiltInModule("vael:uuid");
+            strictEqual(Object.isFrozen(uuidReg), true);
+            strictEqual(uuidReg === uuidNs, false);
+            for (const k of Object.keys(uuidNs)) strictEqual(uuidReg[k], uuidNs[k]);
+
+            const uuidV4Reg = Vael.getBuiltInModule("vael:uuid/v4");
+            strictEqual(Object.isFrozen(uuidV4Reg), true);
+            strictEqual(uuidV4Reg === uuidV4Ns, false);
+            strictEqual(uuidV4Reg.default, uuidV4Ns.default);
+            strictEqual(uuidV4Reg.v4, uuidV4Ns.v4);
+            strictEqual(typeof uuidV4Reg.v4, "function");
+
+            export const ok = true;
+            """,
+            "vael_builtin_identity_v21_qjs.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}

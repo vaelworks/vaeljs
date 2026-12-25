@@ -776,6 +776,26 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             let r = info.new_string(vaeljs.os_native.tmpdir())?
                             defer r.close()
                             info.set_return(r)
+                        } else if sub == "user" {
+                            let r = info.new_string(vaeljs.os_native.os_user_json())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "sysinfo" {
+                            let r = info.new_string(vaeljs.os_native.os_sysinfo_json())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "release" {
+                            let r = info.new_string(vaeljs.os_native.os_release_json())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "proc" {
+                            let r = info.new_string(vaeljs.os_native.os_proc_json())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "netif" {
+                            let r = info.new_string(vaeljs.os_native.network_interfaces_json())?
+                            defer r.close()
+                            info.set_return(r)
                         } else {
                             info.set_error("unknown os_native sub-op")
                             return -1i32
@@ -843,6 +863,30 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         if check_perm(perms, "write", p2) is .Some(msg) { info.set_error(msg); return -1i32 }
                         vaeljs.os_native.copy_file(p1, p2) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else if sub == "mkdtemp" {
+                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", "${p1}XXXXXX") is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let created = provide { vaeljs.os_native.Native } {
+                            vaeljs.os_native.mkdtemp(p1) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                        }
+                        let r = info.new_string(created)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "chmod" {
+                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        let mode_f = a3.as_f64()?
+                        if !(mode_f == mode_f && mode_f >= 0.0 && mode_f <= 4294967295.0) { info.set_error("invalid chmod mode"); return -1i32 }
+                        let mode = mode_f.to_u32()
+                        if mode.to_f64() != mode_f { info.set_error("invalid chmod mode"); return -1i32 }
+                        provide { vaeljs.os_native.Native } {
+                            vaeljs.os_native.chmod_path(p1, mode) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
                         }
                     } else {
                         info.set_error("unknown fs_extra sub-op")
