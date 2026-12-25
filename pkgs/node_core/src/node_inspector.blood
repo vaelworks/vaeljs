@@ -1,0 +1,354 @@
+/// Inspector (`node:inspector`, `node:inspector/promises`) and QUIC (`node:quic`)
+/// compatibility ES modules.
+namespace vaeljs.node_core
+
+pub const MOD_NODE_INSPECTOR_JS: str = """
+import { EventEmitter } from "node:events";
+
+let _activeUrl = undefined;
+
+export class Session extends EventEmitter {
+  constructor() {
+    super();
+    this._connected = false;
+    this._breakpoints = new Map();
+    this._nextBpId = 1;
+    this._profilerStartTime = 0;
+    this._profilerRunning = false;
+  }
+
+  connect() {
+    if (this._connected) {
+      const err = new Error("Session is already connected");
+      err.code = "ERR_INSPECTOR_ALREADY_CONNECTED";
+      throw err;
+    }
+    this._connected = true;
+  }
+
+  connectToMainThread() {
+    this.connect();
+  }
+
+  disconnect() {
+    this._connected = false;
+    this._breakpoints.clear();
+    this._profilerRunning = false;
+    this._profilerStartTime = 0;
+  }
+
+  post(method, params, cb) {
+    if (typeof params === "function") {
+      cb = params;
+      params = {};
+    }
+    if (params === undefined || params === null) params = {};
+
+    if (!this._connected) {
+      const err = new Error("Session is not connected");
+      err.code = "ERR_INSPECTOR_NOT_CONNECTED";
+      if (typeof cb === "function") {
+        cb(err);
+        return;
+      }
+      throw err;
+    }
+
+    let result;
+    switch (method) {
+      case "Runtime.enable":
+      case "Runtime.disable":
+      case "Debugger.disable":
+      case "Profiler.enable":
+      case "Profiler.disable":
+      case "HeapProfiler.enable":
+      case "HeapProfiler.disable":
+      case "HeapProfiler.collectGarbage":
+      case "Console.enable":
+      case "Console.disable":
+        result = {};
+        break;
+      case "Runtime.evaluate": {
+        try {
+          const val = (0, eval)(String(params.expression));
+          const obj = { type: typeof val, value: val, description: String(val) };
+          if (val === null) obj.subtype = "null";
+          else if (Array.isArray(val)) obj.subtype = "array";
+          result = { result: obj };
+        } catch (err) {
+          result = {
+            result: {
+              type: "object",
+              subtype: "error",
+              className: (err && err.name) || "Error",
+              description: String(err),
+            },
+            exceptionDetails: {
+              text: "Uncaught",
+              exception: {
+                type: "object",
+                subtype: "error",
+                description: String(err),
+              },
+            },
+          };
+        }
+        break;
+      }
+      case "Debugger.enable":
+        result = { debuggerId: "vael-debugger-1" };
+        break;
+      case "Debugger.setBreakpointByUrl": {
+        const id = this._nextBpId++;
+        const breakpointId = "bp-" + id;
+        const loc = {
+          scriptId: "1",
+          lineNumber: params.lineNumber || 0,
+          columnNumber: params.columnNumber || 0,
+        };
+        this._breakpoints.set(breakpointId, { url: params.url || "", location: loc });
+        result = { breakpointId, locations: [loc] };
+        break;
+      }
+      case "Debugger.removeBreakpoint":
+        if (params.breakpointId !== undefined) {
+          this._breakpoints.delete(params.breakpointId);
+        }
+        result = {};
+        break;
+      case "Profiler.start":
+        this._profilerStartTime = Date.now() * 1000;
+        this._profilerRunning = true;
+        result = {};
+        break;
+      case "Profiler.stop": {
+        const endTime = Date.now() * 1000;
+        const startTime = this._profilerStartTime || endTime;
+        this._profilerRunning = false;
+        result = {
+          profile: {
+            nodes: [
+              {
+                id: 1,
+                callFrame: {
+                  functionName: "(root)",
+                  scriptId: "0",
+                  url: "",
+                  lineNumber: -1,
+                  columnNumber: -1,
+                },
+                hitCount: 0,
+              },
+            ],
+            startTime,
+            endTime,
+          },
+        };
+        break;
+      }
+      case "HeapProfiler.takeHeapSnapshot":
+        this.emit("HeapProfiler.addHeapSnapshotChunk", {
+          method: "HeapProfiler.addHeapSnapshotChunk",
+          params: { chunk: "{}" },
+        });
+        result = {};
+        break;
+      default: {
+        const err = new Error("Method not found: " + method);
+        if (typeof cb === "function") {
+          cb(err);
+          return;
+        }
+        throw err;
+      }
+    }
+
+    if (typeof cb === "function") cb(null, result);
+  }
+}
+
+export function open(port = 9229, host = "127.0.0.1", _wait = false) {
+  _activeUrl = "ws://" + host + ":" + port + "/vael-inspector";
+  return {
+    [Symbol.dispose]() {
+      close();
+    },
+  };
+}
+
+export function close() {
+  _activeUrl = undefined;
+}
+
+export function url() {
+  return _activeUrl;
+}
+
+export function waitForDebugger() {}
+
+export const console = globalThis.console;
+
+export default { open, close, url, waitForDebugger, console, Session };
+"""
+
+pub const MOD_NODE_INSPECTOR_PROMISES_JS: str = """
+import {
+  Session as BaseSession,
+  open,
+  close,
+  url,
+  waitForDebugger,
+  console,
+} from "node:inspector";
+
+export class Session extends BaseSession {
+  post(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      super.post(method, params, (err, res) => {
+        if (err) reject(err);
+        else resolve(res);
+      });
+    });
+  }
+}
+
+export { open, close, url, waitForDebugger, console };
+export default { open, close, url, waitForDebugger, console, Session };
+"""
+
+pub const MOD_NODE_QUIC_JS: str = """
+import { EventEmitter } from "node:events";
+
+const _endpoints = new Set();
+
+export const constants = Object.freeze({
+  cc: Object.freeze({ RENO: "reno", CUBIC: "cubic", BBR: "bbr" }),
+  DEFAULT_CIPHERS: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+  DEFAULT_GROUPS: "X25519:P-256:P-384",
+});
+
+export class QuicError extends Error {
+  constructor(message = "QUIC error", code = "ERR_QUIC") {
+    super(message);
+    this.name = "QuicError";
+    this.code = code;
+  }
+}
+
+export class QuicStream extends EventEmitter {
+  constructor(opts = {}) {
+    super();
+    this.id = opts.id || 0;
+    this.direction = opts.direction || "bidi";
+    this.closed = false;
+  }
+
+  write(chunk) {
+    if (this.closed) throw new QuicError("Stream is closed", "ERR_QUIC_STREAM_CLOSED");
+    this.emit("data", chunk);
+    return true;
+  }
+
+  end(chunk) {
+    if (chunk !== undefined) this.write(chunk);
+    this.closed = true;
+    this.emit("end");
+    this.emit("close");
+    return this;
+  }
+
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      this.emit("close");
+    }
+  }
+}
+
+export class QuicSession extends EventEmitter {
+  constructor(opts = {}) {
+    super();
+    this.address = opts.address || "127.0.0.1";
+    this.port = opts.port || 0;
+    this.closed = false;
+    this._nextStreamId = 0;
+  }
+
+  openStream(opts = {}) {
+    const stream = new QuicStream({
+      id: this._nextStreamId++,
+      direction: opts.direction || "bidi",
+    });
+    this.emit("stream", stream);
+    return stream;
+  }
+
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      this.emit("close");
+    }
+  }
+}
+
+export class QuicEndpoint extends EventEmitter {
+  constructor(opts = {}) {
+    super();
+    this.address = opts.address || "127.0.0.1";
+    this.port = opts.port || 0;
+    this.closed = false;
+    _endpoints.add(this);
+  }
+
+  listen(opts = {}) {
+    this.emit("listening", opts);
+    return this;
+  }
+
+  connect(opts = {}) {
+    const session = new QuicSession(opts);
+    this.emit("session", session);
+    return session;
+  }
+
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      _endpoints.delete(this);
+      this.emit("close");
+    }
+  }
+
+  destroy() {
+    this.close();
+  }
+}
+
+export function listen(opts = {}) {
+  const ep = new QuicEndpoint(opts);
+  ep.listen(opts);
+  return ep;
+}
+
+export function connect(opts = {}) {
+  const ep = new QuicEndpoint(opts);
+  const session = ep.connect(opts);
+  session.on("close", () => ep.close());
+  return session;
+}
+
+export function listEndpoints() {
+  return Array.from(_endpoints);
+}
+
+export default {
+  constants,
+  QuicError,
+  QuicStream,
+  QuicSession,
+  QuicEndpoint,
+  listen,
+  connect,
+  listEndpoints,
+};
+"""

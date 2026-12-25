@@ -3,30 +3,171 @@
 namespace vaeljs.node_core
 
 pub const MOD_NODE_BUFFER_JS: str = """
+const _ENCODINGS = new Set([
+  "utf8",
+  "utf-8",
+  "hex",
+  "base64",
+  "base64url",
+  "latin1",
+  "binary",
+  "ascii",
+  "utf16le",
+  "utf-16le",
+  "ucs2",
+  "ucs-2",
+]);
+
+function _normalizeEncoding(enc) {
+  const e = String(enc || "utf8").toLowerCase();
+  if (!_ENCODINGS.has(e)) throw new TypeError("Unknown encoding: " + enc);
+  return e;
+}
+
+function _toUint8View(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  throw new TypeError("Expected Uint8Array, ArrayBuffer, or ArrayBufferView");
+}
+
+function _encodeString(str, encoding = "utf8") {
+  const enc = _normalizeEncoding(encoding);
+  if (enc === "utf8" || enc === "utf-8") {
+    return new globalThis.TextEncoder().encode(str);
+  }
+  if (enc === "hex") {
+    const clean = str.replace(new RegExp("[^0-9a-fA-F]", "g"), "");
+    const len = Math.floor(clean.length / 2);
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  if (enc === "base64" || enc === "base64url") {
+    let b64 = str.replace(new RegExp("\\\\s+", "g"), "");
+    if (enc === "base64url") {
+      b64 = b64.replace(new RegExp("-", "g"), "+").replace(new RegExp("_", "g"), "/");
+    }
+    while (b64.length % 4 !== 0) b64 += "=";
+    const bin = globalThis.atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  if (enc === "latin1" || enc === "binary") {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+    return out;
+  }
+  if (enc === "ascii") {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0x7f;
+    return out;
+  }
+  if (enc === "utf16le" || enc === "utf-16le" || enc === "ucs2" || enc === "ucs-2") {
+    const out = new Uint8Array(str.length * 2);
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      out[i * 2] = code & 0xff;
+      out[i * 2 + 1] = (code >>> 8) & 0xff;
+    }
+    return out;
+  }
+  return new globalThis.TextEncoder().encode(str);
+}
+
+function _decodeBytes(bytes, encoding = "utf8") {
+  const enc = _normalizeEncoding(encoding);
+  if (enc === "utf8" || enc === "utf-8") {
+    return new globalThis.TextDecoder().decode(bytes);
+  }
+  if (enc === "hex") {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, "0");
+    return s;
+  }
+  if (enc === "base64" || enc === "base64url") {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    let b64 = globalThis.btoa(bin);
+    if (enc === "base64url") {
+      b64 = b64.replace(new RegExp("[+]", "g"), "-").replace(new RegExp("/", "g"), "_").replace(new RegExp("=+$"), "");
+    }
+    return b64;
+  }
+  if (enc === "latin1" || enc === "binary") {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return s;
+  }
+  if (enc === "ascii") {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] & 0x7f);
+    return s;
+  }
+  if (enc === "utf16le" || enc === "utf-16le" || enc === "ucs2" || enc === "ucs-2") {
+    let s = "";
+    for (let i = 0; i + 1 < bytes.length; i += 2) {
+      s += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    }
+    return s;
+  }
+  return new globalThis.TextDecoder().decode(bytes);
+}
+
 export class Buffer extends Uint8Array {
-  static isBuffer(obj) { return obj instanceof Buffer; }
-  static alloc(size, fill = 0) {
+  static isBuffer(obj) {
+    return obj instanceof Buffer;
+  }
+
+  static isEncoding(enc) {
+    return typeof enc === "string" && _ENCODINGS.has(enc.toLowerCase());
+  }
+
+  static alloc(size, fill = 0, encoding = "utf8") {
     const b = new Buffer(size);
-    if (fill !== 0) b.fill(fill);
+    if (fill !== 0 && fill !== undefined && b.length > 0) {
+      if (typeof fill === "number") {
+        b.fill(fill & 0xff);
+      } else {
+        const fillBytes = typeof fill === "string" ? _encodeString(fill, encoding) : new Uint8Array(fill);
+        if (fillBytes.length > 0) {
+          for (let i = 0; i < b.length; i++) b[i] = fillBytes[i % fillBytes.length];
+        }
+      }
+    }
     return b;
   }
-  static from(value, encoding = "utf8") {
+
+  static allocUnsafe(size) {
+    return new Buffer(size);
+  }
+
+  static allocUnsafeSlow(size) {
+    return new Buffer(size);
+  }
+
+  static from(value, encodingOrOffset, length) {
     if (typeof value === "string") {
-      const enc = String(encoding).toLowerCase();
-      if (enc === "hex") {
-        const out = new Buffer(Math.floor(value.length / 2));
-        for (let i = 0; i < out.length; i++) out[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
-        return out;
-      }
-      if (enc === "base64") {
-        const bin = globalThis.atob(value);
-        const out = new Buffer(bin.length);
-        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-        return out;
-      }
-      const encBytes = new globalThis.TextEncoder().encode(value);
-      const out = new Buffer(encBytes.length);
-      out.set(encBytes);
+      const encoded = _encodeString(value, encodingOrOffset || "utf8");
+      const out = new Buffer(encoded.length);
+      out.set(encoded);
+      return out;
+    }
+    if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)) {
+      const off = Number(encodingOrOffset || 0);
+      const len = length !== undefined ? Number(length) : (value.byteLength - off);
+      const src = new Uint8Array(value, off, len);
+      const out = new Buffer(src.length);
+      out.set(src);
+      return out;
+    }
+    if (ArrayBuffer.isView(value)) {
+      const src = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      const out = new Buffer(src.length);
+      out.set(src);
       return out;
     }
     const src = new Uint8Array(value);
@@ -34,31 +175,255 @@ export class Buffer extends Uint8Array {
     out.set(src);
     return out;
   }
-  static concat(list) {
+
+  static concat(list, totalLength) {
     let total = 0;
-    for (const b of list) total += b.length;
+    if (totalLength !== undefined) {
+      total = Number(totalLength);
+    } else {
+      for (const b of list) total += b.length;
+    }
     const out = new Buffer(total);
     let off = 0;
-    for (const b of list) { out.set(b, off); off += b.length; }
+    for (const b of list) {
+      if (off >= total) break;
+      const chunk = b.length > total - off ? b.subarray(0, total - off) : b;
+      out.set(chunk, off);
+      off += chunk.length;
+    }
     return out;
   }
-  static byteLength(str, encoding = "utf8") { return Buffer.from(str, encoding).length; }
-  toString(encoding = "utf8") {
-    const enc = String(encoding).toLowerCase();
-    if (enc === "hex") {
-      let s = "";
-      for (let i = 0; i < this.length; i++) s += this[i].toString(16).padStart(2, "0");
-      return s;
+
+  static byteLength(value, encoding = "utf8") {
+    if (typeof value === "string") return _encodeString(value, encoding).length;
+    if (value instanceof ArrayBuffer) return value.byteLength;
+    if (ArrayBuffer.isView(value)) return value.byteLength;
+    return Buffer.from(value, encoding).length;
+  }
+
+  static compare(a, b) {
+    const ua = _toUint8View(a);
+    const ub = _toUint8View(b);
+    const len = Math.min(ua.length, ub.length);
+    for (let i = 0; i < len; i++) {
+      if (ua[i] < ub[i]) return -1;
+      if (ua[i] > ub[i]) return 1;
     }
-    if (enc === "base64") {
-      let bin = "";
-      for (let i = 0; i < this.length; i++) bin += String.fromCharCode(this[i]);
-      return globalThis.btoa(bin);
+    if (ua.length < ub.length) return -1;
+    if (ua.length > ub.length) return 1;
+    return 0;
+  }
+
+  static copyBytesFrom(view, offset = 0, length) {
+    if (!ArrayBuffer.isView(view) || view instanceof DataView) {
+      throw new TypeError("The view argument must be a TypedArray");
     }
-    return new globalThis.TextDecoder().decode(this);
+    const bpe = view.BYTES_PER_ELEMENT || 1;
+    const startElem = Math.max(0, Math.floor(Number(offset || 0)));
+    if (startElem >= view.length) return new Buffer(0);
+    const count = length !== undefined
+      ? Math.min(Math.max(0, Math.floor(Number(length))), view.length - startElem)
+      : (view.length - startElem);
+    const byteStart = view.byteOffset + startElem * bpe;
+    const byteLen = count * bpe;
+    const src = new Uint8Array(view.buffer, byteStart, byteLen);
+    const out = new Buffer(byteLen);
+    out.set(src);
+    return out;
+  }
+
+  toString(encoding = "utf8", start = 0, end = this.length) {
+    const s = Math.max(0, Number(start || 0));
+    const e = end === undefined ? this.length : Math.min(this.length, Number(end));
+    return _decodeBytes(this.subarray(s, e), encoding);
+  }
+
+  equals(other) {
+    return Buffer.compare(this, other) === 0;
+  }
+
+  compare(target, targetStart = 0, targetEnd = target.length, sourceStart = 0, sourceEnd = this.length) {
+    const t = _toUint8View(target);
+    return Buffer.compare(this.subarray(sourceStart, sourceEnd), t.subarray(targetStart, targetEnd));
+  }
+
+  write(str, offset = 0, length, encoding = "utf8") {
+    let off = 0;
+    let maxLen = this.length;
+    let enc = "utf8";
+    if (typeof offset === "string") {
+      enc = offset;
+    } else {
+      off = Number(offset || 0);
+      if (typeof length === "string") {
+        enc = length;
+        maxLen = this.length - off;
+      } else {
+        maxLen = length !== undefined ? Math.min(Number(length), this.length - off) : (this.length - off);
+        enc = encoding || "utf8";
+      }
+    }
+    if (off < 0 || off >= this.length || maxLen <= 0) return 0;
+    const encoded = _encodeString(String(str), enc);
+    const n = Math.min(encoded.length, maxLen);
+    this.set(encoded.subarray(0, n), off);
+    return n;
+  }
+
+  toJSON() {
+    return { type: "Buffer", data: Array.from(this) };
   }
 }
-export default { Buffer };
+
+class _PolyfillBlob {
+  constructor(parts = [], options = {}) {
+    const chunks = [];
+    for (const part of parts) {
+      if (part instanceof _PolyfillBlob) {
+        chunks.push(part._bytes);
+      } else if (typeof part === "string") {
+        chunks.push(new globalThis.TextEncoder().encode(part));
+      } else if (part instanceof ArrayBuffer) {
+        chunks.push(new Uint8Array(part));
+      } else if (ArrayBuffer.isView(part)) {
+        chunks.push(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
+      } else {
+        chunks.push(new globalThis.TextEncoder().encode(String(part)));
+      }
+    }
+    this._bytes = Buffer.concat(chunks);
+    this.type = options && options.type ? String(options.type).toLowerCase() : "";
+  }
+  get size() { return this._bytes.length; }
+  async text() { return new globalThis.TextDecoder().decode(this._bytes); }
+  async arrayBuffer() { return this._bytes.slice().buffer; }
+  async bytes() { return new Uint8Array(this._bytes); }
+  slice(start = 0, end = this.size, contentType = "") {
+    return new _PolyfillBlob([this._bytes.slice(start, end)], { type: contentType });
+  }
+  stream() {
+    const bytes = this._bytes;
+    return {
+      async *[Symbol.asyncIterator]() {
+        if (bytes.length > 0) yield new Uint8Array(bytes);
+      },
+    };
+  }
+}
+
+export const Blob = typeof globalThis.Blob === "function" ? globalThis.Blob : _PolyfillBlob;
+
+class _PolyfillFile extends Blob {
+  constructor(fileBits, fileName, options = {}) {
+    super(fileBits, options);
+    this.name = String(fileName);
+    this.lastModified = options && options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+  }
+}
+
+export const File = typeof globalThis.File === "function" ? globalThis.File : _PolyfillFile;
+export const atob = globalThis.atob;
+export const btoa = globalThis.btoa;
+
+const _objectURLs = new Map();
+export function resolveObjectURL(id) {
+  return _objectURLs.get(String(id));
+}
+
+export const kMaxLength = 0x7fffffff;
+export const kStringMaxLength = 0x1fffffe8;
+export const constants = Object.freeze({
+  MAX_LENGTH: kMaxLength,
+  MAX_STRING_LENGTH: kStringMaxLength,
+});
+
+export function transcode(source, fromEnc, toEnc) {
+  const bytes = _toUint8View(source);
+  const decoded = _decodeBytes(bytes, fromEnc);
+  return Buffer.from(decoded, toEnc);
+}
+
+export function isUtf8(input) {
+  const bytes = _toUint8View(input);
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const b0 = bytes[i];
+    if (b0 <= 0x7f) {
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len) return false;
+      const b1 = bytes[i + 1];
+      if (b1 < 0x80 || b1 > 0xbf) return false;
+      i += 2;
+    } else if (b0 === 0xe0) {
+      if (i + 2 >= len) return false;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if (b1 < 0xa0 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf) return false;
+      i += 3;
+    } else if ((b0 >= 0xe1 && b0 <= 0xec) || b0 === 0xee || b0 === 0xef) {
+      if (i + 2 >= len) return false;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if (b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf) return false;
+      i += 3;
+    } else if (b0 === 0xed) {
+      if (i + 2 >= len) return false;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if (b1 < 0x80 || b1 > 0x9f || b2 < 0x80 || b2 > 0xbf) return false;
+      i += 3;
+    } else if (b0 === 0xf0) {
+      if (i + 3 >= len) return false;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if (b1 < 0x90 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf || b3 < 0x80 || b3 > 0xbf) return false;
+      i += 4;
+    } else if (b0 >= 0xf1 && b0 <= 0xf3) {
+      if (i + 3 >= len) return false;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if (b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf || b3 < 0x80 || b3 > 0xbf) return false;
+      i += 4;
+    } else if (b0 === 0xf4) {
+      if (i + 3 >= len) return false;
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if (b1 < 0x80 || b1 > 0x8f || b2 < 0x80 || b2 > 0xbf || b3 < 0x80 || b3 > 0xbf) return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isAscii(input) {
+  const bytes = _toUint8View(input);
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] >= 0x80) return false;
+  }
+  return true;
+}
+
+export default {
+  Buffer,
+  Blob,
+  File,
+  atob,
+  btoa,
+  resolveObjectURL,
+  kMaxLength,
+  kStringMaxLength,
+  constants,
+  transcode,
+  isUtf8,
+  isAscii,
+};
 """
 
 pub const MOD_NODE_URL_JS: str = """
@@ -110,61 +475,1008 @@ export default { platform, arch, versions, env };
 """
 
 pub const MOD_NODE_FS_JS: str = """
-export function readFileSync(path, _opts) { return globalThis.__vael_op(7, String(path)); }
-export function writeFileSync(path, data) { globalThis.__vael_op(8, String(path), String(data)); }
-export function existsSync(path) { return Boolean(globalThis.__vael_op(9, String(path))); }
-export function mkdirSync(path) { globalThis.__vael_op(10, String(path)); }
+export const constants = Object.freeze({
+  F_OK: 0,
+  R_OK: 4,
+  W_OK: 2,
+  X_OK: 1,
+  O_RDONLY: 0,
+  O_WRONLY: 1,
+  O_RDWR: 2,
+  O_CREAT: 64,
+  O_EXCL: 128,
+  O_TRUNC: 512,
+  O_APPEND: 1024,
+  COPYFILE_EXCL: 1,
+  COPYFILE_FICLONE: 2,
+  COPYFILE_FICLONE_FORCE: 4,
+});
+
+export class Stats {
+  constructor(raw = {}) {
+    this.size = Number(raw.size || 0);
+    this._isFile = Boolean(raw.isFile);
+    this._isDirectory = Boolean(raw.isDirectory);
+    this._isSymbolicLink = Boolean(raw.isSymbolicLink);
+    this.mode = raw.mode !== undefined ? Number(raw.mode) : (this._isDirectory ? 0o40755 : 0o100644);
+    const now = Date.now();
+    this.mtimeMs = raw.mtimeMs !== undefined ? Number(raw.mtimeMs) : now;
+    this.atimeMs = raw.atimeMs !== undefined ? Number(raw.atimeMs) : this.mtimeMs;
+    this.ctimeMs = raw.ctimeMs !== undefined ? Number(raw.ctimeMs) : this.mtimeMs;
+    this.birthtimeMs = raw.birthtimeMs !== undefined ? Number(raw.birthtimeMs) : this.mtimeMs;
+    this.mtime = new Date(this.mtimeMs);
+    this.atime = new Date(this.atimeMs);
+    this.ctime = new Date(this.ctimeMs);
+    this.birthtime = new Date(this.birthtimeMs);
+  }
+  isFile() { return this._isFile; }
+  isDirectory() { return this._isDirectory; }
+  isSymbolicLink() { return this._isSymbolicLink; }
+  isFIFO() { return false; }
+  isSocket() { return false; }
+  isBlockDevice() { return false; }
+  isCharacterDevice() { return false; }
+}
+
+export class Dirent {
+  constructor(name, parentPath, isDir = false, isFile = true) {
+    this.name = String(name);
+    this.parentPath = String(parentPath || "");
+    this.path = this.parentPath;
+    this._isDirectory = Boolean(isDir);
+    this._isFile = Boolean(isFile);
+  }
+  isFile() { return this._isFile; }
+  isDirectory() { return this._isDirectory; }
+  isSymbolicLink() { return false; }
+  isFIFO() { return false; }
+  isSocket() { return false; }
+  isBlockDevice() { return false; }
+  isCharacterDevice() { return false; }
+}
+
+function _fsErr(code, msg) {
+  const err = new Error(msg);
+  err.code = code;
+  return err;
+}
+
+export function readFileSync(path, _opts) {
+  return globalThis.__vael_op(7, String(path));
+}
+
+export function writeFileSync(path, data) {
+  const content = typeof data === "string"
+    ? data
+    : (ArrayBuffer.isView(data) ? new globalThis.TextDecoder().decode(data) : String(data));
+  globalThis.__vael_op(8, String(path), content);
+}
+
+export function existsSync(path) {
+  return Boolean(globalThis.__vael_op(9, String(path)));
+}
+
+export function mkdirSync(path, _opts) {
+  globalThis.__vael_op(10, String(path));
+}
+
 export function statSync(path) {
   const raw = JSON.parse(globalThis.__vael_op(39, "stat", String(path)));
-  return {
-    size: raw.size,
-    isFile: () => Boolean(raw.isFile),
-    isDirectory: () => Boolean(raw.isDirectory),
-  };
+  return new Stats(raw);
 }
-export function readdirSync(path) { return JSON.parse(globalThis.__vael_op(39, "readdir", String(path))); }
-export function rmSync(path, opts = {}) { globalThis.__vael_op(39, "rm", String(path), Boolean(opts && opts.recursive)); }
-export function unlinkSync(path) { rmSync(path, { recursive: false }); }
-export function renameSync(src, dst) { globalThis.__vael_op(39, "rename", String(src), String(dst)); }
-export function copyFileSync(src, dst) { globalThis.__vael_op(39, "copy", String(src), String(dst)); }
+
+export function readdirSync(path, opts) {
+  const p = String(path);
+  const names = JSON.parse(globalThis.__vael_op(39, "readdir", p));
+  if (opts && opts.withFileTypes) {
+    return names.map((name) => {
+      const child = p.endsWith("/") ? p + name : p + "/" + name;
+      let isDir = false;
+      let isFile = true;
+      try {
+        const st = statSync(child);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {}
+      return new Dirent(name, p, isDir, isFile);
+    });
+  }
+  return names;
+}
+
+export function rmSync(path, opts = {}) {
+  globalThis.__vael_op(39, "rm", String(path), Boolean(opts && opts.recursive));
+}
+
+export function unlinkSync(path) {
+  rmSync(path, { recursive: false });
+}
+
+export function renameSync(src, dst) {
+  globalThis.__vael_op(39, "rename", String(src), String(dst));
+}
+
+export function copyFileSync(src, dst) {
+  globalThis.__vael_op(39, "copy", String(src), String(dst));
+}
+
+export function accessSync(path, _mode = 0) {
+  const p = String(path);
+  if (!existsSync(p)) {
+    throw _fsErr("ENOENT", "ENOENT: no such file or directory, access '" + p + "'");
+  }
+}
+
+export function realpathSync(path) {
+  const p = String(path);
+  if (!existsSync(p)) {
+    throw _fsErr("ENOENT", "ENOENT: no such file or directory, realpath '" + p + "'");
+  }
+  const abs = p.startsWith("/");
+  const out = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!abs) out.push("..");
+    } else {
+      out.push(seg);
+    }
+  }
+  return (abs ? "/" : "") + out.join("/") || (abs ? "/" : ".");
+}
+
+export function appendFileSync(path, data) {
+  const p = String(path);
+  const prev = existsSync(p) ? String(readFileSync(p)) : "";
+  const extra = typeof data === "string"
+    ? data
+    : (ArrayBuffer.isView(data) ? new globalThis.TextDecoder().decode(data) : String(data));
+  writeFileSync(p, prev + extra);
+}
+
+const _fds = new Map();
+let _nextFd = 10;
+
+export function openSync(path, flags = "r", mode = 0o666) {
+  const p = String(path);
+  const f = typeof flags === "string" ? flags : Number(flags);
+  const isReadExisting = f === "r" || f === "r+" || f === "rs" || f === "rs+" || f === constants.O_RDONLY;
+  const isExcl = f === "wx" || f === "wx+" || f === "xw" || f === "xw+" || f === "ax" || f === "ax+" || f === "xa" || f === "xa+" || (typeof f === "number" && (f & constants.O_EXCL) !== 0);
+  const isTrunc = f === "w" || f === "w+" || f === "wx" || f === "wx+" || f === "xw" || f === "xw+" || (typeof f === "number" && (f & constants.O_TRUNC) !== 0);
+  const isCreate = isTrunc || f === "a" || f === "a+" || f === "ax" || f === "ax+" || f === "xa" || f === "xa+" || (typeof f === "number" && (f & constants.O_CREAT) !== 0);
+  const isAppend = f === "a" || f === "a+" || f === "ax" || f === "ax+" || f === "xa" || f === "xa+" || (typeof f === "number" && (f & constants.O_APPEND) !== 0);
+
+  if (isExcl && existsSync(p)) {
+    throw _fsErr("EEXIST", "EEXIST: file already exists, open '" + p + "'");
+  }
+  if (isReadExisting && !existsSync(p)) {
+    throw _fsErr("ENOENT", "ENOENT: no such file or directory, open '" + p + "'");
+  }
+  if (isTrunc) {
+    writeFileSync(p, "");
+  } else if (isCreate && !existsSync(p)) {
+    writeFileSync(p, "");
+  }
+  const fd = _nextFd++;
+  const startPos = isAppend && existsSync(p) ? new globalThis.TextEncoder().encode(String(readFileSync(p))).length : 0;
+  _fds.set(fd, { path: p, flags: f, mode, position: startPos });
+  return fd;
+}
+
+export function closeSync(fd) {
+  if (!_fds.has(fd)) throw _fsErr("EBADF", "EBADF: bad file descriptor, close");
+  _fds.delete(fd);
+}
+
+export function readSync(fd, buffer, offset = 0, length, position = null) {
+  const entry = _fds.get(fd);
+  if (!entry) throw _fsErr("EBADF", "EBADF: bad file descriptor, read");
+  const bytes = new globalThis.TextEncoder().encode(String(readFileSync(entry.path)));
+  const pos = position !== null && position !== undefined ? Number(position) : entry.position;
+  const off = Number(offset || 0);
+  const maxLen = length !== undefined && length !== null ? Number(length) : (buffer.length - off);
+  if (pos >= bytes.length || maxLen <= 0) return 0;
+  const avail = Math.min(maxLen, bytes.length - pos, buffer.length - off);
+  const view = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  view.set(bytes.subarray(pos, pos + avail), off);
+  if (position === null || position === undefined) entry.position = pos + avail;
+  return avail;
+}
+
+export function writeSync(fd, bufferOrStr, offsetOrPos, length, position) {
+  const entry = _fds.get(fd);
+  if (!entry) throw _fsErr("EBADF", "EBADF: bad file descriptor, write");
+  const enc = new globalThis.TextEncoder();
+  const dec = new globalThis.TextDecoder();
+  let chunkBytes;
+  let pos;
+  if (typeof bufferOrStr === "string") {
+    chunkBytes = enc.encode(bufferOrStr);
+    pos = typeof offsetOrPos === "number" ? offsetOrPos : entry.position;
+  } else {
+    const view = new Uint8Array(bufferOrStr.buffer, bufferOrStr.byteOffset, bufferOrStr.byteLength);
+    const off = typeof offsetOrPos === "number" ? offsetOrPos : 0;
+    const len = typeof length === "number" ? length : (view.length - off);
+    chunkBytes = view.subarray(off, off + len);
+    pos = typeof position === "number" ? position : entry.position;
+  }
+  const existing = existsSync(entry.path) ? enc.encode(String(readFileSync(entry.path))) : new Uint8Array(0);
+  const newLen = Math.max(existing.length, pos + chunkBytes.length);
+  const merged = new Uint8Array(newLen);
+  merged.set(existing, 0);
+  merged.set(chunkBytes, pos);
+  writeFileSync(entry.path, dec.decode(merged));
+  entry.position = pos + chunkBytes.length;
+  return chunkBytes.length;
+}
+
+export function fstatSync(fd) {
+  const entry = _fds.get(fd);
+  if (!entry) throw _fsErr("EBADF", "EBADF: bad file descriptor, fstat");
+  return statSync(entry.path);
+}
+
+function _globToRegex(pattern) {
+  let re = "^";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 3;
+        } else {
+          re += ".*";
+          i += 2;
+        }
+      } else {
+        re += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+      i += 1;
+    } else if ((".+^()|[]\\\\{}" + String.fromCharCode(36)).indexOf(ch) !== -1) {
+      re += "\\\\" + ch;
+      i += 1;
+    } else {
+      re += ch;
+      i += 1;
+    }
+  }
+  re += String.fromCharCode(36);
+  return new RegExp(re);
+}
+
+export function globSync(pattern, opts = {}) {
+  const patterns = Array.isArray(pattern) ? pattern : [String(pattern)];
+  const regexes = patterns.map(_globToRegex);
+  const cwd = opts && opts.cwd ? String(opts.cwd) : ".";
+  const results = [];
+
+  const walk = (absDir, relPrefix) => {
+    let entries;
+    try {
+      entries = readdirSync(absDir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const rel = relPrefix ? relPrefix + "/" + name : name;
+      const abs = absDir === "/" ? "/" + name : absDir + "/" + name;
+      for (const rx of regexes) {
+        if (rx.test(rel)) {
+          results.push(rel);
+          break;
+        }
+      }
+      try {
+        if (statSync(abs).isDirectory()) walk(abs, rel);
+      } catch {}
+    }
+  };
+
+  walk(cwd, "");
+  return results;
+}
+
+export function glob(pattern, opts = {}, cb) {
+  if (typeof opts === "function") {
+    cb = opts;
+    opts = {};
+  }
+  if (typeof cb === "function") {
+    Promise.resolve().then(() => globSync(pattern, opts)).then((r) => cb(null, r), (e) => cb(e));
+    return;
+  }
+  return (async function* () {
+    for (const item of globSync(pattern, opts)) yield item;
+  })();
+}
+
+function _asyncCb(fn, cb) {
+  Promise.resolve().then(fn).then((res) => cb(null, res), (err) => cb(err));
+}
+
+export function readFile(path, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => readFileSync(path, opts), cb);
+}
+export function writeFile(path, data, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => writeFileSync(path, data, opts), cb);
+}
+export function stat(path, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => statSync(path, opts), cb);
+}
+export function readdir(path, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => readdirSync(path, opts), cb);
+}
+export function mkdir(path, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => mkdirSync(path, opts), cb);
+}
+export function rm(path, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => rmSync(path, opts), cb);
+}
+export function unlink(path, cb) {
+  _asyncCb(() => unlinkSync(path), cb);
+}
+export function rename(src, dst, cb) {
+  _asyncCb(() => renameSync(src, dst), cb);
+}
+export function copyFile(src, dst, mode, cb) {
+  if (typeof mode === "function") { cb = mode; mode = 0; }
+  _asyncCb(() => copyFileSync(src, dst, mode), cb);
+}
+export function access(path, mode, cb) {
+  if (typeof mode === "function") { cb = mode; mode = 0; }
+  _asyncCb(() => accessSync(path, mode), cb);
+}
+export function realpath(path, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => realpathSync(path, opts), cb);
+}
+export function appendFile(path, data, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => appendFileSync(path, data, opts), cb);
+}
+export function open(path, flags, mode, cb) {
+  if (typeof flags === "function") { cb = flags; flags = "r"; mode = 0o666; }
+  else if (typeof mode === "function") { cb = mode; mode = 0o666; }
+  _asyncCb(() => openSync(path, flags, mode), cb);
+}
+export function close(fd, cb) {
+  _asyncCb(() => closeSync(fd), cb);
+}
+export function fstat(fd, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
+  _asyncCb(() => fstatSync(fd), cb);
+}
+
 export const promises = {
+  constants,
   readFile: async (p, o) => readFileSync(p, o),
   writeFile: async (p, d) => writeFileSync(p, d),
-  mkdir: async (p) => mkdirSync(p),
+  mkdir: async (p, o) => mkdirSync(p, o),
   stat: async (p) => statSync(p),
-  readdir: async (p) => readdirSync(p),
+  readdir: async (p, o) => readdirSync(p, o),
   rm: async (p, o) => rmSync(p, o),
   unlink: async (p) => unlinkSync(p),
   rename: async (s, d) => renameSync(s, d),
   copyFile: async (s, d) => copyFileSync(s, d),
+  access: async (p, m) => accessSync(p, m),
+  realpath: async (p) => realpathSync(p),
+  appendFile: async (p, d) => appendFileSync(p, d),
+  open: async (p, flags = "r", mode = 0o666) => {
+    const fd = openSync(p, flags, mode);
+    let closed = false;
+    const ensureOpen = () => {
+      if (closed || !_fds.has(fd)) throw _fsErr("EBADF", "EBADF: bad file descriptor");
+    };
+    return {
+      fd,
+      readFile: async (o) => { ensureOpen(); return readFileSync(p, o); },
+      writeFile: async (d) => { ensureOpen(); return writeFileSync(p, d); },
+      stat: async () => { ensureOpen(); return fstatSync(fd); },
+      close: async () => { ensureOpen(); closed = true; closeSync(fd); },
+    };
+  },
+  glob: (pattern, opts = {}) => glob(pattern, opts),
 };
+
 export default {
-  readFileSync, writeFileSync, existsSync, mkdirSync,
-  statSync, readdirSync, rmSync, unlinkSync, renameSync, copyFileSync,
+  constants,
+  Stats,
+  Dirent,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  mkdirSync,
+  statSync,
+  readdirSync,
+  rmSync,
+  unlinkSync,
+  renameSync,
+  copyFileSync,
+  accessSync,
+  realpathSync,
+  appendFileSync,
+  openSync,
+  closeSync,
+  readSync,
+  writeSync,
+  fstatSync,
+  globSync,
+  glob,
+  readFile,
+  writeFile,
+  stat,
+  readdir,
+  mkdir,
+  rm,
+  unlink,
+  rename,
+  copyFile,
+  access,
+  realpath,
+  appendFile,
+  open,
+  close,
+  fstat,
   promises,
 };
 """
 
 pub const MOD_NODE_FS_PROMISES_JS: str = """
 import { promises } from "node:fs";
-export const { readFile, writeFile, mkdir, stat, readdir, rm, unlink, rename, copyFile } = promises;
+export const {
+  constants,
+  readFile,
+  writeFile,
+  mkdir,
+  stat,
+  readdir,
+  rm,
+  unlink,
+  rename,
+  copyFile,
+  access,
+  realpath,
+  appendFile,
+  open,
+  glob,
+} = promises;
 export default promises;
 """
 
 pub const MOD_NODE_CRYPTO_JS: str = """
-export function randomUUID() { return globalThis.__vael_op(1); }
-export function randomBytes(n) { return globalThis.__vael_op(14, Number(n)); }
-export function createHash(alg) {
+import { Buffer } from "node:buffer";
+
+const _SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function _rotr32(x, n) {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+function _sha256(data) {
+  const msg = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
+  const bitLenLo = (msg.length * 8) >>> 0;
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = (_rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (_rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) >>> 0;
+      const ch = ((e & f) ^ ((~e >>> 0) & g)) >>> 0;
+      const temp1 = (h + S1 + ch + _SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, h0, false); ov.setUint32(4, h1, false); ov.setUint32(8, h2, false); ov.setUint32(12, h3, false);
+  ov.setUint32(16, h4, false); ov.setUint32(20, h5, false); ov.setUint32(24, h6, false); ov.setUint32(28, h7, false);
+  return out;
+}
+
+function _rotl32(x, n) {
+  return ((x << n) | (x >>> (32 - n))) >>> 0;
+}
+
+function _sha1(data) {
+  const msg = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
+  const bitLenLo = (msg.length * 8) >>> 0;
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+
+  const w = new Uint32Array(80);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 80; i++) {
+      w[i] = _rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = ((b & c) | ((~b >>> 0) & d)) >>> 0; k = 0x5a827999; }
+      else if (i < 40) { f = (b ^ c ^ d) >>> 0; k = 0x6ed9eba1; }
+      else if (i < 60) { f = ((b & c) | (b & d) | (c & d)) >>> 0; k = 0x8f1bbcdc; }
+      else { f = (b ^ c ^ d) >>> 0; k = 0xca62c1d6; }
+      const temp = (_rotl32(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = _rotl32(b, 30); b = a; a = temp;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+
+  const out = new Uint8Array(20);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, h0, false); ov.setUint32(4, h1, false); ov.setUint32(8, h2, false);
+  ov.setUint32(12, h3, false); ov.setUint32(16, h4, false);
+  return out;
+}
+
+const _MASK64 = 0xffffffffffffffffn;
+const _SHA512_K = [
+  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+  0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+  0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+  0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+  0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+  0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+  0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+  0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+  0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+  0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+  0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+];
+
+function _rotr64(x, n) {
+  return ((x >> n) | ((x << (64n - n)) & _MASK64)) & _MASK64;
+}
+
+function _sha512(data) {
+  const msg = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const paddedLen = Math.ceil((msg.length + 17) / 128) * 128;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  const bitLen = BigInt(msg.length) * 8n;
+  const view = new DataView(padded.buffer);
+  view.setBigUint64(paddedLen - 16, bitLen >> 64n, false);
+  view.setBigUint64(paddedLen - 8, bitLen & _MASK64, false);
+
+  let h0 = 0x6a09e667f3bcc908n;
+  let h1 = 0xbb67ae8584caa73bn;
+  let h2 = 0x3c6ef372fe94f82bn;
+  let h3 = 0xa54ff53a5f1d36f1n;
+  let h4 = 0x510e527fade682d1n;
+  let h5 = 0x9b05688c2b3e6c1fn;
+  let h6 = 0x1f83d9abfb41bd6bn;
+  let h7 = 0x5be0cd19137e2179n;
+
+  const w = new Array(80);
+  for (let off = 0; off < paddedLen; off += 128) {
+    for (let i = 0; i < 16; i++) w[i] = view.getBigUint64(off + i * 8, false);
+    for (let i = 16; i < 80; i++) {
+      const s0 = _rotr64(w[i - 15], 1n) ^ _rotr64(w[i - 15], 8n) ^ (w[i - 15] >> 7n);
+      const s1 = _rotr64(w[i - 2], 19n) ^ _rotr64(w[i - 2], 61n) ^ (w[i - 2] >> 6n);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & _MASK64;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 80; i++) {
+      const S1 = _rotr64(e, 14n) ^ _rotr64(e, 18n) ^ _rotr64(e, 41n);
+      const ch = (e & f) ^ ((~e & _MASK64) & g);
+      const temp1 = (h + S1 + ch + _SHA512_K[i] + w[i]) & _MASK64;
+      const S0 = _rotr64(a, 28n) ^ _rotr64(a, 34n) ^ _rotr64(a, 39n);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) & _MASK64;
+      h = g; g = f; f = e; e = (d + temp1) & _MASK64;
+      d = c; c = b; b = a; a = (temp1 + temp2) & _MASK64;
+    }
+    h0 = (h0 + a) & _MASK64; h1 = (h1 + b) & _MASK64; h2 = (h2 + c) & _MASK64; h3 = (h3 + d) & _MASK64;
+    h4 = (h4 + e) & _MASK64; h5 = (h5 + f) & _MASK64; h6 = (h6 + g) & _MASK64; h7 = (h7 + h) & _MASK64;
+  }
+
+  const out = new Uint8Array(64);
+  const ov = new DataView(out.buffer);
+  ov.setBigUint64(0, h0, false); ov.setBigUint64(8, h1, false); ov.setBigUint64(16, h2, false); ov.setBigUint64(24, h3, false);
+  ov.setBigUint64(32, h4, false); ov.setBigUint64(40, h5, false); ov.setBigUint64(48, h6, false); ov.setBigUint64(56, h7, false);
+  return out;
+}
+
+function _getHashSpec(alg) {
   const a = String(alg).toLowerCase();
-  if (a !== "sha256" && a !== "sha-256") throw new Error("unsupported hash algorithm: " + alg);
-  let buf = "";
+  if (a === "sha256" || a === "sha-256") return { fn: _sha256, blockSize: 64, digestLen: 32 };
+  if (a === "sha512" || a === "sha-512") return { fn: _sha512, blockSize: 128, digestLen: 64 };
+  if (a === "sha1" || a === "sha-1") return { fn: _sha1, blockSize: 64, digestLen: 20 };
+  throw new Error("Unsupported hash algorithm: " + alg);
+}
+
+function _toBytes(input, encoding = "utf8") {
+  if (input instanceof KeyObject) return input.export();
+  if (typeof input === "string") return Buffer.from(input, encoding);
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  return Buffer.from(String(input), encoding);
+}
+
+export class KeyObject {
+  constructor(type, keyBytes) {
+    this.type = type;
+    this._key = Buffer.from(keyBytes);
+  }
+  get symmetricKeySize() {
+    return this.type === "secret" ? this._key.length : undefined;
+  }
+  export(opts = {}) {
+    if (opts && opts.format === "jwk") {
+      return { kty: "oct", k: this._key.toString("base64url") };
+    }
+    return Buffer.from(this._key);
+  }
+}
+
+export function createSecretKey(key, encoding) {
+  const bytes = typeof key === "string" ? Buffer.from(key, encoding || "utf8") : _toBytes(key);
+  return new KeyObject("secret", bytes);
+}
+
+export function generateKeySync(type, options = {}) {
+  const t = String(type).toLowerCase();
+  if (t !== "hmac" && t !== "aes") {
+    throw new TypeError("Unsupported key type: " + type);
+  }
+  const bits = options && options.length !== undefined ? Number(options.length) : 256;
+  if (t === "aes" && bits !== 128 && bits !== 192 && bits !== 256) {
+    throw new RangeError("AES key length must be 128, 192, or 256 bits");
+  }
+  if (!Number.isInteger(bits) || bits <= 0 || bits % 8 !== 0) {
+    throw new RangeError("Key length must be a positive multiple of 8 bits");
+  }
+  return new KeyObject("secret", randomBytes(bits / 8));
+}
+
+export function randomUUID() {
+  return globalThis.__vael_op(1);
+}
+
+export function randomBytes(n) {
+  return Buffer.from(globalThis.__vael_op(14, Number(n)));
+}
+
+export function randomFillSync(buf, offset = 0, size) {
+  let view;
+  if (buf instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer)) {
+    view = new Uint8Array(buf);
+  } else if (ArrayBuffer.isView(buf)) {
+    view = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } else {
+    throw new TypeError("The buffer argument must be an ArrayBuffer or ArrayBufferView");
+  }
+  const off = Number(offset || 0);
+  const len = size !== undefined ? Number(size) : (view.length - off);
+  if (off < 0 || len < 0 || off + len > view.length) {
+    throw new RangeError("Offset/size out of range");
+  }
+  if (len > 0) view.set(randomBytes(len), off);
+  return buf;
+}
+
+export function randomFill(buf, offset, size, cb) {
+  if (typeof offset === "function") { cb = offset; offset = 0; size = undefined; }
+  else if (typeof size === "function") { cb = size; size = undefined; }
+  Promise.resolve()
+    .then(() => randomFillSync(buf, offset, size))
+    .then((res) => cb(null, res), (err) => cb(err));
+}
+
+export function createHash(alg) {
+  const spec = _getHashSpec(alg);
+  const chunks = [];
   return {
-    update(chunk) { buf += String(chunk); return this; },
-    digest(enc = "hex") {
-      if (String(enc).toLowerCase() !== "hex") throw new Error("unsupported digest encoding: " + enc);
-      return globalThis.__vael_op(13, buf);
+    update(chunk, inputEncoding = "utf8") {
+      chunks.push(_toBytes(chunk, inputEncoding));
+      return this;
+    },
+    digest(enc) {
+      const hashBuf = Buffer.from(spec.fn(Buffer.concat(chunks)));
+      return enc ? hashBuf.toString(enc) : hashBuf;
     },
   };
 }
-export default { randomUUID, randomBytes, createHash };
+
+export function createHmac(alg, key) {
+  const spec = _getHashSpec(alg);
+  let keyBytes = _toBytes(key);
+  if (keyBytes.length > spec.blockSize) {
+    keyBytes = spec.fn(keyBytes);
+  }
+  const keyBlock = new Uint8Array(spec.blockSize);
+  keyBlock.set(keyBytes, 0);
+
+  const ipad = new Uint8Array(spec.blockSize);
+  const opad = new Uint8Array(spec.blockSize);
+  for (let i = 0; i < spec.blockSize; i++) {
+    ipad[i] = keyBlock[i] ^ 0x36;
+    opad[i] = keyBlock[i] ^ 0x5c;
+  }
+
+  const chunks = [ipad];
+  return {
+    update(chunk, inputEncoding = "utf8") {
+      chunks.push(_toBytes(chunk, inputEncoding));
+      return this;
+    },
+    digest(enc) {
+      const inner = spec.fn(Buffer.concat(chunks));
+      const outer = spec.fn(Buffer.concat([opad, inner]));
+      const outBuf = Buffer.from(outer);
+      return enc ? outBuf.toString(enc) : outBuf;
+    },
+  };
+}
+
+export function pbkdf2Sync(password, salt, iterations, keylen, digest = "sha256") {
+  const iter = Number(iterations);
+  const dkLen = Number(keylen);
+  if (!Number.isInteger(iter) || iter <= 0) throw new RangeError("iterations must be a positive integer");
+  if (!Number.isInteger(dkLen) || dkLen < 0) throw new RangeError("keylen must be a non-negative integer");
+  const spec = _getHashSpec(digest);
+  const pwdBytes = _toBytes(password);
+  const saltBytes = _toBytes(salt);
+  const blocks = Math.ceil(dkLen / spec.digestLen);
+  const out = new Buffer(dkLen);
+  const intBuf = new Uint8Array(4);
+  const intView = new DataView(intBuf.buffer);
+
+  for (let i = 1; i <= blocks; i++) {
+    intView.setUint32(0, i, false);
+    let u = createHmac(digest, pwdBytes).update(saltBytes).update(intBuf).digest();
+    const t = new Uint8Array(u);
+    for (let j = 1; j < iter; j++) {
+      u = createHmac(digest, pwdBytes).update(u).digest();
+      for (let k = 0; k < t.length; k++) t[k] ^= u[k];
+    }
+    const off = (i - 1) * spec.digestLen;
+    const copyLen = Math.min(t.length, dkLen - off);
+    out.set(t.subarray(0, copyLen), off);
+  }
+  return out;
+}
+
+export function pbkdf2(password, salt, iterations, keylen, digest, cb) {
+  if (typeof digest === "function") {
+    cb = digest;
+    digest = "sha256";
+  }
+  Promise.resolve()
+    .then(() => pbkdf2Sync(password, salt, iterations, keylen, digest))
+    .then((res) => cb(null, res), (err) => cb(err));
+}
+
+function _salsa20_8(b) {
+  const x = new Uint32Array(16);
+  for (let i = 0; i < 16; i++) x[i] = b[i];
+  for (let i = 0; i < 8; i += 2) {
+    x[4] ^= _rotl32((x[0] + x[12]) >>> 0, 7);
+    x[8] ^= _rotl32((x[4] + x[0]) >>> 0, 9);
+    x[12] ^= _rotl32((x[8] + x[4]) >>> 0, 13);
+    x[0] ^= _rotl32((x[12] + x[8]) >>> 0, 18);
+
+    x[9] ^= _rotl32((x[5] + x[1]) >>> 0, 7);
+    x[13] ^= _rotl32((x[9] + x[5]) >>> 0, 9);
+    x[1] ^= _rotl32((x[13] + x[9]) >>> 0, 13);
+    x[5] ^= _rotl32((x[1] + x[13]) >>> 0, 18);
+
+    x[14] ^= _rotl32((x[10] + x[6]) >>> 0, 7);
+    x[2] ^= _rotl32((x[14] + x[10]) >>> 0, 9);
+    x[6] ^= _rotl32((x[2] + x[14]) >>> 0, 13);
+    x[10] ^= _rotl32((x[6] + x[2]) >>> 0, 18);
+
+    x[3] ^= _rotl32((x[15] + x[11]) >>> 0, 7);
+    x[7] ^= _rotl32((x[3] + x[15]) >>> 0, 9);
+    x[11] ^= _rotl32((x[7] + x[3]) >>> 0, 13);
+    x[15] ^= _rotl32((x[11] + x[7]) >>> 0, 18);
+
+    x[1] ^= _rotl32((x[0] + x[3]) >>> 0, 7);
+    x[2] ^= _rotl32((x[1] + x[0]) >>> 0, 9);
+    x[3] ^= _rotl32((x[2] + x[1]) >>> 0, 13);
+    x[0] ^= _rotl32((x[3] + x[2]) >>> 0, 18);
+
+    x[6] ^= _rotl32((x[5] + x[4]) >>> 0, 7);
+    x[7] ^= _rotl32((x[6] + x[5]) >>> 0, 9);
+    x[4] ^= _rotl32((x[7] + x[6]) >>> 0, 13);
+    x[5] ^= _rotl32((x[4] + x[7]) >>> 0, 18);
+
+    x[11] ^= _rotl32((x[10] + x[9]) >>> 0, 7);
+    x[8] ^= _rotl32((x[11] + x[10]) >>> 0, 9);
+    x[9] ^= _rotl32((x[8] + x[11]) >>> 0, 13);
+    x[10] ^= _rotl32((x[9] + x[8]) >>> 0, 18);
+
+    x[12] ^= _rotl32((x[15] + x[14]) >>> 0, 7);
+    x[13] ^= _rotl32((x[12] + x[15]) >>> 0, 9);
+    x[14] ^= _rotl32((x[13] + x[12]) >>> 0, 13);
+    x[15] ^= _rotl32((x[14] + x[13]) >>> 0, 18);
+  }
+  for (let i = 0; i < 16; i++) b[i] = (b[i] + x[i]) >>> 0;
+}
+
+function _scryptBlockMix(src, dst, r, tmp) {
+  const lastOff = (2 * r - 1) * 16;
+  for (let i = 0; i < 16; i++) tmp[i] = src[lastOff + i];
+  for (let i = 0; i < 2 * r; i++) {
+    const off = i * 16;
+    for (let k = 0; k < 16; k++) tmp[k] ^= src[off + k];
+    _salsa20_8(tmp);
+    const outOff = ((i & 1) === 0 ? (i >>> 1) : (r + (i >>> 1))) * 16;
+    for (let k = 0; k < 16; k++) dst[outOff + k] = tmp[k];
+  }
+}
+
+function _scryptROMix(bytes, byteOffset, r, N) {
+  const words = 32 * r;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, words * 4);
+  let x = new Uint32Array(words);
+  let y = new Uint32Array(words);
+  const v = new Uint32Array(N * words);
+  const tmp = new Uint32Array(16);
+
+  for (let i = 0; i < words; i++) x[i] = view.getUint32(i * 4, true);
+
+  for (let i = 0; i < N; i++) {
+    v.set(x, i * words);
+    _scryptBlockMix(x, y, r, tmp);
+    const swap = x; x = y; y = swap;
+  }
+
+  const mask = N - 1;
+  const jOff = (2 * r - 1) * 16;
+  for (let i = 0; i < N; i++) {
+    const j = (x[jOff] & mask) * words;
+    for (let k = 0; k < words; k++) x[k] ^= v[j + k];
+    _scryptBlockMix(x, y, r, tmp);
+    const swap = x; x = y; y = swap;
+  }
+
+  for (let i = 0; i < words; i++) view.setUint32(i * 4, x[i], true);
+}
+
+export function scryptSync(password, salt, keylen, options = {}) {
+  const N = Number(options.N !== undefined ? options.N : (options.cost !== undefined ? options.cost : 16384));
+  const r = Number(options.r !== undefined ? options.r : (options.blockSize !== undefined ? options.blockSize : 8));
+  const p = Number(options.p !== undefined ? options.p : (options.parallelization !== undefined ? options.parallelization : 1));
+  const dkLen = Number(keylen);
+  if (!Number.isInteger(N) || N <= 1 || (N & (N - 1)) !== 0) {
+    throw new RangeError("N (cost) must be a power of 2 greater than 1");
+  }
+  if (!Number.isInteger(r) || r < 1) throw new RangeError("r (blockSize) must be a positive integer");
+  if (!Number.isInteger(p) || p < 1) throw new RangeError("p (parallelization) must be a positive integer");
+  if (!Number.isInteger(dkLen) || dkLen < 0) throw new RangeError("keylen must be a non-negative integer");
+
+  const blockBytes = 128 * r;
+  const b = pbkdf2Sync(password, salt, 1, p * blockBytes, "sha256");
+  for (let i = 0; i < p; i++) {
+    _scryptROMix(b, i * blockBytes, r, N);
+  }
+  return pbkdf2Sync(password, b, 1, dkLen, "sha256");
+}
+
+export function scrypt(password, salt, keylen, options, cb) {
+  if (typeof options === "function") {
+    cb = options;
+    options = {};
+  }
+  Promise.resolve()
+    .then(() => scryptSync(password, salt, keylen, options))
+    .then((res) => cb(null, res), (err) => cb(err));
+}
+
+export function timingSafeEqual(a, b) {
+  if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) {
+    throw new TypeError("Arguments must be ArrayBufferView instances");
+  }
+  const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  if (ua.byteLength !== ub.byteLength) {
+    throw new RangeError("Input buffers must have the same byte length");
+  }
+  let diff = 0;
+  for (let i = 0; i < ua.length; i++) diff |= ua[i] ^ ub[i];
+  return diff === 0;
+}
+
+export function getHashes() {
+  return ["sha1", "sha256", "sha512"];
+}
+
+export function getCiphers() {
+  return ["aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"];
+}
+
+export default {
+  randomUUID,
+  randomBytes,
+  randomFillSync,
+  randomFill,
+  createHash,
+  createHmac,
+  pbkdf2Sync,
+  pbkdf2,
+  scryptSync,
+  scrypt,
+  timingSafeEqual,
+  getHashes,
+  getCiphers,
+  KeyObject,
+  createSecretKey,
+  generateKeySync,
+};
 """

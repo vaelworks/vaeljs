@@ -35,7 +35,42 @@ export default { sep, delimiter, join, normalize, dirname, basename, extname, is
 
 pub const MOD_NODE_UTIL_TYPES_JS: str = """
 import { types } from "node:util";
-export const { isDate, isRegExp, isPromise, isUint8Array, isArrayBuffer } = types;
+export const {
+  isDate,
+  isRegExp,
+  isPromise,
+  isUint8Array,
+  isArrayBuffer,
+  isMap,
+  isSet,
+  isWeakMap,
+  isWeakSet,
+  isTypedArray,
+  isArrayBufferView,
+  isDataView,
+  isNativeError,
+  isAsyncFunction,
+  isGeneratorFunction,
+  isGeneratorObject,
+  isBoxedPrimitive,
+  isBooleanObject,
+  isNumberObject,
+  isStringObject,
+  isSymbolObject,
+  isBigIntObject,
+  isAnyArrayBuffer,
+  isSharedArrayBuffer,
+  isFloat32Array,
+  isFloat64Array,
+  isInt8Array,
+  isInt16Array,
+  isInt32Array,
+  isUint16Array,
+  isUint32Array,
+  isUint8ClampedArray,
+  isBigInt64Array,
+  isBigUint64Array,
+} = types;
 export default types;
 """
 
@@ -106,7 +141,82 @@ export class TransformStream {
     this.readable._chunks = chunks;
   }
 }
-export default { ReadableStream, WritableStream, TransformStream };
+export class ReadableStreamBYOBRequest {
+  constructor(view, onRespond) {
+    this._view = view || null;
+    this._onRespond = onRespond || (() => {});
+    this._responded = false;
+  }
+  get view() { return this._view; }
+  respond(bytesWritten) {
+    if (this._responded || !this._view) {
+      throw new TypeError("BYOB request has already been responded to");
+    }
+    const n = Number(bytesWritten);
+    if (!Number.isInteger(n) || n < 0 || n > this._view.byteLength) {
+      throw new RangeError("bytesWritten is out of range");
+    }
+    this._responded = true;
+    const v = this._view;
+    this._view = null;
+    this._onRespond(n, v);
+  }
+  respondWithNewView(view) {
+    if (this._responded) {
+      throw new TypeError("BYOB request has already been responded to");
+    }
+    if (!ArrayBuffer.isView(view)) throw new TypeError("view must be an ArrayBufferView");
+    this._responded = true;
+    this._view = null;
+    this._onRespond(view.byteLength, view);
+  }
+}
+
+export class ReadableByteStreamController {
+  constructor() {
+    this._chunks = [];
+    this._closed = false;
+    this._error = null;
+    this._byobRequest = null;
+  }
+  get byobRequest() { return this._byobRequest; }
+  get desiredSize() { return this._closed || this._error ? 0 : 1; }
+  enqueue(chunk) {
+    if (this._closed) throw new TypeError("Cannot enqueue after close");
+    if (!ArrayBuffer.isView(chunk)) throw new TypeError("chunk must be an ArrayBufferView");
+    this._chunks.push(chunk);
+  }
+  close() { this._closed = true; }
+  error(e) { this._error = e; }
+}
+
+export class ByteLengthQueuingStrategy {
+  constructor(init = {}) {
+    this.highWaterMark = Number(init.highWaterMark);
+  }
+  size(chunk) {
+    return chunk ? chunk.byteLength : 0;
+  }
+}
+
+export class CountQueuingStrategy {
+  constructor(init = {}) {
+    this.highWaterMark = Number(init.highWaterMark);
+  }
+  size() {
+    return 1;
+  }
+}
+
+export default {
+  ReadableStream,
+  WritableStream,
+  TransformStream,
+  ReadableStreamBYOBRequest,
+  ReadableByteStreamController,
+  ByteLengthQueuingStrategy,
+  CountQueuingStrategy,
+};
 """
 
 pub const MOD_NODE_STREAM_CONSUMERS_JS: str = """
@@ -287,16 +397,51 @@ export default { types, dlopen };
 
 pub const MOD_NODE_WORKER_THREADS_JS: str = """
 import { EventEmitter } from "node:events";
+
 export const isMainThread = true;
 export const threadId = 0;
 export const parentPort = null;
 export const workerData = null;
-let _nextThreadId = 1;
-export class MessagePort extends EventEmitter {
-  constructor() { super(); this._peer = null; }
-  postMessage(msg) { if (this._peer) this._peer.emit("message", msg); }
-  close() { this.emit("close"); }
+export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
+export const resourceLimits = {};
+
+const _envData = new Map();
+export function getEnvironmentData(key) { return _envData.get(key); }
+export function setEnvironmentData(key, value) {
+  if (value === undefined) _envData.delete(key);
+  else _envData.set(key, value);
 }
+
+let _nextThreadId = 1;
+
+export class MessagePort extends EventEmitter {
+  constructor() {
+    super();
+    this._peer = null;
+    this._queue = [];
+    this._closed = false;
+  }
+  postMessage(msg) {
+    if (this._closed || !this._peer || this._peer._closed) return;
+    if (this._peer.listenerCount("message") > 0) {
+      this._peer.emit("message", msg);
+    } else {
+      this._peer._queue.push(msg);
+    }
+  }
+  start() {
+    while (this._queue.length > 0 && this.listenerCount("message") > 0) {
+      this.emit("message", this._queue.shift());
+    }
+  }
+  close() {
+    if (!this._closed) {
+      this._closed = true;
+      this.emit("close");
+    }
+  }
+}
+
 export class MessageChannel {
   constructor() {
     this.port1 = new MessagePort();
@@ -305,13 +450,64 @@ export class MessageChannel {
     this.port2._peer = this.port1;
   }
 }
+
+export function receiveMessageOnPort(port) {
+  if (!port || !Array.isArray(port._queue)) throw new TypeError("Invalid MessagePort");
+  if (port._queue.length === 0) return undefined;
+  return { message: port._queue.shift() };
+}
+
+export function moveMessagePortToContext(port, _ctx) {
+  return port;
+}
+
+const _broadcastChannels = new Map();
+
+export class BroadcastChannel extends EventEmitter {
+  constructor(name) {
+    super();
+    this.name = String(name);
+    this.onmessage = null;
+    this.onmessageerror = null;
+    this._closed = false;
+    let set = _broadcastChannels.get(this.name);
+    if (!set) {
+      set = new Set();
+      _broadcastChannels.set(this.name, set);
+    }
+    set.add(this);
+  }
+  postMessage(msg) {
+    if (this._closed) throw new Error("BroadcastChannel is closed");
+    const set = _broadcastChannels.get(this.name);
+    if (!set) return;
+    for (const peer of Array.from(set)) {
+      if (peer === this || peer._closed) continue;
+      const ev = { data: msg };
+      if (typeof peer.onmessage === "function") peer.onmessage(ev);
+      peer.emit("message", ev);
+    }
+  }
+  close() {
+    if (!this._closed) {
+      this._closed = true;
+      const set = _broadcastChannels.get(this.name);
+      if (set) {
+        set.delete(this);
+        if (set.size === 0) _broadcastChannels.delete(this.name);
+      }
+      this.emit("close");
+    }
+  }
+}
+
 export class Worker extends EventEmitter {
   constructor(filename, options = {}) {
     super();
     this.threadId = _nextThreadId++;
     this._terminated = false;
     const isEval = Boolean(options.eval);
-    const code = isEval ? String(filename) : String(globalThis.__vael_op(1, String(filename)));
+    const code = isEval ? String(filename) : String(globalThis.__vael_op(7, String(filename)));
     const fname = isEval ? (options.filename || "worker.js") : String(filename);
     const wdJson = options.workerData !== undefined ? JSON.stringify(options.workerData) : "null";
     const isMod = Boolean(options.isModule || fname.endsWith(".mjs") || fname.endsWith(".mts"));
@@ -340,5 +536,21 @@ export class Worker extends EventEmitter {
     return 0;
   }
 }
-export default { isMainThread, threadId, parentPort, workerData, MessagePort, MessageChannel, Worker };
+
+export default {
+  isMainThread,
+  threadId,
+  parentPort,
+  workerData,
+  SHARE_ENV,
+  resourceLimits,
+  getEnvironmentData,
+  setEnvironmentData,
+  MessagePort,
+  MessageChannel,
+  receiveMessageOnPort,
+  moveMessagePortToContext,
+  BroadcastChannel,
+  Worker,
+};
 """

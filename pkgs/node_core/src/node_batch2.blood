@@ -25,45 +25,709 @@ export default { setTimeout, setImmediate };
 """
 
 pub const MOD_NODE_PERF_HOOKS_JS: str = """
-export const performance = globalThis.performance;
-export default { performance };
+const _observers = new Set();
+
+export class PerformanceEntry {
+  constructor(name, entryType, startTime, duration = 0) {
+    this.name = String(name);
+    this.entryType = String(entryType);
+    this.startTime = Number(startTime);
+    this.duration = Number(duration);
+  }
+  toJSON() {
+    return {
+      name: this.name,
+      entryType: this.entryType,
+      startTime: this.startTime,
+      duration: this.duration,
+    };
+  }
+}
+
+export class PerformanceMark extends PerformanceEntry {
+  constructor(name, opts = {}) {
+    const startTime = opts && opts.startTime !== undefined ? Number(opts.startTime) : _now();
+    super(name, "mark", startTime, 0);
+    this.detail = opts && opts.detail !== undefined ? opts.detail : null;
+  }
+}
+
+export class PerformanceMeasure extends PerformanceEntry {
+  constructor(name, startTime, duration, detail = null) {
+    super(name, "measure", startTime, duration);
+    this.detail = detail;
+  }
+}
+
+function _now() {
+  if (globalThis.performance && typeof globalThis.performance.now === "function") {
+    return globalThis.performance.now();
+  }
+  return Date.now();
+}
+
+function _notifyObservers(entry) {
+  for (const obs of _observers) {
+    obs._receive(entry);
+  }
+}
+
+export class Performance {
+  constructor() {
+    this.timeOrigin = (globalThis.performance && typeof globalThis.performance.timeOrigin === "number")
+      ? globalThis.performance.timeOrigin
+      : Date.now();
+    this._entries = [];
+  }
+
+  now() {
+    return _now();
+  }
+
+  mark(name, opts = {}) {
+    const entry = new PerformanceMark(name, opts);
+    this._entries.push(entry);
+    _notifyObservers(entry);
+    return entry;
+  }
+
+  measure(name, startOrOpts, endMark) {
+    let startTime = 0;
+    let endTime = this.now();
+    let detail = null;
+
+    const findMarkTime = (markName) => {
+      for (let i = this._entries.length - 1; i >= 0; i--) {
+        const e = this._entries[i];
+        if (e.entryType === "mark" && e.name === markName) return e.startTime;
+      }
+      throw new Error("The mark '" + markName + "' does not exist");
+    };
+
+    if (typeof startOrOpts === "string") {
+      startTime = findMarkTime(startOrOpts);
+      if (typeof endMark === "string") endTime = findMarkTime(endMark);
+    } else if (startOrOpts && typeof startOrOpts === "object") {
+      detail = startOrOpts.detail !== undefined ? startOrOpts.detail : null;
+      if (typeof startOrOpts.start === "number") startTime = startOrOpts.start;
+      else if (typeof startOrOpts.start === "string") startTime = findMarkTime(startOrOpts.start);
+      if (typeof startOrOpts.end === "number") endTime = startOrOpts.end;
+      else if (typeof startOrOpts.end === "string") endTime = findMarkTime(startOrOpts.end);
+      else if (typeof startOrOpts.duration === "number") endTime = startTime + startOrOpts.duration;
+    }
+
+    const entry = new PerformanceMeasure(name, startTime, Math.max(0, endTime - startTime), detail);
+    this._entries.push(entry);
+    _notifyObservers(entry);
+    return entry;
+  }
+
+  getEntries() {
+    return this._entries.slice();
+  }
+
+  getEntriesByName(name, type) {
+    const n = String(name);
+    return this._entries.filter((e) => e.name === n && (type === undefined || e.entryType === type));
+  }
+
+  getEntriesByType(type) {
+    const t = String(type);
+    return this._entries.filter((e) => e.entryType === t);
+  }
+
+  clearMarks(name) {
+    if (name === undefined) {
+      this._entries = this._entries.filter((e) => e.entryType !== "mark");
+    } else {
+      const n = String(name);
+      this._entries = this._entries.filter((e) => !(e.entryType === "mark" && e.name === n));
+    }
+  }
+
+  clearMeasures(name) {
+    if (name === undefined) {
+      this._entries = this._entries.filter((e) => e.entryType !== "measure");
+    } else {
+      const n = String(name);
+      this._entries = this._entries.filter((e) => !(e.entryType === "measure" && e.name === n));
+    }
+  }
+
+  timerify(fn) {
+    if (typeof fn !== "function") throw new TypeError("The fn argument must be a function");
+    const self = this;
+    return function(...args) {
+      const start = self.now();
+      try {
+        return fn.apply(this, args);
+      } finally {
+        const dur = self.now() - start;
+        const entry = new PerformanceEntry(fn.name || "anonymous", "function", start, dur);
+        self._entries.push(entry);
+        _notifyObservers(entry);
+      }
+    };
+  }
+}
+
+export const performance = new Performance();
+
+export class PerformanceObserver {
+  static supportedEntryTypes = ["mark", "measure", "function"];
+
+  constructor(cb) {
+    if (typeof cb !== "function") throw new TypeError("PerformanceObserver callback must be a function");
+    this._cb = cb;
+    this._types = new Set();
+    this._records = [];
+    this._active = false;
+  }
+
+  observe(options = {}) {
+    const list = Array.isArray(options.entryTypes)
+      ? options.entryTypes
+      : (options.type ? [options.type] : []);
+    if (list.length === 0) throw new TypeError("PerformanceObserver.observe requires entryTypes or type");
+    for (const t of list) this._types.add(String(t));
+    this._active = true;
+    _observers.add(this);
+    if (options.buffered) {
+      const existing = performance.getEntries().filter((e) => this._types.has(e.entryType));
+      if (existing.length > 0) this._deliver(existing);
+    }
+  }
+
+  _receive(entry) {
+    if (!this._active || !this._types.has(entry.entryType)) return;
+    this._records.push(entry);
+    this._deliver([entry]);
+  }
+
+  _deliver(entries) {
+    const list = {
+      getEntries: () => entries.slice(),
+      getEntriesByName: (n, t) => entries.filter((e) => e.name === n && (t === undefined || e.entryType === t)),
+      getEntriesByType: (t) => entries.filter((e) => e.entryType === t),
+    };
+    this._cb(list, this);
+  }
+
+  disconnect() {
+    this._active = false;
+    this._types.clear();
+    _observers.delete(this);
+  }
+
+  takeRecords() {
+    const out = this._records.slice();
+    this._records.length = 0;
+    return out;
+  }
+}
+
+export function monitorEventLoopDelay(opts = {}) {
+  const resolution = Number(opts && opts.resolution !== undefined ? opts.resolution : 10);
+  let enabled = false;
+  const samples = [];
+  const percentiles = new Map();
+
+  const recompute = () => {
+    percentiles.clear();
+    if (samples.length === 0) return;
+    const sorted = samples.slice().sort((a, b) => a - b);
+    for (const p of [50, 90, 95, 99]) {
+      const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+      percentiles.set(p, sorted[idx]);
+    }
+  };
+
+  return {
+    enable() {
+      if (!enabled) {
+        enabled = true;
+        samples.push(Math.max(1, resolution) * 1000000);
+        recompute();
+        return true;
+      }
+      return false;
+    },
+    disable() {
+      if (enabled) {
+        enabled = false;
+        return true;
+      }
+      return false;
+    },
+    reset() {
+      samples.length = 0;
+      percentiles.clear();
+    },
+    get min() { return samples.length ? Math.min(...samples) : 0; },
+    get max() { return samples.length ? Math.max(...samples) : 0; },
+    get mean() { return samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0; },
+    get stddev() {
+      if (samples.length < 2) return 0;
+      const m = this.mean;
+      const v = samples.reduce((acc, x) => acc + (x - m) * (x - m), 0) / samples.length;
+      return Math.sqrt(v);
+    },
+    get exceeds() { return 0; },
+    get percentiles() { return percentiles; },
+    percentile(p) {
+      const pct = Number(p);
+      if (samples.length === 0) return 0;
+      const sorted = samples.slice().sort((a, b) => a - b);
+      const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((pct / 100) * sorted.length)));
+      return sorted[idx];
+    },
+  };
+}
+
+export default {
+  PerformanceEntry,
+  PerformanceMark,
+  PerformanceMeasure,
+  Performance,
+  PerformanceObserver,
+  monitorEventLoopDelay,
+  performance,
+};
 """
 
 pub const MOD_NODE_CHILD_PROCESS_JS: str = """
+import { EventEmitter } from "node:events";
+import { Readable, Writable } from "node:stream";
+
+let _nextPid = 1000;
+
+export class ChildProcess extends EventEmitter {
+  constructor(spawnfile, spawnargs = []) {
+    super();
+    this.pid = _nextPid++;
+    this.stdout = new Readable();
+    this.stderr = new Readable();
+    this.stdin = new Writable();
+    this.exitCode = null;
+    this.signalCode = null;
+    this.killed = false;
+    this.spawnfile = String(spawnfile || "");
+    this.spawnargs = spawnargs.slice();
+  }
+
+  kill(signal = "SIGTERM") {
+    if (this.killed) return false;
+    this.killed = true;
+    this.signalCode = String(signal);
+    return true;
+  }
+}
+
+function _quoteArg(arg) {
+  const s = String(arg);
+  if (s.length === 0) return '""';
+  if (new RegExp('[\\\\s"\\\\\\\\]').test(s)) {
+    return '"' + s.replace(new RegExp('(["\\\\\\\\])', "g"), (_m, ch) => "\\\\" + ch) + '"';
+  }
+  return s;
+}
+
+function _buildLine(program, args) {
+  const parts = [_quoteArg(program)];
+  for (const a of args || []) parts.push(_quoteArg(a));
+  return parts.join(" ");
+}
+
+export function spawn(command, args = [], opts = {}) {
+  if (!Array.isArray(args)) {
+    opts = args || {};
+    args = [];
+  }
+  const spawnargs = [String(command), ...args.map(String)];
+  const child = new ChildProcess(command, spawnargs);
+  const line = _buildLine(command, args);
+
+  Promise.resolve().then(() => {
+    if (child.killed) {
+      child.emit("exit", null, child.signalCode);
+      child.emit("close", null, child.signalCode);
+      return;
+    }
+    child.emit("spawn");
+    try {
+      const res = JSON.parse(globalThis.__vael_op(17, line));
+      if (res.stdout) child.stdout.push(res.stdout);
+      child.stdout.push(null);
+      if (res.stderr) child.stderr.push(res.stderr);
+      child.stderr.push(null);
+      child.exitCode = res.code;
+      child.emit("exit", res.code, null);
+      child.emit("close", res.code, null);
+    } catch (err) {
+      child.stdout.push(null);
+      child.stderr.push(null);
+      child.emit("error", err);
+      child.emit("close", 1, null);
+    }
+  });
+
+  return child;
+}
+
+export function exec(command, opts, cb) {
+  if (typeof opts === "function") {
+    cb = opts;
+    opts = {};
+  }
+  const child = new ChildProcess(command, [String(command)]);
+  Promise.resolve().then(() => {
+    child.emit("spawn");
+    try {
+      const res = JSON.parse(globalThis.__vael_op(17, String(command)));
+      if (res.stdout) child.stdout.push(res.stdout);
+      child.stdout.push(null);
+      if (res.stderr) child.stderr.push(res.stderr);
+      child.stderr.push(null);
+      child.exitCode = res.code;
+      child.emit("exit", res.code, null);
+      child.emit("close", res.code, null);
+      if (typeof cb === "function") {
+        if (res.code !== 0) {
+          const err = new Error("Command failed with exit code " + res.code + ": " + res.stderr);
+          err.code = res.code;
+          cb(err, res.stdout, res.stderr);
+        } else {
+          cb(null, res.stdout, res.stderr);
+        }
+      }
+    } catch (err) {
+      child.stdout.push(null);
+      child.stderr.push(null);
+      child.emit("error", err);
+      child.emit("close", 1, null);
+      if (typeof cb === "function") cb(err, "", "");
+    }
+  });
+  return child;
+}
+
+export function execFile(file, args, opts, cb) {
+  if (typeof args === "function") { cb = args; args = []; opts = {}; }
+  else if (!Array.isArray(args)) { cb = opts; opts = args || {}; args = []; }
+  else if (typeof opts === "function") { cb = opts; opts = {}; }
+  return exec(_buildLine(file, args || []), opts || {}, cb);
+}
+
 export function execSync(command) {
   const res = JSON.parse(globalThis.__vael_op(17, String(command)));
   if (res.code !== 0) throw new Error("Command failed with exit code " + res.code + ": " + res.stderr);
   return res.stdout;
 }
-export function spawnSync(program, args = []) {
-  const line = [String(program), ...args.map(String)].join(" ");
+
+export function spawnSync(program, args = [], _opts = {}) {
+  const line = _buildLine(program, args);
   const res = JSON.parse(globalThis.__vael_op(17, line));
-  return { status: res.code, stdout: res.stdout, stderr: res.stderr };
+  return {
+    pid: _nextPid++,
+    output: [null, res.stdout, res.stderr],
+    stdout: res.stdout,
+    stderr: res.stderr,
+    status: res.code,
+    signal: null,
+    error: undefined,
+  };
 }
-export function execFileSync(program, args = []) {
-  const res = spawnSync(program, args);
+
+export function execFileSync(program, args = [], opts = {}) {
+  const res = spawnSync(program, args, opts);
   if (res.status !== 0) throw new Error("Command failed with exit code " + res.status + ": " + res.stderr);
   return res.stdout;
 }
-export default { execSync, execFileSync, spawnSync };
+
+export default {
+  ChildProcess,
+  spawn,
+  exec,
+  execFile,
+  execSync,
+  execFileSync,
+  spawnSync,
+};
 """
 
 pub const MOD_NODE_SQLITE_JS: str = """
-import { Database } from "vael:sqlite";
-export class DatabaseSync extends Database {}
-export default { DatabaseSync };
+import { Database as VaelDatabase } from "vael:sqlite";
+
+export const constants = Object.freeze({
+  SQLITE_CHANGESET_OMIT: 0,
+  SQLITE_CHANGESET_REPLACE: 1,
+  SQLITE_CHANGESET_ABORT: 2,
+  SQLITE_CHANGESET_DATA: 1,
+  SQLITE_CHANGESET_NOTFOUND: 2,
+  SQLITE_CHANGESET_CONFLICT: 3,
+  SQLITE_CHANGESET_CONSTRAINT: 4,
+  SQLITE_CHANGESET_FOREIGN_KEY: 5,
+  SQLITE_OK: 0,
+  SQLITE_ERROR: 1,
+  SQLITE_BUSY: 5,
+  SQLITE_CONSTRAINT: 19,
+});
+
+function _sqlLiteral(val) {
+  if (val === null || val === undefined) return "NULL";
+  if (typeof val === "number") return Number.isFinite(val) ? String(val) : "NULL";
+  if (typeof val === "bigint") return String(val);
+  if (typeof val === "boolean") return val ? "1" : "0";
+  if (val instanceof Uint8Array) {
+    let hex = "";
+    for (let i = 0; i < val.length; i++) hex += val[i].toString(16).padStart(2, "0");
+    return "X'" + hex + "'";
+  }
+  return "'" + String(val).replace(new RegExp("'", "g"), "''") + "'";
+}
+
+function _bindSql(sql, params) {
+  if (!params || params.length === 0) return sql;
+  const isNamed = params.length === 1 && params[0] && typeof params[0] === "object" && !Array.isArray(params[0]) && !(params[0] instanceof Uint8Array);
+  const named = isNamed ? params[0] : null;
+  const dollar = String.fromCharCode(36);
+  const isIdentStart = (ch) => (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_";
+  const isIdentCont = (ch) => isIdentStart(ch) || (ch >= "0" && ch <= "9");
+
+  let out = "";
+  let i = 0;
+  let posIdx = 0;
+  const n = sql.length;
+
+  while (i < n) {
+    const ch = sql[i];
+    if (ch === "'") {
+      out += ch;
+      i++;
+      while (i < n) {
+        out += sql[i];
+        if (sql[i] === "'") {
+          if (i + 1 < n && sql[i + 1] === "'") {
+            out += sql[i + 1];
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < n) {
+        out += sql[i];
+        if (sql[i] === '"') {
+          if (i + 1 < n && sql[i + 1] === '"') {
+            out += sql[i + 1];
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "-" && i + 1 < n && sql[i + 1] === "-") {
+      while (i < n && sql[i] !== "\\n") {
+        out += sql[i++];
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && sql[i + 1] === "*") {
+      out += "/*";
+      i += 2;
+      while (i < n) {
+        if (sql[i] === "*" && i + 1 < n && sql[i + 1] === "/") {
+          out += "*/";
+          i += 2;
+          break;
+        }
+        out += sql[i++];
+      }
+      continue;
+    }
+    if (!isNamed && ch === "?") {
+      out += posIdx < params.length ? _sqlLiteral(params[posIdx++]) : "NULL";
+      i++;
+      continue;
+    }
+    if (isNamed && (ch === ":" || ch === "@" || ch === dollar) && i + 1 < n && isIdentStart(sql[i + 1])) {
+      let j = i + 2;
+      while (j < n && isIdentCont(sql[j])) j++;
+      const key = sql.slice(i + 1, j);
+      const fullKey = ch + key;
+      if (Object.prototype.hasOwnProperty.call(named, fullKey)) {
+        out += _sqlLiteral(named[fullKey]);
+      } else if (Object.prototype.hasOwnProperty.call(named, key)) {
+        out += _sqlLiteral(named[key]);
+      } else {
+        out += sql.slice(i, j);
+      }
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export class StatementSync {
+  constructor(db, sql) {
+    this._db = db;
+    this.sourceSQL = String(sql);
+    this.expandedSQL = this.sourceSQL;
+    this._allowBareNamedParameters = true;
+    this._readBigInts = false;
+  }
+
+  setAllowBareNamedParameters(enabled) {
+    this._allowBareNamedParameters = Boolean(enabled);
+  }
+
+  setReadBigInts(enabled) {
+    this._readBigInts = Boolean(enabled);
+  }
+
+  all(...params) {
+    const bound = _bindSql(this.sourceSQL, params);
+    this.expandedSQL = bound;
+    return this._db.query(bound);
+  }
+
+  get(...params) {
+    const rows = this.all(...params);
+    return rows.length > 0 ? rows[0] : undefined;
+  }
+
+  run(...params) {
+    const bound = _bindSql(this.sourceSQL, params);
+    this.expandedSQL = bound;
+    const changes = this._db.exec(bound);
+    return { changes, lastInsertRowid: 0 };
+  }
+
+  *iterate(...params) {
+    const rows = this.all(...params);
+    for (const row of rows) yield row;
+  }
+}
+
+export class DatabaseSync extends VaelDatabase {
+  prepare(sql) {
+    return new StatementSync(this, sql);
+  }
+}
+
+export const Database = DatabaseSync;
+export const Statement = StatementSync;
+
+export class Session {
+  constructor(db) {
+    this._db = db;
+    this._closed = false;
+  }
+  changeset() {
+    if (this._closed) throw new Error("Session is closed");
+    return new Uint8Array(0);
+  }
+  patchset() {
+    if (this._closed) throw new Error("Session is closed");
+    return new Uint8Array(0);
+  }
+  close() {
+    this._closed = true;
+  }
+}
+
+export class SQLTagStore {
+  constructor(db, capacity = 1000) {
+    this.db = db;
+    this.capacity = Number(capacity);
+    this._cache = new Map();
+  }
+  get size() { return this._cache.size; }
+  clear() { this._cache.clear(); }
+  _stmt(strings, values) {
+    const sql = strings.join("?");
+    let stmt = this._cache.get(sql);
+    if (!stmt) {
+      if (this._cache.size >= this.capacity) {
+        const firstKey = this._cache.keys().next().value;
+        this._cache.delete(firstKey);
+      }
+      stmt = this.db.prepare(sql);
+      this._cache.set(sql, stmt);
+    }
+    return { stmt, values };
+  }
+  all(strings, ...values) {
+    const { stmt, values: vals } = this._stmt(strings, values);
+    return stmt.all(...vals);
+  }
+  get(strings, ...values) {
+    const { stmt, values: vals } = this._stmt(strings, values);
+    return stmt.get(...vals);
+  }
+  run(strings, ...values) {
+    const { stmt, values: vals } = this._stmt(strings, values);
+    return stmt.run(...vals);
+  }
+  iterate(strings, ...values) {
+    const { stmt, values: vals } = this._stmt(strings, values);
+    return stmt.iterate(...vals);
+  }
+}
+
+export async function backup(sourceDb, destination) {
+  if (!sourceDb || !destination) throw new TypeError("backup requires sourceDb and destination");
+  const dstPath = String(destination);
+  if (sourceDb.path && sourceDb.path !== ":memory:" && dstPath !== ":memory:") {
+    globalThis.__vael_op(39, "copy", sourceDb.path, dstPath);
+  }
+  return 1;
+}
+
+export default {
+  DatabaseSync,
+  Database,
+  StatementSync,
+  Statement,
+  Session,
+  SQLTagStore,
+  backup,
+  constants,
+};
 """
 
 pub const MOD_NODE_STREAM_JS: str = """
 import { EventEmitter } from "node:events";
 
-export class Stream extends EventEmitter {}
+export class Stream extends EventEmitter {
+  pipe(dest) {
+    this.on("data", (chunk) => dest.write(chunk));
+    this.on("end", () => { if (typeof dest.end === "function") dest.end(); });
+    return dest;
+  }
+}
 
 export class Readable extends Stream {
   constructor(opts = {}) {
     super();
     this._chunks = [];
     this._ended = false;
+    this.readable = true;
+    this.destroyed = false;
     if (typeof opts.read === "function") this._read = opts.read;
   }
   push(chunk) {
@@ -76,6 +740,18 @@ export class Readable extends Stream {
     this.emit("data", chunk);
     return true;
   }
+  read() {
+    if (this._chunks.length > 0) return this._chunks.shift();
+    return null;
+  }
+  destroy(err) {
+    if (!this.destroyed) {
+      this.destroyed = true;
+      if (err) this.emit("error", err);
+      this.emit("close");
+    }
+    return this;
+  }
   static from(iterable) {
     const r = new Readable();
     for (const item of iterable) r._chunks.push(item);
@@ -83,38 +759,355 @@ export class Readable extends Stream {
     return r;
   }
   async *[Symbol.asyncIterator]() {
-    for (const c of this._chunks) yield c;
+    let idx = 0;
+    while (idx < this._chunks.length) {
+      yield this._chunks[idx++];
+    }
+    if (this._ended || this.destroyed) return;
+    const queue = [];
+    const waiters = [];
+    let ended = false;
+    let streamErr = null;
+    const onData = (chunk) => {
+      if (waiters.length > 0) waiters.shift().resolve({ value: chunk, done: false });
+      else queue.push(chunk);
+    };
+    const onEnd = () => {
+      ended = true;
+      while (waiters.length > 0) waiters.shift().resolve({ value: undefined, done: true });
+    };
+    const onErr = (err) => {
+      streamErr = err;
+      ended = true;
+      while (waiters.length > 0) waiters.shift().reject(err);
+    };
+    this.on("data", onData);
+    this.once("end", onEnd);
+    this.once("close", onEnd);
+    this.once("error", onErr);
+    try {
+      while (true) {
+        if (queue.length > 0) {
+          yield queue.shift();
+          continue;
+        }
+        if (streamErr !== null) throw streamErr;
+        if (ended || this._ended || this.destroyed) break;
+        const step = await new Promise((resolve, reject) => {
+          waiters.push({ resolve, reject });
+        });
+        if (step.done) break;
+        yield step.value;
+      }
+    } finally {
+      this.off("data", onData);
+      this.off("end", onEnd);
+      this.off("close", onEnd);
+      this.off("error", onErr);
+    }
   }
 }
 
 export class Writable extends Stream {
   constructor(opts = {}) {
     super();
+    this.writable = true;
+    this.destroyed = false;
     this._writeFn = opts.write || ((_c, _e, cb) => cb());
   }
   write(chunk, enc = "utf8", cb = () => {}) {
+    if (typeof enc === "function") { cb = enc; enc = "utf8"; }
     this._writeFn(chunk, enc, cb);
     return true;
   }
-  end(chunk) {
-    if (chunk !== undefined) this.write(chunk);
+  end(chunk, enc, cb) {
+    if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
+    else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (chunk !== undefined) this.write(chunk, enc || "utf8");
     this.emit("finish");
+    if (typeof cb === "function") cb();
+    return this;
+  }
+  destroy(err) {
+    if (!this.destroyed) {
+      this.destroyed = true;
+      if (err) this.emit("error", err);
+      this.emit("close");
+    }
+    return this;
   }
 }
 
-export class PassThrough extends Writable {
-  constructor() {
+export class Duplex extends Stream {
+  constructor(opts = {}) {
     super();
-    this.chunks = [];
+    this._chunks = [];
+    this._ended = false;
+    this.readable = true;
+    this.writable = true;
+    this.destroyed = false;
+    if (typeof opts.read === "function") this._read = opts.read;
+    this._writeFn = opts.write || ((chunk, _enc, cb) => { this.push(chunk); cb(); });
   }
-  write(chunk) {
-    this.chunks.push(chunk);
+  push(chunk) {
+    if (chunk === null) {
+      this._ended = true;
+      this.emit("end");
+      return false;
+    }
+    this._chunks.push(chunk);
     this.emit("data", chunk);
     return true;
   }
+  read() {
+    if (this._chunks.length > 0) return this._chunks.shift();
+    return null;
+  }
+  write(chunk, enc = "utf8", cb = () => {}) {
+    if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    this._writeFn(chunk, enc, cb);
+    return true;
+  }
+  end(chunk, enc, cb) {
+    if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
+    else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (chunk !== undefined) this.write(chunk, enc || "utf8");
+    this.emit("finish");
+    this.push(null);
+    if (typeof cb === "function") cb();
+    return this;
+  }
+  destroy(err) {
+    if (!this.destroyed) {
+      this.destroyed = true;
+      if (err) this.emit("error", err);
+      this.emit("close");
+    }
+    return this;
+  }
+  static from(iterable) {
+    const d = new Duplex();
+    for (const item of iterable) d._chunks.push(item);
+    d._ended = true;
+    return d;
+  }
+  async *[Symbol.asyncIterator]() {
+    let idx = 0;
+    while (idx < this._chunks.length) {
+      yield this._chunks[idx++];
+    }
+    if (this._ended || this.destroyed) return;
+    const queue = [];
+    const waiters = [];
+    let ended = false;
+    let streamErr = null;
+    const onData = (chunk) => {
+      if (waiters.length > 0) waiters.shift().resolve({ value: chunk, done: false });
+      else queue.push(chunk);
+    };
+    const onEnd = () => {
+      ended = true;
+      while (waiters.length > 0) waiters.shift().resolve({ value: undefined, done: true });
+    };
+    const onErr = (err) => {
+      streamErr = err;
+      ended = true;
+      while (waiters.length > 0) waiters.shift().reject(err);
+    };
+    this.on("data", onData);
+    this.once("end", onEnd);
+    this.once("close", onEnd);
+    this.once("error", onErr);
+    try {
+      while (true) {
+        if (queue.length > 0) {
+          yield queue.shift();
+          continue;
+        }
+        if (streamErr !== null) throw streamErr;
+        if (ended || this._ended || this.destroyed) break;
+        const step = await new Promise((resolve, reject) => {
+          waiters.push({ resolve, reject });
+        });
+        if (step.done) break;
+        yield step.value;
+      }
+    } finally {
+      this.off("data", onData);
+      this.off("end", onEnd);
+      this.off("close", onEnd);
+      this.off("error", onErr);
+    }
+  }
 }
 
-export default { Stream, Readable, Writable, PassThrough };
+export class Transform extends Duplex {
+  constructor(opts = {}) {
+    super(opts);
+    this._transformFn = opts.transform || ((chunk, _enc, cb) => cb(null, chunk));
+    this._flushFn = opts.flush || null;
+  }
+  write(chunk, enc = "utf8", cb = () => {}) {
+    if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    this._transformFn(chunk, enc, (err, data) => {
+      if (err) {
+        this.emit("error", err);
+        cb(err);
+        return;
+      }
+      if (data !== undefined && data !== null) this.push(data);
+      cb();
+    });
+    return true;
+  }
+  end(chunk, enc, cb) {
+    if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
+    else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (chunk !== undefined) this.write(chunk, enc || "utf8");
+    const done = () => {
+      this.emit("finish");
+      this.push(null);
+      if (typeof cb === "function") cb();
+    };
+    if (this._flushFn) {
+      this._flushFn((err, data) => {
+        if (err) { this.emit("error", err); if (typeof cb === "function") cb(err); return; }
+        if (data !== undefined && data !== null) this.push(data);
+        done();
+      });
+    } else {
+      done();
+    }
+    return this;
+  }
+}
+
+export class PassThrough extends Transform {
+  constructor(opts = {}) {
+    super(opts);
+    this.chunks = this._chunks;
+  }
+}
+
+export function addAbortSignal(signal, stream) {
+  if (!signal || typeof signal !== "object") throw new TypeError("Invalid AbortSignal");
+  const onAbort = () => {
+    const err = signal.reason || Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" });
+    if (stream && typeof stream.destroy === "function") stream.destroy(err);
+  };
+  if (signal.aborted) {
+    onAbort();
+  } else if (typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return stream;
+}
+
+export function compose(...streams) {
+  if (streams.length === 0) throw new TypeError("compose requires at least one stream");
+  if (streams.length === 1) return streams[0];
+  for (let i = 0; i < streams.length - 1; i++) {
+    if (typeof streams[i].pipe === "function") streams[i].pipe(streams[i + 1]);
+  }
+  const first = streams[0];
+  const last = streams[streams.length - 1];
+  const composed = new Duplex({
+    write(chunk, enc, cb) {
+      if (typeof first.write === "function") first.write(chunk, enc, cb);
+      else cb();
+    },
+  });
+  composed.end = function(chunk, enc, cb) {
+    if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
+    else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (chunk !== undefined) composed.write(chunk, enc || "utf8");
+    if (typeof first.end === "function") first.end();
+    composed.emit("finish");
+    if (typeof cb === "function") cb();
+    return composed;
+  };
+  if (typeof last.on === "function") {
+    last.on("data", (c) => composed.push(c));
+    last.on("end", () => composed.push(null));
+  }
+  return composed;
+}
+
+export function finished(stream, opts, cb) {
+  if (typeof opts === "function") { cb = opts; opts = {}; }
+  let settled = false;
+  const done = (err) => {
+    if (settled) return;
+    settled = true;
+    if (typeof cb === "function") cb(err || null);
+  };
+  if (!stream || stream.destroyed || stream._ended) {
+    Promise.resolve().then(() => done(null));
+    return () => {};
+  }
+  const onEnd = () => done(null);
+  const onErr = (err) => done(err);
+  if (typeof stream.once === "function") {
+    stream.once("end", onEnd);
+    stream.once("finish", onEnd);
+    stream.once("close", onEnd);
+    stream.once("error", onErr);
+  }
+  return () => {
+    settled = true;
+    if (typeof stream.off === "function") {
+      stream.off("end", onEnd);
+      stream.off("finish", onEnd);
+      stream.off("close", onEnd);
+      stream.off("error", onErr);
+    }
+  };
+}
+
+async function _pipelineAsync(streams) {
+  let cur = streams[0];
+  for (let i = 1; i < streams.length; i++) {
+    const dest = streams[i];
+    if (cur && typeof cur[Symbol.asyncIterator] === "function") {
+      for await (const chunk of cur) {
+        if (typeof dest.write === "function") dest.write(chunk);
+      }
+      if (typeof dest.end === "function") dest.end();
+    }
+    cur = dest;
+  }
+  return cur;
+}
+
+export function pipeline(...args) {
+  const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+  const p = _pipelineAsync(args);
+  if (cb) {
+    p.then(() => cb(null), (err) => cb(err));
+  }
+  return args[args.length - 1];
+}
+
+export const promises = {
+  pipeline: async (...streams) => _pipelineAsync(streams),
+  finished: (stream, opts = {}) => new Promise((resolve, reject) => {
+    finished(stream, opts, (err) => (err ? reject(err) : resolve()));
+  }),
+};
+
+export default {
+  Stream,
+  Readable,
+  Writable,
+  Duplex,
+  Transform,
+  PassThrough,
+  addAbortSignal,
+  compose,
+  finished,
+  pipeline,
+  promises,
+};
 """
 
 pub const MOD_NODE_STRING_DECODER_JS: str = """
@@ -155,17 +1148,99 @@ export const builtinModules = [
   "assert", "assert/strict", "async_hooks", "buffer", "child_process",
   "console", "constants", "crypto", "dgram", "diagnostics_channel",
   "dns", "dns/promises", "events", "ffi", "fs", "fs/promises",
-  "http", "http2", "https", "module", "net", "os",
-  "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode",
-  "querystring", "readline", "readline/promises", "repl", "sea", "sqlite",
+  "http", "http2", "https", "inspector", "inspector/promises",
+  "module", "net", "os", "path", "path/posix", "path/win32",
+  "perf_hooks", "process", "punycode", "querystring", "quic",
+  "readline", "readline/promises", "repl", "sea", "sqlite",
   "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder",
   "sys", "test", "test/reporters", "timers", "timers/promises", "tls", "tty",
   "url", "util", "util/types", "v8", "vm", "worker_threads", "zlib"
 ];
+
 export function isBuiltin(specifier) {
   const s = String(specifier);
   const bare = s.startsWith("node:") ? s.slice(5) : s;
   return builtinModules.includes(bare);
 }
-export default { builtinModules, isBuiltin };
+
+const _registeredLoaders = [];
+
+export function register(specifier, parentURL, options) {
+  _registeredLoaders.push({ specifier: String(specifier), parentURL, options });
+}
+
+export function syncBuiltinESMExports() {}
+
+export function findPackageJSON(specifier, base) {
+  let dir = base ? String(base) : ".";
+  if (dir.startsWith("file://")) dir = dir.slice(7);
+  const lastSlash = dir.lastIndexOf("/");
+  if (lastSlash !== -1 && dir.slice(lastSlash + 1).includes(".")) {
+    dir = dir.slice(0, lastSlash) || "/";
+  }
+  let cur = dir;
+  for (let depth = 0; depth < 64; depth++) {
+    const candidate = cur === "/" ? "/package.json" : cur + "/package.json";
+    try {
+      if (globalThis.__vael_op(9, candidate)) return candidate;
+    } catch {}
+    const idx = cur.lastIndexOf("/");
+    if (idx <= 0) break;
+    cur = cur.slice(0, idx);
+  }
+  return undefined;
+}
+
+export function createRequire(filename) {
+  const base = String(filename || "");
+  const cache = Object.create(null);
+  const extensions = Object.create(null);
+  function requireFn(id) {
+    const key = String(id);
+    if (Object.prototype.hasOwnProperty.call(cache, key)) return cache[key].exports;
+    if (isBuiltin(key)) {
+      throw new Error("Dynamic synchronous require() of builtin '" + key + "' is not supported; use ESM import");
+    }
+    throw new Error("Cannot find module '" + key + "' from '" + base + "'");
+  }
+  requireFn.resolve = function resolve(id) {
+    return String(id);
+  };
+  requireFn.cache = cache;
+  requireFn.extensions = extensions;
+  return requireFn;
+}
+
+export class Module {
+  constructor(id = "", parent = null) {
+    this.id = String(id);
+    this.filename = String(id);
+    this.loaded = false;
+    this.exports = {};
+    this.parent = parent;
+    this.children = [];
+    this.paths = [];
+  }
+  require(specifier) {
+    return createRequire(this.filename)(specifier);
+  }
+}
+
+Module.builtinModules = builtinModules;
+Module.isBuiltin = isBuiltin;
+Module.createRequire = createRequire;
+Module.syncBuiltinESMExports = syncBuiltinESMExports;
+Module._resolveFilename = function _resolveFilename(request) {
+  return String(request);
+};
+
+export default {
+  builtinModules,
+  isBuiltin,
+  Module,
+  createRequire,
+  register,
+  syncBuiltinESMExports,
+  findPackageJSON,
+};
 """
