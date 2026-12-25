@@ -5,6 +5,10 @@ namespace vaeljs.core
 pub extern service HostOps {
     @c_symbol("vael_core_host_op")
     priv fn host_op() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>
+
+    priv fn perm_store_insert(json: [u8]) -> u64 = "vael_core_perm_store_insert"
+    priv fn perm_store_get(slot_id: u64, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_core_perm_store_get"
+    priv fn perm_store_remove(slot_id: u64) = "vael_core_perm_store_remove"
 }
 
 priv fn encode_str_map_json(m: Map<str, str>) -> str {
@@ -80,28 +84,276 @@ priv fn template_requests_non_hermetic(opts_json: str) -> bool {
     }
 }
 
-priv const PERM_READ: u64 = 1u64
-priv const PERM_WRITE: u64 = 2u64
-priv const PERM_ENV: u64 = 4u64
-priv const PERM_RUN: u64 = 8u64
-priv const PERM_NET: u64 = 16u64
-priv const PERM_FFI: u64 = 32u64
+priv fn encode_perm_rule_json(rule: vaeljs.module_policy.PermissionRule) -> str {
+    match rule {
+        .AllowAll => "\"allow\"",
+        .DenyAll => "\"deny\"",
+        .AllowList { entries } => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_byte('[')
+            for i in 0..entries.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(vaeljs.swc.js_string_literal(entries[i]))
+            }
+            out.push_byte(']')
+            out.to_str() ?? "[]"
+        }
+    }
+}
 
-priv fn encode_perm_mask(perms: vaeljs.module_policy.Permissions) -> u64 {
-    let m: u64 = 0u64
-    if perms.read != .DenyAll { m |= PERM_READ }
-    if perms.write != .DenyAll { m |= PERM_WRITE }
-    if perms.env != .DenyAll { m |= PERM_ENV }
-    if perms.run != .DenyAll { m |= PERM_RUN }
-    if perms.net != .DenyAll { m |= PERM_NET }
-    if perms.ffi { m |= PERM_FFI }
-    m
+priv fn serialize_permissions_json(perms: vaeljs.module_policy.Permissions) -> str {
+    let ffi_str = if perms.ffi { "true" } else { "false" }
+    "{\"read\":${encode_perm_rule_json(perms.read)},\"write\":${encode_perm_rule_json(perms.write)},\"env\":${encode_perm_rule_json(perms.env)},\"net\":${encode_perm_rule_json(perms.net)},\"run\":${encode_perm_rule_json(perms.run)},\"ffi\":$ffi_str}"
+}
+
+priv fn decode_perm_rule_json(val: std.json.Value) -> vaeljs.module_policy.PermissionRule {
+    if val.as_str() is .Some(s) {
+        if s == "allow" {
+            return .AllowAll
+        }
+        return .DenyAll
+    }
+    if val.is_array() {
+        let entries = Vec.new<str>()
+        let n = val.len()
+        for i in 0..n {
+            let item = val.at(i) catch { NotFound { .. } => continue }
+            if item.as_str() is .Some(s) {
+                entries.push(s)
+            }
+        }
+        return .AllowList { entries }
+    }
+    .DenyAll
+}
+
+priv fn deserialize_permissions_json(json: str) -> vaeljs.module_policy.Permissions {
+    let val = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return vaeljs.module_policy.Permissions.deny_all(),
+    }
+    let read_v = val.get("read") catch { NotFound { .. } => std.json.Value.Null }
+    let write_v = val.get("write") catch { NotFound { .. } => std.json.Value.Null }
+    let env_v = val.get("env") catch { NotFound { .. } => std.json.Value.Null }
+    let net_v = val.get("net") catch { NotFound { .. } => std.json.Value.Null }
+    let run_v = val.get("run") catch { NotFound { .. } => std.json.Value.Null }
+    let ffi_v = val.get("ffi") catch { NotFound { .. } => std.json.Value.Null }
+    vaeljs.module_policy.Permissions {
+        read: decode_perm_rule_json(read_v),
+        write: decode_perm_rule_json(write_v),
+        env: decode_perm_rule_json(env_v),
+        net: decode_perm_rule_json(net_v),
+        run: decode_perm_rule_json(run_v),
+        ffi: ffi_v.as_bool() ?? false,
+    }
+}
+
+priv fn register_perm_slot(perms: vaeljs.module_policy.Permissions) -> u64 needs { HostOps } {
+    let json = serialize_permissions_json(perms)
+    let buf = std.bytes.Bytes.with_capacity(json.len())
+    buf.push_str(json)
+    HostOps.perm_store_insert(buf.view_of())
+}
+
+priv fn load_perm_slot(slot_id: u64) -> vaeljs.module_policy.Permissions needs { HostOps } {
+    if slot_id == 0u64 {
+        return vaeljs.module_policy.Permissions.deny_all()
+    }
+    let cap: u64 = 4096u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let rc = HostOps.perm_store_get(slot_id, mut buf.slice_mut(0, cap), mut out_len)
+    if rc == -2i32 {
+        let needed = out_len.to_u64()
+        let big = std.bytes.Bytes.zeroed(needed)
+        let out_len2 = std.ffi.CSize.from_u64(0u64)
+        let rc2 = HostOps.perm_store_get(slot_id, mut big.slice_mut(0, needed), mut out_len2)
+        if rc2 != 0i32 {
+            return vaeljs.module_policy.Permissions.deny_all()
+        }
+        let n2 = out_len2.to_u64()
+        let s2 = std.text.from_utf8_slice(big.view_of()[0..n2]) catch {
+            std.Malformed { .. } => return vaeljs.module_policy.Permissions.deny_all(),
+        }
+        return deserialize_permissions_json(s2)
+    }
+    if rc != 0i32 {
+        return vaeljs.module_policy.Permissions.deny_all()
+    }
+    let n = out_len.to_u64()
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => return vaeljs.module_policy.Permissions.deny_all(),
+    }
+    deserialize_permissions_json(s)
+}
+
+priv fn unregister_perm_slot(slot_id: u64) needs { HostOps } {
+    if slot_id != 0u64 {
+        HostOps.perm_store_remove(slot_id)
+    }
+}
+
+priv fn slice_copy(s: str, start: u64, end: u64) -> str {
+    if start >= end || end > s.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_str(s[start..end])
+    out.to_str() ?? ""
+}
+
+/// Extracts `host` or `host:port` (including bracketed IPv6) from an `http://` / `https://` URL.
+priv fn extract_url_host_port(url: str) -> str {
+    let trimmed = url.trim()
+    let start: u64 = 0u64
+    let scheme_end = trimmed.find("://") catch { NotFound { .. } => 0u64 }
+    if trimmed.contains("://") {
+        start = scheme_end + 3u64
+    }
+    let end = trimmed.len()
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let auth = slice_copy(trimmed, start, end)
+    if auth.contains("@") {
+        let at_idx = auth.find("@") catch { NotFound { .. } => 0u64 }
+        return slice_copy(auth, at_idx + 1u64, auth.len())
+    }
+    auth
+}
+
+/// Extracts the leading executable/program token from a command line string.
+priv fn extract_cmd_program(cmd_line: str) -> str {
+    let t = cmd_line.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let first = t.byte(0)
+    if first == '"' || first == '\'' {
+        let i: u64 = 1u64
+        while i < t.len() && t.byte(i) != first {
+            i += 1u64
+        }
+        return slice_copy(t, 1u64, i)
+    }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    slice_copy(t, 0u64, i)
+}
+
+priv fn check_perm(perms: vaeljs.module_policy.Permissions, domain: str, target: str) -> Option<str> {
+    vaeljs.worker.check_op_permission(perms, domain, target) catch {
+        vaeljs.worker.PermissionDenied { reason, .. } => return .Some("VAEL_PERMISSION_DENIED: $reason"),
+    }
+    .None
+}
+
+priv fn query_perm_bool(perms: vaeljs.module_policy.Permissions, domain: str, target: str) -> bool {
+    if target.is_empty() {
+        return match domain {
+            "read" => perms.read == .AllowAll,
+            "write" => perms.write == .AllowAll,
+            "env" => perms.env == .AllowAll,
+            "net" => perms.net == .AllowAll,
+            "run" => perms.run == .AllowAll,
+            "ffi" => perms.ffi,
+            _ => false,
+        }
+    }
+    try {
+        vaeljs.worker.check_op_permission(perms, domain, target)?
+        true
+    } catch {
+        vaeljs.worker.PermissionDenied { .. } => false,
+    }
+}
+
+priv fn canonicalize_path(path: str) -> str needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    std.sys.Fs.resolve(norm) catch {
+        std.sys.IoError { .. } => norm,
+    }
+}
+
+priv fn path_to_file_url(path: str) -> str {
+    if path.starts_with("file://") {
+        return path.clone()
+    }
+    if path.starts_with("/") {
+        return "file://$path"
+    }
+    "file:///$path"
+}
+
+priv fn file_url_to_path(url_or_path: str) -> str {
+    if url_or_path.starts_with("file://") {
+        return slice_copy(url_or_path, 7u64, url_or_path.len())
+    }
+    url_or_path.clone()
+}
+
+priv fn resolve_dyn_import_path(referrer: str, specifier: str) -> str needs { std.sys.Fs } {
+    if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
+        return specifier.clone()
+    }
+    if specifier.starts_with("file://") {
+        return canonicalize_path(file_url_to_path(specifier))
+    }
+    if vaeljs.module_policy.is_path_specifier(specifier) {
+        let ref_path = file_url_to_path(referrer)
+        let rel = vaeljs.module_policy.resolve_relative_path(ref_path, specifier)
+        return canonicalize_path(rel)
+    }
+    specifier.clone()
+}
+
+priv fn parse_attr_pairs_json(attr_json: str) -> Vec<vaeljs.module_policy.ImportAttrPair> fails { vaeljs.module_policy.ImportAttrError } {
+    let pairs = Vec.new<vaeljs.module_policy.ImportAttrPair>()
+    if attr_json.is_empty() {
+        return pairs
+    }
+    let val = std.json.Value.parse(attr_json) catch {
+        std.json.Bad { .. } => fail vaeljs.module_policy.ImportAttrError {
+            code: vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+            message: "${vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED}: invalid import attributes",
+        },
+    }
+    match val {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = val.get(k) catch { NotFound { .. } => std.json.Value.Null }
+                let .Some(s) = v.as_str() else {
+                    fail vaeljs.module_policy.ImportAttrError {
+                        code: vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+                        message: "${vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED}: import attribute '$k' value must be a string",
+                    }
+                }
+                pairs.push(vaeljs.module_policy.ImportAttrPair { key: k.clone(), value: s })
+            }
+        }
+        _ => fail vaeljs.module_policy.ImportAttrError {
+            code: vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED,
+            message: "${vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED}: import attributes must be an object",
+        },
+    }
+    pairs
 }
 
 @c_fn("vael_core_host_op")
-pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
+pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
     provide { std.sys.Host } {
-        provide { vaeljs.v8.Native } {
+        provide { vaeljs.v8.Native, HostOps } {
+            let perms = load_perm_slot(perm_slot)
             let info = vaeljs.v8.CallInfo.from_raw(raw_info)
             return try {
                 let op_val = info.arg(0u32)?
@@ -133,10 +385,10 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer r.close()
                     info.set_return(r)
                 } else if op_id == 7 {
-                    if (perm_mask & PERM_READ) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let p = a1.as_str()?
+                    if check_perm(perms, "read", p) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let text = std.sys.Fs.read_text(p) catch {
                         std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
                         std.Malformed { .. } => { info.set_error("file is not valid UTF-8"); return -1i32 }
@@ -145,46 +397,48 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer r.close()
                     info.set_return(r)
                 } else if op_id == 8 {
-                    if (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: write access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let a2 = info.arg(2u32)?
                     defer a2.close()
                     let p = a1.as_str()?
+                    if check_perm(perms, "write", p) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let content = a2.as_str()?
                     std.sys.write_text(p, content) catch {
                         std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
                     }
                 } else if op_id == 9 {
-                    if (perm_mask & PERM_READ) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let p = a1.as_str()?
+                    if check_perm(perms, "read", p) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
                     let r = info.new_bool(ok)?
                     defer r.close()
                     info.set_return(r)
                 } else if op_id == 10 {
-                    if (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: write access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let p = a1.as_str()?
+                    if check_perm(perms, "write", p) is .Some(msg) { info.set_error(msg); return -1i32 }
                     std.sys.Fs.make_dir_all(p) catch {
                         std.sys.IoError { .. } => { info.set_error("I/O error creating directory"); return -1i32 }
                     }
                 } else if op_id == 11 {
-                    if (perm_mask & PERM_ENV) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: env access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
-                    let v = std.sys.Env.var(a1.as_str()?) ?? ""
+                    let key = a1.as_str()?
+                    if check_perm(perms, "env", key) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    let v = std.sys.Env.var(key) ?? ""
                     let r = info.new_string(v)?
                     defer r.close()
                     info.set_return(r)
                 } else if op_id == 12 {
-                    if (perm_mask & PERM_ENV) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: env access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
-                    let ok = std.sys.Env.var(a1.as_str()?).is_some()
+                    let key = a1.as_str()?
+                    if check_perm(perms, "env", key) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    let ok = std.sys.Env.var(key).is_some()
                     let r = info.new_bool(ok)?
                     defer r.close()
                     info.set_return(r)
@@ -217,10 +471,11 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         std.sys.Clock.sleep(std.time.Duration { ns: ms * 1000000i64 })
                     }
                 } else if op_id == 17 {
-                    if (perm_mask & PERM_RUN) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: run access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let cmd_line = a1.as_str()?
+                    let prog = extract_cmd_program(cmd_line)
+                    if check_perm(perms, "run", prog) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let cmd = neotales.exec.Command.parse(cmd_line) catch {
                         e => { info.set_error(e.describe()); return -1i32 }
                     }
@@ -282,7 +537,6 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer r.close()
                     info.set_return(r)
                 } else if op_id == 22 {
-                    if (perm_mask & PERM_NET) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: net access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let a2 = info.arg(2u32)?
@@ -290,6 +544,8 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a3 = info.arg(3u32)?
                     defer a3.close()
                     let url = a1.as_str()?
+                    let host_port = extract_url_host_port(url)
+                    if check_perm(perms, "net", host_port) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let method = a2.as_str()?
                     let body = a3.as_str()?
                     let resp = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
@@ -302,7 +558,6 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer r.close()
                     info.set_return(r)
                 } else if op_id == 23 {
-                    let allow_ffi = (perm_mask & PERM_FFI) != 0u64
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let a2 = info.arg(2u32)?
@@ -314,6 +569,7 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a5 = info.arg(5u32)?
                     defer a5.close()
                     let lib_path = a1.as_str()?
+                    let allow_ffi = check_perm(perms, "ffi", lib_path).is_none()
                     let sym_name = a2.as_str()?
                     let ret_ty = a3.as_str()?
                     let arg_tys = a4.as_str()?
@@ -526,10 +782,10 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         }
                     }
                 } else if op_id == 38 {
-                    if (perm_mask & PERM_NET) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: net access denied"); return -1i32 }
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let host = a1.as_str()?
+                    if check_perm(perms, "net", host) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let res = provide { vaeljs.os_native.Native } {
                         vaeljs.os_native.dns_lookup(host) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
@@ -547,7 +803,7 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let sub = a1.as_str()?
                     let p1 = a2.as_str()?
                     if sub == "stat" {
-                        if (perm_mask & PERM_READ) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read access denied"); return -1i32 }
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let json = vaeljs.os_native.stat_json(p1) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -555,7 +811,7 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "readdir" {
-                        if (perm_mask & PERM_READ) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read access denied"); return -1i32 }
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let json = vaeljs.os_native.readdir_json(p1) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -563,7 +819,7 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "rm" {
-                        if (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: write access denied"); return -1i32 }
+                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let rec = a3.as_bool()?
@@ -571,18 +827,20 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
                     } else if sub == "rename" {
-                        if (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: write access denied"); return -1i32 }
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let p2 = a3.as_str()?
+                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", p2) is .Some(msg) { info.set_error(msg); return -1i32 }
                         vaeljs.os_native.rename_path(p1, p2) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
                     } else if sub == "copy" {
-                        if (perm_mask & PERM_READ) == 0u64 || (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read/write access denied"); return -1i32 }
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let p2 = a3.as_str()?
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", p2) is .Some(msg) { info.set_error(msg); return -1i32 }
                         vaeljs.os_native.copy_file(p1, p2) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -642,13 +900,13 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     } else {
                         ""
                     }
-                    if module == "os_dirs" && (perm_mask & PERM_ENV) == 0u64 {
-                        info.set_error("VAEL_PERMISSION_DENIED: env access denied")
+                    if module == "os_dirs" && perms.env == .DenyAll {
+                        info.set_error("VAEL_PERMISSION_DENIED: env access is denied by policy")
                         return -1i32
                     }
-                    if module == "template" && op == "render_with_options" && (perm_mask & PERM_ENV) == 0u64 {
+                    if module == "template" && op == "render_with_options" && perms.env == .DenyAll {
                         if template_requests_non_hermetic(arg2) {
-                            info.set_error("VAEL_PERMISSION_DENIED: env access denied")
+                            info.set_error("VAEL_PERMISSION_DENIED: env access is denied by policy")
                             return -1i32
                         }
                     }
@@ -704,7 +962,6 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "serve_once" {
-                        if (perm_mask & PERM_NET) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: net access denied"); return -1i32 }
                         let a2 = info.arg(2u32)?
                         defer a2.close()
                         let a3 = info.arg(3u32)?
@@ -714,6 +971,8 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("invalid TCP port")
                             return -1i32
                         }
+                        let net_target = if port == 0u16 { host.clone() } else { "$host:$port" }
+                        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let resp_status = if info.argc() >= 5u32 {
                             let a4 = info.arg(4u32)?
                             defer a4.close()
@@ -758,11 +1017,11 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         return -1i32
                     }
                 } else if op_id == 43 {
-                    if (perm_mask & PERM_FFI) == 0u64 { info.set_error("ERR_ACCESS_DENIED: --allow-ffi required"); return -1i32 }
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let arg1 = a1.as_str()?
+                    if check_perm(perms, "ffi", arg1).is_some() { info.set_error("ERR_ACCESS_DENIED: --allow-ffi required"); return -1i32 }
                     provide { vaeljs.napi.Native } {
-                        let a1 = info.arg(1u32)?
-                        defer a1.close()
-                        let arg1 = a1.as_str()?
                         if arg1 == "abi_version" {
                             let r = info.new_number(vaeljs.napi.abi_version().to_f64())?
                             defer r.close()
@@ -790,6 +1049,121 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_return(r)
                         }
                     }
+                } else if op_id == 44 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let domain = a1.as_str()?
+                    let target = a2.as_str()?
+                    let allowed = query_perm_bool(perms, domain, target)
+                    let r = info.new_bool(allowed)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 45 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let a3 = info.arg(3u32)?
+                    defer a3.close()
+                    let referrer = a1.as_str()?
+                    let specifier = a2.as_str()?
+                    let attr_json = a3.as_str()?
+                    let raw_bytes_mode = if info.argc() >= 5u32 {
+                        let a4 = info.arg(4u32)?
+                        defer a4.close()
+                        a4.as_bool()?
+                    } else {
+                        false
+                    }
+                    let pairs = parse_attr_pairs_json(attr_json) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let kind_opt = vaeljs.module_policy.validate_attributes(pairs.view_of()) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    if kind_opt is .Some(kind) {
+                        vaeljs.module_policy.reject_builtin_attribute(specifier, kind) catch {
+                            e => { info.set_error(e.message); return -1i32 }
+                        }
+                        let resolved = resolve_dyn_import_path(referrer, specifier)
+                        if check_perm(perms, "read", resolved) is .Some(msg) {
+                            info.set_error(msg)
+                            return -1i32
+                        }
+                        let raw_bytes = std.sys.Fs.read(resolved) catch {
+                            std.sys.IoError { .. } => { info.set_error("I/O error reading module file"); return -1i32 }
+                        }
+                        match kind {
+                            .Json => {
+                                vaeljs.module_policy.allow_json_body(resolved, .None) catch {
+                                    e => { info.set_error(e.message); return -1i32 }
+                                }
+                                let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
+                                    e => { info.set_error(e.message); return -1i32 }
+                                }
+                                vaeljs.module_policy.validate_json(text) catch {
+                                    e => { info.set_error(e.message); return -1i32 }
+                                }
+                                let clean = vaeljs.module_policy.strip_utf8_bom(text)
+                                let key = "json:$resolved"
+                                let out_json = "{\"kind\":\"json\",\"key\":${vaeljs.swc.js_string_literal(key)},\"text\":${vaeljs.swc.js_string_literal(clean)}}"
+                                let r = info.new_string(out_json)?
+                                defer r.close()
+                                info.set_return(r)
+                            }
+                            .Text => {
+                                let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
+                                    e => { info.set_error(e.message); return -1i32 }
+                                }
+                                let key = "text:$resolved"
+                                let out_json = "{\"kind\":\"text\",\"key\":${vaeljs.swc.js_string_literal(key)},\"text\":${vaeljs.swc.js_string_literal(text)}}"
+                                let r = info.new_string(out_json)?
+                                defer r.close()
+                                info.set_return(r)
+                            }
+                            .Bytes => {
+                                vaeljs.module_policy.enforce_size(raw_bytes.len()) catch {
+                                    e => { info.set_error(e.message); return -1i32 }
+                                }
+                                if raw_bytes_mode {
+                                    let r = info.new_uint8_array(raw_bytes.view_of())?
+                                    defer r.close()
+                                    info.set_return(r)
+                                } else {
+                                    let key = "bytes:$resolved"
+                                    let out_json = "{\"kind\":\"bytes\",\"key\":${vaeljs.swc.js_string_literal(key)}}"
+                                    let r = info.new_string(out_json)?
+                                    defer r.close()
+                                    info.set_return(r)
+                                }
+                            }
+                        }
+                    } else {
+                        if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
+                            let out_json = "{\"kind\":\"esm\",\"spec\":${vaeljs.swc.js_string_literal(specifier)}}"
+                            let r = info.new_string(out_json)?
+                            defer r.close()
+                            info.set_return(r)
+                        } else {
+                            let resolved = resolve_dyn_import_path(referrer, specifier)
+                            if vaeljs.module_policy.is_json_path(resolved) {
+                                let e = vaeljs.module_policy.missing_json_attribute()
+                                info.set_error(e.message)
+                                return -1i32
+                            }
+                            let spec_out = if vaeljs.module_policy.is_path_specifier(specifier) {
+                                path_to_file_url(resolved)
+                            } else {
+                                specifier.clone()
+                            }
+                            let out_json = "{\"kind\":\"esm\",\"spec\":${vaeljs.swc.js_string_literal(spec_out)}}"
+                            let r = info.new_string(out_json)?
+                            defer r.close()
+                            info.set_return(r)
+                        }
+                    }
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32
@@ -807,8 +1181,8 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
 
 priv fn install_host_ops(
     iso: vaeljs.v8.Isolate,
-    perms: vaeljs.module_policy.Permissions,
+    perm_slot: u64,
 ) needs { vaeljs.v8.Native, HostOps } fails { vaeljs.v8.Error } {
     let cb = vaeljs.v8.HostCallback { raw: HostOps.host_op() }
-    iso.register_function("__vael_op", encode_perm_mask(perms), cb)?
+    iso.register_function("__vael_op", perm_slot, cb)?
 }

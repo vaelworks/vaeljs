@@ -4,7 +4,14 @@ Package {
     name: "vaeljs.lite_core"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi {
-        symbols: ["vael_lite_host_op"]
+        symbols: [
+            "vael_lite_host_op",
+            "vael_lite_perm_store_*",
+        ]
+        common: Link {
+            c_sources: ["perm_store.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
     }
     deps: [
         Dep { name: "vaeljs.quickjs", allow_ffi: true }

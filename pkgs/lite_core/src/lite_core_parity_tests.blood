@@ -634,3 +634,205 @@ test "lite_core parity: host ops 42 (server) and 43 (napi) behavior and permissi
         assert(denied_ns == "{\"ok\":true}")
     }
 }
+
+test "lite_core parity: granular HostPermissionGate AllowList enforcement (read, write, env, net, run)" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let tmp_base = "/tmp/vael_v20_lite_core_perm_test"
+            let allowed_dir = "$tmp_base/allowed"
+            let forbidden_dir = "$tmp_base/forbidden"
+            std.sys.Fs.make_dir_all(allowed_dir)?
+            std.sys.Fs.make_dir_all(forbidden_dir)?
+            std.sys.write_text("$allowed_dir/a.txt", "allowed-read")?
+            std.sys.write_text("$forbidden_dir/b.txt", "secret-read")?
+
+            let perms = vaeljs.module_policy.Permissions {
+                read: .AllowList { entries: [allowed_dir.clone()] },
+                write: .AllowList { entries: [allowed_dir.clone()] },
+                env: .AllowList { entries: ["FOO"] },
+                net: .AllowList { entries: ["example.com"] },
+                run: .AllowList { entries: ["echo"] },
+                ffi: false,
+            }
+            let rt = Runtime.new(perms)?
+            defer rt.close()
+
+            let ns = rt.eval_module(
+                """
+                import { readTextFileSync, writeTextFileSync } from "vael:fs";
+                import { get as envGet } from "vael:env";
+                import { execSync } from "vael:exec";
+                import { strictEqual } from "node:assert/strict";
+
+                // Read allowlist
+                strictEqual(readTextFileSync("/tmp/vael_v20_lite_core_perm_test/allowed/a.txt"), "allowed-read");
+                let readDenied = false;
+                try { readTextFileSync("/tmp/vael_v20_lite_core_perm_test/forbidden/b.txt"); } catch (e) {
+                  readDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(readDenied, true);
+
+                // Write allowlist
+                writeTextFileSync("/tmp/vael_v20_lite_core_perm_test/allowed/out.txt", "written");
+                strictEqual(readTextFileSync("/tmp/vael_v20_lite_core_perm_test/allowed/out.txt"), "written");
+                let writeDenied = false;
+                try { writeTextFileSync("/tmp/vael_v20_lite_core_perm_test/forbidden/out.txt", "nope"); } catch (e) {
+                  writeDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(writeDenied, true);
+
+                // Env allowlist
+                let fooOk = true;
+                try { envGet("FOO"); } catch { fooOk = false; }
+                strictEqual(fooOk, true);
+                let barDenied = false;
+                try { envGet("BAR"); } catch (e) {
+                  barDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(barDenied, true);
+
+                // Net allowlist (via Vael.permissions and op 38 dns_lookup)
+                strictEqual(Vael.permissions.querySync({ name: "net", host: "example.com" }).state, "granted");
+                strictEqual(Vael.permissions.querySync({ name: "net", host: "evil.com" }).state, "denied");
+                let netDenied = false;
+                try { globalThis.__vael_op(38, "evil.com"); } catch (e) {
+                  netDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(netDenied, true);
+
+                // Run allowlist
+                const echoRes = execSync("echo hi-v20");
+                strictEqual(echoRes.stdout.trim(), "hi-v20");
+                let runDenied = false;
+                try { execSync("uname -s"); } catch (e) {
+                  runDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(runDenied, true);
+
+                export const ok = true;
+                """,
+                "granular_perms_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+        }
+    }
+}
+
+test "lite_core parity: executes tests/js/shared/import_with.test.js" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let _ = rt.run_file("tests/js/shared/import_with.test.js")?
+            let summary = rt.eval_module(
+                "import { runTests } from 'vael:test'; export const res = await runTests();",
+                "<import_with>",
+            )?
+            assert(summary.contains("\"failed\":0"))
+        }
+    }
+}
+
+test "lite_core parity: executes tests/js/shared/permissions.test.js" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let _ = rt.run_file("tests/js/shared/permissions.test.js")?
+            let summary = rt.eval_module(
+                "import { runTests } from 'vael:test'; export const res = await runTests();",
+                "<permissions>",
+            )?
+            assert(summary.contains("\"failed\":0"))
+        }
+    }
+}
+
+test "lite_core parity: file:// import.meta.url for run_file and relative URL resolution" {
+    provide { std.sys.MemFs } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            std.sys.Fs.make_dir_all("/meta_app/sub")?
+            std.sys.write_text(
+                "/meta_app/sub/child.js",
+                "export const childUrl = import.meta.url;\n",
+            )?
+            std.sys.write_text(
+                "/meta_app/main.js",
+                """
+                import { childUrl } from "./sub/child.js";
+                export const mainUrl = import.meta.url;
+                export const resolvedBar = new URL("./bar.js", import.meta.url).href;
+                export const child = childUrl;
+                """,
+            )?
+
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.run_file("/meta_app/main.js")?
+            assert(ns.contains("\"mainUrl\":\"file:///meta_app/main.js\""))
+            assert(ns.contains("\"resolvedBar\":\"file:///meta_app/bar.js\""))
+            assert(ns.contains("\"child\":\"file:///meta_app/sub/child.js\""))
+        }
+    }
+}
+
+test "lite_core parity: Vael.permissions querySync/query across allow_all, deny_all, and AllowList" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt_allow = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt_allow.close()
+        let ns_allow = rt_allow.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+            strictEqual(Vael.permissions.querySync({ name: "read", path: "/tmp" }).state, "granted");
+            strictEqual((await Vael.permissions.query({ domain: "net", verb: "connect", target: "host:example.com" })).state, "granted");
+            strictEqual(Vael.permissions.querySync({ name: "ffi" }).state, "granted");
+            export const ok = true;
+            """,
+            "perms_allow_qjs.mjs",
+        )?
+        assert(ns_allow == "{\"ok\":true}")
+
+        let rt_deny = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+        defer rt_deny.close()
+        let ns_deny = rt_deny.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+            strictEqual(Vael.permissions.querySync({ name: "read", path: "/tmp" }).state, "denied");
+            strictEqual((await Vael.permissions.query({ domain: "env", verb: "read", target: "key:HOME" })).state, "denied");
+            strictEqual(Vael.permissions.querySync({ name: "ffi" }).state, "denied");
+            export const ok = true;
+            """,
+            "perms_deny_qjs.mjs",
+        )?
+        assert(ns_deny == "{\"ok\":true}")
+
+        let scoped = vaeljs.module_policy.Permissions {
+            read: .AllowList { entries: ["/allowed"] },
+            write: .DenyAll,
+            env: .AllowList { entries: ["APP_KEY"] },
+            net: .AllowList { entries: ["api.example.com"] },
+            run: .AllowList { entries: ["echo"] },
+            ffi: false,
+        }
+        let rt_scoped = Runtime.new(scoped)?
+        defer rt_scoped.close()
+        let ns_scoped = rt_scoped.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+            strictEqual(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "tree:/allowed/file.txt" }).state, "granted");
+            strictEqual(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "tree:/secret/file.txt" }).state, "denied");
+            strictEqual(Vael.permissions.querySync({ domain: "fs", verb: "write", target: "/allowed/file.txt" }).state, "denied");
+            strictEqual(Vael.permissions.querySync({ domain: "env", verb: "read", target: "key:APP_KEY" }).state, "granted");
+            strictEqual(Vael.permissions.querySync({ domain: "env", verb: "read", target: "key:OTHER" }).state, "denied");
+            strictEqual((await Vael.permissions.query({ name: "net", host: "api.example.com" })).state, "granted");
+            strictEqual((await Vael.permissions.query({ name: "net", host: "evil.com" })).state, "denied");
+            strictEqual(Vael.permissions.querySync({ name: "run", command: "echo" }).state, "granted");
+            strictEqual(Vael.permissions.querySync({ name: "run", command: "rm" }).state, "denied");
+            strictEqual(Vael.permissions.querySync({ name: "ffi" }).state, "denied");
+            export const ok = true;
+            """,
+            "perms_scoped_qjs.mjs",
+        )?
+        assert(ns_scoped == "{\"ok\":true}")
+    }
+}
