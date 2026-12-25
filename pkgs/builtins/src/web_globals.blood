@@ -818,6 +818,10 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     Object.defineProperty(globalThis, "performance", { value: _perfInstance, writable: true, enumerable: true, configurable: true });
   }
 
+  const _NativePromise = Promise;
+  const _promiseThen = Promise.prototype.then;
+  const _timerTickPromise = _NativePromise.resolve(undefined);
+  Object.defineProperty(_timerTickPromise, "constructor", { __proto__: null, value: undefined, configurable: false, writable: false });
   let _nextTimerId = 1;
   const _activeTimers = new Set();
   const _cancelledTimers = new Set();
@@ -853,7 +857,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       if (remainingTicks > 0) {
         remainingTicks--;
-        Promise.resolve().then(step);
+        _promiseThen.call(_timerTickPromise, step);
         return;
       }
       while (_timerQueue.length > 0 && _cancelledTimers.has(_timerQueue[0].id)) {
@@ -876,15 +880,26 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         _cancelledTimers.delete(peek.id);
         _activeTimers.delete(peek.id);
         _timerQueue.splice(bestIdx, 1);
-        Promise.resolve().then(step);
+        _promiseThen.call(_timerTickPromise, step);
         return;
       }
       const waitMs = Math.ceil(peek.deadline - _nowMs());
-      if (waitMs > 0 && !yieldedForSleep) {
-        yieldedForSleep = true;
-        remainingTicks = Math.min(1024, Math.max(64, waitMs));
-        Promise.resolve().then(step);
-        return;
+      if (waitMs > 0) {
+        if (!yieldedForSleep) {
+          yieldedForSleep = true;
+          remainingTicks = Math.min(16384, Math.max(64, waitMs));
+          _promiseThen.call(_timerTickPromise, step);
+          return;
+        }
+        if (typeof globalThis.__vael_op === "function") {
+          globalThis.__vael_op(16, Math.min(waitMs, 20));
+        }
+        if (peek.deadline - _nowMs() > 0) {
+          yieldedForSleep = false;
+          remainingTicks = 64;
+          _promiseThen.call(_timerTickPromise, step);
+          return;
+        }
       }
       _timerPumpScheduled = false;
       const entry = _timerQueue.splice(bestIdx, 1)[0];
@@ -893,10 +908,6 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         _activeTimers.delete(entry.id);
         if (_timerQueue.length > 0) _scheduleTimerPump(1);
       } else {
-        const finalWaitMs = Math.ceil(entry.deadline - _nowMs());
-        if (finalWaitMs > 0 && typeof globalThis.__vael_op === "function") {
-          globalThis.__vael_op(16, finalWaitMs);
-        }
         if (!_cancelledTimers.has(entry.id)) {
           try {
             entry.fn(...entry.args);
@@ -919,7 +930,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         }
       }
     };
-    Promise.resolve().then(step);
+    _promiseThen.call(_timerTickPromise, step);
   };
   if (typeof globalThis.setTimeout !== "function") {
     globalThis.setTimeout = (fn, ms = 0, ...args) => {
@@ -1803,6 +1814,19 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
                 throw new TypeError("Trailing data or multiple gzip members");
               }
             }
+            if (!isCompress && format === "deflate-raw" && all.byteLength > 1 && typeof globalThis.__vael_op === "function") {
+              let hasTrailing = false;
+              try {
+                const shorter = new _Uint8(all.byteLength - 1);
+                shorter.set(all.subarray(0, all.byteLength - 1));
+                const r2 = globalThis.__vael_op(35, shorter);
+                const r2Len = r2 instanceof _Uint8 ? r2.byteLength : new _Uint8(r2).byteLength;
+                if (r2Len === result.byteLength) hasTrailing = true;
+              } catch {}
+              if (hasTrailing) {
+                throw new TypeError("Trailing data after deflate-raw stream");
+              }
+            }
             if (result.byteLength > 0) controller.enqueue(result);
           } catch (err) {
             release();
@@ -1892,20 +1916,38 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   }
 
   let _markHeadersImmutable = null;
+  let _webAddAbortAlgorithm = null;
+  let _webRemoveAbortAlgorithm = null;
+  let _webSha1 = null;
   if (typeof globalThis.Headers !== "function") {
-    const _HEADER_NAME_RE = /^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$/;
+    const _hCall = Function.prototype.call;
+    const _hCharCodeAt = _hCall.bind(String.prototype.charCodeAt);
+    const _hToLower = _hCall.bind(String.prototype.toLowerCase);
+    const _hTrim = _hCall.bind(String.prototype.trim);
+    const _hString = String;
+    const _isTokenChar = (c) => (
+      (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      c === 0x21 || c === 0x23 || c === 0x24 || c === 0x25 || c === 0x26 ||
+      c === 0x27 || c === 0x2a || c === 0x2b || c === 0x2d || c === 0x2e ||
+      c === 0x5e || c === 0x5f || c === 0x60 || c === 0x7c || c === 0x7e
+    );
     const _MAX_HEADER_ENTRIES = 256;
     const _MAX_HEADER_BYTES = 64 * 1024;
     const _hdrState = new WeakMap();
     const _validateHdrName = (k) => {
-      const s = String(k);
-      if (!_HEADER_NAME_RE.test(s)) throw new TypeError("Invalid header name: " + s);
-      return s.toLowerCase();
+      const s = _hString(k);
+      if (s.length === 0) throw new TypeError("Invalid header name: " + s);
+      for (let i = 0; i < s.length; i++) {
+        if (!_isTokenChar(_hCharCodeAt(s, i))) throw new TypeError("Invalid header name: " + s);
+      }
+      return _hToLower(s);
     };
     const _validateHdrValue = (v) => {
-      const s = String(v).trim();
+      const s = _hTrim(_hString(v));
       for (let i = 0; i < s.length; i++) {
-        const c = s.charCodeAt(i);
+        const c = _hCharCodeAt(s, i);
         if (c === 0 || c === 10 || c === 13) throw new TypeError("Invalid header value");
       }
       return s;
@@ -2037,6 +2079,99 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _taBufR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "buffer").get);
     const _abByteLenR = _callR.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
     const _u8SetR = _callR.bind(Uint8Array.prototype.set);
+    const _StringR = String;
+    const _strCharCodeAtR = _callR.bind(String.prototype.charCodeAt);
+    const _strSliceR = _callR.bind(String.prototype.slice);
+    const _strRepeatR = _callR.bind(String.prototype.repeat);
+    const _strStartsWithR = _callR.bind(String.prototype.startsWith);
+    const _strToUpperR = _callR.bind(String.prototype.toUpperCase);
+    const _HEX_CHARS = "0123456789abcdef";
+    const _makeBoundary = () => {
+      let b = "----VaelFormBoundary";
+      for (let i = 0; i < 16; i++) {
+        b += _HEX_CHARS[(Math.random() * 16) | 0];
+      }
+      return b;
+    };
+    const _escapeMultipartParam = (str) => {
+      const s = _StringR(str);
+      let out = "";
+      let last = 0;
+      for (let i = 0; i < s.length; i++) {
+        const c = _strCharCodeAtR(s, i);
+        let rep = null;
+        if (c === 0) rep = "%00";
+        else if (c === 13) rep = "%0D";
+        else if (c === 10) rep = "%0A";
+        else if (c === 34) rep = "%22";
+        if (rep !== null) {
+          if (i > last) out += _strSliceR(s, last, i);
+          out += rep;
+          last = i + 1;
+        }
+      }
+      if (last === 0) return s;
+      return last < s.length ? out + _strSliceR(s, last) : out;
+    };
+    const _measureUtf8 = (str, escapeParam, budget) => {
+      if (str.length > budget) throw new RangeError("Body exceeds maximum byte limit");
+      let n = 0;
+      const CHUNK = 16384;
+      let cachedC0 = -1;
+      let cachedLen = -1;
+      let cachedRun = "";
+      for (let i = 0; i < str.length; ) {
+        let end = i + CHUNK;
+        if (end > str.length) {
+          end = str.length;
+        } else {
+          const lastC = _strCharCodeAtR(str, end - 1);
+          if (lastC >= 0xd800 && lastC <= 0xdbff) end += 1;
+        }
+        const len = end - i;
+        const c0 = _strCharCodeAtR(str, i);
+        let fast = false;
+        if (len >= 64) {
+          if (c0 !== cachedC0 || len !== cachedLen) {
+            cachedC0 = c0;
+            cachedLen = len;
+            cachedRun = _strRepeatR(_strSliceR(str, i, i + 1), len);
+          }
+          if (_strStartsWithR(str, cachedRun, i)) {
+            const per = (escapeParam && (c0 === 0 || c0 === 10 || c0 === 13 || c0 === 34))
+              ? 3
+              : (c0 < 0x80 ? 1 : (c0 < 0x800 ? 2 : 3));
+            n += len * per;
+            fast = true;
+          }
+        }
+        if (!fast) {
+          for (let j = i; j < end; j++) {
+            const c = _strCharCodeAtR(str, j);
+            if (escapeParam && (c === 0 || c === 10 || c === 13 || c === 34)) {
+              n += 3;
+            } else if (c < 0x80) {
+              n += 1;
+            } else if (c < 0x800) {
+              n += 2;
+            } else if (c >= 0xd800 && c <= 0xdbff && j + 1 < end) {
+              const c2 = _strCharCodeAtR(str, j + 1);
+              if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+                n += 4;
+                j++;
+              } else {
+                n += 3;
+              }
+            } else {
+              n += 3;
+            }
+          }
+        }
+        if (n > budget) throw new RangeError("Body exceeds maximum byte limit");
+        i = end;
+      }
+      return n;
+    };
     const _copyU8R = (src) => {
       const len = _taByteLenR(src);
       const out = new _Uint8R(len);
@@ -2099,36 +2234,39 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _preflightFormData = (fd, boundary) => {
       const entries = fd._entries || [];
       let total = boundary.length + 6;
-      const escLen = (str) => {
-        let n = 0;
-        for (let i = 0; i < str.length; i++) {
-          const c = str.charCodeAt(i);
-          if (c === 0 || c === 10 || c === 13 || c === 34) n += 3;
-          else if (c < 0x80) n += 1;
-          else if (c < 0x800) n += 2;
-          else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) { n += 4; i++; }
-          else n += 3;
-          if (total + n > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
-        }
-        return n;
-      };
+      if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
       for (let i = 0; i < entries.length; i++) {
         const pair = entries[i];
-        total += boundary.length + 46 + escLen(String(pair[0]));
-        if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+        const nameBytes = _measureUtf8(_StringR(pair[0]), true, _MAX_BODY_BYTES - total);
         const val = pair[1];
         const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(val) : null;
         if (bInfo !== null) {
-          total += 28 + escLen(bInfo.isFile ? bInfo.name : "blob") + _taByteLenR(bInfo.bytes);
+          const fname = bInfo.isFile ? _StringR(bInfo.name) : "blob";
+          const ctype = _StringR(bInfo.type || "application/octet-stream");
+          total += boundary.length + 78 + nameBytes;
+          if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+          total += _measureUtf8(fname, true, _MAX_BODY_BYTES - total);
+          if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+          total += _measureUtf8(ctype, false, _MAX_BODY_BYTES - total);
+          total += _taByteLenR(bInfo.bytes);
         } else if (typeof globalThis.Blob === "function" && val instanceof globalThis.Blob) {
-          total += 28 + escLen(val.name !== undefined ? String(val.name) : "blob") + Number(val.size || 0);
+          const fname = val.name !== undefined ? _StringR(val.name) : "blob";
+          const ctype = _StringR(val.type || "application/octet-stream");
+          total += boundary.length + 78 + nameBytes;
+          if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+          total += _measureUtf8(fname, true, _MAX_BODY_BYTES - total);
+          if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+          total += _measureUtf8(ctype, false, _MAX_BODY_BYTES - total);
+          total += Number(val.size || 0);
         } else {
-          total += escLen(String(val));
+          total += boundary.length + 49 + nameBytes;
+          if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+          total += _measureUtf8(_StringR(val), false, _MAX_BODY_BYTES - total);
         }
         if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
       }
     };
-    const _bodyToBytes = async (body) => {
+    const _bodyToBytes = async (body, onReader) => {
       if (body === null || body === undefined) return new _Uint8R(0);
       if (typeof body === "string") return _enc.encode(body);
       if (body instanceof _Uint8R) return _copyU8R(body);
@@ -2150,6 +2288,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       if (body instanceof globalThis.URLSearchParams) return _enc.encode(body.toString());
       if (body instanceof globalThis.ReadableStream) {
         const reader = body.getReader();
+        if (typeof onReader === "function") onReader(reader);
         const chunks = [];
         let total = 0;
         try {
@@ -2160,7 +2299,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             const b = typeof value === "string" ? _enc.encode(value)
               : value instanceof _Uint8R ? value
               : _isViewR(value) ? new _Uint8R(_taBufR(value), _taByteOffR(value), _taByteLenR(value))
-              : _enc.encode(String(value));
+              : _enc.encode(_StringR(value));
             const bLen = _taByteLenR(b);
             if (bLen === 0) continue;
             total += bLen;
@@ -2168,6 +2307,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             chunks.push(b);
           }
         } finally {
+          if (typeof onReader === "function") onReader(null);
           try { reader.releaseLock(); } catch {}
         }
         const merged = new _Uint8R(total);
@@ -2180,7 +2320,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         }
         return merged;
       }
-      return _enc.encode(String(body));
+      return _enc.encode(_StringR(body));
     };
     const _serializeFormData = async (fd, boundary) => {
       const parts = [];
@@ -2188,24 +2328,24 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       for (let i = 0; i < entries.length; i++) {
         const name = entries[i][0];
         const value = entries[i][1];
-        const safeName = String(name).replace(/\\0/g, "%00").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A").replace(/"/g, "%22");
+        const safeName = _escapeMultipartParam(name);
         const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(value) : null;
         if (bInfo !== null) {
           const fname = bInfo.isFile ? bInfo.name : "blob";
-          const safeFname = fname.replace(/\\0/g, "%00").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A").replace(/"/g, "%22");
+          const safeFname = _escapeMultipartParam(fname);
           const ctype = bInfo.type || "application/octet-stream";
           parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"; filename=\\"" + safeFname + "\\"\\r\\nContent-Type: " + ctype + "\\r\\n\\r\\n"));
           parts.push(_copyU8R(bInfo.bytes));
           parts.push(_enc.encode("\\r\\n"));
         } else if (typeof globalThis.Blob === "function" && value instanceof globalThis.Blob) {
-          const fname = value.name !== undefined ? String(value.name) : "blob";
-          const safeFname = fname.replace(/\\0/g, "%00").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A").replace(/"/g, "%22");
+          const fname = value.name !== undefined ? _StringR(value.name) : "blob";
+          const safeFname = _escapeMultipartParam(fname);
           const ctype = value.type || "application/octet-stream";
           parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"; filename=\\"" + safeFname + "\\"\\r\\nContent-Type: " + ctype + "\\r\\n\\r\\n"));
           parts.push(await value.bytes());
           parts.push(_enc.encode("\\r\\n"));
         } else {
-          parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"\\r\\n\\r\\n" + String(value) + "\\r\\n"));
+          parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"\\r\\n\\r\\n" + _StringR(value) + "\\r\\n"));
         }
       }
       parts.push(_enc.encode("--" + boundary + "--\\r\\n"));
@@ -2321,7 +2461,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (target._rawBody instanceof globalThis.ReadableStream) {
           target._bodyStream = target._rawBody;
         } else if (typeof globalThis.FormData === "function" && target._rawBody instanceof globalThis.FormData) {
-          const boundary = "----VaelFormBoundary" + Math.random().toString(16).slice(2);
+          const boundary = _makeBoundary();
           _preflightFormData(target._rawBody, boundary);
           if (!headers.has("content-type")) {
             headers.set("content-type", "multipart/form-data; boundary=" + boundary);
@@ -2364,6 +2504,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         enumerable: true,
         configurable: true,
       });
+      target._activeReader = null;
       target._consumeBytes = async function () {
         if (this._bodyStream === null) return new Uint8Array(0);
         if (this.bodyUsed) throw new TypeError("Body has already been used");
@@ -2371,7 +2512,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (typeof globalThis.FormData === "function" && this._rawBody instanceof globalThis.FormData) {
           return await _serializeFormData(this._rawBody, this._formBoundary);
         }
-        return await _bodyToBytes(this._bodyStream);
+        return await _bodyToBytes(this._bodyStream, (r) => { this._activeReader = r; });
       };
       target.bytes = async function () { return await this._consumeBytes(); };
       target.arrayBuffer = async function () { return (await this._consumeBytes()).buffer; };
@@ -2416,7 +2557,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const rawMethod = (hasOwn.call(opts, "method") && opts.method !== undefined)
           ? opts.method
           : (isReqInput ? input.method : "GET");
-        this.method = String(rawMethod).toUpperCase();
+        this.method = _strToUpperR(_StringR(rawMethod));
         const rawHeaders = (hasOwn.call(opts, "headers") && opts.headers !== undefined)
           ? opts.headers
           : (isReqInput ? input.headers : undefined);
@@ -2582,19 +2723,45 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       let bodyText = "";
       if (req._bodyStream !== null) {
-        if (signal && signal.aborted === true) throw signal.reason;
+        if (signal && signal.aborted === true) {
+          try { await req._bodyStream.cancel(signal.reason); } catch {}
+          throw signal.reason;
+        }
         const readPromise = req.text();
         if (signal) {
           bodyText = await new Promise((resolve, reject) => {
+            let settled = false;
+            const cancelBody = () => {
+              if (req._activeReader) {
+                req._activeReader.cancel(signal.reason).catch(() => {});
+              } else if (req._bodyStream && !req._bodyStream.locked) {
+                req._bodyStream.cancel(signal.reason).catch(() => {});
+              }
+            };
             const onAbort = () => {
-              if (req._bodyStream) req._bodyStream.cancel(signal.reason).catch(() => {});
+              if (settled) return;
+              settled = true;
+              cancelBody();
               reject(signal.reason);
             };
             if (signal.aborted) { onAbort(); return; }
-            signal.addEventListener("abort", onAbort, { once: true });
+            let usedAlgo = false;
+            if (typeof _webAddAbortAlgorithm === "function") {
+              usedAlgo = _webAddAbortAlgorithm(signal, onAbort) === true;
+            }
+            if (!usedAlgo && typeof signal.addEventListener === "function") {
+              signal.addEventListener("abort", onAbort, { once: true });
+            }
+            const detach = () => {
+              if (usedAlgo && typeof _webRemoveAbortAlgorithm === "function") {
+                _webRemoveAbortAlgorithm(signal, onAbort);
+              } else if (!usedAlgo && typeof signal.removeEventListener === "function") {
+                signal.removeEventListener("abort", onAbort);
+              }
+            };
             readPromise.then(
-              (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
-              (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+              (v) => { if (settled) return; settled = true; detach(); resolve(v); },
+              (e) => { if (settled) return; settled = true; detach(); reject(e); },
             );
           });
         } else {
@@ -4260,6 +4427,8 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     }
 
     const bindAbortFn = undefined;
+    _webAddAbortAlgorithm = addAbortAlgorithm;
+    _webRemoveAbortAlgorithm = removeAbortAlgorithm;
     if (typeof bindAbortFn === "function") {
         bindAbortFn(AbortSignal, AbortController, addAbortAlgorithm, removeAbortAlgorithm);
     }
@@ -7939,6 +8108,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       odv.setUint32(12, h3, false); odv.setUint32(16, h4, false);
       return out;
     };
+    _webSha1 = _sha1;
 
     const SHA256_K = new _Uint32([
       0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -8938,13 +9108,723 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   }
 
   if (typeof globalThis.WebSocket !== "function") {
+    const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const _WS_MAX_HANDSHAKE = 16384;
+    const _WS_MAX_FRAME = 16 * 1024 * 1024;
+    const _WS_MAX_SEND_QUEUE = 4096;
+    const _wsState = new WeakMap();
+    const _wsCall = Function.prototype.call;
+    const _wsUint8 = Uint8Array;
+    const _wsArrayBuf = ArrayBuffer;
+    const _wsIsView = ArrayBuffer.isView;
+    const _wsTaProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const _wsTaByteLen = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsTaProto, "byteLength").get);
+    const _wsTaByteOff = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsTaProto, "byteOffset").get);
+    const _wsTaBuf = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsTaProto, "buffer").get);
+    const _wsAbByteLen = _wsCall.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
+    const _wsAbDetachedDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached");
+    const _wsAbDetached = _wsAbDetachedDesc && _wsAbDetachedDesc.get ? _wsCall.bind(_wsAbDetachedDesc.get) : null;
+    const _wsU8Set = _wsCall.bind(Uint8Array.prototype.set);
+    const _wsEnc = new globalThis.TextEncoder();
+    const _wsDec = new globalThis.TextDecoder();
+    const _wsBtoa = globalThis.btoa;
+    const _wsCrypto = globalThis.crypto;
+    const _wsDefProp = Object.defineProperty;
+    const _wsStrCharCodeAt = _wsCall.bind(String.prototype.charCodeAt);
+    const _wsStrToLower = _wsCall.bind(String.prototype.toLowerCase);
+    const _wsStrTrim = _wsCall.bind(String.prototype.trim);
+    const _wsStrSlice = _wsCall.bind(String.prototype.slice);
+    const _wsString = String;
+    const _wsTokenChar = (c) => (
+      (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      c === 0x21 || c === 0x23 || c === 0x24 || c === 0x25 || c === 0x26 ||
+      c === 0x27 || c === 0x2a || c === 0x2b || c === 0x2d || c === 0x2e ||
+      c === 0x5e || c === 0x5f || c === 0x60 || c === 0x7c || c === 0x7e
+    );
+    const _wsIsToken = (s) => {
+      if (s.length === 0) return false;
+      for (let i = 0; i < s.length; i++) {
+        if (!_wsTokenChar(_wsStrCharCodeAt(s, i))) return false;
+      }
+      return true;
+    };
+    const _wsBytesToBase64 = (bytes) => {
+      let bin = "";
+      const len = _wsTaByteLen(bytes);
+      for (let i = 0; i < len; i++) bin += String.fromCharCode(bytes[i]);
+      return _wsBtoa(bin);
+    };
+    const _wsComputeAccept = (key) => {
+      const input = _wsEnc.encode(key + _WS_GUID);
+      const digest = typeof _webSha1 === "function" ? _webSha1(input) : new _wsUint8(20);
+      return _wsBytesToBase64(digest);
+    };
+    const _wsIsValidUtf8 = (bytes) => {
+      const len = _wsTaByteLen(bytes);
+      let i = 0;
+      while (i < len) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+          i += 1;
+        } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+          if (i + 1 >= len) return false;
+          const b1 = bytes[i + 1];
+          if ((b1 & 0xc0) !== 0x80) return false;
+          i += 2;
+        } else if (b0 >= 0xe0 && b0 <= 0xef) {
+          if (i + 2 >= len) return false;
+          const b1 = bytes[i + 1];
+          const b2 = bytes[i + 2];
+          if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return false;
+          if (b0 === 0xe0 && b1 < 0xa0) return false;
+          if (b0 === 0xed && b1 >= 0xa0) return false;
+          i += 3;
+        } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+          if (i + 3 >= len) return false;
+          const b1 = bytes[i + 1];
+          const b2 = bytes[i + 2];
+          const b3 = bytes[i + 3];
+          if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return false;
+          if (b0 === 0xf0 && b1 < 0x90) return false;
+          if (b0 === 0xf4 && b1 > 0x8f) return false;
+          i += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    const _wsMaskFrame = (opcode, payload, fin = true) => {
+      const len = _wsTaByteLen(payload);
+      let hdrLen = 2 + 4;
+      if (len >= 126 && len <= 65535) hdrLen += 2;
+      else if (len > 65535) hdrLen += 8;
+      const frame = new _wsUint8(hdrLen + len);
+      frame[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+      let off = 1;
+      if (len < 126) {
+        frame[off++] = 0x80 | len;
+      } else if (len <= 65535) {
+        frame[off++] = 0x80 | 126;
+        frame[off++] = (len >>> 8) & 0xff;
+        frame[off++] = len & 0xff;
+      } else {
+        frame[off++] = 0x80 | 127;
+        const hi = Math.floor(len / 0x100000000);
+        const lo = len >>> 0;
+        frame[off++] = (hi >>> 24) & 0xff;
+        frame[off++] = (hi >>> 16) & 0xff;
+        frame[off++] = (hi >>> 8) & 0xff;
+        frame[off++] = hi & 0xff;
+        frame[off++] = (lo >>> 24) & 0xff;
+        frame[off++] = (lo >>> 16) & 0xff;
+        frame[off++] = (lo >>> 8) & 0xff;
+        frame[off++] = lo & 0xff;
+      }
+      const mask = new _wsUint8(4);
+      _wsCrypto.getRandomValues(mask);
+      frame[off++] = mask[0];
+      frame[off++] = mask[1];
+      frame[off++] = mask[2];
+      frame[off++] = mask[3];
+      for (let i = 0; i < len; i++) {
+        frame[off + i] = payload[i] ^ mask[i & 3];
+      }
+      return frame;
+    };
+
+    let _wsTransport = null;
+    let _wsTransportPromise = null;
+    const _loadWsTransport = () => {
+      if (_wsTransport !== null) return Promise.resolve(_wsTransport);
+      if (_wsTransportPromise === null) {
+        _wsTransportPromise = Promise.all([import("node:net"), import("node:buffer")]).then(([netMod, bufMod]) => {
+          const SockProto = netMod.Socket ? netMod.Socket.prototype : null;
+          const EeProto = SockProto ? Object.getPrototypeOf(SockProto) : null;
+          _wsTransport = {
+            createConnection: netMod.createConnection,
+            sockOn: EeProto && typeof EeProto.on === "function" ? EeProto.on : (SockProto && SockProto.on),
+            BufferFrom: bufMod.Buffer.from.bind(bufMod.Buffer),
+          };
+          return _wsTransport;
+        }, (err) => {
+          _wsTransportPromise = null;
+          throw err;
+        });
+      }
+      return _wsTransportPromise;
+    };
+
+    const _wsRxPush = (st, chunk) => {
+      const u8 = chunk instanceof _wsUint8
+        ? new _wsUint8(_wsTaBuf(chunk), _wsTaByteOff(chunk), _wsTaByteLen(chunk))
+        : new _wsUint8(chunk);
+      const n = _wsTaByteLen(u8);
+      if (n === 0) return;
+      st.rxChunks.push(u8);
+      st.rxTotal += n;
+    };
+    const _wsRxPeek = (st, n) => {
+      const out = new _wsUint8(n);
+      let need = n;
+      let dst = 0;
+      let ci = 0;
+      let off = st.rxHeadOff;
+      while (need > 0 && ci < st.rxChunks.length) {
+        const c = st.rxChunks[ci];
+        const avail = _wsTaByteLen(c) - off;
+        const take = avail < need ? avail : need;
+        for (let j = 0; j < take; j++) out[dst + j] = c[off + j];
+        dst += take;
+        need -= take;
+        ci += 1;
+        off = 0;
+      }
+      return out;
+    };
+    const _wsRxTake = (st, n) => {
+      const out = new _wsUint8(n);
+      let need = n;
+      let dst = 0;
+      while (need > 0 && st.rxChunks.length > 0) {
+        const c = st.rxChunks[0];
+        const cLen = _wsTaByteLen(c);
+        const avail = cLen - st.rxHeadOff;
+        if (avail <= need) {
+          if (avail > 0) {
+            _wsU8Set(out, new _wsUint8(_wsTaBuf(c), _wsTaByteOff(c) + st.rxHeadOff, avail), dst);
+          }
+          dst += avail;
+          need -= avail;
+          st.rxChunks.shift();
+          st.rxHeadOff = 0;
+        } else {
+          _wsU8Set(out, new _wsUint8(_wsTaBuf(c), _wsTaByteOff(c) + st.rxHeadOff, need), dst);
+          dst += need;
+          st.rxHeadOff += need;
+          need = 0;
+        }
+      }
+      st.rxTotal -= n;
+      return out;
+    };
+    const _wsRxSkip = (st, n) => {
+      let need = n;
+      while (need > 0 && st.rxChunks.length > 0) {
+        const c = st.rxChunks[0];
+        const avail = _wsTaByteLen(c) - st.rxHeadOff;
+        if (avail <= need) {
+          need -= avail;
+          st.rxChunks.shift();
+          st.rxHeadOff = 0;
+        } else {
+          st.rxHeadOff += need;
+          need = 0;
+        }
+      }
+      st.rxTotal -= n;
+    };
+
+    const _wsFinalize = (ws, st, wasClean, code, reason, fireError) => {
+      if (st.finalized) return;
+      st.finalized = true;
+      if (st.closeTimer !== null) {
+        globalThis.clearTimeout(st.closeTimer);
+        st.closeTimer = null;
+      }
+      st.readyState = 3;
+      const sock = st.socket;
+      st.socket = null;
+      if (sock && !sock.destroyed) {
+        try { sock.destroy(); } catch {}
+      }
+      if (fireError) {
+        ws.dispatchEvent(new globalThis.Event("error"));
+      }
+      ws.dispatchEvent(new globalThis.CloseEvent("close", {
+        __proto__: null,
+        wasClean: Boolean(wasClean),
+        code: code,
+        reason: reason || "",
+      }));
+    };
+
+    const _wsFailProtocol = (ws, st, wireCode) => {
+      if (st.finalized || st.protocolFailed) return;
+      st.protocolFailed = true;
+      st.readyState = 2;
+      const payload = new _wsUint8(2);
+      payload[0] = (wireCode >>> 8) & 0xff;
+      payload[1] = wireCode & 0xff;
+      const frame = _wsMaskFrame(0x8, payload, true);
+      if (st.socket && !st.socket.destroyed && st.transport) {
+        try {
+          st.socket.write(st.transport.BufferFrom(frame), () => {
+            try { if (st.socket && !st.socket.destroyed) st.socket.end(); } catch {}
+            _wsFinalize(ws, st, false, 1006, "", true);
+          });
+          return;
+        } catch {}
+      }
+      _wsFinalize(ws, st, false, 1006, "", true);
+    };
+
+    const _wsPumpSend = (ws, st) => {
+      if (st.sending || st.finalized || !st.socket || st.socket.destroyed || !st.transport) return;
+      if (st.sendQueue.length === 0) return;
+      st.sending = true;
+      const next = () => {
+        if (st.finalized || !st.socket || st.socket.destroyed) {
+          st.sending = false;
+          return;
+        }
+        if (st.sendQueue.length === 0) {
+          st.sending = false;
+          return;
+        }
+        const item = st.sendQueue.shift();
+        const writeFrame = (frame, byteLen, isClose, isPeerEcho) => {
+          if (st.finalized || !st.socket || st.socket.destroyed) {
+            st.sending = false;
+            if (isPeerEcho) _wsFinalize(ws, st, false, 1006, "", true);
+            return;
+          }
+          try {
+            st.socket.write(st.transport.BufferFrom(frame), (err) => {
+              if (byteLen > 0) st.bufferedAmount = Math.max(0, st.bufferedAmount - byteLen);
+              if (err) {
+                st.sending = false;
+                _wsFinalize(ws, st, false, 1006, "", true);
+                return;
+              }
+              if (isClose) {
+                st.clientCloseSent = true;
+                if (isPeerEcho) {
+                  st.echoWritten = true;
+                  try { if (st.socket && !st.socket.destroyed) st.socket.end(); } catch {}
+                  if (st.peerEnded) {
+                    st.sending = false;
+                    globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), 0);
+                    return;
+                  }
+                } else if (st.peerClose !== null) {
+                  try { if (st.socket && !st.socket.destroyed) st.socket.end(); } catch {}
+                  st.sending = false;
+                  const pc = st.peerClose;
+                  globalThis.queueMicrotask(() => _wsFinalize(ws, st, true, pc.code, pc.reason, false));
+                  return;
+                }
+              }
+              next();
+            });
+          } catch {
+            st.sending = false;
+            _wsFinalize(ws, st, false, 1006, "", true);
+          }
+        };
+        if (item.isClose) {
+          let payload;
+          if (item.code !== undefined) {
+            const rb = item.reason ? _wsEnc.encode(item.reason) : new _wsUint8(0);
+            const rLen = _wsTaByteLen(rb);
+            payload = new _wsUint8(2 + rLen);
+            payload[0] = (item.code >>> 8) & 0xff;
+            payload[1] = item.code & 0xff;
+            if (rLen > 0) _wsU8Set(payload, rb, 2);
+          } else {
+            payload = new _wsUint8(0);
+          }
+          writeFrame(_wsMaskFrame(0x8, payload, true), 0, true, Boolean(item.isPeerEcho));
+        } else if (item.blob !== null) {
+          item.blob.arrayBuffer().then((ab) => {
+            const bytes = new _wsUint8(ab);
+            writeFrame(_wsMaskFrame(0x2, bytes, true), item.byteLen, false, false);
+          }, () => {
+            st.sending = false;
+            _wsFinalize(ws, st, false, 1006, "", true);
+          });
+        } else {
+          writeFrame(_wsMaskFrame(item.opcode, item.bytes, true), item.byteLen, false, false);
+        }
+      };
+      next();
+    };
+
+    const _wsProcessFrames = (ws, st) => {
+      for (;;) {
+        if (st.finalized || st.protocolFailed || st.peerClose !== null) return;
+        if (st.rxTotal < 2) return;
+        const h2 = _wsRxPeek(st, 2);
+        const b0 = h2[0];
+        const b1 = h2[1];
+        const fin = (b0 & 0x80) !== 0;
+        const rsv = (b0 & 0x70) >>> 4;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        const lenCode = b1 & 0x7f;
+        if (masked || rsv !== 0) {
+          _wsFailProtocol(ws, st, 1002);
+          return;
+        }
+        const isControl = (opcode & 0x8) !== 0;
+        if (isControl && (!fin || lenCode > 125)) {
+          _wsFailProtocol(ws, st, 1002);
+          return;
+        }
+        if (opcode !== 0x0 && opcode !== 0x1 && opcode !== 0x2 && opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa) {
+          _wsFailProtocol(ws, st, 1002);
+          return;
+        }
+        let hdrLen = 2;
+        let payloadLen = lenCode;
+        if (lenCode === 126) {
+          if (st.rxTotal < 4) return;
+          const h4 = _wsRxPeek(st, 4);
+          payloadLen = (h4[2] << 8) | h4[3];
+          if (payloadLen < 126) {
+            _wsFailProtocol(ws, st, 1002);
+            return;
+          }
+          hdrLen = 4;
+        } else if (lenCode === 127) {
+          if (st.rxTotal < 10) return;
+          const h10 = _wsRxPeek(st, 10);
+          if ((h10[2] & 0x80) !== 0) {
+            _wsFailProtocol(ws, st, 1002);
+            return;
+          }
+          const hi = ((h10[2] << 24) | (h10[3] << 16) | (h10[4] << 8) | h10[5]) >>> 0;
+          const lo = ((h10[6] << 24) | (h10[7] << 16) | (h10[8] << 8) | h10[9]) >>> 0;
+          payloadLen = hi * 0x100000000 + lo;
+          if (payloadLen <= 65535) {
+            _wsFailProtocol(ws, st, 1002);
+            return;
+          }
+          if (payloadLen > _WS_MAX_FRAME) {
+            _wsFailProtocol(ws, st, 1009);
+            return;
+          }
+          hdrLen = 10;
+        }
+        if (payloadLen > _WS_MAX_FRAME) {
+          _wsFailProtocol(ws, st, 1009);
+          return;
+        }
+        if (st.rxTotal < hdrLen + payloadLen) return;
+        _wsRxSkip(st, hdrLen);
+        const payload = _wsRxTake(st, payloadLen);
+
+        if (opcode === 0x9) {
+          // Ping -> send masked Pong
+          if (st.readyState === 1 && st.socket && !st.socket.destroyed && st.transport) {
+            try { st.socket.write(st.transport.BufferFrom(_wsMaskFrame(0xa, payload, true))); } catch {}
+          }
+          continue;
+        }
+        if (opcode === 0xa) {
+          // Pong -> ignore
+          continue;
+        }
+        if (opcode === 0x8) {
+          // Close frame
+          let code = 1005;
+          let reason = "";
+          if (payloadLen === 1) {
+            _wsFailProtocol(ws, st, 1002);
+            return;
+          }
+          if (payloadLen >= 2) {
+            code = (payload[0] << 8) | payload[1];
+            const validPeerCode = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
+            if (!validPeerCode) {
+              _wsFailProtocol(ws, st, 1002);
+              return;
+            }
+            if (payloadLen > 2) {
+              const reasonBytes = new _wsUint8(_wsTaBuf(payload), _wsTaByteOff(payload) + 2, payloadLen - 2);
+              if (!_wsIsValidUtf8(reasonBytes)) {
+                _wsFailProtocol(ws, st, 1007);
+                return;
+              }
+              reason = _wsDec.decode(reasonBytes);
+            }
+          }
+          st.peerClose = { code, reason };
+          st.peerCloseCode = code;
+          st.peerCloseReason = reason;
+          if (st.clientCloseQueued) {
+            if (st.clientCloseSent) {
+              _wsFinalize(ws, st, true, code, reason, false);
+            }
+            // Otherwise let _wsPumpSend finish queued sends + client close frame
+            return;
+          }
+          st.readyState = 2;
+          st.clientCloseQueued = true;
+          st.closeTimer = globalThis.setTimeout(() => {
+            st.closeTimer = null;
+            if (!st.finalized) {
+              if (st.echoWritten) {
+                _wsFinalize(ws, st, true, code, reason, false);
+              } else {
+                _wsFinalize(ws, st, false, 1006, "", true);
+              }
+            }
+          }, 100);
+          st.sendQueue.push({ isClose: true, code: payloadLen >= 2 ? code : undefined, reason, isPeerEcho: true });
+          _wsPumpSend(ws, st);
+          return;
+        }
+
+        // Data frames (0x0, 0x1, 0x2)
+        if (opcode === 0x0) {
+          if (st.fragOpcode === 0) {
+            _wsFailProtocol(ws, st, 1002);
+            return;
+          }
+          st.fragTotal += payloadLen;
+          if (st.fragTotal > _WS_MAX_FRAME) {
+            _wsFailProtocol(ws, st, 1009);
+            return;
+          }
+          st.fragChunks.push(payload);
+          if (!fin) continue;
+          const merged = new _wsUint8(st.fragTotal);
+          let off = 0;
+          for (let i = 0; i < st.fragChunks.length; i++) {
+            const c = st.fragChunks[i];
+            const cLen = _wsTaByteLen(c);
+            if (cLen > 0) _wsU8Set(merged, c, off);
+            off += cLen;
+          }
+          const msgOpcode = st.fragOpcode;
+          st.fragOpcode = 0;
+          st.fragChunks.length = 0;
+          st.fragTotal = 0;
+          if (msgOpcode === 0x1) {
+            if (!_wsIsValidUtf8(merged)) {
+              _wsFailProtocol(ws, st, 1007);
+              return;
+            }
+            const text = _wsDec.decode(merged);
+            ws.dispatchEvent(new globalThis.MessageEvent("message", { __proto__: null, data: text, origin: st.origin }));
+          } else {
+            const data = st.binaryType === "arraybuffer" ? merged.buffer : new globalThis.Blob([merged]);
+            ws.dispatchEvent(new globalThis.MessageEvent("message", { __proto__: null, data, origin: st.origin }));
+          }
+        } else {
+          if (st.fragOpcode !== 0) {
+            _wsFailProtocol(ws, st, 1002);
+            return;
+          }
+          if (!fin) {
+            st.fragOpcode = opcode;
+            st.fragChunks = [payload];
+            st.fragTotal = payloadLen;
+            continue;
+          }
+          if (opcode === 0x1) {
+            if (!_wsIsValidUtf8(payload)) {
+              _wsFailProtocol(ws, st, 1007);
+              return;
+            }
+            const text = _wsDec.decode(payload);
+            ws.dispatchEvent(new globalThis.MessageEvent("message", { __proto__: null, data: text, origin: st.origin }));
+          } else {
+            const data = st.binaryType === "arraybuffer" ? payload.buffer : new globalThis.Blob([payload]);
+            ws.dispatchEvent(new globalThis.MessageEvent("message", { __proto__: null, data, origin: st.origin }));
+          }
+        }
+      }
+    };
+
+    const _wsHandleHandshake = (ws, st, chunk) => {
+      if (st.finalized) return;
+      const u8 = chunk instanceof _wsUint8
+        ? new _wsUint8(_wsTaBuf(chunk), _wsTaByteOff(chunk), _wsTaByteLen(chunk))
+        : new _wsUint8(chunk);
+      const uLen = _wsTaByteLen(u8);
+      const prevLen = _wsTaByteLen(st.hsBuf);
+      const merged = new _wsUint8(prevLen + uLen);
+      if (prevLen > 0) _wsU8Set(merged, st.hsBuf, 0);
+      if (uLen > 0) _wsU8Set(merged, u8, prevLen);
+      st.hsBuf = merged;
+
+      // Search for CRLF CRLF terminator
+      let marker = -1;
+      const total = _wsTaByteLen(merged);
+      const scanLimit = total < _WS_MAX_HANDSHAKE + 4 ? total : _WS_MAX_HANDSHAKE + 4;
+      for (let i = 0; i + 3 < scanLimit; i++) {
+        if (merged[i] === 13 && merged[i + 1] === 10 && merged[i + 2] === 13 && merged[i + 3] === 10) {
+          marker = i;
+          break;
+        }
+      }
+      if (marker === -1) {
+        if (total > _WS_MAX_HANDSHAKE) {
+          _wsFinalize(ws, st, false, 1006, "", true);
+        }
+        return;
+      }
+      if (marker > _WS_MAX_HANDSHAKE) {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+      let headStr = "";
+      for (let i = 0; i < marker; i++) headStr += String.fromCharCode(merged[i]);
+      const leftover = new _wsUint8(_wsTaBuf(merged), _wsTaByteOff(merged) + marker + 4, total - (marker + 4));
+      st.hsBuf = new _wsUint8(0);
+
+      // Parse status line + headers strictly (no bare CR or LF)
+      const lines = [];
+      let lineStart = 0;
+      for (let i = 0; i < headStr.length; i++) {
+        const ch = _wsStrCharCodeAt(headStr, i);
+        if (ch === 13) {
+          if (i + 1 >= headStr.length || _wsStrCharCodeAt(headStr, i + 1) !== 10) {
+            _wsFinalize(ws, st, false, 1006, "", true);
+            return;
+          }
+          lines.push(_wsStrSlice(headStr, lineStart, i));
+          i += 1;
+          lineStart = i + 1;
+        } else if (ch === 10) {
+          _wsFinalize(ws, st, false, 1006, "", true);
+          return;
+        }
+      }
+      lines.push(_wsStrSlice(headStr, lineStart));
+      if (lines.length === 0) {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+      const statusLine = lines[0];
+      const validStatus = (statusLine === "HTTP/1.1 101" || (statusLine.length >= 13 && _wsStrSlice(statusLine, 0, 13) === "HTTP/1.1 101 "));
+      if (!validStatus) {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+      const hdrs = { __proto__: null };
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i];
+        let colon = -1;
+        for (let j = 0; j < line.length; j++) {
+          if (_wsStrCharCodeAt(line, j) === 58) { colon = j; break; }
+        }
+        if (colon <= 0) {
+          _wsFinalize(ws, st, false, 1006, "", true);
+          return;
+        }
+        const rawName = _wsStrSlice(line, 0, colon);
+        if (!_wsIsToken(rawName)) {
+          _wsFinalize(ws, st, false, 1006, "", true);
+          return;
+        }
+        const name = _wsStrToLower(rawName);
+        const val = _wsStrTrim(_wsStrSlice(line, colon + 1));
+        hdrs[name] = hdrs[name] !== undefined ? hdrs[name] + ", " + val : val;
+      }
+      const hasToken = (headerVal, target) => {
+        if (!headerVal) return false;
+        let start = 0;
+        for (let i = 0; i <= headerVal.length; i++) {
+          if (i === headerVal.length || _wsStrCharCodeAt(headerVal, i) === 44) {
+            const tok = _wsStrToLower(_wsStrTrim(_wsStrSlice(headerVal, start, i)));
+            if (tok === target) return true;
+            start = i + 1;
+          }
+        }
+        return false;
+      };
+      if (!hasToken(hdrs["upgrade"], "websocket") || !hasToken(hdrs["connection"], "upgrade")) {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+      if (hdrs["sec-websocket-accept"] !== st.expectedAccept) {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+      if (hdrs["sec-websocket-extensions"] !== undefined && hdrs["sec-websocket-extensions"] !== "") {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+      const srvProto = hdrs["sec-websocket-protocol"];
+      if (st.requestedProtocols.length > 0) {
+        if (!srvProto) {
+          _wsFinalize(ws, st, false, 1006, "", true);
+          return;
+        }
+        let matched = false;
+        for (let i = 0; i < st.requestedProtocols.length; i++) {
+          if (st.requestedProtocols[i] === srvProto) { matched = true; break; }
+        }
+        if (!matched) {
+          _wsFinalize(ws, st, false, 1006, "", true);
+          return;
+        }
+        st.protocol = srvProto;
+      } else if (srvProto !== undefined && srvProto !== "") {
+        _wsFinalize(ws, st, false, 1006, "", true);
+        return;
+      }
+
+      st.handshakeDone = true;
+      st.readyState = 1;
+      ws.dispatchEvent(new globalThis.Event("open"));
+      if (_wsTaByteLen(leftover) > 0 && !st.finalized) {
+        _wsRxPush(st, leftover);
+        _wsProcessFrames(ws, st);
+      }
+    };
+
+    const _wsGetState = (self) => {
+      const st = _wsState.get(self);
+      if (!st) throw new TypeError("Illegal invocation: object is not a WebSocket");
+      return st;
+    };
+
+    const _wsSetHandler = (ws, st, type, fn) => {
+      const val = typeof fn === "function" ? fn : null;
+      if (val === null) {
+        if (st.wrappers[type]) {
+          ws.removeEventListener(type, st.wrappers[type]);
+          st.wrappers[type] = null;
+        }
+        st.handlers[type] = null;
+      } else {
+        st.handlers[type] = val;
+        if (!st.wrappers[type]) {
+          const wrapper = (ev) => {
+            const h = st.handlers[type];
+            if (typeof h === "function") h.call(ws, ev);
+          };
+          st.wrappers[type] = wrapper;
+          ws.addEventListener(type, wrapper);
+        }
+      }
+    };
+
     class WebSocket extends globalThis.EventTarget {
-      constructor(url, protocols = []) {
+      constructor(url, protocols) {
+        if (new.target === undefined) throw new TypeError("WebSocket constructor requires 'new'");
         if (arguments.length < 1) throw new TypeError("WebSocket constructor requires at least 1 argument");
+        if (typeof url === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
         super();
+        const rawUrl = _wsString(url);
+        if (rawUrl.length === 0) {
+          throw new globalThis.DOMException("Invalid WebSocket URL", "SyntaxError");
+        }
+        for (let i = 0; i < rawUrl.length; i++) {
+          const ch = _wsStrCharCodeAt(rawUrl, i);
+          if (ch === 35 || ch === 10 || ch === 13) {
+            throw new globalThis.DOMException("Invalid WebSocket URL", "SyntaxError");
+          }
+        }
         let parsed;
         try {
-          parsed = new globalThis.URL(String(url));
+          parsed = new globalThis.URL(rawUrl);
         } catch {
           throw new globalThis.DOMException("Invalid WebSocket URL", "SyntaxError");
         }
@@ -8953,60 +9833,262 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
           throw new globalThis.DOMException("WebSocket URL must use ws: or wss: scheme", "SyntaxError");
         }
-        if (parsed.hash !== "") {
-          throw new globalThis.DOMException("WebSocket URL must not contain a fragment", "SyntaxError");
+        if (!parsed.hostname || parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+          throw new globalThis.DOMException("Invalid WebSocket URL", "SyntaxError");
         }
-        const protoList = Array.isArray(protocols) ? protocols.map(String) : (protocols !== undefined ? [String(protocols)] : []);
-        const seen = new Set();
-        for (const p of protoList) {
-          if (p.length === 0 || seen.has(p)) {
+        const protoList = [];
+        if (protocols !== undefined) {
+          if (typeof protocols === "string") {
+            protoList.push(protocols);
+          } else if (protocols !== null && typeof protocols === "object" && typeof protocols[Symbol.iterator] === "function") {
+            for (const p of protocols) {
+              if (typeof p === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+              protoList.push(_wsString(p));
+            }
+          } else {
+            throw new TypeError("WebSocket protocols must be a string or iterable");
+          }
+        }
+        if (protoList.length > 32) {
+          throw new globalThis.DOMException("Too many WebSocket subprotocols", "SyntaxError");
+        }
+        const seen = { __proto__: null };
+        for (let i = 0; i < protoList.length; i++) {
+          const p = protoList[i];
+          if (!_wsIsToken(p) || seen[p]) {
             throw new globalThis.DOMException("Invalid or duplicate WebSocket subprotocol", "SyntaxError");
           }
-          seen.add(p);
+          seen[p] = 1;
         }
-        this._url = parsed.href;
-        this._readyState = WebSocket.CONNECTING;
-        this._protocol = "";
-        this._extensions = "";
-        this._bufferedAmount = 0;
-        this._binaryType = "blob";
-        this.onopen = null;
-        this.onmessage = null;
-        this.onerror = null;
-        this.onclose = null;
+
+        const keyBytes = new _wsUint8(16);
+        _wsCrypto.getRandomValues(keyBytes);
+        const keyB64 = _wsBytesToBase64(keyBytes);
+        const expectedAccept = _wsComputeAccept(keyB64);
+        const isTls = parsed.protocol === "wss:";
+        const port = parsed.port ? Number(parsed.port) : (isTls ? 443 : 80);
+        const origin = parsed.protocol + "//" + parsed.host;
+
+        const st = {
+          url: parsed.href,
+          origin,
+          readyState: 0,
+          protocol: "",
+          extensions: "",
+          bufferedAmount: 0,
+          binaryType: "blob",
+          requestedProtocols: protoList,
+          expectedAccept,
+          isTls,
+          socket: null,
+          transport: null,
+          handshakeDone: false,
+          hsBuf: new _wsUint8(0),
+          rxChunks: [],
+          rxHeadOff: 0,
+          rxTotal: 0,
+          fragOpcode: 0,
+          fragChunks: [],
+          fragTotal: 0,
+          sendQueue: [],
+          sending: false,
+          clientCloseQueued: false,
+          clientCloseSent: false,
+          peerClose: null,
+          peerCloseCode: 1005,
+          peerCloseReason: "",
+          echoWritten: false,
+          peerEnded: false,
+          closeTimer: null,
+          protocolFailed: false,
+          finalized: false,
+          handlers: { __proto__: null, open: null, message: null, error: null, close: null },
+          wrappers: { __proto__: null, open: null, message: null, error: null, close: null },
+        };
+        _wsState.set(this, st);
+
+        const ws = this;
+        const startConnect = (transport) => {
+          if (st.finalized || st.readyState !== 0) return;
+          st.transport = transport;
+          const sock = transport.createConnection({ host: parsed.hostname, port });
+          st.socket = sock;
+          const on = (ev, fn) => {
+            if (typeof transport.sockOn === "function") transport.sockOn.call(sock, ev, fn);
+            else sock.on(ev, fn);
+          };
+          on("connect", () => {
+            if (st.finalized || st.readyState !== 0) return;
+            if (isTls) {
+              // Fail closed against plain TCP servers (minimal TLS ClientHello)
+              try {
+                sock.write(transport.BufferFrom(new _wsUint8([0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00])));
+              } catch {
+                _wsFinalize(ws, st, false, 1006, "", true);
+              }
+              return;
+            }
+            const reqPath = (parsed.pathname || "/") + (parsed.search || "");
+            let req = "GET " + reqPath + " HTTP/1.1\\r\\n"
+              + "Host: " + parsed.host + "\\r\\n"
+              + "Upgrade: websocket\\r\\n"
+              + "Connection: Upgrade\\r\\n"
+              + "Sec-WebSocket-Key: " + keyB64 + "\\r\\n"
+              + "Sec-WebSocket-Version: 13\\r\\n";
+            if (protoList.length > 0) {
+              req += "Sec-WebSocket-Protocol: " + protoList.join(", ") + "\\r\\n";
+            }
+            req += "\\r\\n";
+            try {
+              sock.write(transport.BufferFrom(req, "latin1"));
+            } catch {
+              _wsFinalize(ws, st, false, 1006, "", true);
+            }
+          });
+          on("data", (chunk) => {
+            if (st.finalized) return;
+            if (isTls) {
+              _wsFinalize(ws, st, false, 1006, "", true);
+              return;
+            }
+            if (!st.handshakeDone) {
+              _wsHandleHandshake(ws, st, chunk);
+            } else {
+              _wsRxPush(st, chunk);
+              _wsProcessFrames(ws, st);
+            }
+          });
+          on("end", () => {
+            st.peerEnded = true;
+            if (st.finalized) return;
+            if (st.echoWritten && st.peerClose !== null) {
+              globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), 0);
+            } else if (st.clientCloseSent && st.peerClose !== null) {
+              _wsFinalize(ws, st, true, st.peerClose.code, st.peerClose.reason, false);
+            } else {
+              _wsFinalize(ws, st, false, 1006, "", true);
+            }
+          });
+          on("error", () => {
+            if (!st.finalized) _wsFinalize(ws, st, false, 1006, "", true);
+          });
+          on("close", () => {
+            st.peerEnded = true;
+            if (st.finalized) return;
+            if (st.echoWritten && st.peerClose !== null) {
+              globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), 0);
+            } else if (st.clientCloseSent && st.peerClose !== null) {
+              _wsFinalize(ws, st, true, st.peerClose.code, st.peerClose.reason, false);
+            } else {
+              _wsFinalize(ws, st, false, 1006, "", true);
+            }
+          });
+        };
+        if (_wsTransport !== null) {
+          startConnect(_wsTransport);
+        } else {
+          _loadWsTransport().then(startConnect, () => {
+            if (!st.finalized) _wsFinalize(ws, st, false, 1006, "", true);
+          });
+        }
       }
-      get url() { return this._url; }
-      get readyState() { return this._readyState; }
-      get protocol() { return this._protocol; }
-      get extensions() { return this._extensions; }
-      get bufferedAmount() { return this._bufferedAmount; }
-      get binaryType() { return this._binaryType; }
+      get url() { return _wsGetState(this).url; }
+      get readyState() { return _wsGetState(this).readyState; }
+      get protocol() { return _wsGetState(this).protocol; }
+      get extensions() { return _wsGetState(this).extensions; }
+      get bufferedAmount() { return _wsGetState(this).bufferedAmount; }
+      get binaryType() { return _wsGetState(this).binaryType; }
       set binaryType(v) {
-        if (v === "blob" || v === "arraybuffer") this._binaryType = v;
+        const st = _wsGetState(this);
+        if (v === "blob" || v === "arraybuffer") st.binaryType = v;
       }
-      send(_data) {
-        if (this._readyState === WebSocket.CONNECTING) {
+      get onopen() { return _wsGetState(this).handlers.open; }
+      set onopen(fn) { const st = _wsGetState(this); _wsSetHandler(this, st, "open", fn); }
+      get onmessage() { return _wsGetState(this).handlers.message; }
+      set onmessage(fn) { const st = _wsGetState(this); _wsSetHandler(this, st, "message", fn); }
+      get onerror() { return _wsGetState(this).handlers.error; }
+      set onerror(fn) { const st = _wsGetState(this); _wsSetHandler(this, st, "error", fn); }
+      get onclose() { return _wsGetState(this).handlers.close; }
+      set onclose(fn) { const st = _wsGetState(this); _wsSetHandler(this, st, "close", fn); }
+
+      send(data) {
+        const st = _wsGetState(this);
+        if (arguments.length < 1) throw new TypeError("WebSocket.send requires 1 argument");
+        if (st.readyState === 0) {
           throw new globalThis.DOMException("WebSocket is still in CONNECTING state", "InvalidStateError");
         }
+        let item;
+        if (typeof data === "string") {
+          const bytes = _wsEnc.encode(data);
+          item = { isClose: false, blob: null, opcode: 0x1, bytes, byteLen: _wsTaByteLen(bytes) };
+        } else if (typeof globalThis.Blob === "function" && data instanceof globalThis.Blob) {
+          item = { isClose: false, blob: data, opcode: 0x2, bytes: null, byteLen: Number(data.size || 0) };
+        } else if (data instanceof _wsArrayBuf) {
+          if (_wsAbDetached && _wsAbDetached(data)) throw new TypeError("Cannot send a detached ArrayBuffer");
+          const len = _wsAbByteLen(data);
+          const copy = new _wsUint8(len);
+          if (len > 0) _wsU8Set(copy, new _wsUint8(data, 0, len));
+          item = { isClose: false, blob: null, opcode: 0x2, bytes: copy, byteLen: len };
+        } else if (_wsIsView(data)) {
+          const buf = _wsTaBuf(data);
+          if (_wsAbDetached && _wsAbDetached(buf)) throw new TypeError("Cannot send a detached ArrayBufferView");
+          const len = _wsTaByteLen(data);
+          const copy = new _wsUint8(len);
+          if (len > 0) _wsU8Set(copy, new _wsUint8(buf, _wsTaByteOff(data), len));
+          item = { isClose: false, blob: null, opcode: 0x2, bytes: copy, byteLen: len };
+        } else {
+          throw new TypeError("Unsupported WebSocket send payload");
+        }
+        if (st.readyState === 2 || st.readyState === 3) {
+          st.bufferedAmount += item.byteLen;
+          return;
+        }
+        if (st.sendQueue.length + (st.sending ? 1 : 0) >= _WS_MAX_SEND_QUEUE) {
+          throw new RangeError("WebSocket send queue limit exceeded");
+        }
+        st.bufferedAmount += item.byteLen;
+        st.sendQueue.push(item);
+        _wsPumpSend(this, st);
       }
+
       close(code, reason) {
+        const st = _wsGetState(this);
+        let closeCode;
         if (code !== undefined) {
-          const c = Number(code);
+          if (typeof code === "symbol" || typeof code === "bigint") {
+            throw new TypeError("Invalid WebSocket close code");
+          }
+          const c = +code;
           if (!Number.isInteger(c) || (c !== 1000 && (c < 3000 || c > 4999))) {
             throw new globalThis.DOMException("Invalid WebSocket close code", "InvalidAccessError");
           }
+          closeCode = c;
         }
+        let closeReason = "";
         if (reason !== undefined) {
-          const r = String(reason);
-          if (new globalThis.TextEncoder().encode(r).byteLength > 123) {
+          if (typeof reason === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+          closeReason = _wsString(reason);
+          if (_wsTaByteLen(_wsEnc.encode(closeReason)) > 123) {
             throw new globalThis.DOMException("WebSocket close reason exceeds 123 bytes", "SyntaxError");
           }
         }
-        if (this._readyState === WebSocket.CLOSING || this._readyState === WebSocket.CLOSED) return;
-        this._readyState = WebSocket.CLOSED;
-        const ev = new globalThis.CloseEvent("close", { wasClean: true, code: code !== undefined ? Number(code) : 1005, reason: reason !== undefined ? String(reason) : "" });
-        this.dispatchEvent(ev);
-        if (typeof this.onclose === "function") this.onclose(ev);
+        if (st.readyState === 2 || st.readyState === 3) return;
+        if (st.readyState === 0) {
+          st.readyState = 2;
+          const sock = st.socket;
+          st.socket = null;
+          if (sock && !sock.destroyed) {
+            try { sock.destroy(); } catch {}
+          }
+          globalThis.queueMicrotask(() => {
+            _wsFinalize(this, st, false, 1006, "", true);
+          });
+          return;
+        }
+        st.readyState = 2;
+        st.clientCloseQueued = true;
+        st.sendQueue.push({ isClose: true, code: closeCode, reason: closeReason, isPeerEcho: false });
+        _wsPumpSend(this, st);
       }
     }
     WebSocket.CONNECTING = 0;
@@ -9017,7 +10099,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     WebSocket.prototype.OPEN = 1;
     WebSocket.prototype.CLOSING = 2;
     WebSocket.prototype.CLOSED = 3;
-    Object.defineProperty(globalThis, "WebSocket", { value: WebSocket, writable: true, enumerable: false, configurable: true });
+    _wsDefProp(globalThis, "WebSocket", { __proto__: null, value: WebSocket, writable: true, enumerable: false, configurable: true });
   }
 })();
 """

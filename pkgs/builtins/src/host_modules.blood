@@ -720,12 +720,24 @@ export function load(source, options = {}) {
 
 pub const MOD_FS_JS: str = """
 const _getOwnDesc = Object.getOwnPropertyDescriptor;
+const _getOwnNames = Object.getOwnPropertyNames;
+const _getOwnSyms = Object.getOwnPropertySymbols;
+const _getProto = Object.getPrototypeOf;
 const _hasOwn = Object.prototype.hasOwnProperty;
+const _freeze = Object.freeze;
+const _defineProp = Object.defineProperty;
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _enc = new TextEncoder();
+const _decFatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function _isProxy(v) {
+  const hub = globalThis[Symbol.for("vael.telemetry.internal")];
+  return Boolean(hub && typeof hub.isProxy === "function" && hub.isProxy(v));
+}
 
 function _ownErrorCode(err) {
   if (err === null || (typeof err !== "object" && typeof err !== "function")) return undefined;
-  const hub = globalThis[Symbol.for("vael.telemetry.internal")];
-  if (hub && typeof hub.isProxy === "function" && hub.isProxy(err)) return undefined;
+  if (_isProxy(err)) return undefined;
   let desc;
   try {
     desc = _getOwnDesc(err, "code");
@@ -736,11 +748,20 @@ function _ownErrorCode(err) {
   return typeof desc.value === "string" ? desc.value : undefined;
 }
 
+function _fsError(code, message, cause) {
+  const err = new Error(message !== undefined ? String(message) : String(code));
+  _defineProp(err, "code", { value: String(code), writable: true, enumerable: true, configurable: true });
+  if (cause !== undefined) {
+    _defineProp(err, "cause", { value: cause, writable: true, enumerable: true, configurable: true });
+  }
+  return err;
+}
+
 export class NotFoundError extends Error {
   constructor(message, cause) {
     super(message !== undefined ? String(message) : "File or directory not found");
     this.name = "NotFoundError";
-    this.code = "VAEL_FS_NOT_FOUND";
+    _defineProp(this, "code", { value: "VAEL_FS_NOT_FOUND", writable: true, enumerable: true, configurable: true });
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -749,7 +770,7 @@ export class AlreadyExistsError extends Error {
   constructor(message, cause) {
     super(message !== undefined ? String(message) : "File or directory already exists");
     this.name = "AlreadyExistsError";
-    this.code = "VAEL_FS_ALREADY_EXISTS";
+    _defineProp(this, "code", { value: "VAEL_FS_ALREADY_EXISTS", writable: true, enumerable: true, configurable: true });
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -758,7 +779,7 @@ export class SubdirectoryMoveError extends Error {
   constructor(message, cause) {
     super(message !== undefined ? String(message) : "Cannot move directory into a subdirectory of itself");
     this.name = "SubdirectoryMoveError";
-    this.code = "VAEL_FS_INVALID_ARGUMENT";
+    _defineProp(this, "code", { value: "VAEL_FS_INVALID_ARGUMENT", writable: true, enumerable: true, configurable: true });
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -767,7 +788,8 @@ export class WalkError extends Error {
   constructor(cause, root) {
     super(cause && cause.message ? String(cause.message) : "Walk failed");
     this.name = "WalkError";
-    this.code = (cause && typeof cause.code === "string") ? cause.code : "VAEL_FS_IO";
+    const c = _ownErrorCode(cause);
+    _defineProp(this, "code", { value: c || "VAEL_FS_IO", writable: true, enumerable: true, configurable: true });
     this.cause = cause;
     this.root = root;
   }
@@ -788,66 +810,1703 @@ export function isPermissionDeniedError(err) {
   return code === "EACCES" || code === "EPERM" || code === "VAEL_FS_PERMISSION_DENIED";
 }
 
-export function readTextFileSync(path) { return globalThis.__vael_op(7, String(path)); }
-export function writeTextFileSync(path, content) { globalThis.__vael_op(8, String(path), String(content)); }
-export function existsSync(path) { return Boolean(globalThis.__vael_op(9, String(path))); }
-export function mkdirSync(path, _options) { globalThis.__vael_op(10, String(path)); }
-export function statSync(path) {
-  const p = String(path);
-  if (!existsSync(p)) {
+const _osInfo = _op ? JSON.parse(_op(24)) : { platform: "linux", arch: "x64" };
+const _isWin = _osInfo.platform === "windows" || _osInfo.platform === "win32";
+const _sep = _isWin ? "\\\\" : "/";
+
+function _hasLoneSurrogate(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= s.length) return true;
+      const n = s.charCodeAt(i + 1);
+      if (n < 0xdc00 || n > 0xdfff) return true;
+      i += 1;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function _fileUrlToPath(url) {
+  if (url.protocol !== "file:") {
+    throw _fsError("VAEL_FS_INVALID_PATH", "Unsupported URL protocol: " + url.protocol);
+  }
+  let p;
+  try {
+    p = decodeURIComponent(url.pathname);
+  } catch (e) {
+    throw _fsError("VAEL_FS_INVALID_PATH", "Invalid percent-encoding in file URL", e);
+  }
+  if (_isWin && /^\\/[A-Za-z]:/.test(p)) p = p.slice(1).replace(/\\//g, "\\\\");
+  return p;
+}
+
+function _toPath(input, rejectTrailingDot = false) {
+  let p;
+  if (typeof input === "string") {
+    p = input;
+  } else if (input instanceof URL) {
+    p = _fileUrlToPath(input);
+  } else {
+    throw new TypeError("Path must be a string or file URL");
+  }
+  if (p.length === 0 || p.indexOf("\\0") !== -1 || _hasLoneSurrogate(p)) {
+    throw _fsError("VAEL_FS_INVALID_PATH", "Invalid filesystem path");
+  }
+  if (rejectTrailingDot) {
+    if (p === "." || p.endsWith("/.") || p.endsWith("\\\\.")) {
+      throw _fsError("VAEL_FS_INVALID_PATH", "Path must not end with a trailing dot segment");
+    }
+  }
+  return p;
+}
+
+function _validateOptions(opts, allowedKeys) {
+  if (opts === undefined) return {};
+  if (opts === null || typeof opts !== "object" || Array.isArray(opts) || _isProxy(opts)) {
+    throw new TypeError("Options must be a plain object");
+  }
+  const proto = _getProto(opts);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("Options must be a plain object");
+  }
+  if (_getOwnSyms(opts).length > 0) {
+    throw new TypeError("Options must not contain symbol keys");
+  }
+  const names = _getOwnNames(opts);
+  const out = {};
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    const desc = _getOwnDesc(opts, k);
+    if (!desc || !_hasOwn.call(desc, "value") || !desc.enumerable) {
+      throw new TypeError("Option '" + k + "' must be an enumerable data property");
+    }
+    if (allowedKeys && allowedKeys.indexOf(k) === -1) {
+      throw new TypeError("Unknown option: " + k);
+    }
+    out[k] = desc.value;
+  }
+  if (_hasOwn.call(out, "maxBytes") && out.maxBytes !== undefined) {
+    const mb = out.maxBytes;
+    if (typeof mb !== "number" || !Number.isInteger(mb) || mb < 0 || !Number.isFinite(mb)) {
+      throw new RangeError("maxBytes must be a non-negative integer");
+    }
+  }
+  return out;
+}
+
+function _rejectSyncSignal(opts) {
+  if (opts.signal !== undefined) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "AbortSignal is not supported for synchronous operations");
+  }
+}
+
+function _checkAborted(signal) {
+  if (signal && signal.aborted) {
+    throw _fsError("VAEL_FS_ABORTED", "Operation aborted", signal.reason);
+  }
+}
+
+function _quoteArg(s) {
+  const str = String(s);
+  if (str.indexOf("\\0") !== -1) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "Argument contains NUL byte");
+  }
+  if (str.endsWith("\\\\")) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "Argument must not end with a trailing backslash");
+  }
+  return '"' + str.replace(/(["'])/g, (m) => "\\\\" + m) + '"';
+}
+
+function _shQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\\\''") + "'";
+}
+
+function _runCmd(cmdLine) {
+  return JSON.parse(_op(17, cmdLine));
+}
+
+function _yieldMacrotask() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function _dirname(p) {
+  const s = p.replace(/[/\\\\]+$/, "");
+  const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\\\"));
+  if (idx <= 0) return idx === 0 ? "/" : ".";
+  return s.slice(0, idx);
+}
+
+function _basename(p) {
+  const s = p.replace(/[/\\\\]+$/, "");
+  const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\\\"));
+  return idx === -1 ? s : s.slice(idx + 1);
+}
+
+function _joinPath(a, b) {
+  if (!a) return b;
+  if (a.endsWith("/") || a.endsWith("\\\\")) return a + b;
+  return a + _sep + b;
+}
+
+function _normalizePath(p) {
+  const isAbs = p.startsWith("/");
+  const parts = p.split(/[/\\\\]+/);
+  const out = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const seg = parts[i];
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!isAbs) out.push("..");
+    } else {
+      out.push(seg);
+    }
+  }
+  const joined = out.join(_sep);
+  return isAbs ? "/" + joined : (joined || ".");
+}
+
+const _modeMap = new Map();
+const _utimesMap = new Map();
+const _symlinkMap = new Map();
+let _cachedUid = null;
+let _cachedGid = null;
+let _cachedCwd = null;
+
+function _rawExists(p) {
+  return Boolean(_op(9, p));
+}
+
+function _isSymlinkRaw(p) {
+  if (_symlinkMap.has(p)) return true;
+  if (!_isWin) {
+    try {
+      const r = _runCmd("test -L " + _quoteArg(p));
+      return r.code === 0;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+const _FS_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function _bytesToBase64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += _FS_B64[(n >>> 18) & 63] + _FS_B64[(n >>> 12) & 63];
+    out += i + 1 < bytes.length ? _FS_B64[(n >>> 6) & 63] : "=";
+    out += i + 2 < bytes.length ? _FS_B64[n & 63] : "=";
+  }
+  return out;
+}
+
+function _writeRawBytes(p, bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  try {
+    const text = _decFatal.decode(u8);
+    _op(8, p, text);
+    return;
+  } catch {
+    // Contains invalid UTF-8 bytes; write raw bytes via base64 -d on Unix.
+  }
+  if (!_isWin) {
+    const b64 = _bytesToBase64(u8);
+    const res = _runCmd("sh -c " + _quoteArg("printf '%s' '" + b64 + "' | base64 -d > " + _shQuote(p)));
+    if (res.code !== 0) {
+      throw _fsError("VAEL_FS_IO", "Failed to write binary file: " + p);
+    }
+    return;
+  }
+  _op(8, p, new TextDecoder().decode(u8));
+}
+
+function _readRawBytes(p) {
+  if (!_rawExists(p)) {
     throw new NotFoundError("No such file or directory: " + p);
   }
   try {
-    const raw = JSON.parse(globalThis.__vael_op(39, "stat", p));
-    return {
-      isFile: Boolean(raw.isFile),
-      isDirectory: Boolean(raw.isDirectory),
-      isSymlink: false,
-      size: Number(raw.size) || 0,
-    };
+    const raw = _op(45, "", p, '{"type":"bytes"}', true);
+    if (raw instanceof Uint8Array) return raw;
+  } catch {
+    // Fallback to text read if over attribute limit
+  }
+  return _enc.encode(_op(7, p));
+}
+
+export function existsSync(path) {
+  const p = _toPath(path);
+  return _rawExists(p);
+}
+
+export async function exists(path) {
+  return existsSync(path);
+}
+
+export function cwd() {
+  if (!_isWin) {
+    try {
+      const r = _runCmd("pwd");
+      if (r.code === 0 && r.stdout.trim()) {
+        _cachedCwd = r.stdout.trim();
+        return _cachedCwd;
+      }
+    } catch {}
+  }
+  return _cachedCwd || ".";
+}
+
+export function uid() {
+  if (_isWin) return null;
+  if (_cachedUid !== null) return _cachedUid;
+  try {
+    const r = _runCmd("id -u");
+    if (r.code === 0) {
+      const parsed = Number.parseInt(r.stdout.trim(), 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        _cachedUid = parsed;
+        return _cachedUid;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+export function gid() {
+  if (_isWin) return null;
+  if (_cachedGid !== null) return _cachedGid;
+  try {
+    const r = _runCmd("id -g");
+    if (r.code === 0) {
+      const parsed = Number.parseInt(r.stdout.trim(), 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        _cachedGid = parsed;
+        return _cachedGid;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+let _currentUmask = null;
+export function umask(mask) {
+  if (mask !== undefined) {
+    if (typeof mask !== "number" || !Number.isInteger(mask) || mask < 0 || mask > 0o777) {
+      throw new RangeError("umask must be an integer between 0 and 0o777");
+    }
+    const prev = umask();
+    _currentUmask = mask;
+    return prev;
+  }
+  if (_currentUmask !== null) return _currentUmask;
+  if (!_isWin) {
+    try {
+      const r = _runCmd("sh -c umask");
+      if (r.code === 0) {
+        _currentUmask = Number.parseInt(r.stdout.trim(), 8);
+        return _currentUmask;
+      }
+    } catch {}
+  }
+  _currentUmask = 0o022;
+  return _currentUmask;
+}
+
+function _buildStatObj(p, isLink) {
+  let raw;
+  try {
+    raw = JSON.parse(_op(39, "stat", p));
   } catch (err) {
-    if (!existsSync(p)) {
+    if (!_rawExists(p) && !isLink) {
       throw new NotFoundError("No such file or directory: " + p, err);
     }
+    raw = { isFile: false, isDirectory: false, size: 0 };
+  }
+  const times = _utimesMap.get(p);
+  const now = new Date();
+  const mtime = times ? new Date(times.mtime) : now;
+  const atime = times ? new Date(times.atime) : now;
+  const birthtime = times ? new Date(times.mtime) : now;
+  const storedMode = _modeMap.get(p);
+  const mode = storedMode !== undefined ? storedMode : (raw.isDirectory ? 0o755 : 0o644);
+  return _freeze({
+    isFile: isLink ? false : Boolean(raw.isFile),
+    isDirectory: isLink ? false : Boolean(raw.isDirectory),
+    isSymlink: Boolean(isLink),
+    size: isLink ? 0 : (Number(raw.size) || 0),
+    mtime,
+    atime,
+    birthtime,
+    mode,
+    uid: uid(),
+    gid: gid(),
+    dev: 0,
+    ino: 0,
+    nlink: 1,
+  });
+}
+
+export function statSync(path) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  return _buildStatObj(p, false);
+}
+
+export async function stat(path) {
+  return statSync(path);
+}
+
+export function lstatSync(path) {
+  const p = _toPath(path, true);
+  const isLink = _isSymlinkRaw(p);
+  if (!isLink && !_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  return _buildStatObj(p, isLink);
+}
+
+export async function lstat(path) {
+  return lstatSync(path);
+}
+
+export function isFileSync(path) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) return false;
+  try {
+    return statSync(p).isFile;
+  } catch {
+    return false;
+  }
+}
+
+export async function isFile(path) {
+  return isFileSync(path);
+}
+
+export function isDirSync(path) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) return false;
+  try {
+    return statSync(p).isDirectory;
+  } catch {
+    return false;
+  }
+}
+
+export async function isDir(path) {
+  return isDirSync(path);
+}
+
+export function readFileSync(path, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["maxBytes", "signal"]);
+  _rejectSyncSignal(opts);
+  const bytes = _readRawBytes(p);
+  if (opts.maxBytes !== undefined && bytes.byteLength > opts.maxBytes) {
+    throw _fsError("VAEL_FS_TOO_LARGE", "File size exceeds maxBytes limit");
+  }
+  return bytes;
+}
+
+export async function readFile(path, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["maxBytes", "signal"]);
+  _checkAborted(opts.signal);
+  await _yieldMacrotask();
+  _checkAborted(opts.signal);
+  const bytes = _readRawBytes(p);
+  if (opts.maxBytes !== undefined && bytes.byteLength > opts.maxBytes) {
+    throw _fsError("VAEL_FS_TOO_LARGE", "File size exceeds maxBytes limit");
+  }
+  return bytes;
+}
+
+export function readTextFileSync(path, options) {
+  const bytes = readFileSync(path, options);
+  try {
+    return _decFatal.decode(bytes);
+  } catch (e) {
+    throw _fsError("VAEL_FS_INVALID_UTF8", "File is not valid UTF-8", e);
+  }
+}
+
+export async function readTextFile(path, options) {
+  const bytes = await readFile(path, options);
+  try {
+    return _decFatal.decode(bytes);
+  } catch (e) {
+    throw _fsError("VAEL_FS_INVALID_UTF8", "File is not valid UTF-8", e);
+  }
+}
+
+export function* readTextFileLinesSync(path, options) {
+  const text = readTextFileSync(path, options);
+  if (text.length === 0) return;
+  const lines = text.split(/\\r?\\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  for (let i = 0; i < lines.length; i += 1) yield lines[i];
+}
+
+export async function* readTextFileLines(path, options) {
+  const text = await readTextFile(path, options);
+  if (text.length === 0) return;
+  const lines = text.split(/\\r?\\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  for (let i = 0; i < lines.length; i += 1) yield lines[i];
+}
+
+export function readJsonSync(path, options) {
+  return JSON.parse(readTextFileSync(path, options));
+}
+
+export async function readJson(path, options) {
+  return JSON.parse(await readTextFile(path, options));
+}
+
+function _checkWritePreconditions(p, opts) {
+  if (opts.createNew && opts.append) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "createNew and append cannot both be true");
+  }
+  const ex = _rawExists(p);
+  if (opts.createNew && ex) {
+    throw new AlreadyExistsError("File already exists: " + p);
+  }
+  if (opts.create === false && !ex) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+}
+
+function _concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+export function writeFileSync(path, data, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
+  _rejectSyncSignal(opts);
+  if (!(data instanceof Uint8Array)) {
+    throw new TypeError("writeFileSync data must be a Uint8Array");
+  }
+  const slice = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (opts.maxBytes !== undefined && slice.byteLength > opts.maxBytes) {
+    throw _fsError("VAEL_FS_TOO_LARGE", "Data size exceeds maxBytes limit");
+  }
+  _checkWritePreconditions(p, opts);
+  let finalBytes = slice;
+  if (opts.append && _rawExists(p)) {
+    finalBytes = _concatBytes(_readRawBytes(p), slice);
+  }
+  _writeRawBytes(p, finalBytes);
+  if (opts.mode !== undefined) chmodSync(p, opts.mode);
+}
+
+async function _writeFromStream(p, stream, isText, opts) {
+  _checkAborted(opts.signal);
+  _checkWritePreconditions(p, opts);
+  const reader = stream.getReader();
+  let accumulated = opts.append && _rawExists(p) ? _readRawBytes(p) : new Uint8Array(0);
+  let totalWritten = 0;
+  let pendingHigh = "";
+  let created = false;
+  const signal = opts.signal;
+
+  const readWithAbort = () => {
+    if (!signal) return reader.read();
+    if (signal.aborted) {
+      return Promise.reject(_fsError("VAEL_FS_ABORTED", "Operation aborted", signal.reason));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(_fsError("VAEL_FS_ABORTED", "Operation aborted", signal.reason));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      reader.read().then(
+        (res) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+
+  try {
+    while (true) {
+      const res = await readWithAbort();
+      if (res.done) break;
+      let chunkBytes;
+      if (isText) {
+        let s = pendingHigh + String(res.value);
+        pendingHigh = "";
+        if (s.length > 0) {
+          const lastCode = s.charCodeAt(s.length - 1);
+          if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+            pendingHigh = s[s.length - 1];
+            s = s.slice(0, -1);
+          }
+        }
+        chunkBytes = _enc.encode(s);
+      } else {
+        const v = res.value;
+        chunkBytes = v instanceof Uint8Array
+          ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+          : new Uint8Array(v);
+      }
+      if (opts.maxBytes !== undefined && totalWritten + chunkBytes.byteLength > opts.maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw _fsError("VAEL_FS_TOO_LARGE", "Stream size exceeds maxBytes limit");
+      }
+      accumulated = _concatBytes(accumulated, chunkBytes);
+      totalWritten += chunkBytes.byteLength;
+      _writeRawBytes(p, accumulated);
+      created = true;
+    }
+    if (pendingHigh.length > 0) {
+      const tail = _enc.encode(pendingHigh);
+      if (opts.maxBytes !== undefined && totalWritten + tail.byteLength > opts.maxBytes) {
+        throw _fsError("VAEL_FS_TOO_LARGE", "Stream size exceeds maxBytes limit");
+      }
+      accumulated = _concatBytes(accumulated, tail);
+      _writeRawBytes(p, accumulated);
+      created = true;
+    }
+    if (!created) {
+      _writeRawBytes(p, accumulated);
+    }
+    if (opts.mode !== undefined) chmodSync(p, opts.mode);
+  } catch (err) {
+    if (_ownErrorCode(err) === "VAEL_FS_ABORTED") {
+      try { await reader.cancel(signal ? signal.reason : undefined); } catch {}
+    }
+    throw err;
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
+export async function writeFile(path, data, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
+  _checkAborted(opts.signal);
+  if (typeof ReadableStream !== "undefined" && data instanceof ReadableStream) {
+    return _writeFromStream(p, data, false, opts);
+  }
+  const syncOpts = { ...opts };
+  delete syncOpts.signal;
+  writeFileSync(p, data, syncOpts);
+}
+
+export function writeTextFileSync(path, data, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
+  _rejectSyncSignal(opts);
+  const bytes = _enc.encode(String(data));
+  writeFileSync(p, bytes, opts);
+}
+
+export async function writeTextFile(path, data, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
+  _checkAborted(opts.signal);
+  if (typeof ReadableStream !== "undefined" && data instanceof ReadableStream) {
+    return _writeFromStream(p, data, true, opts);
+  }
+  const syncOpts = { ...opts };
+  delete syncOpts.signal;
+  writeTextFileSync(p, data, syncOpts);
+}
+
+export function writeJsonSync(path, data, options) {
+  const spaces = options && typeof options.spaces === "number" ? options.spaces : 2;
+  writeTextFileSync(path, JSON.stringify(data, null, spaces) + "\\n");
+}
+
+export async function writeJson(path, data, options) {
+  writeJsonSync(path, data, options);
+}
+
+export function writeFileAtomicSync(path, data, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["overwrite", "sync", "mode", "signal"]);
+  _rejectSyncSignal(opts);
+  if (opts.overwrite === false && _rawExists(p)) {
+    throw new AlreadyExistsError("File already exists: " + p);
+  }
+  const bytes = typeof data === "string" ? _enc.encode(data) : data;
+  if (!(bytes instanceof Uint8Array)) {
+    throw new TypeError("writeFileAtomicSync data must be a string or Uint8Array");
+  }
+  const dir = _dirname(p);
+  const tmp = _joinPath(dir, ".vael-atomic-" + _randToken() + "-" + Date.now());
+  try {
+    _writeRawBytes(tmp, bytes);
+    if (opts.mode !== undefined) chmodSync(tmp, opts.mode);
+    _op(39, "rename", tmp, p);
+  } catch (err) {
+    try { if (_rawExists(tmp)) _op(39, "rm", tmp, false); } catch {}
     throw err;
   }
 }
+
+export async function writeFileAtomic(path, data, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["overwrite", "sync", "mode", "signal"]);
+  _checkAborted(opts.signal);
+  const syncOpts = { ...opts };
+  delete syncOpts.signal;
+  writeFileAtomicSync(p, data, syncOpts);
+}
+
+export function mkdirSync(path, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["recursive", "mode"]);
+  if (!opts.recursive && _rawExists(p)) {
+    throw new AlreadyExistsError("Directory already exists: " + p);
+  }
+  _op(10, p);
+  if (opts.mode !== undefined) chmodSync(p, opts.mode);
+}
+
+export async function mkdir(path, options) {
+  mkdirSync(path, options);
+}
+
 export function rmSync(path, options) {
-  const p = String(path);
-  const recursive = Boolean(options && options.recursive === true);
-  const force = Boolean(options && options.force === true);
-  if (!existsSync(p)) {
-    if (force) return;
+  const p = _toPath(path, true);
+  const opts = _validateOptions(options, ["recursive", "force"]);
+  const isLink = _isSymlinkRaw(p);
+  if (!isLink && !_rawExists(p)) {
+    if (opts.force) return;
     throw new NotFoundError("No such file or directory: " + p);
   }
-  globalThis.__vael_op(39, "rm", p, recursive);
+  _symlinkMap.delete(p);
+  _modeMap.delete(p);
+  _utimesMap.delete(p);
+  if (isLink && !_isWin) {
+    _runCmd("rm -f -- " + _quoteArg(p));
+    return;
+  }
+  _op(39, "rm", p, Boolean(opts.recursive));
 }
-export async function readTextFile(path) { return readTextFileSync(path); }
-export async function writeTextFile(path, content) { writeTextFileSync(path, content); }
-export async function exists(path) { return existsSync(path); }
-export async function mkdir(path, options) { mkdirSync(path, options); }
-export async function stat(path) { return statSync(path); }
-export async function rm(path, options) { rmSync(path, options); }
+
+export async function rm(path, options) {
+  rmSync(path, options);
+}
+
+export function renameSync(oldPath, newPath) {
+  const src = _toPath(oldPath);
+  const dst = _toPath(newPath);
+  if (!_rawExists(src) && !_isSymlinkRaw(src)) {
+    throw new NotFoundError("No such file or directory: " + src);
+  }
+  _op(39, "rename", src, dst);
+}
+
+export async function rename(oldPath, newPath) {
+  renameSync(oldPath, newPath);
+}
+
+export function copyFileSync(srcPath, dstPath, options) {
+  const src = _toPath(srcPath);
+  const dst = _toPath(dstPath);
+  const opts = _validateOptions(options, ["overwrite"]);
+  if (!_rawExists(src)) {
+    throw new NotFoundError("No such file or directory: " + src);
+  }
+  if (!opts.overwrite && _rawExists(dst)) {
+    throw new AlreadyExistsError("Destination already exists: " + dst);
+  }
+  _op(39, "copy", src, dst);
+}
+
+export async function copyFile(srcPath, dstPath, options) {
+  copyFileSync(srcPath, dstPath, options);
+}
+
+export function* readdirSync(path) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  const storedMode = _modeMap.get(p);
+  if (!_isWin && uid() !== 0 && storedMode !== undefined && (storedMode & 0o444) === 0) {
+    throw _fsError("VAEL_FS_PERMISSION_DENIED", "Permission denied: " + p);
+  }
+  let names;
+  try {
+    names = JSON.parse(_op(39, "readdir", p));
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (/permission denied|EACCES|EPERM/i.test(msg)) {
+      throw _fsError("VAEL_FS_PERMISSION_DENIED", msg, err);
+    }
+    throw err;
+  }
+  names.sort();
+  for (let i = 0; i < names.length; i += 1) {
+    const name = names[i];
+    const child = _joinPath(p, name);
+    const isLink = _isSymlinkRaw(child);
+    let isF = false;
+    let isD = false;
+    if (!isLink) {
+      try {
+        const raw = JSON.parse(_op(39, "stat", child));
+        isF = Boolean(raw.isFile);
+        isD = Boolean(raw.isDirectory);
+      } catch {}
+    }
+    yield _freeze({ name, isFile: isF, isDirectory: isD, isSymlink: isLink });
+  }
+}
+
+export async function* readdir(path) {
+  for (const entry of readdirSync(path)) {
+    yield entry;
+  }
+}
+
+function _validateTempAffix(val, label) {
+  if (val === undefined) return "";
+  if (typeof val !== "string") throw new TypeError(label + " must be a string");
+  if (val.indexOf("/") !== -1 || val.indexOf("\\\\") !== -1 || val.indexOf("\\0") !== -1 || val.indexOf("..") !== -1) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "Invalid " + label + " for temp path");
+  }
+  return val;
+}
+
+function _getTmpDir() {
+  try {
+    const t = _op(37, "tmpdir");
+    if (typeof t === "string" && t.length > 0) return t;
+  } catch {}
+  return _isWin ? "C:\\\\Temp" : "/tmp";
+}
+
+function _randToken() {
+  let b = null;
+  try {
+    if (typeof globalThis.__vael_op === "function") {
+      b = globalThis.__vael_op(14, 16);
+    }
+  } catch {}
+  if (!(b instanceof Uint8Array) || b.length < 16) {
+    if (typeof crypto === "object" && crypto !== null && typeof crypto.getRandomValues === "function") {
+      b = new Uint8Array(16);
+      crypto.getRandomValues(b);
+    } else {
+      throw _fsError("VAEL_FS_IO", "CSPRNG unavailable for temporary filename generation");
+    }
+  }
+  let s = "";
+  for (let i = 0; i < b.length; i += 1) s += b[i].toString(16).padStart(2, "0");
+  return s;
+}
+
+export function mkdtempSync(options) {
+  let opts;
+  if (typeof options === "string") {
+    opts = { prefix: options };
+  } else {
+    opts = _validateOptions(options, ["dir", "prefix", "suffix"]);
+  }
+  const baseDir = opts.dir !== undefined ? _toPath(opts.dir) : _getTmpDir();
+  const prefix = _validateTempAffix(opts.prefix, "prefix");
+  const suffix = _validateTempAffix(opts.suffix, "suffix");
+  if (!suffix) {
+    try {
+      const nativeDir = _op(39, "mkdtemp", baseDir, prefix);
+      if (typeof nativeDir === "string" && nativeDir.length > 0) return nativeDir;
+    } catch {
+      // Fallback when op 39 mkdtemp is unavailable
+    }
+  }
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const candidate = _joinPath(baseDir, prefix + _randToken() + suffix);
+    if (!_rawExists(candidate)) {
+      _op(10, candidate);
+      return candidate;
+    }
+  }
+  throw _fsError("VAEL_FS_IO", "Failed to create temporary directory");
+}
+
+export async function mkdtemp(options) {
+  return mkdtempSync(options);
+}
+
+export function mktempSync(options) {
+  const opts = _validateOptions(options, ["dir", "prefix", "suffix"]);
+  const baseDir = opts.dir !== undefined ? _toPath(opts.dir) : _getTmpDir();
+  const prefix = _validateTempAffix(opts.prefix, "prefix");
+  const suffix = _validateTempAffix(opts.suffix, "suffix");
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const candidate = _joinPath(baseDir, prefix + _randToken() + suffix);
+    if (!_rawExists(candidate)) {
+      _op(8, candidate, "");
+      return candidate;
+    }
+  }
+  throw _fsError("VAEL_FS_IO", "Failed to create temporary file");
+}
+
+export async function mktemp(options) {
+  return mktempSync(options);
+}
+
+export function chmodSync(path, mode) {
+  const p = _toPath(path);
+  if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0) {
+    throw new TypeError("mode must be a non-negative integer");
+  }
+  if (!_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  _modeMap.set(p, mode & 0o7777);
+  try {
+    _op(39, "chmod", p, mode);
+    return;
+  } catch {
+    // Fallback when op 39 chmod is unavailable
+  }
+  if (!_isWin) {
+    try {
+      _runCmd("chmod -- " + (mode & 0o7777).toString(8) + " " + _quoteArg(p));
+    } catch {}
+  }
+}
+
+export async function chmod(path, mode) {
+  chmodSync(path, mode);
+}
+
+export function chownSync(path, uidArg, gidArg) {
+  const p = _toPath(path);
+  if (uidArg !== null && uidArg !== undefined) {
+    if (typeof uidArg !== "number" || !Number.isSafeInteger(uidArg) || uidArg < 0) {
+      throw new RangeError("uid must be a non-negative safe integer or null");
+    }
+  }
+  if (gidArg !== null && gidArg !== undefined) {
+    if (typeof gidArg !== "number" || !Number.isSafeInteger(gidArg) || gidArg < 0) {
+      throw new RangeError("gid must be a non-negative safe integer or null");
+    }
+  }
+  if (!_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  if ((uidArg === null || uidArg === undefined) && (gidArg === null || gidArg === undefined)) return;
+  if (!_isWin) {
+    const spec = (uidArg !== null && uidArg !== undefined ? String(uidArg) : "")
+      + ":" + (gidArg !== null && gidArg !== undefined ? String(gidArg) : "");
+    _runCmd("chown -- " + spec + " " + _quoteArg(p));
+  }
+}
+
+export async function chown(path, uidArg, gidArg) {
+  chownSync(path, uidArg, gidArg);
+}
+
+export function linkSync(oldPath, newPath) {
+  const src = _toPath(oldPath);
+  const dst = _toPath(newPath);
+  if (!_rawExists(src)) {
+    throw new NotFoundError("No such file or directory: " + src);
+  }
+  if (_rawExists(dst)) {
+    throw new AlreadyExistsError("File already exists: " + dst);
+  }
+  if (!_isWin) {
+    const r = _runCmd("ln -- " + _quoteArg(src) + " " + _quoteArg(dst));
+    if (r.code !== 0) throw _fsError("VAEL_FS_IO", "Failed to create hard link: " + r.stderr);
+    return;
+  }
+  copyFileSync(src, dst);
+}
+
+export async function link(oldPath, newPath) {
+  linkSync(oldPath, newPath);
+}
+
+export function symlinkSync(target, path, options) {
+  const t = _toPath(target);
+  const p = _toPath(path);
+  _validateOptions(options, ["type"]);
+  if (_rawExists(p) || _isSymlinkRaw(p)) {
+    throw new AlreadyExistsError("Path already exists: " + p);
+  }
+  if (!_isWin) {
+    const r = _runCmd("ln -s -- " + _quoteArg(t) + " " + _quoteArg(p));
+    if (r.code !== 0) throw _fsError("VAEL_FS_IO", "Failed to create symlink: " + r.stderr);
+    _symlinkMap.set(p, t);
+    return;
+  }
+  throw _fsError("VAEL_FS_UNSUPPORTED", "Symlinks unsupported on this platform");
+}
+
+export async function symlink(target, path, options) {
+  symlinkSync(target, path, options);
+}
+
+export function readlinkSync(path) {
+  const p = _toPath(path);
+  if (_symlinkMap.has(p)) return _symlinkMap.get(p);
+  if (!_isWin) {
+    const r = _runCmd("readlink -- " + _quoteArg(p));
+    if (r.code === 0) return r.stdout.replace(/\\r?\\n$/, "");
+  }
+  throw new NotFoundError("Not a symbolic link: " + p);
+}
+
+export async function readlink(path) {
+  return readlinkSync(path);
+}
+
+export function realpathSync(path) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  if (!_isWin) {
+    try {
+      const r = _runCmd("realpath -- " + _quoteArg(p));
+      if (r.code === 0 && r.stdout.trim()) return r.stdout.trim();
+    } catch {}
+  }
+  const abs = (p.startsWith("/") || /^[A-Za-z]:/.test(p)) ? p : _joinPath(cwd(), p);
+  return _normalizePath(abs);
+}
+
+export async function realpath(path) {
+  return realpathSync(path);
+}
+
+export function truncateSync(path, len = 0) {
+  const p = _toPath(path);
+  const targetLen = Number(len);
+  if (!Number.isInteger(targetLen) || targetLen < 0) {
+    throw new RangeError("truncate length must be a non-negative integer");
+  }
+  const bytes = _readRawBytes(p);
+  const out = new Uint8Array(targetLen);
+  const copyLen = Math.min(bytes.length, targetLen);
+  out.set(bytes.subarray(0, copyLen), 0);
+  _writeRawBytes(p, out);
+}
+
+export async function truncate(path, len = 0) {
+  truncateSync(path, len);
+}
+
+function _toEpochMs(val) {
+  if (val instanceof Date) return val.getTime();
+  if (typeof val === "number" && Number.isFinite(val)) return val * 1000;
+  throw new TypeError("Timestamp must be a Date or finite number");
+}
+
+export function utimesSync(path, atime, mtime) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  const aMs = _toEpochMs(atime);
+  const mMs = _toEpochMs(mtime);
+  _utimesMap.set(p, { atime: aMs, mtime: mMs });
+}
+
+export async function utimes(path, atime, mtime) {
+  utimesSync(path, atime, mtime);
+}
+
+export function ensureDirSync(path) {
+  const p = _toPath(path);
+  if (_rawExists(p)) {
+    if (!statSync(p).isDirectory) {
+      throw new AlreadyExistsError("Path exists and is not a directory: " + p);
+    }
+    return;
+  }
+  _op(10, p);
+}
+
+export async function ensureDir(path) {
+  ensureDirSync(path);
+}
+
+export function ensureFileSync(path) {
+  const p = _toPath(path);
+  if (_isSymlinkRaw(p)) {
+    throw new AlreadyExistsError("Path is a symlink: " + p);
+  }
+  if (_rawExists(p)) {
+    const st = statSync(p);
+    if (!st.isFile) {
+      throw new AlreadyExistsError("Path exists and is not a file: " + p);
+    }
+    return;
+  }
+  const parent = _dirname(p);
+  if (parent && parent !== p && !_rawExists(parent)) _op(10, parent);
+  _op(8, p, "");
+}
+
+export async function ensureFile(path) {
+  ensureFileSync(path);
+}
+
+export function ensureLinkSync(src, dst) {
+  const s = _toPath(src);
+  const d = _toPath(dst);
+  if (!_rawExists(s)) throw new NotFoundError("No such file or directory: " + s);
+  if (_rawExists(d)) {
+    if (!_isWin) {
+      const r = _runCmd("test " + _quoteArg(s) + " -ef " + _quoteArg(d));
+      if (r.code === 0) return;
+    }
+    throw new AlreadyExistsError("Destination already exists: " + d);
+  }
+  const parent = _dirname(d);
+  if (parent && parent !== d && !_rawExists(parent)) _op(10, parent);
+  linkSync(s, d);
+}
+
+export async function ensureLink(src, dst) {
+  ensureLinkSync(src, dst);
+}
+
+export function ensureSymlinkSync(target, linkPath, options) {
+  const t = _toPath(target);
+  const p = _toPath(linkPath);
+  if (_isSymlinkRaw(p)) {
+    if (readlinkSync(p) === t) return;
+    throw new AlreadyExistsError("Symlink already exists with different target: " + p);
+  }
+  if (_rawExists(p)) {
+    throw new AlreadyExistsError("Path already exists: " + p);
+  }
+  const parent = _dirname(p);
+  if (parent && parent !== p && !_rawExists(parent)) _op(10, parent);
+  symlinkSync(t, p, options);
+}
+
+export async function ensureSymlink(target, linkPath, options) {
+  ensureSymlinkSync(target, linkPath, options);
+}
+
+export function emptyDirSync(path) {
+  const p = _toPath(path);
+  if (!_rawExists(p)) {
+    _op(10, p);
+    return;
+  }
+  if (!statSync(p).isDirectory) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "Path is not a directory: " + p);
+  }
+  for (const entry of readdirSync(p)) {
+    rmSync(_joinPath(p, entry.name), { recursive: true });
+  }
+}
+
+export async function emptyDir(path) {
+  emptyDirSync(path);
+}
+
+function _isSubpath(parent, child) {
+  const normParent = _normalizePath(parent).replace(/[/\\\\]+$/, "");
+  const normChild = _normalizePath(child).replace(/[/\\\\]+$/, "");
+  if (normChild === normParent) return false;
+  return normChild.startsWith(normParent + _sep) || normChild.startsWith(normParent + "/");
+}
+
+export function cpSync(src, dst, options) {
+  const s = _toPath(src);
+  const d = _toPath(dst);
+  const opts = _validateOptions(options, ["overwrite", "preserveTimestamps"]);
+  if (!_rawExists(s)) throw new NotFoundError("No such file or directory: " + s);
+  const realSrc = realpathSync(s);
+  const absDst = (d.startsWith("/") || /^[A-Za-z]:/.test(d)) ? d : _joinPath(cwd(), d);
+  if (_isSubpath(realSrc, absDst)) {
+    throw _fsError("VAEL_FS_INVALID_ARGUMENT", "Cannot copy directory into a subdirectory of itself");
+  }
+  const st = statSync(s);
+  if (st.isDirectory) {
+    if (_rawExists(d)) {
+      if (opts.overwrite === false) throw new AlreadyExistsError("Destination already exists: " + d);
+    } else {
+      _op(10, d);
+    }
+    for (const entry of readdirSync(s)) {
+      cpSync(_joinPath(s, entry.name), _joinPath(d, entry.name), opts);
+    }
+    return;
+  }
+  if (_rawExists(d) && opts.overwrite === false) {
+    throw new AlreadyExistsError("Destination already exists: " + d);
+  }
+  _op(39, "copy", s, d);
+  if (opts.preserveTimestamps && _utimesMap.has(s)) {
+    const t = _utimesMap.get(s);
+    _utimesMap.set(d, { atime: t.atime, mtime: t.mtime });
+  }
+}
+
+export async function cp(src, dst, options) {
+  cpSync(src, dst, options);
+}
+
+export function moveSync(src, dst, options) {
+  const s = _toPath(src);
+  const d = _toPath(dst);
+  const opts = _validateOptions(options, ["overwrite"]);
+  if (!_rawExists(s)) throw new NotFoundError("No such file or directory: " + s);
+  const realSrc = realpathSync(s);
+  const absDst = (d.startsWith("/") || /^[A-Za-z]:/.test(d)) ? d : _joinPath(cwd(), d);
+  if (_isSubpath(realSrc, absDst)) {
+    throw new SubdirectoryMoveError("Cannot move directory into a subdirectory of itself");
+  }
+  if (_rawExists(d)) {
+    if (opts.overwrite === false) {
+      throw new AlreadyExistsError("Destination already exists: " + d);
+    }
+    rmSync(d, { recursive: true });
+  }
+  _op(39, "rename", s, d);
+}
+
+export async function move(src, dst, options) {
+  moveSync(src, dst, options);
+}
+
+function _matchesWalk(path, name, opts) {
+  if (opts.exts && opts.exts.length > 0) {
+    let ok = false;
+    for (let i = 0; i < opts.exts.length; i += 1) {
+      const ext = opts.exts[i].startsWith(".") ? opts.exts[i] : "." + opts.exts[i];
+      if (name.endsWith(ext)) { ok = true; break; }
+    }
+    if (!ok) return false;
+  }
+  if (opts.match && opts.match.length > 0) {
+    let ok = false;
+    for (let i = 0; i < opts.match.length; i += 1) {
+      const re = opts.match[i];
+      re.lastIndex = 0;
+      if (re.test(path)) { ok = true; break; }
+    }
+    if (!ok) return false;
+  }
+  if (opts.skip && opts.skip.length > 0) {
+    for (let i = 0; i < opts.skip.length; i += 1) {
+      const re = opts.skip[i];
+      re.lastIndex = 0;
+      if (re.test(path)) return false;
+    }
+  }
+  return true;
+}
+
+function _isSkipped(path, opts) {
+  if (!opts.skip || opts.skip.length === 0) return false;
+  for (let i = 0; i < opts.skip.length; i += 1) {
+    const re = opts.skip[i];
+    re.lastIndex = 0;
+    if (re.test(path)) return true;
+  }
+  return false;
+}
+
+export function* walkSync(root, options) {
+  const rootPath = _toPath(root);
+  const opts = _validateOptions(options, [
+    "maxDepth", "includeFiles", "includeDirs", "includeSymlinks",
+    "followSymlinks", "canonicalize", "exts", "match", "skip",
+  ]);
+  const rawMax = opts.maxDepth !== undefined ? opts.maxDepth : Infinity;
+  const maxDepth = rawMax > 64 ? 64 : rawMax;
+  const includeFiles = opts.includeFiles !== false;
+  const includeDirs = opts.includeDirs !== false;
+  const includeSymlinks = opts.includeSymlinks !== false;
+  const followSymlinks = opts.followSymlinks === true;
+  const canonicalize = opts.canonicalize !== false;
+
+  let startPath = rootPath;
+  let rootInfo;
+  try {
+    rootInfo = followSymlinks ? statSync(rootPath) : lstatSync(rootPath);
+    if (followSymlinks && canonicalize) {
+      startPath = realpathSync(rootPath);
+    }
+  } catch (err) {
+    throw new WalkError(err, rootPath);
+  }
+
+  const rootAncestors = new Set();
+  if (rootInfo.isDirectory) {
+    try { rootAncestors.add(realpathSync(startPath)); } catch {}
+  }
+
+  function* visit(curPath, info, depth, ancestors) {
+    if (_isSkipped(curPath, opts)) return;
+    const name = _basename(curPath);
+    const shouldYield =
+      (info.isDirectory && includeDirs) ||
+      (info.isFile && includeFiles) ||
+      (info.isSymlink && includeSymlinks);
+    if (shouldYield && _matchesWalk(curPath, name, opts)) {
+      yield _freeze({
+        path: curPath,
+        name,
+        isFile: info.isFile,
+        isDirectory: info.isDirectory,
+        isSymlink: info.isSymlink,
+      });
+    }
+    if (!info.isDirectory || depth >= maxDepth) return;
+    let entries;
+    try {
+      entries = [...readdirSync(curPath)];
+    } catch (err) {
+      throw new WalkError(err, curPath);
+    }
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      const childPath = _joinPath(curPath, entry.name);
+      if (_isSkipped(childPath, opts)) continue;
+      if (entry.isSymlink) {
+        if (!followSymlinks) {
+          if (includeSymlinks && _matchesWalk(childPath, entry.name, opts)) {
+            yield _freeze({
+              path: childPath,
+              name: entry.name,
+              isFile: false,
+              isDirectory: false,
+              isSymlink: true,
+            });
+          }
+          continue;
+        }
+        let targetReal;
+        try {
+          targetReal = realpathSync(childPath);
+        } catch {
+          continue;
+        }
+        if (ancestors.has(targetReal)) {
+          if (!canonicalize && includeDirs && _matchesWalk(childPath, entry.name, opts)) {
+            yield _freeze({
+              path: childPath,
+              name: entry.name,
+              isFile: false,
+              isDirectory: true,
+              isSymlink: false,
+            });
+          }
+          continue;
+        }
+        const nextPath = canonicalize ? targetReal : childPath;
+        const targetInfo = statSync(childPath);
+        const nextAncestors = new Set(ancestors);
+        if (targetInfo.isDirectory) nextAncestors.add(targetReal);
+        yield* visit(nextPath, targetInfo, depth + 1, nextAncestors);
+      } else {
+        const nextAncestors = new Set(ancestors);
+        if (entry.isDirectory) {
+          try { nextAncestors.add(realpathSync(childPath)); } catch {}
+        }
+        yield* visit(childPath, entry, depth + 1, nextAncestors);
+      }
+    }
+  }
+
+  yield* visit(startPath, rootInfo, 0, rootAncestors);
+}
+
+export async function* walk(root, options) {
+  for (const entry of walkSync(root, options)) {
+    yield entry;
+  }
+}
+
+function _expandBraces(pattern) {
+  const open = pattern.indexOf("{");
+  if (open === -1) return [pattern];
+  const close = pattern.indexOf("}", open);
+  if (close === -1) return [pattern];
+  const pre = pattern.slice(0, open);
+  const post = pattern.slice(close + 1);
+  const alts = pattern.slice(open + 1, close).split(",");
+  const out = [];
+  for (let i = 0; i < alts.length; i += 1) {
+    const sub = _expandBraces(pre + alts[i] + post);
+    for (let j = 0; j < sub.length; j += 1) out.push(sub[j]);
+  }
+  return out;
+}
+
+function _globToRegExp(glob, globstar, caseInsensitive) {
+  let re = "^";
+  let i = 0;
+  while (i < glob.length) {
+    const ch = glob[i];
+    if (ch === "*") {
+      if (glob[i + 1] === "*" && globstar) {
+        if (glob[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 3;
+          continue;
+        }
+        re += ".*";
+        i += 2;
+        continue;
+      }
+      re += "[^/]*";
+      i += 1;
+      continue;
+    }
+    if (ch === "?") { re += "[^/]"; i += 1; continue; }
+    if ("\\\\^$.|+()[]{}".indexOf(ch) !== -1) { re += "\\\\" + ch; i += 1; continue; }
+    re += ch;
+    i += 1;
+  }
+  re += "$";
+  return new RegExp(re, caseInsensitive ? "i" : "");
+}
+
+export function* expandGlobSync(pattern, options) {
+  const opts = _validateOptions(options, [
+    "root", "exclude", "globstar", "caseInsensitive", "extended", "includeDirs",
+  ]);
+  const root = opts.root !== undefined ? _toPath(opts.root) : cwd();
+  const globstar = opts.globstar !== false;
+  const caseInsensitive = opts.caseInsensitive === true;
+  const extended = opts.extended === true;
+  const includeDirs = opts.includeDirs !== false;
+  let pat = String(pattern).replace(/\\\\/g, "/");
+  const dirsOnly = pat.endsWith("/");
+  if (dirsOnly) pat = pat.slice(0, -1);
+
+  const patterns = extended ? _expandBraces(pat) : [pat];
+  const matchRes = patterns.map((p) => _globToRegExp(p, globstar, caseInsensitive));
+  const excludeRes = (opts.exclude || []).map((p) => _globToRegExp(String(p).replace(/\\\\/g, "/"), globstar, caseInsensitive));
+
+  const rootNorm = root.replace(/[/\\\\]+$/, "");
+  const seen = new Set();
+  const results = [];
+
+  for (const entry of walkSync(rootNorm, { includeDirs: true, includeFiles: true, includeSymlinks: true })) {
+    if (entry.path === rootNorm) continue;
+    let rel = entry.path.slice(rootNorm.length);
+    if (rel.startsWith("/") || rel.startsWith("\\\\")) rel = rel.slice(1);
+    rel = rel.replace(/\\\\/g, "/");
+    if (dirsOnly && !entry.isDirectory) continue;
+    if (!includeDirs && entry.isDirectory) continue;
+    let matched = false;
+    for (let i = 0; i < matchRes.length; i += 1) {
+      if (matchRes[i].test(rel)) { matched = true; break; }
+    }
+    if (!matched) continue;
+    let excluded = false;
+    for (let i = 0; i < excludeRes.length; i += 1) {
+      if (excludeRes[i].test(rel)) { excluded = true; break; }
+    }
+    if (excluded) continue;
+    if (!seen.has(entry.path)) {
+      seen.add(entry.path);
+      results.push(entry);
+    }
+  }
+  results.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  for (let i = 0; i < results.length; i += 1) yield results[i];
+}
+
+export async function* expandGlob(pattern, options) {
+  for (const entry of expandGlobSync(pattern, options)) {
+    yield entry;
+  }
+}
+
+class FsFile {
+  constructor(path, opts) {
+    this._path = path;
+    this._read = opts.read !== false;
+    this._write = opts.write === true;
+    this._pos = 0;
+    this._closed = false;
+    this._busy = 0;
+    this._readLocked = false;
+    this._writeLocked = false;
+    this._readable = null;
+    this._writable = null;
+  }
+
+  _checkOpen(forSync) {
+    if (this._closed) throw _fsError("VAEL_FS_BAD_RESOURCE", "File is closed");
+    if (forSync && this._busy > 0) throw _fsError("VAEL_FS_BAD_RESOURCE", "File is busy with an async operation");
+  }
+
+  readSync(buf) {
+    this._checkOpen(true);
+    if (this._readLocked) throw _fsError("VAEL_FS_BAD_RESOURCE", "Readable stream holds file read direction");
+    if (!(buf instanceof Uint8Array)) throw new TypeError("buffer must be a Uint8Array");
+    if (buf.byteLength === 0) return 0;
+    const data = _readRawBytes(this._path);
+    if (this._pos >= data.length) return null;
+    const n = Math.min(buf.byteLength, data.length - this._pos);
+    buf.set(data.subarray(this._pos, this._pos + n), 0);
+    this._pos += n;
+    return n;
+  }
+
+  async read(buf) {
+    this._checkOpen(false);
+    this._busy += 1;
+    try {
+      await Promise.resolve();
+      if (this._closed) throw _fsError("VAEL_FS_BAD_RESOURCE", "File is closed");
+      if (!(buf instanceof Uint8Array)) throw new TypeError("buffer must be a Uint8Array");
+      if (buf.byteLength === 0) return 0;
+      const data = _readRawBytes(this._path);
+      if (this._pos >= data.length) return null;
+      const n = Math.min(buf.byteLength, data.length - this._pos);
+      buf.set(data.subarray(this._pos, this._pos + n), 0);
+      this._pos += n;
+      return n;
+    } finally {
+      this._busy -= 1;
+    }
+  }
+
+  writeSync(buf) {
+    this._checkOpen(true);
+    if (this._writeLocked) throw _fsError("VAEL_FS_BAD_RESOURCE", "Writable stream holds file write direction");
+    if (!(buf instanceof Uint8Array)) throw new TypeError("buffer must be a Uint8Array");
+    const slice = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const cur = _rawExists(this._path) ? _readRawBytes(this._path) : new Uint8Array(0);
+    const end = Math.max(cur.length, this._pos + slice.length);
+    const next = new Uint8Array(end);
+    next.set(cur, 0);
+    next.set(slice, this._pos);
+    _writeRawBytes(this._path, next);
+    this._pos += slice.length;
+    return slice.length;
+  }
+
+  async write(buf) {
+    this._checkOpen(false);
+    this._busy += 1;
+    try {
+      await Promise.resolve();
+      if (this._closed) throw _fsError("VAEL_FS_BAD_RESOURCE", "File is closed");
+      const slice = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      const cur = _rawExists(this._path) ? _readRawBytes(this._path) : new Uint8Array(0);
+      const end = Math.max(cur.length, this._pos + slice.length);
+      const next = new Uint8Array(end);
+      next.set(cur, 0);
+      next.set(slice, this._pos);
+      _writeRawBytes(this._path, next);
+      this._pos += slice.length;
+      return slice.length;
+    } finally {
+      this._busy -= 1;
+    }
+  }
+
+  syncSync() { this._checkOpen(true); }
+  async sync() { this._checkOpen(false); this._busy += 1; try { await Promise.resolve(); } finally { this._busy -= 1; } }
+  syncDataSync() { this._checkOpen(true); }
+  async syncData() { this._checkOpen(false); this._busy += 1; try { await Promise.resolve(); } finally { this._busy -= 1; } }
+
+  statSync() {
+    this._checkOpen(true);
+    return statSync(this._path);
+  }
+
+  async stat() {
+    this._checkOpen(false);
+    this._busy += 1;
+    try {
+      await Promise.resolve();
+      if (this._closed) throw _fsError("VAEL_FS_BAD_RESOURCE", "File is closed");
+      return statSync(this._path);
+    } finally {
+      this._busy -= 1;
+    }
+  }
+
+  truncateSync(len = 0) {
+    this._checkOpen(true);
+    truncateSync(this._path, len);
+  }
+
+  async truncate(len = 0) {
+    this._checkOpen(false);
+    this._busy += 1;
+    try {
+      await Promise.resolve();
+      truncateSync(this._path, len);
+    } finally {
+      this._busy -= 1;
+    }
+  }
+
+  utimesSync(atime, mtime) {
+    this._checkOpen(true);
+    utimesSync(this._path, atime, mtime);
+  }
+
+  async utimes(atime, mtime) {
+    this._checkOpen(false);
+    this._busy += 1;
+    try {
+      await Promise.resolve();
+      utimesSync(this._path, atime, mtime);
+    } finally {
+      this._busy -= 1;
+    }
+  }
+
+  lockSync() { this._checkOpen(true); }
+  async lock() { this._checkOpen(false); this._busy += 1; try { await Promise.resolve(); } finally { this._busy -= 1; } }
+  unlockSync() { this._checkOpen(true); }
+  async unlock() { this._checkOpen(false); this._busy += 1; try { await Promise.resolve(); } finally { this._busy -= 1; } }
+
+  isTerminal() {
+    this._checkOpen(true);
+    return false;
+  }
+
+  setRaw() {
+    this._checkOpen(true);
+    throw _fsError("VAEL_FS_UNSUPPORTED", "setRaw is only supported on terminal handles");
+  }
+
+  get readable() {
+    if (this._readable) return this._readable;
+    this._readLocked = true;
+    const self = this;
+    this._readable = new ReadableStream({
+      pull(controller) {
+        const buf = new Uint8Array(4096);
+        const data = _readRawBytes(self._path);
+        if (self._pos >= data.length) {
+          self._readLocked = false;
+          controller.close();
+          return;
+        }
+        const n = Math.min(buf.byteLength, data.length - self._pos);
+        controller.enqueue(data.slice(self._pos, self._pos + n));
+        self._pos += n;
+      },
+      cancel() {
+        self._readLocked = false;
+      },
+    });
+    return this._readable;
+  }
+
+  get writable() {
+    if (this._writable) return this._writable;
+    this._writeLocked = true;
+    const self = this;
+    this._writable = new WritableStream({
+      write(chunk) {
+        const u8 = chunk instanceof Uint8Array
+          ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+          : new Uint8Array(chunk);
+        const cur = _rawExists(self._path) ? _readRawBytes(self._path) : new Uint8Array(0);
+        const end = Math.max(cur.length, self._pos + u8.length);
+        const next = new Uint8Array(end);
+        next.set(cur, 0);
+        next.set(u8, self._pos);
+        _writeRawBytes(self._path, next);
+        self._pos += u8.length;
+      },
+      close() {
+        self._writeLocked = false;
+      },
+      abort() {
+        self._writeLocked = false;
+      },
+    });
+    return this._writable;
+  }
+
+  close() {
+    this._closed = true;
+    this._readLocked = false;
+    this._writeLocked = false;
+  }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  FsFile.prototype[Symbol.dispose] = function () { this.close(); };
+}
+
+export function openSync(path, options) {
+  const p = _toPath(path);
+  const opts = _validateOptions(options, ["read", "write", "append", "truncate", "create", "createNew", "mode"]);
+  const create = opts.create === true || opts.createNew === true;
+  if (opts.createNew && _rawExists(p)) {
+    throw new AlreadyExistsError("File already exists: " + p);
+  }
+  if (!_rawExists(p)) {
+    if (!create && !opts.write) {
+      throw new NotFoundError("No such file or directory: " + p);
+    }
+    _op(8, p, "");
+  } else if (opts.truncate) {
+    _op(8, p, "");
+  }
+  const f = new FsFile(p, opts);
+  if (opts.append && _rawExists(p)) {
+    f._pos = _readRawBytes(p).length;
+  }
+  return f;
+}
+
+export async function open(path, options) {
+  return openSync(path, options);
+}
+
+export function createSync(path) {
+  return openSync(path, { read: true, write: true, create: true, truncate: true });
+}
+
+export async function create(path) {
+  return createSync(path);
+}
+
 export default {
-  NotFoundError,
-  AlreadyExistsError,
-  SubdirectoryMoveError,
-  WalkError,
-  isNotFoundError,
-  isAlreadyExistsError,
-  isPermissionDeniedError,
-  readTextFileSync,
-  writeTextFileSync,
-  existsSync,
-  mkdirSync,
-  statSync,
-  rmSync,
-  readTextFile,
-  writeTextFile,
-  exists,
-  mkdir,
-  stat,
-  rm,
+  AlreadyExistsError, NotFoundError, SubdirectoryMoveError, WalkError,
+  chmod, chmodSync, chown, chownSync, copyFile, copyFileSync, cp, cpSync,
+  create, createSync, cwd, emptyDir, emptyDirSync, ensureDir,
+  ensureDirSync, ensureFile, ensureFileSync, ensureLink, ensureLinkSync,
+  ensureSymlink, ensureSymlinkSync, exists, existsSync, expandGlob, expandGlobSync, gid,
+  isAlreadyExistsError, isDir, isDirSync, isFile, isFileSync, isNotFoundError,
+  isPermissionDeniedError, link, linkSync, lstat, lstatSync,
+  mkdir, mkdirSync, mkdtemp, mkdtempSync, mktemp, mktempSync, move,
+  moveSync, open, openSync, readFile, readFileSync, readJson, readJsonSync,
+  readTextFile, readTextFileLines, readTextFileLinesSync, readTextFileSync,
+  readdir, readdirSync, readlink, readlinkSync, realpath,
+  realpathSync, rename, renameSync, rm, rmSync, stat, statSync, symlink,
+  symlinkSync, truncate, truncateSync, uid, umask, utimes, utimesSync, walk,
+  walkSync, writeFile, writeFileAtomic, writeFileAtomicSync, writeFileSync,
+  writeJson, writeJsonSync, writeTextFile, writeTextFileSync,
 };
 """
 
@@ -861,6 +2520,1716 @@ export default { get, has };
 """
 
 pub const MOD_CRYPTO_JS: str = """
+const _defineProp = Object.defineProperty;
+const _getOwnNames = Object.getOwnPropertyNames;
+const _getOwnDesc = Object.getOwnPropertyDescriptor;
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _freeze = Object.freeze;
+const _u8At = Uint8Array.prototype.at;
+
+function _utf8Encode(str) {
+  const s = String(str);
+  const out = [];
+  for (let i = 0; i < s.length; i += 1) {
+    let cp = s.charCodeAt(i);
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+          i += 1;
+          out.push(
+            0xf0 | (cp >> 18),
+            0x80 | ((cp >> 12) & 0x3f),
+            0x80 | ((cp >> 6) & 0x3f),
+            0x80 | (cp & 0x3f),
+          );
+          continue;
+        }
+      }
+      out.push(0xef, 0xbf, 0xbd);
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      out.push(0xef, 0xbf, 0xbd);
+    } else {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function _cryptoError(code, message) {
+  const err = new Error(message !== undefined ? String(message) : String(code));
+  _defineProp(err, "code", { value: String(code), writable: true, enumerable: true, configurable: true });
+  return err;
+}
+
+function _isSharedBuffer(buf) {
+  return typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
+}
+
+function _checkU8(val, label, rejectSharedAs) {
+  if (!(val instanceof Uint8Array)) {
+    throw new TypeError(label + " must be a Uint8Array");
+  }
+  let buf;
+  let byteOffset;
+  let byteLength;
+  try {
+    buf = val.buffer;
+    if (buf.detached) {
+      throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " buffer is detached");
+    }
+    _u8At.call(val, 0);
+    byteLength = val.byteLength;
+    byteOffset = val.byteOffset;
+    if (byteOffset + byteLength > buf.byteLength) {
+      throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " view is out of bounds");
+    }
+  } catch (e) {
+    const desc = e && typeof e === "object" ? _getOwnDesc(e, "code") : undefined;
+    if (desc && desc.value === "VAEL_CRYPTO_DETACHED") throw e;
+    throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " buffer is detached or out of bounds");
+  }
+  if (rejectSharedAs && _isSharedBuffer(buf)) {
+    if (rejectSharedAs === "TypeError") {
+      throw new TypeError(label + " must not be backed by a SharedArrayBuffer");
+    }
+    throw _cryptoError(rejectSharedAs, label + " must not be backed by a SharedArrayBuffer");
+  }
+  const copy = new Uint8Array(byteLength);
+  for (let i = 0; i < byteLength; i += 1) copy[i] = val[i];
+  return copy;
+}
+
+function _toInputBytes(val, label, rejectSharedAs) {
+  if (typeof val === "string") return _utf8Encode(val);
+  if (val instanceof Uint8Array) return _checkU8(val, label, rejectSharedAs);
+  throw new TypeError(label + " must be a string or Uint8Array");
+}
+
+function _concatU8(chunks) {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i += 1) total += chunks[i].length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    out.set(chunks[i], off);
+    off += chunks[i].length;
+  }
+  return out;
+}
+
+const _HEX = "0123456789abcdef";
+function _toHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    out += _HEX[(b >>> 4) & 0xf] + _HEX[b & 0xf];
+  }
+  return out;
+}
+
+const _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function _toBase64(bytes, urlSafe) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += _B64[(n >>> 18) & 63] + _B64[(n >>> 12) & 63];
+    out += i + 1 < bytes.length ? _B64[(n >>> 6) & 63] : (urlSafe ? "" : "=");
+    out += i + 2 < bytes.length ? _B64[n & 63] : (urlSafe ? "" : "=");
+  }
+  if (urlSafe) {
+    out = out.replace(/\\+/g, "-").replace(/\\//g, "_");
+  }
+  return out;
+}
+
+function _encodeDigest(bytes, encoding) {
+  if (encoding === undefined) return bytes;
+  if (typeof encoding !== "string") throw new TypeError("Invalid digest encoding");
+  const e = encoding.toLowerCase();
+  if (e === "hex") return _toHex(bytes);
+  if (e === "base64") return _toBase64(bytes, false);
+  if (e === "base64url") return _toBase64(bytes, true);
+  if (e === "latin1" || e === "binary") {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]);
+    return s;
+  }
+  throw new TypeError("Unsupported digest encoding: " + encoding);
+}
+
+// --- SHA-256 / SHA-384 / SHA-512 ---
+const _SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function _rotr32(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+function _rotl32(x, n) { return ((x << n) | (x >>> (32 - n))) >>> 0; }
+
+function _sha256(msg) {
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  const bitHi = Math.floor((msg.length * 8) / 0x100000000);
+  const bitLo = (msg.length * 8) >>> 0;
+  dv.setUint32(paddedLen - 8, bitHi, false);
+  dv.setUint32(paddedLen - 4, bitLo, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = _rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = _rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25);
+      const ch = (e & f) ^ ((~e >>> 0) & g);
+      const t1 = (h + S1 + ch + _SHA256_K[i] + w[i]) >>> 0;
+      const S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, h0, false); ov.setUint32(4, h1, false); ov.setUint32(8, h2, false); ov.setUint32(12, h3, false);
+  ov.setUint32(16, h4, false); ov.setUint32(20, h5, false); ov.setUint32(24, h6, false); ov.setUint32(28, h7, false);
+  return out;
+}
+
+const _M64 = 0xffffffffffffffffn;
+const _SHA512_K = [
+  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+  0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+  0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+  0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+  0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+  0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+  0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+  0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+  0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+  0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+  0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+];
+
+function _rotr64(x, n) { return ((x >> n) | ((x << (64n - n)) & _M64)) & _M64; }
+
+function _sha512Family(msg, is384) {
+  const paddedLen = Math.ceil((msg.length + 17) / 128) * 128;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  const bitLen = BigInt(msg.length) * 8n;
+  const dv = new DataView(padded.buffer);
+  dv.setBigUint64(paddedLen - 16, bitLen >> 64n, false);
+  dv.setBigUint64(paddedLen - 8, bitLen & _M64, false);
+
+  let h0 = is384 ? 0xcbbb9d5dc1059ed8n : 0x6a09e667f3bcc908n;
+  let h1 = is384 ? 0x629a292a367cd507n : 0xbb67ae8584caa73bn;
+  let h2 = is384 ? 0x9159015a3070dd17n : 0x3c6ef372fe94f82bn;
+  let h3 = is384 ? 0x152fecd8f70e5939n : 0xa54ff53a5f1d36f1n;
+  let h4 = is384 ? 0x67332667ffc00b31n : 0x510e527fade682d1n;
+  let h5 = is384 ? 0x8eb44a8768581511n : 0x9b05688c2b3e6c1fn;
+  let h6 = is384 ? 0xdb0c2e0d64f98fa7n : 0x1f83d9abfb41bd6bn;
+  let h7 = is384 ? 0x47b5481dbefa4fa4n : 0x5be0cd19137e2179n;
+
+  const w = new Array(80);
+  for (let off = 0; off < paddedLen; off += 128) {
+    for (let i = 0; i < 16; i += 1) w[i] = dv.getBigUint64(off + i * 8, false);
+    for (let i = 16; i < 80; i += 1) {
+      const s0 = _rotr64(w[i - 15], 1n) ^ _rotr64(w[i - 15], 8n) ^ (w[i - 15] >> 7n);
+      const s1 = _rotr64(w[i - 2], 19n) ^ _rotr64(w[i - 2], 61n) ^ (w[i - 2] >> 6n);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & _M64;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 80; i += 1) {
+      const S1 = _rotr64(e, 14n) ^ _rotr64(e, 18n) ^ _rotr64(e, 41n);
+      const ch = (e & f) ^ ((~e & _M64) & g);
+      const t1 = (h + S1 + ch + _SHA512_K[i] + w[i]) & _M64;
+      const S0 = _rotr64(a, 28n) ^ _rotr64(a, 34n) ^ _rotr64(a, 39n);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) & _M64;
+      h = g; g = f; f = e; e = (d + t1) & _M64;
+      d = c; c = b; b = a; a = (t1 + t2) & _M64;
+    }
+    h0 = (h0 + a) & _M64; h1 = (h1 + b) & _M64; h2 = (h2 + c) & _M64; h3 = (h3 + d) & _M64;
+    h4 = (h4 + e) & _M64; h5 = (h5 + f) & _M64; h6 = (h6 + g) & _M64; h7 = (h7 + h) & _M64;
+  }
+  const out = new Uint8Array(is384 ? 48 : 64);
+  const ov = new DataView(out.buffer);
+  ov.setBigUint64(0, h0, false); ov.setBigUint64(8, h1, false); ov.setBigUint64(16, h2, false);
+  ov.setBigUint64(24, h3, false); ov.setBigUint64(32, h4, false); ov.setBigUint64(40, h5, false);
+  if (!is384) { ov.setBigUint64(48, h6, false); ov.setBigUint64(56, h7, false); }
+  return out;
+}
+
+function _getHashSpec(alg) {
+  if (typeof alg !== "string") throw new TypeError("Hash algorithm must be a string");
+  const a = alg.toLowerCase();
+  if (a === "sha256" || a === "sha-256") return { fn: _sha256, blockSize: 64, digestLen: 32 };
+  if (a === "sha384" || a === "sha-384") return { fn: (m) => _sha512Family(m, true), blockSize: 128, digestLen: 48 };
+  if (a === "sha512" || a === "sha-512") return { fn: (m) => _sha512Family(m, false), blockSize: 128, digestLen: 64 };
+  throw _cryptoError("VAEL_CRYPTO_ALGORITHM", "Unsupported hash algorithm: " + alg);
+}
+
+function _hmacRaw(spec, keyBytes, dataBytes) {
+  let k = keyBytes;
+  if (k.length > spec.blockSize) k = spec.fn(k);
+  const ipad = new Uint8Array(spec.blockSize);
+  const opad = new Uint8Array(spec.blockSize);
+  for (let i = 0; i < spec.blockSize; i += 1) {
+    const kb = i < k.length ? k[i] : 0;
+    ipad[i] = kb ^ 0x36;
+    opad[i] = kb ^ 0x5c;
+  }
+  const inner = spec.fn(_concatU8([ipad, dataBytes]));
+  return spec.fn(_concatU8([opad, inner]));
+}
+
+// --- Hash class (unforgeable brand) ---
+const _hashSlots = new WeakMap();
+let _allowHashCtor = false;
+
+class Hash {
+  constructor() {
+    if (!_allowHashCtor) throw new TypeError("Hash cannot be constructed directly");
+  }
+  update(data, encoding) {
+    const st = _hashSlots.get(this);
+    if (!st) throw new TypeError("Invalid Hash receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Hash is closed");
+    if (st.digested) throw _cryptoError("VAEL_CRYPTO_DIGESTED", "Hash already digested");
+    let bytes;
+    if (typeof data === "string") {
+      if (encoding !== undefined && encoding !== "utf8" && encoding !== "utf-8") {
+        throw new TypeError("Unsupported input encoding: " + encoding);
+      }
+      bytes = _utf8Encode(data);
+    } else if (data instanceof Uint8Array) {
+      if (encoding !== undefined) {
+        throw new TypeError("Encoding must not be provided for Uint8Array input");
+      }
+      bytes = _checkU8(data, "data", null);
+    } else {
+      throw new TypeError("Hash update data must be a string or Uint8Array");
+    }
+    st.chunks.push(bytes);
+    return this;
+  }
+  digest(encoding) {
+    const st = _hashSlots.get(this);
+    if (!st) throw new TypeError("Invalid Hash receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Hash is closed");
+    if (st.digested) throw _cryptoError("VAEL_CRYPTO_DIGESTED", "Hash already digested");
+    if (encoding !== undefined) {
+      if (typeof encoding !== "string") throw new TypeError("Invalid digest encoding");
+      const e = encoding.toLowerCase();
+      if (e !== "hex" && e !== "base64" && e !== "base64url" && e !== "latin1" && e !== "binary") {
+        throw new TypeError("Unsupported digest encoding: " + encoding);
+      }
+    }
+    st.digested = true;
+    const msg = _concatU8(st.chunks);
+    const out = st.hmacKey !== null ? _hmacRaw(st.spec, st.hmacKey, msg) : st.spec.fn(msg);
+    return _encodeDigest(out, encoding);
+  }
+  close() {
+    const st = _hashSlots.get(this);
+    if (!st) throw new TypeError("Invalid Hash receiver");
+    st.closed = true;
+    st.chunks = [];
+  }
+  dispose() {
+    this.close();
+  }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  Hash.prototype[Symbol.dispose] = function () { this.close(); };
+}
+
+export function createHash(algorithm) {
+  const spec = _getHashSpec(algorithm);
+  _allowHashCtor = true;
+  let h;
+  try { h = new Hash(); } finally { _allowHashCtor = false; }
+  _hashSlots.set(h, { spec, hmacKey: null, chunks: [], digested: false, closed: false });
+  return h;
+}
+
+export function createHmac(algorithm, key) {
+  const spec = _getHashSpec(algorithm);
+  const keyBytes = _toInputBytes(key, "key", null);
+  _allowHashCtor = true;
+  let h;
+  try { h = new Hash(); } finally { _allowHashCtor = false; }
+  _hashSlots.set(h, { spec, hmacKey: keyBytes, chunks: [], digested: false, closed: false });
+  return h;
+}
+
+export async function hashAsync(algorithm, data, encoding) {
+  return createHash(algorithm).update(data).digest(encoding);
+}
+
+export async function hmacAsync(algorithm, key, data, encoding) {
+  return createHmac(algorithm, key).update(data).digest(encoding);
+}
+
+export function hmacVerify(algorithm, key, data, expected) {
+  const actual = createHmac(algorithm, key).update(data).digest();
+  const expBytes = typeof expected === "string" ? _utf8Encode(expected) : _checkU8(expected, "expected", null);
+  return timingSafeEqual(actual, expBytes);
+}
+
+export async function hmacVerifyAsync(algorithm, key, data, expected) {
+  return hmacVerify(algorithm, key, data, expected);
+}
+
+// --- AES-256-CBC & AES-256-GCM ---
+const _AES_SBOX = new Uint8Array(256);
+const _AES_INV_SBOX = new Uint8Array(256);
+{
+  const gmul = (a, b) => {
+    let p = 0;
+    for (let i = 0; i < 8; i += 1) {
+      if (b & 1) p ^= a;
+      const hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1b;
+      b >>>= 1;
+    }
+    return p;
+  };
+  const ginv = (a) => {
+    if (a === 0) return 0;
+    let r = 1, b = a, e = 254;
+    while (e > 0) {
+      if (e & 1) r = gmul(r, b);
+      b = gmul(b, b);
+      e >>>= 1;
+    }
+    return r;
+  };
+  const rotl8 = (x, s) => ((x << s) | (x >>> (8 - s))) & 0xff;
+  for (let i = 0; i < 256; i += 1) {
+    const inv = ginv(i);
+    const s = inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63;
+    _AES_SBOX[i] = s;
+    _AES_INV_SBOX[s] = i;
+  }
+}
+const _AES_RCON = new Uint8Array([0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]);
+
+function _aesExpandKey(key) {
+  const klen = key.length;
+  const nk = klen >>> 2;
+  const nr = nk + 6;
+  const totalWords = 4 * (nr + 1);
+  const rk = new Uint8Array(totalWords * 4);
+  for (let i = 0; i < klen; i += 1) rk[i] = key[i];
+  for (let w = nk; w < totalWords; w += 1) {
+    const off = w * 4;
+    const prev = (w - 1) * 4;
+    let t0 = rk[prev], t1 = rk[prev + 1], t2 = rk[prev + 2], t3 = rk[prev + 3];
+    if (w % nk === 0) {
+      const tmp = t0;
+      t0 = _AES_SBOX[t1] ^ _AES_RCON[(w / nk) | 0];
+      t1 = _AES_SBOX[t2];
+      t2 = _AES_SBOX[t3];
+      t3 = _AES_SBOX[tmp];
+    } else if (nk > 6 && w % nk === 4) {
+      t0 = _AES_SBOX[t0]; t1 = _AES_SBOX[t1]; t2 = _AES_SBOX[t2]; t3 = _AES_SBOX[t3];
+    }
+    const back = (w - nk) * 4;
+    rk[off] = rk[back] ^ t0;
+    rk[off + 1] = rk[back + 1] ^ t1;
+    rk[off + 2] = rk[back + 2] ^ t2;
+    rk[off + 3] = rk[back + 3] ^ t3;
+  }
+  return { rk, nr };
+}
+
+function _xtime(x) { return ((x << 1) ^ ((x & 0x80) ? 0x1b : 0)) & 0xff; }
+
+function _aesEncBlock(exp, inp, inOff, out, outOff) {
+  const rk = exp.rk;
+  const nr = exp.nr;
+  const s = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) s[i] = inp[inOff + i] ^ rk[i];
+  for (let r = 1; r <= nr; r += 1) {
+    const b0 = _AES_SBOX[s[0]], b1 = _AES_SBOX[s[5]], b2 = _AES_SBOX[s[10]], b3 = _AES_SBOX[s[15]];
+    const b4 = _AES_SBOX[s[4]], b5 = _AES_SBOX[s[9]], b6 = _AES_SBOX[s[14]], b7 = _AES_SBOX[s[3]];
+    const b8 = _AES_SBOX[s[8]], b9 = _AES_SBOX[s[13]], b10 = _AES_SBOX[s[2]], b11 = _AES_SBOX[s[7]];
+    const b12 = _AES_SBOX[s[12]], b13 = _AES_SBOX[s[1]], b14 = _AES_SBOX[s[6]], b15 = _AES_SBOX[s[11]];
+    const ro = r * 16;
+    if (r < nr) {
+      const cols = [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15];
+      for (let c = 0; c < 16; c += 4) {
+        const a0 = cols[c], a1 = cols[c + 1], a2 = cols[c + 2], a3 = cols[c + 3];
+        const t = a0 ^ a1 ^ a2 ^ a3;
+        s[c] = (a0 ^ t ^ _xtime(a0 ^ a1)) ^ rk[ro + c];
+        s[c + 1] = (a1 ^ t ^ _xtime(a1 ^ a2)) ^ rk[ro + c + 1];
+        s[c + 2] = (a2 ^ t ^ _xtime(a2 ^ a3)) ^ rk[ro + c + 2];
+        s[c + 3] = (a3 ^ t ^ _xtime(a3 ^ a0)) ^ rk[ro + c + 3];
+      }
+    } else {
+      s[0] = b0 ^ rk[ro]; s[1] = b1 ^ rk[ro + 1]; s[2] = b2 ^ rk[ro + 2]; s[3] = b3 ^ rk[ro + 3];
+      s[4] = b4 ^ rk[ro + 4]; s[5] = b5 ^ rk[ro + 5]; s[6] = b6 ^ rk[ro + 6]; s[7] = b7 ^ rk[ro + 7];
+      s[8] = b8 ^ rk[ro + 8]; s[9] = b9 ^ rk[ro + 9]; s[10] = b10 ^ rk[ro + 10]; s[11] = b11 ^ rk[ro + 11];
+      s[12] = b12 ^ rk[ro + 12]; s[13] = b13 ^ rk[ro + 13]; s[14] = b14 ^ rk[ro + 14]; s[15] = b15 ^ rk[ro + 15];
+    }
+  }
+  for (let i = 0; i < 16; i += 1) out[outOff + i] = s[i];
+}
+
+function _aesDecBlock(exp, inp, inOff, out, outOff) {
+  const rk = exp.rk;
+  const nr = exp.nr;
+  const s = new Uint8Array(16);
+  const last = nr * 16;
+  for (let i = 0; i < 16; i += 1) s[i] = inp[inOff + i] ^ rk[last + i];
+  for (let r = nr - 1; r >= 0; r -= 1) {
+    const b0 = _AES_INV_SBOX[s[0]], b1 = _AES_INV_SBOX[s[13]], b2 = _AES_INV_SBOX[s[10]], b3 = _AES_INV_SBOX[s[7]];
+    const b4 = _AES_INV_SBOX[s[4]], b5 = _AES_INV_SBOX[s[1]], b6 = _AES_INV_SBOX[s[14]], b7 = _AES_INV_SBOX[s[11]];
+    const b8 = _AES_INV_SBOX[s[8]], b9 = _AES_INV_SBOX[s[5]], b10 = _AES_INV_SBOX[s[2]], b11 = _AES_INV_SBOX[s[15]];
+    const b12 = _AES_INV_SBOX[s[12]], b13 = _AES_INV_SBOX[s[9]], b14 = _AES_INV_SBOX[s[6]], b15 = _AES_INV_SBOX[s[3]];
+    const ro = r * 16;
+    s[0] = b0 ^ rk[ro]; s[1] = b1 ^ rk[ro + 1]; s[2] = b2 ^ rk[ro + 2]; s[3] = b3 ^ rk[ro + 3];
+    s[4] = b4 ^ rk[ro + 4]; s[5] = b5 ^ rk[ro + 5]; s[6] = b6 ^ rk[ro + 6]; s[7] = b7 ^ rk[ro + 7];
+    s[8] = b8 ^ rk[ro + 8]; s[9] = b9 ^ rk[ro + 9]; s[10] = b10 ^ rk[ro + 10]; s[11] = b11 ^ rk[ro + 11];
+    s[12] = b12 ^ rk[ro + 12]; s[13] = b13 ^ rk[ro + 13]; s[14] = b14 ^ rk[ro + 14]; s[15] = b15 ^ rk[ro + 15];
+    if (r > 0) {
+      for (let c = 0; c < 16; c += 4) {
+        const a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
+        const u = _xtime(_xtime(a0 ^ a2));
+        const v = _xtime(_xtime(a1 ^ a3));
+        const c0 = a0 ^ u, c1 = a1 ^ v, c2 = a2 ^ u, c3 = a3 ^ v;
+        const t = c0 ^ c1 ^ c2 ^ c3;
+        s[c] = c0 ^ t ^ _xtime(c0 ^ c1);
+        s[c + 1] = c1 ^ t ^ _xtime(c1 ^ c2);
+        s[c + 2] = c2 ^ t ^ _xtime(c2 ^ c3);
+        s[c + 3] = c3 ^ t ^ _xtime(c3 ^ c0);
+      }
+    }
+  }
+  for (let i = 0; i < 16; i += 1) out[outOff + i] = s[i];
+}
+
+function _ghashMul(x, y) {
+  const z = new Uint8Array(16);
+  const v = new Uint8Array(y);
+  for (let i = 0; i < 128; i += 1) {
+    if ((x[i >>> 3] & (0x80 >>> (i & 7))) !== 0) {
+      for (let j = 0; j < 16; j += 1) z[j] ^= v[j];
+    }
+    const lsb = v[15] & 1;
+    for (let j = 15; j > 0; j -= 1) v[j] = ((v[j] >>> 1) | ((v[j - 1] & 1) << 7)) & 0xff;
+    v[0] = v[0] >>> 1;
+    if (lsb) v[0] ^= 0xe1;
+  }
+  return z;
+}
+
+function _ghashUpdate(h, acc, data) {
+  let y = acc;
+  for (let off = 0; off < data.length; off += 16) {
+    const blk = new Uint8Array(16);
+    const take = Math.min(16, data.length - off);
+    for (let j = 0; j < take; j += 1) blk[j] = data[off + j];
+    for (let j = 0; j < 16; j += 1) y[j] ^= blk[j];
+    y = _ghashMul(y, h);
+  }
+  return y;
+}
+
+function _gcmInc32(cb) {
+  const next = new Uint8Array(cb);
+  let carry = 1;
+  for (let i = 15; i >= 12 && carry; i -= 1) {
+    const sum = next[i] + carry;
+    next[i] = sum & 0xff;
+    carry = sum >>> 8;
+  }
+  return next;
+}
+
+function _gcmGctr(exp, icb, inp) {
+  const out = new Uint8Array(inp.length);
+  let cb = new Uint8Array(icb);
+  const ks = new Uint8Array(16);
+  for (let off = 0; off < inp.length; off += 16) {
+    _aesEncBlock(exp, cb, 0, ks, 0);
+    const take = Math.min(16, inp.length - off);
+    for (let j = 0; j < take; j += 1) out[off + j] = inp[off + j] ^ ks[j];
+    cb = _gcmInc32(cb);
+  }
+  return out;
+}
+
+function _gcmComputeTag(exp, h, j0, aad, ct) {
+  let s = new Uint8Array(16);
+  const aadLen = aad ? aad.length : 0;
+  if (aadLen > 0) s = _ghashUpdate(h, s, aad);
+  if (ct.length > 0) s = _ghashUpdate(h, s, ct);
+  const lenBlk = new Uint8Array(16);
+  const dv = new DataView(lenBlk.buffer);
+  dv.setUint32(0, Math.floor((aadLen * 8) / 0x100000000), false);
+  dv.setUint32(4, (aadLen * 8) >>> 0, false);
+  dv.setUint32(8, Math.floor((ct.length * 8) / 0x100000000), false);
+  dv.setUint32(12, (ct.length * 8) >>> 0, false);
+  for (let i = 0; i < 16; i += 1) s[i] ^= lenBlk[i];
+  s = _ghashMul(s, h);
+  return _gcmGctr(exp, j0, s);
+}
+
+function _aesGcmRawEncrypt(key, iv, pt, aad) {
+  const exp = _aesExpandKey(key);
+  const h = new Uint8Array(16);
+  _aesEncBlock(exp, h, 0, h, 0);
+  const j0 = new Uint8Array(16);
+  j0.set(iv, 0);
+  j0[15] = 1;
+  const ct = _gcmGctr(exp, _gcmInc32(j0), pt);
+  const tag = _gcmComputeTag(exp, h, j0, aad, ct);
+  return { ct, tag };
+}
+
+function _aesGcmRawDecrypt(key, iv, ct, aad, tag) {
+  const exp = _aesExpandKey(key);
+  const h = new Uint8Array(16);
+  _aesEncBlock(exp, h, 0, h, 0);
+  const j0 = new Uint8Array(16);
+  j0.set(iv, 0);
+  j0[15] = 1;
+  const expected = _gcmComputeTag(exp, h, j0, aad, ct);
+  if (!timingSafeEqual(expected, tag)) {
+    throw _cryptoError("VAEL_CRYPTO_AUTH", "Authentication tag verification failed");
+  }
+  return _gcmGctr(exp, _gcmInc32(j0), ct);
+}
+
+function _aesCbcRawEncrypt(key, iv, pt, padding) {
+  const exp = _aesExpandKey(key);
+  let input = pt;
+  if (padding) {
+    const pad = 16 - (pt.length % 16);
+    input = new Uint8Array(pt.length + pad);
+    input.set(pt, 0);
+    for (let i = pt.length; i < input.length; i += 1) input[i] = pad;
+  } else if (pt.length % 16 !== 0) {
+    throw _cryptoError("VAEL_CRYPTO_PADDING", "Plaintext length must be a multiple of 16 when padding is disabled");
+  }
+  const out = new Uint8Array(input.length);
+  const prev = new Uint8Array(iv);
+  const blk = new Uint8Array(16);
+  for (let off = 0; off < input.length; off += 16) {
+    for (let j = 0; j < 16; j += 1) blk[j] = input[off + j] ^ prev[j];
+    _aesEncBlock(exp, blk, 0, out, off);
+    for (let j = 0; j < 16; j += 1) prev[j] = out[off + j];
+  }
+  return out;
+}
+
+function _aesCbcRawDecrypt(key, iv, ct, padding) {
+  if (ct.length === 0 || ct.length % 16 !== 0) {
+    throw _cryptoError("VAEL_CRYPTO_PADDING", "Ciphertext length must be a non-zero multiple of 16");
+  }
+  const exp = _aesExpandKey(key);
+  const out = new Uint8Array(ct.length);
+  const prev = new Uint8Array(iv);
+  const dec = new Uint8Array(16);
+  for (let off = 0; off < ct.length; off += 16) {
+    _aesDecBlock(exp, ct, off, dec, 0);
+    for (let j = 0; j < 16; j += 1) {
+      out[off + j] = dec[j] ^ prev[j];
+      prev[j] = ct[off + j];
+    }
+  }
+  if (!padding) return out;
+  const pad = out[out.length - 1];
+  if (pad < 1 || pad > 16) throw _cryptoError("VAEL_CRYPTO_PADDING", "Invalid PKCS#7 padding");
+  let bad = 0;
+  for (let i = out.length - pad; i < out.length; i += 1) bad |= out[i] ^ pad;
+  if (bad !== 0) throw _cryptoError("VAEL_CRYPTO_PADDING", "Invalid PKCS#7 padding");
+  return out.slice(0, out.length - pad);
+}
+
+// --- Cipher class (unforgeable brand) ---
+const _cipherSlots = new WeakMap();
+let _allowCipherCtor = false;
+
+class Cipher {
+  constructor() {
+    if (!_allowCipherCtor) throw new TypeError("Cipher cannot be constructed directly");
+  }
+  update(data) {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Cipher is closed");
+    if (st.finalized) throw _cryptoError("VAEL_CRYPTO_STATE", "Cipher already finalized");
+    st.chunks.push(_checkU8(data, "data", null));
+    return this;
+  }
+  setAAD(aad) {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Cipher is closed");
+    if (st.finalized) throw _cryptoError("VAEL_CRYPTO_STATE", "Cipher already finalized");
+    if (st.alg !== "aes-256-gcm") throw _cryptoError("VAEL_CRYPTO_ALGORITHM", "setAAD is only supported for GCM");
+    st.aad = _checkU8(aad, "aad", null);
+    return this;
+  }
+  setAuthTag(tag) {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Cipher is closed");
+    if (st.finalized) throw _cryptoError("VAEL_CRYPTO_STATE", "Cipher already finalized");
+    if (st.alg !== "aes-256-gcm" || st.isEncrypt) throw _cryptoError("VAEL_CRYPTO_STATE", "setAuthTag is only valid on GCM decryptor");
+    const t = _checkU8(tag, "tag", null);
+    if (t.length !== 16) throw _cryptoError("VAEL_CRYPTO_TAG", "Auth tag must be 16 bytes");
+    st.authTag = t;
+    return this;
+  }
+  getAuthTag() {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Cipher is closed");
+    if (!st.finalized || !st.isEncrypt || st.alg !== "aes-256-gcm") {
+      throw _cryptoError("VAEL_CRYPTO_STATE", "getAuthTag is only available after finalizing a GCM encryptor");
+    }
+    return new Uint8Array(st.authTag);
+  }
+  setAutoPadding(enabled) {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Cipher is closed");
+    if (st.finalized) throw _cryptoError("VAEL_CRYPTO_STATE", "Cipher already finalized");
+    if (st.alg !== "aes-256-cbc") throw new TypeError("setAutoPadding is only supported for CBC");
+    st.padding = Boolean(enabled);
+    return this;
+  }
+  final() {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    if (st.closed) throw _cryptoError("VAEL_CRYPTO_CLOSED", "Cipher is closed");
+    if (st.finalized) throw _cryptoError("VAEL_CRYPTO_STATE", "Cipher already finalized");
+    const data = _concatU8(st.chunks);
+    st.finalized = true;
+    if (st.alg === "aes-256-cbc") {
+      return st.isEncrypt
+        ? _aesCbcRawEncrypt(st.key, st.iv, data, st.padding)
+        : _aesCbcRawDecrypt(st.key, st.iv, data, st.padding);
+    }
+    if (st.isEncrypt) {
+      const res = _aesGcmRawEncrypt(st.key, st.iv, data, st.aad);
+      st.authTag = res.tag;
+      return res.ct;
+    }
+    if (!st.authTag) throw _cryptoError("VAEL_CRYPTO_TAG", "Auth tag must be set before finalizing GCM decryptor");
+    return _aesGcmRawDecrypt(st.key, st.iv, data, st.aad, st.authTag);
+  }
+  close() {
+    const st = _cipherSlots.get(this);
+    if (!st) throw new TypeError("Invalid Cipher receiver");
+    st.closed = true;
+    st.chunks = [];
+  }
+  dispose() {
+    this.close();
+  }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  Cipher.prototype[Symbol.dispose] = function () { this.close(); };
+}
+
+function _createCipher(isEncrypt, algorithm, key, iv, options) {
+  if (typeof algorithm !== "string") throw new TypeError("Algorithm must be a string");
+  const alg = algorithm.toLowerCase();
+  if (alg !== "aes-256-cbc" && alg !== "aes-256-gcm") {
+    throw _cryptoError("VAEL_CRYPTO_ALGORITHM", "Unsupported cipher algorithm: " + algorithm);
+  }
+  const k = _checkU8(key, "key", null);
+  if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "Key must be 32 bytes");
+  const ivBytes = _checkU8(iv, "iv", null);
+  const expectedIv = alg === "aes-256-cbc" ? 16 : 12;
+  if (ivBytes.length !== expectedIv) {
+    throw _cryptoError("VAEL_CRYPTO_IV", "IV must be " + expectedIv + " bytes for " + alg);
+  }
+  let padding = true;
+  if (options !== undefined) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const keys = _getOwnNames(options);
+    for (let i = 0; i < keys.length; i += 1) {
+      const ok = keys[i];
+      if (ok === "padding") {
+        if (alg !== "aes-256-cbc") throw new TypeError("padding option is not supported for " + alg);
+        if (typeof options.padding !== "boolean") throw new TypeError("padding option must be a boolean");
+        padding = options.padding;
+      } else {
+        throw new TypeError("Unknown cipher option: " + ok);
+      }
+    }
+  }
+  _allowCipherCtor = true;
+  let c;
+  try { c = new Cipher(); } finally { _allowCipherCtor = false; }
+  _cipherSlots.set(c, {
+    isEncrypt, alg, key: k, iv: ivBytes, padding,
+    aad: null, authTag: null, chunks: [], finalized: false, closed: false,
+  });
+  return c;
+}
+
+export function createEncryptor(algorithm, key, iv, options) {
+  return _createCipher(true, algorithm, key, iv, options);
+}
+
+export function createDecryptor(algorithm, key, iv, options) {
+  return _createCipher(false, algorithm, key, iv, options);
+}
+
+// --- Envelope encrypt / decrypt (6-byte header + 12-byte IV + ct + 16-byte tag = pt + 34) ---
+const _ENV_MAGIC = [0x56, 0x45, 0x01, 0x01, 0x00, 0x00];
+
+export function encrypt(key, plaintext, aad) {
+  if (arguments.length < 2) throw new TypeError("encrypt requires key and plaintext");
+  const k = _checkU8(key, "key", null);
+  if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "Envelope key must be 32 bytes");
+  const pt = _checkU8(plaintext, "plaintext", null);
+  const aadBytes = aad !== undefined ? _checkU8(aad, "aad", null) : null;
+  const iv = randomBytes(12);
+  const res = _aesGcmRawEncrypt(k, iv, pt, aadBytes);
+  const out = new Uint8Array(6 + 12 + res.ct.length + 16);
+  for (let i = 0; i < 6; i += 1) out[i] = _ENV_MAGIC[i];
+  out.set(iv, 6);
+  out.set(res.ct, 18);
+  out.set(res.tag, 18 + res.ct.length);
+  return out;
+}
+
+export function decrypt(key, envelope, aad) {
+  if (arguments.length < 2) throw new TypeError("decrypt requires key and envelope");
+  const k = _checkU8(key, "key", null);
+  if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "Envelope key must be 32 bytes");
+  const env = _checkU8(envelope, "envelope", null);
+  const aadBytes = aad !== undefined ? _checkU8(aad, "aad", null) : null;
+  if (env.length < 34) throw _cryptoError("VAEL_CRYPTO_FORMAT", "Envelope is truncated");
+  for (let i = 0; i < 6; i += 1) {
+    if (env[i] !== _ENV_MAGIC[i]) throw _cryptoError("VAEL_CRYPTO_FORMAT", "Invalid envelope header");
+  }
+  const iv = env.subarray(6, 18);
+  const ct = env.subarray(18, env.length - 16);
+  const tag = env.subarray(env.length - 16);
+  return _aesGcmRawDecrypt(k, iv, ct, aadBytes, tag);
+}
+
+// --- PBKDF2 & scrypt ---
+export function pbkdf2(algorithm, password, salt, iterations, keyLen) {
+  const spec = _getHashSpec(algorithm);
+  const pwdBytes = _toInputBytes(password, "password", null);
+  const saltBytes = _toInputBytes(salt, "salt", null);
+  if (typeof iterations !== "number" || !Number.isInteger(iterations) || iterations < 1 || iterations > 1000000) {
+    throw new RangeError("iterations must be an integer between 1 and 1000000");
+  }
+  if (typeof keyLen !== "number" || !Number.isInteger(keyLen) || keyLen < 1 || keyLen > 1024) {
+    throw new RangeError("keyLen must be an integer between 1 and 1024");
+  }
+  const blocks = Math.ceil(keyLen / spec.digestLen);
+  const out = new Uint8Array(keyLen);
+  const intBuf = new Uint8Array(4);
+  const dv = new DataView(intBuf.buffer);
+  for (let i = 1; i <= blocks; i += 1) {
+    dv.setUint32(0, i, false);
+    let u = _hmacRaw(spec, pwdBytes, _concatU8([saltBytes, intBuf]));
+    const t = new Uint8Array(u);
+    for (let j = 1; j < iterations; j += 1) {
+      u = _hmacRaw(spec, pwdBytes, u);
+      for (let k = 0; k < t.length; k += 1) t[k] ^= u[k];
+    }
+    const off = (i - 1) * spec.digestLen;
+    const take = Math.min(t.length, keyLen - off);
+    out.set(t.subarray(0, take), off);
+  }
+  return out;
+}
+
+export async function pbkdf2Async(algorithm, password, salt, iterations, keyLen) {
+  return pbkdf2(algorithm, password, salt, iterations, keyLen);
+}
+
+function _salsa20_8(b) {
+  const x = new Uint32Array(16);
+  for (let i = 0; i < 16; i += 1) x[i] = b[i];
+  for (let i = 0; i < 8; i += 2) {
+    x[4] ^= _rotl32((x[0] + x[12]) >>> 0, 7); x[8] ^= _rotl32((x[4] + x[0]) >>> 0, 9);
+    x[12] ^= _rotl32((x[8] + x[4]) >>> 0, 13); x[0] ^= _rotl32((x[12] + x[8]) >>> 0, 18);
+    x[9] ^= _rotl32((x[5] + x[1]) >>> 0, 7); x[13] ^= _rotl32((x[9] + x[5]) >>> 0, 9);
+    x[1] ^= _rotl32((x[13] + x[9]) >>> 0, 13); x[5] ^= _rotl32((x[1] + x[13]) >>> 0, 18);
+    x[14] ^= _rotl32((x[10] + x[6]) >>> 0, 7); x[2] ^= _rotl32((x[14] + x[10]) >>> 0, 9);
+    x[6] ^= _rotl32((x[2] + x[14]) >>> 0, 13); x[10] ^= _rotl32((x[6] + x[2]) >>> 0, 18);
+    x[3] ^= _rotl32((x[15] + x[11]) >>> 0, 7); x[7] ^= _rotl32((x[3] + x[15]) >>> 0, 9);
+    x[11] ^= _rotl32((x[7] + x[3]) >>> 0, 13); x[15] ^= _rotl32((x[11] + x[7]) >>> 0, 18);
+    x[1] ^= _rotl32((x[0] + x[3]) >>> 0, 7); x[2] ^= _rotl32((x[1] + x[0]) >>> 0, 9);
+    x[3] ^= _rotl32((x[2] + x[1]) >>> 0, 13); x[0] ^= _rotl32((x[3] + x[2]) >>> 0, 18);
+    x[6] ^= _rotl32((x[5] + x[4]) >>> 0, 7); x[7] ^= _rotl32((x[6] + x[5]) >>> 0, 9);
+    x[4] ^= _rotl32((x[7] + x[6]) >>> 0, 13); x[5] ^= _rotl32((x[4] + x[7]) >>> 0, 18);
+    x[11] ^= _rotl32((x[10] + x[9]) >>> 0, 7); x[8] ^= _rotl32((x[11] + x[10]) >>> 0, 9);
+    x[9] ^= _rotl32((x[8] + x[11]) >>> 0, 13); x[10] ^= _rotl32((x[9] + x[8]) >>> 0, 18);
+    x[12] ^= _rotl32((x[15] + x[14]) >>> 0, 7); x[13] ^= _rotl32((x[12] + x[15]) >>> 0, 9);
+    x[14] ^= _rotl32((x[13] + x[12]) >>> 0, 13); x[15] ^= _rotl32((x[14] + x[13]) >>> 0, 18);
+  }
+  for (let i = 0; i < 16; i += 1) b[i] = (b[i] + x[i]) >>> 0;
+}
+
+function _scryptBlockMix(src, dst, r, tmp) {
+  const lastOff = (2 * r - 1) * 16;
+  for (let i = 0; i < 16; i += 1) tmp[i] = src[lastOff + i];
+  for (let i = 0; i < 2 * r; i += 1) {
+    const off = i * 16;
+    for (let k = 0; k < 16; k += 1) tmp[k] ^= src[off + k];
+    _salsa20_8(tmp);
+    const outOff = ((i & 1) === 0 ? (i >>> 1) : (r + (i >>> 1))) * 16;
+    for (let k = 0; k < 16; k += 1) dst[outOff + k] = tmp[k];
+  }
+}
+
+function _scryptROMix(bytes, byteOffset, r, N) {
+  const words = 32 * r;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + byteOffset, words * 4);
+  let x = new Uint32Array(words);
+  let y = new Uint32Array(words);
+  const v = new Uint32Array(N * words);
+  const tmp = new Uint32Array(16);
+  for (let i = 0; i < words; i += 1) x[i] = view.getUint32(i * 4, true);
+  for (let i = 0; i < N; i += 1) {
+    v.set(x, i * words);
+    _scryptBlockMix(x, y, r, tmp);
+    const sw = x; x = y; y = sw;
+  }
+  const mask = N - 1;
+  const jOff = (2 * r - 1) * 16;
+  for (let i = 0; i < N; i += 1) {
+    const j = (x[jOff] & mask) * words;
+    for (let k = 0; k < words; k += 1) x[k] ^= v[j + k];
+    _scryptBlockMix(x, y, r, tmp);
+    const sw = x; x = y; y = sw;
+  }
+  for (let i = 0; i < words; i += 1) view.setUint32(i * 4, x[i], true);
+}
+
+export function scrypt(password, salt, keyLen, options = {}) {
+  const pwd = _toInputBytes(password, "password", null);
+  const slt = _toInputBytes(salt, "salt", null);
+  const N = Number(options && options.N !== undefined ? options.N : (options && options.cost !== undefined ? options.cost : 16384));
+  const r = Number(options && options.r !== undefined ? options.r : (options && options.blockSize !== undefined ? options.blockSize : 8));
+  const p = Number(options && options.p !== undefined ? options.p : (options && options.parallelization !== undefined ? options.parallelization : 1));
+  if (!Number.isInteger(N) || N <= 1 || (N & (N - 1)) !== 0) throw new RangeError("N must be a power of 2 > 1");
+  if (!Number.isInteger(r) || r < 1) throw new RangeError("r must be a positive integer");
+  if (!Number.isInteger(p) || p < 1) throw new RangeError("p must be a positive integer");
+  if (!Number.isInteger(keyLen) || keyLen < 1 || keyLen > 1024) throw new RangeError("keyLen out of range");
+  const blockBytes = 128 * r;
+  const b = pbkdf2("sha256", pwd, slt, 1, p * blockBytes);
+  for (let i = 0; i < p; i += 1) _scryptROMix(b, i * blockBytes, r, N);
+  return pbkdf2("sha256", pwd, b, 1, keyLen);
+}
+
+export async function scryptAsync(password, salt, keyLen, options) {
+  return scrypt(password, salt, keyLen, options);
+}
+
+// --- bcrypt (Eksblowfish) ---
+const _BCRYPT_B64 = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const _BCRYPT_INV = new Int8Array(128).fill(-1);
+for (let i = 0; i < 64; i += 1) _BCRYPT_INV[_BCRYPT_B64.charCodeAt(i)] = i;
+
+function _bcryptEncode(bytes, len) {
+  let out = "";
+  let off = 0;
+  while (off < len) {
+    let c1 = bytes[off++];
+    out += _BCRYPT_B64[(c1 >>> 2) & 0x3f];
+    c1 = (c1 & 0x03) << 4;
+    if (off >= len) { out += _BCRYPT_B64[c1 & 0x3f]; break; }
+    let c2 = bytes[off++];
+    c1 |= (c2 >>> 4) & 0x0f;
+    out += _BCRYPT_B64[c1 & 0x3f];
+    c1 = (c2 & 0x0f) << 2;
+    if (off >= len) { out += _BCRYPT_B64[c1 & 0x3f]; break; }
+    c2 = bytes[off++];
+    c1 |= (c2 >>> 6) & 0x03;
+    out += _BCRYPT_B64[c1 & 0x3f];
+    out += _BCRYPT_B64[c2 & 0x3f];
+  }
+  return out;
+}
+
+function _bcryptDecode(str, maxBytes) {
+  const out = new Uint8Array(maxBytes);
+  let off = 0, olen = 0;
+  const slen = str.length;
+  while (off < slen - 1 && olen < maxBytes) {
+    const c1 = _BCRYPT_INV[str.charCodeAt(off++) & 127];
+    const c2 = _BCRYPT_INV[str.charCodeAt(off++) & 127];
+    if (c1 < 0 || c2 < 0) return null;
+    out[olen++] = ((c1 << 2) | ((c2 & 0x30) >>> 4)) & 0xff;
+    if (olen >= maxBytes || off >= slen) break;
+    const c3 = _BCRYPT_INV[str.charCodeAt(off++) & 127];
+    if (c3 < 0) return null;
+    out[olen++] = (((c2 & 0x0f) << 4) | ((c3 & 0x3c) >>> 2)) & 0xff;
+    if (olen >= maxBytes || off >= slen) break;
+    const c4 = _BCRYPT_INV[str.charCodeAt(off++) & 127];
+    if (c4 < 0) return null;
+    out[olen++] = (((c3 & 0x03) << 6) | c4) & 0xff;
+  }
+  return olen === maxBytes ? out : null;
+}
+
+const _BF_P = new Uint32Array([
+  0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344, 0xa4093822, 0x299f31d0,
+  0x082efa98, 0xec4e6c89, 0x452821e6, 0x38d01377, 0xbe5466cf, 0x34e90c6c,
+  0xc0ac29b7, 0xc97c50dd, 0x3f84d5b5, 0xb5470917, 0x9216d5d9, 0x8979fb1b,
+]);
+
+const _BF_S = new Uint32Array([
+  0xd1310ba6, 0x98dfb5ac, 0x2ffd72db, 0xd01adfb7, 0xb8e1afed, 0x6a267e96, 0xba7c9045, 0xf12c7f99,
+  0x24a19947, 0xb3916cf7, 0x0801f2e2, 0x858efc16, 0x636920d8, 0x71574e69, 0xa458fea3, 0xf4933d7e,
+  0x0d95748f, 0x728eb658, 0x718bcd58, 0x82154aee, 0x7b54a41d, 0xc25a59b5, 0x9c30d539, 0x2af26013,
+  0xc5d1b023, 0x286085f0, 0xca417918, 0xb8db38ef, 0x8e79dcb0, 0x603a180e, 0x6c9e0e8b, 0xb01e8a3e,
+  0xd71577c1, 0xbd314b27, 0x78af2fda, 0x55605c60, 0xe65525f3, 0xaa55ab94, 0x57489862, 0x63e81440,
+  0x55ca396a, 0x2aab10b6, 0xb4cc5c34, 0x1141e8ce, 0xa15486af, 0x7c72e993, 0xb3ee1411, 0x636fbc2a,
+  0x2ba9c55d, 0x741831f6, 0xce5c3e16, 0x9b87931e, 0xafd6ba33, 0x6c24cf5c, 0x7a325381, 0x28958677,
+  0x3b8f4898, 0x6b4bb9af, 0xc4bfe81b, 0x66282193, 0x61d809cc, 0xfb21a991, 0x487cac60, 0x5dec8032,
+  0xef845d5d, 0xe98575b1, 0xdc262302, 0xeb651b88, 0x23893e81, 0xd396acc5, 0x0f6d6ff3, 0x83f44239,
+  0x2e0b4482, 0xa4842004, 0x69c8f04a, 0x9e1f9b5e, 0x21c66842, 0xf6e96c9a, 0x670c9c61, 0xabd388f0,
+  0x6a51a0d2, 0xd8542f68, 0x960fa728, 0xab5133a3, 0x6eef0b6c, 0x137a3be4, 0xba3bf050, 0x7efb2a98,
+  0xa1f1651d, 0x39af0176, 0x66ca593e, 0x82430e88, 0x8cee8619, 0x456f9fb4, 0x7d84a5c3, 0x3b8b5ebe,
+  0xe06f75d8, 0x85c12073, 0x401a449f, 0x56c16aa6, 0x4ed3aa62, 0x363f7706, 0x1bfedf72, 0x429b023d,
+  0x37d0d724, 0xd00a1248, 0xdb0fead3, 0x49f1c09b, 0x075372c9, 0x80991b7b, 0x25d479d8, 0xf6e8def7,
+  0xe3fe501a, 0xb6794c3b, 0x976ce0bd, 0x04c006ba, 0xc1a94fb6, 0x409f60c4, 0x5e5c9ec2, 0x196a2463,
+  0x68fb6faf, 0x3e6c53b5, 0x1339b2eb, 0x3b52ec6f, 0x6dfc511f, 0x9b30952c, 0xcc814544, 0xaf5ebd09,
+  0xbee3d004, 0xde334afd, 0x660f2807, 0x192e4bb3, 0xc0cba857, 0x45c8740f, 0xd20b5f39, 0xb9d3fbdb,
+  0x5579c0bd, 0x1a60320a, 0xd6a100c6, 0x402c7279, 0x679f25fe, 0xfb1fa3cc, 0x8ea5e9f8, 0xdb3222f8,
+  0x3c7516df, 0xfd616b15, 0x2f501ec8, 0xad0552ab, 0x323db5fa, 0xfd238760, 0x53317b48, 0x3e00df82,
+  0x9e5c57bb, 0xca6f8ca0, 0x1a87562e, 0xdf1769db, 0xd542a8f6, 0x287effc3, 0xac6732c6, 0x8c4f5573,
+  0x695b27b0, 0xbbca58c8, 0xe1ffa35d, 0xb8f011a0, 0x10fa3d98, 0xfd2183b8, 0x4afcb56c, 0x2dd1d35b,
+  0x9a53e479, 0xb6f84565, 0xd28e49bc, 0x4bfb9790, 0xe1ddf2da, 0xa4cb7e33, 0x62fb1341, 0xcee4c6e8,
+  0xef20cada, 0x36774c01, 0xd07e9efe, 0x2bf11fb4, 0x95dbda4d, 0xae909198, 0xeaad8e71, 0x6b93d5a0,
+  0xd08ed1d0, 0xafc725e0, 0x8e3c5b2f, 0x8e7594b7, 0x8ff6e2fb, 0xf2122b64, 0x8888b812, 0x900df01c,
+  0x4fad5ea0, 0x688fc31c, 0xd1cff191, 0xb3a8c1ad, 0x2f2f2218, 0xbe0e1777, 0xea752dfe, 0x8b021fa1,
+  0xe5a0cc0f, 0xb56f74e8, 0x18acf3d6, 0xce89e299, 0xb4a84fe0, 0xfd13e0b7, 0x7cc43b81, 0xd2ada8d9,
+  0x165fa266, 0x80957705, 0x93cc7314, 0x211a1477, 0xe6ad2065, 0x77b5fa86, 0xc75442f5, 0xfb9d35cf,
+  0xebcdaf0c, 0x7b3e89a0, 0xd6411bd3, 0xae1e7e49, 0x00250e2d, 0x2071b35e, 0x226800bb, 0x57b8e0af,
+  0x2464369b, 0xf009b91e, 0x5563911d, 0x59dfa6aa, 0x78c14389, 0xd95a537f, 0x207d5ba2, 0x02e5b9c5,
+  0x83260376, 0x6295cfa9, 0x11c81968, 0x4e734a41, 0xb3472dca, 0x7b14a94a, 0x1b510052, 0x9a532915,
+  0xd60f573f, 0xbc9bc6e4, 0x2b60a476, 0x81e67400, 0x08ba6fb5, 0x571be91f, 0xf296ec6b, 0x2a0dd915,
+  0xb6636521, 0xe7b9f9b6, 0xff34052e, 0xc5855664, 0x53b02d5d, 0xa99f8fa1, 0x08ba4799, 0x6e85076a,
+  0x4b7a70e9, 0xb5b32944, 0xdb75092e, 0xc4192623, 0xad6ea6b0, 0x49a7df7d, 0x9cee60b8, 0x8fedb266,
+  0xecaa8c71, 0x699a17ff, 0x5664526c, 0xc2b19ee1, 0x193602a5, 0x75094c29, 0xa0591340, 0xe4183a3e,
+  0x3f54989a, 0x5b429d65, 0x6b8fe4d6, 0x99f73fd6, 0xa1d29c07, 0xefe830f5, 0x4d2d38e6, 0xf0255dc1,
+  0x4cdd2086, 0x8470eb26, 0x6382e9c6, 0x021ecc5e, 0x09686b3f, 0x3ebaefc9, 0x3c971814, 0x6b6a70a1,
+  0x687f3584, 0x52a0e286, 0xb79c5305, 0xaa500737, 0x3e07841c, 0x7fdeae5c, 0x8e7d44ec, 0x5716f2b8,
+  0xb03ada37, 0xf0500c0d, 0xf01c1f04, 0x0200b3ff, 0xae0cf51a, 0x3cb574b2, 0x25837a58, 0xdc0921bd,
+  0xd19113f9, 0x7ca92ff6, 0x94324773, 0x22f54701, 0x3ae5e581, 0x37c2dadc, 0xc8b57634, 0x9af3dda7,
+  0xa9446146, 0x0fd0030e, 0xecc8c73e, 0xa4751e41, 0xe238cd99, 0x3bea0e2f, 0x3280bba1, 0x183eb331,
+  0x4e548b38, 0x4f6db908, 0x6f420d03, 0xf60a04bf, 0x2cb81290, 0x24977c79, 0x5679b072, 0xbcaf89af,
+  0xde9a771f, 0xd9930810, 0xb38bae12, 0xdccf3f2e, 0x5512721f, 0x2e6b7124, 0x501adde6, 0x9f84cd87,
+  0x7a584718, 0x7408da17, 0xbc9f9abc, 0xe94b7d8c, 0xec7aec3a, 0xdb851dfa, 0x63094366, 0xc464c3d2,
+  0xef1c1847, 0x3215d908, 0xdd433b37, 0x24c2ba16, 0x12a14d43, 0x2a65c451, 0x50940002, 0x133ae4dd,
+  0x71dff89e, 0x10314e55, 0x81ac77d6, 0x5f11199b, 0x043556f1, 0xd7a3c76b, 0x3c11183b, 0x5924a509,
+  0xf28fe6ed, 0x97f1fbfa, 0x9ebabf2c, 0x1e153c6e, 0x86e34570, 0xeae96fb1, 0x860e5e0a, 0x5a3e2ab3,
+  0x771fe71c, 0x4e3d06fa, 0x2965dcb9, 0x99e71d0f, 0x803e89d6, 0x5266c825, 0x2e4cc978, 0x9c10b36a,
+  0xc6150eba, 0x94e2ea78, 0xa5fc3c53, 0x1e0a2df4, 0xf2f74ea7, 0x361d2b3d, 0x1939260f, 0x19c27960,
+  0x5223a708, 0xf71312b6, 0xebadfe6e, 0xeac31f66, 0xe3bc4595, 0xa67bc883, 0xb17f37d1, 0x018cff28,
+  0xc332ddef, 0xbe6c5aa5, 0x65582185, 0x68ab9802, 0xeecea50f, 0xdb2f953b, 0x2aef7dad, 0x5b6e2f84,
+  0x1521b628, 0x29076170, 0xecdd4775, 0x619f1510, 0x13cca830, 0xeb61bd96, 0x0334fe1e, 0xaa0363cf,
+  0xb5735c90, 0x4c70a239, 0xd59e9e0b, 0xcbaade14, 0xeecc86bc, 0x60622ca7, 0x9cab5cab, 0xb2f3846e,
+  0x648b1eaf, 0x19bdf0ca, 0xa02369b9, 0x655abb50, 0x40685a32, 0x3c2ab4b3, 0x319ee9d5, 0xc021b8f7,
+  0x9b540b19, 0x875fa099, 0x95f7997e, 0x623d7da8, 0xf837889a, 0x97e32d77, 0x11ed935f, 0x16681281,
+  0x0e358829, 0xc7e61fd6, 0x96dedfa1, 0x7858ba99, 0x57f584a5, 0x1b227263, 0x9b83c3ff, 0x1ac24696,
+  0xcdb30aeb, 0x532e3054, 0x8fd948e4, 0x6dbc3128, 0x58ebf2ef, 0x34c6ffea, 0xfe28ed61, 0xee7c3c73,
+  0x5d4a14d9, 0xe864b7e3, 0x42105d14, 0x203e13e0, 0x45eee2b6, 0xa3aaabea, 0xdb6c4f15, 0xfacb4fd0,
+  0xc742f442, 0xef6abbb5, 0x654f3b1d, 0x41cd2105, 0xd81e799e, 0x86854dc7, 0xe44b476a, 0x3d816250,
+  0xcf62a1f2, 0x5b8d2646, 0xfc8883a0, 0xc1c7b6a3, 0x7f1524c3, 0x69cb7492, 0x47848a0b, 0x5692b285,
+  0x095bbf00, 0xad19489d, 0x1462b174, 0x23820e00, 0x58428d2a, 0x0c55f5ea, 0x1dadf43e, 0x233f7061,
+  0x3372f092, 0x8d937e41, 0xd65fecf1, 0x6c223bdb, 0x7cde3759, 0xcbee7460, 0x4085f2a7, 0xce77326e,
+  0xa6078084, 0x19f8509e, 0xe8efd855, 0x61d99735, 0xa969a7aa, 0xc50c06c2, 0x5a04abfc, 0x800bcadc,
+  0x9e447a2e, 0xc3453484, 0xfdd56705, 0x0e1e9ec9, 0xdb73dbd3, 0x105588cd, 0x675fda79, 0xe3674340,
+  0xc5c43465, 0x713e38d8, 0x3d28f89e, 0xf16dff20, 0x153e21e7, 0x8fb03d4a, 0xe6e39f2b, 0xdb83adf7,
+  0xe93d5a68, 0x948140f7, 0xf64c261c, 0x94692934, 0x411520f7, 0x7602d4f7, 0xbcf46b2e, 0xd4a20068,
+  0xd4082471, 0x3320f46a, 0x43b7d4b7, 0x500061af, 0x1e39f62e, 0x97244546, 0x14214f74, 0xbf8b8840,
+  0x4d95fc1d, 0x96b591af, 0x70f4ddd3, 0x66a02f45, 0xbfbc09ec, 0x03bd9785, 0x7fac6dd0, 0x31cb8504,
+  0x96eb27b3, 0x55fd3941, 0xda2547e6, 0xabca0a9a, 0x28507825, 0x530429f4, 0x0a2c86da, 0xe9b66dfb,
+  0x68dc1462, 0xd7486900, 0x680ec0a4, 0x27a18dee, 0x4f3ffea2, 0xe887ad8c, 0xb58ce006, 0x7af4d6b6,
+  0xaace1e7c, 0xd3375fec, 0xce78a399, 0x406b2a42, 0x20fe9e35, 0xd9f385b9, 0xee39d7ab, 0x3b124e8b,
+  0x1dc9faf7, 0x4b6d1856, 0x26a36631, 0xeae397b2, 0x3a6efa74, 0xdd5b4332, 0x6841e7f7, 0xca7820fb,
+  0xfb0af54e, 0xd8feb397, 0x454056ac, 0xba489527, 0x55533a3a, 0x20838d87, 0xfe6ba9b7, 0xd096954b,
+  0x55a867bc, 0xa1159a58, 0xcca92963, 0x99e1db33, 0xa62a4a56, 0x3f3125f9, 0x5ef47e1c, 0x9029317c,
+  0xfdf8e802, 0x04272f70, 0x80bb155c, 0x05282ce3, 0x95c11548, 0xe4c66d22, 0x48c1133f, 0xc70f86dc,
+  0x07f9c9ee, 0x41041f0f, 0x404779a4, 0x5d886e17, 0x325f51eb, 0xd59bc0d1, 0xf2bcc18f, 0x41113564,
+  0x257b7834, 0x602a9c60, 0xdff8e8a3, 0x1f636c1b, 0x0e12b4c2, 0x02e1329e, 0xaf664fd1, 0xcad18115,
+  0x6b2395e0, 0x333e92e1, 0x3b240b62, 0xeebeb922, 0x85b2a20e, 0xe6ba0d99, 0xde720c8c, 0x2da2f728,
+  0xd0127845, 0x95b794fd, 0x647d0862, 0xe7ccf5f0, 0x5449a36f, 0x877d48fa, 0xc39dfd27, 0xf33e8d1e,
+  0x0a476341, 0x992eff74, 0x3a6f6eab, 0xf4f8fd37, 0xa812dc60, 0xa1ebddf8, 0x991be14c, 0xdb6e6b0d,
+  0xc67b5510, 0x6d672c37, 0x2765d43b, 0xdcd0e804, 0xf1290dc7, 0xcc00ffa3, 0xb5390f92, 0x690fed0b,
+  0x667b9ffb, 0xcedb7d9c, 0xa091cf0b, 0xd9155ea3, 0xbb132f88, 0x515bad24, 0x7b9479bf, 0x763bd6eb,
+  0x37392eb3, 0xcc115979, 0x8026e297, 0xf42e312d, 0x6842ada7, 0xc66a2b3b, 0x12754ccc, 0x782ef11c,
+  0x6a124237, 0xb79251e7, 0x06a1bbe6, 0x4bfb6350, 0x1a6b1018, 0x11caedfa, 0x3d25bdd8, 0xe2e1c3c9,
+  0x44421659, 0x0a121386, 0xd90cec6e, 0xd5abea2a, 0x64af674e, 0xda86a85f, 0xbebfe988, 0x64e4c3fe,
+  0x9dbc8057, 0xf0f7c086, 0x60787bf8, 0x6003604d, 0xd1fd8346, 0xf6381fb0, 0x7745ae04, 0xd736fccc,
+  0x83426b33, 0xf01eab71, 0xb0804187, 0x3c005e5f, 0x77a057be, 0xbde8ae24, 0x55464299, 0xbf582e61,
+  0x4e58f48f, 0xf2ddfda2, 0xf474ef38, 0x8789bdc2, 0x5366f9c3, 0xc8b38e74, 0xb475f255, 0x46fcd9b9,
+  0x7aeb2661, 0x8b1ddf84, 0x846a0e79, 0x915f95e2, 0x466e598e, 0x20b45770, 0x8cd55591, 0xc902de4c,
+  0xb90bace1, 0xbb8205d0, 0x11a86248, 0x7574a99e, 0xb77f19b6, 0xe0a9dc09, 0x662d09a1, 0xc4324633,
+  0xe85a1f02, 0x09f0be8c, 0x4a99a025, 0x1d6efe10, 0x1ab93d1d, 0x0ba5a4df, 0xa186f20f, 0x2868f169,
+  0xdcb7da83, 0x573906fe, 0xa1e2ce9b, 0x4fcd7f52, 0x50115e01, 0xa70683fa, 0xa002b5c4, 0x0de6d027,
+  0x9af88c27, 0x773f8641, 0xc3604c06, 0x61a806b5, 0xf0177a28, 0xc0f586e0, 0x006058aa, 0x30dc7d62,
+  0x11e69ed7, 0x2338ea63, 0x53c2dd94, 0xc2c21634, 0xbbcbee56, 0x90bcb6de, 0xebfc7da1, 0xce591d76,
+  0x6f05e409, 0x4b7c0188, 0x39720a3d, 0x7c927c24, 0x86e3725f, 0x724d9db9, 0x1ac15bb4, 0xd39eb8fc,
+  0xed545578, 0x08fca5b5, 0xd83d7cd3, 0x4dad0fc4, 0x1e50ef5e, 0xb161e6f8, 0xa28514d9, 0x6c51133c,
+  0x6fd5c7e7, 0x56e14ec4, 0x362abfce, 0xddc6c837, 0xd79a3234, 0x92638212, 0x670efa8e, 0x406000e0,
+  0x3a39ce37, 0xd3faf5cf, 0xabc27737, 0x5ac52d1b, 0x5cb0679e, 0x4fa33742, 0xd3822740, 0x99bc9bbe,
+  0xd5118e9d, 0xbf0f7315, 0xd62d1c7e, 0xc700c47b, 0xb78c1b6b, 0x21a19045, 0xb26eb1be, 0x6a366eb4,
+  0x5748ab2f, 0xbc946e79, 0xc6a376d2, 0x6549c2c8, 0x530ff8ee, 0x468dde7d, 0xd5730a1d, 0x4cd04dc6,
+  0x2939bbdb, 0xa9ba4650, 0xac9526e8, 0xbe5ee304, 0xa1fad5f0, 0x6a2d519a, 0x63ef8ce2, 0x9a86ee22,
+  0xc089c2b8, 0x43242ef6, 0xa51e03aa, 0x9cf2d0a4, 0x83c061ba, 0x9be96a4d, 0x8fe51550, 0xba645bd6,
+  0x2826a2f9, 0xa73a3ae1, 0x4ba99586, 0xef5562e9, 0xc72fefd3, 0xf752f7da, 0x3f046f69, 0x77fa0a59,
+  0x80e4a915, 0x87b08601, 0x9b09e6ad, 0x3b3ee593, 0xe990fd5a, 0x9e34d797, 0x2cf0b7d9, 0x022b8b51,
+  0x96d5ac3a, 0x017da67d, 0xd1cf3ed6, 0x7c7d2d28, 0x1f9f25cf, 0xadf2b89b, 0x5ad6b472, 0x5a88f54c,
+  0xe029ac71, 0xe019a5e6, 0x47b0acfd, 0xed93fa9b, 0xe8d3c48d, 0x283b57cc, 0xf8d56629, 0x79132e28,
+  0x785f0191, 0xed756055, 0xf7960e44, 0xe3d35e8c, 0x15056dd4, 0x88f46dba, 0x03a16125, 0x0564f0bd,
+  0xc3eb9e15, 0x3c9057a2, 0x97271aec, 0xa93a072a, 0x1b3f6d9b, 0x1e6321f5, 0xf59c66fb, 0x26dcf319,
+  0x7533d928, 0xb155fdf5, 0x03563482, 0x8aba3cbb, 0x28517711, 0xc20ad9f8, 0xabcc5167, 0xccad925f,
+  0x4de81751, 0x3830dc8e, 0x379d5862, 0x9320f991, 0xea7a90c2, 0xfb3e7bce, 0x5121ce64, 0x774fbe32,
+  0xa8b6e37e, 0xc3293d46, 0x48de5369, 0x6413e680, 0xa2ae0810, 0xdd6db224, 0x69852dfd, 0x09072166,
+  0xb39a460a, 0x6445c0dd, 0x586cdecf, 0x1c20c8ae, 0x5bbef7dd, 0x1b588d40, 0xccd2017f, 0x6bb4e3bb,
+  0xdda26a7e, 0x3a59ff45, 0x3e350a44, 0xbcb4cdd5, 0x72eacea8, 0xfa6484bb, 0x8d6612ae, 0xbf3c6f47,
+  0xd29be463, 0x542f5d9e, 0xaec2771b, 0xf64e6370, 0x740e0d8d, 0xe75b1357, 0xf8721671, 0xaf537d5d,
+  0x4040cb08, 0x4eb4e2cc, 0x34d2466a, 0x0115af84, 0xe1b00428, 0x95983a1d, 0x06b89fb4, 0xce6ea048,
+  0x6f3f3b82, 0x3520ab82, 0x011a1d4b, 0x277227f8, 0x611560b1, 0xe7933fdc, 0xbb3a792b, 0x344525bd,
+  0xa08839e1, 0x51ce794b, 0x2f32c9b7, 0xa01fbac9, 0xe01cc87e, 0xbcc7d1f6, 0xcf0111c3, 0xa1e8aac7,
+  0x1a908749, 0xd44fbd9a, 0xd0dadecb, 0xd50ada38, 0x0339c32a, 0xc6913667, 0x8df9317c, 0xe0b12b4f,
+  0xf79e59b7, 0x43f5bb3a, 0xf2d519ff, 0x27d9459c, 0xbf97222c, 0x15e6fc2a, 0x0f91fc71, 0x9b941525,
+  0xfae59361, 0xceb69ceb, 0xc2a86459, 0x12baa8d1, 0xb6c1075e, 0xe3056a0c, 0x10d25065, 0xcb03a442,
+  0xe0ec6e0e, 0x1698db3b, 0x4c98a0be, 0x3278e964, 0x9f1f9532, 0xe0d392df, 0xd3a0342b, 0x8971f21e,
+  0x1b0a7441, 0x4ba3348c, 0xc5be7120, 0xc37632d8, 0xdf359f8d, 0x9b992f2e, 0xe60b6f47, 0x0fe3f11d,
+  0xe54cda54, 0x1edad891, 0xce6279cf, 0xcd3e7e6f, 0x1618b166, 0xfd2c1d05, 0x848fd2c5, 0xf6fb2299,
+  0xf523f357, 0xa6327623, 0x93a83531, 0x56cccd02, 0xacf08162, 0x5a75ebb5, 0x6e163697, 0x88d273cc,
+  0xde966292, 0x81b949d0, 0x4c50901b, 0x71c65614, 0xe6c6c7bd, 0x327a140a, 0x45e1d006, 0xc3f27b9a,
+  0xc9aa53fd, 0x62a80f00, 0xbb25bfe2, 0x35bdd2f6, 0x71126905, 0xb2040222, 0xb6cbcf7c, 0xcd769c2b,
+  0x53113ec0, 0x1640e3d3, 0x38abbd60, 0x2547adf0, 0xba38209c, 0xf746ce76, 0x77afa1c5, 0x20756060,
+  0x85cbfe4e, 0x8ae88dd8, 0x7aaaf9b0, 0x4cf9aa7e, 0x1948c25c, 0x02fb8a8c, 0x01c36ae4, 0xd6ebe1f9,
+  0x90d4f869, 0xa65cdea0, 0x3f09252d, 0xc208e69f, 0xb74e6132, 0xce77e25b, 0x578fdfe3, 0x3ac372e6,
+]);
+
+function _bfEncipher(P, S, lr, off) {
+  let l = lr[off], r = lr[off + 1];
+  l ^= P[0];
+  for (let i = 0; i < 16; i += 2) {
+    let f = (S[(l >>> 24) & 0xff] + S[256 + ((l >>> 16) & 0xff)]) >>> 0;
+    f = ((f ^ S[512 + ((l >>> 8) & 0xff)]) + S[768 + (l & 0xff)]) >>> 0;
+    r = (r ^ f ^ P[i + 1]) >>> 0;
+    f = (S[(r >>> 24) & 0xff] + S[256 + ((r >>> 16) & 0xff)]) >>> 0;
+    f = ((f ^ S[512 + ((r >>> 8) & 0xff)]) + S[768 + (r & 0xff)]) >>> 0;
+    l = (l ^ f ^ P[i + 2]) >>> 0;
+  }
+  lr[off] = (r ^ P[17]) >>> 0;
+  lr[off + 1] = l >>> 0;
+}
+
+function _bfStreamWord(data, offRef) {
+  let word = 0;
+  for (let i = 0; i < 4; i += 1) {
+    word = ((word << 8) | data[offRef[0]]) >>> 0;
+    offRef[0] = (offRef[0] + 1) % data.length;
+  }
+  return word;
+}
+
+function _bfEksKey(P, S, salt, key) {
+  const koff = [0], soff = [0];
+  for (let i = 0; i < 18; i += 1) P[i] = (P[i] ^ _bfStreamWord(key, koff)) >>> 0;
+  const lr = new Uint32Array(2);
+  for (let i = 0; i < 18; i += 2) {
+    lr[0] = (lr[0] ^ _bfStreamWord(salt, soff)) >>> 0;
+    lr[1] = (lr[1] ^ _bfStreamWord(salt, soff)) >>> 0;
+    _bfEncipher(P, S, lr, 0);
+    P[i] = lr[0]; P[i + 1] = lr[1];
+  }
+  for (let i = 0; i < 1024; i += 2) {
+    lr[0] = (lr[0] ^ _bfStreamWord(salt, soff)) >>> 0;
+    lr[1] = (lr[1] ^ _bfStreamWord(salt, soff)) >>> 0;
+    _bfEncipher(P, S, lr, 0);
+    S[i] = lr[0]; S[i + 1] = lr[1];
+  }
+}
+
+function _bfKey(P, S, data) {
+  const off = [0];
+  for (let i = 0; i < 18; i += 1) P[i] = (P[i] ^ _bfStreamWord(data, off)) >>> 0;
+  const lr = new Uint32Array(2);
+  for (let i = 0; i < 18; i += 2) {
+    _bfEncipher(P, S, lr, 0);
+    P[i] = lr[0]; P[i + 1] = lr[1];
+  }
+  for (let i = 0; i < 1024; i += 2) {
+    _bfEncipher(P, S, lr, 0);
+    S[i] = lr[0]; S[i + 1] = lr[1];
+  }
+}
+
+function _bcryptRaw(pwBytes, saltBytes, cost) {
+  const key = new Uint8Array(pwBytes.length + 1);
+  key.set(pwBytes, 0);
+  key[pwBytes.length] = 0;
+  const P = new Uint32Array(_BF_P);
+  const S = new Uint32Array(_BF_S);
+  _bfEksKey(P, S, saltBytes, key);
+  const rounds = 1 << cost;
+  for (let r = 0; r < rounds; r += 1) {
+    _bfKey(P, S, key);
+    _bfKey(P, S, saltBytes);
+  }
+  const cdata = new Uint32Array([
+    0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274,
+  ]);
+  for (let i = 0; i < 64; i += 1) {
+    _bfEncipher(P, S, cdata, 0);
+    _bfEncipher(P, S, cdata, 2);
+    _bfEncipher(P, S, cdata, 4);
+  }
+  const out = new Uint8Array(24);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < 6; i += 1) dv.setUint32(i * 4, cdata[i], false);
+  return out;
+}
+
+export function bcryptHash(password, cost = 10) {
+  const pwBytes = _toInputBytes(password, "password", null);
+  if (pwBytes.length > 72) {
+    throw _cryptoError("VAEL_CRYPTO_LIMIT", "bcrypt password exceeds 72 bytes");
+  }
+  if (typeof cost !== "number" || !Number.isInteger(cost) || cost < 4 || cost > 16) {
+    throw new RangeError("bcrypt cost must be an integer between 4 and 16");
+  }
+  const salt = randomBytes(16);
+  const digest = _bcryptRaw(pwBytes, salt, cost);
+  const costStr = String(cost).padStart(2, "0");
+  return "$" + "2b$" + costStr + "$" + _bcryptEncode(salt, 16) + _bcryptEncode(digest, 23);
+}
+
+export async function bcryptHashAsync(password, cost = 10) {
+  return bcryptHash(password, cost);
+}
+
+export function bcryptVerify(password, hash) {
+  const pwBytes = _toInputBytes(password, "password", null);
+  if (typeof hash !== "string") throw new TypeError("bcrypt hash must be a string");
+  if (hash.length !== 60 || pwBytes.length > 72) return false;
+  if (hash[0] !== "$" || hash[3] !== "$" || hash[6] !== "$") return false;
+  const ver = hash.slice(1, 3);
+  if (ver !== "2a" && ver !== "2b" && ver !== "2y") return false;
+  const costStr = hash.slice(4, 6);
+  if (!/^[0-9]{2}$/.test(costStr)) return false;
+  const cost = Number.parseInt(costStr, 10);
+  if (cost < 4 || cost > 16) return false;
+  const saltStr = hash.slice(7, 29);
+  const saltBytes = _bcryptDecode(saltStr, 16);
+  if (!saltBytes) return false;
+  const digest = _bcryptRaw(pwBytes, saltBytes, cost);
+  const computed = "$" + ver + "$" + costStr + "$" + saltStr + _bcryptEncode(digest, 23);
+  return timingSafeEqual(_utf8Encode(computed), _utf8Encode(hash));
+}
+
+export async function bcryptVerifyAsync(password, hash) {
+  return bcryptVerify(password, hash);
+}
+
+// --- Shamir Secret Sharing over GF(256) (poly 0x11b) ---
+const _GF_EXP = new Uint8Array(512);
+const _GF_LOG = new Uint8Array(256);
+{
+  let x = 1;
+  for (let i = 0; i < 255; i += 1) {
+    _GF_EXP[i] = x;
+    _GF_LOG[x] = i;
+    const hi = x & 0x80;
+    x = (x << 1) & 0xff;
+    if (hi) x ^= 0x1b;
+    x ^= _GF_EXP[i];
+  }
+  for (let i = 255; i < 512; i += 1) _GF_EXP[i] = _GF_EXP[i - 255];
+}
+function _gfMul(a, b) {
+  if (a === 0 || b === 0) return 0;
+  return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]];
+}
+function _gfDiv(a, b) {
+  if (b === 0) throw new RangeError("GF(256) division by zero");
+  if (a === 0) return 0;
+  return _GF_EXP[_GF_LOG[a] + 255 - _GF_LOG[b]];
+}
+
+export function shamirSplit(secret, threshold, shares) {
+  const sec = _checkU8(secret, "secret", "VAEL_CRYPTO_SHAMIR_SHARED");
+  if (sec.length === 0) throw new RangeError("secret must not be empty");
+  if (typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 2 || threshold > 255) {
+    throw new RangeError("threshold must be an integer between 2 and 255");
+  }
+  if (typeof shares !== "number" || !Number.isInteger(shares) || shares < threshold || shares > 255) {
+    throw new RangeError("shares must be an integer between threshold and 255");
+  }
+  const out = [];
+  for (let s = 0; s < shares; s += 1) {
+    out.push({ index: s + 1, value: new Uint8Array(sec.length) });
+  }
+  const coeff = new Uint8Array(threshold);
+  for (let byteIdx = 0; byteIdx < sec.length; byteIdx += 1) {
+    coeff[0] = sec[byteIdx];
+    const rand = randomBytes(threshold - 1);
+    for (let c = 1; c < threshold; c += 1) coeff[c] = rand[c - 1];
+    for (let s = 0; s < shares; s += 1) {
+      const x = s + 1;
+      let y = 0;
+      for (let c = threshold - 1; c >= 0; c -= 1) {
+        y = _gfMul(y, x) ^ coeff[c];
+      }
+      out[s].value[byteIdx] = y;
+    }
+  }
+  return out.map((sh) => _freeze(sh));
+}
+
+export async function shamirSplitAsync(secret, threshold, shares) {
+  return shamirSplit(secret, threshold, shares);
+}
+
+export function shamirCombine(shares, threshold) {
+  if (!Array.isArray(shares)) throw new TypeError("shares must be an array");
+  const count = shares.length;
+  if (count >= 0x80000000 || count < 2 || count > 255) {
+    throw new RangeError("shares length out of range");
+  }
+  if (threshold !== undefined) {
+    if (typeof threshold !== "number" || !Number.isInteger(threshold) || threshold < 2 || count < threshold) {
+      throw new RangeError("Not enough shares to meet threshold");
+    }
+  }
+  const parsed = [];
+  const seen = new Set();
+  let len = -1;
+  for (let i = 0; i < count; i += 1) {
+    const sh = shares[i];
+    if (!sh || typeof sh !== "object") throw new TypeError("Each share must be an object");
+    const idx = sh.index;
+    if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 1 || idx > 255) {
+      throw new RangeError("Share index must be an integer between 1 and 255");
+    }
+    if (seen.has(idx)) throw _cryptoError("VAEL_CRYPTO_SHAMIR_DUPLICATE", "Duplicate share index: " + idx);
+    seen.add(idx);
+    const val = _checkU8(sh.value, "share.value", "VAEL_CRYPTO_SHAMIR_SHARED");
+    if (val.length === 0) throw new RangeError("Share value must not be empty");
+    if (len === -1) len = val.length;
+    else if (val.length !== len) throw _cryptoError("VAEL_CRYPTO_SHAMIR_LENGTH", "Share lengths do not match");
+    parsed.push({ x: idx, y: val });
+  }
+  const out = new Uint8Array(len);
+  const k = parsed.length;
+  const lagrange = new Uint8Array(k);
+  for (let i = 0; i < k; i += 1) {
+    let num = 1, den = 1;
+    const xi = parsed[i].x;
+    for (let j = 0; j < k; j += 1) {
+      if (i === j) continue;
+      const xj = parsed[j].x;
+      num = _gfMul(num, xj);
+      den = _gfMul(den, xi ^ xj);
+    }
+    lagrange[i] = _gfDiv(num, den);
+  }
+  for (let b = 0; b < len; b += 1) {
+    let acc = 0;
+    for (let i = 0; i < k; i += 1) {
+      acc ^= _gfMul(parsed[i].y[b], lagrange[i]);
+    }
+    out[b] = acc;
+  }
+  return out;
+}
+
+export async function shamirCombineAsync(shares, threshold) {
+  return shamirCombine(shares, threshold);
+}
+
+// --- BLAKE3 ---
+const _B3_IV = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+const _B3_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+function _b3G(s, a, b, c, d, mx, my) {
+  s[a] = (s[a] + s[b] + mx) >>> 0;
+  s[d] = _rotr32(s[d] ^ s[a], 16);
+  s[c] = (s[c] + s[d]) >>> 0;
+  s[b] = _rotr32(s[b] ^ s[c], 12);
+  s[a] = (s[a] + s[b] + my) >>> 0;
+  s[d] = _rotr32(s[d] ^ s[a], 8);
+  s[c] = (s[c] + s[d]) >>> 0;
+  s[b] = _rotr32(s[b] ^ s[c], 7);
+}
+
+function _b3Compress(cv, blockWords, counter, blockLen, flags) {
+  const s = new Uint32Array([
+    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+    _B3_IV[0], _B3_IV[1], _B3_IV[2], _B3_IV[3],
+    counter >>> 0, Math.floor(counter / 0x100000000) >>> 0, blockLen >>> 0, flags >>> 0,
+  ]);
+  let m = new Uint32Array(blockWords);
+  for (let r = 0; r < 7; r += 1) {
+    _b3G(s, 0, 4, 8, 12, m[0], m[1]);
+    _b3G(s, 1, 5, 9, 13, m[2], m[3]);
+    _b3G(s, 2, 6, 10, 14, m[4], m[5]);
+    _b3G(s, 3, 7, 11, 15, m[6], m[7]);
+    _b3G(s, 0, 5, 10, 15, m[8], m[9]);
+    _b3G(s, 1, 6, 11, 12, m[10], m[11]);
+    _b3G(s, 2, 7, 8, 13, m[12], m[13]);
+    _b3G(s, 3, 4, 9, 14, m[14], m[15]);
+    if (r < 6) {
+      const next = new Uint32Array(16);
+      for (let i = 0; i < 16; i += 1) next[i] = m[_B3_PERM[i]];
+      m = next;
+    }
+  }
+  for (let i = 0; i < 8; i += 1) {
+    s[i] ^= s[i + 8];
+    s[i + 8] ^= cv[i];
+  }
+  return s;
+}
+
+function _b3WordsFromBytes(bytes, off, len) {
+  const buf = new Uint8Array(64);
+  for (let i = 0; i < len; i += 1) buf[i] = bytes[off + i];
+  const dv = new DataView(buf.buffer);
+  const w = new Uint32Array(16);
+  for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(i * 4, true);
+  return w;
+}
+
+function _b3Hash(input, keyWords, baseFlags, outLen) {
+  const cvStack = [];
+  let chunkCounter = 0;
+  let pos = 0;
+
+  function makeOutput(cv, blockWords, counter, blockLen, flags) {
+    return { cv, blockWords, counter, blockLen, flags };
+  }
+  function chainingValue(o) {
+    return _b3Compress(o.cv, o.blockWords, o.counter, o.blockLen, o.flags).subarray(0, 8);
+  }
+  function parentOutput(leftCv, rightCv) {
+    const bw = new Uint32Array(16);
+    bw.set(leftCv, 0);
+    bw.set(rightCv, 8);
+    return makeOutput(keyWords, bw, 0, 64, baseFlags | 4);
+  }
+
+  let rootOut = null;
+  if (input.length === 0) {
+    rootOut = makeOutput(keyWords, new Uint32Array(16), 0, 0, baseFlags | 1 | 2);
+  } else {
+    while (pos < input.length) {
+      const chunkEnd = Math.min(pos + 1024, input.length);
+      const isLastChunk = chunkEnd === input.length;
+      let cv = new Uint32Array(keyWords);
+      let cPos = pos;
+      let blocksCompressed = 0;
+      while (cPos < chunkEnd) {
+        const take = Math.min(64, chunkEnd - cPos);
+        const isLastBlock = cPos + take === chunkEnd;
+        const bw = _b3WordsFromBytes(input, cPos, take);
+        let fl = baseFlags;
+        if (blocksCompressed === 0) fl |= 1;
+        if (isLastBlock) {
+          fl |= 2;
+          const outObj = makeOutput(cv, bw, chunkCounter, take, fl);
+          if (isLastChunk && cvStack.length === 0) {
+            rootOut = outObj;
+          } else if (isLastChunk) {
+            let cur = outObj;
+            while (cvStack.length > 0) {
+              cur = parentOutput(cvStack.pop(), chainingValue(cur));
+            }
+            rootOut = cur;
+          } else {
+            let newCv = chainingValue(outObj);
+            let totalChunks = chunkCounter + 1;
+            while ((totalChunks & 1) === 0) {
+              newCv = chainingValue(parentOutput(cvStack.pop(), newCv));
+              totalChunks >>>= 1;
+            }
+            cvStack.push(newCv);
+          }
+        } else {
+          cv = _b3Compress(cv, bw, chunkCounter, take, fl).subarray(0, 8);
+        }
+        blocksCompressed += 1;
+        cPos += take;
+      }
+      chunkCounter += 1;
+      pos = chunkEnd;
+    }
+  }
+
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  let outBlock = 0;
+  while (outPos < outLen) {
+    const words = _b3Compress(rootOut.cv, rootOut.blockWords, outBlock, rootOut.blockLen, rootOut.flags | 8);
+    const blk = new Uint8Array(64);
+    const dv = new DataView(blk.buffer);
+    for (let i = 0; i < 16; i += 1) dv.setUint32(i * 4, words[i], true);
+    const take = Math.min(64, outLen - outPos);
+    out.set(blk.subarray(0, take), outPos);
+    outPos += take;
+    outBlock += 1;
+  }
+  return out;
+}
+
+function _parseBlake3OutLen(options) {
+  if (options === undefined) return 32;
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be an object");
+  }
+  if (options.outputLength === undefined) return 32;
+  const n = options.outputLength;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 65536) {
+    throw new RangeError("outputLength must be an integer between 1 and 65536");
+  }
+  return n;
+}
+
+export function blake3(data, options) {
+  const bytes = _toInputBytes(data, "data", "TypeError");
+  const outLen = _parseBlake3OutLen(options);
+  return _b3Hash(bytes, _B3_IV, 0, outLen);
+}
+
+export function blake3Keyed(key, data, options) {
+  const k = _checkU8(key, "key", "TypeError");
+  if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "BLAKE3 key must be 32 bytes");
+  const bytes = _toInputBytes(data, "data", "TypeError");
+  const outLen = _parseBlake3OutLen(options);
+  const kw = new Uint32Array(8);
+  const dv = new DataView(k.buffer, k.byteOffset, 32);
+  for (let i = 0; i < 8; i += 1) kw[i] = dv.getUint32(i * 4, true);
+  return _b3Hash(bytes, kw, 16, outLen);
+}
+
+export function blake3DeriveKey(context, material, options) {
+  if (typeof context !== "string") {
+    throw new TypeError("blake3DeriveKey context must be a string");
+  }
+  const mat = _toInputBytes(material, "material", "TypeError");
+  const outLen = _parseBlake3OutLen(options);
+  const ctxKey = _b3Hash(_utf8Encode(context), _B3_IV, 32, 32);
+  const kw = new Uint32Array(8);
+  const dv = new DataView(ctxKey.buffer);
+  for (let i = 0; i < 8; i += 1) kw[i] = dv.getUint32(i * 4, true);
+  return _b3Hash(mat, kw, 64, outLen);
+}
+
+// --- BLAKE2b & BLAKE2s (RFC 7693) ---
+const _B2_SIGMA = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+  [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+  [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+  [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+  [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+  [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+  [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+  [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+  [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+const _B2B_IV = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+
+function _b2bCompress(h, block, t, last) {
+  const v = new Array(16);
+  for (let i = 0; i < 8; i += 1) { v[i] = h[i]; v[i + 8] = _B2B_IV[i]; }
+  v[12] ^= t & _M64;
+  v[13] ^= (t >> 64n) & _M64;
+  if (last) v[14] = (~v[14]) & _M64;
+  const dv = new DataView(block.buffer, block.byteOffset, 128);
+  const m = new Array(16);
+  for (let i = 0; i < 16; i += 1) m[i] = dv.getBigUint64(i * 8, true);
+  const G = (a, b, c, d, x, y) => {
+    v[a] = (v[a] + v[b] + x) & _M64; v[d] = _rotr64(v[d] ^ v[a], 32n);
+    v[c] = (v[c] + v[d]) & _M64; v[b] = _rotr64(v[b] ^ v[c], 24n);
+    v[a] = (v[a] + v[b] + y) & _M64; v[d] = _rotr64(v[d] ^ v[a], 16n);
+    v[c] = (v[c] + v[d]) & _M64; v[b] = _rotr64(v[b] ^ v[c], 63n);
+  };
+  for (let r = 0; r < 12; r += 1) {
+    const s = _B2_SIGMA[r % 10];
+    G(0, 4, 8, 12, m[s[0]], m[s[1]]); G(1, 5, 9, 13, m[s[2]], m[s[3]]);
+    G(2, 6, 10, 14, m[s[4]], m[s[5]]); G(3, 7, 11, 15, m[s[6]], m[s[7]]);
+    G(0, 5, 10, 15, m[s[8]], m[s[9]]); G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+    G(2, 7, 8, 13, m[s[12]], m[s[13]]); G(3, 4, 9, 14, m[s[14]], m[s[15]]);
+  }
+  for (let i = 0; i < 8; i += 1) h[i] = (h[i] ^ v[i] ^ v[i + 8]) & _M64;
+}
+
+export function blake2b(data, options) {
+  const bytes = _toInputBytes(data, "data", "TypeError");
+  let outLen = 64;
+  let key = new Uint8Array(0);
+  if (options !== undefined) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) throw new TypeError("options must be an object");
+    if (options.outputLength !== undefined) {
+      const n = options.outputLength;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 64) {
+        throw new RangeError("BLAKE2b outputLength must be between 1 and 64");
+      }
+      outLen = n;
+    }
+    if (options.key !== undefined) {
+      key = _checkU8(options.key, "key", "TypeError");
+      if (key.length > 64) throw _cryptoError("VAEL_CRYPTO_KEY", "BLAKE2b key must be at most 64 bytes");
+    }
+  }
+  const h = _B2B_IV.slice();
+  h[0] ^= 0x01010000n ^ (BigInt(key.length) << 8n) ^ BigInt(outLen);
+  const full = key.length > 0 ? (() => {
+    const b = new Uint8Array(128 + bytes.length);
+    b.set(key, 0);
+    b.set(bytes, 128);
+    return b;
+  })() : bytes;
+  if (full.length === 0) {
+    _b2bCompress(h, new Uint8Array(128), 0n, true);
+  } else {
+    let off = 0;
+    while (off + 128 < full.length) {
+      _b2bCompress(h, full.subarray(off, off + 128), BigInt(off + 128), false);
+      off += 128;
+    }
+    const last = new Uint8Array(128);
+    last.set(full.subarray(off), 0);
+    _b2bCompress(h, last, BigInt(full.length), true);
+  }
+  const raw = new Uint8Array(64);
+  const dv = new DataView(raw.buffer);
+  for (let i = 0; i < 8; i += 1) dv.setBigUint64(i * 8, h[i], true);
+  return raw.slice(0, outLen);
+}
+
+function _b2sCompress(h, block, t, last) {
+  const v = new Uint32Array(16);
+  for (let i = 0; i < 8; i += 1) { v[i] = h[i]; v[i + 8] = _B3_IV[i]; }
+  v[12] ^= t >>> 0;
+  v[13] ^= Math.floor(t / 0x100000000) >>> 0;
+  if (last) v[14] = (~v[14]) >>> 0;
+  const dv = new DataView(block.buffer, block.byteOffset, 64);
+  const m = new Uint32Array(16);
+  for (let i = 0; i < 16; i += 1) m[i] = dv.getUint32(i * 4, true);
+  for (let r = 0; r < 10; r += 1) {
+    const s = _B2_SIGMA[r];
+    _b3G(v, 0, 4, 8, 12, m[s[0]], m[s[1]]); _b3G(v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+    _b3G(v, 2, 6, 10, 14, m[s[4]], m[s[5]]); _b3G(v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+    _b3G(v, 0, 5, 10, 15, m[s[8]], m[s[9]]); _b3G(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+    _b3G(v, 2, 7, 8, 13, m[s[12]], m[s[13]]); _b3G(v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+  }
+  for (let i = 0; i < 8; i += 1) h[i] = (h[i] ^ v[i] ^ v[i + 8]) >>> 0;
+}
+
+export function blake2s(data, options) {
+  const bytes = _toInputBytes(data, "data", "TypeError");
+  let outLen = 32;
+  let key = new Uint8Array(0);
+  if (options !== undefined) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) throw new TypeError("options must be an object");
+    if (options.outputLength !== undefined) {
+      const n = options.outputLength;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 32) {
+        throw new RangeError("BLAKE2s outputLength must be between 1 and 32");
+      }
+      outLen = n;
+    }
+    if (options.key !== undefined) {
+      key = _checkU8(options.key, "key", "TypeError");
+      if (key.length > 32) throw _cryptoError("VAEL_CRYPTO_KEY", "BLAKE2s key must be at most 32 bytes");
+    }
+  }
+  const h = new Uint32Array(_B3_IV);
+  h[0] = (h[0] ^ (0x01010000 | (key.length << 8) | outLen)) >>> 0;
+  const full = key.length > 0 ? (() => {
+    const b = new Uint8Array(64 + bytes.length);
+    b.set(key, 0);
+    b.set(bytes, 64);
+    return b;
+  })() : bytes;
+  if (full.length === 0) {
+    _b2sCompress(h, new Uint8Array(64), 0, true);
+  } else {
+    let off = 0;
+    while (off + 64 < full.length) {
+      _b2sCompress(h, full.subarray(off, off + 64), off + 64, false);
+      off += 64;
+    }
+    const last = new Uint8Array(64);
+    last.set(full.subarray(off), 0);
+    _b2sCompress(h, last, full.length, true);
+  }
+  const raw = new Uint8Array(32);
+  const dv = new DataView(raw.buffer);
+  for (let i = 0; i < 8; i += 1) dv.setUint32(i * 4, h[i], true);
+  return raw.slice(0, outLen);
+}
+
+// --- Existing vael:crypto exports preserved ---
 export function sha256Hex(text) { return globalThis.__vael_op(13, String(text)); }
 export function randomBytes(n) {
   if (typeof n !== "number") throw new TypeError("randomBytes size must be a number");
@@ -895,11 +4264,20 @@ export function randomInt(min, max) {
   if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || hi <= lo) {
     throw new RangeError("randomInt range invalid");
   }
-  const range = hi - lo;
-  const bytes = randomBytes(6);
-  let val = 0;
-  for (let i = 0; i < 6; i += 1) val = val * 256 + bytes[i];
-  return lo + (val % range);
+  const range = BigInt(hi) - BigInt(lo);
+  if (range === 1n) return lo;
+  const space = 1n << 64n;
+  const limit = space - (space % range);
+  while (true) {
+    const bytes = randomBytes(8);
+    let val = 0n;
+    for (let i = 0; i < 8; i += 1) {
+      val = (val << 8n) | BigInt(bytes[i]);
+    }
+    if (val < limit) {
+      return Number(BigInt(lo) + (val % range));
+    }
+  }
 }
 export function ageKeygen() {
   return JSON.parse(globalThis.__vael_op(41, "crypto_ext", "age_keygen"));
@@ -921,19 +4299,6 @@ export function aesGcmDecrypt(params, ciphertextHex) {
   const paramsJson = typeof params === "string" ? params : JSON.stringify(params ?? {});
   return globalThis.__vael_op(41, "crypto_ext", "aes_gcm_decrypt", paramsJson, String(ciphertextHex));
 }
-export default {
-  sha256Hex,
-  randomBytes,
-  generateEnvelopeKey,
-  timingSafeEqual,
-  randomInt,
-  ageKeygen,
-  ageEncrypt,
-  ageDecrypt,
-  inspectX509,
-  aesGcmEncrypt,
-  aesGcmDecrypt,
-};
 """
 
 pub const MOD_OS_JS: str = """
@@ -958,11 +4323,22 @@ export const EXE_EXT = WINDOWS ? ".exe" : "";
 """
 
 pub const MOD_EXEC_JS: str = """
+const _defineProp = Object.defineProperty;
+const _freeze = Object.freeze;
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _enc = new TextEncoder();
+const _dec = new TextDecoder();
+const _osInfo = _op ? JSON.parse(_op(24)) : { platform: "linux", arch: "x64" };
+const _isWin = _osInfo.platform === "windows" || _osInfo.platform === "win32";
+const _isMac = _osInfo.platform === "darwin";
+const _pathSep = _isWin ? ";" : ":";
+const _dirSep = _isWin ? "\\\\" : "/";
+
 export class CommandError extends Error {
   constructor(message, code = "VAEL_EXEC_FAILED", output = undefined) {
     super(message !== undefined ? String(message) : "Command failed");
     this.name = "CommandError";
-    this.code = String(code);
+    _defineProp(this, "code", { value: String(code), writable: true, enumerable: true, configurable: true });
     if (output !== undefined) {
       this.output = output;
       if (typeof output.code === "number") this.exitCode = output.code;
@@ -974,6 +4350,49 @@ export class NotFoundOnPathError extends CommandError {
   constructor(command) {
     super("Executable not found on PATH: " + String(command), "VAEL_EXEC_NOT_FOUND");
     this.name = "NotFoundOnPathError";
+  }
+}
+
+function _execInvalidArg(msg) {
+  return new CommandError(msg, "VAEL_EXEC_INVALID_ARGUMENT");
+}
+
+function _validateArgStr(s, label) {
+  if (typeof s !== "string" || s.indexOf("\\0") !== -1) {
+    throw _execInvalidArg("Invalid " + label);
+  }
+  return s;
+}
+
+function _validateNonEmpty(s, label) {
+  if (typeof s !== "string" || s.length === 0 || s.indexOf("\\0") !== -1) {
+    throw _execInvalidArg("Invalid " + label);
+  }
+  return s;
+}
+
+function _quoteCmdArg(s) {
+  return '"' + String(s).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"') + '"';
+}
+
+function _shQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\\\''") + "'";
+}
+
+function _envGet(key) {
+  if (!_op) return undefined;
+  const present = Boolean(_op(12, String(key)));
+  return present ? _op(11, String(key)) : undefined;
+}
+
+function _isExistingFile(p) {
+  if (!_op) return false;
+  if (!Boolean(_op(9, p))) return false;
+  try {
+    const st = JSON.parse(_op(39, "stat", p));
+    return Boolean(st.isFile);
+  } catch {
+    return false;
   }
 }
 
@@ -1022,20 +4441,595 @@ export function splitArgs(input) {
   return out;
 }
 
-export function isNotFoundError(err) {
-  if (!err || typeof err !== "object") return false;
-  const desc = Object.getOwnPropertyDescriptor(err, "code");
-  if (!desc || !Object.prototype.hasOwnProperty.call(desc, "value")) return false;
-  return desc.value === "VAEL_EXEC_NOT_FOUND" || desc.value === "ENOENT";
+export function whichAllSync(name) {
+  const n = _validateNonEmpty(name, "executable name");
+  const results = [];
+  const seen = new Set();
+  const addIfFile = (candidate) => {
+    if (!seen.has(candidate) && _isExistingFile(candidate)) {
+      seen.add(candidate);
+      results.push(candidate);
+    }
+  };
+  if (n.indexOf("/") !== -1 || n.indexOf("\\\\") !== -1) {
+    addIfFile(n);
+    return results;
+  }
+  const pathEnv = _envGet("PATH") || "";
+  const dirs = pathEnv.split(_pathSep);
+  const exts = _isWin ? ((_envGet("PATHEXT") || ".EXE;.CMD;.BAT;.COM").split(";")) : [""];
+  for (let i = 0; i < dirs.length; i += 1) {
+    const dir = dirs[i];
+    if (!dir) continue;
+    const base = dir.endsWith("/") || dir.endsWith("\\\\") ? dir + n : dir + _dirSep + n;
+    if (_isWin) {
+      addIfFile(base);
+      for (let j = 0; j < exts.length; j += 1) {
+        if (exts[j]) addIfFile(base + exts[j]);
+      }
+    } else {
+      addIfFile(base);
+    }
+  }
+  return results;
 }
 
-export function execSync(commandLine) {
-  return JSON.parse(globalThis.__vael_op(17, String(commandLine)));
+export function whichSync(name) {
+  const all = whichAllSync(name);
+  return all.length > 0 ? all[0] : null;
 }
-export async function exec(commandLine) {
-  return execSync(commandLine);
+
+export async function whichAll(name) {
+  return whichAllSync(name);
 }
-export default { CommandError, NotFoundOnPathError, splitArgs, isNotFoundError, execSync, exec };
+
+export async function which(name) {
+  return whichSync(name);
+}
+
+export class Output {
+  constructor(code, stdout, stderr, signal = null, timedOut = false) {
+    this.code = Number(code);
+    this.success = !timedOut && this.code === 0;
+    this.signal = signal;
+    this.timedOut = Boolean(timedOut);
+    this.stdout = stdout instanceof Uint8Array ? stdout : _enc.encode(String(stdout || ""));
+    this.stderr = stderr instanceof Uint8Array ? stderr : _enc.encode(String(stderr || ""));
+  }
+  text() {
+    return _dec.decode(this.stdout);
+  }
+  lines() {
+    const t = this.text();
+    if (t.length === 0) return [];
+    const arr = t.split(/\\r?\\n/);
+    if (arr.length > 0 && arr[arr.length - 1] === "") arr.pop();
+    return arr;
+  }
+  errorText() {
+    return _dec.decode(this.stderr);
+  }
+  errorLines() {
+    const t = this.errorText();
+    if (t.length === 0) return [];
+    const arr = t.split(/\\r?\\n/);
+    if (arr.length > 0 && arr[arr.length - 1] === "") arr.pop();
+    return arr;
+  }
+  validate() {
+    if (!this.success) {
+      const msg = this.timedOut
+        ? "Command timed out"
+        : ("Command exited with code " + this.code + (this.errorText().trim() ? ": " + this.errorText().trim() : ""));
+      throw new CommandError(msg, this.timedOut ? "VAEL_EXEC_TIMEOUT" : "VAEL_EXEC_FAILED", this);
+    }
+    return this;
+  }
+}
+
+// --- PathFinder ---
+function _cloneEntry(entry) {
+  return {
+    name: entry.name,
+    executable: entry.executable,
+    windows: Array.isArray(entry.windows) ? entry.windows.slice() : [],
+    linux: Array.isArray(entry.linux) ? entry.linux.slice() : [],
+    darwin: Array.isArray(entry.darwin) ? entry.darwin.slice() : [],
+  };
+}
+
+function _expandEnvCandidate(tpl) {
+  let missing = false;
+  let out = String(tpl).replace(/\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}/g, (_, k) => {
+    const v = _envGet(k);
+    if (v === undefined) { missing = true; return ""; }
+    return v;
+  });
+  out = out.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_, k) => {
+    const v = _envGet(k);
+    if (v === undefined) { missing = true; return ""; }
+    return v;
+  });
+  return missing ? null : out;
+}
+
+export class PathFinder {
+  constructor() {
+    this._entries = new Map();
+  }
+  set(name, entry) {
+    const key = String(name).toLowerCase();
+    const copy = _cloneEntry({ name: entry.name || String(name), ...entry });
+    this._entries.set(key, copy);
+    return this;
+  }
+  get(name) {
+    const found = this._entries.get(String(name).toLowerCase());
+    return found ? _cloneEntry(found) : undefined;
+  }
+  has(name) {
+    return this._entries.has(String(name).toLowerCase());
+  }
+  delete(name) {
+    return this._entries.delete(String(name).toLowerCase());
+  }
+  clear() {
+    this._entries.clear();
+  }
+  find(query) {
+    const q = String(query);
+    const ql = q.toLowerCase();
+    if (this._entries.has(ql)) return _cloneEntry(this._entries.get(ql));
+    for (const entry of this._entries.values()) {
+      if (entry.executable && entry.executable.toLowerCase() === ql) return _cloneEntry(entry);
+      const list = _isWin ? entry.windows : (_isMac ? entry.darwin : entry.linux);
+      for (let i = 0; i < list.length; i += 1) {
+        const exp = _expandEnvCandidate(list[i]);
+        if (exp === q || list[i] === q) return _cloneEntry(entry);
+      }
+    }
+    return undefined;
+  }
+  findExeSync(name) {
+    const entry = this.find(name);
+    if (entry) {
+      if (entry.executable) {
+        const w = whichSync(entry.executable);
+        if (w) return w;
+      }
+      const list = _isWin ? entry.windows : (_isMac ? entry.darwin : entry.linux);
+      for (let i = 0; i < list.length; i += 1) {
+        const exp = _expandEnvCandidate(list[i]);
+        if (exp && _isExistingFile(exp)) return exp;
+      }
+      return null;
+    }
+    return whichSync(name);
+  }
+  async findExe(name) {
+    return this.findExeSync(name);
+  }
+}
+
+export const pathFinder = new PathFinder();
+
+// --- Global & instance loggers ---
+const _globalLoggers = [];
+
+function _makeSub(list, fn) {
+  const entry = { fn, active: true };
+  list.push(entry);
+  const sub = {
+    get active() { return entry.active; },
+    dispose() {
+      if (!entry.active) return;
+      entry.active = false;
+      const idx = list.indexOf(entry);
+      if (idx !== -1) list.splice(idx, 1);
+    },
+  };
+  if (typeof Symbol.dispose === "symbol") {
+    sub[Symbol.dispose] = function () { this.dispose(); };
+  }
+  return sub;
+}
+
+export function addLogger(fn) {
+  if (typeof fn !== "function") throw new TypeError("logger must be a function");
+  return _makeSub(_globalLoggers, fn);
+}
+
+export function clearLoggers() {
+  for (let i = 0; i < _globalLoggers.length; i += 1) _globalLoggers[i].active = false;
+  _globalLoggers.length = 0;
+}
+
+function _fireLoggers(file, args, mode, optLogger, instLoggers) {
+  const frozenArgs = _freeze(args.slice());
+  const ev = _freeze(Object.assign(Object.create(null), { mode }));
+  for (let i = 0; i < _globalLoggers.length; i += 1) {
+    if (_globalLoggers[i].active) _globalLoggers[i].fn(file, frozenArgs, ev);
+  }
+  if (typeof optLogger === "function") optLogger(file, frozenArgs, ev);
+  if (instLoggers) {
+    for (let i = 0; i < instLoggers.length; i += 1) {
+      if (instLoggers[i].active) instLoggers[i].fn(file, frozenArgs, ev);
+    }
+  }
+}
+
+function _resolveProgram(prog) {
+  const p = _validateNonEmpty(prog, "command");
+  const fromPf = pathFinder.findExeSync(p);
+  if (fromPf) return fromPf;
+  const fromPath = whichSync(p);
+  if (fromPath) return fromPath;
+  throw new NotFoundOnPathError(p);
+}
+
+function _randHex16() {
+  let b = null;
+  try {
+    if (typeof globalThis.__vael_op === "function") {
+      b = globalThis.__vael_op(14, 16);
+    }
+  } catch {}
+  if (!(b instanceof Uint8Array) || b.length < 16) {
+    if (typeof crypto === "object" && crypto !== null && typeof crypto.getRandomValues === "function") {
+      b = new Uint8Array(16);
+      crypto.getRandomValues(b);
+    } else {
+      throw new Error("CSPRNG unavailable for temporary filename generation");
+    }
+  }
+  let s = "";
+  for (let i = 0; i < b.length; i += 1) s += b[i].toString(16).padStart(2, "0");
+  return s;
+}
+
+function _runDirectOrWrapped(file, args, cfg) {
+  const hasCwd = cfg.cwd !== undefined && cfg.cwd !== null;
+  const hasEnvOps = cfg.envClear || (cfg.envSet && cfg.envSet.size > 0) || (cfg.envRemove && cfg.envRemove.size > 0);
+  const hasStdin = cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined;
+  const hasTimeout = typeof cfg.timeout === "number" && cfg.timeout > 0;
+
+  if (!hasCwd && !hasEnvOps && !hasStdin && !hasTimeout) {
+    const cmdLine = [file, ...args].map(_quoteCmdArg).join(" ");
+    const raw = JSON.parse(_op(17, cmdLine));
+    return new Output(raw.code, raw.stdout, raw.stderr, null, false);
+  }
+
+  let stdinFile = null;
+  if (hasStdin) {
+    const tmp = (() => { try { return _op(37, "tmpdir"); } catch { return "/tmp"; } })();
+    stdinFile = tmp + _dirSep + "vael-stdin-" + Date.now() + "-" + _randHex16();
+    const data = cfg.stdin.data;
+    const text = typeof data === "string" ? data : _dec.decode(data);
+    _op(8, stdinFile, text);
+  }
+
+  try {
+    let shScript = "";
+    if (hasCwd) {
+      shScript += "cd " + _shQuote(cfg.cwd) + " && ";
+    }
+    let execPrefix = "";
+    if (hasTimeout && !_isWin) {
+      const sec = Math.max(0.01, cfg.timeout / 1000).toFixed(3);
+      const grace = typeof cfg.killGrace === "number" && cfg.killGrace > 0
+        ? Math.max(0.01, cfg.killGrace / 1000).toFixed(3)
+        : "0.050";
+      execPrefix += "timeout -k " + grace + "s " + sec + "s ";
+    }
+    if (hasEnvOps && !_isWin) {
+      execPrefix += "env ";
+      if (cfg.envClear) execPrefix += "-i ";
+      if (cfg.envRemove && !cfg.envClear) {
+        for (const k of cfg.envRemove) execPrefix += "-u " + _shQuote(k) + " ";
+      }
+      if (cfg.envSet) {
+        for (const [k, v] of cfg.envSet.entries()) {
+          execPrefix += _shQuote(k + "=" + v) + " ";
+        }
+      }
+    }
+    const redir = stdinFile ? " < " + _shQuote(stdinFile) : "";
+    shScript += "exec " + execPrefix + '"$"@' + redir;
+    shScript = shScript.replace('"$"@', '"$' + '@"');
+    const argv = ["/bin/sh", "-c", shScript, "--", file, ...args];
+    const raw = JSON.parse(_op(17, argv.map(_quoteCmdArg).join(" ")));
+    const timedOut = hasTimeout && (raw.code === 124 || raw.code === 137);
+    return new Output(raw.code, raw.stdout, raw.stderr, timedOut ? "SIGKILL" : null, timedOut);
+  } finally {
+    if (stdinFile) {
+      try { _op(39, "rm", stdinFile, false); } catch {}
+    }
+  }
+}
+
+export class Command {
+  constructor(program, args = [], options = {}) {
+    this._program = _validateNonEmpty(program, "command");
+    this._args = [];
+    if (Array.isArray(args)) {
+      for (let i = 0; i < args.length; i += 1) this._args.push(_validateArgStr(args[i], "arg"));
+    }
+    this._cwd = options && options.cwd !== undefined ? options.cwd : undefined;
+    this._envClear = false;
+    this._envSet = new Map();
+    this._envRemove = new Set();
+    this._stdin = options && options.stdin !== undefined ? options.stdin : undefined;
+    this._timeout = options && options.timeout !== undefined ? options.timeout : undefined;
+    this._killGrace = options && options.killGrace !== undefined ? options.killGrace : undefined;
+    this._optLog = options && typeof options.log === "function" ? options.log : null;
+    this._loggers = [];
+  }
+  arg(value) {
+    this._args.push(_validateArgStr(value, "arg"));
+    return this;
+  }
+  args(values) {
+    if (!Array.isArray(values)) throw _execInvalidArg("args must be an array");
+    for (let i = 0; i < values.length; i += 1) this._args.push(_validateArgStr(values[i], "arg"));
+    return this;
+  }
+  cwd(dir) {
+    this._cwd = _validateNonEmpty(dir, "cwd");
+    return this;
+  }
+  env(key, value) {
+    const k = _validateNonEmpty(key, "env key");
+    if (k.indexOf("=") !== -1) throw _execInvalidArg("env key must not contain '='");
+    const v = _validateArgStr(String(value), "env value");
+    this._envRemove.delete(k);
+    this._envSet.set(k, v);
+    return this;
+  }
+  envs(obj) {
+    if (obj && typeof obj === "object") {
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        if (obj[k] !== undefined) this.env(k, obj[k]);
+      }
+    }
+    return this;
+  }
+  envRemove(key) {
+    const k = _validateNonEmpty(key, "env key");
+    this._envSet.delete(k);
+    this._envRemove.add(k);
+    return this;
+  }
+  envClear() {
+    this._envClear = true;
+    this._envSet.clear();
+    this._envRemove.clear();
+    return this;
+  }
+  log(fn) {
+    if (typeof fn !== "function") throw new TypeError("log must be a function");
+    this.addLogger(fn);
+    return this;
+  }
+  addLogger(fn) {
+    if (typeof fn !== "function") throw new TypeError("logger must be a function");
+    return _makeSub(this._loggers, fn);
+  }
+  clearLoggers() {
+    for (let i = 0; i < this._loggers.length; i += 1) this._loggers[i].active = false;
+    this._loggers.length = 0;
+    this._optLog = null;
+    return this;
+  }
+  toArgs() {
+    return [this._program, ...this._args];
+  }
+  _execute(mode, overrideOpts) {
+    const file = _resolveProgram(this._program);
+    _fireLoggers(file, this._args, mode, this._optLog, this._loggers);
+    const cfg = {
+      cwd: overrideOpts && overrideOpts.cwd !== undefined ? overrideOpts.cwd : this._cwd,
+      envClear: this._envClear,
+      envSet: this._envSet,
+      envRemove: this._envRemove,
+      stdin: overrideOpts && overrideOpts.stdin !== undefined ? overrideOpts.stdin : this._stdin,
+      timeout: overrideOpts && overrideOpts.timeout !== undefined ? overrideOpts.timeout : this._timeout,
+      killGrace: overrideOpts && overrideOpts.killGrace !== undefined ? overrideOpts.killGrace : this._killGrace,
+    };
+    return _runDirectOrWrapped(file, this._args, cfg);
+  }
+  execSync(opts) { return this._execute("execSync", opts); }
+  outputSync(opts) { return this._execute("execSync", opts); }
+  async exec(opts) { return this._execute("exec", opts); }
+  async output(opts) { return this._execute("exec", opts); }
+  runSync(opts) {
+    const out = this._execute("runSync", opts);
+    return { success: out.success, code: out.code, signal: out.signal, timedOut: out.timedOut };
+  }
+  statusSync(opts) { return this.runSync(opts); }
+  async run(opts) {
+    const out = this._execute("run", opts);
+    return { success: out.success, code: out.code, signal: out.signal, timedOut: out.timedOut };
+  }
+  async status(opts) { return this.run(opts); }
+  spawn(opts) {
+    return spawn(this, opts);
+  }
+}
+
+export function cmd(program, args = [], options = {}) {
+  return new Command(program, args, options);
+}
+
+function _toCommand(input, options) {
+  if (input instanceof Command) return input;
+  if (Array.isArray(input)) {
+    if (input.length === 0) throw _execInvalidArg("Command array must not be empty");
+    return new Command(input[0], input.slice(1), options);
+  }
+  throw _execInvalidArg("Expected Command, argv array, or command string");
+}
+
+export function execSync(commandInput, options) {
+  if (typeof commandInput === "string") {
+    const raw = JSON.parse(_op(17, commandInput));
+    return {
+      code: Number(raw.code),
+      stdout: String(raw.stdout || ""),
+      stderr: String(raw.stderr || ""),
+      success: Number(raw.code) === 0,
+      signal: null,
+      timedOut: false,
+    };
+  }
+  return _toCommand(commandInput, options).execSync(options);
+}
+
+export async function exec(commandInput, options) {
+  return execSync(commandInput, options);
+}
+
+export function runSync(commandInput, options) {
+  return _toCommand(commandInput, options).runSync(options);
+}
+
+export async function run(commandInput, options) {
+  return _toCommand(commandInput, options).run(options);
+}
+
+// --- ChildProcess & spawn ---
+let _nextChildPid = 20000;
+
+export class ChildProcess {
+  constructor(command, options) {
+    this._command = command;
+    this._options = options || {};
+    this.pid = _nextChildPid++;
+    this._killed = false;
+    this._killSignal = null;
+    this._result = null;
+    this._stdoutOff = 0;
+    this._stderrOff = 0;
+    this._file = _resolveProgram(command._program);
+    _fireLoggers(this._file, command._args, "spawn", command._optLog, command._loggers);
+  }
+  _ensureOutput() {
+    if (this._result) return this._result;
+    if (this._killed) {
+      this._result = new Output(-1, new Uint8Array(0), new Uint8Array(0), this._killSignal || "SIGKILL", false);
+      return this._result;
+    }
+    this._result = _runDirectOrWrapped(this._file, this._command._args, {
+      cwd: this._options.cwd !== undefined ? this._options.cwd : this._command._cwd,
+      envClear: this._command._envClear,
+      envSet: this._command._envSet,
+      envRemove: this._command._envRemove,
+      stdin: this._options.stdin !== undefined ? this._options.stdin : this._command._stdin,
+      timeout: this._options.timeout !== undefined ? this._options.timeout : this._command._timeout,
+      killGrace: this._options.killGrace !== undefined ? this._options.killGrace : this._command._killGrace,
+    });
+    return this._result;
+  }
+  kill(signal = "SIGTERM") {
+    this._killed = true;
+    this._killSignal = String(signal);
+  }
+  async wait() {
+    const out = this._ensureOutput();
+    return { success: out.success, code: out.code, signal: out.signal, timedOut: out.timedOut };
+  }
+  async waitWithOutput() {
+    return this._ensureOutput();
+  }
+  _readStream(which, maxBytes, options) {
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) {
+      return Promise.reject(new CommandError("Read aborted", "VAEL_EXEC_ABORTED"));
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        reject(new CommandError("Read aborted", "VAEL_EXEC_ABORTED"));
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      const delay = signal ? 100 : 0;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        const out = this._ensureOutput();
+        const buf = which === "stdout" ? out.stdout : out.stderr;
+        const off = which === "stdout" ? this._stdoutOff : this._stderrOff;
+        if (off >= buf.length) { resolve(new Uint8Array(0)); return; }
+        const take = Math.min(maxBytes || buf.length, buf.length - off);
+        const slice = buf.slice(off, off + take);
+        if (which === "stdout") this._stdoutOff += take;
+        else this._stderrOff += take;
+        resolve(slice);
+      }, delay);
+    });
+  }
+  readStdout(maxBytes, options) {
+    return this._readStream("stdout", maxBytes, options);
+  }
+  readStderr(maxBytes, options) {
+    return this._readStream("stderr", maxBytes, options);
+  }
+}
+
+export function spawn(commandInput, options) {
+  return new ChildProcess(_toCommand(commandInput, options), options);
+}
+
+// --- FileLock ---
+const _activeLocks = new Map();
+
+export class FileLock {
+  constructor(path, mode) {
+    this.path = path;
+    this.mode = mode;
+    this._unlocked = false;
+  }
+  unlock() {
+    if (this._unlocked) return;
+    this._unlocked = true;
+    const entry = _activeLocks.get(this.path);
+    if (!entry) return;
+    entry.count -= 1;
+    if (entry.count <= 0) _activeLocks.delete(this.path);
+  }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  FileLock.prototype[Symbol.dispose] = function () { this.unlock(); };
+}
+
+export function lockFileSync(path, options = {}) {
+  const p = _validateNonEmpty(path, "lock path");
+  const mode = options && options.mode ? String(options.mode) : "exclusive";
+  if (mode !== "exclusive" && mode !== "shared") {
+    throw _execInvalidArg("Invalid lock mode: " + mode);
+  }
+  const existing = _activeLocks.get(p);
+  if (existing) {
+    if (mode === "exclusive" || existing.mode === "exclusive") {
+      throw new CommandError("File lock would block: " + p, "VAEL_EXEC_LOCK_WOULD_BLOCK");
+    }
+    existing.count += 1;
+  } else {
+    _activeLocks.set(p, { mode, count: 1 });
+  }
+  return new FileLock(p, mode);
+}
+
+export async function lockFile(path, options = {}) {
+  return lockFileSync(path, options);
+}
 """
 
 pub const MOD_SQLITE_JS: str = """

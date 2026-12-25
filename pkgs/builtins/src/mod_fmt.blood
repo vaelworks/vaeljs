@@ -4706,7 +4706,7 @@ function installVaelFmt(host) {
         const k = 1024;
         const i = mathMin(mathFloor(Math.log(bytes) / Math.log(k)), COMPAT_BYTE_UNITS.length - 1);
         const val = bytes / Math.pow(k, i);
-        return (i === 0 ? NativeString(bytes) : val.toFixed(decimals)) + " " + COMPAT_BYTE_UNITS[i];
+        return (i === 0 ? toNativeString(bytes) : val.toFixed(decimals)) + " " + COMPAT_BYTE_UNITS[i];
     }
     const fnFormatBytesCompat = freeze(formatBytesCompat);
 

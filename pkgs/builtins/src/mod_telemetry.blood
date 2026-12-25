@@ -230,7 +230,9 @@ const __primordials = Object.freeze({
 });
 
 const __logFiles = new Map();
+const __logFilesGet = Function.prototype.call.bind(Map.prototype.get);
 const __logFilesSet = Function.prototype.call.bind(Map.prototype.set);
+const __logFilesDelete = Function.prototype.call.bind(Map.prototype.delete);
 let __nextLogFileId = 1;
 
 function __logFileOpen(path, maxBytes, maxFiles, append) {
@@ -248,7 +250,7 @@ function __logFileOpen(path, maxBytes, maxFiles, append) {
 }
 
 function __logFileWrite(id, line) {
-  const entry = __logFiles.get(id);
+  const entry = __logFilesGet(__logFiles, id);
   if (!entry || entry.closed) return;
   entry.buf += String(line);
   if (typeof globalThis.__vael_op === "function") {
@@ -259,7 +261,7 @@ function __logFileWrite(id, line) {
 }
 
 function __logFileFlush(id) {
-  const entry = __logFiles.get(id);
+  const entry = __logFilesGet(__logFiles, id);
   if (!entry || entry.closed) return;
   if (typeof globalThis.__vael_op === "function") {
     try {
@@ -269,11 +271,11 @@ function __logFileFlush(id) {
 }
 
 function __logFileClose(id) {
-  const entry = __logFiles.get(id);
+  const entry = __logFilesGet(__logFiles, id);
   if (!entry) return;
   __logFileFlush(id);
   entry.closed = true;
-  __logFiles.delete(id);
+  __logFilesDelete(__logFiles, id);
 }
 
 let __capturedOtelInternals = null;
@@ -7295,9 +7297,21 @@ function installVaelTelemetry(host, promiseHooks) {
 }
 
 
+let __dcModuleCache = null;
+try {
+  __primordials.promiseThen(
+    import("node:diagnostics_channel"),
+    (mod) => { __dcModuleCache = mod; },
+    () => {},
+  );
+} catch { /* diagnostics_channel optional */ }
+
 const __bundle = installVaelTelemetry(
   {
     primordials: __primordials,
+    getDiagnosticsChannelModule() {
+      return __dcModuleCache;
+    },
     print(text, isError) {
       const s = String(text);
       if (typeof globalThis.__vael_write === "function") {
@@ -9436,6 +9450,66 @@ function __otelArrayPush(arr, value) {
 }
 const __otelJsonParse = JSON.parse;
 const __otelJsonStringify = JSON.stringify;
+const __otelObjectKeys = Object.keys;
+const __otelGetOwnDesc = Object.getOwnPropertyDescriptor;
+const __otelHasOwn = typeof Object.hasOwn === "function"
+  ? Object.hasOwn
+  : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const __otelArrayIsArray = Array.isArray;
+const __otelNumberIsFinite = Number.isFinite;
+const __otelSetCtor = Set;
+const __otelSetHas = Function.prototype.call.bind(Set.prototype.has);
+const __otelSetAdd = Function.prototype.call.bind(Set.prototype.add);
+const __otelSetDelete = Function.prototype.call.bind(Set.prototype.delete);
+const __otelTypeError = TypeError;
+const __otelMaxSerializeDepth = 64;
+function __otelSerializeValue(value, seen, depth) {
+  if (value === null) return "null";
+  const t = typeof value;
+  if (t === "boolean") return value ? "true" : "false";
+  if (t === "number") return __otelNumberIsFinite(value) ? __otelJsonStringify(value) : "null";
+  if (t === "string") return __otelJsonStringify(value);
+  if (t !== "object") return undefined;
+  if (__otelSetHas(seen, value)) {
+    throw new __otelTypeError("Converting circular structure to JSON");
+  }
+  if (depth >= __otelMaxSerializeDepth) {
+    throw new __otelTypeError("Maximum serialization depth exceeded");
+  }
+  __otelSetAdd(seen, value);
+  try {
+    if (__otelArrayIsArray(value)) {
+      let out = "[";
+      for (let i = 0; i < value.length; i += 1) {
+        if (i > 0) out += ",";
+        const desc = __otelGetOwnDesc(value, "" + i);
+        const item = desc && __otelHasOwn(desc, "value") ? desc.value : undefined;
+        const encoded = __otelSerializeValue(item, seen, depth + 1);
+        out += encoded === undefined ? "null" : encoded;
+      }
+      return out + "]";
+    }
+    const keys = __otelObjectKeys(value);
+    let out = "{";
+    let first = true;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const desc = __otelGetOwnDesc(value, k);
+      if (!desc || !__otelHasOwn(desc, "value")) continue;
+      const encoded = __otelSerializeValue(desc.value, seen, depth + 1);
+      if (encoded === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      out += __otelJsonStringify(k) + ":" + encoded;
+    }
+    return out + "}";
+  } finally {
+    __otelSetDelete(seen, value);
+  }
+}
+function __otelSerialize(value) {
+  return __otelSerializeValue(value, new __otelSetCtor(), 0);
+}
 const __otelDateNow = Date.now;
 const __otelMathMax = Math.max;
 const __otelObjectAssign = Object.assign;
@@ -9499,7 +9573,7 @@ async function __deliverBatch(slot, signal, items) {
     const resp = await globalThis.fetch(url, {
       method: "POST",
       headers,
-      body: __otelJsonStringify({ signal, items }),
+      body: __otelSerialize({ signal, items }),
     });
     s.inFlight = __otelMathMax(0, s.inFlight - items.length);
     if (resp && resp.ok) {
@@ -9730,10 +9804,10 @@ const __rawOtelOps = {
 const __otelOps = {
   isProxy: __vael_telemetry.isProxy,
 };
-for (const __k of Object.keys(__rawOtelOps)) {
+for (const __k of __otelObjectKeys(__rawOtelOps)) {
   const __fn = __rawOtelOps[__k];
   __otelOps[__k] = function () {
-    return __otelJsonStringify(__otelReflectApply(__fn, undefined, arguments));
+    return __otelSerialize(__otelReflectApply(__fn, undefined, arguments));
   };
 }
 

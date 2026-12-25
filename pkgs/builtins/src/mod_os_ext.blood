@@ -1,0 +1,2509 @@
+/// Engine-neutral ES module sources for extended OS built-in modules:
+/// `vael:os/proc`, `vael:os/release`, `vael:os/signals`, `vael:os/sysinfo`,
+/// `vael:os/user`, `vael:os/service`, and `vael:os/keyring`.
+namespace vaeljs.builtins
+
+pub const MOD_OS_PROC_JS: str = """
+import { UNIX, WINDOWS } from "vael:os";
+import { readTextFileSync, existsSync } from "vael:fs";
+import { execSync } from "vael:exec";
+
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyNames = Object.getOwnPropertyNames;
+const _getOwnPropertySymbols = Object.getOwnPropertySymbols;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _isArray = Array.isArray;
+const _hasOwn = Object.prototype.hasOwnProperty;
+
+function _isProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _validatePid(pid, fnName) {
+  if (typeof pid !== "number") {
+    throw new TypeError(fnName + " pid must be a number");
+  }
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0xffffffff) {
+    throw new RangeError(fnName + " pid must be a positive integer");
+  }
+  return pid;
+}
+
+function _readPlainOptions(options, allowedKeys) {
+  const out = _create(null);
+  if (options === undefined) return out;
+  if (options === null || typeof options !== "object" || _isArray(options) || _isProxy(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const proto = _getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  const names = _getOwnPropertyNames(options);
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    const desc = _getOwnPropertyDescriptor(options, k);
+    if (!desc || !_hasOwn.call(desc, "value")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+    if (allowedKeys && !allowedKeys.has(k)) {
+      throw new TypeError("unknown option: " + k);
+    }
+    out[k] = desc.value;
+  }
+  const syms = _getOwnPropertySymbols(options);
+  for (let i = 0; i < syms.length; i += 1) {
+    const desc = _getOwnPropertyDescriptor(options, syms[i]);
+    if (desc && !_hasOwn.call(desc, "value")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+  }
+  return out;
+}
+
+function _freezeProcessInfo(raw) {
+  const info = _create(null);
+  info.pid = Number(raw.pid);
+  const ppid = raw.ppid;
+  info.ppid = (typeof ppid === "number" && Number.isSafeInteger(ppid) && ppid >= 1) ? ppid : null;
+  info.name = typeof raw.name === "string" ? raw.name : "";
+  info.exe = typeof raw.exe === "string" && raw.exe.length > 0 ? raw.exe : null;
+  const cmdArr = [];
+  if (_isArray(raw.cmdline)) {
+    for (let i = 0; i < raw.cmdline.length; i += 1) {
+      cmdArr.push(String(raw.cmdline[i]));
+    }
+  }
+  info.cmdline = _freeze(cmdArr);
+  if (WINDOWS) {
+    info.uid = null;
+  } else {
+    info.uid = (typeof raw.uid === "number" && Number.isSafeInteger(raw.uid) && raw.uid >= 0) ? raw.uid : null;
+  }
+  return _freeze(info);
+}
+
+function _tryOpProc(action, arg) {
+  if (_op === null) return undefined;
+  try {
+    const res = arg === undefined ? _op(37, "proc", action) : _op(37, "proc", action, arg);
+    if (typeof res === "string" && res.length > 0) {
+      return JSON.parse(res);
+    }
+    if (res !== undefined && res !== null && typeof res === "object") {
+      return res;
+    }
+    if (typeof res === "boolean") {
+      return res;
+    }
+  } catch { /* fallback */ }
+  return undefined;
+}
+
+function _parseProcStat(statText) {
+  const lParen = statText.indexOf("(");
+  const rParen = statText.lastIndexOf(")");
+  if (lParen < 0 || rParen <= lParen) return null;
+  const pid = parseInt(statText.slice(0, lParen).trim(), 10);
+  if (!Number.isSafeInteger(pid) || pid < 1) return null;
+  const name = statText.slice(lParen + 1, rParen);
+  const rest = statText.slice(rParen + 1).trim().split(/\\s+/);
+  const ppidRaw = rest.length >= 2 ? parseInt(rest[1], 10) : NaN;
+  const ppid = Number.isSafeInteger(ppidRaw) && ppidRaw >= 1 ? ppidRaw : null;
+  return { pid, name, ppid };
+}
+
+function _readProcUid(prefix) {
+  if (WINDOWS) return null;
+  try {
+    const status = readTextFileSync(prefix + "/status");
+    const lines = status.split("\\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].startsWith("Uid:")) {
+        const parts = lines[i].slice(4).trim().split(/\\s+/);
+        const uid = parseInt(parts[0], 10);
+        if (Number.isSafeInteger(uid) && uid >= 0) return uid;
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function _readProcCmdline(prefix) {
+  try {
+    const raw = readTextFileSync(prefix + "/cmdline");
+    if (!raw || raw.length === 0) return [];
+    const parts = raw.split("\\0");
+    if (parts.length > 0 && parts[parts.length - 1] === "") {
+      parts.pop();
+    }
+    return parts;
+  } catch {
+    return [];
+  }
+}
+
+function _readProcDir(prefix) {
+  let statText;
+  try {
+    statText = readTextFileSync(prefix + "/stat");
+  } catch {
+    return null;
+  }
+  const parsed = _parseProcStat(statText);
+  if (!parsed) return null;
+  const cmdline = _readProcCmdline(prefix);
+  const uid = _readProcUid(prefix);
+  let exe = null;
+  if (cmdline.length > 0 && (cmdline[0].startsWith("/") || cmdline[0].includes("/"))) {
+    exe = cmdline[0];
+  }
+  return _freezeProcessInfo({
+    pid: parsed.pid,
+    ppid: parsed.ppid,
+    name: parsed.name,
+    exe,
+    cmdline,
+    uid,
+  });
+}
+
+export function current() {
+  if (arguments.length !== 0) {
+    throw new TypeError("current takes no arguments");
+  }
+  const fromOp = _tryOpProc("current");
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.pid === "number" && fromOp.pid >= 1) {
+    return _freezeProcessInfo(fromOp);
+  }
+  const selfInfo = _readProcDir("/proc/self");
+  if (selfInfo !== null) return selfInfo;
+  try {
+    const res = execSync("ps -o pid=,ppid=,uid=,comm= -p $$");
+    if (res && res.code === 0) {
+      const line = String(res.stdout || "").trim();
+      const m = /^(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$/.exec(line);
+      if (m) {
+        return _freezeProcessInfo({
+          pid: parseInt(m[1], 10),
+          ppid: parseInt(m[2], 10) || null,
+          uid: UNIX ? parseInt(m[3], 10) : null,
+          name: m[4].trim() || "vaeljs",
+          exe: null,
+          cmdline: [],
+        });
+      }
+    }
+  } catch { /* ignore */ }
+  return _freezeProcessInfo({
+    pid: 1,
+    ppid: null,
+    name: "vaeljs",
+    exe: null,
+    cmdline: [],
+    uid: null,
+  });
+}
+
+export function get(pid) {
+  if (arguments.length !== 1) {
+    throw new TypeError("get takes 1 argument");
+  }
+  const p = _validatePid(pid, "get");
+  const fromOp = _tryOpProc("get", p);
+  if (fromOp === null) return null;
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.pid === "number") {
+    return _freezeProcessInfo(fromOp);
+  }
+  const procInfo = _readProcDir("/proc/" + p);
+  if (procInfo !== null) return procInfo;
+  if (existsSync("/proc/self/stat")) {
+    return null;
+  }
+  try {
+    const res = execSync("ps -o pid=,ppid=,uid=,comm= -p " + p);
+    if (res && res.code === 0) {
+      const line = String(res.stdout || "").trim();
+      const m = /^(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$/.exec(line);
+      if (m) {
+        return _freezeProcessInfo({
+          pid: parseInt(m[1], 10),
+          ppid: parseInt(m[2], 10) || null,
+          uid: UNIX ? parseInt(m[3], 10) : null,
+          name: m[4].trim(),
+          exe: null,
+          cmdline: [],
+        });
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+export function isRunning(pid) {
+  if (arguments.length !== 1) {
+    throw new TypeError("isRunning takes 1 argument");
+  }
+  const p = _validatePid(pid, "isRunning");
+  const fromOp = _tryOpProc("is_running", p);
+  if (typeof fromOp === "boolean") return fromOp;
+  if (existsSync("/proc/self/stat")) {
+    return existsSync("/proc/" + p + "/stat");
+  }
+  try {
+    const res = execSync("kill -0 " + p);
+    return Boolean(res && res.code === 0);
+  } catch {
+    return false;
+  }
+}
+
+export function list() {
+  if (arguments.length !== 0) {
+    throw new TypeError("list takes no arguments");
+  }
+  const fromOp = _tryOpProc("list");
+  if (_isArray(fromOp) && fromOp.length > 0) {
+    const out = [];
+    const limit = Math.min(fromOp.length, 65536);
+    for (let i = 0; i < limit; i += 1) {
+      out.push(_freezeProcessInfo(fromOp[i]));
+    }
+    return _freeze(out);
+  }
+  const me = current();
+  const out = [];
+  let sawSelf = false;
+  try {
+    const res = execSync("ps -eo pid=,ppid=,uid=,comm=");
+    if (res && res.code === 0 && typeof res.stdout === "string") {
+      const lines = res.stdout.split(/\\r?\\n/);
+      for (let i = 0; i < lines.length && out.length < 65536; i += 1) {
+        const line = lines[i].trim();
+        if (line.length === 0) continue;
+        const m = /^(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$/.exec(line);
+        if (!m) continue;
+        const pid = parseInt(m[1], 10);
+        if (!Number.isSafeInteger(pid) || pid < 1) continue;
+        if (pid === me.pid) {
+          out.push(me);
+          sawSelf = true;
+          continue;
+        }
+        const ppidRaw = parseInt(m[2], 10);
+        const uidRaw = parseInt(m[3], 10);
+        const name = m[4].trim();
+        out.push(_freezeProcessInfo({
+          pid,
+          ppid: Number.isSafeInteger(ppidRaw) && ppidRaw >= 1 ? ppidRaw : null,
+          name,
+          exe: null,
+          cmdline: [],
+          uid: UNIX && Number.isSafeInteger(uidRaw) && uidRaw >= 0 ? uidRaw : null,
+        }));
+      }
+    }
+  } catch { /* fallback */ }
+  if (!sawSelf) {
+    out.push(me);
+  }
+  return _freeze(out);
+}
+
+const _FIND_OPT_KEYS = new Set(["caseSensitive"]);
+
+export function findByName(name, options) {
+  if (arguments.length < 1 || arguments.length > 2) {
+    throw new TypeError("findByName takes 1 or 2 arguments");
+  }
+  if (typeof name !== "string" || name.includes("\\0")) {
+    throw new TypeError("findByName name must be a string without NUL bytes");
+  }
+  const opts = _readPlainOptions(options, _FIND_OPT_KEYS);
+  let caseSensitive = !WINDOWS;
+  if (opts.caseSensitive !== undefined) {
+    if (typeof opts.caseSensitive !== "boolean") {
+      throw new TypeError("options.caseSensitive must be a boolean");
+    }
+    caseSensitive = opts.caseSensitive;
+  }
+  const all = list();
+  const needle = caseSensitive ? name : name.toLowerCase();
+  const matches = [];
+  for (let i = 0; i < all.length; i += 1) {
+    const p = all[i];
+    const candidate = caseSensitive ? p.name : p.name.toLowerCase();
+    if (candidate === needle) {
+      matches.push(p);
+    }
+  }
+  return _freeze(matches);
+}
+"""
+
+pub const MOD_OS_RELEASE_JS: str = """
+import { platform, arch, LINUX, DARWIN } from "vael:os";
+import { readTextFileSync } from "vael:fs";
+import { execSync } from "vael:exec";
+
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _isArray = Array.isArray;
+
+const _VALID_VARIANTS = new Set(["desktop", "server", "domain-controller", "unknown"]);
+
+function _freezeRelease(raw) {
+  const info = _create(null);
+  info.id = typeof raw.id === "string" ? raw.id : "";
+  const idLike = [];
+  if (_isArray(raw.idLike)) {
+    for (let i = 0; i < raw.idLike.length; i += 1) {
+      idLike.push(String(raw.idLike[i]));
+    }
+  }
+  info.idLike = _freeze(idLike);
+  info.name = typeof raw.name === "string" ? raw.name : "";
+  info.prettyName = typeof raw.prettyName === "string" ? raw.prettyName : "";
+  info.version = typeof raw.version === "string" ? raw.version : "";
+  info.versionId = typeof raw.versionId === "string" ? raw.versionId : "";
+  info.displayVersion = typeof raw.displayVersion === "string" ? raw.displayVersion : "";
+  info.codename = typeof raw.codename === "string" ? raw.codename : "";
+  info.build = typeof raw.build === "string" ? raw.build : "";
+  info.ubr = typeof raw.ubr === "string" ? raw.ubr : "";
+  info.edition = typeof raw.edition === "string" ? raw.edition : "";
+  const variant = typeof raw.variant === "string" && _VALID_VARIANTS.has(raw.variant) ? raw.variant : "unknown";
+  info.variant = variant;
+  info.kernelVersion = typeof raw.kernelVersion === "string" ? raw.kernelVersion : "";
+  info.architecture = typeof raw.architecture === "string" ? raw.architecture : "";
+  return _freeze(info);
+}
+
+function _unquoteOsRelease(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if (first === '"' && last === '"') {
+      const inner = trimmed.slice(1, -1);
+      let out = "";
+      for (let i = 0; i < inner.length; i += 1) {
+        if (inner[i] === "\\\\" && i + 1 < inner.length) {
+          out += inner[i + 1];
+          i += 1;
+        } else {
+          out += inner[i];
+        }
+      }
+      return out;
+    }
+    if (first === "'" && last === "'") {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+function _classifyVariant(variantId, variantName) {
+  const combined = (String(variantId || "") + " " + String(variantName || "")).toLowerCase();
+  if (combined.includes("domain-controller") || combined.includes("domain_controller")) {
+    return "domain-controller";
+  }
+  if (combined.includes("desktop") || combined.includes("workstation") || combined.includes("silverblue")) {
+    return "desktop";
+  }
+  if (combined.includes("server") || combined.includes("cloud") || combined.includes("container") || combined.includes("coreos")) {
+    return "server";
+  }
+  return "unknown";
+}
+
+export function parseOsRelease(content, kernelVersion) {
+  if (arguments.length < 1 || arguments.length > 2) {
+    throw new TypeError("parseOsRelease takes 1 or 2 arguments");
+  }
+  if (typeof content !== "string") {
+    throw new TypeError("parseOsRelease content must be a string");
+  }
+  if (kernelVersion !== undefined && typeof kernelVersion !== "string") {
+    throw new TypeError("parseOsRelease kernelVersion must be a string");
+  }
+  const fields = _create(null);
+  const lines = content.split(/\\r?\\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (line.length === 0 || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const val = _unquoteOsRelease(line.slice(eq + 1));
+    fields[key] = val;
+  }
+  const id = (fields.ID || "").toLowerCase();
+  const idLike = fields.ID_LIKE ? fields.ID_LIKE.trim().split(/\\s+/).filter((s) => s.length > 0) : [];
+  const kv = kernelVersion !== undefined ? kernelVersion.trim() : "";
+  const build = kv.length > 0 ? kv : (fields.BUILD_ID || "");
+  return _freezeRelease({
+    id,
+    idLike,
+    name: fields.NAME || "",
+    prettyName: fields.PRETTY_NAME || "",
+    version: fields.VERSION || "",
+    versionId: fields.VERSION_ID || "",
+    displayVersion: "",
+    codename: fields.VERSION_CODENAME || fields.UBUNTU_CODENAME || "",
+    build,
+    ubr: "",
+    edition: fields.VARIANT || "",
+    variant: _classifyVariant(fields.VARIANT_ID, fields.VARIANT),
+    kernelVersion: kv,
+    architecture: "",
+  });
+}
+
+function _macosCodename(version) {
+  const parts = String(version || "").split(".");
+  const major = parts[0] || "";
+  const minor = parts[1] || "";
+  if (major === "26") return "Tahoe";
+  if (major === "15") return "Sequoia";
+  if (major === "14") return "Sonoma";
+  if (major === "13") return "Ventura";
+  if (major === "12") return "Monterey";
+  if (major === "11") return "Big Sur";
+  if (major === "10") {
+    if (minor === "15") return "Catalina";
+    if (minor === "14") return "Mojave";
+    if (minor === "13") return "High Sierra";
+    if (minor === "12") return "Sierra";
+  }
+  return "";
+}
+
+function _decodeXmlEntities(s) {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function _parseXmlPlistDict(text) {
+  if (!text.includes("<plist") || !text.includes("<dict")) {
+    throw new Error("Invalid XML plist payload");
+  }
+  const dict = _create(null);
+  const re = /<key>([\\s\\S]*?)<\\/key>\\s*<string>([\\s\\S]*?)<\\/string>/g;
+  let m;
+  let matched = false;
+  while ((m = re.exec(text)) !== null) {
+    dict[_decodeXmlEntities(m[1].trim())] = _decodeXmlEntities(m[2]);
+    matched = true;
+  }
+  if (!matched) {
+    throw new Error("XML plist dictionary contains no key/string pairs");
+  }
+  return dict;
+}
+
+function _readUintBE(bytes, offset, size) {
+  if (offset < 0 || offset + size > bytes.length) {
+    throw new Error("bplist00 truncated");
+  }
+  let val = 0;
+  for (let i = 0; i < size; i += 1) {
+    val = val * 256 + bytes[offset + i];
+  }
+  return val;
+}
+
+function _parseBplist00Dict(bytes) {
+  if (bytes.length < 40) {
+    throw new Error("Invalid bplist00 payload: too short");
+  }
+  const magic = String.fromCharCode(
+    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]
+  );
+  if (magic !== "bplist00") {
+    throw new Error("Invalid bplist00 magic header");
+  }
+  const trailerStart = bytes.length - 32;
+  const offsetIntSize = bytes[trailerStart + 6];
+  const objectRefSize = bytes[trailerStart + 7];
+  if (
+    (offsetIntSize !== 1 && offsetIntSize !== 2 && offsetIntSize !== 4 && offsetIntSize !== 8) ||
+    (objectRefSize !== 1 && objectRefSize !== 2 && objectRefSize !== 4 && objectRefSize !== 8)
+  ) {
+    throw new Error("Invalid bplist00 trailer sizes");
+  }
+  const numObjects = _readUintBE(bytes, trailerStart + 8, 8);
+  const topObject = _readUintBE(bytes, trailerStart + 16, 8);
+  const offsetTableOffset = _readUintBE(bytes, trailerStart + 24, 8);
+  if (numObjects === 0 || topObject >= numObjects || offsetTableOffset + numObjects * offsetIntSize > trailerStart) {
+    throw new Error("Invalid bplist00 offset table");
+  }
+  const offsets = new Array(numObjects);
+  for (let i = 0; i < numObjects; i += 1) {
+    offsets[i] = _readUintBE(bytes, offsetTableOffset + i * offsetIntSize, offsetIntSize);
+  }
+  function readLength(pos, info) {
+    if (info < 0x0f) return [info, pos + 1];
+    if (pos + 1 >= bytes.length) throw new Error("bplist00 truncated length");
+    const marker = bytes[pos + 1];
+    if ((marker & 0xf0) !== 0x10) throw new Error("bplist00 invalid length marker");
+    const intBytes = 1 << (marker & 0x0f);
+    const len = _readUintBE(bytes, pos + 2, intBytes);
+    return [len, pos + 2 + intBytes];
+  }
+  function decodeObj(idx, depth) {
+    if (depth > 32) throw new Error("bplist00 nesting too deep");
+    if (idx >= numObjects) throw new Error("bplist00 object index out of range");
+    const pos = offsets[idx];
+    if (pos >= offsetTableOffset) throw new Error("bplist00 invalid object offset");
+    const marker = bytes[pos];
+    const objType = (marker >>> 4) & 0x0f;
+    const objInfo = marker & 0x0f;
+    if (objType === 0x05) {
+      const [len, start] = readLength(pos, objInfo);
+      if (start + len > offsetTableOffset) throw new Error("bplist00 ASCII string out of bounds");
+      let s = "";
+      for (let i = 0; i < len; i += 1) {
+        s += String.fromCharCode(bytes[start + i]);
+      }
+      return s;
+    }
+    if (objType === 0x06) {
+      const [chars, start] = readLength(pos, objInfo);
+      const byteLen = chars * 2;
+      if (start + byteLen > offsetTableOffset) throw new Error("bplist00 UTF-16 string out of bounds");
+      let s = "";
+      for (let i = 0; i < chars; i += 1) {
+        const code = (bytes[start + i * 2] << 8) | bytes[start + i * 2 + 1];
+        s += String.fromCharCode(code);
+      }
+      return s;
+    }
+    if (objType === 0x0d) {
+      const [count, start] = readLength(pos, objInfo);
+      const keysStart = start;
+      const valsStart = start + count * objectRefSize;
+      if (valsStart + count * objectRefSize > offsetTableOffset) {
+        throw new Error("bplist00 dict out of bounds");
+      }
+      const dict = _create(null);
+      for (let i = 0; i < count; i += 1) {
+        const kRef = _readUintBE(bytes, keysStart + i * objectRefSize, objectRefSize);
+        const vRef = _readUintBE(bytes, valsStart + i * objectRefSize, objectRefSize);
+        const k = decodeObj(kRef, depth + 1);
+        const v = decodeObj(vRef, depth + 1);
+        if (typeof k === "string" && typeof v === "string") {
+          dict[k] = v;
+        }
+      }
+      return dict;
+    }
+    return null;
+  }
+  const root = decodeObj(topObject, 0);
+  if (!root || typeof root !== "object") {
+    throw new Error("bplist00 root object is not a dictionary");
+  }
+  return root;
+}
+
+export function parseSystemVersionPlist(input) {
+  if (arguments.length !== 1) {
+    throw new TypeError("parseSystemVersionPlist takes 1 argument");
+  }
+  let dict;
+  if (input instanceof Uint8Array) {
+    if (
+      input.length >= 8 &&
+      input[0] === 0x62 && input[1] === 0x70 && input[2] === 0x6c && input[3] === 0x69 &&
+      input[4] === 0x73 && input[5] === 0x74 && input[6] === 0x30 && input[7] === 0x30
+    ) {
+      dict = _parseBplist00Dict(input);
+    } else {
+      const text = new TextDecoder().decode(input);
+      dict = _parseXmlPlistDict(text);
+    }
+  } else if (typeof input === "string") {
+    if (input.startsWith("bplist00")) {
+      const bytes = new Uint8Array(input.length);
+      for (let i = 0; i < input.length; i += 1) bytes[i] = input.charCodeAt(i) & 0xff;
+      dict = _parseBplist00Dict(bytes);
+    } else {
+      dict = _parseXmlPlistDict(input);
+    }
+  } else {
+    throw new TypeError("parseSystemVersionPlist requires a string or Uint8Array");
+  }
+  const name = dict.ProductName || "macOS";
+  const versionId = dict.ProductVersion || dict.ProductUserVisibleVersion || "";
+  const build = dict.ProductBuildVersion || "";
+  const codename = _macosCodename(versionId);
+  const prettyName = versionId ? name + " " + versionId : name;
+  return _freezeRelease({
+    id: "darwin",
+    idLike: [],
+    name,
+    prettyName,
+    version: versionId,
+    versionId,
+    displayVersion: "",
+    codename,
+    build,
+    ubr: "",
+    edition: "",
+    variant: "desktop",
+    kernelVersion: "",
+    architecture: "",
+  });
+}
+
+export function release() {
+  if (arguments.length !== 0) {
+    throw new TypeError("release takes no arguments");
+  }
+  if (_op !== null) {
+    try {
+      const res = _op(37, "release");
+      if (typeof res === "string" && res.length > 0) {
+        const parsed = JSON.parse(res);
+        if (parsed && typeof parsed === "object" && typeof parsed.id === "string" && parsed.id.length > 0) {
+          return _freezeRelease(parsed);
+        }
+      } else if (res && typeof res === "object" && typeof res.id === "string" && res.id.length > 0) {
+        return _freezeRelease(res);
+      }
+    } catch { /* fallback */ }
+  }
+  let kernelVersion = "";
+  try {
+    kernelVersion = readTextFileSync("/proc/sys/kernel/osrelease").trim();
+  } catch {
+    try {
+      const u = execSync("uname -r");
+      if (u && u.code === 0) kernelVersion = String(u.stdout || "").trim();
+    } catch { /* ignore */ }
+  }
+  let architecture = arch || "x64";
+  try {
+    const m = execSync("uname -m");
+    if (m && m.code === 0 && String(m.stdout || "").trim().length > 0) {
+      architecture = String(m.stdout).trim();
+    }
+  } catch { /* ignore */ }
+  if (LINUX) {
+    let raw = null;
+    try {
+      raw = readTextFileSync("/etc/os-release");
+    } catch {
+      try {
+        raw = readTextFileSync("/usr/lib/os-release");
+      } catch { /* ignore */ }
+    }
+    if (typeof raw === "string" && raw.length > 0) {
+      const parsed = parseOsRelease(raw, kernelVersion);
+      return _freezeRelease({
+        id: parsed.id || "linux",
+        idLike: parsed.idLike,
+        name: parsed.name || "Linux",
+        prettyName: parsed.prettyName || parsed.name || "Linux",
+        version: parsed.version,
+        versionId: parsed.versionId,
+        displayVersion: parsed.displayVersion,
+        codename: parsed.codename,
+        build: parsed.build,
+        ubr: parsed.ubr,
+        edition: parsed.edition,
+        variant: parsed.variant,
+        kernelVersion: parsed.kernelVersion,
+        architecture,
+      });
+    }
+  }
+  if (DARWIN) {
+    try {
+      const plist = readTextFileSync("/System/Library/CoreServices/SystemVersion.plist");
+      const parsed = parseSystemVersionPlist(plist);
+      return _freezeRelease({
+        id: parsed.id,
+        idLike: parsed.idLike,
+        name: parsed.name,
+        prettyName: parsed.prettyName,
+        version: parsed.version,
+        versionId: parsed.versionId,
+        displayVersion: parsed.displayVersion,
+        codename: parsed.codename,
+        build: parsed.build,
+        ubr: parsed.ubr,
+        edition: parsed.edition,
+        variant: parsed.variant,
+        kernelVersion,
+        architecture,
+      });
+    } catch { /* ignore */ }
+  }
+  const fallbackId = platform || "unknown";
+  return _freezeRelease({
+    id: fallbackId,
+    idLike: [],
+    name: fallbackId,
+    prettyName: fallbackId,
+    version: "",
+    versionId: "",
+    displayVersion: "",
+    codename: "",
+    build: kernelVersion,
+    ubr: "",
+    edition: "",
+    variant: "unknown",
+    kernelVersion,
+    architecture,
+  });
+}
+"""
+
+pub const MOD_OS_SIGNALS_JS: str = """
+import { UNIX, WINDOWS, DARWIN } from "vael:os";
+import { current as _currentProc } from "vael:os/proc";
+import { execSync } from "vael:exec";
+
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _defineProperty = Object.defineProperty;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyNames = Object.getOwnPropertyNames;
+const _getOwnPropertySymbols = Object.getOwnPropertySymbols;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _isArray = Array.isArray;
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _disposeSym = typeof Symbol.dispose === "symbol" ? Symbol.dispose : Symbol.for("Symbol.dispose");
+
+function _isProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _buildSignals() {
+  const s = _create(null);
+  if (WINDOWS) {
+    s.SIGINT = 2;
+    s.SIGILL = 4;
+    s.SIGFPE = 8;
+    s.SIGKILL = 9;
+    s.SIGSEGV = 11;
+    s.SIGTERM = 15;
+    s.SIGBREAK = 21;
+    s.SIGABRT = 22;
+  } else if (DARWIN) {
+    s.SIGHUP = 1;
+    s.SIGINT = 2;
+    s.SIGQUIT = 3;
+    s.SIGILL = 4;
+    s.SIGTRAP = 5;
+    s.SIGABRT = 6;
+    s.SIGBUS = 10;
+    s.SIGFPE = 8;
+    s.SIGKILL = 9;
+    s.SIGSEGV = 11;
+    s.SIGSYS = 12;
+    s.SIGPIPE = 13;
+    s.SIGALRM = 14;
+    s.SIGTERM = 15;
+    s.SIGURG = 16;
+    s.SIGSTOP = 17;
+    s.SIGTSTP = 18;
+    s.SIGCONT = 19;
+    s.SIGCHLD = 20;
+    s.SIGTTIN = 21;
+    s.SIGTTOU = 22;
+    s.SIGIO = 23;
+    s.SIGXCPU = 24;
+    s.SIGXFSZ = 25;
+    s.SIGVTALRM = 26;
+    s.SIGPROF = 27;
+    s.SIGWINCH = 28;
+    s.SIGUSR1 = 30;
+    s.SIGUSR2 = 31;
+  } else {
+    s.SIGHUP = 1;
+    s.SIGINT = 2;
+    s.SIGQUIT = 3;
+    s.SIGILL = 4;
+    s.SIGTRAP = 5;
+    s.SIGABRT = 6;
+    s.SIGBUS = 7;
+    s.SIGFPE = 8;
+    s.SIGKILL = 9;
+    s.SIGUSR1 = 10;
+    s.SIGSEGV = 11;
+    s.SIGUSR2 = 12;
+    s.SIGPIPE = 13;
+    s.SIGALRM = 14;
+    s.SIGTERM = 15;
+    s.SIGCHLD = 17;
+    s.SIGCONT = 18;
+    s.SIGSTOP = 19;
+    s.SIGTSTP = 20;
+    s.SIGTTIN = 21;
+    s.SIGTTOU = 22;
+    s.SIGURG = 23;
+    s.SIGXCPU = 24;
+    s.SIGXFSZ = 25;
+    s.SIGVTALRM = 26;
+    s.SIGPROF = 27;
+    s.SIGWINCH = 28;
+    s.SIGIO = 29;
+    s.SIGSYS = 31;
+  }
+  return _freeze(s);
+}
+
+export const SIGNALS = _buildSignals();
+
+const _NUM_TO_NAME = _create(null);
+for (const k of Object.keys(SIGNALS)) {
+  _NUM_TO_NAME[SIGNALS[k]] = k;
+}
+
+const _listeners = _create(null);
+
+function _validateSignalName(signal, allowUncatchable) {
+  if (typeof signal !== "string" || !_hasOwn.call(SIGNALS, signal)) {
+    throw new TypeError("Unknown signal: " + String(signal));
+  }
+  if (!allowUncatchable && (signal === "SIGKILL" || (UNIX && signal === "SIGSTOP"))) {
+    throw new RangeError("Signal cannot be caught: " + signal);
+  }
+  return signal;
+}
+
+function _validatePid(pid) {
+  if (typeof pid !== "number") {
+    throw new TypeError("pid must be a number");
+  }
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0xffffffff) {
+    throw new RangeError("pid must be a positive integer");
+  }
+  return pid;
+}
+
+function _readWaitOptions(options) {
+  if (options === undefined) return { timeout: undefined };
+  if (options === null || typeof options !== "object" || _isArray(options) || _isProxy(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const proto = _getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  const names = _getOwnPropertyNames(options);
+  let timeout = undefined;
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    const desc = _getOwnPropertyDescriptor(options, k);
+    if (!desc || !_hasOwn.call(desc, "value")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+    if (k !== "timeout") {
+      throw new TypeError("unknown option: " + k);
+    }
+    const v = desc.value;
+    if (v !== undefined) {
+      if (typeof v !== "number") {
+        throw new TypeError("options.timeout must be a number");
+      }
+      if (!Number.isSafeInteger(v) || v < 1 || v > 86400000) {
+        throw new RangeError("options.timeout must be an integer between 1 and 86400000");
+      }
+      timeout = v;
+    }
+  }
+  const syms = _getOwnPropertySymbols(options);
+  for (let i = 0; i < syms.length; i += 1) {
+    const desc = _getOwnPropertyDescriptor(options, syms[i]);
+    if (desc && !_hasOwn.call(desc, "value")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+  }
+  return { timeout };
+}
+
+function _addListener(sig, handler, isOnce) {
+  if (!_listeners[sig]) {
+    _listeners[sig] = [];
+  }
+  const entry = { handler, once: isOnce, active: true };
+  _listeners[sig].push(entry);
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    entry.active = false;
+    const arr = _listeners[sig];
+    if (arr) {
+      const idx = arr.indexOf(entry);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+  };
+  const sub = _create(null);
+  sub.signal = sig;
+  sub.dispose = dispose;
+  sub[_disposeSym] = dispose;
+  return _freeze(sub);
+}
+
+function _dispatchLocal(sigName) {
+  const arr = _listeners[sigName];
+  if (!arr || arr.length === 0) return;
+  const snapshot = arr.slice();
+  for (let i = 0; i < snapshot.length; i += 1) {
+    const entry = snapshot[i];
+    if (!entry.active) continue;
+    if (entry.once) {
+      entry.active = false;
+      const idx = arr.indexOf(entry);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+    Promise.resolve().then(() => {
+      try {
+        entry.handler(sigName);
+      } catch { /* isolate handler errors */ }
+    });
+  }
+}
+
+export function on(signal, handler) {
+  if (arguments.length !== 2) {
+    throw new TypeError("on takes 2 arguments");
+  }
+  const sig = _validateSignalName(signal, false);
+  if (typeof handler !== "function") {
+    throw new TypeError("handler must be a function");
+  }
+  return _addListener(sig, handler, false);
+}
+
+export function once(signal, handler) {
+  if (arguments.length !== 2) {
+    throw new TypeError("once takes 2 arguments");
+  }
+  const sig = _validateSignalName(signal, false);
+  if (typeof handler !== "function") {
+    throw new TypeError("handler must be a function");
+  }
+  return _addListener(sig, handler, true);
+}
+
+export function off(signal, handler) {
+  if (arguments.length !== 2) {
+    throw new TypeError("off takes 2 arguments");
+  }
+  const sig = _validateSignalName(signal, true);
+  if (typeof handler !== "function") {
+    throw new TypeError("handler must be a function");
+  }
+  const arr = _listeners[sig];
+  if (!arr || arr.length === 0) return false;
+  for (let i = 0; i < arr.length; i += 1) {
+    if (arr[i].handler === handler && arr[i].active) {
+      arr[i].active = false;
+      arr.splice(i, 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function waitFor(signal, options) {
+  if (arguments.length < 1 || arguments.length > 2) {
+    throw new TypeError("waitFor takes 1 or 2 arguments");
+  }
+  const sig = _validateSignalName(signal, false);
+  const cfg = _readWaitOptions(options);
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const sub = _addListener(sig, (received) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      resolve(received);
+    }, true);
+    if (cfg.timeout !== undefined) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        sub.dispose();
+        const err = new Error("Timed out waiting for signal " + sig);
+        _defineProperty(err, "code", {
+          value: "VAEL_OS_SIGNAL_TIMEOUT",
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        reject(err);
+      }, cfg.timeout);
+    }
+  });
+}
+
+export function send(pid, signal) {
+  if (arguments.length < 1 || arguments.length > 2) {
+    throw new TypeError("send takes 1 or 2 arguments");
+  }
+  const p = _validatePid(pid);
+  let sigNum;
+  let sigName = null;
+  if (signal === undefined) {
+    sigName = "SIGTERM";
+    sigNum = SIGNALS.SIGTERM;
+  } else if (typeof signal === "number") {
+    if (!Number.isSafeInteger(signal) || signal < 0 || signal > 128) {
+      throw new RangeError("signal number out of range");
+    }
+    sigNum = signal;
+    sigName = signal === 0 ? null : (_NUM_TO_NAME[signal] || null);
+  } else if (typeof signal === "string") {
+    sigName = _validateSignalName(signal, true);
+    sigNum = SIGNALS[sigName];
+  } else {
+    throw new TypeError("signal must be a signal name or number");
+  }
+  let selfPid = -1;
+  try {
+    selfPid = _currentProc().pid;
+  } catch { /* ignore */ }
+  if (p === selfPid) {
+    if (sigNum === 0) return;
+    if (sigName !== null && _listeners[sigName] && _listeners[sigName].length > 0) {
+      _dispatchLocal(sigName);
+      return;
+    }
+    if (sigName === "SIGUSR1" || sigName === "SIGUSR2" || sigName === "SIGCONT") {
+      return;
+    }
+  }
+  const res = execSync("kill -" + sigNum + " " + p);
+  if (!res || res.code !== 0) {
+    const err = new Error((res && res.stderr) ? String(res.stderr).trim() : ("Failed to send signal " + sigNum + " to pid " + p));
+    _defineProperty(err, "code", {
+      value: "VAEL_OS_SIGNAL_FAILED",
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    throw err;
+  }
+}
+
+export function raise(signal) {
+  if (arguments.length !== 1) {
+    throw new TypeError("raise takes 1 argument");
+  }
+  const selfPid = _currentProc().pid;
+  send(selfPid, signal);
+}
+"""
+
+pub const MOD_OS_SYSINFO_JS: str = """
+import { readTextFileSync } from "vael:fs";
+import { execSync } from "vael:exec";
+
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _isArray = Array.isArray;
+
+function _tryOpSysinfo(sub, arg) {
+  if (_op === null) return undefined;
+  try {
+    const res = arg === undefined ? _op(37, "sysinfo", sub) : _op(37, "sysinfo", sub, arg);
+    if (typeof res === "string" && res.length > 0) {
+      try {
+        return JSON.parse(res);
+      } catch {
+        return res;
+      }
+    }
+    if (res !== undefined && res !== null) return res;
+  } catch { /* fallback */ }
+  return undefined;
+}
+
+function _shellQuote(s) {
+  return "'" + String(s).replace(/'/g, "\\\\'") + "'";
+}
+
+export function hostname() {
+  if (arguments.length !== 0) {
+    throw new TypeError("hostname takes no arguments");
+  }
+  const fromOp = _tryOpSysinfo("hostname");
+  if (typeof fromOp === "string" && fromOp.trim().length > 0) return fromOp.trim();
+  if (_op !== null) {
+    try {
+      const h = String(_op(37, "hostname") || "").trim();
+      if (h.length > 0) return h;
+    } catch { /* fallback */ }
+  }
+  try {
+    const h = readTextFileSync("/proc/sys/kernel/hostname").trim();
+    if (h.length > 0) return h;
+  } catch { /* fallback */ }
+  try {
+    const h = readTextFileSync("/etc/hostname").trim();
+    if (h.length > 0) return h;
+  } catch { /* fallback */ }
+  try {
+    const res = execSync("hostname");
+    if (res && res.code === 0) {
+      const h = String(res.stdout || "").trim();
+      if (h.length > 0) return h;
+    }
+  } catch { /* fallback */ }
+  return "localhost";
+}
+
+export function uptime() {
+  if (arguments.length !== 0) {
+    throw new TypeError("uptime takes no arguments");
+  }
+  const fromOp = _tryOpSysinfo("uptime");
+  if (typeof fromOp === "number" && Number.isFinite(fromOp) && fromOp >= 0) return fromOp;
+  try {
+    const raw = readTextFileSync("/proc/uptime").trim();
+    const secs = parseFloat(raw.split(/\\s+/)[0]);
+    if (Number.isFinite(secs) && secs >= 0) return secs;
+  } catch { /* fallback */ }
+  return 0;
+}
+
+function _freezeCpu(model, speedMHz, logicalIndex) {
+  const c = _create(null);
+  c.model = typeof model === "string" && model.length > 0 ? model : "Unknown CPU";
+  c.speedMHz = typeof speedMHz === "number" && Number.isFinite(speedMHz) && speedMHz >= 0 ? speedMHz : 0;
+  c.logicalIndex = logicalIndex;
+  return _freeze(c);
+}
+
+export function cpus() {
+  if (arguments.length !== 0) {
+    throw new TypeError("cpus takes no arguments");
+  }
+  const fromOp = _tryOpSysinfo("cpus");
+  if (_isArray(fromOp) && fromOp.length > 0) {
+    const out = [];
+    for (let i = 0; i < fromOp.length; i += 1) {
+      const item = fromOp[i] || {};
+      out.push(_freezeCpu(item.model, Number(item.speedMHz), i));
+    }
+    return _freeze(out);
+  }
+  try {
+    const raw = readTextFileSync("/proc/cpuinfo");
+    const blocks = raw.trim().split(/\\n\\s*\\n/);
+    const out = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const lines = blocks[i].split("\\n");
+      let isProc = false;
+      let model = "";
+      let speedMHz = 0;
+      for (let j = 0; j < lines.length; j += 1) {
+        const line = lines[j];
+        const colon = line.indexOf(":");
+        if (colon < 0) continue;
+        const key = line.slice(0, colon).trim().toLowerCase();
+        const val = line.slice(colon + 1).trim();
+        if (key === "processor") isProc = true;
+        else if (key === "model name" || key === "model" || key === "hardware") {
+          if (!model && val.length > 0) model = val;
+        } else if (key === "cpu mhz") {
+          const n = parseFloat(val);
+          if (Number.isFinite(n) && n >= 0) speedMHz = n;
+        }
+      }
+      if (isProc) {
+        out.push(_freezeCpu(model || "Unknown CPU", speedMHz, out.length));
+      }
+    }
+    if (out.length > 0) return _freeze(out);
+  } catch { /* fallback */ }
+  let count = 1;
+  if (_op !== null) {
+    try {
+      const n = Number(_op(37, "cpus"));
+      if (Number.isSafeInteger(n) && n >= 1) count = n;
+    } catch { /* ignore */ }
+  }
+  const fallback = [];
+  for (let i = 0; i < count; i += 1) {
+    fallback.push(_freezeCpu("Unknown CPU", 0, i));
+  }
+  return _freeze(fallback);
+}
+
+export function memory() {
+  if (arguments.length !== 0) {
+    throw new TypeError("memory takes no arguments");
+  }
+  const fromOp = _tryOpSysinfo("memory");
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.totalBytes === "number" && fromOp.totalBytes > 0) {
+    const total = Number(fromOp.totalBytes);
+    const free = Math.max(0, Math.min(total, Number(fromOp.freeBytes) || 0));
+    const available = Math.max(0, Math.min(total, Number(fromOp.availableBytes ?? free)));
+    const swapTotal = Math.max(0, Number(fromOp.swapTotalBytes) || 0);
+    const swapFree = Math.max(0, Math.min(swapTotal, Number(fromOp.swapFreeBytes) || 0));
+    const m = _create(null);
+    m.totalBytes = total;
+    m.freeBytes = free;
+    m.availableBytes = available;
+    m.usedBytes = total - available;
+    m.swapTotalBytes = swapTotal;
+    m.swapFreeBytes = swapFree;
+    return _freeze(m);
+  }
+  let totalBytes = 0;
+  let freeBytes = 0;
+  let availableBytes = -1;
+  let swapTotalBytes = 0;
+  let swapFreeBytes = 0;
+  try {
+    const raw = readTextFileSync("/proc/meminfo");
+    const lines = raw.split("\\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = /^(\\w+):\\s+(\\d+)/.exec(lines[i]);
+      if (!m) continue;
+      const key = m[1];
+      const bytes = parseInt(m[2], 10) * 1024;
+      if (key === "MemTotal") totalBytes = bytes;
+      else if (key === "MemFree") freeBytes = bytes;
+      else if (key === "MemAvailable") availableBytes = bytes;
+      else if (key === "SwapTotal") swapTotalBytes = bytes;
+      else if (key === "SwapFree") swapFreeBytes = bytes;
+    }
+  } catch { /* ignore */ }
+  if (totalBytes <= 0) totalBytes = 1024 * 1024 * 1024;
+  if (availableBytes < 0) availableBytes = freeBytes;
+  freeBytes = Math.max(0, Math.min(totalBytes, freeBytes));
+  availableBytes = Math.max(0, Math.min(totalBytes, availableBytes));
+  swapFreeBytes = Math.max(0, Math.min(swapTotalBytes, swapFreeBytes));
+  const out = _create(null);
+  out.totalBytes = totalBytes;
+  out.freeBytes = freeBytes;
+  out.availableBytes = availableBytes;
+  out.usedBytes = totalBytes - availableBytes;
+  out.swapTotalBytes = swapTotalBytes;
+  out.swapFreeBytes = swapFreeBytes;
+  return _freeze(out);
+}
+
+export function diskUsage(path) {
+  if (arguments.length !== 1) {
+    throw new TypeError("diskUsage takes 1 argument");
+  }
+  if (typeof path !== "string" || path.length === 0 || path.includes("\\0")) {
+    throw new TypeError("diskUsage path must be a non-empty string without NUL bytes");
+  }
+  const fromOp = _tryOpSysinfo("diskUsage", path);
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.totalBytes === "number" && fromOp.totalBytes > 0) {
+    const total = Number(fromOp.totalBytes);
+    const free = Math.max(0, Math.min(total, Number(fromOp.freeBytes) || 0));
+    const available = Math.max(0, Math.min(total, Number(fromOp.availableBytes ?? free)));
+    const out = _create(null);
+    out.path = path;
+    out.totalBytes = total;
+    out.freeBytes = free;
+    out.availableBytes = available;
+    out.usedBytes = total - free;
+    return _freeze(out);
+  }
+  const res = execSync("df -Pk -- " + _shellQuote(path));
+  if (!res || res.code !== 0) {
+    throw new Error((res && res.stderr) ? String(res.stderr).trim() : ("diskUsage failed for " + path));
+  }
+  const lines = String(res.stdout || "").trim().split(/\\r?\\n/).slice(1);
+  const joined = lines.join(" ").trim();
+  const tokens = joined.split(/\\s+/);
+  if (tokens.length < 6) {
+    throw new Error("Unexpected df output for " + path);
+  }
+  const totalBlocks = parseInt(tokens[1], 10);
+  const usedBlocks = parseInt(tokens[2], 10);
+  const availBlocks = parseInt(tokens[3], 10);
+  const totalBytes = Math.max(1, totalBlocks * 1024);
+  const availableBytes = Math.max(0, Math.min(totalBytes, availBlocks * 1024));
+  const freeBytes = Math.max(0, Math.min(totalBytes, totalBytes - usedBlocks * 1024));
+  const out = _create(null);
+  out.path = path;
+  out.totalBytes = totalBytes;
+  out.freeBytes = freeBytes;
+  out.availableBytes = availableBytes;
+  out.usedBytes = totalBytes - freeBytes;
+  return _freeze(out);
+}
+
+export function loadavg() {
+  if (arguments.length !== 0) {
+    throw new TypeError("loadavg takes no arguments");
+  }
+  const fromOp = _tryOpSysinfo("loadavg");
+  if (_isArray(fromOp) && fromOp.length === 3) {
+    return _freeze([Number(fromOp[0]) || 0, Number(fromOp[1]) || 0, Number(fromOp[2]) || 0]);
+  }
+  try {
+    const raw = readTextFileSync("/proc/loadavg").trim();
+    const parts = raw.split(/\\s+/);
+    if (parts.length >= 3) {
+      const a = parseFloat(parts[0]);
+      const b = parseFloat(parts[1]);
+      const c = parseFloat(parts[2]);
+      if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c)) {
+        return _freeze([Math.max(0, a), Math.max(0, b), Math.max(0, c)]);
+      }
+    }
+  } catch { /* fallback */ }
+  return _freeze([0, 0, 0]);
+}
+
+function _ipv4Netmask(prefix) {
+  const p = Math.max(0, Math.min(32, prefix | 0));
+  const mask = p === 0 ? 0 : (0xffffffff << (32 - p)) >>> 0;
+  return ((mask >>> 24) & 255) + "." + ((mask >>> 16) & 255) + "." + ((mask >>> 8) & 255) + "." + (mask & 255);
+}
+
+function _ipv6Netmask(prefix) {
+  let rem = Math.max(0, Math.min(128, prefix | 0));
+  const groups = [];
+  for (let i = 0; i < 8; i += 1) {
+    if (rem >= 16) {
+      groups.push("ffff");
+      rem -= 16;
+    } else if (rem > 0) {
+      const val = (0xffff << (16 - rem)) & 0xffff;
+      groups.push(val.toString(16));
+      rem = 0;
+    } else {
+      groups.push("0");
+    }
+  }
+  return groups.join(":");
+}
+
+function _freezeNetEntry(raw) {
+  const e = _create(null);
+  e.address = String(raw.address || "");
+  e.netmask = String(raw.netmask || "");
+  e.family = raw.family === "IPv6" ? "IPv6" : "IPv4";
+  e.mac = String(raw.mac || "00:00:00:00:00:00");
+  e.internal = Boolean(raw.internal);
+  e.cidr = raw.cidr === null || raw.cidr === undefined ? null : String(raw.cidr);
+  if (e.family === "IPv6") {
+    e.scopeId = typeof raw.scopeId === "number" && Number.isFinite(raw.scopeId) ? raw.scopeId : 0;
+  }
+  return _freeze(e);
+}
+
+export function networkInterfaces() {
+  if (arguments.length !== 0) {
+    throw new TypeError("networkInterfaces takes no arguments");
+  }
+  if (_op !== null) {
+    try {
+      const raw = _op(37, "netif");
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+        const out = _create(null);
+        for (const name of Object.keys(parsed)) {
+          const list = _isArray(parsed[name]) ? parsed[name].map(_freezeNetEntry) : [];
+          out[name] = _freeze(list);
+        }
+        return _freeze(out);
+      }
+    } catch { /* fallback */ }
+  }
+  const macs = _create(null);
+  const byName = _create(null);
+  try {
+    const linkRes = execSync("ip -o link show");
+    if (linkRes && linkRes.code === 0 && typeof linkRes.stdout === "string") {
+      const lines = linkRes.stdout.split(/\\r?\\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const m = /^\\d+:\\s+([^:@]+)[@:]/.exec(lines[i].trim());
+        if (!m) continue;
+        const name = m[1].trim();
+        const macMatch = /link\\/(?:ether|loopback)\\s+([0-9a-fA-F:]{17})/.exec(lines[i]);
+        macs[name] = macMatch ? macMatch[1].toLowerCase() : "00:00:00:00:00:00";
+      }
+    }
+  } catch { /* ignore */ }
+  try {
+    const addrRes = execSync("ip -o addr show");
+    if (addrRes && addrRes.code === 0 && typeof addrRes.stdout === "string") {
+      const lines = addrRes.stdout.split(/\\r?\\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        const m = /^(\\d+):\\s+([^\\s:]+)\\s+(inet6?)\\s+([^\\s]+)/.exec(line);
+        if (!m) continue;
+        const idx = parseInt(m[1], 10) || 0;
+        const name = m[2];
+        const isV6 = m[3] === "inet6";
+        const addrCidr = m[4];
+        const slash = addrCidr.indexOf("/");
+        const address = slash >= 0 ? addrCidr.slice(0, slash) : addrCidr;
+        const prefix = slash >= 0 ? parseInt(addrCidr.slice(slash + 1), 10) : (isV6 ? 128 : 32);
+        const netmask = isV6 ? _ipv6Netmask(prefix) : _ipv4Netmask(prefix);
+        const internal = name === "lo" || address === "127.0.0.1" || address === "::1";
+        const mac = macs[name] || "00:00:00:00:00:00";
+        if (!byName[name]) byName[name] = [];
+        byName[name].push(_freezeNetEntry({
+          address,
+          netmask,
+          family: isV6 ? "IPv6" : "IPv4",
+          mac,
+          internal,
+          cidr: address + "/" + prefix,
+          scopeId: isV6 ? (address.startsWith("fe80:") ? idx : 0) : undefined,
+        }));
+      }
+    }
+  } catch { /* ignore */ }
+  const out = _create(null);
+  const names = Object.keys(byName);
+  if (names.length === 0) {
+    out.lo = _freeze([
+      _freezeNetEntry({
+        address: "127.0.0.1",
+        netmask: "255.0.0.0",
+        family: "IPv4",
+        mac: "00:00:00:00:00:00",
+        internal: true,
+        cidr: "127.0.0.1/8",
+      }),
+    ]);
+    return _freeze(out);
+  }
+  for (let i = 0; i < names.length; i += 1) {
+    out[names[i]] = _freeze(byName[names[i]]);
+  }
+  return _freeze(out);
+}
+"""
+
+pub const MOD_OS_USER_JS: str = """
+import { UNIX, WINDOWS } from "vael:os";
+import { readTextFileSync } from "vael:fs";
+import { execSync } from "vael:exec";
+
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _isArray = Array.isArray;
+
+function _freezeGroup(raw) {
+  const g = _create(null);
+  g.name = String(raw.name || "");
+  g.gid = typeof raw.gid === "number" && Number.isSafeInteger(raw.gid) ? raw.gid : null;
+  g.sid = typeof raw.sid === "string" ? raw.sid : null;
+  g.domain = typeof raw.domain === "string" ? raw.domain : null;
+  return _freeze(g);
+}
+
+function _freezeUser(raw) {
+  const u = _create(null);
+  u.username = String(raw.username || "");
+  u.uid = typeof raw.uid === "number" && Number.isSafeInteger(raw.uid) ? raw.uid : null;
+  u.gid = typeof raw.gid === "number" && Number.isSafeInteger(raw.gid) ? raw.gid : null;
+  u.sid = typeof raw.sid === "string" ? raw.sid : null;
+  u.domain = typeof raw.domain === "string" ? raw.domain : null;
+  u.fullName = typeof raw.fullName === "string" ? raw.fullName : null;
+  u.homeDir = typeof raw.homeDir === "string" ? raw.homeDir : null;
+  u.shell = typeof raw.shell === "string" ? raw.shell : null;
+  u.primaryGroup = raw.primaryGroup && typeof raw.primaryGroup === "object" ? _freezeGroup(raw.primaryGroup) : null;
+  return _freeze(u);
+}
+
+function _tryOpUser(sub, arg) {
+  if (_op === null) return undefined;
+  try {
+    const res = arg === undefined ? _op(37, "user", sub) : _op(37, "user", sub, arg);
+    if (typeof res === "string" && res.length > 0) return JSON.parse(res);
+    if (res !== undefined) return res;
+  } catch { /* fallback */ }
+  return undefined;
+}
+
+function _readEtcPasswd() {
+  const rows = [];
+  try {
+    const raw = readTextFileSync("/etc/passwd");
+    const lines = raw.split(/\\r?\\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(":");
+      if (parts.length < 7) continue;
+      const uid = parseInt(parts[2], 10);
+      const gid = parseInt(parts[3], 10);
+      if (!Number.isSafeInteger(uid) || !Number.isSafeInteger(gid)) continue;
+      const gecos = parts[4] || "";
+      const fullName = gecos.split(",")[0] || null;
+      rows.push({
+        username: parts[0],
+        uid,
+        gid,
+        fullName,
+        homeDir: parts[5] || null,
+        shell: parts[6] || null,
+      });
+    }
+  } catch { /* ignore */ }
+  return rows;
+}
+
+function _readEtcGroup() {
+  const rows = [];
+  try {
+    const raw = readTextFileSync("/etc/group");
+    const lines = raw.split(/\\r?\\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(":");
+      if (parts.length < 4) continue;
+      const gid = parseInt(parts[2], 10);
+      if (!Number.isSafeInteger(gid)) continue;
+      const members = parts[3] ? parts[3].split(",").filter((m) => m.length > 0) : [];
+      rows.push({
+        name: parts[0],
+        gid,
+        members,
+      });
+    }
+  } catch { /* ignore */ }
+  return rows;
+}
+
+function _readSelfIds() {
+  let uid = null;
+  let euid = null;
+  let gid = null;
+  let egid = null;
+  let suppGids = [];
+  try {
+    const raw = readTextFileSync("/proc/self/status");
+    const lines = raw.split("\\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.startsWith("Uid:")) {
+        const parts = line.slice(4).trim().split(/\\s+/);
+        const r = parseInt(parts[0], 10);
+        const e = parts.length >= 2 ? parseInt(parts[1], 10) : r;
+        if (Number.isSafeInteger(r) && r >= 0) uid = r;
+        if (Number.isSafeInteger(e) && e >= 0) euid = e;
+      } else if (line.startsWith("Gid:")) {
+        const parts = line.slice(4).trim().split(/\\s+/);
+        const r = parseInt(parts[0], 10);
+        const e = parts.length >= 2 ? parseInt(parts[1], 10) : r;
+        if (Number.isSafeInteger(r) && r >= 0) gid = r;
+        if (Number.isSafeInteger(e) && e >= 0) egid = e;
+      } else if (line.startsWith("Groups:")) {
+        const rest = line.slice(7).trim();
+        if (rest.length > 0) {
+          suppGids = rest.split(/\\s+/).map((x) => parseInt(x, 10)).filter((n) => Number.isSafeInteger(n) && n >= 0);
+        }
+      }
+    }
+  } catch { /* fallback */ }
+  if (uid === null) {
+    try {
+      const u = execSync("id -u");
+      if (u && u.code === 0) {
+        const parsed = parseInt(String(u.stdout).trim(), 10);
+        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+          uid = parsed;
+          euid = parsed;
+        }
+      }
+    } catch { /* fail closed: keep uid/euid null */ }
+  }
+  if (gid === null) {
+    try {
+      const g = execSync("id -g");
+      if (g && g.code === 0) {
+        const parsed = parseInt(String(g.stdout).trim(), 10);
+        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+          gid = parsed;
+          egid = parsed;
+        }
+      }
+    } catch { /* fail closed: keep gid/egid null */ }
+  }
+  return { uid, euid, gid, egid, suppGids };
+}
+
+function _findGroupByGid(gid, allGroups) {
+  for (let i = 0; i < allGroups.length; i += 1) {
+    if (allGroups[i].gid === gid) {
+      return _freezeGroup({ name: allGroups[i].name, gid: allGroups[i].gid, sid: null, domain: null });
+    }
+  }
+  return null;
+}
+
+function _validateIdOrName(val, fnName) {
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0 || val > 0xffffffff) {
+      throw new RangeError(fnName + " id must be a non-negative 32-bit integer");
+    }
+    return val;
+  }
+  if (typeof val === "string") {
+    if (val.includes("\\0")) {
+      throw new TypeError(fnName + " name must not contain NUL bytes");
+    }
+    return val;
+  }
+  throw new TypeError(fnName + " requires a string or number");
+}
+
+export function current() {
+  if (arguments.length !== 0) {
+    throw new TypeError("current takes no arguments");
+  }
+  const fromOp = _tryOpUser("current");
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.username === "string" && fromOp.username.length > 0) {
+    return _freezeUser(fromOp);
+  }
+  const ids = _readSelfIds();
+  const passwd = _readEtcPasswd();
+  const grpList = _readEtcGroup();
+  for (let i = 0; i < passwd.length; i += 1) {
+    if (ids.uid !== null && passwd[i].uid === ids.uid) {
+      const row = passwd[i];
+      return _freezeUser({
+        username: row.username,
+        uid: row.uid,
+        gid: row.gid,
+        sid: null,
+        domain: null,
+        fullName: row.fullName,
+        homeDir: row.homeDir,
+        shell: row.shell,
+        primaryGroup: _findGroupByGid(row.gid, grpList),
+      });
+    }
+  }
+  let uname = "user";
+  try {
+    const r = execSync("id -un");
+    if (r && r.code === 0 && String(r.stdout || "").trim().length > 0) {
+      uname = String(r.stdout).trim();
+    }
+  } catch { /* ignore */ }
+  return _freezeUser({
+    username: uname,
+    uid: UNIX ? ids.uid : null,
+    gid: UNIX ? ids.gid : null,
+    sid: WINDOWS ? "S-1-5-21-0-0-0-1000" : null,
+    domain: null,
+    fullName: null,
+    homeDir: null,
+    shell: null,
+    primaryGroup: UNIX && ids.gid !== null ? _findGroupByGid(ids.gid, grpList) : null,
+  });
+}
+
+export async function currentAsync() {
+  if (arguments.length !== 0) {
+    throw new TypeError("currentAsync takes no arguments");
+  }
+  return current();
+}
+
+export function lookup(idOrName) {
+  if (arguments.length !== 1) {
+    throw new TypeError("lookup takes 1 argument");
+  }
+  const key = _validateIdOrName(idOrName, "lookup");
+  if (key === "") return null;
+  const fromOp = _tryOpUser("lookup", key);
+  if (fromOp === null) return null;
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.username === "string") {
+    return _freezeUser(fromOp);
+  }
+  const passwd = _readEtcPasswd();
+  const grpList = _readEtcGroup();
+  for (let i = 0; i < passwd.length; i += 1) {
+    const row = passwd[i];
+    if ((typeof key === "number" && row.uid === key) || (typeof key === "string" && row.username === key)) {
+      return _freezeUser({
+        username: row.username,
+        uid: row.uid,
+        gid: row.gid,
+        sid: null,
+        domain: null,
+        fullName: row.fullName,
+        homeDir: row.homeDir,
+        shell: row.shell,
+        primaryGroup: _findGroupByGid(row.gid, grpList),
+      });
+    }
+  }
+  return null;
+}
+
+export async function lookupAsync(idOrName) {
+  if (arguments.length !== 1) {
+    throw new TypeError("lookupAsync takes 1 argument");
+  }
+  return lookup(idOrName);
+}
+
+export function lookupGroup(idOrName) {
+  if (arguments.length !== 1) {
+    throw new TypeError("lookupGroup takes 1 argument");
+  }
+  const key = _validateIdOrName(idOrName, "lookupGroup");
+  if (key === "") return null;
+  const fromOp = _tryOpUser("lookupGroup", key);
+  if (fromOp === null) return null;
+  if (fromOp && typeof fromOp === "object" && typeof fromOp.name === "string") {
+    return _freezeGroup(fromOp);
+  }
+  const grpList = _readEtcGroup();
+  for (let i = 0; i < grpList.length; i += 1) {
+    const row = grpList[i];
+    if ((typeof key === "number" && row.gid === key) || (typeof key === "string" && row.name === key)) {
+      return _freezeGroup({ name: row.name, gid: row.gid, sid: null, domain: null });
+    }
+  }
+  return null;
+}
+
+export async function lookupGroupAsync(idOrName) {
+  if (arguments.length !== 1) {
+    throw new TypeError("lookupGroupAsync takes 1 argument");
+  }
+  return lookupGroup(idOrName);
+}
+
+export function groups(username) {
+  if (arguments.length > 1) {
+    throw new TypeError("groups takes at most 1 argument");
+  }
+  if (username !== undefined) {
+    if (typeof username !== "string" || username.includes("\\0")) {
+      throw new TypeError("groups username must be a string without NUL bytes");
+    }
+  }
+  const fromOp = _tryOpUser("groups", username);
+  if (_isArray(fromOp)) {
+    return _freeze(fromOp.map(_freezeGroup));
+  }
+  const grpList = _readEtcGroup();
+  const seen = new Set();
+  const out = [];
+  function addByGid(gid) {
+    if (seen.has(gid)) return;
+    seen.add(gid);
+    const found = _findGroupByGid(gid, grpList);
+    if (found) {
+      out.push(found);
+    } else {
+      out.push(_freezeGroup({ name: String(gid), gid, sid: null, domain: null }));
+    }
+  }
+  if (username === undefined) {
+    const ids = _readSelfIds();
+    if (ids.gid !== null) addByGid(ids.gid);
+    for (let i = 0; i < ids.suppGids.length; i += 1) {
+      addByGid(ids.suppGids[i]);
+    }
+    return _freeze(out);
+  }
+  const user = lookup(username);
+  if (user === null) {
+    return _freeze([]);
+  }
+  if (user.gid !== null) addByGid(user.gid);
+  for (let i = 0; i < grpList.length; i += 1) {
+    const row = grpList[i];
+    if (row.members.includes(username) && !seen.has(row.gid)) {
+      seen.add(row.gid);
+      out.push(_freezeGroup({ name: row.name, gid: row.gid, sid: null, domain: null }));
+    }
+  }
+  return _freeze(out);
+}
+
+export async function groupsAsync(username) {
+  if (arguments.length > 1) {
+    throw new TypeError("groupsAsync takes at most 1 argument");
+  }
+  return groups(username);
+}
+
+export function isElevated() {
+  if (arguments.length !== 0) {
+    throw new TypeError("isElevated takes no arguments");
+  }
+  const fromOp = _tryOpUser("isElevated");
+  if (typeof fromOp === "boolean") return fromOp;
+  const ids = _readSelfIds();
+  return ids.euid === 0;
+}
+"""
+
+pub const MOD_OS_SERVICE_JS: str = """
+import { LINUX, DARWIN } from "vael:os";
+import { existsSync } from "vael:fs";
+import { execSync } from "vael:exec";
+
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _defineProperty = Object.defineProperty;
+
+function _svcErr(code, message) {
+  const err = new Error(message || "Service error");
+  _defineProperty(err, "code", {
+    value: String(code),
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return err;
+}
+
+function _validateScope(scope, optional) {
+  if (scope === undefined) {
+    if (optional) return "system";
+    throw new TypeError("scope must be a string");
+  }
+  if (typeof scope !== "string") {
+    throw new TypeError("scope must be a string");
+  }
+  if (scope !== "system" && scope !== "user") {
+    throw _svcErr("VAEL_SERVICE_INVALID_INPUT", "service scope must be 'system' or 'user'");
+  }
+  return scope;
+}
+
+function _validateServiceName(name) {
+  if (typeof name !== "string") {
+    throw new TypeError("service name must be a string");
+  }
+  if (name.length === 0 || name.includes("\\0") || /\\s/.test(name) || name.startsWith("-")) {
+    throw _svcErr("VAEL_SERVICE_INVALID_INPUT", "Invalid service name");
+  }
+  return name;
+}
+
+function _hasExecutable(bin) {
+  try {
+    const res = execSync("which " + bin);
+    return Boolean(res && res.code === 0 && String(res.stdout || "").trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function _mapSystemctlError(res, action) {
+  const stderr = String((res && res.stderr) || "").trim();
+  const lower = stderr.toLowerCase();
+  if (lower.includes("access denied") || lower.includes("permission denied") || lower.includes("interactive authentication")) {
+    return _svcErr("VAEL_SERVICE_PERMISSION_DENIED", stderr || ("Permission denied for " + action));
+  }
+  if (lower.includes("system has not been booted with systemd") || lower.includes("failed to connect to bus") || lower.includes("no such file")) {
+    return _svcErr("VAEL_SERVICE_UNAVAILABLE", stderr || ("Service manager unavailable for " + action));
+  }
+  return _svcErr("VAEL_SERVICE_COMMAND_FAILED", stderr || ("systemctl " + action + " failed"));
+}
+
+function _normalizeState(s) {
+  const v = String(s || "").toLowerCase();
+  if (v === "active" || v === "inactive" || v === "failed" || v === "activating" || v === "deactivating") {
+    return v;
+  }
+  return "unknown";
+}
+
+function _freezeServiceInfo(name, description, state, enabled, pid) {
+  const obj = _create(null);
+  obj.name = String(name);
+  obj.description = description ? String(description) : null;
+  obj.state = _normalizeState(state);
+  obj.enabled = typeof enabled === "boolean" ? enabled : null;
+  obj.pid = typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  return _freeze(obj);
+}
+
+function _runSystemctl(scope, args) {
+  if (!isAvailable()) {
+    throw _svcErr("VAEL_SERVICE_UNAVAILABLE", "System service manager is not available");
+  }
+  const flag = scope === "user" ? "--user" : "--system";
+  return execSync("systemctl " + flag + " " + args);
+}
+
+export function isAvailable() {
+  if (arguments.length !== 0) {
+    throw new TypeError("isAvailable takes no arguments");
+  }
+  if (LINUX) {
+    return existsSync("/run/systemd/system") && _hasExecutable("systemctl");
+  }
+  return false;
+}
+
+export function listSync(scope) {
+  if (arguments.length > 1) {
+    throw new TypeError("listSync takes at most 1 argument");
+  }
+  const sc = _validateScope(scope, true);
+  if (!LINUX) {
+    throw _svcErr("VAEL_SERVICE_UNAVAILABLE", "Service listing is unavailable on this platform");
+  }
+  const res = _runSystemctl(sc, "list-units --type=service --all --no-pager --no-legend --plain");
+  if (!res || res.code !== 0) {
+    throw _mapSystemctlError(res, "list");
+  }
+  const out = [];
+  const lines = String(res.stdout || "").split(/\\r?\\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const m = /^(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)(?:\\s+(.*))?$/.exec(line);
+    if (!m) continue;
+    out.push(_freezeServiceInfo(m[1], m[5] ? m[5].trim() : null, m[3], null, null));
+  }
+  return _freeze(out);
+}
+
+export async function list(scope) {
+  if (arguments.length > 1) {
+    throw new TypeError("list takes at most 1 argument");
+  }
+  return listSync(scope);
+}
+
+export function statusSync(scope, name) {
+  if (arguments.length !== 2) {
+    throw new TypeError("statusSync takes 2 arguments");
+  }
+  const sc = _validateScope(scope, false);
+  const svc = _validateServiceName(name);
+  const res = _runSystemctl(sc, "show --no-pager -p Id,Description,ActiveState,UnitFileState,MainPID -- " + svc);
+  if (!res || res.code !== 0) {
+    throw _mapSystemctlError(res, "status");
+  }
+  const props = _create(null);
+  const lines = String(res.stdout || "").split(/\\r?\\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const eq = lines[i].indexOf("=");
+    if (eq > 0) {
+      props[lines[i].slice(0, eq)] = lines[i].slice(eq + 1);
+    }
+  }
+  const pidNum = parseInt(props.MainPID || "0", 10);
+  const ufs = props.UnitFileState || "";
+  const enabled = ufs === "enabled" ? true : (ufs === "disabled" ? false : null);
+  return _freezeServiceInfo(props.Id || svc, props.Description || null, props.ActiveState || "unknown", enabled, pidNum > 0 ? pidNum : null);
+}
+
+export async function status(scope, name) {
+  if (arguments.length !== 2) {
+    throw new TypeError("status takes 2 arguments");
+  }
+  return statusSync(scope, name);
+}
+
+export function isActiveSync(scope, name) {
+  if (arguments.length !== 2) {
+    throw new TypeError("isActiveSync takes 2 arguments");
+  }
+  const sc = _validateScope(scope, false);
+  const svc = _validateServiceName(name);
+  const res = _runSystemctl(sc, "is-active -- " + svc);
+  return Boolean(res && String(res.stdout || "").trim() === "active");
+}
+
+export async function isActive(scope, name) {
+  if (arguments.length !== 2) {
+    throw new TypeError("isActive takes 2 arguments");
+  }
+  return isActiveSync(scope, name);
+}
+
+export function isEnabledSync(scope, name) {
+  if (arguments.length !== 2) {
+    throw new TypeError("isEnabledSync takes 2 arguments");
+  }
+  const sc = _validateScope(scope, false);
+  const svc = _validateServiceName(name);
+  const res = _runSystemctl(sc, "is-enabled -- " + svc);
+  return Boolean(res && String(res.stdout || "").trim() === "enabled");
+}
+
+export async function isEnabled(scope, name) {
+  if (arguments.length !== 2) {
+    throw new TypeError("isEnabled takes 2 arguments");
+  }
+  return isEnabledSync(scope, name);
+}
+
+function _controlSync(verb, scope, name) {
+  const sc = _validateScope(scope, false);
+  const svc = _validateServiceName(name);
+  const res = _runSystemctl(sc, verb + " -- " + svc);
+  if (!res || res.code !== 0) {
+    throw _mapSystemctlError(res, verb);
+  }
+}
+
+export function startSync(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("startSync takes 2 arguments");
+  _controlSync("start", scope, name);
+}
+export async function start(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("start takes 2 arguments");
+  startSync(scope, name);
+}
+
+export function stopSync(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("stopSync takes 2 arguments");
+  _controlSync("stop", scope, name);
+}
+export async function stop(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("stop takes 2 arguments");
+  stopSync(scope, name);
+}
+
+export function restartSync(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("restartSync takes 2 arguments");
+  _controlSync("restart", scope, name);
+}
+export async function restart(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("restart takes 2 arguments");
+  restartSync(scope, name);
+}
+
+export function reloadSync(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("reloadSync takes 2 arguments");
+  _controlSync("reload", scope, name);
+}
+export async function reload(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("reload takes 2 arguments");
+  reloadSync(scope, name);
+}
+
+export function enableSync(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("enableSync takes 2 arguments");
+  _controlSync("enable", scope, name);
+}
+export async function enable(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("enable takes 2 arguments");
+  enableSync(scope, name);
+}
+
+export function disableSync(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("disableSync takes 2 arguments");
+  _controlSync("disable", scope, name);
+}
+export async function disable(scope, name) {
+  if (arguments.length !== 2) throw new TypeError("disable takes 2 arguments");
+  disableSync(scope, name);
+}
+"""
+
+pub const MOD_OS_KEYRING_JS: str = """
+import { LINUX, DARWIN } from "vael:os";
+import { execSync } from "vael:exec";
+
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _defineProperty = Object.defineProperty;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyNames = Object.getOwnPropertyNames;
+const _getOwnPropertySymbols = Object.getOwnPropertySymbols;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _isArray = Array.isArray;
+const _hasOwn = Object.prototype.hasOwnProperty;
+
+const _ALLOWED_OPT_KEYS = new Set(["backend", "label", "comment", "accessGroup"]);
+const _VALID_BACKENDS = new Set(["auto", "libsecret", "linux-kernel", "darwin-keychain", "win32-cred"]);
+
+function _isProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _krErr(code, message) {
+  const err = new Error(message || "Keyring error");
+  _defineProperty(err, "code", {
+    value: String(code),
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return err;
+}
+
+function _validateStr(val, label) {
+  if (typeof val !== "string" || val.includes("\\0")) {
+    throw new TypeError(label + " must be a string without NUL bytes");
+  }
+  if (val.length === 0) {
+    throw _krErr("VAEL_KEYRING_INVALID_INPUT", label + " must not be empty");
+  }
+  return val;
+}
+
+function _validateOptStr(val, label) {
+  if (val === undefined) return null;
+  if (typeof val !== "string" || val.includes("\\0")) {
+    throw new TypeError(label + " must be a string without NUL bytes");
+  }
+  return val;
+}
+
+function _parseKeyringOptions(options) {
+  const out = { backend: "auto", label: null, comment: null, accessGroup: null };
+  if (options === undefined) return out;
+  if (options === null || typeof options !== "object" || _isArray(options) || _isProxy(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const proto = _getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  const names = _getOwnPropertyNames(options);
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    if (!_ALLOWED_OPT_KEYS.has(k)) {
+      throw new TypeError("unknown property in KeyringOptions: " + k);
+    }
+    const desc = _getOwnPropertyDescriptor(options, k);
+    if (!desc || !_hasOwn.call(desc, "value")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+    const v = desc.value;
+    if (v === undefined) continue;
+    if (typeof v !== "string") {
+      throw new TypeError(k + " must be a string");
+    }
+    if (k === "backend") {
+      if (!_VALID_BACKENDS.has(v)) {
+        throw _krErr("VAEL_KEYRING_INVALID_INPUT", "unknown keyring backend");
+      }
+      out.backend = v;
+    } else {
+      out[k] = v;
+    }
+  }
+  const syms = _getOwnPropertySymbols(options);
+  for (let i = 0; i < syms.length; i += 1) {
+    const desc = _getOwnPropertyDescriptor(options, syms[i]);
+    if (desc && !_hasOwn.call(desc, "value")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+  }
+  return out;
+}
+
+function _hasExecutable(bin) {
+  try {
+    const res = execSync("which " + bin);
+    return Boolean(res && res.code === 0 && String(res.stdout || "").trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function _shellQuote(s) {
+  return "'" + String(s).replace(/'/g, "\\\\'") + "'";
+}
+
+function _keyDesc(service, account) {
+  return "vael:" + service + ":" + account;
+}
+
+function _freezeEntry(service, account, label) {
+  const e = _create(null);
+  e.service = String(service);
+  e.account = String(account);
+  e.label = label ? String(label) : null;
+  return _freeze(e);
+}
+
+function _mapKeyctlError(res, op) {
+  const stderr = String((res && res.stderr) || "").trim();
+  const lower = stderr.toLowerCase();
+  if (lower.includes("permission denied") || lower.includes("key has been revoked")) {
+    return _krErr("VAEL_KEYRING_PERMISSION_DENIED", stderr || ("Permission denied in " + op));
+  }
+  if (lower.includes("required key not available") || lower.includes("not found") || lower.includes("no such")) {
+    return _krErr("VAEL_KEYRING_UNAVAILABLE", stderr || ("Keyring unavailable for " + op));
+  }
+  return _krErr("VAEL_KEYRING_SYSTEM", stderr || ("keyctl " + op + " failed"));
+}
+
+function _resolveBackend(opts) {
+  if (opts.backend === "linux-kernel") {
+    if (!LINUX || !_hasExecutable("keyctl")) {
+      throw _krErr("VAEL_KEYRING_UNAVAILABLE", "Linux kernel keyring backend is unavailable");
+    }
+    return "linux-kernel";
+  }
+  if (opts.backend === "libsecret") {
+    if (!LINUX || !_hasExecutable("secret-tool")) {
+      throw _krErr("VAEL_KEYRING_UNAVAILABLE", "libsecret backend is unavailable");
+    }
+    return "libsecret";
+  }
+  if (opts.backend === "darwin-keychain") {
+    if (!DARWIN || !_hasExecutable("security")) {
+      throw _krErr("VAEL_KEYRING_UNAVAILABLE", "macOS Keychain backend is unavailable");
+    }
+    return "darwin-keychain";
+  }
+  if (opts.backend === "win32-cred") {
+    throw _krErr("VAEL_KEYRING_UNAVAILABLE", "Windows Credential Manager backend is unavailable");
+  }
+  if (LINUX) {
+    if (_hasExecutable("keyctl")) return "linux-kernel";
+    if (_hasExecutable("secret-tool")) return "libsecret";
+  }
+  if (DARWIN && _hasExecutable("security")) return "darwin-keychain";
+  throw _krErr("VAEL_KEYRING_UNAVAILABLE", "No keyring backend is available");
+}
+
+export function isAvailable() {
+  if (arguments.length !== 0) {
+    throw new TypeError("isAvailable takes no arguments");
+  }
+  if (LINUX) {
+    return _hasExecutable("keyctl");
+  }
+  return false;
+}
+
+export async function isAvailableAsync() {
+  if (arguments.length !== 0) {
+    throw new TypeError("isAvailableAsync takes no arguments");
+  }
+  return isAvailable();
+}
+
+export function wipeSecret(bytes) {
+  if (arguments.length !== 1) {
+    throw new TypeError("wipeSecret takes exactly one argument");
+  }
+  if (!(bytes instanceof Uint8Array)) {
+    throw new TypeError("wipeSecret requires a Uint8Array");
+  }
+  if (typeof SharedArrayBuffer === "function" && bytes.buffer instanceof SharedArrayBuffer) {
+    throw new TypeError("wipeSecret rejects SharedArrayBuffer views");
+  }
+  bytes.fill(0);
+}
+
+export function getSecretSync(service, account, options) {
+  if (arguments.length < 2 || arguments.length > 3) {
+    throw new TypeError("getSecretSync takes 2 or 3 arguments");
+  }
+  const svc = _validateStr(service, "service");
+  const acct = _validateStr(account, "account");
+  const opts = _parseKeyringOptions(options);
+  const backend = _resolveBackend(opts);
+  if (backend === "linux-kernel") {
+    const search = execSync("keyctl search @s user " + _shellQuote(_keyDesc(svc, acct)));
+    if (!search || search.code !== 0) {
+      const stderr = String((search && search.stderr) || "").toLowerCase();
+      if (stderr.includes("key not available") || stderr.includes("no such")) return null;
+      throw _mapKeyctlError(search, "search");
+    }
+    const keyId = String(search.stdout || "").trim();
+    if (!/^\\d+$/.test(keyId)) {
+      throw _krErr("VAEL_KEYRING_SYSTEM", "Unexpected keyctl search output");
+    }
+    const pipe = execSync("keyctl pipe " + keyId);
+    if (!pipe || pipe.code !== 0) {
+      throw _mapKeyctlError(pipe, "pipe");
+    }
+    return new TextEncoder().encode(String(pipe.stdout || ""));
+  }
+  if (backend === "libsecret") {
+    const res = execSync("secret-tool lookup service " + _shellQuote(svc) + " account " + _shellQuote(acct));
+    if (!res || res.code !== 0) return null;
+    return new TextEncoder().encode(String(res.stdout || ""));
+  }
+  throw _krErr("VAEL_KEYRING_UNAVAILABLE", "Keyring backend unavailable");
+}
+
+export async function getSecret(service, account, options) {
+  if (arguments.length < 2 || arguments.length > 3) {
+    throw new TypeError("getSecret takes 2 or 3 arguments");
+  }
+  return getSecretSync(service, account, options);
+}
+
+export function getSecretStringSync(service, account, options) {
+  if (arguments.length < 2 || arguments.length > 3) {
+    throw new TypeError("getSecretStringSync takes 2 or 3 arguments");
+  }
+  const bytes = getSecretSync(service, account, options);
+  if (bytes === null) return null;
+  return new TextDecoder().decode(bytes);
+}
+
+export async function getSecretString(service, account, options) {
+  if (arguments.length < 2 || arguments.length > 3) {
+    throw new TypeError("getSecretString takes 2 or 3 arguments");
+  }
+  return getSecretStringSync(service, account, options);
+}
+
+export function saveSecretSync(service, account, secret, options) {
+  if (arguments.length < 3 || arguments.length > 4) {
+    throw new TypeError("saveSecretSync takes 3 or 4 arguments");
+  }
+  const svc = _validateStr(service, "service");
+  const acct = _validateStr(account, "account");
+  let secretStr;
+  if (typeof secret === "string") {
+    secretStr = secret;
+  } else if (secret instanceof Uint8Array) {
+    secretStr = new TextDecoder().decode(secret);
+  } else {
+    throw new TypeError("secret must be a string or Uint8Array");
+  }
+  const opts = _parseKeyringOptions(options);
+  const backend = _resolveBackend(opts);
+  if (backend === "linux-kernel") {
+    const res = execSync("keyctl add user " + _shellQuote(_keyDesc(svc, acct)) + " " + _shellQuote(secretStr) + " @s");
+    if (!res || res.code !== 0) {
+      throw _mapKeyctlError(res, "add");
+    }
+    return;
+  }
+  throw _krErr("VAEL_KEYRING_UNAVAILABLE", "Saving secret requires linux-kernel backend");
+}
+
+export async function saveSecret(service, account, secret, options) {
+  if (arguments.length < 3 || arguments.length > 4) {
+    throw new TypeError("saveSecret takes 3 or 4 arguments");
+  }
+  saveSecretSync(service, account, secret, options);
+}
+
+export function removeSecretSync(service, account, options) {
+  if (arguments.length < 2 || arguments.length > 3) {
+    throw new TypeError("removeSecretSync takes 2 or 3 arguments");
+  }
+  const svc = _validateStr(service, "service");
+  const acct = _validateStr(account, "account");
+  const opts = _parseKeyringOptions(options);
+  const backend = _resolveBackend(opts);
+  if (backend === "linux-kernel") {
+    const search = execSync("keyctl search @s user " + _shellQuote(_keyDesc(svc, acct)));
+    if (!search || search.code !== 0) {
+      const stderr = String((search && search.stderr) || "").toLowerCase();
+      if (stderr.includes("key not available") || stderr.includes("no such")) return false;
+      throw _mapKeyctlError(search, "search");
+    }
+    const keyId = String(search.stdout || "").trim();
+    if (!/^\\d+$/.test(keyId)) {
+      throw _krErr("VAEL_KEYRING_SYSTEM", "Unexpected keyctl search output");
+    }
+    const unlink = execSync("keyctl unlink " + keyId + " @s");
+    if (!unlink || unlink.code !== 0) {
+      throw _mapKeyctlError(unlink, "unlink");
+    }
+    return true;
+  }
+  if (backend === "libsecret") {
+    const res = execSync("secret-tool clear service " + _shellQuote(svc) + " account " + _shellQuote(acct));
+    return Boolean(res && res.code === 0);
+  }
+  throw _krErr("VAEL_KEYRING_UNAVAILABLE", "Keyring backend unavailable");
+}
+
+export async function removeSecret(service, account, options) {
+  if (arguments.length < 2 || arguments.length > 3) {
+    throw new TypeError("removeSecret takes 2 or 3 arguments");
+  }
+  return removeSecretSync(service, account, options);
+}
+
+export function listSecretsSync(service, options) {
+  if (arguments.length > 2) {
+    throw new TypeError("listSecretsSync takes at most 2 arguments");
+  }
+  const svcFilter = _validateOptStr(service, "service");
+  const opts = _parseKeyringOptions(options);
+  const backend = _resolveBackend(opts);
+  if (backend === "linux-kernel") {
+    const res = execSync("keyctl list @s");
+    if (!res || res.code !== 0) {
+      throw _mapKeyctlError(res, "list");
+    }
+    const entries = [];
+    const lines = String(res.stdout || "").split(/\\r?\\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = /user:\\s+vael:([^:]+):(.+)$/.exec(lines[i].trim());
+      if (!m) continue;
+      const svc = m[1];
+      const acct = m[2];
+      if (svcFilter !== null && svc !== svcFilter) continue;
+      entries.push(_freezeEntry(svc, acct, null));
+    }
+    return _freeze(entries);
+  }
+  if (backend === "libsecret") {
+    return _freeze([]);
+  }
+  throw _krErr("VAEL_KEYRING_UNAVAILABLE", "Keyring backend unavailable");
+}
+
+export async function listSecrets(service, options) {
+  if (arguments.length > 2) {
+    throw new TypeError("listSecrets takes at most 2 arguments");
+  }
+  return listSecretsSync(service, options);
+}
+
+export function listAccountsSync(service, options) {
+  if (arguments.length < 1 || arguments.length > 2) {
+    throw new TypeError("listAccountsSync takes 1 or 2 arguments");
+  }
+  const svc = _validateStr(service, "service");
+  const entries = listSecretsSync(svc, options);
+  const accounts = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    accounts.push(entries[i].account);
+  }
+  return _freeze(accounts);
+}
+
+export async function listAccounts(service, options) {
+  if (arguments.length < 1 || arguments.length > 2) {
+    throw new TypeError("listAccounts takes 1 or 2 arguments");
+  }
+  return listAccountsSync(service, options);
+}
+"""

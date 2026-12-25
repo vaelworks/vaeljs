@@ -1825,6 +1825,7 @@ const __Promise = Promise;
 const __PromiseProto = Promise.prototype;
 const __promiseThen = Promise.prototype.then;
 const __resolvedPromise = Promise.resolve();
+const __SymbolSpecies = Symbol.species;
 const __getPrototypeOf = Object.getPrototypeOf;
 const __getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const __defineProperty = Object.defineProperty;
@@ -1840,13 +1841,19 @@ const __mapSet = Function.prototype.call.bind(Map.prototype.set);
 const __mapDelete = Function.prototype.call.bind(Map.prototype.delete);
 const __noop = () => {};
 
+__defineProperty(__resolvedPromise, "constructor", {
+  __proto__: null,
+  value: undefined,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
 function __safePromiseThen(p, onFulfilled, onRejected) {
   const ownCtor = __getOwnPropertyDescriptor(p, "constructor");
-  if (ownCtor === undefined && __getPrototypeOf(p) === __PromiseProto) {
-    return __promiseThen.call(p, onFulfilled, onRejected);
-  }
   if (ownCtor !== undefined ? ownCtor.configurable : __isExtensible(p)) {
     __defineProperty(p, "constructor", {
+      __proto__: null,
       value: undefined,
       writable: true,
       enumerable: false,
@@ -1859,6 +1866,31 @@ function __safePromiseThen(p, onFulfilled, onRejected) {
         __defineProperty(p, "constructor", ownCtor);
       } else {
         delete p.constructor;
+      }
+    }
+  }
+  const ctor =
+    ownCtor !== undefined && "value" in ownCtor && ownCtor.value !== undefined
+      ? ownCtor.value
+      : __Promise;
+  if (ctor !== null && (typeof ctor === "function" || typeof ctor === "object")) {
+    const speciesDesc = __getOwnPropertyDescriptor(ctor, __SymbolSpecies);
+    if (speciesDesc === undefined || speciesDesc.configurable) {
+      __defineProperty(ctor, __SymbolSpecies, {
+        __proto__: null,
+        value: undefined,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      try {
+        return __promiseThen.call(p, onFulfilled, onRejected);
+      } finally {
+        if (speciesDesc !== undefined) {
+          __defineProperty(ctor, __SymbolSpecies, speciesDesc);
+        } else {
+          delete ctor[__SymbolSpecies];
+        }
       }
     }
   }

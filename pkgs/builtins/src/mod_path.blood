@@ -1302,6 +1302,87 @@ const _pathHost = {
 };
 const path = createVaelPath(_pathHost);
 
+// Ensure `Vael.getBuiltInModule("vael:path")` returns `path` (which defines
+// `SEPARATOR_PATTERN` as a getter returning a fresh RegExp per access) rather
+// than a spread snapshot of the ES module namespace.
+(() => {
+  const _def = Object.defineProperty;
+  const _freeze = Object.freeze;
+  const _getDesc = Object.getOwnPropertyDescriptor;
+  const _getOwnNames = Object.getOwnPropertyNames;
+  const _wrapVael = (v) => {
+    if (!v || typeof v !== "object" || typeof v.getBuiltInModule !== "function") return v;
+    const _origGet = v.getBuiltInModule;
+    const out = {};
+    const names = _getOwnNames(v);
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      if (k === "getBuiltInModule") continue;
+      const d = _getDesc(v, k);
+      if (d !== undefined) _def(out, k, d);
+    }
+    out.getBuiltInModule = function getBuiltInModule(spec) {
+      if (spec === "vael:path") return path;
+      return _origGet(spec);
+    };
+    return _freeze(out);
+  };
+  const desc = _getDesc(globalThis, "Vael");
+  if (desc && typeof desc.set === "function" && desc.configurable) {
+    const prevSet = desc.set;
+    const prevGet = desc.get;
+    _def(globalThis, "Vael", {
+      __proto__: null,
+      configurable: true,
+      enumerable: desc.enumerable,
+      get() {
+        return typeof prevGet === "function" ? prevGet.call(globalThis) : undefined;
+      },
+      set(v) {
+        prevSet.call(globalThis, v);
+        const cur = globalThis.Vael;
+        const wrapped = _wrapVael(cur);
+        if (wrapped !== cur) {
+          _def(globalThis, "Vael", {
+            __proto__: null,
+            value: wrapped,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      },
+    });
+  } else if (desc === undefined) {
+    _def(globalThis, "Vael", {
+      __proto__: null,
+      configurable: true,
+      enumerable: true,
+      get() { return undefined; },
+      set(v) {
+        _def(globalThis, "Vael", {
+          __proto__: null,
+          value: _wrapVael(v),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
+  } else if (globalThis.Vael && typeof globalThis.Vael.getBuiltInModule === "function") {
+    const wrapped = _wrapVael(globalThis.Vael);
+    if (wrapped !== globalThis.Vael) {
+      _def(globalThis, "Vael", {
+        __proto__: null,
+        value: wrapped,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+})();
+
 export const posix = path.posix;
 export const win32 = path.win32;
 export const join = path.join;

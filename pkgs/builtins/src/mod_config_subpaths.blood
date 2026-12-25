@@ -1,0 +1,713 @@
+/// Built-in `vael:config/*` subpath ES modules:
+/// `vael:config/keepass`, `vael:config/json`, `vael:config/jsonc`,
+/// `vael:config/toml`, `vael:config/yaml`, `vael:config/dotenv`,
+/// `vael:config/env`, `vael:config/map`, and `vael:config/keychain`.
+namespace vaeljs.builtins
+
+pub const MOD_CONFIG_KEEPASS_JS: str = """
+import * as _cfg from "vael:config";
+import * as _keepass from "vael:keepass";
+import * as _fs from "vael:fs";
+
+const _freeze = Object.freeze;
+const _createObj = Object.create;
+const _defineProperty = Object.defineProperty;
+const _objectKeys = Object.keys;
+const _getOwnDesc = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _OBJECT_PROTO = Object.prototype;
+const _arrayIsArray = Array.isArray;
+const _stringCtor = String;
+const _numberIsFinite = Number.isFinite;
+const _WeakMap = WeakMap;
+const _wmSet = Function.prototype.call.bind(WeakMap.prototype.set);
+const _wmGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _ErrorCtor = Error;
+
+const _credsMap = new _WeakMap();
+const _NO_VALUE = _createObj(null);
+
+function _pushOwn(arr, value) {
+  const desc = _createObj(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  _defineProperty(arr, arr.length, desc);
+}
+
+function _defineOwnData(obj, key, value) {
+  const desc = _createObj(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  _defineProperty(obj, key, desc);
+}
+
+function _ownDescValue(holder, key) {
+  if (holder === null || holder === undefined) return _NO_VALUE;
+  let desc;
+  try { desc = _getOwnDesc(holder, key); } catch { return _NO_VALUE; }
+  if (!desc) return _NO_VALUE;
+  let valueDesc;
+  try { valueDesc = _getOwnDesc(desc, "value"); } catch { return _NO_VALUE; }
+  if (!valueDesc) return _NO_VALUE;
+  return valueDesc.value;
+}
+
+function _configErr(code, message) {
+  const Ctor = typeof _cfg.ConfigError === "function" ? _cfg.ConfigError : null;
+  if (Ctor) {
+    try { return new Ctor(code, message); } catch { /* fall through */ }
+  }
+  const e = new _ErrorCtor(message);
+  _defineOwnData(e, "name", "ConfigError");
+  _defineOwnData(e, "code", code);
+  return e;
+}
+
+function _invalid(message) {
+  return _configErr("VAEL_CONFIG_INVALID_OPTION", message);
+}
+
+function _isProxyValue(v) {
+  if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
+  try {
+    if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+    const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+    if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function _isPlain(v) {
+  if (v === null || typeof v !== "object" || _arrayIsArray(v)) return false;
+  if (_isProxyValue(v)) return false;
+  const p = _getPrototypeOf(v);
+  return p === _OBJECT_PROTO || p === null;
+}
+
+function _listIncludes(arr, x) {
+  for (let i = 0; i < arr.length; i += 1) {
+    if (arr[i] === x) return true;
+  }
+  return false;
+}
+
+function _ownDataProps(v) {
+  const out = _createObj(null);
+  const keys = _objectKeys(v);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const val = _ownDescValue(v, k);
+    if (val === _NO_VALUE) throw _invalid("accessor properties are not allowed in keepassFile options");
+    out[k] = val;
+  }
+  return out;
+}
+
+function _ownArrayDataItems(arr, what) {
+  if (!_arrayIsArray(arr) || _isProxyValue(arr)) throw _invalid(what + " must be an array");
+  const out = [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const val = _ownDescValue(arr, _stringCtor(i));
+    if (val === _NO_VALUE) throw _invalid("accessor properties are not allowed in config options");
+    _pushOwn(out, val);
+  }
+  return out;
+}
+
+function _strArray(v, what) {
+  const items = _ownArrayDataItems(v, what);
+  for (let i = 0; i < items.length; i += 1) {
+    if (typeof items[i] !== "string" || items[i].length === 0) {
+      throw _invalid(what + " must be an array of non-empty strings");
+    }
+  }
+  return items;
+}
+
+function _boolOpt(v, what) {
+  if (v !== undefined && typeof v !== "boolean") throw _invalid(what + " must be a boolean");
+  return v;
+}
+
+function _secretPathsOpt(v, what) {
+  const items = _ownArrayDataItems(v, what);
+  const out = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const entry = items[i];
+    if (typeof entry === "string") {
+      if (entry.length === 0) throw _invalid(what + " entries must not be empty");
+      _pushOwn(out, entry);
+    } else if (_arrayIsArray(entry) && !_isProxyValue(entry)) {
+      if (entry.length === 0) throw _invalid(what + " segment entries must not be empty");
+      const segs = _ownArrayDataItems(entry, what);
+      for (let j = 0; j < segs.length; j += 1) {
+        if (typeof segs[j] !== "string") throw _invalid(what + " segments must be strings");
+      }
+      _pushOwn(out, _freeze(segs));
+    } else {
+      throw _invalid(what + " entries must be strings or segment arrays");
+    }
+  }
+  return _freeze(out);
+}
+
+function _setNested(root, segments, value) {
+  let cur = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (seg === "__proto__" || seg === "constructor" || seg === "prototype") {
+      throw _invalid("dangerous key segment in KeePass entry path");
+    }
+    let next = _ownDescValue(cur, seg);
+    if (next === _NO_VALUE || next === null || typeof next !== "object") {
+      next = _createObj(null);
+      _defineOwnData(cur, seg, next);
+    }
+    cur = next;
+  }
+  const leaf = segments[segments.length - 1];
+  if (leaf === "__proto__" || leaf === "constructor" || leaf === "prototype") {
+    throw _invalid("dangerous key segment in KeePass entry path");
+  }
+  _defineOwnData(cur, leaf, value);
+}
+
+function _entryField(entry, fieldName) {
+  const lower = fieldName.toLowerCase();
+  if (lower === "password") return entry.password !== undefined ? entry.password : "";
+  if (lower === "username") return entry.username !== undefined ? entry.username : "";
+  if (lower === "title") return entry.title !== undefined ? entry.title : "";
+  if (lower === "url") return entry.url !== undefined ? entry.url : "";
+  if (lower === "notes") return entry.notes !== undefined ? entry.notes : "";
+  if (entry.fields && typeof entry.fields === "object" && fieldName in entry.fields) {
+    return entry.fields[fieldName];
+  }
+  return undefined;
+}
+
+function _loadKeepassDescriptor(descriptor) {
+  const path = descriptor.path;
+  if (!_fs.existsSync(path)) {
+    if (descriptor.optional === true) return _createObj(null);
+    throw _configErr("VAEL_CONFIG_NOT_FOUND", "KeePass vault not found: " + path);
+  }
+  const creds = _wmGet(_credsMap, descriptor);
+  if (!creds) {
+    throw _configErr("VAEL_CONFIG_PROVIDER_ERROR", "KeePass vault requires credentials");
+  }
+  const openCreds = _createObj(null);
+  if (creds.password !== undefined) openCreds.password = creds.password;
+  if (creds.keyFile !== undefined) openCreds.keyFile = creds.keyFile;
+  if (creds.keyFilePath !== undefined) openCreds.keyFilePath = creds.keyFilePath;
+  const db = _keepass.openFileSync(path, openCreds);
+  try {
+    const out = _createObj(null);
+    const entries = typeof db.listEntries === "function" ? db.listEntries() : [];
+    const mappings = descriptor.mappings;
+    if (mappings !== undefined) {
+      for (let i = 0; i < mappings.length; i += 1) {
+        const m = mappings[i];
+        let matched = null;
+        for (let j = 0; j < entries.length; j += 1) {
+          if (entries[j].uuid === m.entryUuid) {
+            matched = entries[j];
+            break;
+          }
+        }
+        if (matched !== null) {
+          const val = _entryField(matched, m.field);
+          if (val !== undefined) {
+            _setNested(out, m.path.split("."), val);
+          }
+        }
+      }
+      return out;
+    }
+    const rootGrp = typeof db.rootGroup === "function" ? db.rootGroup() : null;
+    const groups = typeof db.listGroups === "function"
+      ? db.listGroups()
+      : (typeof db.groups === "function" ? db.groups() : (rootGrp ? [rootGrp] : []));
+    const groupByUuid = _createObj(null);
+    for (let i = 0; i < groups.length; i += 1) {
+      if (groups[i] && groups[i].uuid) {
+        groupByUuid[groups[i].uuid] = groups[i];
+      }
+    }
+    function groupPath(uuid) {
+      const rev = [];
+      let cur = groupByUuid[uuid];
+      let guard = 0;
+      while (cur && guard < 64) {
+        guard += 1;
+        if (rootGrp && cur.uuid === rootGrp.uuid) break;
+        if (cur.name) _pushOwn(rev, cur.name);
+        if (!cur.parentUuid || cur.parentUuid === cur.uuid) break;
+        cur = groupByUuid[cur.parentUuid];
+      }
+      const segs = [];
+      for (let i = rev.length - 1; i >= 0; i -= 1) {
+        _pushOwn(segs, rev[i]);
+      }
+      return segs;
+    }
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (!e || !e.title) continue;
+      const gSegs = e.groupUuid ? groupPath(e.groupUuid) : [];
+      let fullSegs = [];
+      for (let k = 0; k < gSegs.length; k += 1) _pushOwn(fullSegs, gSegs[k]);
+      _pushOwn(fullSegs, e.title);
+      if (descriptor.rootGroup) {
+        const rawPrefix = descriptor.rootGroup.split("/");
+        const prefixSegs = [];
+        for (let k = 0; k < rawPrefix.length; k += 1) {
+          if (rawPrefix[k].length > 0) _pushOwn(prefixSegs, rawPrefix[k]);
+        }
+        let ok = fullSegs.length > prefixSegs.length;
+        for (let k = 0; ok && k < prefixSegs.length; k += 1) {
+          if (fullSegs[k] !== prefixSegs[k]) ok = false;
+        }
+        if (!ok) continue;
+        const trimmed = [];
+        for (let k = prefixSegs.length; k < fullSegs.length; k += 1) {
+          _pushOwn(trimmed, fullSegs[k]);
+        }
+        fullSegs = trimmed;
+      }
+      if (descriptor.includePaths !== undefined) {
+        let joined = "";
+        for (let k = 0; k < fullSegs.length; k += 1) {
+          if (k > 0) joined += ".";
+          joined += fullSegs[k];
+        }
+        let matched = false;
+        for (let k = 0; k < descriptor.includePaths.length; k += 1) {
+          const inc = descriptor.includePaths[k];
+          if (joined === inc || joined.startsWith(inc + ".")) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+      _setNested(out, fullSegs, e.password !== undefined ? e.password : "");
+    }
+    return out;
+  } finally {
+    if (typeof db.close === "function") db.close();
+  }
+}
+
+export function keepassFile(options) {
+  if (!_isPlain(options)) throw _invalid("keepassFile requires an options object");
+  const o = _ownDataProps(options);
+  const allowed = [
+    "name",
+    "path",
+    "password",
+    "keyFile",
+    "keyFilePath",
+    "credentials",
+    "optional",
+    "rootGroup",
+    "groupPrefix",
+    "includePaths",
+    "includeFields",
+    "allowFields",
+    "includeRecycleBin",
+    "mappings",
+    "secretPaths",
+    "secret",
+    "maxBytes",
+  ];
+  const oKeys = _objectKeys(o);
+  for (let i = 0; i < oKeys.length; i += 1) {
+    if (!_listIncludes(allowed, oKeys[i])) {
+      throw _invalid("keepassFile: unknown option '" + oKeys[i] + "'");
+    }
+  }
+  if (typeof o.path !== "string" || o.path.length === 0) {
+    throw _invalid("keepassFile requires a string path");
+  }
+  if (o.name !== undefined && (typeof o.name !== "string" || o.name.length === 0)) {
+    throw _invalid("keepassFile name must be a non-empty string");
+  }
+  let password = o.password;
+  let keyFilePath = o.keyFilePath;
+  let keyFile = o.keyFile;
+  if (o.credentials !== undefined) {
+    if (!_isPlain(o.credentials)) throw _invalid("keepassFile credentials must be a plain object");
+    const c = _ownDataProps(o.credentials);
+    password = password !== undefined ? password : c.password;
+    keyFilePath = keyFilePath !== undefined ? keyFilePath : c.keyFilePath;
+    keyFile = keyFile !== undefined ? keyFile : c.keyFile;
+  }
+  if (keyFile !== undefined && keyFilePath !== undefined && keyFile !== keyFilePath) {
+    throw _invalid("keepassFile keyFile and keyFilePath disagree");
+  }
+  if (password !== undefined && typeof password !== "string") {
+    throw _invalid("keepassFile password must be a string");
+  }
+  if (keyFilePath !== undefined && typeof keyFilePath !== "string") {
+    throw _invalid("keepassFile keyFilePath must be a string");
+  }
+  if (keyFile !== undefined && typeof keyFile !== "string") {
+    throw _invalid("keepassFile keyFile must be a string path");
+  }
+  _boolOpt(o.secret, "keepassFile secret");
+  const optional = _boolOpt(o.optional, "keepassFile optional");
+  const includeFields = _boolOpt(o.includeFields, "keepassFile includeFields");
+  const includeRecycleBin = _boolOpt(o.includeRecycleBin, "keepassFile includeRecycleBin");
+  if (o.maxBytes !== undefined && (typeof o.maxBytes !== "number" || !_numberIsFinite(o.maxBytes) || o.maxBytes <= 0)) {
+    throw _invalid("keepassFile maxBytes must be a positive number");
+  }
+  let mappings;
+  if (o.mappings !== undefined) {
+    const items = _ownArrayDataItems(o.mappings, "keepassFile mappings");
+    mappings = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const m = items[i];
+      if (!_isPlain(m)) throw _invalid("keepassFile mappings entries must be plain objects");
+      const mp = _ownDataProps(m);
+      if (typeof mp.entryUuid !== "string" || typeof mp.field !== "string" || typeof mp.path !== "string") {
+        throw _invalid("keepass mapping requires entryUuid, field, and path strings");
+      }
+      const rec = _createObj(null);
+      rec.entryUuid = mp.entryUuid;
+      rec.field = mp.field;
+      rec.path = mp.path;
+      _pushOwn(mappings, _freeze(rec));
+    }
+  }
+  const rootGroup = o.rootGroup !== undefined ? o.rootGroup : o.groupPrefix;
+  if (rootGroup !== undefined && typeof rootGroup !== "string") {
+    throw _invalid("keepassFile rootGroup must be a string");
+  }
+  const descriptor = _createObj(null);
+  descriptor.kind = "keepass";
+  descriptor.name = o.name !== undefined ? o.name : "keepass";
+  descriptor.path = o.path;
+  if (optional !== undefined) descriptor.optional = optional;
+  if (rootGroup !== undefined) descriptor.rootGroup = rootGroup;
+  if (o.includePaths !== undefined) descriptor.includePaths = _freeze(_strArray(o.includePaths, "includePaths"));
+  if (includeFields !== undefined) descriptor.includeFields = includeFields;
+  if (o.allowFields !== undefined) descriptor.allowFields = _freeze(_strArray(o.allowFields, "allowFields"));
+  if (includeRecycleBin !== undefined) descriptor.includeRecycleBin = includeRecycleBin;
+  if (mappings !== undefined) descriptor.mappings = _freeze(mappings);
+  if (o.secretPaths !== undefined) descriptor.secretPaths = _secretPathsOpt(o.secretPaths, "secretPaths");
+  if (o.maxBytes !== undefined) descriptor.maxBytes = o.maxBytes;
+  descriptor.secret = true;
+
+  const tsDesc = _createObj(null);
+  tsDesc.value = function () { return "[object Object]"; };
+  tsDesc.writable = false;
+  tsDesc.enumerable = false;
+  tsDesc.configurable = false;
+  _defineProperty(descriptor, "toString", tsDesc);
+
+  const loadDesc = _createObj(null);
+  loadDesc.value = function () { return _loadKeepassDescriptor(descriptor); };
+  loadDesc.writable = false;
+  loadDesc.enumerable = false;
+  loadDesc.configurable = false;
+  _defineProperty(descriptor, "loadSync", loadDesc);
+
+  _freeze(descriptor);
+  if (password !== undefined || keyFile !== undefined || keyFilePath !== undefined) {
+    const creds = _createObj(null);
+    if (password !== undefined) creds.password = password;
+    if (keyFile !== undefined) creds.keyFile = keyFile;
+    if (keyFilePath !== undefined) creds.keyFilePath = keyFilePath;
+    _freeze(creds);
+    _wmSet(_credsMap, descriptor, creds);
+  }
+  return descriptor;
+}
+"""
+
+pub const MOD_CONFIG_JSON_JS: str = """
+import * as _cfg from "vael:config";
+export const jsonFile = _cfg.jsonFile;
+"""
+
+pub const MOD_CONFIG_JSONC_JS: str = """
+import * as _cfg from "vael:config";
+export const jsoncFile = _cfg.jsoncFile;
+"""
+
+pub const MOD_CONFIG_TOML_JS: str = """
+import * as _cfg from "vael:config";
+export const tomlFile = _cfg.tomlFile;
+"""
+
+pub const MOD_CONFIG_YAML_JS: str = """
+import * as _cfg from "vael:config";
+export const yamlFile = _cfg.yamlFile;
+"""
+
+pub const MOD_CONFIG_DOTENV_JS: str = """
+import * as _cfg from "vael:config";
+export const dotenvFile = _cfg.dotenvFile;
+"""
+
+pub const MOD_CONFIG_ENV_JS: str = """
+import * as _cfg from "vael:config";
+export const env = _cfg.env;
+"""
+
+pub const MOD_CONFIG_MAP_JS: str = """
+import * as _cfg from "vael:config";
+export const map = _cfg.map;
+"""
+
+pub const MOD_CONFIG_KEYCHAIN_JS: str = """
+import * as _cfg from "vael:config";
+
+const _freeze = Object.freeze;
+const _createObj = Object.create;
+const _defineProperty = Object.defineProperty;
+const _objectKeys = Object.keys;
+const _getOwnDesc = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _OBJECT_PROTO = Object.prototype;
+const _arrayIsArray = Array.isArray;
+const _stringCtor = String;
+const _ErrorCtor = Error;
+const _NO_VALUE = _createObj(null);
+
+function _pushOwn(arr, value) {
+  const desc = _createObj(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  _defineProperty(arr, arr.length, desc);
+}
+
+function _defineOwnData(obj, key, value) {
+  const desc = _createObj(null);
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  _defineProperty(obj, key, desc);
+}
+
+function _ownDescValue(holder, key) {
+  if (holder === null || holder === undefined) return _NO_VALUE;
+  let desc;
+  try { desc = _getOwnDesc(holder, key); } catch { return _NO_VALUE; }
+  if (!desc) return _NO_VALUE;
+  let valueDesc;
+  try { valueDesc = _getOwnDesc(desc, "value"); } catch { return _NO_VALUE; }
+  if (!valueDesc) return _NO_VALUE;
+  return valueDesc.value;
+}
+
+function _configErr(code, message) {
+  const Ctor = typeof _cfg.ConfigError === "function" ? _cfg.ConfigError : null;
+  if (Ctor) {
+    try { return new Ctor(code, message); } catch { /* fall through */ }
+  }
+  const e = new _ErrorCtor(message);
+  _defineOwnData(e, "name", "ConfigError");
+  _defineOwnData(e, "code", code);
+  return e;
+}
+
+function _invalid(message) {
+  return _configErr("VAEL_CONFIG_INVALID_OPTION", message);
+}
+
+function _isProxyValue(v) {
+  if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
+  try {
+    if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+    const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+    if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function _isPlain(v) {
+  if (v === null || typeof v !== "object" || _arrayIsArray(v)) return false;
+  if (_isProxyValue(v)) return false;
+  const p = _getPrototypeOf(v);
+  return p === _OBJECT_PROTO || p === null;
+}
+
+function _listIncludes(arr, x) {
+  for (let i = 0; i < arr.length; i += 1) {
+    if (arr[i] === x) return true;
+  }
+  return false;
+}
+
+function _ownDataProps(v) {
+  const out = _createObj(null);
+  const keys = _objectKeys(v);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const val = _ownDescValue(v, k);
+    if (val === _NO_VALUE) throw _invalid("accessor properties are not allowed in keychain options");
+    out[k] = val;
+  }
+  return out;
+}
+
+function _ownArrayDataItems(arr, what) {
+  if (!_arrayIsArray(arr) || _isProxyValue(arr)) throw _invalid(what + " must be an array");
+  const out = [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const val = _ownDescValue(arr, _stringCtor(i));
+    if (val === _NO_VALUE) throw _invalid("accessor properties are not allowed in config options");
+    _pushOwn(out, val);
+  }
+  return out;
+}
+
+function _strArray(v, what) {
+  const items = _ownArrayDataItems(v, what);
+  for (let i = 0; i < items.length; i += 1) {
+    if (typeof items[i] !== "string" || items[i].length === 0) {
+      throw _invalid(what + " must be an array of non-empty strings");
+    }
+  }
+  return items;
+}
+
+function _boolOpt(v, what) {
+  if (v !== undefined && typeof v !== "boolean") throw _invalid(what + " must be a boolean");
+  return v;
+}
+
+function _setNested(root, segments, value) {
+  let cur = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (seg === "__proto__" || seg === "constructor" || seg === "prototype") {
+      throw _invalid("dangerous key segment in keychain config path");
+    }
+    let next = _ownDescValue(cur, seg);
+    if (next === _NO_VALUE || next === null || typeof next !== "object") {
+      next = _createObj(null);
+      _defineOwnData(cur, seg, next);
+    }
+    cur = next;
+  }
+  const leaf = segments[segments.length - 1];
+  if (leaf === "__proto__" || leaf === "constructor" || leaf === "prototype") {
+    throw _invalid("dangerous key segment in keychain config path");
+  }
+  _defineOwnData(cur, leaf, value);
+}
+
+function _resolveKeychainBackend() {
+  if (typeof globalThis.Vael === "object" && globalThis.Vael !== null && typeof globalThis.Vael.getBuiltInModule === "function") {
+    const specs = ["vael:os/keyring", "vael:darwin/keychain", "vael:linux/libsecret", "vael:win32/cred"];
+    for (let i = 0; i < specs.length; i += 1) {
+      try {
+        const mod = globalThis.Vael.getBuiltInModule(specs[i]);
+        if (mod && typeof mod.isAvailable === "function" && mod.isAvailable()) {
+          const resolved = _createObj(null);
+          resolved.spec = specs[i];
+          resolved.mod = mod;
+          return resolved;
+        }
+      } catch { /* try next */ }
+    }
+  }
+  return null;
+}
+
+function _loadKeychainDescriptor(descriptor) {
+  const resolved = _resolveKeychainBackend();
+  if (!resolved) {
+    if (descriptor.optional === true) return _createObj(null);
+    throw _configErr("VAEL_CONFIG_PROVIDER_ERROR", "No OS keychain backend is available on this platform");
+  }
+  const backend = resolved.mod;
+  const isWin32Cred = resolved.spec === "vael:win32/cred";
+  const out = _createObj(null);
+  const service = descriptor.service;
+  const keys = descriptor.keys;
+  if (keys !== undefined) {
+    for (let i = 0; i < keys.length; i += 1) {
+      const account = keys[i];
+      let val = null;
+      if (typeof backend.getSecretStringSync === "function") {
+        if (isWin32Cred) {
+          const opts = _createObj(null);
+          _defineOwnData(opts, "target", service + ":" + account);
+          val = backend.getSecretStringSync(opts);
+        } else {
+          val = backend.getSecretStringSync(service, account);
+        }
+      } else if (typeof backend.getPasswordSync === "function") {
+        val = backend.getPasswordSync(service, account);
+      }
+      if (val !== null && val !== undefined) {
+        const targetPath = descriptor.prefix ? descriptor.prefix + "." + account : account;
+        _setNested(out, targetPath.split("."), val);
+      }
+    }
+  }
+  return out;
+}
+
+export function keychain(options) {
+  if (!_isPlain(options)) throw _invalid("keychain requires an options object");
+  const o = _ownDataProps(options);
+  const allowed = ["name", "service", "keys", "optional", "secret", "secretPaths", "prefix"];
+  const oKeys = _objectKeys(o);
+  for (let i = 0; i < oKeys.length; i += 1) {
+    if (!_listIncludes(allowed, oKeys[i])) {
+      throw _invalid("keychain: unknown option '" + oKeys[i] + "'");
+    }
+  }
+  if (typeof o.service !== "string" || o.service.length === 0) {
+    throw _invalid("keychain requires a non-empty string service");
+  }
+  if (o.name !== undefined && (typeof o.name !== "string" || o.name.length === 0)) {
+    throw _invalid("keychain name must be a non-empty string");
+  }
+  if (o.prefix !== undefined && (typeof o.prefix !== "string" || o.prefix.length === 0)) {
+    throw _invalid("keychain prefix must be a non-empty string");
+  }
+  _boolOpt(o.secret, "keychain secret");
+  const optional = _boolOpt(o.optional, "keychain optional");
+
+  const descriptor = _createObj(null);
+  descriptor.kind = "keychain";
+  descriptor.name = o.name !== undefined ? o.name : "keychain";
+  descriptor.service = o.service;
+  if (o.keys !== undefined) descriptor.keys = _freeze(_strArray(o.keys, "keys"));
+  if (optional !== undefined) descriptor.optional = optional;
+  if (o.prefix !== undefined) descriptor.prefix = o.prefix;
+  descriptor.secret = true;
+
+  const tsDesc = _createObj(null);
+  tsDesc.value = function () { return "[object Object]"; };
+  tsDesc.writable = false;
+  tsDesc.enumerable = false;
+  tsDesc.configurable = false;
+  _defineProperty(descriptor, "toString", tsDesc);
+
+  const loadDesc = _createObj(null);
+  loadDesc.value = function () { return _loadKeychainDescriptor(descriptor); };
+  loadDesc.writable = false;
+  loadDesc.enumerable = false;
+  loadDesc.configurable = false;
+  _defineProperty(descriptor, "loadSync", loadDesc);
+
+  return _freeze(descriptor);
+}
+"""
