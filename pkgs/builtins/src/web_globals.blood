@@ -11,34 +11,45 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   "use strict";
 
   if (typeof globalThis.queueMicrotask !== "function") {
-    globalThis.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
+    globalThis.queueMicrotask = (fn) => {
+      if (typeof fn !== "function") {
+        throw new TypeError("Failed to execute 'queueMicrotask': callback is not a function");
+      }
+      Promise.resolve().then(fn);
+    };
   }
 
   if (typeof globalThis.TextEncoder !== "function") {
+    const _Uint8 = Uint8Array;
+    const _String = String;
     class TextEncoder {
       get encoding() { return "utf-8"; }
       encode(input = "") {
-        const s = String(input);
-        const bytes = [];
+        const s = _String(input);
+        const buf = new _Uint8(s.length * 3);
+        let pos = 0;
         for (let i = 0; i < s.length; i++) {
           let cp = s.codePointAt(i);
           if (cp > 0xffff) i++;
           if (cp < 0x80) {
-            bytes.push(cp);
+            buf[pos++] = cp;
           } else if (cp < 0x800) {
-            bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+            buf[pos++] = 0xc0 | (cp >> 6);
+            buf[pos++] = 0x80 | (cp & 0x3f);
           } else if (cp < 0x10000) {
-            bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+            buf[pos++] = 0xe0 | (cp >> 12);
+            buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+            buf[pos++] = 0x80 | (cp & 0x3f);
           } else {
-            bytes.push(
-              0xf0 | (cp >> 18),
-              0x80 | ((cp >> 12) & 0x3f),
-              0x80 | ((cp >> 6) & 0x3f),
-              0x80 | (cp & 0x3f)
-            );
+            buf[pos++] = 0xf0 | (cp >> 18);
+            buf[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+            buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+            buf[pos++] = 0x80 | (cp & 0x3f);
           }
         }
-        return new Uint8Array(bytes);
+        const out = new _Uint8(pos);
+        for (let i = 0; i < pos; i++) out[i] = buf[i];
+        return out;
       }
       encodeInto(source, destination) {
         const s = String(source);
@@ -95,37 +106,69 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   }
 
   if (typeof globalThis.TextDecoder !== "function") {
+    const _Uint8D = Uint8Array;
+    const _fromCharCode = String.fromCharCode;
+    const _fromCodePoint = String.fromCodePoint;
+    const _LATIN1_LABELS = { __proto__: null, "latin1": 1, "iso-8859-1": 1, "iso8859-1": 1, "iso_8859-1": 1, "l1": 1, "windows-1252": 1, "ascii": 1, "us-ascii": 1 };
     class TextDecoder {
       constructor(label = "utf-8", options = {}) {
-        this.encoding = String(label).toLowerCase();
+        const norm = String(label).trim().toLowerCase();
+        this.encoding = _LATIN1_LABELS[norm] ? (norm === "latin1" || norm === "windows-1252" ? "windows-1252" : norm) : norm;
+        this._isLatin1 = Boolean(_LATIN1_LABELS[norm]);
         this.fatal = Boolean(options && options.fatal);
         this.ignoreBOM = Boolean(options && options.ignoreBOM);
       }
       decode(input) {
         if (!input) return "";
-        const bytes = input instanceof Uint8Array
+        const bytes = input instanceof _Uint8D
           ? input
           : ArrayBuffer.isView(input)
-            ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-            : new Uint8Array(input);
+            ? new _Uint8D(input.buffer, input.byteOffset, input.byteLength)
+            : new _Uint8D(input);
+        const len = bytes.byteLength;
+        if (this._isLatin1) {
+          let out = "";
+          for (let i = 0; i < len; i++) {
+            out += _fromCharCode(bytes[i]);
+          }
+          return out;
+        }
         let out = "";
-        for (let i = 0; i < bytes.length; ) {
+        let i = 0;
+        if (!this.ignoreBOM && len >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+          i = 3;
+        }
+        while (i < len) {
           const b0 = bytes[i++];
           if (b0 < 0x80) {
-            out += String.fromCharCode(b0);
-          } else if ((b0 & 0xe0) === 0xc0) {
+            out += _fromCharCode(b0);
+          } else if ((b0 & 0xe0) === 0xc0 && b0 >= 0xc2 && i < len && (bytes[i] & 0xc0) === 0x80) {
             const b1 = bytes[i++] & 0x3f;
-            out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
-          } else if ((b0 & 0xf0) === 0xe0) {
+            out += _fromCharCode(((b0 & 0x1f) << 6) | b1);
+          } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len && (bytes[i] & 0xc0) === 0x80 && (bytes[i + 1] & 0xc0) === 0x80) {
             const b1 = bytes[i++] & 0x3f;
             const b2 = bytes[i++] & 0x3f;
-            out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
-          } else {
+            const cp = ((b0 & 0x0f) << 12) | (b1 << 6) | b2;
+            if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) {
+              if (this.fatal) throw new TypeError("The encoded data was not valid for encoding utf-8");
+              out += "\\uFFFD";
+            } else {
+              out += _fromCharCode(cp);
+            }
+          } else if ((b0 & 0xf8) === 0xf0 && b0 <= 0xf4 && i + 2 < len && (bytes[i] & 0xc0) === 0x80 && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
             const b1 = bytes[i++] & 0x3f;
             const b2 = bytes[i++] & 0x3f;
             const b3 = bytes[i++] & 0x3f;
             const cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3;
-            out += String.fromCodePoint(cp);
+            if (cp < 0x10000 || cp > 0x10ffff) {
+              if (this.fatal) throw new TypeError("The encoded data was not valid for encoding utf-8");
+              out += "\\uFFFD";
+            } else {
+              out += _fromCodePoint(cp);
+            }
+          } else {
+            if (this.fatal) throw new TypeError("The encoded data was not valid for encoding utf-8");
+            out += "\\uFFFD";
           }
         }
         return out;
@@ -170,18 +213,31 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   }
 
   if (typeof globalThis.URLSearchParams !== "function") {
+    const _MAX_SP_BYTES = 16 * 1024 * 1024;
+    const _utf8Len = (s) => {
+      let n = 0;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) n += 1;
+        else if (c < 0x800) n += 2;
+        else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) { n += 4; i++; }
+        else n += 3;
+      }
+      return n;
+    };
     class URLSearchParams {
       constructor(init = "") {
         this._pairs = [];
+        this._byteLen = 0;
         if (init instanceof URLSearchParams) {
-          for (const [k, v] of init._pairs) this._pairs.push([k, v]);
+          for (const [k, v] of init._pairs) this.append(k, v);
         } else if (Array.isArray(init)) {
           for (const pair of init) {
             if (!pair || pair.length !== 2) throw new TypeError("URLSearchParams sequence entry must have length 2");
-            this._pairs.push([String(pair[0]), String(pair[1])]);
+            this.append(pair[0], pair[1]);
           }
         } else if (init && typeof init === "object") {
-          for (const [k, v] of Object.entries(init)) this._pairs.push([String(k), String(v)]);
+          for (const [k, v] of Object.entries(init)) this.append(k, v);
         } else {
           const s = typeof init === "string" ? (init.startsWith("?") ? init.slice(1) : init) : "";
           if (s) {
@@ -190,7 +246,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
               const eq = part.indexOf("=");
               const k = decodeURIComponent((eq === -1 ? part : part.slice(0, eq)).replace(new RegExp("[+]", "g"), " "));
               const v = eq === -1 ? "" : decodeURIComponent(part.slice(eq + 1).replace(new RegExp("[+]", "g"), " "));
-              this._pairs.push([k, v]);
+              this.append(k, v);
             }
           }
         }
@@ -221,7 +277,16 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (!found) next.push([k, v]);
         this._pairs = next;
       }
-      append(key, val) { this._pairs.push([String(key), String(val)]); }
+      append(key, val) {
+        const k = String(key);
+        const v = String(val);
+        const add = _utf8Len(k) + _utf8Len(v);
+        if (this._byteLen + add > _MAX_SP_BYTES) {
+          throw new RangeError("URLSearchParams exceeds maximum byte limit");
+        }
+        this._byteLen += add;
+        this._pairs.push([k, v]);
+      }
       delete(key, value) {
         const k = String(key);
         if (arguments.length >= 2 && value !== undefined) {
@@ -244,6 +309,66 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
 
   if (typeof globalThis.URL !== "function") {
     const DEFAULT_PORTS = { __proto__: null, "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" };
+    const _urlState = new WeakMap();
+    const _requireUrlState = (self) => {
+      const st = _urlState.get(self);
+      if (!st) throw new TypeError("Illegal invocation: object is not a URL");
+      return st;
+    };
+    const _trimUrlInput = (raw) => {
+      const s = String(raw);
+      let start = 0;
+      let end = s.length;
+      while (start < end && s.charCodeAt(start) <= 0x20) start++;
+      while (end > start && s.charCodeAt(end - 1) <= 0x20) end--;
+      return s.slice(start, end);
+    };
+    const _stripTabsNl = (s) => s.replace(/[\\t\\n\\r]/g, "");
+    const _parseIpv6 = (raw) => {
+      const inner = raw.slice(1, -1).toLowerCase();
+      if (inner.length === 0) return null;
+      const doubleColon = inner.indexOf("::");
+      if (doubleColon !== -1 && inner.indexOf("::", doubleColon + 2) !== -1) return null;
+      const parsePart = (part) => {
+        if (part === "") return [];
+        const pieces = part.split(":");
+        const out = [];
+        for (let i = 0; i < pieces.length; i++) {
+          const p = pieces[i];
+          if (p.length === 0 || p.length > 4 || !/^[0-9a-f]+$/.test(p)) return null;
+          out.push(parseInt(p, 16));
+        }
+        return out;
+      };
+      let groups;
+      if (doubleColon !== -1) {
+        const left = parsePart(inner.slice(0, doubleColon));
+        const right = parsePart(inner.slice(doubleColon + 2));
+        if (left === null || right === null) return null;
+        if (left.length + right.length >= 8) return null;
+        groups = left.concat(new Array(8 - left.length - right.length).fill(0), right);
+      } else {
+        groups = parsePart(inner);
+        if (groups === null || groups.length !== 8) return null;
+      }
+      // RFC 5952 longest run of zeros compression
+      let bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+      for (let i = 0; i < 8; i++) {
+        if (groups[i] === 0) {
+          if (curStart === -1) { curStart = i; curLen = 1; }
+          else curLen++;
+          if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+        } else {
+          curStart = -1; curLen = 0;
+        }
+      }
+      if (bestLen < 2) {
+        return "[" + groups.map((g) => g.toString(16)).join(":") + "]";
+      }
+      const leftStr = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+      const rightStr = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+      return "[" + leftStr + "::" + rightStr + "]";
+    };
     const normalizePathSegments = (path) => {
       const segs = path.split("/");
       const out = [];
@@ -261,8 +386,18 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       const joined = out.join("/");
       return joined.startsWith("/") ? joined : "/" + joined;
     };
+    const _rebuildHref = (st) => {
+      const isSpecial = st.protocol in DEFAULT_PORTS || st.protocol === "file:";
+      st.host = st.port ? st.hostname + ":" + st.port : st.hostname;
+      st.origin = isSpecial && st.protocol !== "file:" ? st.protocol + "//" + st.host : "null";
+      const auth = st.username || st.password ? st.username + (st.password ? ":" + st.password : "") + "@" : "";
+      st.href = (st.hasAuthority || st.hostname !== "" || st.protocol === "file:" || isSpecial)
+        ? st.protocol + "//" + auth + st.host + st.pathname + st.search + st.hash
+        : st.protocol + st.pathname + st.search + st.hash;
+      return st;
+    };
     const parseAbsoluteUrl = (raw) => {
-      const s = String(raw).trim();
+      const s = _stripTabsNl(_trimUrlInput(raw));
       const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/s.exec(s);
       if (!schemeMatch) return null;
       const protocol = schemeMatch[1].toLowerCase() + ":";
@@ -280,8 +415,10 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       let hostname = "";
       let port = "";
       let pathname = "";
+      let hasAuthority = false;
 
       if (rest.startsWith("//")) {
+        hasAuthority = true;
         rest = rest.slice(2);
         const slashIdx = rest.indexOf("/");
         let authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
@@ -301,7 +438,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (authority.startsWith("[")) {
           const closeBracket = authority.indexOf("]");
           if (closeBracket === -1) return null;
-          hostname = authority.slice(0, closeBracket + 1).toLowerCase();
+          const ipv6 = _parseIpv6(authority.slice(0, closeBracket + 1));
+          if (ipv6 === null) return null;
+          hostname = ipv6;
           const after = authority.slice(closeBracket + 1);
           if (after.startsWith(":")) {
             port = after.slice(1);
@@ -325,68 +464,358 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
           if (DEFAULT_PORTS[protocol] === port) port = "";
         }
         if (isSpecial && protocol !== "file:" && hostname === "") return null;
+        if (hostname.indexOf(" ") !== -1) return null;
       } else {
         if (isSpecial && protocol !== "file:") return null;
         pathname = rest;
       }
 
-      const host = port ? hostname + ":" + port : hostname;
-      const origin = isSpecial && protocol !== "file:" ? protocol + "//" + host : "null";
-      const auth = username || password ? username + (password ? ":" + password : "") + "@" : "";
-      const href = (rest !== undefined && (hostname !== "" || protocol === "file:" || isSpecial))
-        ? protocol + "//" + auth + host + pathname + search + hash
-        : protocol + pathname + search + hash;
-      return { protocol, username, password, host, hostname, port, pathname, search, hash, origin, href };
+      return _rebuildHref({
+        protocol, username, password, host: "", hostname, port,
+        pathname, search, hash, origin: "null", href: "", hasAuthority,
+      });
+    };
+    const _resolveWithBase = (rawInput, baseObj) => {
+      const s = _stripTabsNl(_trimUrlInput(rawInput));
+      const b = _urlState.get(baseObj) || parseAbsoluteUrl(String(baseObj));
+      if (!b) return null;
+      const bAuth = (b.username || b.password ? b.username + (b.password ? ":" + b.password : "") + "@" : "") + b.host;
+      const bPrefix = b.protocol + "//" + bAuth;
+      // Same-scheme relative URL for special schemes without `//` (e.g. `http:foo`)
+      const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/s.exec(s);
+      if (schemeMatch) {
+        const sch = schemeMatch[1].toLowerCase() + ":";
+        const after = schemeMatch[2];
+        if (!after.startsWith("//") && sch === b.protocol && (sch in DEFAULT_PORTS || sch === "file:")) {
+          return _resolveWithBase(after, baseObj);
+        }
+        return parseAbsoluteUrl(s);
+      }
+      if (s === "") {
+        return parseAbsoluteUrl(b.href);
+      }
+      if (s.startsWith("//")) {
+        return parseAbsoluteUrl(b.protocol + s);
+      }
+      if (s.startsWith("#")) {
+        return parseAbsoluteUrl((b.hasAuthority ? bPrefix : b.protocol) + b.pathname + b.search + s);
+      }
+      if (s.startsWith("?")) {
+        return parseAbsoluteUrl((b.hasAuthority ? bPrefix : b.protocol) + b.pathname + s);
+      }
+      if (s.startsWith("/") || (s.startsWith("\\\\") && (b.protocol in DEFAULT_PORTS || b.protocol === "file:"))) {
+        const norm = s.startsWith("\\\\") ? "/" + s.slice(1) : s;
+        return parseAbsoluteUrl(bPrefix + norm);
+      }
+      const lastSlash = b.pathname.lastIndexOf("/");
+      const baseDir = lastSlash >= 0 ? b.pathname.slice(0, lastSlash + 1) : "/";
+      return parseAbsoluteUrl(bPrefix + baseDir + s);
     };
 
     class URL {
       constructor(input, base) {
+        if (arguments.length < 1) throw new TypeError("URL constructor requires at least 1 argument");
         const s = String(input);
-        let parsed = parseAbsoluteUrl(s);
-        if (!parsed && base !== undefined) {
+        let parsed = null;
+        if (base !== undefined) {
           const b = base instanceof URL ? base : new URL(base);
-          if (s === "") {
-            parsed = parseAbsoluteUrl(b.href);
-          } else if (s.startsWith("//")) {
-            parsed = parseAbsoluteUrl(b.protocol + s);
-          } else if (s.startsWith("#")) {
-            parsed = parseAbsoluteUrl(b.origin + b.pathname + b.search + s);
-          } else if (s.startsWith("?")) {
-            parsed = parseAbsoluteUrl(b.origin + b.pathname + s);
-          } else if (s.startsWith("/")) {
-            parsed = parseAbsoluteUrl(b.origin + s);
-          } else {
-            const baseDir = b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1);
-            parsed = parseAbsoluteUrl(b.origin + baseDir + s);
-          }
+          parsed = _resolveWithBase(s, b);
+        } else {
+          parsed = parseAbsoluteUrl(s);
         }
         if (!parsed) throw new TypeError("Invalid URL: " + s);
-        this.protocol = parsed.protocol;
-        this.username = parsed.username;
-        this.password = parsed.password;
-        this.host = parsed.host;
-        this.hostname = parsed.hostname;
-        this.port = parsed.port;
-        this.pathname = parsed.pathname;
-        this.search = parsed.search;
-        this.hash = parsed.hash;
-        this.origin = parsed.origin;
-        this.searchParams = new globalThis.URLSearchParams(this.search);
-        this.href = parsed.href;
+        const sp = new globalThis.URLSearchParams(parsed.search);
+        parsed.searchParams = sp;
+        // Keep URL.search synced when searchParams mutates
+        const syncSearch = () => {
+          const qs = sp.toString();
+          parsed.search = qs ? "?" + qs : "";
+          _rebuildHref(parsed);
+        };
+        for (const method of ["append", "delete", "set", "sort"]) {
+          const orig = sp[method];
+          sp[method] = function (...args) {
+            const ret = orig.apply(this, args);
+            syncSearch();
+            return ret;
+          };
+        }
+        _urlState.set(this, parsed);
       }
+      get href() { return _requireUrlState(this).href; }
+      set href(v) {
+        const parsed = parseAbsoluteUrl(String(v));
+        if (!parsed) throw new TypeError("Invalid URL: " + v);
+        const st = _requireUrlState(this);
+        Object.assign(st, parsed);
+      }
+      get origin() { return _requireUrlState(this).origin; }
+      get protocol() { return _requireUrlState(this).protocol; }
+      set protocol(v) {
+        const st = _requireUrlState(this);
+        const cleaned = String(v).replace(/:$/, "").toLowerCase();
+        if (/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
+          st.protocol = cleaned + ":";
+          if (DEFAULT_PORTS[st.protocol] === st.port) st.port = "";
+          _rebuildHref(st);
+        }
+      }
+      get username() { return _requireUrlState(this).username; }
+      set username(v) {
+        const st = _requireUrlState(this);
+        st.username = encodeURIComponent(String(v));
+        _rebuildHref(st);
+      }
+      get password() { return _requireUrlState(this).password; }
+      set password(v) {
+        const st = _requireUrlState(this);
+        st.password = encodeURIComponent(String(v));
+        _rebuildHref(st);
+      }
+      get host() { return _requireUrlState(this).host; }
+      set host(v) {
+        const st = _requireUrlState(this);
+        const s = String(v);
+        const parsed = parseAbsoluteUrl(st.protocol + "//" + s + "/");
+        if (parsed) {
+          st.hostname = parsed.hostname;
+          st.port = parsed.port;
+          _rebuildHref(st);
+        }
+      }
+      get hostname() { return _requireUrlState(this).hostname; }
+      set hostname(v) {
+        const st = _requireUrlState(this);
+        const parsed = parseAbsoluteUrl(st.protocol + "//" + String(v) + "/");
+        if (parsed) {
+          st.hostname = parsed.hostname;
+          _rebuildHref(st);
+        }
+      }
+      get port() { return _requireUrlState(this).port; }
+      set port(v) {
+        const st = _requireUrlState(this);
+        const s = String(v);
+        if (s === "") {
+          st.port = "";
+        } else if (/^\\d+$/.test(s) && Number(s) <= 65535) {
+          const p = String(Number(s));
+          st.port = DEFAULT_PORTS[st.protocol] === p ? "" : p;
+        }
+        _rebuildHref(st);
+      }
+      get pathname() { return _requireUrlState(this).pathname; }
+      set pathname(v) {
+        const st = _requireUrlState(this);
+        const raw = _stripTabsNl(String(v));
+        const isSpecial = st.protocol in DEFAULT_PORTS || st.protocol === "file:";
+        st.pathname = isSpecial ? normalizePathSegments(raw.startsWith("/") ? raw : "/" + raw) : raw;
+        _rebuildHref(st);
+      }
+      get search() { return _requireUrlState(this).search; }
+      set search(v) {
+        const st = _requireUrlState(this);
+        const s = String(v);
+        st.search = s === "" || s === "?" ? "" : (s.startsWith("?") ? s : "?" + s);
+        const fresh = new globalThis.URLSearchParams(st.search);
+        st.searchParams._pairs = fresh._pairs;
+        _rebuildHref(st);
+      }
+      get hash() { return _requireUrlState(this).hash; }
+      set hash(v) {
+        const st = _requireUrlState(this);
+        const s = String(v);
+        st.hash = s === "" || s === "#" ? "" : (s.startsWith("#") ? s : "#" + s);
+        _rebuildHref(st);
+      }
+      get searchParams() { return _requireUrlState(this).searchParams; }
       toString() { return this.href; }
       toJSON() { return this.href; }
       static canParse(input, base) {
         try { new URL(input, base); return true; } catch { return false; }
       }
+      static parse(input, base) {
+        try { return new URL(input, base); } catch { return null; }
+      }
     }
     globalThis.URL = URL;
   }
 
-  if (typeof globalThis.performance !== "object" || globalThis.performance === null) {
-    globalThis.performance = {
-      now: () => (typeof globalThis.__vael_op === "function" ? Number(globalThis.__vael_op(15)) : Date.now()),
+  if (typeof globalThis.Performance !== "function") {
+    const kPerfConstruct = Symbol("vael.performance");
+    const _perfOrigin = Date.now();
+    const _perfNow = () => (typeof globalThis.__vael_op === "function" ? Number(globalThis.__vael_op(15)) : Date.now() - _perfOrigin);
+
+    class PerformanceEntry {
+      constructor(name = "", entryType = "", startTime = 0, duration = 0) {
+        this.name = String(name);
+        this.entryType = String(entryType);
+        this.startTime = Number(startTime);
+        this.duration = Number(duration);
+      }
+      toJSON() {
+        return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+      }
+    }
+
+    class PerformanceMark extends PerformanceEntry {
+      constructor(markName, markOptions = {}) {
+        const start = markOptions && markOptions.startTime !== undefined ? Number(markOptions.startTime) : _perfNow();
+        super(markName, "mark", start, 0);
+        this.detail = markOptions && markOptions.detail !== undefined ? markOptions.detail : null;
+      }
+    }
+
+    class PerformanceMeasure extends PerformanceEntry {
+      constructor(measureName, startTime = 0, duration = 0, detail = null) {
+        super(measureName, "measure", startTime, duration);
+        this.detail = detail;
+      }
+    }
+
+    class PerformanceResourceTiming extends PerformanceEntry {
+      constructor(token, init) {
+        if (token !== kPerfConstruct) throw new TypeError("Illegal constructor");
+        const o = init || {};
+        super(o.name || "", "resource", o.startTime || 0, o.duration || 0);
+        this.initiatorType = String(o.initiatorType || "");
+        this.transferSize = Number(o.transferSize || 0);
+        this.encodedBodySize = Number(o.encodedBodySize || 0);
+        this.decodedBodySize = Number(o.decodedBodySize || 0);
+      }
+    }
+
+    class PerformanceObserverEntryList {
+      constructor(token, entries) {
+        if (token !== kPerfConstruct) throw new TypeError("Illegal constructor");
+        this._entries = Array.isArray(entries) ? entries.slice() : [];
+      }
+      getEntries() { return this._entries.slice(); }
+      getEntriesByType(type) { const t = String(type); return this._entries.filter((e) => e.entryType === t); }
+      getEntriesByName(name, type) {
+        const n = String(name);
+        return this._entries.filter((e) => e.name === n && (type === undefined || e.entryType === String(type)));
+      }
+    }
+
+    const _perfObservers = new Set();
+    const _notifyObservers = (entry) => {
+      for (const obs of _perfObservers) {
+        if (obs._types.has(entry.entryType)) {
+          obs._queue.push(entry);
+          if (!obs._scheduled) {
+            obs._scheduled = true;
+            Promise.resolve().then(() => {
+              obs._scheduled = false;
+              if (obs._queue.length === 0) return;
+              const batch = obs._queue.splice(0, obs._queue.length);
+              const list = new PerformanceObserverEntryList(kPerfConstruct, batch);
+              try { obs._callback(list, obs); } catch {}
+            });
+          }
+        }
+      }
     };
+
+    class PerformanceObserver {
+      constructor(callback) {
+        if (typeof callback !== "function") throw new TypeError("PerformanceObserver callback must be a function");
+        this._callback = callback;
+        this._types = new Set();
+        this._queue = [];
+        this._scheduled = false;
+      }
+      observe(options = {}) {
+        if (options && Array.isArray(options.entryTypes)) {
+          for (const t of options.entryTypes) this._types.add(String(t));
+        } else if (options && typeof options.type === "string") {
+          this._types.add(options.type);
+        }
+        _perfObservers.add(this);
+      }
+      disconnect() {
+        _perfObservers.delete(this);
+        this._queue.length = 0;
+      }
+      takeRecords() {
+        return this._queue.splice(0, this._queue.length);
+      }
+    }
+    PerformanceObserver.supportedEntryTypes = Object.freeze(["mark", "measure", "resource"]);
+
+    class Performance {
+      constructor(token) {
+        if (token !== kPerfConstruct) throw new TypeError("Illegal constructor");
+        this._entries = [];
+        this.timeOrigin = _perfOrigin;
+      }
+      now() { return _perfNow(); }
+      mark(name, options) {
+        const entry = new PerformanceMark(name, options);
+        this._entries.push(entry);
+        _notifyObservers(entry);
+        return entry;
+      }
+      measure(name, startOrOptions, endMark) {
+        let startTime = 0;
+        let endTime = _perfNow();
+        let detail = null;
+        if (startOrOptions && typeof startOrOptions === "object") {
+          detail = startOrOptions.detail !== undefined ? startOrOptions.detail : null;
+          if (typeof startOrOptions.start === "number") startTime = startOrOptions.start;
+          else if (typeof startOrOptions.start === "string") {
+            const found = this.getEntriesByName(startOrOptions.start, "mark");
+            if (found.length) startTime = found[found.length - 1].startTime;
+          }
+          if (typeof startOrOptions.end === "number") endTime = startOrOptions.end;
+          else if (typeof startOrOptions.end === "string") {
+            const found = this.getEntriesByName(startOrOptions.end, "mark");
+            if (found.length) endTime = found[found.length - 1].startTime;
+          }
+        } else {
+          if (typeof startOrOptions === "string") {
+            const found = this.getEntriesByName(startOrOptions, "mark");
+            if (found.length) startTime = found[found.length - 1].startTime;
+          }
+          if (typeof endMark === "string") {
+            const found = this.getEntriesByName(endMark, "mark");
+            if (found.length) endTime = found[found.length - 1].startTime;
+          }
+        }
+        const entry = new PerformanceMeasure(name, startTime, Math.max(0, endTime - startTime), detail);
+        this._entries.push(entry);
+        _notifyObservers(entry);
+        return entry;
+      }
+      markResourceTiming(timingInfo) {
+        const entry = new PerformanceResourceTiming(kPerfConstruct, timingInfo);
+        this._entries.push(entry);
+        _notifyObservers(entry);
+        return entry;
+      }
+      getEntries() { return this._entries.slice(); }
+      getEntriesByType(type) { const t = String(type); return this._entries.filter((e) => e.entryType === t); }
+      getEntriesByName(name, type) {
+        const n = String(name);
+        return this._entries.filter((e) => e.name === n && (type === undefined || e.entryType === String(type)));
+      }
+      clearMarks(name) {
+        this._entries = this._entries.filter((e) => e.entryType !== "mark" || (name !== undefined && e.name !== String(name)));
+      }
+      clearMeasures(name) {
+        this._entries = this._entries.filter((e) => e.entryType !== "measure" || (name !== undefined && e.name !== String(name)));
+      }
+    }
+
+    const _perfInstance = new Performance(kPerfConstruct);
+    Object.defineProperty(globalThis, "Performance", { value: Performance, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "PerformanceEntry", { value: PerformanceEntry, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "PerformanceMark", { value: PerformanceMark, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "PerformanceMeasure", { value: PerformanceMeasure, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "PerformanceResourceTiming", { value: PerformanceResourceTiming, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "PerformanceObserver", { value: PerformanceObserver, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "PerformanceObserverEntryList", { value: PerformanceObserverEntryList, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "performance", { value: _perfInstance, writable: true, enumerable: true, configurable: true });
   }
 
   let _nextTimerId = 1;
@@ -519,71 +948,1669 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     globalThis.clearInterval = (id) => { _cancelTimer(id); };
   }
 
-  if (typeof globalThis.Headers !== "function") {
-    class Headers {
-      constructor(init) {
-        this._map = new Map();
-        if (init && typeof init === "object") {
-          const entries = init instanceof Headers ? init.entries() : Object.entries(init);
-          for (const [k, v] of entries) this.set(k, v);
+  // === WHATWG Streams (ReadableStream, WritableStream, TransformStream, BYOB, Queuing Strategies) ===
+  let _registerTransformHooks = null;
+  let _getBlobPrivate = null;
+  let _createPrivateBlob = null;
+  let _createPrivateFile = null;
+  if (typeof globalThis.ReadableStream !== "function") {
+    const _defProp = Object.defineProperty;
+    const _symToStringTag = Symbol.toStringTag;
+    const _kStreamConstruct = Symbol("vael.stream.construct");
+    const _byobReqState = new WeakMap();
+    const _byteCtrlState = new WeakMap();
+
+    const _requireByobReq = (self) => {
+      const st = _byobReqState.get(self);
+      if (!st) throw new TypeError("Illegal invocation: object is not a ReadableStreamBYOBRequest");
+      return st;
+    };
+    const _requireByteCtrl = (self) => {
+      const st = _byteCtrlState.get(self);
+      if (!st) throw new TypeError("Illegal invocation: object is not a ReadableByteStreamController");
+      return st;
+    };
+
+    class ByteLengthQueuingStrategy {
+      constructor(init = {}) {
+        if (!init || typeof init !== "object") throw new TypeError("init must be an object");
+        this.highWaterMark = Number(init.highWaterMark);
+      }
+      size(chunk) { return chunk ? chunk.byteLength : 0; }
+    }
+
+    class CountQueuingStrategy {
+      constructor(init = {}) {
+        if (!init || typeof init !== "object") throw new TypeError("init must be an object");
+        this.highWaterMark = Number(init.highWaterMark);
+      }
+      size() { return 1; }
+    }
+
+    class ReadableStreamBYOBRequest {
+      constructor(token, controllerState, view) {
+        if (token !== _kStreamConstruct) throw new TypeError("Illegal constructor");
+        _byobReqState.set(this, { ctrl: controllerState, view: view });
+      }
+      get view() {
+        return _requireByobReq(this).view;
+      }
+      respond(bytesWritten) {
+        const st = _requireByobReq(this);
+        if (st.view === null) throw new TypeError("BYOB request has already been responded to");
+        const expectedView = st.view;
+        const n = Number(bytesWritten);
+        // Re-entrancy check: valueOf() may have already consumed this request
+        if (st.view !== expectedView || st.ctrl.pendingByob === null || st.ctrl.pendingByob.view !== expectedView) {
+          throw new TypeError("BYOB request is no longer active");
+        }
+        st.ctrl._doRespond(n, expectedView, st);
+      }
+      respondWithNewView(view) {
+        const st = _requireByobReq(this);
+        if (st.view === null) throw new TypeError("BYOB request has already been responded to");
+        const expectedView = st.view;
+        st.ctrl._doRespondWithNewView(view, expectedView, st);
+      }
+    }
+    _defProp(ReadableStreamBYOBRequest.prototype, _symToStringTag, {
+      __proto__: null, value: "ReadableStreamBYOBRequest", writable: false, enumerable: false, configurable: true,
+    });
+
+    class ReadableByteStreamController {
+      constructor(token, state) {
+        if (token !== _kStreamConstruct) throw new TypeError("Illegal constructor");
+        _byteCtrlState.set(this, state);
+      }
+      get byobRequest() {
+        const st = _requireByteCtrl(this);
+        if (!st.pendingByob) return null;
+        if (!st.cachedReq) {
+          st.cachedReq = new ReadableStreamBYOBRequest(_kStreamConstruct, st, st.pendingByob.view);
+        }
+        return st.cachedReq;
+      }
+      get desiredSize() {
+        const st = _requireByteCtrl(this);
+        if (st.errored) return null;
+        if (st.closed) return 0;
+        return Math.max(0, 1 - st.queue.length);
+      }
+      enqueue(chunk) {
+        const st = _requireByteCtrl(this);
+        if (st.closed || st.errored) throw new TypeError("Cannot enqueue into a closed or errored stream");
+        if (!ArrayBuffer.isView(chunk)) throw new TypeError("chunk must be an ArrayBufferView");
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        if (st.pendingByob) {
+          const pending = st.pendingByob;
+          const n = Math.min(copy.byteLength, pending.view.byteLength);
+          new Uint8Array(pending.view.buffer, pending.view.byteOffset, n).set(copy.subarray(0, n));
+          const resultView = new Uint8Array(pending.view.buffer, pending.view.byteOffset, n);
+          st._clearPending();
+          pending.resolve({ value: resultView, done: false });
+          if (n < copy.byteLength) st.queue.push(copy.subarray(n));
+          return;
+        }
+        if (st.pendingReads.length > 0) {
+          const r = st.pendingReads.shift();
+          r.resolve({ value: copy, done: false });
+          return;
+        }
+        st.queue.push(copy);
+      }
+      respond(bytesWritten) {
+        const st = _requireByteCtrl(this);
+        if (!st.pendingByob) throw new TypeError("No pending BYOB request");
+        const expectedView = st.pendingByob.view;
+        const n = Number(bytesWritten);
+        if (!st.pendingByob || st.pendingByob.view !== expectedView) {
+          throw new TypeError("BYOB request is no longer active");
+        }
+        st._doRespond(n, expectedView, st.cachedReq ? _byobReqState.get(st.cachedReq) : null);
+      }
+      respondWithNewView(view) {
+        const st = _requireByteCtrl(this);
+        if (!st.pendingByob) throw new TypeError("No pending BYOB request");
+        const expectedView = st.pendingByob.view;
+        st._doRespondWithNewView(view, expectedView, st.cachedReq ? _byobReqState.get(st.cachedReq) : null);
+      }
+      close() {
+        const st = _requireByteCtrl(this);
+        if (st.closed || st.errored) return;
+        st.closed = true;
+        // Resolve default pending reads; preserve pendingByob for respond(0) per WHATWG/Node
+        while (st.pendingReads.length > 0) {
+          const r = st.pendingReads.shift();
+          r.resolve({ value: undefined, done: true });
+        }
+        if (!st.pendingByob && st.pendingByobQueue.length === 0) {
+          st._resolveClosed();
         }
       }
-      set(k, v) { this._map.set(String(k).toLowerCase(), String(v)); }
-      append(k, v) {
-        const key = String(k).toLowerCase();
-        const prev = this._map.get(key);
-        this._map.set(key, prev === undefined ? String(v) : prev + ", " + String(v));
+      error(e) {
+        const st = _requireByteCtrl(this);
+        if (st.errored) return;
+        st.errored = true;
+        st.errorValue = e;
+        if (st.pendingByob) {
+          const p = st.pendingByob;
+          st._clearPending();
+          p.reject(e);
+        }
+        while (st.pendingByobQueue.length > 0) {
+          st.pendingByobQueue.shift().reject(e);
+        }
+        while (st.pendingReads.length > 0) {
+          st.pendingReads.shift().reject(e);
+        }
+        st._rejectClosed(e);
       }
-      get(k) { const v = this._map.get(String(k).toLowerCase()); return v === undefined ? null : v; }
-      has(k) { return this._map.has(String(k).toLowerCase()); }
-      delete(k) { this._map.delete(String(k).toLowerCase()); }
-      entries() { return this._map.entries(); }
-      keys() { return this._map.keys(); }
-      values() { return this._map.values(); }
-      forEach(cb, thisArg) { for (const [k, v] of this._map) cb.call(thisArg, v, k, this); }
-      [Symbol.iterator]() { return this._map.entries(); }
+    }
+
+    class ReadableStreamDefaultController {
+      constructor(token, state) {
+        if (token !== _kStreamConstruct) throw new TypeError("Illegal constructor");
+        this._st = state;
+      }
+      get desiredSize() {
+        if (this._st.errored) return null;
+        if (this._st.closed) return 0;
+        return this._st.hwm - this._st.queueSize;
+      }
+      enqueue(chunk) {
+        const st = this._st;
+        if (st.closed || st.errored) throw new TypeError("Cannot enqueue into a closed or errored stream");
+        if (st.pendingReads.length > 0) {
+          const r = st.pendingReads.shift();
+          r.resolve({ value: chunk, done: false });
+          return;
+        }
+        const sz = st.sizeFn ? Number(st.sizeFn(chunk)) || 1 : 1;
+        st.queue.push({ value: chunk, size: sz });
+        st.queueSize += sz;
+      }
+      close() {
+        const st = this._st;
+        if (st.closed || st.errored) return;
+        st.closed = true;
+        while (st.pendingReads.length > 0) {
+          const r = st.pendingReads.shift();
+          r.resolve({ value: undefined, done: true });
+        }
+        st._resolveClosed();
+      }
+      error(e) {
+        const st = this._st;
+        if (st.errored) return;
+        st.errored = true;
+        st.errorValue = e;
+        st.queue.length = 0;
+        st.queueSize = 0;
+        while (st.pendingReads.length > 0) {
+          st.pendingReads.shift().reject(e);
+        }
+        st._rejectClosed(e);
+      }
+    }
+
+    class ReadableStreamDefaultReader {
+      constructor(stream) {
+        if (!(stream instanceof ReadableStream)) throw new TypeError("Expected a ReadableStream");
+        if (stream.locked) throw new TypeError("ReadableStream is locked");
+        this._stream = stream;
+        stream._locked = true;
+        this._closed = new Promise((res, rej) => {
+          this._resolveClosed = res;
+          this._rejectClosed = rej;
+        });
+        this._closed.catch(() => {});
+        const st = stream._st;
+        st._readerCloseHooks.push({ resolve: this._resolveClosed, reject: this._rejectClosed });
+        if (st.closed && st.queue.length === 0) this._resolveClosed();
+        else if (st.errored) this._rejectClosed(st.errorValue);
+      }
+      get closed() { return this._closed; }
+      read() {
+        if (!this._stream) return Promise.reject(new TypeError("Reader has been released"));
+        return this._stream._readDefault();
+      }
+      cancel(reason) {
+        if (!this._stream) return Promise.reject(new TypeError("Reader has been released"));
+        return this._stream._cancel(reason);
+      }
+      releaseLock() {
+        if (this._stream) {
+          this._stream._locked = false;
+          this._stream = null;
+        }
+      }
+    }
+
+    class ReadableStreamBYOBReader {
+      constructor(stream) {
+        if (!(stream instanceof ReadableStream)) throw new TypeError("Expected a ReadableStream");
+        if (!stream._isBytes) throw new TypeError("BYOB reader requires a byte ReadableStream");
+        if (stream.locked) throw new TypeError("ReadableStream is locked");
+        this._stream = stream;
+        stream._locked = true;
+        this._closed = new Promise((res, rej) => {
+          this._resolveClosed = res;
+          this._rejectClosed = rej;
+        });
+        this._closed.catch(() => {});
+        const st = stream._st;
+        st._readerCloseHooks.push({ resolve: this._resolveClosed, reject: this._rejectClosed });
+        if (st.closed && st.queue.length === 0 && !st.pendingByob) this._resolveClosed();
+        else if (st.errored) this._rejectClosed(st.errorValue);
+      }
+      get closed() { return this._closed; }
+      read(view) {
+        if (!this._stream) return Promise.reject(new TypeError("Reader has been released"));
+        if (!ArrayBuffer.isView(view) || view.byteLength === 0) {
+          return Promise.reject(new TypeError("BYOB read requires a non-empty ArrayBufferView"));
+        }
+        return this._stream._readByob(view);
+      }
+      cancel(reason) {
+        if (!this._stream) return Promise.reject(new TypeError("Reader has been released"));
+        return this._stream._cancel(reason);
+      }
+      releaseLock() {
+        if (this._stream) {
+          this._stream._locked = false;
+          this._stream = null;
+        }
+      }
+    }
+
+    class ReadableStream {
+      constructor(underlyingSource = {}, strategy = {}) {
+        const src = underlyingSource === null || underlyingSource === undefined ? {} : underlyingSource;
+        const isBytes = src.type === "bytes";
+        this._isBytes = isBytes;
+        this._locked = false;
+        this._disturbed = false;
+        const st = {
+          queue: [],
+          queueSize: 0,
+          hwm: strategy && Object.prototype.hasOwnProperty.call(strategy, "highWaterMark") && strategy.highWaterMark !== undefined ? Number(strategy.highWaterMark) : (isBytes ? 0 : 1),
+          sizeFn: strategy && Object.prototype.hasOwnProperty.call(strategy, "size") && typeof strategy.size === "function" ? strategy.size : null,
+          closed: false,
+          errored: false,
+          errorValue: undefined,
+          pendingReads: [],
+          pendingByob: null,
+          pendingByobQueue: [],
+          cachedReq: null,
+          pullFn: typeof src.pull === "function" ? src.pull.bind(src) : null,
+          cancelFn: typeof src.cancel === "function" ? src.cancel.bind(src) : null,
+          pulling: false,
+          _readerCloseHooks: [],
+          _resolveClosed() {
+            const hooks = st._readerCloseHooks;
+            for (let i = 0; i < hooks.length; i++) hooks[i].resolve();
+          },
+          _rejectClosed(e) {
+            const hooks = st._readerCloseHooks;
+            for (let i = 0; i < hooks.length; i++) hooks[i].reject(e);
+          },
+          _clearPending() {
+            if (st.cachedReq) {
+              const reqSt = _byobReqState.get(st.cachedReq);
+              if (reqSt) reqSt.view = null;
+              st.cachedReq = null;
+            }
+            st.pendingByob = null;
+            if (st.pendingByobQueue.length > 0) {
+              st.pendingByob = st.pendingByobQueue.shift();
+            }
+          },
+          _doRespond(n, expectedView, reqSt) {
+            if (!Number.isInteger(n) || n < 0 || n > expectedView.byteLength) {
+              throw new RangeError("bytesWritten is out of range");
+            }
+            if (st.closed) {
+              if (n !== 0) throw new TypeError("Cannot respond with non-zero bytes on a closed stream");
+              const pending = st.pendingByob;
+              st._clearPending();
+              const Ctor = expectedView.constructor || Uint8Array;
+              const zeroView = new Ctor(expectedView.buffer, expectedView.byteOffset, 0);
+              pending.resolve({ value: zeroView, done: true });
+              if (!st.pendingByob && st.pendingByobQueue.length === 0) st._resolveClosed();
+              return;
+            }
+            if (n === 0) {
+              throw new TypeError("respond(0) is only valid on a closed stream");
+            }
+            const pending = st.pendingByob;
+            st._clearPending();
+            const Ctor = expectedView.constructor || Uint8Array;
+            const outView = new Ctor(expectedView.buffer, expectedView.byteOffset, Math.floor(n / (Ctor.BYTES_PER_ELEMENT || 1)));
+            pending.resolve({ value: outView, done: false });
+          },
+          _doRespondWithNewView(view, expectedView, reqSt) {
+            if (!ArrayBuffer.isView(view)) throw new TypeError("view must be an ArrayBufferView");
+            if (view.buffer !== expectedView.buffer) {
+              throw new TypeError("respondWithNewView requires a view onto the same buffer");
+            }
+            if (view.byteOffset !== expectedView.byteOffset) {
+              throw new TypeError("respondWithNewView view byteOffset must match pending view");
+            }
+            if (view.byteLength > expectedView.byteLength) {
+              throw new RangeError("respondWithNewView view byteLength exceeds pending view");
+            }
+            if (st.closed && view.byteLength !== 0) {
+              throw new TypeError("Cannot respond with non-zero bytes on a closed stream");
+            }
+            if (!st.closed && view.byteLength === 0) {
+              throw new TypeError("respond(0) is only valid on a closed stream");
+            }
+            // Snapshot bytes immediately so subsequent ArrayBuffer.resize() cannot alter result
+            const snapLen = view.byteLength;
+            const snapBuf = new ArrayBuffer(snapLen);
+            new Uint8Array(snapBuf).set(new Uint8Array(view.buffer, view.byteOffset, snapLen));
+            const Ctor = view.constructor || Uint8Array;
+            const snapView = new Ctor(snapBuf);
+            const pending = st.pendingByob;
+            st._clearPending();
+            pending.resolve({ value: snapView, done: st.closed });
+            if (st.closed && !st.pendingByob && st.pendingByobQueue.length === 0) st._resolveClosed();
+          },
+        };
+        this._st = st;
+        this._controller = isBytes
+          ? new ReadableByteStreamController(_kStreamConstruct, st)
+          : new ReadableStreamDefaultController(_kStreamConstruct, st);
+        if (typeof src.start === "function") {
+          const res = src.start(this._controller);
+          if (res && typeof res.then === "function") {
+            res.catch((e) => this._controller.error(e));
+          }
+        }
+      }
+      get locked() { return this._locked; }
+      _triggerPull() {
+        const st = this._st;
+        if (!st.pullFn || st.pulling || st.closed || st.errored) return;
+        st.pulling = true;
+        Promise.resolve().then(() => {
+          try {
+            const p = st.pullFn(this._controller);
+            Promise.resolve(p).then(
+              () => { st.pulling = false; },
+              (e) => { st.pulling = false; this._controller.error(e); },
+            );
+          } catch (e) {
+            st.pulling = false;
+            this._controller.error(e);
+          }
+        });
+      }
+      _readDefault() {
+        this._disturbed = true;
+        const st = this._st;
+        if (st.errored) return Promise.reject(st.errorValue);
+        if (st.queue.length > 0) {
+          const item = st.queue.shift();
+          const val = this._isBytes ? item : item.value;
+          if (!this._isBytes) st.queueSize -= item.size;
+          if (st.queue.length === 0 && st.closed) st._resolveClosed();
+          else if (st.queueSize < st.hwm) this._triggerPull();
+          return Promise.resolve({ value: val, done: false });
+        }
+        if (st.closed) {
+          st._resolveClosed();
+          return Promise.resolve({ value: undefined, done: true });
+        }
+        return new Promise((resolve, reject) => {
+          st.pendingReads.push({ resolve, reject });
+          this._triggerPull();
+        });
+      }
+      _readByob(view) {
+        this._disturbed = true;
+        const st = this._st;
+        if (st.errored) return Promise.reject(st.errorValue);
+        if (st.queue.length > 0) {
+          const chunk = st.queue.shift();
+          const n = Math.min(chunk.byteLength, view.byteLength);
+          new Uint8Array(view.buffer, view.byteOffset, n).set(chunk.subarray(0, n));
+          if (n < chunk.byteLength) st.queue.unshift(chunk.subarray(n));
+          const Ctor = view.constructor || Uint8Array;
+          return Promise.resolve({ value: new Ctor(view.buffer, view.byteOffset, Math.floor(n / (Ctor.BYTES_PER_ELEMENT || 1))), done: false });
+        }
+        return new Promise((resolve, reject) => {
+          const req = { view, resolve, reject };
+          if (!st.pendingByob) st.pendingByob = req;
+          else st.pendingByobQueue.push(req);
+          if (!st.closed) this._triggerPull();
+        });
+      }
+      _cancel(reason) {
+        this._disturbed = true;
+        const st = this._st;
+        if (st.closed) return Promise.resolve();
+        if (st.errored) return Promise.reject(st.errorValue);
+        st.closed = true;
+        st.queue.length = 0;
+        st.queueSize = 0;
+        if (st.pendingByob) {
+          const p = st.pendingByob;
+          st._clearPending();
+          p.resolve({ value: undefined, done: true });
+        }
+        while (st.pendingByobQueue.length > 0) {
+          st.pendingByobQueue.shift().resolve({ value: undefined, done: true });
+        }
+        while (st.pendingReads.length > 0) {
+          st.pendingReads.shift().resolve({ value: undefined, done: true });
+        }
+        st._resolveClosed();
+        if (st.cancelFn) {
+          try { return Promise.resolve(st.cancelFn(reason)).then(() => undefined); }
+          catch (e) { return Promise.reject(e); }
+        }
+        return Promise.resolve();
+      }
+      cancel(reason) {
+        if (this._locked) return Promise.reject(new TypeError("Cannot cancel a locked ReadableStream"));
+        return this._cancel(reason);
+      }
+      getReader(options) {
+        if (options && options.mode === "byob") {
+          return new ReadableStreamBYOBReader(this);
+        }
+        return new ReadableStreamDefaultReader(this);
+      }
+      pipeThrough(transform) {
+        const readable = transform.readable;
+        const writable = transform.writable;
+        this.pipeTo(writable).catch(() => {});
+        return readable;
+      }
+      async pipeTo(dest) {
+        const reader = this.getReader();
+        const writer = dest.getWriter();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            await writer.write(value);
+          }
+          await writer.close();
+        } catch (err) {
+          try { await writer.abort(err); } catch {}
+          throw err;
+        } finally {
+          reader.releaseLock();
+          writer.releaseLock();
+        }
+      }
+      async *[Symbol.asyncIterator]() {
+        const reader = this.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            yield value;
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+    }
+
+    class WritableStreamDefaultController {
+      constructor(token, state) {
+        if (token !== _kStreamConstruct) throw new TypeError("Illegal constructor");
+        this._st = state;
+      }
+      error(e) {
+        const st = this._st;
+        if (st.errored) return;
+        st.errored = true;
+        st.errorValue = e;
+      }
+    }
+
+    class WritableStreamDefaultWriter {
+      constructor(stream) {
+        if (!(stream instanceof WritableStream)) throw new TypeError("Expected a WritableStream");
+        if (stream.locked) throw new TypeError("WritableStream is locked");
+        this._stream = stream;
+        stream._locked = true;
+      }
+      get ready() { return Promise.resolve(); }
+      get closed() { return this._stream ? this._stream._closedPromise : Promise.resolve(); }
+      write(chunk) {
+        if (!this._stream) return Promise.reject(new TypeError("Writer has been released"));
+        return this._stream._write(chunk);
+      }
+      close() {
+        if (!this._stream) return Promise.reject(new TypeError("Writer has been released"));
+        return this._stream._close();
+      }
+      abort(reason) {
+        if (!this._stream) return Promise.reject(new TypeError("Writer has been released"));
+        return this._stream._abort(reason);
+      }
+      releaseLock() {
+        if (this._stream) {
+          this._stream._locked = false;
+          this._stream = null;
+        }
+      }
+    }
+
+    class WritableStream {
+      constructor(underlyingSink = {}) {
+        const sink = underlyingSink === null || underlyingSink === undefined ? {} : underlyingSink;
+        this._locked = false;
+        let resolveClosed, rejectClosed;
+        this._closedPromise = new Promise((res, rej) => { resolveClosed = res; rejectClosed = rej; });
+        this._closedPromise.catch(() => {});
+        this._st = {
+          closed: false,
+          errored: false,
+          errorValue: undefined,
+          writeFn: typeof sink.write === "function" ? sink.write.bind(sink) : null,
+          closeFn: typeof sink.close === "function" ? sink.close.bind(sink) : null,
+          abortFn: typeof sink.abort === "function" ? sink.abort.bind(sink) : null,
+          resolveClosed,
+          rejectClosed,
+        };
+        this._controller = new WritableStreamDefaultController(_kStreamConstruct, this._st);
+        if (typeof sink.start === "function") {
+          Promise.resolve(sink.start(this._controller)).catch((e) => {
+            this._st.errored = true;
+            this._st.errorValue = e;
+            rejectClosed(e);
+          });
+        }
+      }
+      get locked() { return this._locked; }
+      getWriter() { return new WritableStreamDefaultWriter(this); }
+      async _write(chunk) {
+        const st = this._st;
+        if (st.errored) throw st.errorValue;
+        if (st.closed) throw new TypeError("Cannot write to a closed WritableStream");
+        if (st.writeFn) {
+          try {
+            await st.writeFn(chunk, this._controller);
+          } catch (e) {
+            st.errored = true;
+            st.errorValue = e;
+            st.rejectClosed(e);
+            throw e;
+          }
+        }
+      }
+      async _close() {
+        const st = this._st;
+        if (st.errored) throw st.errorValue;
+        if (st.closed) throw new TypeError("WritableStream is already closed");
+        st.closed = true;
+        if (st.closeFn) {
+          try {
+            await st.closeFn();
+          } catch (e) {
+            st.errored = true;
+            st.errorValue = e;
+            st.rejectClosed(e);
+            throw e;
+          }
+        }
+        st.resolveClosed();
+      }
+      async _abort(reason) {
+        const st = this._st;
+        if (st.closed) return;
+        st.errored = true;
+        st.errorValue = reason;
+        if (st.abortFn) {
+          try { await st.abortFn(reason); } catch {}
+        }
+        st.rejectClosed(reason);
+      }
+      abort(reason) {
+        if (this._locked) return Promise.reject(new TypeError("Cannot abort a locked WritableStream"));
+        return this._abort(reason);
+      }
+      close() {
+        if (this._locked) return Promise.reject(new TypeError("Cannot close a locked WritableStream"));
+        return this._close();
+      }
+    }
+
+    class TransformStreamDefaultController {
+      constructor(token, readableCtrl) {
+        if (token !== _kStreamConstruct) throw new TypeError("Illegal constructor");
+        this._rCtrl = readableCtrl;
+      }
+      get desiredSize() { return this._rCtrl.desiredSize; }
+      enqueue(chunk) { this._rCtrl.enqueue(chunk); }
+      error(reason) { this._rCtrl.error(reason); }
+      terminate() { this._rCtrl.close(); }
+    }
+
+    const _transformHooks = new WeakMap();
+    _registerTransformHooks = (t, hooks) => { _transformHooks.set(t, hooks); };
+    class TransformStream {
+      constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
+        const t = transformer === null || transformer === undefined ? {} : transformer;
+        // Read string-keyed hooks ONLY (never symbol properties on Proxy transformers)
+        const startFn = typeof t.start === "function" ? t.start.bind(t) : null;
+        const transformFn = typeof t.transform === "function" ? t.transform.bind(t) : null;
+        const flushFn = typeof t.flush === "function" ? t.flush.bind(t) : null;
+        const cancelFn = typeof t.cancel === "function" ? t.cancel.bind(t) : null;
+        let rCtrl = null;
+        let wCtrl = null;
+        const readable = new ReadableStream({
+          start(c) { rCtrl = c; },
+          pull() {
+            const h = _transformHooks.get(t);
+            if (h && h.onPull) h.onPull();
+          },
+          cancel(reason) {
+            if (wCtrl) wCtrl.error(reason);
+            const h = _transformHooks.get(t);
+            if (h && h.onTeardown) h.onTeardown(reason);
+            if (cancelFn) return cancelFn(reason);
+          },
+        }, readableStrategy);
+        const tCtrl = new TransformStreamDefaultController(_kStreamConstruct, rCtrl);
+        const writable = new WritableStream({
+          start(c) { wCtrl = c; },
+          async write(chunk) {
+            try {
+              if (transformFn) await transformFn(chunk, tCtrl);
+              else tCtrl.enqueue(chunk);
+            } catch (e) {
+              rCtrl.error(e);
+              throw e;
+            }
+          },
+          async close() {
+            try {
+              if (flushFn) await flushFn(tCtrl);
+              rCtrl.close();
+            } catch (e) {
+              rCtrl.error(e);
+              throw e;
+            }
+          },
+          abort(reason) {
+            rCtrl.error(reason);
+            const h = _transformHooks.get(t);
+            if (h && h.onTeardown) h.onTeardown(reason);
+          },
+        }, writableStrategy);
+        // Install readable/writable via boot-captured defineProperty (ignores Object.prototype setters)
+        _defProp(this, "readable", { __proto__: null, value: readable, writable: false, enumerable: true, configurable: true });
+        _defProp(this, "writable", { __proto__: null, value: writable, writable: false, enumerable: true, configurable: true });
+        if (startFn) {
+          Promise.resolve(startFn(tCtrl)).catch((e) => {
+            rCtrl.error(e);
+            wCtrl.error(e);
+          });
+        }
+      }
+    }
+
+    for (const [name, val] of [
+      ["ReadableStream", ReadableStream],
+      ["ReadableStreamBYOBRequest", ReadableStreamBYOBRequest],
+      ["ReadableByteStreamController", ReadableByteStreamController],
+      ["ReadableStreamDefaultController", ReadableStreamDefaultController],
+      ["ReadableStreamDefaultReader", ReadableStreamDefaultReader],
+      ["WritableStream", WritableStream],
+      ["WritableStreamDefaultController", WritableStreamDefaultController],
+      ["WritableStreamDefaultWriter", WritableStreamDefaultWriter],
+      ["TransformStream", TransformStream],
+      ["TransformStreamDefaultController", TransformStreamDefaultController],
+      ["ByteLengthQueuingStrategy", ByteLengthQueuingStrategy],
+      ["CountQueuingStrategy", CountQueuingStrategy],
+    ]) {
+      _defProp(globalThis, name, { __proto__: null, value: val, writable: true, enumerable: false, configurable: true });
+    }
+  }
+
+  // === CompressionStream & DecompressionStream ===
+  if (typeof globalThis.CompressionStream !== "function") {
+    const _defProp = Object.defineProperty;
+    const _symToStringTag = Symbol.toStringTag;
+    const _Uint8 = Uint8Array;
+    const _ArrayBuf = ArrayBuffer;
+    const _SAB = typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : null;
+    const _VALID_FORMATS = { __proto__: null, gzip: 1, deflate: 1, "deflate-raw": 1 };
+    const _MAX_COMP_SLOTS = 1024;
+    let _activeCompSlots = 0;
+    const _compState = new WeakMap();
+    const _decompState = new WeakMap();
+
+    const _snapshotBufferSource = (chunk) => {
+      if (_SAB && chunk instanceof _SAB) {
+        throw new TypeError("SharedArrayBuffer is not a valid BufferSource");
+      }
+      if (chunk instanceof _ArrayBuf) {
+        const src = new _Uint8(chunk);
+        const out = new _Uint8(src.byteLength);
+        out.set(src);
+        return out;
+      }
+      if (ArrayBuffer.isView(chunk)) {
+        const src = new _Uint8(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        const out = new _Uint8(src.byteLength);
+        out.set(src);
+        return out;
+      }
+      throw new TypeError("Chunk must be a BufferSource");
+    };
+
+    const _concatBytes = (chunks) => {
+      let total = 0;
+      for (let i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
+      const out = new _Uint8(total);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], off);
+        off += chunks[i].byteLength;
+      }
+      return out;
+    };
+
+    const _validateFormat = (format, name) => {
+      if (typeof format !== "string" || !_VALID_FORMATS[format]) {
+        throw new TypeError(name + ": unsupported compression format");
+      }
+      if (_activeCompSlots >= _MAX_COMP_SLOTS) {
+        throw new RangeError(name + ": maximum active compression streams exceeded");
+      }
+      return format;
+    };
+
+    const _CODEC_OPS = {
+      __proto__: null,
+      gzip: { compress: 30, decompress: 31 },
+      deflate: { compress: 32, decompress: 33 },
+      "deflate-raw": { compress: 34, decompress: 35 },
+    };
+
+    const _makeCodecStream = (format, isCompress) => {
+      _activeCompSlots += 1;
+      let released = false;
+      let readerPulled = false;
+      let aborted = false;
+      const bpWaiters = [];
+      let totalBuffered = 0;
+      const flushWaiters = () => {
+        while (bpWaiters.length > 0) {
+          const r = bpWaiters.shift();
+          r();
+        }
+      };
+      const release = () => {
+        if (!released) {
+          released = true;
+          _activeCompSlots = Math.max(0, _activeCompSlots - 1);
+        }
+        flushWaiters();
+      };
+      const chunks = [];
+      const transformer = {
+        async transform(chunk) {
+          let snap;
+          try {
+            snap = _snapshotBufferSource(chunk);
+          } catch (err) {
+            release();
+            throw err;
+          }
+          if (snap.byteLength > 0) {
+            chunks.push(snap);
+            totalBuffered += snap.byteLength;
+          }
+          if (isCompress && totalBuffered > 128 * 1024 && !readerPulled && !aborted) {
+            await new Promise((resolve) => { bpWaiters.push(resolve); });
+          }
+        },
+        flush(controller) {
+          try {
+            const all = _concatBytes(chunks);
+            chunks.length = 0;
+            if (!isCompress && all.byteLength === 0) {
+              throw new TypeError("Unexpected end of compressed input");
+            }
+            if (!isCompress && format === "gzip") {
+              if (all.byteLength < 18 || all[0] !== 0x1f || all[1] !== 0x8b || all[2] !== 0x08) {
+                throw new TypeError("Invalid gzip header");
+              }
+            }
+            let result;
+            if (typeof globalThis.__vael_op === "function") {
+              const opEntry = _CODEC_OPS[format];
+              const opId = isCompress ? opEntry.compress : opEntry.decompress;
+              const raw = globalThis.__vael_op(opId, all);
+              result = raw instanceof _Uint8 ? raw : new _Uint8(raw);
+            } else {
+              result = all;
+            }
+            if (!isCompress && format === "gzip") {
+              const n = all.byteLength;
+              const isize = ((all[n - 4] | (all[n - 3] << 8) | (all[n - 2] << 16) | (all[n - 1] << 24)) >>> 0);
+              if (isize !== (result.byteLength >>> 0)) {
+                throw new TypeError("Trailing data or multiple gzip members");
+              }
+            }
+            if (result.byteLength > 0) controller.enqueue(result);
+          } catch (err) {
+            release();
+            throw err instanceof TypeError ? err : new TypeError(err && err.message ? err.message : "Compression error");
+          }
+          release();
+        },
+        cancel() {
+          aborted = true;
+          chunks.length = 0;
+          release();
+        },
+      };
+      if (typeof _registerTransformHooks === "function") {
+        _registerTransformHooks(transformer, {
+          onPull() {
+            readerPulled = true;
+            flushWaiters();
+          },
+          onTeardown() {
+            aborted = true;
+            chunks.length = 0;
+            release();
+          },
+        });
+      }
+      const ts = new globalThis.TransformStream(transformer);
+      return { readable: ts.readable, writable: ts.writable, release };
+    };
+
+    class CompressionStream {
+      constructor(format) {
+        if (new.target === undefined) throw new TypeError("CompressionStream requires 'new'");
+        if (arguments.length < 1) throw new TypeError("CompressionStream requires 1 argument");
+        const fmt = _validateFormat(format, "CompressionStream");
+        const pair = _makeCodecStream(fmt, true);
+        _compState.set(this, pair);
+      }
+      get readable() {
+        const st = _compState.get(this);
+        if (!st) throw new TypeError("Illegal invocation: object is not a CompressionStream");
+        return st.readable;
+      }
+      get writable() {
+        const st = _compState.get(this);
+        if (!st) throw new TypeError("Illegal invocation: object is not a CompressionStream");
+        return st.writable;
+      }
+    }
+    for (const p of ["readable", "writable"]) {
+      const d = Object.getOwnPropertyDescriptor(CompressionStream.prototype, p);
+      _defProp(CompressionStream.prototype, p, { __proto__: null, get: d.get, set: undefined, enumerable: true, configurable: true });
+    }
+    _defProp(CompressionStream.prototype, _symToStringTag, {
+      __proto__: null, value: "CompressionStream", writable: false, enumerable: false, configurable: true,
+    });
+
+    class DecompressionStream {
+      constructor(format) {
+        if (new.target === undefined) throw new TypeError("DecompressionStream requires 'new'");
+        if (arguments.length < 1) throw new TypeError("DecompressionStream requires 1 argument");
+        const fmt = _validateFormat(format, "DecompressionStream");
+        const pair = _makeCodecStream(fmt, false);
+        _decompState.set(this, pair);
+      }
+      get readable() {
+        const st = _decompState.get(this);
+        if (!st) throw new TypeError("Illegal invocation: object is not a DecompressionStream");
+        return st.readable;
+      }
+      get writable() {
+        const st = _decompState.get(this);
+        if (!st) throw new TypeError("Illegal invocation: object is not a DecompressionStream");
+        return st.writable;
+      }
+    }
+    for (const p of ["readable", "writable"]) {
+      const d = Object.getOwnPropertyDescriptor(DecompressionStream.prototype, p);
+      _defProp(DecompressionStream.prototype, p, { __proto__: null, get: d.get, set: undefined, enumerable: true, configurable: true });
+    }
+    _defProp(DecompressionStream.prototype, _symToStringTag, {
+      __proto__: null, value: "DecompressionStream", writable: false, enumerable: false, configurable: true,
+    });
+
+    _defProp(globalThis, "CompressionStream", { __proto__: null, value: CompressionStream, writable: true, enumerable: false, configurable: true });
+    _defProp(globalThis, "DecompressionStream", { __proto__: null, value: DecompressionStream, writable: true, enumerable: false, configurable: true });
+  }
+
+  let _markHeadersImmutable = null;
+  if (typeof globalThis.Headers !== "function") {
+    const _HEADER_NAME_RE = /^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$/;
+    const _MAX_HEADER_ENTRIES = 256;
+    const _MAX_HEADER_BYTES = 64 * 1024;
+    const _hdrState = new WeakMap();
+    const _validateHdrName = (k) => {
+      const s = String(k);
+      if (!_HEADER_NAME_RE.test(s)) throw new TypeError("Invalid header name: " + s);
+      return s.toLowerCase();
+    };
+    const _validateHdrValue = (v) => {
+      const s = String(v).trim();
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 0 || c === 10 || c === 13) throw new TypeError("Invalid header value");
+      }
+      return s;
+    };
+    const _setImmutableHeaders = (hdrs) => {
+      const st = _hdrState.get(hdrs);
+      if (st) st.immutable = true;
+      return hdrs;
+    };
+    class Headers {
+      constructor(init) {
+        const st = { map: new Map(), setCookies: [], immutable: false, entryCount: 0, totalBytes: 0 };
+        _hdrState.set(this, st);
+        if (init !== undefined && init !== null) {
+          if (init instanceof Headers) {
+            const src = _hdrState.get(init);
+            for (const [k, v] of src.map) this.append(k, v);
+            for (const sc of src.setCookies) this.append("set-cookie", sc);
+          } else if (typeof init[Symbol.iterator] === "function" && typeof init !== "string") {
+            for (const pair of init) {
+              if (pair === null || typeof pair !== "object" || typeof pair[Symbol.iterator] !== "function") {
+                throw new TypeError("Headers tuple must be iterable");
+              }
+              const it = pair[Symbol.iterator]();
+              const a = it.next();
+              const b = it.next();
+              const c = it.next();
+              if (a.done || b.done || !c.done) {
+                throw new TypeError("Headers tuple must have exactly 2 elements");
+              }
+              this.append(a.value, b.value);
+            }
+          } else if (typeof init === "object") {
+            const keys = Object.keys(init);
+            for (let i = 0; i < keys.length; i++) {
+              this.append(keys[i], init[keys[i]]);
+            }
+          } else {
+            throw new TypeError("Invalid Headers init");
+          }
+        }
+      }
+      _checkMutable() {
+        const st = _hdrState.get(this);
+        if (st.immutable) throw new TypeError("Headers are immutable");
+        return st;
+      }
+      _charge(st, key, val) {
+        st.entryCount += 1;
+        st.totalBytes += key.length + val.length;
+        if (st.entryCount > _MAX_HEADER_ENTRIES) throw new RangeError("Headers entry limit exceeded");
+        if (st.totalBytes > _MAX_HEADER_BYTES) throw new RangeError("Headers byte limit exceeded");
+      }
+      set(k, v) {
+        const st = this._checkMutable();
+        const key = _validateHdrName(k);
+        const val = _validateHdrValue(v);
+        if (key === "set-cookie") {
+          st.setCookies = [val];
+        } else {
+          st.map.set(key, val);
+        }
+      }
+      append(k, v) {
+        const st = this._checkMutable();
+        const key = _validateHdrName(k);
+        const val = _validateHdrValue(v);
+        this._charge(st, key, val);
+        if (key === "set-cookie") {
+          st.setCookies.push(val);
+        } else {
+          const prev = st.map.get(key);
+          st.map.set(key, prev === undefined ? val : prev + ", " + val);
+        }
+      }
+      get(k) {
+        const st = _hdrState.get(this);
+        const key = _validateHdrName(k);
+        if (key === "set-cookie") {
+          return st.setCookies.length ? st.setCookies.join(", ") : null;
+        }
+        const v = st.map.get(key);
+        return v === undefined ? null : v;
+      }
+      getSetCookie() {
+        return _hdrState.get(this).setCookies.slice();
+      }
+      has(k) {
+        const st = _hdrState.get(this);
+        const key = _validateHdrName(k);
+        if (key === "set-cookie") return st.setCookies.length > 0;
+        return st.map.has(key);
+      }
+      delete(k) {
+        const st = this._checkMutable();
+        const key = _validateHdrName(k);
+        if (key === "set-cookie") st.setCookies.length = 0;
+        else st.map.delete(key);
+      }
+      _allEntries() {
+        const st = _hdrState.get(this);
+        const out = [];
+        const keys = Array.from(st.map.keys()).sort();
+        for (const k of keys) out.push([k, st.map.get(k)]);
+        for (const sc of st.setCookies) out.push(["set-cookie", sc]);
+        return out;
+      }
+      entries() { return this._allEntries()[Symbol.iterator](); }
+      keys() { return this._allEntries().map(([k]) => k)[Symbol.iterator](); }
+      values() { return this._allEntries().map(([, v]) => v)[Symbol.iterator](); }
+      forEach(cb, thisArg) { for (const [k, v] of this._allEntries()) cb.call(thisArg, v, k, this); }
+      [Symbol.iterator]() { return this.entries(); }
     }
     globalThis.Headers = Headers;
+    _markHeadersImmutable = _setImmutableHeaders;
   }
 
   if (typeof globalThis.Request !== "function") {
+    const _MAX_BODY_BYTES = 64 * 1024 * 1024;
+    const _enc = new globalThis.TextEncoder();
+    const _dec = new globalThis.TextDecoder();
+    const _Uint8R = Uint8Array;
+    const _ArrayBufR = ArrayBuffer;
+    const _isViewR = ArrayBuffer.isView;
+    const _callR = Function.prototype.call;
+    const _taProtoR = Object.getPrototypeOf(Uint8Array.prototype);
+    const _taByteLenR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "byteLength").get);
+    const _taByteOffR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "byteOffset").get);
+    const _taBufR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "buffer").get);
+    const _abByteLenR = _callR.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
+    const _u8SetR = _callR.bind(Uint8Array.prototype.set);
+    const _copyU8R = (src) => {
+      const len = _taByteLenR(src);
+      const out = new _Uint8R(len);
+      if (len > 0) _u8SetR(out, src);
+      return out;
+    };
+    const _parseMimeType = (raw) => {
+      if (!raw || typeof raw !== "string") return "";
+      const s = raw.trim();
+      const semi = s.indexOf(";");
+      const essence = (semi === -1 ? s : s.slice(0, semi)).trim().toLowerCase();
+      const slash = essence.indexOf("/");
+      if (slash <= 0 || slash === essence.length - 1 || essence.indexOf("/", slash + 1) !== -1) return "";
+      const tokRe = /^[!#$%&'*+\\-.^_`|~0-9a-z]+$/;
+      if (!tokRe.test(essence.slice(0, slash)) || !tokRe.test(essence.slice(slash + 1))) return "";
+      if (semi === -1) return essence;
+      let rest = s.slice(semi + 1);
+      const seenParams = { __proto__: null };
+      let out = essence;
+      let i = 0;
+      while (i < rest.length) {
+        while (i < rest.length && (rest[i] === " " || rest[i] === "\\t" || rest[i] === ";")) i++;
+        if (i >= rest.length) break;
+        const eq = rest.indexOf("=", i);
+        const nextSemi = rest.indexOf(";", i);
+        if (eq === -1 || (nextSemi !== -1 && nextSemi < eq)) {
+          i = nextSemi === -1 ? rest.length : nextSemi + 1;
+          continue;
+        }
+        const pName = rest.slice(i, eq).trim().toLowerCase();
+        i = eq + 1;
+        while (i < rest.length && (rest[i] === " " || rest[i] === "\\t")) i++;
+        let pVal = "";
+        let quoted = false;
+        if (i < rest.length && rest[i] === "\\"") {
+          quoted = true;
+          i++;
+          while (i < rest.length && rest[i] !== "\\"") {
+            if (rest[i] === "\\\\" && i + 1 < rest.length) { pVal += rest[i + 1]; i += 2; }
+            else { pVal += rest[i++]; }
+          }
+          if (i < rest.length && rest[i] === "\\"") i++;
+          while (i < rest.length && rest[i] !== ";") i++;
+        } else {
+          const end = rest.indexOf(";", i);
+          pVal = (end === -1 ? rest.slice(i) : rest.slice(i, end)).trim();
+          i = end === -1 ? rest.length : end;
+        }
+        if (pName && tokRe.test(pName) && !seenParams[pName]) {
+          seenParams[pName] = 1;
+          if (quoted || !tokRe.test(pVal.toLowerCase())) {
+            out += ";" + pName + "=\\"" + pVal.replace(/\\\\/g, "\\\\\\\\").replace(/"/g, "\\\\\\"") + "\\"";
+          } else {
+            out += ";" + pName + "=" + pVal.toLowerCase();
+          }
+        }
+      }
+      return out;
+    };
+    const _preflightFormData = (fd, boundary) => {
+      const entries = fd._entries || [];
+      let total = boundary.length + 6;
+      const escLen = (str) => {
+        let n = 0;
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          if (c === 0 || c === 10 || c === 13 || c === 34) n += 3;
+          else if (c < 0x80) n += 1;
+          else if (c < 0x800) n += 2;
+          else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) { n += 4; i++; }
+          else n += 3;
+          if (total + n > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+        }
+        return n;
+      };
+      for (let i = 0; i < entries.length; i++) {
+        const pair = entries[i];
+        total += boundary.length + 46 + escLen(String(pair[0]));
+        if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+        const val = pair[1];
+        const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(val) : null;
+        if (bInfo !== null) {
+          total += 28 + escLen(bInfo.isFile ? bInfo.name : "blob") + _taByteLenR(bInfo.bytes);
+        } else if (typeof globalThis.Blob === "function" && val instanceof globalThis.Blob) {
+          total += 28 + escLen(val.name !== undefined ? String(val.name) : "blob") + Number(val.size || 0);
+        } else {
+          total += escLen(String(val));
+        }
+        if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+      }
+    };
+    const _bodyToBytes = async (body) => {
+      if (body === null || body === undefined) return new _Uint8R(0);
+      if (typeof body === "string") return _enc.encode(body);
+      if (body instanceof _Uint8R) return _copyU8R(body);
+      if (body instanceof _ArrayBufR) {
+        const len = _abByteLenR(body);
+        const out = new _Uint8R(len);
+        if (len > 0) _u8SetR(out, new _Uint8R(body, 0, len));
+        return out;
+      }
+      if (_isViewR(body)) {
+        const len = _taByteLenR(body);
+        const out = new _Uint8R(len);
+        if (len > 0) _u8SetR(out, new _Uint8R(_taBufR(body), _taByteOffR(body), len));
+        return out;
+      }
+      const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(body) : null;
+      if (bInfo !== null) return _copyU8R(bInfo.bytes);
+      if (typeof globalThis.Blob === "function" && body instanceof globalThis.Blob) return await body.bytes();
+      if (body instanceof globalThis.URLSearchParams) return _enc.encode(body.toString());
+      if (body instanceof globalThis.ReadableStream) {
+        const reader = body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value === undefined || value === null) continue;
+            const b = typeof value === "string" ? _enc.encode(value)
+              : value instanceof _Uint8R ? value
+              : _isViewR(value) ? new _Uint8R(_taBufR(value), _taByteOffR(value), _taByteLenR(value))
+              : _enc.encode(String(value));
+            const bLen = _taByteLenR(b);
+            if (bLen === 0) continue;
+            total += bLen;
+            if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+            chunks.push(b);
+          }
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+        const merged = new _Uint8R(total);
+        let off = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          const c = chunks[i];
+          const cLen = _taByteLenR(c);
+          if (cLen > 0) _u8SetR(merged, c, off);
+          off += cLen;
+        }
+        return merged;
+      }
+      return _enc.encode(String(body));
+    };
+    const _serializeFormData = async (fd, boundary) => {
+      const parts = [];
+      const entries = fd._entries || [];
+      for (let i = 0; i < entries.length; i++) {
+        const name = entries[i][0];
+        const value = entries[i][1];
+        const safeName = String(name).replace(/\\0/g, "%00").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A").replace(/"/g, "%22");
+        const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(value) : null;
+        if (bInfo !== null) {
+          const fname = bInfo.isFile ? bInfo.name : "blob";
+          const safeFname = fname.replace(/\\0/g, "%00").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A").replace(/"/g, "%22");
+          const ctype = bInfo.type || "application/octet-stream";
+          parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"; filename=\\"" + safeFname + "\\"\\r\\nContent-Type: " + ctype + "\\r\\n\\r\\n"));
+          parts.push(_copyU8R(bInfo.bytes));
+          parts.push(_enc.encode("\\r\\n"));
+        } else if (typeof globalThis.Blob === "function" && value instanceof globalThis.Blob) {
+          const fname = value.name !== undefined ? String(value.name) : "blob";
+          const safeFname = fname.replace(/\\0/g, "%00").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A").replace(/"/g, "%22");
+          const ctype = value.type || "application/octet-stream";
+          parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"; filename=\\"" + safeFname + "\\"\\r\\nContent-Type: " + ctype + "\\r\\n\\r\\n"));
+          parts.push(await value.bytes());
+          parts.push(_enc.encode("\\r\\n"));
+        } else {
+          parts.push(_enc.encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + safeName + "\\"\\r\\n\\r\\n" + String(value) + "\\r\\n"));
+        }
+      }
+      parts.push(_enc.encode("--" + boundary + "--\\r\\n"));
+      let total = 0;
+      for (let i = 0; i < parts.length; i++) total += _taByteLenR(parts[i]);
+      if (total > _MAX_BODY_BYTES) throw new RangeError("Body exceeds maximum byte limit");
+      const out = new _Uint8R(total);
+      let off = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        const pLen = _taByteLenR(p);
+        if (pLen > 0) _u8SetR(out, p, off);
+        off += pLen;
+      }
+      return out;
+    };
+    const _parseMultipart = (bytes, boundary) => {
+      if (!boundary || boundary.length > 70 || boundary.endsWith(" ")) {
+        throw new TypeError("Invalid multipart boundary");
+      }
+      const fd = new globalThis.FormData();
+      const bLen = _taByteLenR(bytes);
+      let latin1 = "";
+      for (let i = 0; i < bLen; i++) latin1 += String.fromCharCode(bytes[i]);
+      const delim = "--" + boundary;
+      const dLen = delim.length;
+      const starts = [];
+      let pos = 0;
+      let sawClose = false;
+      while (pos < latin1.length) {
+        const idx = latin1.indexOf(delim, pos);
+        if (idx === -1) break;
+        const validBefore = idx === 0 || (idx >= 2 && latin1[idx - 2] === "\\r" && latin1[idx - 1] === "\\n");
+        const afterIdx = idx + dLen;
+        if (validBefore) {
+          if (latin1.startsWith("--", afterIdx) && (afterIdx + 2 === latin1.length || latin1.startsWith("\\r\\n", afterIdx + 2) || latin1.startsWith("\\n", afterIdx + 2))) {
+            starts.push({ idx, isClose: true });
+            sawClose = true;
+            break;
+          }
+          if (latin1.startsWith("\\r\\n", afterIdx)) {
+            starts.push({ idx, isClose: false });
+          }
+        }
+        pos = idx + 1;
+      }
+      if (!sawClose) {
+        throw new TypeError("Multipart body missing closing boundary");
+      }
+      let count = 0;
+      for (let i = 0; i + 1 < starts.length; i++) {
+        if (starts[i].isClose) break;
+        const partStart = starts[i].idx + dLen + 2;
+        let partEnd = starts[i + 1].idx;
+        if (partEnd >= 2 && latin1[partEnd - 2] === "\\r" && latin1[partEnd - 1] === "\\n") partEnd -= 2;
+        const part = latin1.slice(partStart, partEnd);
+        count += 1;
+        if (count > 1000) throw new RangeError("Multipart part count exceeds limit");
+        const sep = part.indexOf("\\r\\n\\r\\n");
+        if (sep === -1) continue;
+        const hdrBlock = part.slice(0, sep);
+        if (hdrBlock.length > 16 * 1024) throw new RangeError("Multipart part headers exceed limit");
+        const bodyRaw = part.slice(sep + 4);
+        const bodyBytes = new _Uint8R(bodyRaw.length);
+        for (let j = 0; j < bodyRaw.length; j++) bodyBytes[j] = bodyRaw.charCodeAt(j);
+        let name = "";
+        let filename = null;
+        let contentType = "text/plain";
+        const hdrLines = hdrBlock.split("\\r\\n");
+        for (let h = 0; h < hdrLines.length; h++) {
+          const line = hdrLines[h];
+          const lower = line.toLowerCase();
+          if (lower.startsWith("content-disposition:")) {
+            const nm = /name="([^"]*)"/.exec(line);
+            if (nm) {
+              const nb = new _Uint8R(nm[1].length);
+              for (let j = 0; j < nm[1].length; j++) nb[j] = nm[1].charCodeAt(j);
+              name = _dec.decode(nb).replace(/%00/g, "\\0");
+            }
+            const fn = /filename="([^"]*)"/.exec(line);
+            if (fn) {
+              const fb = new _Uint8R(fn[1].length);
+              for (let j = 0; j < fn[1].length; j++) fb[j] = fn[1].charCodeAt(j);
+              filename = _dec.decode(fb).replace(/%00/g, "\\0");
+            }
+          } else if (lower.startsWith("content-type:")) {
+            contentType = line.slice(13).trim();
+          }
+        }
+        if (filename !== null) {
+          if (typeof _createPrivateFile === "function") {
+            fd.append(name, _createPrivateFile(bodyBytes, filename, contentType, Date.now()));
+          } else {
+            fd.append(name, new globalThis.File([bodyBytes], filename, { type: contentType }));
+          }
+        } else {
+          fd.append(name, _dec.decode(bodyBytes));
+        }
+      }
+      return fd;
+    };
+    const _makeBodyMixin = (target, rawBody, headers) => {
+      if (rawBody !== null && rawBody !== undefined && _isViewR(rawBody) && _taByteLenR(rawBody) > _MAX_BODY_BYTES) {
+        throw new RangeError("Body exceeds maximum byte limit");
+      }
+      if (rawBody instanceof _ArrayBufR && _abByteLenR(rawBody) > _MAX_BODY_BYTES) {
+        throw new RangeError("Body exceeds maximum byte limit");
+      }
+      target._rawBody = rawBody === undefined ? null : rawBody;
+      target._bodyUsed = false;
+      target._bodyStream = null;
+      if (target._rawBody !== null) {
+        if (target._rawBody instanceof globalThis.ReadableStream) {
+          target._bodyStream = target._rawBody;
+        } else if (typeof globalThis.FormData === "function" && target._rawBody instanceof globalThis.FormData) {
+          const boundary = "----VaelFormBoundary" + Math.random().toString(16).slice(2);
+          _preflightFormData(target._rawBody, boundary);
+          if (!headers.has("content-type")) {
+            headers.set("content-type", "multipart/form-data; boundary=" + boundary);
+          }
+          target._formBoundary = boundary;
+          const fdRef = target._rawBody;
+          target._bodyStream = new globalThis.ReadableStream({
+            async start(ctrl) {
+              const b = await _serializeFormData(fdRef, boundary);
+              ctrl.enqueue(b);
+              ctrl.close();
+            },
+          });
+        } else {
+          if (target._rawBody instanceof globalThis.URLSearchParams && !headers.has("content-type")) {
+            headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
+          }
+          const srcRef = target._rawBody;
+          target._bodyStream = new globalThis.ReadableStream({
+            async start(ctrl) {
+              const b = await _bodyToBytes(srcRef);
+              if (_taByteLenR(b) > 0) ctrl.enqueue(b);
+              ctrl.close();
+            },
+          });
+        }
+      }
+      Object.defineProperty(target, "body", {
+        __proto__: null,
+        get() { return this._bodyStream; },
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(target, "bodyUsed", {
+        __proto__: null,
+        get() {
+          if (this._bodyStream === null) return false;
+          return this._bodyUsed || this._bodyStream._disturbed === true;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      target._consumeBytes = async function () {
+        if (this._bodyStream === null) return new Uint8Array(0);
+        if (this.bodyUsed) throw new TypeError("Body has already been used");
+        this._bodyUsed = true;
+        if (typeof globalThis.FormData === "function" && this._rawBody instanceof globalThis.FormData) {
+          return await _serializeFormData(this._rawBody, this._formBoundary);
+        }
+        return await _bodyToBytes(this._bodyStream);
+      };
+      target.bytes = async function () { return await this._consumeBytes(); };
+      target.arrayBuffer = async function () { return (await this._consumeBytes()).buffer; };
+      target.text = async function () { return _dec.decode(await this._consumeBytes()); };
+      target.json = async function () { return JSON.parse(await this.text()); };
+      target.blob = async function () {
+        const b = await this._consumeBytes();
+        const rawCt = this.headers.get("content-type") || "";
+        const normCt = _parseMimeType(rawCt);
+        if (typeof _createPrivateBlob === "function") {
+          return _createPrivateBlob(b, normCt);
+        }
+        return new globalThis.Blob([b], { type: normCt });
+      };
+      target.formData = async function () {
+        const bytes = await this._consumeBytes();
+        const ct = this.headers.get("content-type") || "";
+        if (ct.toLowerCase().includes("multipart/form-data")) {
+          const m = /boundary=(?:"([^"]+)"|([^;\\s]+))/i.exec(ct);
+          return _parseMultipart(bytes, m ? (m[1] || m[2]) : "");
+        }
+        const sp = new globalThis.URLSearchParams(_dec.decode(bytes));
+        const fd = new globalThis.FormData();
+        let count = 0;
+        const pairs = sp._pairs || [];
+        for (let i = 0; i < pairs.length; i++) {
+          count += 1;
+          if (count > 1000) throw new RangeError("URL-encoded form field count exceeds limit");
+          fd.append(pairs[i][0], pairs[i][1]);
+        }
+        return fd;
+      };
+    };
+
     class Request {
-      constructor(input, init = {}) {
-        this.url = typeof input === "string" ? input : String(input.url || input);
-        this.method = String(init.method || (typeof input === "object" && input.method) || "GET").toUpperCase();
-        this.headers = new globalThis.Headers(init.headers || (typeof input === "object" ? input.headers : undefined));
-        this.body = init.body !== undefined ? String(init.body) : "";
+      constructor(input, init) {
+        const hasInit = init !== undefined && init !== null;
+        const opts = hasInit ? init : { __proto__: null };
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const isReqInput = input instanceof Request;
+        this.url = typeof input === "string" ? input : (isReqInput ? input.url : String(input));
+        const rawMethod = (hasOwn.call(opts, "method") && opts.method !== undefined)
+          ? opts.method
+          : (isReqInput ? input.method : "GET");
+        this.method = String(rawMethod).toUpperCase();
+        const rawHeaders = (hasOwn.call(opts, "headers") && opts.headers !== undefined)
+          ? opts.headers
+          : (isReqInput ? input.headers : undefined);
+        this.headers = new globalThis.Headers(rawHeaders);
+        let rawBody = hasOwn.call(opts, "body") ? opts.body : (isReqInput ? input._rawBody : null);
+        if ((this.method === "GET" || this.method === "HEAD") && rawBody !== null && rawBody !== undefined) {
+          throw new TypeError("Request with GET/HEAD method cannot have body");
+        }
+        if (isReqInput && !hasOwn.call(opts, "body") && input._bodyStream !== null) {
+          if (input.bodyUsed || input._bodyStream.locked) {
+            throw new TypeError("Request body has already been used or is locked");
+          }
+          const srcStream = input._bodyStream;
+          const reader = srcStream.getReader();
+          input._bodyUsed = true;
+          rawBody = new globalThis.ReadableStream({
+            async pull(ctrl) {
+              const step = await reader.read();
+              if (step.done) ctrl.close();
+              else ctrl.enqueue(step.value);
+            },
+            cancel(reason) {
+              return reader.cancel(reason);
+            },
+          });
+        }
+        this.signal = hasOwn.call(opts, "signal") ? opts.signal : (isReqInput ? input.signal : null);
+        _makeBodyMixin(this, rawBody, this.headers);
+      }
+      clone() {
+        if (this.bodyUsed || (this._bodyStream && this._bodyStream.locked)) {
+          throw new TypeError("Request body has already been used or is locked");
+        }
+        return new Request(this.url, { method: this.method, headers: this.headers, body: this._rawBody });
       }
     }
     globalThis.Request = Request;
-  }
 
-  if (typeof globalThis.Response !== "function") {
+    const _NULL_BODY_STATUSES = { __proto__: null, 101: 1, 204: 1, 205: 1, 304: 1 };
+    const _REDIRECT_STATUSES = { __proto__: null, 301: 1, 302: 1, 303: 1, 307: 1, 308: 1 };
     class Response {
-      constructor(body = "", init = {}) {
-        this._body = body === null || body === undefined ? "" : String(body);
-        this.status = init.status !== undefined ? Number(init.status) : 200;
-        this.ok = this.status >= 200 && this.status < 300;
-        this.headers = new globalThis.Headers(init.headers);
+      constructor(body, init) {
+        const hasInit = init !== undefined && init !== null;
+        const opts = hasInit ? init : { __proto__: null };
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const status = hasOwn.call(opts, "status") && opts.status !== undefined ? Number(opts.status) : 200;
+        if (!Number.isInteger(status) || status < 200 || status > 599) {
+          throw new RangeError("Invalid status code: " + status);
+        }
+        const hasBody = body !== undefined && body !== null;
+        if (_NULL_BODY_STATUSES[status] && hasBody) {
+          throw new TypeError("Response with null body status cannot have body");
+        }
+        this.status = status;
+        this.statusText = hasOwn.call(opts, "statusText") && opts.statusText !== undefined ? String(opts.statusText) : "";
+        this.ok = status >= 200 && status < 300;
+        this.type = "default";
+        this.url = "";
+        this.redirected = false;
+        this.headers = new globalThis.Headers(hasOwn.call(opts, "headers") ? opts.headers : undefined);
+        _makeBodyMixin(this, hasBody ? body : null, this.headers);
       }
-      async text() { return this._body; }
-      async json() { return JSON.parse(this._body); }
-      async arrayBuffer() { return new globalThis.TextEncoder().encode(this._body).buffer; }
-      static json(data, init = {}) {
-        const headers = new globalThis.Headers(init.headers);
+      clone() {
+        if (this.bodyUsed || (this._bodyStream && this._bodyStream.locked)) {
+          throw new TypeError("Response body has already been used or is locked");
+        }
+        const c = new Response(this._rawBody, { status: this.status, statusText: this.statusText, headers: this.headers });
+        c.type = this.type;
+        c.url = this.url;
+        c.redirected = this.redirected;
+        if (this._immutableHeaders && typeof _markHeadersImmutable === "function") {
+          _markHeadersImmutable(c.headers);
+          c._immutableHeaders = true;
+        }
+        return c;
+      }
+      static json(data, init) {
+        const hasInit = init !== undefined && init !== null;
+        const opts = hasInit ? init : { __proto__: null };
+        const hasOwn = Object.prototype.hasOwnProperty;
+        const headers = new globalThis.Headers(hasOwn.call(opts, "headers") ? opts.headers : undefined);
         if (!headers.has("content-type")) headers.set("content-type", "application/json");
-        return new Response(JSON.stringify(data), { ...init, headers });
+        const status = hasOwn.call(opts, "status") ? opts.status : 200;
+        const statusText = hasOwn.call(opts, "statusText") ? opts.statusText : "";
+        return new Response(JSON.stringify(data), { __proto__: null, status, statusText, headers });
+      }
+      static error() {
+        const r = Object.create(Response.prototype);
+        r.type = "error";
+        r.status = 0;
+        r.statusText = "";
+        r.ok = false;
+        r.url = "";
+        r.redirected = false;
+        r.headers = new globalThis.Headers();
+        if (typeof _markHeadersImmutable === "function") {
+          _markHeadersImmutable(r.headers);
+          r._immutableHeaders = true;
+        }
+        _makeBodyMixin(r, null, r.headers);
+        return r;
+      }
+      static redirect(url, status = 302) {
+        const s = Number(status);
+        if (!_REDIRECT_STATUSES[s]) throw new RangeError("Invalid redirect status code");
+        const parsed = new globalThis.URL(String(url));
+        const headers = new globalThis.Headers({ location: parsed.href });
+        const r = new Response(null, { __proto__: null, status: s, headers });
+        if (typeof _markHeadersImmutable === "function") {
+          _markHeadersImmutable(r.headers);
+          r._immutableHeaders = true;
+        }
+        return r;
       }
     }
     globalThis.Response = Response;
-  }
 
-  if (typeof globalThis.fetch !== "function") {
-    globalThis.fetch = async (input, init = {}) => {
-      const req = input instanceof globalThis.Request ? input : new globalThis.Request(input, init);
-      const raw = globalThis.__vael_op(22, req.url, req.method, req.body);
-      const parsed = JSON.parse(raw);
-      return new globalThis.Response(parsed.body, { status: parsed.status });
+    globalThis.fetch = async (input, init) => {
+      const hasInit = init !== undefined && init !== null;
+      const opts = hasInit ? init : { __proto__: null };
+      const hasOwn = Object.prototype.hasOwnProperty;
+      const signal = hasOwn.call(opts, "signal") ? opts.signal : (input instanceof Request ? input.signal : null);
+      if (signal && signal.aborted === true) {
+        throw signal.reason;
+      }
+      const req = input instanceof Request ? input : new Request(input, init);
+      let parsed;
+      try {
+        parsed = new globalThis.URL(req.url);
+      } catch {
+        throw new TypeError("Invalid fetch URL");
+      }
+      if (parsed.protocol === "data:") {
+        const rest = req.url.slice(5);
+        const comma = rest.indexOf(",");
+        if (comma === -1) throw new TypeError("Invalid data: URL");
+        const meta = rest.slice(0, comma);
+        const payload = rest.slice(comma + 1);
+        const isBase64 = meta.endsWith(";base64");
+        const mime = (isBase64 ? meta.slice(0, -7) : meta) || "text/plain;charset=US-ASCII";
+        let bytes;
+        if (isBase64) {
+          const bin = globalThis.atob(payload);
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        } else {
+          bytes = _enc.encode(decodeURIComponent(payload));
+        }
+        const headers = new globalThis.Headers({ "content-type": mime });
+        const resp = new Response(bytes, { __proto__: null, status: 200, headers });
+        resp.url = req.url;
+        if (typeof _markHeadersImmutable === "function") {
+          _markHeadersImmutable(resp.headers);
+          resp._immutableHeaders = true;
+        }
+        return resp;
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new TypeError("Unsupported fetch URL scheme: " + parsed.protocol);
+      }
+      if (parsed.username !== "" || parsed.password !== "") {
+        throw new TypeError("Fetch URL must not contain embedded credentials");
+      }
+      let bodyText = "";
+      if (req._bodyStream !== null) {
+        if (signal && signal.aborted === true) throw signal.reason;
+        const readPromise = req.text();
+        if (signal) {
+          bodyText = await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              if (req._bodyStream) req._bodyStream.cancel(signal.reason).catch(() => {});
+              reject(signal.reason);
+            };
+            if (signal.aborted) { onAbort(); return; }
+            signal.addEventListener("abort", onAbort, { once: true });
+            readPromise.then(
+              (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+              (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+            );
+          });
+        } else {
+          bodyText = await readPromise;
+        }
+      }
+      if (signal && signal.aborted === true) throw signal.reason;
+      const raw = globalThis.__vael_op(22, req.url, req.method, bodyText);
+      const res = JSON.parse(raw);
+      const resp = new Response(res.body, { __proto__: null, status: res.status || 200, headers: res.headers });
+      resp.url = req.url;
+      if (typeof globalThis.__vael_setImmutableHeaders === "function") {
+        globalThis.__vael_setImmutableHeaders(resp.headers);
+        resp._immutableHeaders = true;
+      }
+      return resp;
     };
   }
 
@@ -2685,6 +4712,24 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             const copy = new intrinsicCtor(dst);
             mapSet(seen, value, copy);
             return copy;
+        }
+        if (typeof _getBlobPrivate === "function") {
+            const blobInfo = _getBlobPrivate(value);
+            if (blobInfo !== null) {
+                chargeNode(budget);
+                const srcBytes = blobInfo.bytes;
+                const byteLen = taByteLength(srcBytes);
+                chargeBytes(budget, byteLen);
+                const copyBytes = new makeUint8Array(byteLen);
+                if (byteLen > 0) {
+                    uint8Set(copyBytes, srcBytes);
+                }
+                const cloned = blobInfo.isFile
+                    ? _createPrivateFile(copyBytes, blobInfo.name, blobInfo.type, blobInfo.lastModified)
+                    : _createPrivateBlob(copyBytes, blobInfo.type);
+                mapSet(seen, value, cloned);
+                return cloned;
+            }
         }
         if (value instanceof Map) {
             chargeNode(budget);
@@ -5532,67 +7577,199 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   if (typeof globalThis.Blob !== "function") {
     const _enc = new globalThis.TextEncoder();
     const _dec = new globalThis.TextDecoder();
+    const _Uint8B = Uint8Array;
+    const _ArrayBufB = ArrayBuffer;
+    const _isViewB = ArrayBuffer.isView;
+    const _isArrayB = Array.isArray;
+    const _symIterB = Symbol.iterator;
+    const _hasOwnB = Object.prototype.hasOwnProperty;
+    const _defPropB = Object.defineProperty;
+    const _createObjB = Object.create;
+    const _u8SetB = Function.prototype.call.bind(Uint8Array.prototype.set);
+    const _taProtoB = Object.getPrototypeOf(Uint8Array.prototype);
+    const _taByteLenB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoB, "byteLength").get);
+    const _taByteOffB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoB, "byteOffset").get);
+    const _taBufB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoB, "buffer").get);
+    const _blobSlots = new WeakMap();
+    const _fileSlots = new WeakMap();
+    const _wmGetB = Function.prototype.call.bind(WeakMap.prototype.get);
+    const _wmSetB = Function.prototype.call.bind(WeakMap.prototype.set);
+    const _arrPushB = (arr, v) => {
+      _defPropB(arr, arr.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+    };
+    const _copyU8B = (src) => {
+      const len = _taByteLenB(src);
+      const out = new _Uint8B(len);
+      if (len > 0) _u8SetB(out, src);
+      return out;
+    };
+    const _normBlobType = (raw) => {
+      const s = raw !== undefined ? String(raw) : "";
+      return /^[\\x20-\\x7e]*$/.test(s) ? s.toLowerCase() : "";
+    };
     const toUint8 = (part) => {
-      if (part instanceof Uint8Array) return part;
-      if (part instanceof ArrayBuffer) return new Uint8Array(part);
-      if (ArrayBuffer.isView(part)) return new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
-      if (part instanceof Blob) return part._bytes;
+      const bSlot = (part && typeof part === "object") ? _wmGetB(_blobSlots, part) : undefined;
+      if (bSlot !== undefined) return bSlot.bytes;
+      if (part instanceof _Uint8B) return part;
+      if (part instanceof _ArrayBufB) return new _Uint8B(part);
+      if (_isViewB(part)) return new _Uint8B(_taBufB(part), _taByteOffB(part), _taByteLenB(part));
       return _enc.encode(String(part));
+    };
+    const _collectParts = (blobParts) => {
+      const chunks = [];
+      let total = 0;
+      if (blobParts !== null && blobParts !== undefined) {
+        if (_isArrayB(blobParts) && !_hasOwnB.call(blobParts, _symIterB)) {
+          for (let i = 0; i < blobParts.length; i++) {
+            const bytes = toUint8(blobParts[i]);
+            _arrPushB(chunks, bytes);
+            total += _taByteLenB(bytes);
+          }
+        } else {
+          for (const part of blobParts) {
+            const bytes = toUint8(part);
+            _arrPushB(chunks, bytes);
+            total += _taByteLenB(bytes);
+          }
+        }
+      }
+      const merged = new _Uint8B(total);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        const clen = _taByteLenB(c);
+        if (clen > 0) _u8SetB(merged, c, off);
+        off += clen;
+      }
+      return merged;
     };
     class Blob {
       constructor(blobParts = [], options = {}) {
-        const chunks = [];
-        let total = 0;
-        if (blobParts !== null && blobParts !== undefined) {
-          for (const part of blobParts) {
-            const bytes = toUint8(part);
-            chunks.push(bytes);
-            total += bytes.byteLength;
-          }
-        }
-        const merged = new Uint8Array(total);
-        let off = 0;
-        for (const c of chunks) {
-          merged.set(c, off);
-          off += c.byteLength;
-        }
-        this._bytes = merged;
-        const rawType = options && options.type !== undefined ? String(options.type) : "";
-        this._type = /^[\\x20-\\x7e]*$/.test(rawType) ? rawType.toLowerCase() : "";
+        const merged = _collectParts(blobParts);
+        const type = _normBlobType(options && options.type);
+        _wmSetB(_blobSlots, this, { __proto__: null, bytes: merged, type });
       }
-      get size() { return this._bytes.byteLength; }
-      get type() { return this._type; }
-      slice(start = 0, end = this._bytes.byteLength, contentType = "") {
-        const len = this._bytes.byteLength;
-        let relStart = start < 0 ? Math.max(len + start, 0) : Math.min(start, len);
-        let relEnd = end < 0 ? Math.max(len + end, 0) : Math.min(end, len);
+      get size() {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return _taByteLenB(st.bytes);
+      }
+      get type() {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return st.type;
+      }
+      slice(start = 0, end, contentType = "") {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        const bytes = st.bytes;
+        const len = _taByteLenB(bytes);
+        const e = end === undefined ? len : end;
+        const relStart = start < 0 ? Math.max(len + start, 0) : Math.min(start, len);
+        const relEnd = e < 0 ? Math.max(len + e, 0) : Math.min(e, len);
         const span = Math.max(relEnd - relStart, 0);
-        const sliced = this._bytes.slice(relStart, relStart + span);
-        return new Blob([sliced], { type: contentType });
+        const sliced = new _Uint8B(span);
+        if (span > 0) {
+          _u8SetB(sliced, new _Uint8B(_taBufB(bytes), _taByteOffB(bytes) + relStart, span));
+        }
+        return _createPrivateBlob(sliced, _normBlobType(contentType));
       }
-      async arrayBuffer() { return this._bytes.slice().buffer; }
-      async bytes() { return this._bytes.slice(); }
-      async text() { return _dec.decode(this._bytes); }
+      async arrayBuffer() {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return _copyU8B(st.bytes).buffer;
+      }
+      async bytes() {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return _copyU8B(st.bytes);
+      }
+      async text() {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        return _dec.decode(st.bytes);
+      }
+      stream() {
+        const st = _wmGetB(_blobSlots, this);
+        if (!st) throw new TypeError("Illegal invocation");
+        const bytes = _copyU8B(st.bytes);
+        return new globalThis.ReadableStream({
+          start(controller) {
+            if (_taByteLenB(bytes) > 0) controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+      }
     }
-    Object.defineProperty(globalThis, "Blob", { value: Blob, writable: true, enumerable: false, configurable: true });
-  }
+    _createPrivateBlob = (bytes, type) => {
+      const obj = _createObjB(Blob.prototype);
+      _wmSetB(_blobSlots, obj, { __proto__: null, bytes, type: _normBlobType(type) });
+      return obj;
+    };
+    _defPropB(globalThis, "Blob", { __proto__: null, value: Blob, writable: true, enumerable: false, configurable: true });
 
-  if (typeof globalThis.File !== "function") {
-    class File extends globalThis.Blob {
-      constructor(fileBits, fileName, options = {}) {
-        if (arguments.length < 2) throw new TypeError("File constructor requires at least 2 arguments");
-        super(fileBits, options);
-        this.name = String(fileName);
-        this.lastModified = options && options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+    if (typeof globalThis.File !== "function") {
+      class File extends Blob {
+        constructor(fileBits, fileName, options = {}) {
+          if (arguments.length < 2) throw new TypeError("File constructor requires at least 2 arguments");
+          super(fileBits, options);
+          const name = String(fileName);
+          const lastModified = options && options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+          _wmSetB(_fileSlots, this, { __proto__: null, name, lastModified });
+        }
+        get name() {
+          const st = _wmGetB(_fileSlots, this);
+          if (!st) throw new TypeError("Illegal invocation");
+          return st.name;
+        }
+        get lastModified() {
+          const st = _wmGetB(_fileSlots, this);
+          if (!st) throw new TypeError("Illegal invocation");
+          return st.lastModified;
+        }
       }
+      _createPrivateFile = (bytes, name, type, lastModified) => {
+        const obj = _createObjB(File.prototype);
+        _wmSetB(_blobSlots, obj, { __proto__: null, bytes, type: _normBlobType(type) });
+        _wmSetB(_fileSlots, obj, { __proto__: null, name: String(name), lastModified: lastModified !== undefined ? Number(lastModified) : Date.now() });
+        return obj;
+      };
+      _defPropB(globalThis, "File", { __proto__: null, value: File, writable: true, enumerable: false, configurable: true });
     }
-    Object.defineProperty(globalThis, "File", { value: File, writable: true, enumerable: false, configurable: true });
+
+    _getBlobPrivate = (v) => {
+      if (v === null || v === undefined || typeof v !== "object") return null;
+      const bSt = _wmGetB(_blobSlots, v);
+      if (bSt === undefined) return null;
+      const fSt = _wmGetB(_fileSlots, v);
+      if (fSt !== undefined) {
+        return { __proto__: null, bytes: bSt.bytes, type: bSt.type, isFile: true, name: fSt.name, lastModified: fSt.lastModified };
+      }
+      return { __proto__: null, bytes: bSt.bytes, type: bSt.type, isFile: false, name: "", lastModified: 0 };
+    };
   }
 
   if (typeof globalThis.FormData !== "function") {
+    const _defPropFD = Object.defineProperty;
+    const _arrPushFD = (arr, v) => {
+      _defPropFD(arr, arr.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+    };
+    const _makePairFD = (k, v) => {
+      const p = [];
+      _defPropFD(p, 0, { __proto__: null, value: k, writable: true, enumerable: true, configurable: true });
+      _defPropFD(p, 1, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+      return p;
+    };
     class FormData {
       constructor() { this._entries = []; }
       _normalize(value, filename) {
+        const info = typeof _getBlobPrivate === "function" ? _getBlobPrivate(value) : null;
+        if (info !== null) {
+          if (info.isFile && filename === undefined) return value;
+          const copy = new Uint8Array(info.bytes.byteLength);
+          if (info.bytes.byteLength > 0) copy.set(info.bytes);
+          return _createPrivateFile(copy, filename !== undefined ? String(filename) : "blob", info.type, Date.now());
+        }
         if (value instanceof globalThis.Blob) {
           if (value instanceof globalThis.File && filename === undefined) return value;
           return new globalThis.File([value], filename !== undefined ? String(filename) : "blob", { type: value.type });
@@ -5601,7 +7778,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       append(name, value, filename) {
         if (arguments.length < 2) throw new TypeError("FormData.append requires at least 2 arguments");
-        this._entries.push([String(name), this._normalize(value, filename)]);
+        _arrPushFD(this._entries, _makePairFD(String(name), this._normalize(value, filename)));
       }
       set(name, value, filename) {
         if (arguments.length < 2) throw new TypeError("FormData.set requires at least 2 arguments");
@@ -5609,20 +7786,47 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const v = this._normalize(value, filename);
         let replaced = false;
         const next = [];
-        for (const pair of this._entries) {
+        for (let i = 0; i < this._entries.length; i++) {
+          const pair = this._entries[i];
           if (pair[0] === k) {
-            if (!replaced) { next.push([k, v]); replaced = true; }
+            if (!replaced) { _arrPushFD(next, _makePairFD(k, v)); replaced = true; }
           } else {
-            next.push(pair);
+            _arrPushFD(next, pair);
           }
         }
-        if (!replaced) next.push([k, v]);
+        if (!replaced) _arrPushFD(next, _makePairFD(k, v));
         this._entries = next;
       }
-      delete(name) { const k = String(name); this._entries = this._entries.filter(([x]) => x !== k); }
-      get(name) { const k = String(name); const p = this._entries.find(([x]) => x === k); return p ? p[1] : null; }
-      getAll(name) { const k = String(name); return this._entries.filter(([x]) => x === k).map(([, v]) => v); }
-      has(name) { const k = String(name); return this._entries.some(([x]) => x === k); }
+      delete(name) {
+        const k = String(name);
+        const next = [];
+        for (let i = 0; i < this._entries.length; i++) {
+          if (this._entries[i][0] !== k) _arrPushFD(next, this._entries[i]);
+        }
+        this._entries = next;
+      }
+      get(name) {
+        const k = String(name);
+        for (let i = 0; i < this._entries.length; i++) {
+          if (this._entries[i][0] === k) return this._entries[i][1];
+        }
+        return null;
+      }
+      getAll(name) {
+        const k = String(name);
+        const out = [];
+        for (let i = 0; i < this._entries.length; i++) {
+          if (this._entries[i][0] === k) _arrPushFD(out, this._entries[i][1]);
+        }
+        return out;
+      }
+      has(name) {
+        const k = String(name);
+        for (let i = 0; i < this._entries.length; i++) {
+          if (this._entries[i][0] === k) return true;
+        }
+        return false;
+      }
       entries() { return this._entries[Symbol.iterator](); }
       keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
       values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
@@ -5634,21 +7838,64 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
 
   // === Web Crypto (crypto.getRandomValues, crypto.randomUUID, crypto.subtle) ===
   if (typeof globalThis.crypto !== "object" || globalThis.crypto === null) {
+    const _ObjFreeze = Object.freeze;
+    const _ObjKeys = Object.keys;
+    const _ObjDefProp = Object.defineProperty;
+    const _ObjDefProps = Object.defineProperties;
+    const _ArrayIsArray = Array.isArray;
+    const _Uint8 = Uint8Array;
+    const _Uint32 = Uint32Array;
+    const _ArrayBuf = ArrayBuffer;
+    const _DataView = DataView;
+    const _isView = ArrayBuffer.isView;
+    const _Boolean = Boolean;
+    const _String = String;
+    const _Number = Number;
+    const _symIter = Symbol.iterator;
+    const _hasOwn = Object.prototype.hasOwnProperty;
+    const _call = Function.prototype.call;
+    const _taProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const _taByteLen = _call.bind(Object.getOwnPropertyDescriptor(_taProto, "byteLength").get);
+    const _taByteOff = _call.bind(Object.getOwnPropertyDescriptor(_taProto, "byteOffset").get);
+    const _taBuf = _call.bind(Object.getOwnPropertyDescriptor(_taProto, "buffer").get);
+    const _abByteLen = _call.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
+    const _u8Set = _call.bind(Uint8Array.prototype.set);
+    const _wmGet = _call.bind(WeakMap.prototype.get);
+    const _wmSet = _call.bind(WeakMap.prototype.set);
+    const _arrPushC = (arr, v) => {
+      _ObjDefProp(arr, arr.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
+    };
+    const _copyU8 = (src) => {
+      const len = _taByteLen(src);
+      const out = new _Uint8(len);
+      if (len > 0) _u8Set(out, src);
+      return out;
+    };
     const _domErr = (name, msg) => new globalThis.DOMException(msg, name);
     const _toBytes = (data) => {
-      if (data instanceof Uint8Array) return data;
-      if (data instanceof ArrayBuffer) return new Uint8Array(data);
-      if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (data instanceof _Uint8) return _copyU8(data);
+      if (data instanceof _ArrayBuf) {
+        const len = _abByteLen(data);
+        const out = new _Uint8(len);
+        if (len > 0) _u8Set(out, new _Uint8(data, 0, len));
+        return out;
+      }
+      if (_isView(data)) {
+        const len = _taByteLen(data);
+        const out = new _Uint8(len);
+        if (len > 0) _u8Set(out, new _Uint8(_taBuf(data), _taByteOff(data), len));
+        return out;
+      }
       throw new TypeError("Expected BufferSource");
     };
     const _hostRandomBytes = (n) => {
       if (typeof globalThis.__vael_op === "function") {
         const res = globalThis.__vael_op(14, n);
-        if (res instanceof Uint8Array && res.byteLength === n) return res;
-        if (ArrayBuffer.isView(res)) return new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
-        if (Array.isArray(res)) return new Uint8Array(res);
+        if (res instanceof _Uint8 && _taByteLen(res) === n) return _copyU8(res);
+        if (_isView(res)) return _copyU8(new _Uint8(_taBuf(res), _taByteOff(res), _taByteLen(res)));
+        if (_ArrayIsArray(res)) return new _Uint8(res);
       }
-      const out = new Uint8Array(n);
+      const out = new _Uint8(n);
       for (let i = 0; i < n; i++) out[i] = (Math.random() * 256) | 0;
       return out;
     };
@@ -5656,18 +7903,18 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     // Pure-JS SHA-1, SHA-256, SHA-384, SHA-512 (NIST FIPS 180-4)
     const _rotr32 = (x, n) => (x >>> n) | (x << (32 - n));
     const _sha1 = (msg) => {
-      const len = msg.length;
+      const len = _taByteLen(msg);
       const bitLenHi = Math.floor((len * 8) / 0x100000000);
       const bitLenLo = (len * 8) >>> 0;
       const padLen = ((len + 9 + 63) & ~63);
-      const buf = new Uint8Array(padLen);
-      buf.set(msg);
+      const buf = new _Uint8(padLen);
+      if (len > 0) _u8Set(buf, msg);
       buf[len] = 0x80;
-      const dv = new DataView(buf.buffer);
+      const dv = new _DataView(_taBuf(buf));
       dv.setUint32(padLen - 8, bitLenHi, false);
       dv.setUint32(padLen - 4, bitLenLo, false);
       let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
-      const w = new Uint32Array(80);
+      const w = new _Uint32(80);
       for (let off = 0; off < padLen; off += 64) {
         for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
         for (let i = 16; i < 80; i++) {
@@ -5686,14 +7933,14 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         }
         h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
       }
-      const out = new Uint8Array(20);
-      const odv = new DataView(out.buffer);
+      const out = new _Uint8(20);
+      const odv = new _DataView(_taBuf(out));
       odv.setUint32(0, h0, false); odv.setUint32(4, h1, false); odv.setUint32(8, h2, false);
       odv.setUint32(12, h3, false); odv.setUint32(16, h4, false);
       return out;
     };
 
-    const SHA256_K = new Uint32Array([
+    const SHA256_K = new _Uint32([
       0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
       0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
       0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
@@ -5704,19 +7951,19 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
     ]);
     const _sha256 = (msg) => {
-      const len = msg.length;
+      const len = _taByteLen(msg);
       const bitLenHi = Math.floor((len * 8) / 0x100000000);
       const bitLenLo = (len * 8) >>> 0;
       const padLen = ((len + 9 + 63) & ~63);
-      const buf = new Uint8Array(padLen);
-      buf.set(msg);
+      const buf = new _Uint8(padLen);
+      if (len > 0) _u8Set(buf, msg);
       buf[len] = 0x80;
-      const dv = new DataView(buf.buffer);
+      const dv = new _DataView(_taBuf(buf));
       dv.setUint32(padLen - 8, bitLenHi, false);
       dv.setUint32(padLen - 4, bitLenLo, false);
       let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
       let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-      const w = new Uint32Array(64);
+      const w = new _Uint32(64);
       for (let off = 0; off < padLen; off += 64) {
         for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
         for (let i = 16; i < 64; i++) {
@@ -5738,10 +7985,10 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
         h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
       }
-      const out = new Uint8Array(32);
-      const odv = new DataView(out.buffer);
-      const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
-      for (let i = 0; i < 8; i++) odv.setUint32(i * 4, hs[i], false);
+      const out = new _Uint8(32);
+      const odv = new _DataView(_taBuf(out));
+      odv.setUint32(0, h0, false); odv.setUint32(4, h1, false); odv.setUint32(8, h2, false); odv.setUint32(12, h3, false);
+      odv.setUint32(16, h4, false); odv.setUint32(20, h5, false); odv.setUint32(24, h6, false); odv.setUint32(28, h7, false);
       return out;
     };
 
@@ -5770,16 +8017,16 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       0x4cc5d4becb3e42b6n,0x597f299cfc657e2an,0x5fcb6fab3ad6faecn,0x6c44198c4a475817n,
     ];
     const _sha512Core = (msg, iv, outLen) => {
-      const len = msg.length;
+      const len = _taByteLen(msg);
       const padLen = ((len + 17 + 127) & ~127);
-      const buf = new Uint8Array(padLen);
-      buf.set(msg);
+      const buf = new _Uint8(padLen);
+      if (len > 0) _u8Set(buf, msg);
       buf[len] = 0x80;
-      const dv = new DataView(buf.buffer);
+      const dv = new _DataView(_taBuf(buf));
       const bitLen = BigInt(len) * 8n;
       dv.setBigUint64(padLen - 16, bitLen >> 64n, false);
       dv.setBigUint64(padLen - 8, bitLen & M64, false);
-      let [h0, h1, h2, h3, h4, h5, h6, h7] = iv;
+      let h0 = iv[0], h1 = iv[1], h2 = iv[2], h3 = iv[3], h4 = iv[4], h5 = iv[5], h6 = iv[6], h7 = iv[7];
       const w = new Array(80);
       for (let off = 0; off < padLen; off += 128) {
         for (let i = 0; i < 16; i++) w[i] = dv.getBigUint64(off + i * 8, false);
@@ -5802,8 +8049,8 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         h0 = (h0 + a) & M64; h1 = (h1 + b) & M64; h2 = (h2 + c) & M64; h3 = (h3 + d) & M64;
         h4 = (h4 + e) & M64; h5 = (h5 + f) & M64; h6 = (h6 + g) & M64; h7 = (h7 + h) & M64;
       }
-      const out = new Uint8Array(outLen);
-      const odv = new DataView(out.buffer);
+      const out = new _Uint8(outLen);
+      const odv = new _DataView(_taBuf(out));
       const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
       for (let i = 0; i < outLen / 8; i++) odv.setBigUint64(i * 8, hs[i], false);
       return out;
@@ -5817,12 +8064,333 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       0x510e527fade682d1n,0x9b05688c2b3e6c1fn,0x1f83d9abfb41bd6bn,0x5be0cd19137e2179n,
     ], 64);
 
+    // Pure-JS AES-128/192/256 (FIPS 197) + GCM / CBC / CTR
+    const _AES_SBOX = new _Uint8(256);
+    const _AES_INV_SBOX = new _Uint8(256);
+    {
+      const _xtime = (x) => ((x << 1) ^ ((x & 0x80) ? 0x1b : 0)) & 0xff;
+      const _gmul = (a, b) => {
+        let p = 0;
+        for (let i = 0; i < 8; i++) {
+          if (b & 1) p ^= a;
+          a = _xtime(a);
+          b >>= 1;
+        }
+        return p;
+      };
+      const _ginv = (a) => {
+        if (a === 0) return 0;
+        let r = 1;
+        let base = a;
+        let exp = 254;
+        while (exp > 0) {
+          if (exp & 1) r = _gmul(r, base);
+          base = _gmul(base, base);
+          exp >>= 1;
+        }
+        return r;
+      };
+      const _rotl8 = (x, s) => ((x << s) | (x >>> (8 - s))) & 0xff;
+      for (let i = 0; i < 256; i++) {
+        const inv = _ginv(i);
+        const s = inv ^ _rotl8(inv, 1) ^ _rotl8(inv, 2) ^ _rotl8(inv, 3) ^ _rotl8(inv, 4) ^ 0x63;
+        _AES_SBOX[i] = s;
+        _AES_INV_SBOX[s] = i;
+      }
+    }
+    const _AES_RCON = new _Uint8([0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]);
+    const _aesExpandKey = (key) => {
+      const klen = _taByteLen(key);
+      const nk = klen >>> 2;
+      const nr = nk + 6;
+      const totalWords = 4 * (nr + 1);
+      const rk = new _Uint8(totalWords * 4);
+      for (let i = 0; i < klen; i++) rk[i] = key[i];
+      for (let w = nk; w < totalWords; w++) {
+        const off = w * 4;
+        const prev = (w - 1) * 4;
+        let t0 = rk[prev], t1 = rk[prev + 1], t2 = rk[prev + 2], t3 = rk[prev + 3];
+        if (w % nk === 0) {
+          const tmp = t0;
+          t0 = _AES_SBOX[t1] ^ _AES_RCON[(w / nk) | 0];
+          t1 = _AES_SBOX[t2];
+          t2 = _AES_SBOX[t3];
+          t3 = _AES_SBOX[tmp];
+        } else if (nk > 6 && w % nk === 4) {
+          t0 = _AES_SBOX[t0]; t1 = _AES_SBOX[t1]; t2 = _AES_SBOX[t2]; t3 = _AES_SBOX[t3];
+        }
+        const back = (w - nk) * 4;
+        rk[off] = rk[back] ^ t0;
+        rk[off + 1] = rk[back + 1] ^ t1;
+        rk[off + 2] = rk[back + 2] ^ t2;
+        rk[off + 3] = rk[back + 3] ^ t3;
+      }
+      return { __proto__: null, rk, nr };
+    };
+    const _xtime = (x) => ((x << 1) ^ ((x & 0x80) ? 0x1b : 0)) & 0xff;
+    const _aesEncBlock = (exp, inp, inOff, out, outOff) => {
+      const rk = exp.rk;
+      const nr = exp.nr;
+      const s = new _Uint8(16);
+      for (let i = 0; i < 16; i++) s[i] = inp[inOff + i] ^ rk[i];
+      for (let r = 1; r <= nr; r++) {
+        // SubBytes + ShiftRows
+        const b0 = _AES_SBOX[s[0]], b1 = _AES_SBOX[s[5]], b2 = _AES_SBOX[s[10]], b3 = _AES_SBOX[s[15]];
+        const b4 = _AES_SBOX[s[4]], b5 = _AES_SBOX[s[9]], b6 = _AES_SBOX[s[14]], b7 = _AES_SBOX[s[3]];
+        const b8 = _AES_SBOX[s[8]], b9 = _AES_SBOX[s[13]], b10 = _AES_SBOX[s[2]], b11 = _AES_SBOX[s[7]];
+        const b12 = _AES_SBOX[s[12]], b13 = _AES_SBOX[s[1]], b14 = _AES_SBOX[s[6]], b15 = _AES_SBOX[s[11]];
+        const ro = r * 16;
+        if (r < nr) {
+          const cols = [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15];
+          for (let c = 0; c < 16; c += 4) {
+            const a0 = cols[c], a1 = cols[c + 1], a2 = cols[c + 2], a3 = cols[c + 3];
+            const t = a0 ^ a1 ^ a2 ^ a3;
+            s[c] = (a0 ^ t ^ _xtime(a0 ^ a1)) ^ rk[ro + c];
+            s[c + 1] = (a1 ^ t ^ _xtime(a1 ^ a2)) ^ rk[ro + c + 1];
+            s[c + 2] = (a2 ^ t ^ _xtime(a2 ^ a3)) ^ rk[ro + c + 2];
+            s[c + 3] = (a3 ^ t ^ _xtime(a3 ^ a0)) ^ rk[ro + c + 3];
+          }
+        } else {
+          s[0] = b0 ^ rk[ro]; s[1] = b1 ^ rk[ro + 1]; s[2] = b2 ^ rk[ro + 2]; s[3] = b3 ^ rk[ro + 3];
+          s[4] = b4 ^ rk[ro + 4]; s[5] = b5 ^ rk[ro + 5]; s[6] = b6 ^ rk[ro + 6]; s[7] = b7 ^ rk[ro + 7];
+          s[8] = b8 ^ rk[ro + 8]; s[9] = b9 ^ rk[ro + 9]; s[10] = b10 ^ rk[ro + 10]; s[11] = b11 ^ rk[ro + 11];
+          s[12] = b12 ^ rk[ro + 12]; s[13] = b13 ^ rk[ro + 13]; s[14] = b14 ^ rk[ro + 14]; s[15] = b15 ^ rk[ro + 15];
+        }
+      }
+      for (let i = 0; i < 16; i++) out[outOff + i] = s[i];
+    };
+    const _aesDecBlock = (exp, inp, inOff, out, outOff) => {
+      const rk = exp.rk;
+      const nr = exp.nr;
+      const s = new _Uint8(16);
+      const last = nr * 16;
+      for (let i = 0; i < 16; i++) s[i] = inp[inOff + i] ^ rk[last + i];
+      for (let r = nr - 1; r >= 0; r--) {
+        // InvShiftRows + InvSubBytes
+        const b0 = _AES_INV_SBOX[s[0]], b1 = _AES_INV_SBOX[s[13]], b2 = _AES_INV_SBOX[s[10]], b3 = _AES_INV_SBOX[s[7]];
+        const b4 = _AES_INV_SBOX[s[4]], b5 = _AES_INV_SBOX[s[1]], b6 = _AES_INV_SBOX[s[14]], b7 = _AES_INV_SBOX[s[11]];
+        const b8 = _AES_INV_SBOX[s[8]], b9 = _AES_INV_SBOX[s[5]], b10 = _AES_INV_SBOX[s[2]], b11 = _AES_INV_SBOX[s[15]];
+        const b12 = _AES_INV_SBOX[s[12]], b13 = _AES_INV_SBOX[s[9]], b14 = _AES_INV_SBOX[s[6]], b15 = _AES_INV_SBOX[s[3]];
+        const ro = r * 16;
+        s[0] = b0 ^ rk[ro]; s[1] = b1 ^ rk[ro + 1]; s[2] = b2 ^ rk[ro + 2]; s[3] = b3 ^ rk[ro + 3];
+        s[4] = b4 ^ rk[ro + 4]; s[5] = b5 ^ rk[ro + 5]; s[6] = b6 ^ rk[ro + 6]; s[7] = b7 ^ rk[ro + 7];
+        s[8] = b8 ^ rk[ro + 8]; s[9] = b9 ^ rk[ro + 9]; s[10] = b10 ^ rk[ro + 10]; s[11] = b11 ^ rk[ro + 11];
+        s[12] = b12 ^ rk[ro + 12]; s[13] = b13 ^ rk[ro + 13]; s[14] = b14 ^ rk[ro + 14]; s[15] = b15 ^ rk[ro + 15];
+        if (r > 0) {
+          for (let c = 0; c < 16; c += 4) {
+            const a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
+            const u = _xtime(_xtime(a0 ^ a2));
+            const v = _xtime(_xtime(a1 ^ a3));
+            const c0 = a0 ^ u, c1 = a1 ^ v, c2 = a2 ^ u, c3 = a3 ^ v;
+            const t = c0 ^ c1 ^ c2 ^ c3;
+            s[c] = c0 ^ t ^ _xtime(c0 ^ c1);
+            s[c + 1] = c1 ^ t ^ _xtime(c1 ^ c2);
+            s[c + 2] = c2 ^ t ^ _xtime(c2 ^ c3);
+            s[c + 3] = c3 ^ t ^ _xtime(c3 ^ c0);
+          }
+        }
+      }
+      for (let i = 0; i < 16; i++) out[outOff + i] = s[i];
+    };
+    const _ghashMul = (x, y) => {
+      const z = new _Uint8(16);
+      const v = new _Uint8(16);
+      for (let i = 0; i < 16; i++) v[i] = y[i];
+      for (let i = 0; i < 128; i++) {
+        if ((x[i >>> 3] & (0x80 >>> (i & 7))) !== 0) {
+          for (let j = 0; j < 16; j++) z[j] ^= v[j];
+        }
+        const lsb = v[15] & 1;
+        for (let j = 15; j > 0; j--) v[j] = ((v[j] >>> 1) | ((v[j - 1] & 1) << 7)) & 0xff;
+        v[0] = v[0] >>> 1;
+        if (lsb) v[0] ^= 0xe1;
+      }
+      return z;
+    };
+    const _ghashUpdate = (h, acc, data, len) => {
+      let y = acc;
+      for (let off = 0; off < len; off += 16) {
+        const blk = new _Uint8(16);
+        const take = Math.min(16, len - off);
+        for (let j = 0; j < take; j++) blk[j] = data[off + j];
+        for (let j = 0; j < 16; j++) y[j] ^= blk[j];
+        y = _ghashMul(y, h);
+      }
+      return y;
+    };
+    const _gcmInc32 = (cb) => {
+      const next = _copyU8(cb);
+      let carry = 1;
+      for (let i = 15; i >= 12 && carry; i--) {
+        const sum = next[i] + carry;
+        next[i] = sum & 0xff;
+        carry = sum >>> 8;
+      }
+      return next;
+    };
+    const _gcmJ0 = (h, iv) => {
+      const ivLen = _taByteLen(iv);
+      if (ivLen === 12) {
+        const j0 = new _Uint8(16);
+        for (let i = 0; i < 12; i++) j0[i] = iv[i];
+        j0[15] = 1;
+        return j0;
+      }
+      let y = new _Uint8(16);
+      y = _ghashUpdate(h, y, iv, ivLen);
+      const lenBlk = new _Uint8(16);
+      const dv = new _DataView(_taBuf(lenBlk));
+      const bitHi = Math.floor((ivLen * 8) / 0x100000000);
+      const bitLo = (ivLen * 8) >>> 0;
+      dv.setUint32(8, bitHi, false);
+      dv.setUint32(12, bitLo, false);
+      for (let i = 0; i < 16; i++) y[i] ^= lenBlk[i];
+      return _ghashMul(y, h);
+    };
+    const _gcmGctr = (exp, icb, inp) => {
+      const len = _taByteLen(inp);
+      const out = new _Uint8(len);
+      let cb = _copyU8(icb);
+      const ks = new _Uint8(16);
+      for (let off = 0; off < len; off += 16) {
+        _aesEncBlock(exp, cb, 0, ks, 0);
+        const take = Math.min(16, len - off);
+        for (let j = 0; j < take; j++) out[off + j] = inp[off + j] ^ ks[j];
+        cb = _gcmInc32(cb);
+      }
+      return out;
+    };
+    const _gcmTag = (exp, h, j0, aad, ct, tagBytes) => {
+      let s = new _Uint8(16);
+      const aadLen = aad ? _taByteLen(aad) : 0;
+      const ctLen = _taByteLen(ct);
+      if (aadLen > 0) s = _ghashUpdate(h, s, aad, aadLen);
+      if (ctLen > 0) s = _ghashUpdate(h, s, ct, ctLen);
+      const lenBlk = new _Uint8(16);
+      const dv = new _DataView(_taBuf(lenBlk));
+      dv.setUint32(0, Math.floor((aadLen * 8) / 0x100000000), false);
+      dv.setUint32(4, (aadLen * 8) >>> 0, false);
+      dv.setUint32(8, Math.floor((ctLen * 8) / 0x100000000), false);
+      dv.setUint32(12, (ctLen * 8) >>> 0, false);
+      for (let i = 0; i < 16; i++) s[i] ^= lenBlk[i];
+      s = _ghashMul(s, h);
+      const fullTag = _gcmGctr(exp, j0, s);
+      const tag = new _Uint8(tagBytes);
+      for (let i = 0; i < tagBytes; i++) tag[i] = fullTag[i];
+      return tag;
+    };
+    const _aesGcmEncrypt = (keyBytes, iv, pt, aad, tagBits) => {
+      const tagBytes = tagBits >>> 3;
+      const exp = _aesExpandKey(keyBytes);
+      const h = new _Uint8(16);
+      _aesEncBlock(exp, h, 0, h, 0);
+      const j0 = _gcmJ0(h, iv);
+      const ct = _gcmGctr(exp, _gcmInc32(j0), pt);
+      const tag = _gcmTag(exp, h, j0, aad, ct, tagBytes);
+      const ctLen = _taByteLen(ct);
+      const out = new _Uint8(ctLen + tagBytes);
+      if (ctLen > 0) _u8Set(out, ct, 0);
+      _u8Set(out, tag, ctLen);
+      return out;
+    };
+    const _aesGcmDecrypt = (keyBytes, iv, data, aad, tagBits) => {
+      const tagBytes = tagBits >>> 3;
+      const total = _taByteLen(data);
+      if (total < tagBytes) throw _domErr("OperationError", "AES-GCM ciphertext shorter than tag");
+      const ctLen = total - tagBytes;
+      const ct = new _Uint8(ctLen);
+      for (let i = 0; i < ctLen; i++) ct[i] = data[i];
+      const exp = _aesExpandKey(keyBytes);
+      const h = new _Uint8(16);
+      _aesEncBlock(exp, h, 0, h, 0);
+      const j0 = _gcmJ0(h, iv);
+      const expected = _gcmTag(exp, h, j0, aad, ct, tagBytes);
+      let diff = 0;
+      for (let i = 0; i < tagBytes; i++) diff |= expected[i] ^ data[ctLen + i];
+      if (diff !== 0) throw _domErr("OperationError", "AES-GCM authentication failed");
+      return _gcmGctr(exp, _gcmInc32(j0), ct);
+    };
+    const _aesCbcEncrypt = (keyBytes, iv, pt) => {
+      if (_taByteLen(iv) !== 16) throw _domErr("OperationError", "AES-CBC iv must be 16 bytes");
+      const exp = _aesExpandKey(keyBytes);
+      const ptLen = _taByteLen(pt);
+      const pad = 16 - (ptLen % 16);
+      const total = ptLen + pad;
+      const padded = new _Uint8(total);
+      if (ptLen > 0) _u8Set(padded, pt, 0);
+      for (let i = ptLen; i < total; i++) padded[i] = pad;
+      const out = new _Uint8(total);
+      const prev = _copyU8(iv);
+      const blk = new _Uint8(16);
+      for (let off = 0; off < total; off += 16) {
+        for (let j = 0; j < 16; j++) blk[j] = padded[off + j] ^ prev[j];
+        _aesEncBlock(exp, blk, 0, out, off);
+        for (let j = 0; j < 16; j++) prev[j] = out[off + j];
+      }
+      return out;
+    };
+    const _aesCbcDecrypt = (keyBytes, iv, ct) => {
+      if (_taByteLen(iv) !== 16) throw _domErr("OperationError", "AES-CBC iv must be 16 bytes");
+      const total = _taByteLen(ct);
+      if (total === 0 || (total % 16) !== 0) throw _domErr("OperationError", "AES-CBC ciphertext length must be a non-zero multiple of 16");
+      const exp = _aesExpandKey(keyBytes);
+      const out = new _Uint8(total);
+      const prev = _copyU8(iv);
+      const dec = new _Uint8(16);
+      for (let off = 0; off < total; off += 16) {
+        _aesDecBlock(exp, ct, off, dec, 0);
+        for (let j = 0; j < 16; j++) {
+          out[off + j] = dec[j] ^ prev[j];
+          prev[j] = ct[off + j];
+        }
+      }
+      const pad = out[total - 1];
+      if (pad < 1 || pad > 16) throw _domErr("OperationError", "Invalid AES-CBC padding");
+      let bad = 0;
+      for (let i = total - pad; i < total; i++) bad |= out[i] ^ pad;
+      if (bad !== 0) throw _domErr("OperationError", "Invalid AES-CBC padding");
+      const ptLen = total - pad;
+      const pt = new _Uint8(ptLen);
+      for (let i = 0; i < ptLen; i++) pt[i] = out[i];
+      return pt;
+    };
+    const _aesCtrCrypt = (keyBytes, counter, lengthBits, data) => {
+      if (_taByteLen(counter) !== 16) throw _domErr("OperationError", "AES-CTR counter must be 16 bytes");
+      if (lengthBits < 1 || lengthBits > 128) throw _domErr("OperationError", "AES-CTR length must be between 1 and 128");
+      const exp = _aesExpandKey(keyBytes);
+      const len = _taByteLen(data);
+      const out = new _Uint8(len);
+      const cb = _copyU8(counter);
+      const ks = new _Uint8(16);
+      const incCtr = () => {
+        let bitsLeft = lengthBits;
+        let idx = 15;
+        let carry = 1;
+        while (bitsLeft > 0 && idx >= 0 && carry) {
+          const take = bitsLeft >= 8 ? 8 : bitsLeft;
+          const mask = (1 << take) - 1;
+          const low = (cb[idx] & mask) + carry;
+          cb[idx] = (cb[idx] & ~mask) | (low & mask);
+          carry = low >>> take;
+          bitsLeft -= take;
+          idx--;
+        }
+      };
+      for (let off = 0; off < len; off += 16) {
+        _aesEncBlock(exp, cb, 0, ks, 0);
+        const take = Math.min(16, len - off);
+        for (let j = 0; j < take; j++) out[off + j] = data[off + j] ^ ks[j];
+        incCtr();
+      }
+      return out;
+    };
+
     const HASH_META = {
       __proto__: null,
-      "SHA-1": { fn: _sha1, block: 64 },
-      "SHA-256": { fn: _sha256, block: 64 },
-      "SHA-384": { fn: _sha384, block: 128 },
-      "SHA-512": { fn: _sha512, block: 128 },
+      "SHA-1": { fn: _sha1, block: 64, size: 20 },
+      "SHA-256": { fn: _sha256, block: 64, size: 32 },
+      "SHA-384": { fn: _sha384, block: 128, size: 48 },
+      "SHA-512": { fn: _sha512, block: 128, size: 64 },
     };
     const _algName = (alg) => {
       if (typeof alg === "string") return alg.toUpperCase();
@@ -5833,125 +8401,416 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       const meta = HASH_META[hashName];
       if (!meta) throw _domErr("NotSupportedError", "Unsupported hash algorithm: " + hashName);
       const block = meta.block;
-      let k = keyBytes.length > block ? meta.fn(keyBytes) : keyBytes;
-      const keyBlock = new Uint8Array(block);
-      keyBlock.set(k);
-      const ipad = new Uint8Array(block + msgBytes.length);
-      const opad = new Uint8Array(block);
+      const kLen = _taByteLen(keyBytes);
+      const k = kLen > block ? meta.fn(keyBytes) : keyBytes;
+      const keyBlock = new _Uint8(block);
+      const kkLen = _taByteLen(k);
+      if (kkLen > 0) _u8Set(keyBlock, k, 0);
+      const mLen = _taByteLen(msgBytes);
+      const ipad = new _Uint8(block + mLen);
+      const opad = new _Uint8(block);
       for (let i = 0; i < block; i++) {
         ipad[i] = keyBlock[i] ^ 0x36;
         opad[i] = keyBlock[i] ^ 0x5c;
       }
-      ipad.set(msgBytes, block);
+      if (mLen > 0) _u8Set(ipad, msgBytes, block);
       const inner = meta.fn(ipad);
-      const outer = new Uint8Array(block + inner.length);
-      outer.set(opad, 0);
-      outer.set(inner, block);
+      const innerLen = _taByteLen(inner);
+      const outer = new _Uint8(block + innerLen);
+      _u8Set(outer, opad, 0);
+      _u8Set(outer, inner, block);
       return meta.fn(outer);
     };
+    const _hkdfDerive = (hashName, ikm, salt, info, bitLen) => {
+      const meta = HASH_META[hashName];
+      if (!meta) throw _domErr("NotSupportedError", "Unsupported HKDF hash: " + hashName);
+      if ((bitLen % 8) !== 0 || bitLen < 0) throw _domErr("OperationError", "HKDF length must be a multiple of 8");
+      const outLen = bitLen >>> 3;
+      if (outLen === 0) return new _Uint8(0);
+      if (outLen > 255 * meta.size) throw _domErr("OperationError", "HKDF length exceeds maximum");
+      const actualSalt = _taByteLen(salt) > 0 ? salt : new _Uint8(meta.size);
+      const prk = _hmac(hashName, actualSalt, ikm);
+      const infoLen = _taByteLen(info);
+      const out = new _Uint8(outLen);
+      let prev = new _Uint8(0);
+      let written = 0;
+      let counter = 1;
+      while (written < outLen) {
+        const prevLen = _taByteLen(prev);
+        const input = new _Uint8(prevLen + infoLen + 1);
+        if (prevLen > 0) _u8Set(input, prev, 0);
+        if (infoLen > 0) _u8Set(input, info, prevLen);
+        input[prevLen + infoLen] = counter++;
+        prev = _hmac(hashName, prk, input);
+        const take = Math.min(_taByteLen(prev), outLen - written);
+        for (let i = 0; i < take; i++) out[written + i] = prev[i];
+        written += take;
+      }
+      return out;
+    };
+    const _pbkdf2Derive = (hashName, password, salt, iterations, bitLen) => {
+      const meta = HASH_META[hashName];
+      if (!meta) throw _domErr("NotSupportedError", "Unsupported PBKDF2 hash: " + hashName);
+      if (!Number.isInteger(iterations) || iterations <= 0) throw _domErr("OperationError", "PBKDF2 iterations must be positive");
+      if ((bitLen % 8) !== 0 || bitLen < 0) throw _domErr("OperationError", "PBKDF2 length must be a multiple of 8");
+      const outLen = bitLen >>> 3;
+      if (outLen === 0) return new _Uint8(0);
+      const hLen = meta.size;
+      const blocks = Math.ceil(outLen / hLen);
+      const saltLen = _taByteLen(salt);
+      const out = new _Uint8(outLen);
+      let written = 0;
+      for (let b = 1; b <= blocks; b++) {
+        const sb = new _Uint8(saltLen + 4);
+        if (saltLen > 0) _u8Set(sb, salt, 0);
+        const dv = new _DataView(_taBuf(sb));
+        dv.setUint32(saltLen, b, false);
+        let u = _hmac(hashName, password, sb);
+        const t = _copyU8(u);
+        for (let j = 1; j < iterations; j++) {
+          u = _hmac(hashName, password, u);
+          for (let k = 0; k < hLen; k++) t[k] ^= u[k];
+        }
+        const take = Math.min(hLen, outLen - written);
+        for (let k = 0; k < take; k++) out[written + k] = t[k];
+        written += take;
+      }
+      return out;
+    };
 
-    const _keyRaw = new WeakMap();
+    const _ALLOWED_USAGES = {
+      __proto__: null,
+      "AES-GCM": { __proto__: null, encrypt: 1, decrypt: 1, wrapKey: 1, unwrapKey: 1 },
+      "AES-CBC": { __proto__: null, encrypt: 1, decrypt: 1, wrapKey: 1, unwrapKey: 1 },
+      "AES-CTR": { __proto__: null, encrypt: 1, decrypt: 1, wrapKey: 1, unwrapKey: 1 },
+      "HMAC": { __proto__: null, sign: 1, verify: 1 },
+      "HKDF": { __proto__: null, deriveKey: 1, deriveBits: 1 },
+      "PBKDF2": { __proto__: null, deriveKey: 1, deriveBits: 1 },
+    };
+    const _readAndValidateUsages = (algName, keyUsages) => {
+      const allowed = _ALLOWED_USAGES[algName];
+      const seen = { __proto__: null };
+      const out = [];
+      const addUsage = (raw) => {
+        const u = _String(raw);
+        if (!allowed || !allowed[u]) {
+          throw _domErr("SyntaxError", "Invalid key usage for " + algName + ": " + u);
+        }
+        if (!seen[u]) {
+          seen[u] = 1;
+          _arrPushC(out, u);
+        }
+      };
+      if (_ArrayIsArray(keyUsages) && !_hasOwn.call(keyUsages, _symIter)) {
+        for (let i = 0; i < keyUsages.length; i++) addUsage(keyUsages[i]);
+      } else {
+        if (keyUsages === null || keyUsages === undefined || typeof keyUsages[_symIter] !== "function") {
+          throw new TypeError("keyUsages must be iterable");
+        }
+        for (const u of keyUsages) addUsage(u);
+      }
+      if (out.length === 0) {
+        throw _domErr("SyntaxError", "Key usages cannot be empty");
+      }
+      return out;
+    };
+    const _hasUsage = (usages, required) => {
+      for (let i = 0; i < usages.length; i++) {
+        if (usages[i] === required) return true;
+      }
+      return false;
+    };
+
+    const _kCryptoConstruct = Symbol("vael.crypto.construct");
+    const _keySlots = new WeakMap();
+    const _cloneFrozenAlg = (alg) => {
+      const out = {};
+      const keys = _ObjKeys(alg);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = alg[k];
+        if (v && typeof v === "object") {
+          const sub = {};
+          const skeys = _ObjKeys(v);
+          for (let j = 0; j < skeys.length; j++) sub[skeys[j]] = v[skeys[j]];
+          out[k] = _ObjFreeze(sub);
+        } else {
+          out[k] = v;
+        }
+      }
+      return _ObjFreeze(out);
+    };
+    const _cloneFrozenUsages = (usages) => {
+      const copy = [];
+      for (let i = 0; i < usages.length; i++) _arrPushC(copy, usages[i]);
+      return _ObjFreeze(copy);
+    };
     class CryptoKey {
-      constructor(type, extractable, algorithm, usages, raw) {
-        this.type = type;
-        this.extractable = Boolean(extractable);
-        this.algorithm = algorithm;
-        this.usages = Object.freeze(Array.from(usages));
-        _keyRaw.set(this, raw);
+      constructor(token, type, extractable, algorithm, usages, rawKey) {
+        if (token !== _kCryptoConstruct) throw new TypeError("Illegal constructor");
+        // Store private slot without ever calling Object.freeze on it.
+        _wmSet(_keySlots, this, {
+          __proto__: null,
+          type,
+          extractable: _Boolean(extractable),
+          algorithm,
+          usages,
+          rawKey,
+        });
+        _ObjFreeze(this);
       }
     }
+    const _requireCryptoKey = (k) => {
+      const s = (k && typeof k === "object") ? _wmGet(_keySlots, k) : undefined;
+      if (!s) throw _domErr("InvalidAccessError", "Invalid CryptoKey");
+      return s;
+    };
+    _ObjDefProps(CryptoKey.prototype, {
+      type: { __proto__: null, enumerable: true, configurable: false, get() { return _requireCryptoKey(this).type; } },
+      extractable: { __proto__: null, enumerable: true, configurable: false, get() { return _requireCryptoKey(this).extractable; } },
+      algorithm: { __proto__: null, enumerable: true, configurable: false, get() { return _cloneFrozenAlg(_requireCryptoKey(this).algorithm); } },
+      usages: { __proto__: null, enumerable: true, configurable: false, get() { return _cloneFrozenUsages(_requireCryptoKey(this).usages); } },
+    });
+
+    const _importKeyImpl = (format, rawBytes, algorithm, extractable, keyUsages) => {
+      if (format !== "raw") throw _domErr("NotSupportedError", "Only raw key format is supported");
+      const name = _algName(algorithm);
+      const isExtractable = _Boolean(extractable);
+      if ((name === "HKDF" || name === "PBKDF2") && isExtractable) {
+        throw _domErr("SyntaxError", name + " keys must not be extractable");
+      }
+      const usages = _readAndValidateUsages(name, keyUsages);
+      const bitLen = _taByteLen(rawBytes) * 8;
+      if (name === "HMAC") {
+        const hashName = _algName(algorithm.hash);
+        if (!HASH_META[hashName]) throw _domErr("NotSupportedError", "Unsupported HMAC hash: " + hashName);
+        return new CryptoKey(_kCryptoConstruct, "secret", isExtractable, { name: "HMAC", hash: { name: hashName }, length: bitLen }, usages, rawBytes);
+      }
+      if (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR") {
+        if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
+          throw _domErr("DataError", "Invalid AES key length");
+        }
+        return new CryptoKey(_kCryptoConstruct, "secret", isExtractable, { name, length: bitLen }, usages, rawBytes);
+      }
+      if (name === "HKDF" || name === "PBKDF2") {
+        return new CryptoKey(_kCryptoConstruct, "secret", false, { name }, usages, rawBytes);
+      }
+      throw _domErr("NotSupportedError", "Unsupported key algorithm: " + name);
+    };
+
+    const _deriveBitsImpl = (algorithm, baseKey, length, requiredUsage) => {
+      const name = _algName(algorithm);
+      const slot = _requireCryptoKey(baseKey);
+      if (slot.algorithm.name !== name) {
+        throw _domErr("InvalidAccessError", "CryptoKey algorithm does not match " + name);
+      }
+      if (!_hasUsage(slot.usages, requiredUsage)) {
+        throw _domErr("InvalidAccessError", "CryptoKey does not support usage: " + requiredUsage);
+      }
+      const bitLen = _Number(length);
+      if (name === "HKDF") {
+        const hashName = _algName(algorithm.hash);
+        const salt = _toBytes(algorithm.salt);
+        const info = _toBytes(algorithm.info);
+        return _hkdfDerive(hashName, slot.rawKey, salt, info, bitLen);
+      }
+      if (name === "PBKDF2") {
+        const hashName = _algName(algorithm.hash);
+        const salt = _toBytes(algorithm.salt);
+        const iterations = _Number(algorithm.iterations);
+        return _pbkdf2Derive(hashName, slot.rawKey, salt, iterations, bitLen);
+      }
+      throw _domErr("NotSupportedError", "Unsupported derive algorithm: " + name);
+    };
 
     class SubtleCrypto {
+      constructor(token) {
+        if (token !== _kCryptoConstruct) throw new TypeError("Illegal constructor");
+      }
       async digest(algorithm, data) {
         const name = _algName(algorithm);
         const meta = HASH_META[name];
         if (!meta) throw _domErr("NotSupportedError", "Unsupported digest algorithm: " + name);
-        return meta.fn(_toBytes(data)).buffer;
+        return _taBuf(meta.fn(_toBytes(data)));
       }
       async importKey(format, keyData, algorithm, extractable, keyUsages) {
-        if (format !== "raw") throw _domErr("NotSupportedError", "Only raw key format is supported");
-        const name = _algName(algorithm);
-        const raw = _toBytes(keyData).slice();
-        if (name === "HMAC") {
-          const hashName = _algName(algorithm.hash);
-          if (!HASH_META[hashName]) throw _domErr("NotSupportedError", "Unsupported HMAC hash: " + hashName);
-          return new CryptoKey("secret", extractable, { name: "HMAC", hash: { name: hashName }, length: raw.byteLength * 8 }, keyUsages, raw);
-        }
-        throw _domErr("NotSupportedError", "Unsupported key algorithm: " + name);
+        return _importKeyImpl(format, _toBytes(keyData), algorithm, extractable, keyUsages);
       }
       async exportKey(format, key) {
-        if (!(key instanceof CryptoKey)) throw new TypeError("Expected CryptoKey");
-        if (!key.extractable) throw _domErr("InvalidAccessError", "Key is not extractable");
+        const slot = (key && typeof key === "object") ? _wmGet(_keySlots, key) : undefined;
+        if (!slot || !slot.extractable) throw _domErr("InvalidAccessError", "Key is not extractable");
         if (format !== "raw") throw _domErr("NotSupportedError", "Only raw key format is supported");
-        return _keyRaw.get(key).slice().buffer;
+        return _taBuf(_copyU8(slot.rawKey));
       }
       async generateKey(algorithm, extractable, keyUsages) {
         const name = _algName(algorithm);
+        if (name === "HKDF" || name === "PBKDF2") {
+          throw _domErr("NotSupportedError", "generateKey is not supported for " + name);
+        }
+        const usages = _readAndValidateUsages(name, keyUsages);
+        const isExtractable = _Boolean(extractable);
         if (name === "HMAC") {
           const hashName = _algName(algorithm.hash);
           const meta = HASH_META[hashName];
           if (!meta) throw _domErr("NotSupportedError", "Unsupported HMAC hash: " + hashName);
-          const bitLen = algorithm.length !== undefined ? Number(algorithm.length) : meta.block * 8;
+          const bitLen = algorithm.length !== undefined ? _Number(algorithm.length) : meta.block * 8;
           const raw = _hostRandomBytes(Math.ceil(bitLen / 8));
-          return new CryptoKey("secret", extractable, { name: "HMAC", hash: { name: hashName }, length: bitLen }, keyUsages, raw);
+          return new CryptoKey(_kCryptoConstruct, "secret", isExtractable, { name: "HMAC", hash: { name: hashName }, length: bitLen }, usages, raw);
+        }
+        if (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR") {
+          const bitLen = algorithm.length !== undefined ? _Number(algorithm.length) : 256;
+          if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
+            throw _domErr("OperationError", "Invalid AES key length");
+          }
+          const raw = _hostRandomBytes(bitLen / 8);
+          return new CryptoKey(_kCryptoConstruct, "secret", isExtractable, { name, length: bitLen }, usages, raw);
         }
         throw _domErr("NotSupportedError", "Unsupported key generation algorithm: " + name);
       }
+      async encrypt(algorithm, key, data) {
+        const name = _algName(algorithm);
+        const slot = _requireCryptoKey(key);
+        if (slot.algorithm.name !== name) {
+          throw _domErr("InvalidAccessError", "CryptoKey algorithm does not match " + name);
+        }
+        if (!_hasUsage(slot.usages, "encrypt")) {
+          throw _domErr("InvalidAccessError", "CryptoKey does not support usage: encrypt");
+        }
+        const pt = _toBytes(data);
+        if (name === "AES-GCM") {
+          const iv = _toBytes(algorithm.iv);
+          const aad = algorithm.additionalData !== undefined ? _toBytes(algorithm.additionalData) : null;
+          const tagBits = algorithm.tagLength !== undefined ? _Number(algorithm.tagLength) : 128;
+          return _taBuf(_aesGcmEncrypt(slot.rawKey, iv, pt, aad, tagBits));
+        }
+        if (name === "AES-CBC") {
+          const iv = _toBytes(algorithm.iv);
+          return _taBuf(_aesCbcEncrypt(slot.rawKey, iv, pt));
+        }
+        if (name === "AES-CTR") {
+          const ctr = _toBytes(algorithm.counter);
+          const len = _Number(algorithm.length);
+          return _taBuf(_aesCtrCrypt(slot.rawKey, ctr, len, pt));
+        }
+        throw _domErr("NotSupportedError", "Unsupported encrypt algorithm: " + name);
+      }
+      async decrypt(algorithm, key, data) {
+        const name = _algName(algorithm);
+        const slot = _requireCryptoKey(key);
+        if (slot.algorithm.name !== name) {
+          throw _domErr("InvalidAccessError", "CryptoKey algorithm does not match " + name);
+        }
+        if (!_hasUsage(slot.usages, "decrypt")) {
+          throw _domErr("InvalidAccessError", "CryptoKey does not support usage: decrypt");
+        }
+        const ct = _toBytes(data);
+        if (name === "AES-GCM") {
+          const iv = _toBytes(algorithm.iv);
+          const aad = algorithm.additionalData !== undefined ? _toBytes(algorithm.additionalData) : null;
+          const tagBits = algorithm.tagLength !== undefined ? _Number(algorithm.tagLength) : 128;
+          return _taBuf(_aesGcmDecrypt(slot.rawKey, iv, ct, aad, tagBits));
+        }
+        if (name === "AES-CBC") {
+          const iv = _toBytes(algorithm.iv);
+          return _taBuf(_aesCbcDecrypt(slot.rawKey, iv, ct));
+        }
+        if (name === "AES-CTR") {
+          const ctr = _toBytes(algorithm.counter);
+          const len = _Number(algorithm.length);
+          return _taBuf(_aesCtrCrypt(slot.rawKey, ctr, len, ct));
+        }
+        throw _domErr("NotSupportedError", "Unsupported decrypt algorithm: " + name);
+      }
+      async deriveBits(algorithm, baseKey, length) {
+        return _taBuf(_deriveBitsImpl(algorithm, baseKey, length, "deriveBits"));
+      }
+      async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+        const targetName = _algName(derivedKeyType);
+        let bitLen;
+        if (targetName === "AES-GCM" || targetName === "AES-CBC" || targetName === "AES-CTR") {
+          bitLen = _Number(derivedKeyType.length);
+          if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
+            throw _domErr("OperationError", "Invalid derived AES key length");
+          }
+        } else if (targetName === "HMAC") {
+          const hashName = _algName(derivedKeyType.hash);
+          const meta = HASH_META[hashName];
+          if (!meta) throw _domErr("NotSupportedError", "Unsupported HMAC hash: " + hashName);
+          bitLen = derivedKeyType.length !== undefined ? _Number(derivedKeyType.length) : meta.block * 8;
+        } else {
+          throw _domErr("NotSupportedError", "Unsupported derived key algorithm: " + targetName);
+        }
+        const derived = _deriveBitsImpl(algorithm, baseKey, bitLen, "deriveKey");
+        return _importKeyImpl("raw", derived, derivedKeyType, extractable, keyUsages);
+      }
       async sign(algorithm, key, data) {
         const name = _algName(algorithm);
-        if (!(key instanceof CryptoKey) || !key.usages.includes("sign")) {
-          throw _domErr("InvalidAccessError", "Key does not support sign");
+        const slot = _requireCryptoKey(key);
+        if (slot.algorithm.name !== name) {
+          throw _domErr("InvalidAccessError", "CryptoKey algorithm does not match " + name);
+        }
+        if (!_hasUsage(slot.usages, "sign")) {
+          throw _domErr("InvalidAccessError", "CryptoKey does not support usage: sign");
         }
         if (name === "HMAC") {
-          return _hmac(key.algorithm.hash.name, _keyRaw.get(key), _toBytes(data)).buffer;
+          return _taBuf(_hmac(slot.algorithm.hash.name, slot.rawKey, _toBytes(data)));
         }
         throw _domErr("NotSupportedError", "Unsupported sign algorithm: " + name);
       }
       async verify(algorithm, key, signature, data) {
         const name = _algName(algorithm);
-        if (!(key instanceof CryptoKey) || !key.usages.includes("verify")) {
-          throw _domErr("InvalidAccessError", "Key does not support verify");
+        const slot = _requireCryptoKey(key);
+        if (slot.algorithm.name !== name) {
+          throw _domErr("InvalidAccessError", "CryptoKey algorithm does not match " + name);
+        }
+        if (!_hasUsage(slot.usages, "verify")) {
+          throw _domErr("InvalidAccessError", "CryptoKey does not support usage: verify");
         }
         if (name === "HMAC") {
-          const expected = _hmac(key.algorithm.hash.name, _keyRaw.get(key), _toBytes(data));
+          const expected = _hmac(slot.algorithm.hash.name, slot.rawKey, _toBytes(data));
           const actual = _toBytes(signature);
-          if (expected.length !== actual.length) return false;
+          const eLen = _taByteLen(expected);
+          if (eLen !== _taByteLen(actual)) return false;
           let diff = 0;
-          for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ actual[i];
+          for (let i = 0; i < eLen; i++) diff |= expected[i] ^ actual[i];
           return diff === 0;
         }
         throw _domErr("NotSupportedError", "Unsupported verify algorithm: " + name);
       }
     }
 
-    const _subtle = Object.freeze(new SubtleCrypto());
+    const _subtle = _ObjFreeze(new SubtleCrypto(_kCryptoConstruct));
     const INT_TYPED_ARRAYS = new Set([
       "Int8Array", "Uint8Array", "Uint8ClampedArray",
       "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
       "BigInt64Array", "BigUint64Array",
     ]);
     class Crypto {
+      constructor(token) {
+        if (token !== _kCryptoConstruct) throw new TypeError("Illegal constructor");
+      }
       get subtle() { return _subtle; }
       getRandomValues(typedArray) {
-        if (!ArrayBuffer.isView(typedArray)) {
+        if (!_isView(typedArray)) {
           throw new TypeError("Expected an ArrayBufferView");
         }
         const tag = Object.prototype.toString.call(typedArray).slice(8, -1);
         if (!INT_TYPED_ARRAYS.has(tag)) {
           throw _domErr("TypeMismatchError", "Expected an integer TypedArray");
         }
-        if (typedArray.byteLength > 65536) {
+        const bLen = _taByteLen(typedArray);
+        if (bLen > 65536) {
           throw _domErr("QuotaExceededError", "Byte length exceeds 65536");
         }
-        if (typedArray.byteLength > 0) {
-          const dst = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
-          dst.set(_hostRandomBytes(typedArray.byteLength));
+        if (bLen > 0) {
+          const dst = new _Uint8(_taBuf(typedArray), _taByteOff(typedArray), bLen);
+          _u8Set(dst, _hostRandomBytes(bLen));
         }
         return typedArray;
       }
       randomUUID() {
         if (typeof globalThis.__vael_op === "function") {
-          return String(globalThis.__vael_op(1));
+          return _String(globalThis.__vael_op(1));
         }
         const b = _hostRandomBytes(16);
         b[6] = (b[6] & 0x0f) | 0x40;
@@ -5965,11 +8824,200 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         return out;
       }
     }
-    const _crypto = Object.freeze(new Crypto());
-    Object.defineProperty(globalThis, "Crypto", { value: Crypto, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(globalThis, "SubtleCrypto", { value: SubtleCrypto, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(globalThis, "CryptoKey", { value: CryptoKey, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(globalThis, "crypto", { value: _crypto, writable: true, enumerable: true, configurable: true });
+    const _crypto = _ObjFreeze(new Crypto(_kCryptoConstruct));
+    _ObjDefProp(globalThis, "Crypto", { __proto__: null, value: Crypto, writable: true, enumerable: false, configurable: true });
+    _ObjDefProp(globalThis, "SubtleCrypto", { __proto__: null, value: SubtleCrypto, writable: true, enumerable: false, configurable: true });
+    _ObjDefProp(globalThis, "CryptoKey", { __proto__: null, value: CryptoKey, writable: true, enumerable: false, configurable: true });
+    _ObjDefProp(globalThis, "crypto", { __proto__: null, value: _crypto, writable: true, enumerable: true, configurable: true });
+  }
+
+  // === MessagePort, MessageChannel, BroadcastChannel, WebSocket ===
+  if (typeof globalThis.MessageChannel !== "function") {
+    const _kPortConstruct = Symbol("vael.messageport");
+    class MessagePort extends globalThis.EventTarget {
+      constructor(token) {
+        if (token !== _kPortConstruct) throw new TypeError("Illegal constructor");
+        super();
+        this._peer = null;
+        this._closed = false;
+        this._started = false;
+        this._queue = [];
+        this._onmessage = null;
+      }
+      get onmessage() { return this._onmessage; }
+      set onmessage(fn) {
+        if (this._onmessage) this.removeEventListener("message", this._onmessage);
+        this._onmessage = typeof fn === "function" ? fn : null;
+        if (this._onmessage) {
+          this.addEventListener("message", this._onmessage);
+          this.start();
+        }
+      }
+      start() {
+        if (this._started || this._closed) return;
+        this._started = true;
+        while (this._queue.length > 0 && !this._closed) {
+          const ev = this._queue.shift();
+          this.dispatchEvent(ev);
+        }
+      }
+      postMessage(data) {
+        if (this._closed || !this._peer || this._peer._closed) return;
+        const cloned = globalThis.structuredClone(data);
+        const peer = this._peer;
+        globalThis.queueMicrotask(() => {
+          if (peer._closed) return;
+          const ev = new globalThis.MessageEvent("message", { data: cloned });
+          if (peer._started) peer.dispatchEvent(ev);
+          else peer._queue.push(ev);
+        });
+      }
+      close() {
+        this._closed = true;
+        this._queue.length = 0;
+        if (this._peer) {
+          this._peer._peer = null;
+          this._peer = null;
+        }
+      }
+    }
+    class MessageChannel {
+      constructor() {
+        this.port1 = new MessagePort(_kPortConstruct);
+        this.port2 = new MessagePort(_kPortConstruct);
+        this.port1._peer = this.port2;
+        this.port2._peer = this.port1;
+      }
+    }
+    Object.defineProperty(globalThis, "MessagePort", { value: MessagePort, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "MessageChannel", { value: MessageChannel, writable: true, enumerable: false, configurable: true });
+  }
+
+  if (typeof globalThis.BroadcastChannel !== "function") {
+    const _channels = new Map();
+    class BroadcastChannel extends globalThis.EventTarget {
+      constructor(name) {
+        super();
+        this._name = String(name);
+        this._closed = false;
+        this._onmessage = null;
+        let set = _channels.get(this._name);
+        if (!set) { set = new Set(); _channels.set(this._name, set); }
+        set.add(this);
+      }
+      get name() { return this._name; }
+      get onmessage() { return this._onmessage; }
+      set onmessage(fn) {
+        if (this._onmessage) this.removeEventListener("message", this._onmessage);
+        this._onmessage = typeof fn === "function" ? fn : null;
+        if (this._onmessage) this.addEventListener("message", this._onmessage);
+      }
+      postMessage(data) {
+        if (this._closed) throw new globalThis.DOMException("BroadcastChannel is closed", "InvalidStateError");
+        const set = _channels.get(this._name);
+        if (!set) return;
+        for (const peer of set) {
+          if (peer === this || peer._closed) continue;
+          const cloned = globalThis.structuredClone(data);
+          globalThis.queueMicrotask(() => {
+            if (!peer._closed) peer.dispatchEvent(new globalThis.MessageEvent("message", { data: cloned }));
+          });
+        }
+      }
+      close() {
+        if (this._closed) return;
+        this._closed = true;
+        const set = _channels.get(this._name);
+        if (set) {
+          set.delete(this);
+          if (set.size === 0) _channels.delete(this._name);
+        }
+      }
+    }
+    Object.defineProperty(globalThis, "BroadcastChannel", { value: BroadcastChannel, writable: true, enumerable: false, configurable: true });
+  }
+
+  if (typeof globalThis.WebSocket !== "function") {
+    class WebSocket extends globalThis.EventTarget {
+      constructor(url, protocols = []) {
+        if (arguments.length < 1) throw new TypeError("WebSocket constructor requires at least 1 argument");
+        super();
+        let parsed;
+        try {
+          parsed = new globalThis.URL(String(url));
+        } catch {
+          throw new globalThis.DOMException("Invalid WebSocket URL", "SyntaxError");
+        }
+        if (parsed.protocol === "http:") parsed.protocol = "ws:";
+        else if (parsed.protocol === "https:") parsed.protocol = "wss:";
+        if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+          throw new globalThis.DOMException("WebSocket URL must use ws: or wss: scheme", "SyntaxError");
+        }
+        if (parsed.hash !== "") {
+          throw new globalThis.DOMException("WebSocket URL must not contain a fragment", "SyntaxError");
+        }
+        const protoList = Array.isArray(protocols) ? protocols.map(String) : (protocols !== undefined ? [String(protocols)] : []);
+        const seen = new Set();
+        for (const p of protoList) {
+          if (p.length === 0 || seen.has(p)) {
+            throw new globalThis.DOMException("Invalid or duplicate WebSocket subprotocol", "SyntaxError");
+          }
+          seen.add(p);
+        }
+        this._url = parsed.href;
+        this._readyState = WebSocket.CONNECTING;
+        this._protocol = "";
+        this._extensions = "";
+        this._bufferedAmount = 0;
+        this._binaryType = "blob";
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+      }
+      get url() { return this._url; }
+      get readyState() { return this._readyState; }
+      get protocol() { return this._protocol; }
+      get extensions() { return this._extensions; }
+      get bufferedAmount() { return this._bufferedAmount; }
+      get binaryType() { return this._binaryType; }
+      set binaryType(v) {
+        if (v === "blob" || v === "arraybuffer") this._binaryType = v;
+      }
+      send(_data) {
+        if (this._readyState === WebSocket.CONNECTING) {
+          throw new globalThis.DOMException("WebSocket is still in CONNECTING state", "InvalidStateError");
+        }
+      }
+      close(code, reason) {
+        if (code !== undefined) {
+          const c = Number(code);
+          if (!Number.isInteger(c) || (c !== 1000 && (c < 3000 || c > 4999))) {
+            throw new globalThis.DOMException("Invalid WebSocket close code", "InvalidAccessError");
+          }
+        }
+        if (reason !== undefined) {
+          const r = String(reason);
+          if (new globalThis.TextEncoder().encode(r).byteLength > 123) {
+            throw new globalThis.DOMException("WebSocket close reason exceeds 123 bytes", "SyntaxError");
+          }
+        }
+        if (this._readyState === WebSocket.CLOSING || this._readyState === WebSocket.CLOSED) return;
+        this._readyState = WebSocket.CLOSED;
+        const ev = new globalThis.CloseEvent("close", { wasClean: true, code: code !== undefined ? Number(code) : 1005, reason: reason !== undefined ? String(reason) : "" });
+        this.dispatchEvent(ev);
+        if (typeof this.onclose === "function") this.onclose(ev);
+      }
+    }
+    WebSocket.CONNECTING = 0;
+    WebSocket.OPEN = 1;
+    WebSocket.CLOSING = 2;
+    WebSocket.CLOSED = 3;
+    WebSocket.prototype.CONNECTING = 0;
+    WebSocket.prototype.OPEN = 1;
+    WebSocket.prototype.CLOSING = 2;
+    WebSocket.prototype.CLOSED = 3;
+    Object.defineProperty(globalThis, "WebSocket", { value: WebSocket, writable: true, enumerable: false, configurable: true });
   }
 })();
 """

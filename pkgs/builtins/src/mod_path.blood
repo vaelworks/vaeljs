@@ -1345,5 +1345,4 @@ export const SEPARATOR_PATTERN = new Proxy(separatorPatternTarget, {
 });
 export const sep = path.sep;
 export const delimiter = path.delimiter;
-export default path;
 """

@@ -5,30 +5,850 @@
 namespace vaeljs.builtins
 
 pub const MOD_UUID_JS: str = """
-export function v4() { return globalThis.__vael_op(1); }
-export function v7() { return globalThis.__vael_op(2); }
-export function validate(s) { return Boolean(globalThis.__vael_op(3, String(s))); }
-export default { v4, v7, validate };
+const _TypeError = TypeError;
+const _String = String;
+const _Boolean = Boolean;
+const _DateNow = Date.now;
+const _MathFloor = Math.floor;
+const _MathRandom = Math.random;
+const _Uint8Array = Uint8Array;
+const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _crypto = typeof globalThis.crypto === "object" && globalThis.crypto !== null ? globalThis.crypto : null;
+const _getRandomValues = _crypto && typeof _crypto.getRandomValues === "function"
+  ? _crypto.getRandomValues.bind(_crypto)
+  : null;
+const _HEX = "0123456789abcdef";
+
+function _randBytes(n) {
+  const buf = new _Uint8Array(n);
+  if (_getRandomValues !== null) {
+    _getRandomValues(buf);
+    return buf;
+  }
+  if (_op !== null) {
+    try {
+      const raw = _op(14, n);
+      if (raw instanceof _Uint8Array && raw.length >= n) return raw;
+    } catch { /* fallback */ }
+  }
+  for (let i = 0; i < n; i += 1) {
+    buf[i] = _MathFloor(_MathRandom() * 256) & 0xff;
+  }
+  return buf;
+}
+
+function _hexByte(b) {
+  return _HEX[(b >>> 4) & 0xf] + _HEX[b & 0xf];
+}
+
+let _lastMs = -1;
+let _seq = 0;
+
+export function v4() {
+  if (arguments.length !== 0) throw new _TypeError("v4 takes no arguments");
+  if (_op !== null) return _op(1);
+  const r = _randBytes(16);
+  r[6] = (r[6] & 0x0f) | 0x40;
+  r[8] = (r[8] & 0x3f) | 0x80;
+  return _hexByte(r[0]) + _hexByte(r[1]) + _hexByte(r[2]) + _hexByte(r[3]) + "-"
+    + _hexByte(r[4]) + _hexByte(r[5]) + "-"
+    + _hexByte(r[6]) + _hexByte(r[7]) + "-"
+    + _hexByte(r[8]) + _hexByte(r[9]) + "-"
+    + _hexByte(r[10]) + _hexByte(r[11]) + _hexByte(r[12]) + _hexByte(r[13]) + _hexByte(r[14]) + _hexByte(r[15]);
+}
+
+export function v7() {
+  if (arguments.length !== 0) throw new _TypeError("v7 takes no arguments");
+  const r = _randBytes(10);
+  const now = _DateNow();
+  if (now > _lastMs) {
+    _lastMs = now;
+    _seq = ((r[8] & 0x07) << 8) | r[9];
+  } else {
+    _seq += 1;
+    if (_seq > 0xfff) {
+      _lastMs += 1;
+      _seq = 0;
+    }
+  }
+  const hi = _MathFloor(_lastMs / 0x10000);
+  const lo = _lastMs - hi * 0x10000;
+  const b0 = (hi >>> 24) & 0xff;
+  const b1 = (hi >>> 16) & 0xff;
+  const b2 = (hi >>> 8) & 0xff;
+  const b3 = hi & 0xff;
+  const b4 = (lo >>> 8) & 0xff;
+  const b5 = lo & 0xff;
+  const b6 = 0x70 | ((_seq >>> 8) & 0x0f);
+  const b7 = _seq & 0xff;
+  const b8 = 0x80 | (r[0] & 0x3f);
+  return _hexByte(b0) + _hexByte(b1) + _hexByte(b2) + _hexByte(b3) + "-"
+    + _hexByte(b4) + _hexByte(b5) + "-"
+    + _hexByte(b6) + _hexByte(b7) + "-"
+    + _hexByte(b8) + _hexByte(r[1]) + "-"
+    + _hexByte(r[2]) + _hexByte(r[3]) + _hexByte(r[4]) + _hexByte(r[5]) + _hexByte(r[6]) + _hexByte(r[7]);
+}
+
+export function validate(s) {
+  if (_op !== null) return _Boolean(_op(3, _String(s)));
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(_String(s));
+}
 """
 
 pub const MOD_DOTENV_JS: str = """
-export function parse(source) {
-  const raw = globalThis.__vael_op(4, String(source));
-  return JSON.parse(raw);
+import * as _env from "vael:os/env";
+
+function _unescapeQuoted(str, quote) {
+  let out = "";
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === "\\\\" && i + 1 < str.length) {
+      const next = str[i + 1];
+      if (next === "n") { out += "\\n"; i += 1; continue; }
+      if (next === "r") { out += "\\r"; i += 1; continue; }
+      if (next === "t") { out += "\\t"; i += 1; continue; }
+      if (next === "0") { out += "\\0"; i += 1; continue; }
+      if (next === "\\\\") { out += "\\\\"; i += 1; continue; }
+      if (next === quote) { out += quote; i += 1; continue; }
+      if (next === "$") { out += "$"; i += 1; continue; }
+    }
+    out += ch;
+  }
+  return out;
 }
-export default { parse };
+
+function _formatValue(val) {
+  const s = String(val);
+  if (s.includes("\\n") || s.includes("\\r") || s.includes("#") || s.includes('"') || s.includes("'") || s.startsWith(" ") || s.endsWith(" ")) {
+    const escaped = s
+      .replace(/\\\\/g, "\\\\\\\\")
+      .replace(/\\n/g, "\\\\n")
+      .replace(/\\r/g, "\\\\r")
+      .replace(/"/g, '\\\\"');
+    return '"' + escaped + '"';
+  }
+  return s;
+}
+
+function _renderVarLine(node, forceExport) {
+  const prefix = (forceExport || node.exported) ? "export " : "";
+  const valPart = node.rawValue !== undefined ? node.rawValue : _formatValue(node.value);
+  const commentPart = node.inlineComment !== undefined && node.inlineComment !== null
+    ? " # " + node.inlineComment
+    : "";
+  return prefix + node.key + "=" + valPart + commentPart;
+}
+
+function _parseNodes(source) {
+  const src = String(source);
+  const nodes = [];
+  const len = src.length;
+  let pos = 0;
+  let line = 1;
+
+  while (pos < len) {
+    const lineStart = pos;
+    const startLine = line;
+    let lineEnd = pos;
+    while (lineEnd < len && src[lineEnd] !== "\\n" && src[lineEnd] !== "\\r") {
+      lineEnd += 1;
+    }
+    const rawLine = src.slice(lineStart, lineEnd);
+    let nextPos = lineEnd;
+    if (nextPos < len && src[nextPos] === "\\r") nextPos += 1;
+    if (nextPos < len && src[nextPos] === "\\n") nextPos += 1;
+
+    const trimmed = rawLine.trim();
+    if (trimmed === "") {
+      nodes.push({ kind: "blank", raw: rawLine, span: { line: startLine, column: 1 } });
+      pos = nextPos;
+      line += 1;
+      continue;
+    }
+    if (trimmed.startsWith("#")) {
+      let text = trimmed.slice(1);
+      if (text.startsWith(" ")) text = text.slice(1);
+      nodes.push({ kind: "comment", text, raw: rawLine, span: { line: startLine, column: 1 } });
+      pos = nextPos;
+      line += 1;
+      continue;
+    }
+
+    let work = rawLine.trimStart();
+    let exported = false;
+    if (work.startsWith("export") && work.length > 6 && (work[6] === " " || work[6] === "\\t")) {
+      exported = true;
+      work = work.slice(6).trimStart();
+    }
+
+    const eqIdx = work.indexOf("=");
+    if (eqIdx <= 0) {
+      nodes.push({
+        kind: "invalid",
+        raw: rawLine,
+        message: "expected KEY=VALUE assignment",
+        span: { line: startLine, column: 1 },
+      });
+      pos = nextPos;
+      line += 1;
+      continue;
+    }
+
+    const key = work.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) {
+      nodes.push({
+        kind: "invalid",
+        raw: rawLine,
+        message: "invalid environment variable name",
+        span: { line: startLine, column: 1 },
+      });
+      pos = nextPos;
+      line += 1;
+      continue;
+    }
+
+    // Locate '=' in the original source starting at lineStart
+    const absEq = src.indexOf("=", lineStart);
+    let valStart = absEq + 1;
+    while (valStart < len && (src[valStart] === " " || src[valStart] === "\\t")) {
+      valStart += 1;
+    }
+
+    const firstCh = valStart < len ? src[valStart] : "";
+    if (firstCh === '"' || firstCh === "'" || firstCh === "`") {
+      const quote = firstCh;
+      let cur = valStart + 1;
+      let closed = false;
+      let valBody = "";
+      let curLine = startLine;
+      while (cur < len) {
+        const c = src[cur];
+        if (quote !== "'" && c === "\\\\" && cur + 1 < len) {
+          valBody += c + src[cur + 1];
+          if (src[cur + 1] === "\\n") curLine += 1;
+          cur += 2;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          cur += 1;
+          break;
+        }
+        if (c === "\\n") curLine += 1;
+        valBody += c;
+        cur += 1;
+      }
+      if (!closed) {
+        nodes.push({
+          kind: "invalid",
+          raw: src.slice(lineStart, cur),
+          message: "unterminated quoted value",
+          span: { line: startLine, column: 1 },
+        });
+        pos = cur;
+        line = curLine + 1;
+        continue;
+      }
+      // Consume rest of the closing line for optional inline comment
+      let tailEnd = cur;
+      while (tailEnd < len && src[tailEnd] !== "\\n" && src[tailEnd] !== "\\r") {
+        tailEnd += 1;
+      }
+      const tail = src.slice(cur, tailEnd).trim();
+      let inlineComment = null;
+      if (tail.startsWith("#")) {
+        inlineComment = tail.slice(1);
+        if (inlineComment.startsWith(" ")) inlineComment = inlineComment.slice(1);
+      }
+      const value = quote === "'" ? valBody : _unescapeQuoted(valBody, quote);
+      const rawEntry = src.slice(lineStart, tailEnd);
+      const rawValue = quote + valBody + quote;
+      nodes.push({
+        kind: "variable",
+        key,
+        value,
+        exported,
+        quote,
+        inlineComment,
+        raw: rawEntry,
+        rawValue,
+        span: { line: startLine, column: 1 },
+      });
+      pos = tailEnd;
+      if (pos < len && src[pos] === "\\r") pos += 1;
+      if (pos < len && src[pos] === "\\n") pos += 1;
+      line = curLine + 1;
+      continue;
+    }
+
+    // Unquoted value on single line
+    const rest = work.slice(eqIdx + 1);
+    let inlineComment = null;
+    let valPart = rest;
+    for (let i = 0; i < rest.length; i += 1) {
+      if (rest[i] === "#" && (i === 0 || rest[i - 1] === " " || rest[i - 1] === "\\t")) {
+        valPart = rest.slice(0, i);
+        inlineComment = rest.slice(i + 1);
+        if (inlineComment.startsWith(" ")) inlineComment = inlineComment.slice(1);
+        break;
+      }
+    }
+    const value = valPart.trim();
+    nodes.push({
+      kind: "variable",
+      key,
+      value,
+      exported,
+      quote: null,
+      inlineComment,
+      raw: rawLine,
+      rawValue: value,
+      span: { line: startLine, column: 1 },
+    });
+    pos = nextPos;
+    line += 1;
+  }
+
+  return { nodes, trailingNewline: src.endsWith("\\n") };
+}
+
+export class DotenvDocument {
+  constructor(source = "") {
+    const src = String(source);
+    this._source = src;
+    if (src.length > 0) {
+      const parsed = _parseNodes(src);
+      this._nodes = parsed.nodes;
+      this._trailingNewline = parsed.trailingNewline;
+    } else {
+      this._nodes = [];
+      this._trailingNewline = false;
+    }
+  }
+
+  get source() {
+    return this._source;
+  }
+
+  get length() {
+    return this._nodes.length;
+  }
+
+  at(index) {
+    if (index < 0 || index >= this._nodes.length) return undefined;
+    return this._nodes[index];
+  }
+
+  nodes() {
+    return this._nodes.slice();
+  }
+
+  toArray() {
+    return this._nodes.slice();
+  }
+
+  keys() {
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      const n = this._nodes[i];
+      if (n.kind === "variable" && !seen.has(n.key)) {
+        seen.add(n.key);
+        out.push(n.key);
+      }
+    }
+    return out;
+  }
+
+  comments() {
+    const out = [];
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      const n = this._nodes[i];
+      if (n.kind === "comment") {
+        out.push(n.text);
+      } else if (n.kind === "variable" && n.inlineComment !== null && n.inlineComment !== undefined) {
+        out.push(n.inlineComment);
+      }
+    }
+    return out;
+  }
+
+  has(key) {
+    const k = String(key);
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      if (this._nodes[i].kind === "variable" && this._nodes[i].key === k) return true;
+    }
+    return false;
+  }
+
+  get(key) {
+    const k = String(key);
+    let found = undefined;
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      if (this._nodes[i].kind === "variable" && this._nodes[i].key === k) {
+        found = this._nodes[i].value;
+      }
+    }
+    return found;
+  }
+
+  set(key, value) {
+    const k = String(key);
+    const v = String(value);
+    for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
+      const n = this._nodes[i];
+      if (n.kind === "variable" && n.key === k) {
+        n.value = v;
+        n.rawValue = _formatValue(v);
+        n.raw = _renderVarLine(n, false);
+        return this;
+      }
+    }
+    return this.addVariable(k, v);
+  }
+
+  remove(key) {
+    const k = String(key);
+    const before = this._nodes.length;
+    this._nodes = this._nodes.filter((n) => !(n.kind === "variable" && n.key === k));
+    return this._nodes.length < before;
+  }
+
+  firstInvalid() {
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      if (this._nodes[i].kind === "invalid") return this._nodes[i];
+    }
+    return undefined;
+  }
+
+  addBlank() {
+    this._nodes.push({ kind: "blank", raw: "", span: { line: this._nodes.length + 1, column: 1 } });
+    return this;
+  }
+
+  addComment(text) {
+    const t = String(text);
+    this._nodes.push({
+      kind: "comment",
+      text: t,
+      raw: "# " + t,
+      span: { line: this._nodes.length + 1, column: 1 },
+    });
+    return this;
+  }
+
+  addVariable(key, value) {
+    const k = String(key);
+    const v = String(value);
+    const node = {
+      kind: "variable",
+      key: k,
+      value: v,
+      exported: false,
+      quote: null,
+      inlineComment: null,
+      rawValue: _formatValue(v),
+      raw: "",
+      span: { line: this._nodes.length + 1, column: 1 },
+    };
+    node.raw = _renderVarLine(node, false);
+    this._nodes.push(node);
+    return this;
+  }
+
+  addExportedVariable(key, value) {
+    const k = String(key);
+    const v = String(value);
+    const node = {
+      kind: "variable",
+      key: k,
+      value: v,
+      exported: true,
+      quote: null,
+      inlineComment: null,
+      rawValue: _formatValue(v),
+      raw: "",
+      span: { line: this._nodes.length + 1, column: 1 },
+    };
+    node.raw = _renderVarLine(node, false);
+    this._nodes.push(node);
+    return this;
+  }
+
+  addInlineComment(text) {
+    const t = String(text);
+    for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
+      const n = this._nodes[i];
+      if (n.kind === "variable") {
+        n.inlineComment = t;
+        n.raw = _renderVarLine(n, false);
+        return this;
+      }
+    }
+    return this;
+  }
+
+  merge(other) {
+    const entries = other instanceof DotenvDocument
+      ? Object.entries(other.toObject())
+      : Object.entries(other || {});
+    for (let i = 0; i < entries.length; i += 1) {
+      const [k, v] = entries[i];
+      if (v !== undefined) this.set(k, String(v));
+    }
+    return this;
+  }
+
+  toObject() {
+    const out = {};
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      const n = this._nodes[i];
+      if (n.kind === "variable") out[n.key] = n.value;
+    }
+    return out;
+  }
+
+  _render(forceExport) {
+    const lines = [];
+    for (let i = 0; i < this._nodes.length; i += 1) {
+      const n = this._nodes[i];
+      if (n.kind === "variable") {
+        lines.push(forceExport ? _renderVarLine(n, true) : n.raw);
+      } else if (n.kind === "comment") {
+        lines.push(n.raw);
+      } else if (n.kind === "blank") {
+        lines.push(n.raw);
+      } else if (n.kind === "invalid") {
+        lines.push(n.raw);
+      }
+    }
+    const body = lines.join("\\n");
+    return this._trailingNewline ? body + "\\n" : body;
+  }
+
+  toString() {
+    return this._render(false);
+  }
+
+  toExports() {
+    return this._render(true);
+  }
+
+  close() {}
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  DotenvDocument.prototype[Symbol.dispose] = function () { this.close(); };
+}
+
+export function parseDocument(source) {
+  return new DotenvDocument(source);
+}
+
+export function parse(source) {
+  return parseDocument(source).toObject();
+}
+
+export function stringifyDocument(doc) {
+  if (!(doc instanceof DotenvDocument)) {
+    throw new TypeError("stringifyDocument requires a DotenvDocument");
+  }
+  return doc.toString();
+}
+
+export function stringify(input) {
+  if (input instanceof DotenvDocument) return input.toString();
+  if (input === null || typeof input !== "object") {
+    throw new TypeError("stringify requires a DotenvDocument or object");
+  }
+  const lines = [];
+  const keys = Object.keys(input);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = input[k];
+    if (v === undefined) continue;
+    lines.push(k + "=" + _formatValue(v));
+  }
+  return lines.join("\\n");
+}
+
+function _expandValue(raw, lookup, store, depth) {
+  if (depth > 64) return raw;
+  let out = "";
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    if (raw[i] === "\\\\" && i + 1 < len && raw[i + 1] === "$") {
+      out += "$";
+      i += 2;
+      continue;
+    }
+    if (raw[i] === "$") {
+      if (i + 1 < len && raw[i + 1] === "{") {
+        // Find matching closing brace supporting nested brace expressions
+        let braceDepth = 1;
+        let j = i + 2;
+        while (j < len && braceDepth > 0) {
+          if (raw[j] === "\\\\" && j + 1 < len) { j += 2; continue; }
+          if (raw[j] === "$" && j + 1 < len && raw[j + 1] === "{") { braceDepth += 1; j += 2; continue; }
+          if (raw[j] === "}") { braceDepth -= 1; if (braceDepth === 0) break; }
+          j += 1;
+        }
+        if (braceDepth === 0) {
+          const expr = raw.slice(i + 2, j);
+          const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:(:[-=?+]|[-=?+])([\\s\\S]*))?$/.exec(expr);
+          if (m) {
+            const varName = m[1];
+            const op = m[2] || "";
+            const arg = m[3] !== undefined ? m[3] : "";
+            const current = lookup(varName);
+            const isSet = current !== undefined;
+            const isNonEmpty = current !== undefined && current !== "";
+            if (op === "") {
+              out += isSet ? _expandValue(current, lookup, store, depth + 1) : "";
+            } else if (op === ":-") {
+              out += isNonEmpty
+                ? _expandValue(current, lookup, store, depth + 1)
+                : _expandValue(arg, lookup, store, depth + 1);
+            } else if (op === "-") {
+              out += isSet
+                ? _expandValue(current, lookup, store, depth + 1)
+                : _expandValue(arg, lookup, store, depth + 1);
+            } else if (op === ":=") {
+              if (isNonEmpty) {
+                out += _expandValue(current, lookup, store, depth + 1);
+              } else {
+                const resolved = _expandValue(arg, lookup, store, depth + 1);
+                store(varName, resolved);
+                out += resolved;
+              }
+            } else if (op === "=") {
+              if (isSet) {
+                out += _expandValue(current, lookup, store, depth + 1);
+              } else {
+                const resolved = _expandValue(arg, lookup, store, depth + 1);
+                store(varName, resolved);
+                out += resolved;
+              }
+            } else if (op === ":+") {
+              out += isNonEmpty ? _expandValue(arg, lookup, store, depth + 1) : "";
+            } else if (op === "+") {
+              out += isSet ? _expandValue(arg, lookup, store, depth + 1) : "";
+            } else if (op === ":?" || op === "?") {
+              const ok = op === ":?" ? isNonEmpty : isSet;
+              if (!ok) {
+                throw new Error(arg || (varName + " is not set"));
+              }
+              out += _expandValue(current, lookup, store, depth + 1);
+            }
+            i = j + 1;
+            continue;
+          }
+        }
+      } else if (i + 1 < len && /[A-Za-z_]/.test(raw[i + 1])) {
+        let j = i + 1;
+        while (j < len && /[A-Za-z0-9_]/.test(raw[j])) j += 1;
+        const varName = raw.slice(i + 1, j);
+        const current = lookup(varName);
+        out += current !== undefined ? _expandValue(current, lookup, store, depth + 1) : "";
+        i = j;
+        continue;
+      }
+    }
+    out += raw[i];
+    i += 1;
+  }
+  return out;
+}
+
+export function expand(data, options = {}) {
+  const src = data instanceof DotenvDocument ? data.toObject() : data;
+  if (src === null || typeof src !== "object") {
+    throw new TypeError("expand requires an object or DotenvDocument");
+  }
+  const customGet = options && typeof options.get === "function" ? options.get : null;
+  const customSet = options && typeof options.set === "function" ? options.set : null;
+  const out = {};
+  const keys = Object.keys(src);
+  const lookup = (k) => {
+    if (Object.prototype.hasOwnProperty.call(out, k)) return out[k];
+    if (Object.prototype.hasOwnProperty.call(src, k) && src[k] !== undefined) return String(src[k]);
+    return customGet ? customGet(k) : _env.get(k);
+  };
+  const store = (k, v) => {
+    if (customSet) customSet(k, v);
+    else _env.set(k, v);
+  };
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = src[k];
+    if (v === undefined) continue;
+    out[k] = _expandValue(String(v), lookup, store, 0);
+  }
+  return out;
+}
+
+export function load(source, options = {}) {
+  const shouldOverride = Boolean(options && options.override === true);
+  const shouldExpand = !(options && options.expand === false);
+  let rawObj;
+  if (typeof source === "string") {
+    rawObj = parse(source);
+  } else if (source instanceof DotenvDocument) {
+    rawObj = source.toObject();
+  } else if (source !== null && typeof source === "object") {
+    rawObj = {};
+    const keys = Object.keys(source);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (source[k] !== undefined) rawObj[k] = String(source[k]);
+    }
+  } else {
+    throw new TypeError("load requires a string, DotenvDocument, or object");
+  }
+  const finalData = shouldExpand ? expand(rawObj) : rawObj;
+  const keys = Object.keys(finalData);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (shouldOverride || !_env.has(k)) {
+      _env.set(k, finalData[k]);
+    }
+  }
+  return finalData;
+}
 """
 
 pub const MOD_FS_JS: str = """
+const _getOwnDesc = Object.getOwnPropertyDescriptor;
+const _hasOwn = Object.prototype.hasOwnProperty;
+
+function _ownErrorCode(err) {
+  if (err === null || (typeof err !== "object" && typeof err !== "function")) return undefined;
+  const hub = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (hub && typeof hub.isProxy === "function" && hub.isProxy(err)) return undefined;
+  let desc;
+  try {
+    desc = _getOwnDesc(err, "code");
+  } catch {
+    return undefined;
+  }
+  if (!desc || !_hasOwn.call(desc, "value")) return undefined;
+  return typeof desc.value === "string" ? desc.value : undefined;
+}
+
+export class NotFoundError extends Error {
+  constructor(message, cause) {
+    super(message !== undefined ? String(message) : "File or directory not found");
+    this.name = "NotFoundError";
+    this.code = "VAEL_FS_NOT_FOUND";
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+export class AlreadyExistsError extends Error {
+  constructor(message, cause) {
+    super(message !== undefined ? String(message) : "File or directory already exists");
+    this.name = "AlreadyExistsError";
+    this.code = "VAEL_FS_ALREADY_EXISTS";
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+export class SubdirectoryMoveError extends Error {
+  constructor(message, cause) {
+    super(message !== undefined ? String(message) : "Cannot move directory into a subdirectory of itself");
+    this.name = "SubdirectoryMoveError";
+    this.code = "VAEL_FS_INVALID_ARGUMENT";
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+export class WalkError extends Error {
+  constructor(cause, root) {
+    super(cause && cause.message ? String(cause.message) : "Walk failed");
+    this.name = "WalkError";
+    this.code = (cause && typeof cause.code === "string") ? cause.code : "VAEL_FS_IO";
+    this.cause = cause;
+    this.root = root;
+  }
+}
+
+export function isNotFoundError(err) {
+  const code = _ownErrorCode(err);
+  return code === "ENOENT" || code === "VAEL_FS_NOT_FOUND";
+}
+
+export function isAlreadyExistsError(err) {
+  const code = _ownErrorCode(err);
+  return code === "EEXIST" || code === "VAEL_FS_ALREADY_EXISTS";
+}
+
+export function isPermissionDeniedError(err) {
+  const code = _ownErrorCode(err);
+  return code === "EACCES" || code === "EPERM" || code === "VAEL_FS_PERMISSION_DENIED";
+}
+
 export function readTextFileSync(path) { return globalThis.__vael_op(7, String(path)); }
 export function writeTextFileSync(path, content) { globalThis.__vael_op(8, String(path), String(content)); }
 export function existsSync(path) { return Boolean(globalThis.__vael_op(9, String(path))); }
-export function mkdirSync(path) { globalThis.__vael_op(10, String(path)); }
+export function mkdirSync(path, _options) { globalThis.__vael_op(10, String(path)); }
+export function statSync(path) {
+  const p = String(path);
+  if (!existsSync(p)) {
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  try {
+    const raw = JSON.parse(globalThis.__vael_op(39, "stat", p));
+    return {
+      isFile: Boolean(raw.isFile),
+      isDirectory: Boolean(raw.isDirectory),
+      isSymlink: false,
+      size: Number(raw.size) || 0,
+    };
+  } catch (err) {
+    if (!existsSync(p)) {
+      throw new NotFoundError("No such file or directory: " + p, err);
+    }
+    throw err;
+  }
+}
+export function rmSync(path, options) {
+  const p = String(path);
+  const recursive = Boolean(options && options.recursive === true);
+  const force = Boolean(options && options.force === true);
+  if (!existsSync(p)) {
+    if (force) return;
+    throw new NotFoundError("No such file or directory: " + p);
+  }
+  globalThis.__vael_op(39, "rm", p, recursive);
+}
 export async function readTextFile(path) { return readTextFileSync(path); }
 export async function writeTextFile(path, content) { writeTextFileSync(path, content); }
 export async function exists(path) { return existsSync(path); }
-export async function mkdir(path) { mkdirSync(path); }
-export default { readTextFileSync, writeTextFileSync, existsSync, mkdirSync, readTextFile, writeTextFile, exists, mkdir };
+export async function mkdir(path, options) { mkdirSync(path, options); }
+export async function stat(path) { return statSync(path); }
+export async function rm(path, options) { rmSync(path, options); }
+export default {
+  NotFoundError,
+  AlreadyExistsError,
+  SubdirectoryMoveError,
+  WalkError,
+  isNotFoundError,
+  isAlreadyExistsError,
+  isPermissionDeniedError,
+  readTextFileSync,
+  writeTextFileSync,
+  existsSync,
+  mkdirSync,
+  statSync,
+  rmSync,
+  readTextFile,
+  writeTextFile,
+  exists,
+  mkdir,
+  stat,
+  rm,
+};
 """
 
 pub const MOD_ENV_JS: str = """
@@ -42,7 +862,45 @@ export default { get, has };
 
 pub const MOD_CRYPTO_JS: str = """
 export function sha256Hex(text) { return globalThis.__vael_op(13, String(text)); }
-export function randomBytes(n) { return globalThis.__vael_op(14, Number(n)); }
+export function randomBytes(n) {
+  if (typeof n !== "number") throw new TypeError("randomBytes size must be a number");
+  if (!Number.isInteger(n) || n < 0 || n > 64 * 1024 * 1024) {
+    throw new RangeError("randomBytes size out of range");
+  }
+  if (n === 0) return new Uint8Array(0);
+  return globalThis.__vael_op(14, n);
+}
+export function generateEnvelopeKey() {
+  if (arguments.length !== 0) throw new TypeError("generateEnvelopeKey takes no arguments");
+  return randomBytes(32);
+}
+export function timingSafeEqual(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
+    throw new TypeError("timingSafeEqual requires Uint8Array arguments");
+  }
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+export function randomInt(min, max) {
+  let lo = 0;
+  let hi = min;
+  if (arguments.length >= 2) {
+    lo = min;
+    hi = max;
+  }
+  if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || hi <= lo) {
+    throw new RangeError("randomInt range invalid");
+  }
+  const range = hi - lo;
+  const bytes = randomBytes(6);
+  let val = 0;
+  for (let i = 0; i < 6; i += 1) val = val * 256 + bytes[i];
+  return lo + (val % range);
+}
 export function ageKeygen() {
   return JSON.parse(globalThis.__vael_op(41, "crypto_ext", "age_keygen"));
 }
@@ -66,6 +924,9 @@ export function aesGcmDecrypt(params, ciphertextHex) {
 export default {
   sha256Hex,
   randomBytes,
+  generateEnvelopeKey,
+  timingSafeEqual,
+  randomInt,
   ageKeygen,
   ageEncrypt,
   ageDecrypt,
@@ -83,7 +944,7 @@ export const platform = _info.platform;
 export const arch = _info.arch;
 export const DARWIN = platform === "darwin";
 export const LINUX = platform === "linux";
-export const WINDOWS = platform === "win32";
+export const WINDOWS = platform === "win32" || platform === "windows";
 export const FREEBSD = platform === "freebsd";
 export const UNIX = !WINDOWS;
 export const isWindows = WINDOWS;
@@ -92,35 +953,89 @@ export const isLinux = LINUX;
 export const EOL = WINDOWS ? "\\r\\n" : "\\n";
 export const PATH_SEP = WINDOWS ? ";" : ":";
 export const DIR_SEP = WINDOWS ? "\\\\" : "/";
-export const DEV_NULL = WINDOWS ? "\\\\\\\\.\\\\NUL" : "/dev/null";
+export const DEV_NULL = WINDOWS ? "\\\\\\\\.\\\\nul" : "/dev/null";
 export const EXE_EXT = WINDOWS ? ".exe" : "";
-export default {
-  platform,
-  arch,
-  DARWIN,
-  LINUX,
-  WINDOWS,
-  FREEBSD,
-  UNIX,
-  isWindows,
-  isMacOS,
-  isLinux,
-  EOL,
-  PATH_SEP,
-  DIR_SEP,
-  DEV_NULL,
-  EXE_EXT,
-};
 """
 
 pub const MOD_EXEC_JS: str = """
+export class CommandError extends Error {
+  constructor(message, code = "VAEL_EXEC_FAILED", output = undefined) {
+    super(message !== undefined ? String(message) : "Command failed");
+    this.name = "CommandError";
+    this.code = String(code);
+    if (output !== undefined) {
+      this.output = output;
+      if (typeof output.code === "number") this.exitCode = output.code;
+    }
+  }
+}
+
+export class NotFoundOnPathError extends CommandError {
+  constructor(command) {
+    super("Executable not found on PATH: " + String(command), "VAEL_EXEC_NOT_FOUND");
+    this.name = "NotFoundOnPathError";
+  }
+}
+
+export function splitArgs(input) {
+  const s = String(input);
+  const out = [];
+  let cur = "";
+  let quote = null;
+  let hasToken = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else if (quote === '"' && ch === "\\\\" && i + 1 < s.length) {
+        cur += s[i + 1];
+        i += 1;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\\t" || ch === "\\n" || ch === "\\r") {
+      if (hasToken) {
+        out.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\\\" && i + 1 < s.length) {
+      cur += s[i + 1];
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) out.push(cur);
+  return out;
+}
+
+export function isNotFoundError(err) {
+  if (!err || typeof err !== "object") return false;
+  const desc = Object.getOwnPropertyDescriptor(err, "code");
+  if (!desc || !Object.prototype.hasOwnProperty.call(desc, "value")) return false;
+  return desc.value === "VAEL_EXEC_NOT_FOUND" || desc.value === "ENOENT";
+}
+
 export function execSync(commandLine) {
   return JSON.parse(globalThis.__vael_op(17, String(commandLine)));
 }
 export async function exec(commandLine) {
   return execSync(commandLine);
 }
-export default { execSync, exec };
+export default { CommandError, NotFoundOnPathError, splitArgs, isNotFoundError, execSync, exec };
 """
 
 pub const MOD_SQLITE_JS: str = """

@@ -111,6 +111,43 @@ const __promiseHooks = // Bootstrap-owned promise-hook carrier. Engines evaluate
     });
 })();
 
+const __knownProxies = new WeakSet();
+const __proxyWeakAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+const __proxyWeakHas = Function.prototype.call.bind(WeakSet.prototype.has);
+const __proxyReflectConstruct = Reflect.construct;
+(function __installProxyTracker() {
+  const OrigProxy = globalThis.Proxy;
+  if (typeof OrigProxy !== "function") return;
+  const sym = Symbol.for("vael.internal.proxyTrackerInstalled");
+  if (OrigProxy[sym]) return;
+  const origRevocable = OrigProxy.revocable;
+  if (typeof origRevocable === "function") {
+    Object.defineProperty(OrigProxy, "revocable", {
+      value: function revocable(target, handler) {
+        const res = origRevocable(target, handler);
+        if (res && res.proxy) __proxyWeakAdd(__knownProxies, res.proxy);
+        return res;
+      },
+      writable: true,
+      configurable: true,
+    });
+  }
+  const TrackedProxy = new OrigProxy(OrigProxy, {
+    construct(target, args, newTarget) {
+      const p = __proxyReflectConstruct(target, args, newTarget);
+      __proxyWeakAdd(__knownProxies, p);
+      return p;
+    },
+  });
+  Object.defineProperty(OrigProxy, sym, { value: true, enumerable: false });
+  globalThis.Proxy = TrackedProxy;
+})();
+function __vaelIsProxy(val) {
+  if (val === null || (typeof val !== "object" && typeof val !== "function")) return false;
+  return __proxyWeakHas(__knownProxies, val) === true;
+}
+
+const __pDefineProperty = Object.defineProperty;
 const __primordials = Object.freeze({
   __proto__: null,
   Error,
@@ -124,6 +161,10 @@ const __primordials = Object.freeze({
   Promise,
   Uint8Array,
   uint8ArrayProto: Uint8Array.prototype,
+  URL: typeof URL === "function" ? URL : null,
+  urlOriginGet: typeof URL === "function" && Object.getOwnPropertyDescriptor(URL.prototype, "origin")
+    ? Function.prototype.call.bind(Object.getOwnPropertyDescriptor(URL.prototype, "origin").get)
+    : null,
   objectCreate: Object.create,
   objectDefineProperty: Object.defineProperty,
   objectFreeze: Object.freeze,
@@ -136,7 +177,20 @@ const __primordials = Object.freeze({
     ? Object.hasOwn
     : Function.prototype.call.bind(Object.prototype.hasOwnProperty),
   arrayIsArray: Array.isArray,
-  arrayPush: Function.prototype.call.bind(Array.prototype.push),
+  arrayPush(arr) {
+    let len = arr.length;
+    for (let i = 1; i < arguments.length; i += 1) {
+      __pDefineProperty(arr, len, {
+        __proto__: null,
+        value: arguments[i],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      len += 1;
+    }
+    return len;
+  },
   arraySlice: Function.prototype.call.bind(Array.prototype.slice),
   arrayJoin: Function.prototype.call.bind(Array.prototype.join),
   jsonParse: JSON.parse,
@@ -176,6 +230,7 @@ const __primordials = Object.freeze({
 });
 
 const __logFiles = new Map();
+const __logFilesSet = Function.prototype.call.bind(Map.prototype.set);
 let __nextLogFileId = 1;
 
 function __logFileOpen(path, maxBytes, maxFiles, append) {
@@ -188,7 +243,7 @@ function __logFileOpen(path, maxBytes, maxFiles, append) {
       }
     } catch { /* start empty */ }
   }
-  __logFiles.set(id, { path: String(path), maxBytes, maxFiles, buf, closed: false });
+  __logFilesSet(__logFiles, id, { path: String(path), maxBytes, maxFiles, buf, closed: false });
   return id;
 }
 
@@ -1031,6 +1086,9 @@ function installVaelTelemetry(host, promiseHooks) {
         const origThen = current;
         function patchedThen(onFulfilled, onRejected) {
             const captured = currentCtx;
+            if (captured === undefined) {
+                return reflectApply(origThen, this, [onFulfilled, onRejected]);
+            }
             const wrap = (cb) => (typeof cb === "function"
                 ? function wrappedTelemetryCallback(value) {
                     const prev = currentCtx;
@@ -1038,7 +1096,7 @@ function installVaelTelemetry(host, promiseHooks) {
                     try {
                         return cb(value);
                     } finally {
-                        currentCtx = prev;
+                        if (currentCtx === captured) currentCtx = prev;
                     }
                 }
                 : cb);
@@ -1050,6 +1108,51 @@ function installVaelTelemetry(host, promiseHooks) {
             writable: true,
             configurable: true,
         });
+        const stMarker = Symbol.for("vael.telemetry.setTimeoutPatched");
+        const origSetTimeout = globalThis.setTimeout;
+        if (typeof origSetTimeout === "function" && !origSetTimeout[stMarker]) {
+            const scheduleMicrotask = promiseHooksCarrier && typeof promiseHooksCarrier.scheduleMicrotask === "function"
+                ? promiseHooksCarrier.scheduleMicrotask
+                : (fn) => bootPromiseThen(resolvedPromise(), fn);
+            function patchedSetTimeout(fn, delay, ...rest) {
+                if (typeof fn !== "function") {
+                    return reflectApply(origSetTimeout, globalThis, [fn, delay, ...rest]);
+                }
+                const captured = currentCtx;
+                if (captured === undefined) {
+                    return reflectApply(origSetTimeout, globalThis, [fn, delay, ...rest]);
+                }
+                function wrappedTimer(...cbArgs) {
+                    currentCtx = captured;
+                    let threw = false;
+                    try {
+                        return reflectApply(fn, this, cbArgs);
+                    } catch (err) {
+                        threw = true;
+                        currentCtx = undefined;
+                        throw err;
+                    } finally {
+                        if (!threw) {
+                            scheduleMicrotask(() => {
+                                if (currentCtx === captured) currentCtx = undefined;
+                            });
+                        }
+                    }
+                }
+                currentCtx = undefined;
+                try {
+                    return reflectApply(origSetTimeout, globalThis, [wrappedTimer, delay, ...rest]);
+                } finally {
+                    currentCtx = captured;
+                }
+            }
+            defineProperty(patchedSetTimeout, stMarker, { value: true });
+            defineProperty(globalThis, "setTimeout", {
+                value: patchedSetTimeout,
+                writable: true,
+                configurable: true,
+            });
+        }
     }
 
     if (!carrierAls) {
@@ -7249,14 +7352,20 @@ const __bundle = installVaelTelemetry(
   __promiseHooks,
 );
 
-export const __vael_telemetry = Object.freeze({
-  __proto__: null,
-  log: __bundle.log,
-  logFile: __bundle.logFile,
-  logJson: __bundle.logJson,
-  trace: __bundle.trace,
-  metrics: __bundle.metrics,
-  otelInternals: __capturedOtelInternals,
+Object.defineProperty(globalThis, Symbol.for("vael.telemetry.internal"), {
+  value: Object.freeze({
+    __proto__: null,
+    log: __bundle.log,
+    logFile: __bundle.logFile,
+    logJson: __bundle.logJson,
+    trace: __bundle.trace,
+    metrics: __bundle.metrics,
+    otelInternals: __capturedOtelInternals,
+    isProxy: __vaelIsProxy,
+  }),
+  writable: false,
+  enumerable: false,
+  configurable: false,
 });
 
 const __log = __bundle.log;
@@ -7285,38 +7394,38 @@ export const resetLogFilter = __log.resetLogFilter;
 export const setDefaultProvider = __log.setDefaultProvider;
 export const setGlobalLogger = __log.setGlobalLogger;
 export const setLogFilter = __log.setLogFilter;
-export default __log;
 """
 
 /// Built-in `vael:log/file` ES module (full parity).
 pub const MOD_LOG_FILE_JS: str = """
 // Full `vael:log/file` built-in module sharing state with `vael:log`.
-import { __vael_telemetry } from "vael:log";
+import "vael:log";
+const __vael_telemetry = globalThis[Symbol.for("vael.telemetry.internal")];
 
 const __logFile = __vael_telemetry.logFile;
 export const FileLogger = __logFile.FileLogger;
 export const FileProvider = __logFile.FileProvider;
 export const createFileLogger = __logFile.createFileLogger;
-export default __logFile;
 """
 
 /// Built-in `vael:log/json` ES module (full parity).
 pub const MOD_LOG_JSON_JS: str = """
 // Full `vael:log/json` built-in module sharing state with `vael:log`.
-import { __vael_telemetry } from "vael:log";
+import "vael:log";
+const __vael_telemetry = globalThis[Symbol.for("vael.telemetry.internal")];
 
 const __logJson = __vael_telemetry.logJson;
 export const JsonProvider = __logJson.JsonProvider;
 export const createJsonLogger = __logJson.createJsonLogger;
 export const formatJson = __logJson.formatJson;
 export const formatNdjson = __logJson.formatNdjson;
-export default __logJson;
 """
 
 /// Built-in `vael:trace` ES module (full parity).
 pub const MOD_TRACE_JS: str = """
 // Full `vael:trace` built-in module sharing state with `vael:log`.
-import { __vael_telemetry } from "vael:log";
+import "vael:log";
+const __vael_telemetry = globalThis[Symbol.for("vael.telemetry.internal")];
 
 const __trace = __vael_telemetry.trace;
 export const ConsoleTracerProvider = __trace.ConsoleTracerProvider;
@@ -7347,13 +7456,13 @@ export const startSpan = __trace.startSpan;
 export const withBaggage = __trace.withBaggage;
 export const withContext = __trace.withContext;
 export const withSpan = __trace.withSpan;
-export default __trace;
 """
 
 /// Built-in `vael:metrics` ES module (full parity).
 pub const MOD_METRICS_JS: str = """
 // Full `vael:metrics` built-in module sharing state with `vael:log`.
-import { __vael_telemetry } from "vael:log";
+import "vael:log";
+const __vael_telemetry = globalThis[Symbol.for("vael.telemetry.internal")];
 
 const __metrics = __vael_telemetry.metrics;
 export const ConsoleMeterProvider = __metrics.ConsoleMeterProvider;
@@ -7367,13 +7476,13 @@ export const renderConsoleSummary = __metrics.renderConsoleSummary;
 export const renderPrometheus = __metrics.renderPrometheus;
 export const setMeterProvider = __metrics.setMeterProvider;
 export const snapshotMetrics = __metrics.snapshotMetrics;
-export default __metrics;
 """
 
 /// Built-in `vael:otel` ES module (full parity).
 pub const MOD_OTEL_JS: str = """
 // Full `vael:otel` built-in module (ported from vaeljs-builtins/src/otel.js).
-import { __vael_telemetry } from "vael:log";
+import "vael:log";
+const __vael_telemetry = globalThis[Symbol.for("vael.telemetry.internal")];
 
 function installOtel(ops, internals) {
     "use strict";
@@ -9309,6 +9418,32 @@ function installOtel(ops, internals) {
 }
 
 
+const __otelMapGet = Function.prototype.call.bind(Map.prototype.get);
+const __otelMapSet = Function.prototype.call.bind(Map.prototype.set);
+const __otelMapDelete = Function.prototype.call.bind(Map.prototype.delete);
+const __otelDefineProperty = Object.defineProperty;
+const __otelReflectApply = Reflect.apply;
+function __otelArrayPush(arr, value) {
+  const len = arr.length;
+  __otelDefineProperty(arr, len, {
+    __proto__: null,
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  return len + 1;
+}
+const __otelJsonParse = JSON.parse;
+const __otelJsonStringify = JSON.stringify;
+const __otelDateNow = Date.now;
+const __otelMathMax = Math.max;
+const __otelObjectAssign = Object.assign;
+const __otelPromiseResolve = Promise.resolve.bind(Promise);
+const __otelPromiseThen = Function.prototype.call.bind(Promise.prototype.then);
+const __otelSetTimeout = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
+const __otelClearTimeout = typeof globalThis.clearTimeout === "function" ? globalThis.clearTimeout : null;
+
 const __slots = new Map();
 const __tickets = new Map();
 const __timers = new Map();
@@ -9352,21 +9487,21 @@ async function __deliverBatch(slot, signal, items) {
   if (!items || items.length === 0) return { ok: true };
   const s = slot.stats[signal];
   s.inFlight += items.length;
-  s.queued = Math.max(0, s.queued - items.length);
+  s.queued = __otelMathMax(0, s.queued - items.length);
   const url = __signalPath(slot.endpoint, signal);
   if (!url || typeof globalThis.fetch !== "function") {
-    s.inFlight = Math.max(0, s.inFlight - items.length);
+    s.inFlight = __otelMathMax(0, s.inFlight - items.length);
     s.sent += items.length;
     return { ok: true };
   }
   try {
-    const headers = Object.assign({ "content-type": "application/json" }, slot.headers || {});
+    const headers = __otelObjectAssign({ "content-type": "application/json" }, slot.headers || {});
     const resp = await globalThis.fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify({ signal, items }),
+      body: __otelJsonStringify({ signal, items }),
     });
-    s.inFlight = Math.max(0, s.inFlight - items.length);
+    s.inFlight = __otelMathMax(0, s.inFlight - items.length);
     if (resp && resp.ok) {
       s.sent += items.length;
       return { ok: true };
@@ -9380,7 +9515,7 @@ async function __deliverBatch(slot, signal, items) {
       status: resp ? resp.status : 0,
     };
   } catch (err) {
-    s.inFlight = Math.max(0, s.inFlight - items.length);
+    s.inFlight = __otelMathMax(0, s.inFlight - items.length);
     s.failed += items.length;
     s.lastErrorCode = "VAEL_OTEL_NETWORK";
     return {
@@ -9396,7 +9531,7 @@ const __rawOtelOps = {
   prepare(optionsJson) {
     let cfg = {};
     try {
-      cfg = optionsJson ? JSON.parse(optionsJson) : {};
+      cfg = optionsJson ? __otelJsonParse(optionsJson) : {};
     } catch {
       return { ok: false, code: "VAEL_OTEL_CONFIG", message: "invalid OTLP options JSON" };
     }
@@ -9427,7 +9562,7 @@ const __rawOtelOps = {
         metrics: __emptySignalStats(),
       },
     };
-    __slots.set(id, slot);
+    __otelMapSet(__slots, id, slot);
     return {
       ok: true,
       value: {
@@ -9441,30 +9576,30 @@ const __rawOtelOps = {
     };
   },
   activate(id) {
-    const slot = __slots.get(id);
+    const slot = __otelMapGet(__slots, id);
     if (!slot) return { ok: false, code: "VAEL_OTEL_CLOSED" };
     slot.state = "running";
     return { ok: true, value: true };
   },
   cancel(id) {
-    const slot = __slots.get(id);
+    const slot = __otelMapGet(__slots, id);
     if (slot) {
       slot.state = "closed";
-      __slots.delete(id);
+      __otelMapDelete(__slots, id);
     }
     return { ok: true, value: true };
   },
   enqueue(id, signal, text) {
-    const slot = __slots.get(id);
+    const slot = __otelMapGet(__slots, id);
     if (!slot || slot.state !== "running") return { ok: false, code: "VAEL_OTEL_CLOSED" };
     if (!slot.queues[signal]) return { ok: false, code: "VAEL_OTEL_INTERNAL" };
-    slot.queues[signal].push(String(text));
+    __otelArrayPush(slot.queues[signal], String(text));
     slot.stats[signal].accepted += 1;
     slot.stats[signal].queued += 1;
     return { ok: true, value: true };
   },
   noteDrop(id, signal, reason, count) {
-    const slot = __slots.get(id);
+    const slot = __otelMapGet(__slots, id);
     if (!slot || !slot.stats[signal]) return { ok: true, value: true };
     const n = Number(count) || 1;
     if (reason === "sampled_out") slot.stats[signal].sampledOut += n;
@@ -9472,16 +9607,16 @@ const __rawOtelOps = {
     return { ok: true, value: true };
   },
   stats(id) {
-    const slot = __slots.get(id);
+    const slot = __otelMapGet(__slots, id);
     if (!slot) return { ok: false, code: "VAEL_OTEL_CLOSED" };
     return { ok: true, value: __slotStatsSnapshot(slot) };
   },
   begin(id, kind, timeoutMs) {
-    const slot = __slots.get(id);
+    const slot = __otelMapGet(__slots, id);
     if (!slot || slot.state === "closed") return { ok: false, code: "VAEL_OTEL_CLOSED" };
     const ticket = __nextTicketId++;
-    const deadline = Date.now() + (Number(timeoutMs) || 5000);
-    __tickets.set(ticket, {
+    const deadline = __otelDateNow() + (Number(timeoutMs) || 5000);
+    __otelMapSet(__tickets, ticket, {
       ticket,
       slotId: id,
       kind,
@@ -9492,9 +9627,9 @@ const __rawOtelOps = {
     return { ok: true, value: { ticket } };
   },
   seal(ticketId) {
-    const t = __tickets.get(ticketId);
+    const t = __otelMapGet(__tickets, ticketId);
     if (!t) return { ok: false, code: "VAEL_OTEL_INTERNAL" };
-    const slot = __slots.get(t.slotId);
+    const slot = __otelMapGet(__slots, t.slotId);
     if (!slot) {
       t.state = "ready";
       t.result = { ok: true };
@@ -9502,8 +9637,11 @@ const __rawOtelOps = {
     }
     const drain = async () => {
       let firstErr = null;
-      for (const sig of ["logs", "traces", "metrics"]) {
-        const batch = slot.queues[sig].splice(0, slot.queues[sig].length);
+      const sigs = ["logs", "traces", "metrics"];
+      for (let i = 0; i < sigs.length; i += 1) {
+        const sig = sigs[i];
+        const batch = slot.queues[sig];
+        slot.queues[sig] = [];
         if (batch.length > 0) {
           const res = await __deliverBatch(slot, sig, batch);
           if (!res.ok && !firstErr) firstErr = res;
@@ -9515,18 +9653,18 @@ const __rawOtelOps = {
       t.result = firstErr || { ok: true };
       t.state = "ready";
     };
-    Promise.resolve().then(drain);
+    __otelPromiseThen(__otelPromiseResolve(), drain);
     return { ok: true, value: true };
   },
   poll(ticketId) {
-    const t = __tickets.get(ticketId);
+    const t = __otelMapGet(__tickets, ticketId);
     if (!t) return { ok: true, value: { state: "consumed" } };
     if (t.state !== "ready") {
       return { ok: true, value: { state: "pending" } };
     }
-    const slot = __slots.get(t.slotId);
+    const slot = __otelMapGet(__slots, t.slotId);
     const stats = slot ? __slotStatsSnapshot(slot) : null;
-    __tickets.delete(ticketId);
+    __otelMapDelete(__tickets, ticketId);
     if (t.result && t.result.ok) {
       return { ok: true, value: { state: "ready", result: { ok: true }, stats } };
     }
@@ -9546,45 +9684,57 @@ const __rawOtelOps = {
     };
   },
   release(ticketId) {
-    __tickets.delete(ticketId);
+    __otelMapDelete(__tickets, ticketId);
     return { ok: true, value: true };
   },
   remaining(ticketId) {
-    const t = __tickets.get(ticketId);
+    const t = __otelMapGet(__tickets, ticketId);
     if (!t) return { ok: true, value: 0 };
-    return { ok: true, value: Math.max(0, t.deadline - Date.now()) };
+    return { ok: true, value: __otelMathMax(0, t.deadline - __otelDateNow()) };
   },
   schedule(ms, callback) {
     const id = __nextTimerId++;
-    if (typeof globalThis.setTimeout === "function") {
-      const h = globalThis.setTimeout(() => {
-        __timers.delete(id);
+    const entry = { __proto__: null, cancelled: false, handle: null };
+    __otelMapSet(__timers, id, entry);
+    if (ms <= 10 || __otelSetTimeout === null) {
+      __otelPromiseThen(__otelPromiseResolve(), () => {
+        if (entry.cancelled) return;
+        __otelMapDelete(__timers, id);
         callback();
-      }, ms);
-      __timers.set(id, h);
+      });
       return { ok: true, value: id };
     }
-    Promise.resolve().then(callback);
+    __otelPromiseThen(__otelPromiseResolve(), () => {
+      if (entry.cancelled) return;
+      entry.handle = __otelSetTimeout(() => {
+        if (entry.cancelled) return;
+        __otelMapDelete(__timers, id);
+        callback();
+      }, ms);
+    });
     return { ok: true, value: id };
   },
   cancelTimer(id) {
-    const h = __timers.get(id);
-    if (h !== undefined) {
-      __timers.delete(id);
-      if (typeof globalThis.clearTimeout === "function") globalThis.clearTimeout(h);
+    const entry = __otelMapGet(__timers, id);
+    if (entry !== undefined) {
+      entry.cancelled = true;
+      __otelMapDelete(__timers, id);
+      if (entry.handle !== null && __otelClearTimeout !== null) {
+        __otelClearTimeout(entry.handle);
+      }
     }
     return { ok: true, value: true };
   },
 };
 
 const __otelOps = {
-  isProxy() {
-    return false;
-  },
+  isProxy: __vael_telemetry.isProxy,
 };
 for (const __k of Object.keys(__rawOtelOps)) {
   const __fn = __rawOtelOps[__k];
-  __otelOps[__k] = (...args) => JSON.stringify(__fn(...args));
+  __otelOps[__k] = function () {
+    return __otelJsonStringify(__otelReflectApply(__fn, undefined, arguments));
+  };
 }
 
 const __mod = installOtel(__otelOps, __vael_telemetry.otelInternals);
@@ -9598,5 +9748,4 @@ export const configureOtel = __mod.configureOtel;
 export const createOtlpExporter = __mod.createOtlpExporter;
 export const flush = __mod.flush;
 export const shutdown = __mod.shutdown;
-export default __mod;
 """

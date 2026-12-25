@@ -1821,16 +1821,127 @@ function createVaelTest(host, intrinsics) {
 }
 
 
+const __Promise = Promise;
+const __PromiseProto = Promise.prototype;
+const __promiseThen = Promise.prototype.then;
+const __resolvedPromise = Promise.resolve();
+const __getPrototypeOf = Object.getPrototypeOf;
+const __getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const __defineProperty = Object.defineProperty;
+const __isExtensible = Object.isExtensible;
+const __DateNow = Date.now;
+const __Set = Set;
+const __setAdd = Function.prototype.call.bind(Set.prototype.add);
+const __setHas = Function.prototype.call.bind(Set.prototype.has);
+const __setDelete = Function.prototype.call.bind(Set.prototype.delete);
+const __Map = Map;
+const __mapGet = Function.prototype.call.bind(Map.prototype.get);
+const __mapSet = Function.prototype.call.bind(Map.prototype.set);
+const __mapDelete = Function.prototype.call.bind(Map.prototype.delete);
+const __noop = () => {};
+
+function __safePromiseThen(p, onFulfilled, onRejected) {
+  const ownCtor = __getOwnPropertyDescriptor(p, "constructor");
+  if (ownCtor === undefined && __getPrototypeOf(p) === __PromiseProto) {
+    return __promiseThen.call(p, onFulfilled, onRejected);
+  }
+  if (ownCtor !== undefined ? ownCtor.configurable : __isExtensible(p)) {
+    __defineProperty(p, "constructor", {
+      value: undefined,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    try {
+      return __promiseThen.call(p, onFulfilled, onRejected);
+    } finally {
+      if (ownCtor !== undefined) {
+        __defineProperty(p, "constructor", ownCtor);
+      } else {
+        delete p.constructor;
+      }
+    }
+  }
+  return __promiseThen.call(p, onFulfilled, onRejected);
+}
+
 const __hasTimers =
   typeof globalThis.setTimeout === "function" &&
   typeof globalThis.clearTimeout === "function";
+const __setTimeout = __hasTimers ? globalThis.setTimeout : null;
+const __clearTimeout = __hasTimers ? globalThis.clearTimeout : null;
+const __fallbackCancelled = new __Set();
+const __fallbackRealHandles = new __Map();
+let __nextFallbackId = -1;
+
+function __safeCreateTimer(cb, ms) {
+  try {
+    return __setTimeout(cb, ms);
+  } catch {
+    // Prototypes (e.g. Array.prototype.push used by web_globals setTimeout)
+    // may be temporarily poisoned by a test before its finally block runs.
+    const id = __nextFallbackId--;
+    const delay = typeof ms === "number" && ms > 0 ? ms : 0;
+    const deadline = __DateNow() + delay;
+    const pump = () => {
+      if (__setHas(__fallbackCancelled, id)) {
+        __setDelete(__fallbackCancelled, id);
+        return;
+      }
+      const remaining = deadline - __DateNow();
+      if (delay <= 0 || remaining <= 0) {
+        cb();
+        return;
+      }
+      try {
+        const real = __setTimeout(() => {
+          __mapDelete(__fallbackRealHandles, id);
+          if (!__setHas(__fallbackCancelled, id)) {
+            cb();
+          } else {
+            __setDelete(__fallbackCancelled, id);
+          }
+        }, remaining);
+        __mapSet(__fallbackRealHandles, id, real);
+      } catch {
+        // Still poisoned; yield one microtask and re-check.
+        __promiseThen.call(__resolvedPromise, pump);
+      }
+    };
+    __promiseThen.call(__resolvedPromise, pump);
+    return id;
+  }
+}
+
+function __safeCancelTimer(handle) {
+  if (typeof handle === "number" && handle < 0) {
+    __setAdd(__fallbackCancelled, handle);
+    const real = __mapGet(__fallbackRealHandles, handle);
+    if (real !== undefined) {
+      __mapDelete(__fallbackRealHandles, handle);
+      try {
+        __clearTimeout(real);
+      } catch {}
+    }
+    return;
+  }
+  try {
+    __clearTimeout(handle);
+  } catch {}
+}
 
 const __created = createVaelTest({
   isNativePromise(v) {
-    return v instanceof Promise;
+    if (v === null || typeof v !== "object") return false;
+    try {
+      __safePromiseThen(v, undefined, __noop);
+      return true;
+    } catch {
+      return false;
+    }
   },
   observePromise(p, onFulfilled, onRejected) {
-    Promise.prototype.then.call(p, onFulfilled, onRejected);
+    __safePromiseThen(p, onFulfilled, onRejected);
   },
   print(text, isError) {
     const s = String(text);
@@ -1842,8 +1953,8 @@ const __created = createVaelTest({
       else if (typeof console.log === "function") console.log(trimmed);
     }
   },
-  createTimer: __hasTimers ? (cb, ms) => globalThis.setTimeout(cb, ms) : undefined,
-  cancelTimer: __hasTimers ? (handle) => globalThis.clearTimeout(handle) : undefined,
+  createTimer: __hasTimers ? __safeCreateTimer : undefined,
+  cancelTimer: __hasTimers ? __safeCancelTimer : undefined,
 });
 
 const __mod = __created.module;

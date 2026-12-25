@@ -3967,6 +3967,39 @@ function installVaelResilience(host) {
 }
 
 
+const _PromiseProto = Promise.prototype;
+const _promiseThen = Promise.prototype.then;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _defineProperty = Object.defineProperty;
+const _isExtensible = Object.isExtensible;
+const _noop = () => {};
+
+function _safePromiseThen(p, onFulfilled, onRejected) {
+  const ownCtor = _getOwnPropertyDescriptor(p, "constructor");
+  if (ownCtor === undefined && _getPrototypeOf(p) === _PromiseProto) {
+    return _promiseThen.call(p, onFulfilled, onRejected);
+  }
+  if (ownCtor !== undefined ? ownCtor.configurable : _isExtensible(p)) {
+    _defineProperty(p, "constructor", {
+      value: undefined,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    try {
+      return _promiseThen.call(p, onFulfilled, onRejected);
+    } finally {
+      if (ownCtor !== undefined) {
+        _defineProperty(p, "constructor", ownCtor);
+      } else {
+        delete p.constructor;
+      }
+    }
+  }
+  return _promiseThen.call(p, onFulfilled, onRejected);
+}
+
 const __bundle = installVaelResilience({
   getModule(specifier) {
     if (specifier === "vael:error") return __vael_error;
@@ -3978,15 +4011,26 @@ const __bundle = installVaelResilience({
     return Date.now();
   },
   isNativePromise(v) {
-    return v instanceof Promise;
+    if (v === null || typeof v !== "object") return false;
+    try {
+      _safePromiseThen(v, undefined, _noop);
+      return true;
+    } catch {
+      return false;
+    }
   },
   observePromise(p, onFulfilled, onRejected) {
-    Promise.prototype.then.call(p, onFulfilled, onRejected);
+    _safePromiseThen(p, onFulfilled, onRejected);
   },
 });
 
 const __mod = __bundle["vael:resilience"];
-export const __resilience_http = __bundle["vael:resilience/http"];
+_defineProperty(globalThis, Symbol.for("vael.resilience.http"), {
+  value: __bundle["vael:resilience/http"],
+  configurable: true,
+  enumerable: false,
+  writable: false,
+});
 
 export const Bulkhead = __mod.Bulkhead;
 export const CircuitBreaker = __mod.CircuitBreaker;
@@ -4026,17 +4070,15 @@ export async function retry(fn, opts) {
   }
   return __mod.retry(fn, opts);
 }
-
-export default Object.freeze({ ...__mod, retry });
 """
 
 /// Built-in `vael:resilience/http` ES module (full parity).
 pub const MOD_RESILIENCE_HTTP_JS: str = """
 // Full `vael:resilience/http` subpath built-in module.
-import { __resilience_http } from "vael:resilience";
+import "vael:resilience";
+const __resilience_http = globalThis[Symbol.for("vael.resilience.http")];
 
 export const mayRetryMethod = __resilience_http.mayRetryMethod;
 export const retryAfter = __resilience_http.retryAfter;
 export const retryStatus = __resilience_http.retryStatus;
-export default __resilience_http;
 """

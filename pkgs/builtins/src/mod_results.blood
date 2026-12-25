@@ -2095,6 +2095,39 @@ function installVaelResults(host) {
 }
 
 
+const _PromiseProto = Promise.prototype;
+const _promiseThen = Promise.prototype.then;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _defineProperty = Object.defineProperty;
+const _isExtensible = Object.isExtensible;
+const _noop = () => {};
+
+function _safePromiseThen(p, onFulfilled, onRejected) {
+  const ownCtor = _getOwnPropertyDescriptor(p, "constructor");
+  if (ownCtor === undefined && _getPrototypeOf(p) === _PromiseProto) {
+    return _promiseThen.call(p, onFulfilled, onRejected);
+  }
+  if (ownCtor !== undefined ? ownCtor.configurable : _isExtensible(p)) {
+    _defineProperty(p, "constructor", {
+      value: undefined,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    try {
+      return _promiseThen.call(p, onFulfilled, onRejected);
+    } finally {
+      if (ownCtor !== undefined) {
+        _defineProperty(p, "constructor", ownCtor);
+      } else {
+        delete p.constructor;
+      }
+    }
+  }
+  return _promiseThen.call(p, onFulfilled, onRejected);
+}
+
 const __mod = installVaelResults({
   error: __vael_error,
   getModule(specifier) {
@@ -2102,7 +2135,13 @@ const __mod = installVaelResults({
     return null;
   },
   isNativePromise(v) {
-    return v instanceof Promise;
+    if (v === null || typeof v !== "object") return false;
+    try {
+      _safePromiseThen(v, undefined, _noop);
+      return true;
+    } catch {
+      return false;
+    }
   },
 });
 
@@ -2132,5 +2171,4 @@ export const tryCatchSync = __mod.tryCatchSync;
 // Backward-compatible aliases for tests/js/vael/core.test.js.
 export const err = __mod.fail;
 export const isErr = __mod.isFail;
-export default Object.freeze({ ...__mod, err, isErr });
 """

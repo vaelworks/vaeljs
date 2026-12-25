@@ -97,7 +97,7 @@ function createVaelSlices(host) {
     rememberTypedArray("Float64Array", pickTypedArray("Float64Array"));
     rememberTypedArray("BigInt64Array", pickTypedArray("BigInt64Array"));
     rememberTypedArray("BigUint64Array", pickTypedArray("BigUint64Array"));
-    const float16 = pick("Float16Array", () => null);
+    const float16 = pickTypedArray("Float16Array");
     if (typeof float16 === "function") {
         rememberTypedArray("Float16Array", float16);
     }
@@ -1090,5 +1090,4 @@ export function unique(arr) {
 export function flatten(arr) {
   return arr.flat();
 }
-export default Object.freeze({ ...slices, chunk, unique, flatten });
 """

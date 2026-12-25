@@ -2610,5 +2610,4 @@ export const visibleWidth = ansi.visibleWidth;
 export const white = ansi.white;
 export const wrap = ansi.wrap;
 export const yellow = ansi.yellow;
-export default ansi;
 """

@@ -1118,9 +1118,25 @@ function installVaelError(host) {
     class VaelError extends NativeError {
         constructor(message, options) {
             if (typeof message === "string" && typeof options === "string") {
-                const __code = message;
-                message = options;
-                options = { __proto__: null, code: __code };
+                let isLegacyCode = message.length >= 2;
+                let hasUnderscore = false;
+                if (isLegacyCode) {
+                    const first = strCharCodeAt(message, 0);
+                    if (first < 65 || first > 90) isLegacyCode = false;
+                    for (let i = 1; isLegacyCode && i < message.length; i += 1) {
+                        const ch = strCharCodeAt(message, i);
+                        if (ch === 95) {
+                            hasUnderscore = true;
+                        } else if (!((ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57))) {
+                            isLegacyCode = false;
+                        }
+                    }
+                }
+                if (isLegacyCode && hasUnderscore) {
+                    const __code = message;
+                    message = options;
+                    options = { __proto__: null, code: __code };
+                }
             }
             assertOptionalOptions(options, "VaelError");
             const msg = message === undefined ? "" : toNativeString(message);
@@ -2317,5 +2333,4 @@ export const isTaggedError = __mod.isTaggedError;
 export const matchError = __mod.matchError;
 export const matchErrorPartial = __mod.matchErrorPartial;
 export const panic = __mod.panic;
-export default __mod;
 """
