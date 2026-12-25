@@ -3,5 +3,6 @@
 Package {
     name: "vaeljs.swc"
     caps: []
+    test_caps: [.Fs]
     deps: []
 }

@@ -72,7 +72,7 @@ priv fn is_type_start_token(tokens: [Token], source: str, idx: u64) -> bool {
     }
     let k = tokens[idx].kind
     match k {
-        .Ident | .String | .Number | .TemplateNoSub | .TemplateHead | .LParen | .LBrace | .LBracket | .Pipe | .Amp | .Minus => true,
+        .Ident | .String | .Number | .TemplateNoSub | .TemplateHead | .LParen | .LBrace | .LBracket | .Pipe | .Amp | .Minus | .Lt => true,
         _ => {
             let _ = source
             false
@@ -103,14 +103,18 @@ priv fn scan_type_expr(
     let paren_depth: u32 = 0u32
     let brace_depth: u32 = 0u32
     let bracket_depth: u32 = 0u32
+    let tpl_depth: u32 = 0u32
+    let saw_extends = false
+    let cond_depth: u32 = 0u32
 
     while i < n && tokens[i].kind != .Eof {
         let tok = tokens[i]
         let k = tok.kind
-        let at_top = angle_depth == 0u32 && paren_depth == 0u32 && brace_depth == 0u32 && bracket_depth == 0u32
+        let at_top = angle_depth == 0u32 && paren_depth == 0u32 && brace_depth == 0u32
+            && bracket_depth == 0u32 && tpl_depth == 0u32
 
         if at_top {
-            if k == .Semi || k == .RBrace || k == .RBracket {
+            if k == .Semi || k == .RBrace || k == .RBracket || k == .TemplateMiddle || k == .TemplateTail {
                 break
             }
             if stop_on_eq && k == .Eq {
@@ -123,37 +127,79 @@ priv fn scan_type_expr(
                 break
             }
             if stop_on_lbrace && k == .LBrace && i > start {
-                break
+                let prev_tok = tokens[i - 1]
+                let prev_k = prev_tok.kind
+                let prev_expects_type = prev_k == .Pipe || prev_k == .Amp || prev_k == .Question
+                    || prev_k == .Colon || prev_k == .Arrow
+                    || (prev_k == .Ident && {
+                        let ptxt = token_text(source, prev_tok)
+                        ptxt == "extends" || ptxt == "readonly" || ptxt == "keyof"
+                            || ptxt == "infer" || ptxt == "is" || ptxt == "asserts"
+                    })
+                if !prev_expects_type {
+                    break
+                }
             }
             if stop_on_arrow && k == .Arrow {
                 break
             }
-            if k == .Ident {
-                let txt = token_text(source, tok)
-                if i > start && (txt == "as" || txt == "satisfies" || txt == "extends" || txt == "implements") {
+            if k == .Question {
+                if saw_extends {
+                    cond_depth += 1u32
+                } else {
                     break
                 }
-                if i > start && tok.had_newline_before {
-                    // ASI ends a type expression when a new line starts a non-continuation token.
-                    let prev_tok = tokens[i - 1]
-                    let prev_k = prev_tok.kind
-                    let prev_continues = prev_k == .Pipe || prev_k == .Amp || prev_k == .Question
-                        || prev_k == .Colon || prev_k == .Dot
-                        || (prev_k == .Ident && {
-                            let ptxt = token_text(source, prev_tok)
-                            ptxt == "keyof" || ptxt == "typeof" || ptxt == "readonly"
-                                || ptxt == "infer"
-                        })
-                    if !prev_continues {
-                        break
-                    }
+            }
+            if k == .Colon {
+                if cond_depth > 0u32 {
+                    cond_depth -= 1u32
+                } else {
+                    break
+                }
+            }
+            if i > start && tok.had_newline_before {
+                let prev_tok = tokens[i - 1]
+                let prev_k = prev_tok.kind
+                let prev_continues = prev_k == .Pipe || prev_k == .Amp || prev_k == .Question
+                    || prev_k == .Colon || prev_k == .Dot || prev_k == .Arrow
+                    || (prev_k == .Ident && {
+                        let ptxt = token_text(source, prev_tok)
+                        ptxt == "keyof" || ptxt == "typeof" || ptxt == "readonly"
+                            || ptxt == "infer" || ptxt == "extends" || ptxt == "is"
+                            || ptxt == "asserts" || ptxt == "unique"
+                    })
+                let cur_continues = k == .Pipe || k == .Amp || k == .Question || k == .Colon
+                    || k == .Dot || k == .LBracket || k == .Arrow || k == .Lt
+                    || (k == .Ident && token_text(source, tok) == "extends")
+                if !prev_continues && !cur_continues {
+                    break
+                }
+            }
+            if k == .Ident {
+                let txt = token_text(source, tok)
+                if i > start && (txt == "as" || txt == "satisfies" || txt == "implements"
+                    || txt == "in" || txt == "instanceof") {
+                    break
+                }
+                if i > start && txt == "extends" {
+                    saw_extends = true
+                    i += 1
+                    continue
                 }
             }
             // Binary/comparison operators that cannot appear at top-level of a type expression
             // (other than `|`, `&`, `<`, `>`, `?`, `:`, `=>`).
-            if i > start && (k == .Plus || k == .Minus || k == .Star || k == .Slash || k == .Percent
+            if i > start && (k == .Plus || k == .Minus || k == .Star || k == .StarStar || k == .Slash
+                || k == .Percent || k == .Caret || k == .LtEq || k == .GtEq
                 || k == .EqEq || k == .EqEqEq || k == .BangEq || k == .BangEqEq
                 || k == .AmpAmp || k == .PipePipe || k == .QuestionQuestion || k == .AssignOp) {
+                break
+            }
+            if k == .Lt {
+                if match_angle_group(tokens, source, i) is .Some(after_g) {
+                    i = after_g
+                    continue
+                }
                 break
             }
         }
@@ -172,7 +218,7 @@ priv fn scan_type_expr(
                 angle_depth -= 2u32
             } else if txt == ">>>" && angle_depth >= 3u32 {
                 angle_depth -= 3u32
-            } else if angle_depth == 0u32 {
+            } else {
                 break
             }
         } else if k == .LParen {
@@ -199,6 +245,14 @@ priv fn scan_type_expr(
             } else {
                 break
             }
+        } else if k == .TemplateHead {
+            tpl_depth += 1u32
+        } else if k == .TemplateTail {
+            if tpl_depth > 0u32 {
+                tpl_depth -= 1u32
+            } else {
+                break
+            }
         }
         i += 1
     }
@@ -214,26 +268,88 @@ priv fn match_angle_group(tokens: [Token], source: str, lt_idx: u64) -> Option<u
     }
     let i = lt_idx + 1
     let depth: u32 = 1u32
+    let brace_depth: u32 = 0u32
+    let paren_depth: u32 = 0u32
+    let bracket_depth: u32 = 0u32
+    let tpl_depth: u32 = 0u32
+
     while i < n && tokens[i].kind != .Eof {
         let k = tokens[i].kind
-        if k == .Semi || k == .LBrace || k == .RBrace {
-            return .None
+        if k == .LBrace {
+            brace_depth += 1u32
+            i += 1
+            continue
         }
-        if k == .Lt {
-            depth += 1u32
-        } else if k == .Gt {
-            depth -= 1u32
-            if depth == 0u32 {
-                return .Some(i + 1)
+        if k == .RBrace {
+            if brace_depth == 0u32 { return .None }
+            brace_depth -= 1u32
+            i += 1
+            continue
+        }
+        if k == .LParen {
+            paren_depth += 1u32
+            i += 1
+            continue
+        }
+        if k == .RParen {
+            if paren_depth == 0u32 { return .None }
+            paren_depth -= 1u32
+            i += 1
+            continue
+        }
+        if k == .LBracket {
+            bracket_depth += 1u32
+            i += 1
+            continue
+        }
+        if k == .RBracket {
+            if bracket_depth == 0u32 { return .None }
+            bracket_depth -= 1u32
+            i += 1
+            continue
+        }
+        if k == .TemplateHead {
+            tpl_depth += 1u32
+            i += 1
+            continue
+        }
+        if k == .TemplateTail {
+            if tpl_depth == 0u32 { return .None }
+            tpl_depth -= 1u32
+            i += 1
+            continue
+        }
+        if k == .TemplateMiddle {
+            if tpl_depth == 0u32 { return .None }
+            i += 1
+            continue
+        }
+
+        if brace_depth == 0u32 && paren_depth == 0u32 && bracket_depth == 0u32 && tpl_depth == 0u32 {
+            if k == .Semi || k == .AmpAmp || k == .PipePipe || k == .QuestionQuestion
+                || k == .EqEq || k == .EqEqEq || k == .BangEq || k == .BangEqEq
+                || k == .LtEq || k == .GtEq || k == .AssignOp
+                || k == .Plus || k == .Star || k == .StarStar || k == .Slash || k == .Percent || k == .Caret {
+                return .None
             }
-        } else if k == .ShiftOp {
-            let txt = token_text(source, tokens[i])
-            if txt == ">>" {
-                if depth == 2u32 { return .Some(i + 1) }
-                if depth > 2u32 { depth -= 2u32 } else { return .None }
-            } else if txt == ">>>" {
-                if depth == 3u32 { return .Some(i + 1) }
-                if depth > 3u32 { depth -= 3u32 } else { return .None }
+            if k == .Lt {
+                depth += 1u32
+            } else if k == .Gt {
+                depth -= 1u32
+                if depth == 0u32 {
+                    return .Some(i + 1)
+                }
+            } else if k == .ShiftOp {
+                let txt = token_text(source, tokens[i])
+                if txt == ">>" {
+                    if depth == 2u32 { return .Some(i + 1) }
+                    if depth > 2u32 { depth -= 2u32 } else { return .None }
+                } else if txt == ">>>" {
+                    if depth == 3u32 { return .Some(i + 1) }
+                    if depth > 3u32 { depth -= 3u32 } else { return .None }
+                } else {
+                    return .None
+                }
             }
         }
         i += 1
@@ -241,8 +357,32 @@ priv fn match_angle_group(tokens: [Token], source: str, lt_idx: u64) -> Option<u
     .None
 }
 
+/// Checks if a `(...)` starting at `lparen_idx` is an arrow function parameter list
+/// (followed by `=>` or `: <type> =>`). Returns `.Some((after_p, ret_end))` if so.
+priv fn try_check_arrow_after_lparen(
+    tokens: [Token],
+    source: str,
+    specifier: str,
+    lparen_idx: u64,
+) -> Option<(u64, u64)> {
+    let n = tokens.len()
+    let after_p = skip_balanced(tokens, lparen_idx, .LParen, .RParen)
+    if after_p < n && tokens[after_p].kind == .Arrow {
+        return .Some((after_p, after_p))
+    }
+    if after_p < n && tokens[after_p].kind == .Colon {
+        let maybe_end = scan_type_expr(tokens, source, specifier, after_p + 1, false, false, false, false, true) catch {
+            StripError { .. } => after_p,
+        }
+        if maybe_end < n && tokens[maybe_end].kind == .Arrow {
+            return .Some((after_p, maybe_end))
+        }
+    }
+    .None
+}
+
 /// Strips a parameter list `(a: T, b?: U)` inside `(...)` starting at `lparen_idx`,
-/// rejecting constructor parameter properties (`private`/`public`/`protected`/`readonly`)
+/// rejecting constructor parameter properties (`private`/`public`/`protected`/`readonly`/`override`)
 /// when `is_constructor` is true. Returns the index after `)`.
 priv fn strip_param_list(
     tokens: [Token],
@@ -255,7 +395,12 @@ priv fn strip_param_list(
     let n = tokens.len()
     let i = lparen_idx + 1
     let depth: u32 = 1u32
+    let brace_depth: u32 = 0u32
+    let bracket_depth: u32 = 0u32
     let at_param_start = true
+    let in_default = false
+    let param_index: u32 = 0u32
+    let default_expr_start = true
 
     while i < n && tokens[i].kind != .Eof && depth > 0u32 {
         let tok = tokens[i]
@@ -263,6 +408,7 @@ priv fn strip_param_list(
         if k == .LParen {
             depth += 1u32
             at_param_start = false
+            default_expr_start = true
             i += 1
             continue
         }
@@ -271,40 +417,158 @@ priv fn strip_param_list(
             if depth == 0u32 {
                 return i + 1
             }
+            default_expr_start = false
             i += 1
             continue
         }
-        if depth == 1u32 {
-            if k == .Comma {
-                at_param_start = true
-                i += 1
-                continue
-            }
-            if at_param_start && k == .Ident {
-                let txt = token_text(source, tok)
-                if is_constructor && (txt == "private" || txt == "public" || txt == "protected" || txt == "readonly") {
-                    if i + 1 < n && tokens[i + 1].kind == .Ident {
-                        fail unsupported_err(specifier)
-                    }
-                }
-                at_param_start = false
-                // Optional `?` before `:` or `,` or `)`
+        if k == .LBrace {
+            brace_depth += 1u32
+            at_param_start = false
+            default_expr_start = true
+            i += 1
+            continue
+        }
+        if k == .RBrace {
+            if brace_depth > 0u32 { brace_depth -= 1u32 }
+            if depth == 1u32 && brace_depth == 0u32 && bracket_depth == 0u32 && !in_default {
                 if i + 1 < n && tokens[i + 1].kind == .Question {
                     let after_q = i + 2
-                    if after_q < n && (tokens[after_q].kind == .Colon || tokens[after_q].kind == .Comma || tokens[after_q].kind == .RParen) {
+                    if after_q < n && (tokens[after_q].kind == .Colon || tokens[after_q].kind == .Comma
+                        || tokens[after_q].kind == .RParen || tokens[after_q].kind == .Eq) {
                         erase_range(mut out, tokens[i + 1].start, tokens[i + 1].end)
                         i += 2
                         continue
                     }
                 }
+            }
+            default_expr_start = false
+            i += 1
+            continue
+        }
+        if k == .LBracket {
+            bracket_depth += 1u32
+            at_param_start = false
+            default_expr_start = true
+            i += 1
+            continue
+        }
+        if k == .RBracket {
+            if bracket_depth > 0u32 { bracket_depth -= 1u32 }
+            if depth == 1u32 && brace_depth == 0u32 && bracket_depth == 0u32 && !in_default {
+                if i + 1 < n && tokens[i + 1].kind == .Question {
+                    let after_q = i + 2
+                    if after_q < n && (tokens[after_q].kind == .Colon || tokens[after_q].kind == .Comma
+                        || tokens[after_q].kind == .RParen || tokens[after_q].kind == .Eq) {
+                        erase_range(mut out, tokens[i + 1].start, tokens[i + 1].end)
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            default_expr_start = false
+            i += 1
+            continue
+        }
+
+        if depth == 1u32 && brace_depth == 0u32 && bracket_depth == 0u32 {
+            if k == .Comma {
+                at_param_start = true
+                in_default = false
+                param_index += 1u32
+                default_expr_start = true
                 i += 1
                 continue
             }
-            if k == .Colon {
-                let type_end = scan_type_expr(tokens, source, specifier, i + 1, true, true, true, false, false)?
-                erase_range(mut out, tok.start, tokens[type_end - 1].end)
-                i = type_end
+            if k == .Eq && !in_default {
+                in_default = true
+                at_param_start = false
+                default_expr_start = true
+                i += 1
                 continue
+            }
+            if !in_default {
+                if at_param_start && k == .DotDotDot {
+                    i += 1
+                    continue
+                }
+                if at_param_start && k == .Ident {
+                    let txt = token_text(source, tok)
+                    // TypeScript `this: Type` fake first parameter must be erased completely (including trailing comma).
+                    if param_index == 0u32 && txt == "this" && i + 1 < n && tokens[i + 1].kind == .Colon {
+                        let type_end = scan_type_expr(tokens, source, specifier, i + 2, true, true, true, false, false)?
+                        let stop = if type_end < n && tokens[type_end].kind == .Comma { type_end + 1 } else { type_end }
+                        erase_range(mut out, tok.start, tokens[stop - 1].end)
+                        i = stop
+                        at_param_start = true
+                        param_index += 1u32
+                        continue
+                    }
+                    if is_constructor && (txt == "private" || txt == "public" || txt == "protected"
+                        || txt == "readonly" || txt == "override") {
+                        if i + 1 < n && tokens[i + 1].kind == .Ident {
+                            fail unsupported_err(specifier)
+                        }
+                    }
+                    at_param_start = false
+                    // Optional `?` before `:`, `,`, `)`, or `=`
+                    if i + 1 < n && tokens[i + 1].kind == .Question {
+                        let after_q = i + 2
+                        if after_q < n && (tokens[after_q].kind == .Colon || tokens[after_q].kind == .Comma
+                            || tokens[after_q].kind == .RParen || tokens[after_q].kind == .Eq) {
+                            erase_range(mut out, tokens[i + 1].start, tokens[i + 1].end)
+                            i += 2
+                            continue
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+                if k == .Colon {
+                    let type_end = scan_type_expr(tokens, source, specifier, i + 1, true, true, true, false, false)?
+                    erase_range(mut out, tok.start, tokens[type_end - 1].end)
+                    i = type_end
+                    continue
+                }
+            }
+        }
+
+        // Inside default value expressions, still strip generic call args, `as Type`, `satisfies Type`, and postfix `!`.
+        if in_default {
+            if k == .Lt && !default_expr_start {
+                if match_angle_group(tokens, source, i) is .Some(after_g) {
+                    if after_g < n && (tokens[after_g].kind == .LParen
+                        || tokens[after_g].kind == .TemplateNoSub
+                        || tokens[after_g].kind == .TemplateHead) {
+                        erase_range(mut out, tok.start, tokens[after_g - 1].end)
+                        i = after_g
+                        continue
+                    }
+                }
+            }
+            if k == .Ident {
+                let txt = token_text(source, tok)
+                if (txt == "as" || txt == "satisfies") && !default_expr_start && !tok.had_newline_before
+                    && i > 0 && tokens[i - 1].kind != .Dot && tokens[i - 1].kind != .QuestionDot {
+                    let end_i = scan_type_expr(tokens, source, specifier, i + 1, true, true, true, false, false)?
+                    erase_range(mut out, tok.start, tokens[end_i - 1].end)
+                    i = end_i
+                    default_expr_start = false
+                    continue
+                }
+                default_expr_start = txt == "typeof" || txt == "void" || txt == "delete" || txt == "new"
+                    || txt == "await" || txt == "yield" || txt == "in" || txt == "of"
+            } else if k == .Bang && !default_expr_start && !tok.had_newline_before {
+                erase_range(mut out, tok.start, tok.end)
+                default_expr_start = false
+            } else {
+                default_expr_start = k == .Comma || k == .Colon || k == .Question || k == .Arrow
+                    || k == .Eq || k == .Bang || k == .Tilde
+                    || k == .Plus || k == .Minus || k == .Star || k == .StarStar || k == .Slash || k == .Percent
+                    || k == .Amp || k == .Pipe || k == .Caret || k == .ShiftOp
+                    || k == .EqEq || k == .EqEqEq || k == .BangEq || k == .BangEqEq
+                    || k == .Lt || k == .LtEq || k == .Gt || k == .GtEq
+                    || k == .AmpAmp || k == .PipePipe || k == .QuestionQuestion || k == .AssignOp
+                    || k == .TemplateHead || k == .TemplateMiddle
             }
         }
         i += 1
@@ -312,10 +576,42 @@ priv fn strip_param_list(
     i
 }
 
+/// Strips inline `type Foo` / `type Foo as Bar` specifiers inside an `import { ... }`
+/// or `export { ... }` specifier list starting at `lbrace_idx`. Returns the token index
+/// immediately after the matching `}`.
+priv fn strip_named_type_specifiers(
+    tokens: [Token],
+    source: str,
+    lbrace_idx: u64,
+    mut out: [u8],
+) -> u64 {
+    let n = tokens.len()
+    let j = lbrace_idx + 1
+    while j < n && tokens[j].kind != .Eof && tokens[j].kind != .RBrace {
+        if tokens[j].kind == .Ident && token_text(source, tokens[j]) == "type"
+            && j + 1 < n && tokens[j + 1].kind == .Ident
+            && token_text(source, tokens[j + 1]) != "as" {
+            let spec_end = j + 2
+            if spec_end < n && tokens[spec_end].kind == .Ident && token_text(source, tokens[spec_end]) == "as"
+                && spec_end + 1 < n {
+                spec_end += 2
+            }
+            if spec_end < n && tokens[spec_end].kind == .Comma {
+                spec_end += 1
+            }
+            erase_range(mut out, tokens[j].start, tokens[spec_end - 1].end)
+            j = spec_end
+            continue
+        }
+        j += 1
+    }
+    if j < n && tokens[j].kind == .RBrace { j + 1 } else { j }
+}
+
 priv fn is_class_member_modifier(txt: str) -> bool {
     txt == "public" || txt == "private" || txt == "protected" || txt == "readonly"
         || txt == "override" || txt == "abstract" || txt == "declare"
-        || txt == "static" || txt == "async" || txt == "get" || txt == "set"
+        || txt == "static" || txt == "async" || txt == "get" || txt == "set" || txt == "accessor"
 }
 
 priv fn is_ts_only_member_modifier(txt: str) -> bool {
@@ -369,6 +665,172 @@ priv fn try_scan_fn_overload_end(
     .None
 }
 
+@derive(Copy, Eq)
+priv struct VarDeclState {
+    paren: u32,
+    brace: u32,
+    bracket: u32,
+    on_lhs: bool,
+}
+
+@derive(Copy, Eq)
+priv struct ClassHeaderState {
+    paren: u32,
+    bracket: u32,
+}
+
+@derive(Copy, Eq)
+priv struct ClassBodyState {
+    brace_depth: u32,
+    in_field_init: bool,
+}
+
+priv fn is_non_method_keyword(txt: str) -> bool {
+    match txt {
+        "if" | "while" | "for" | "switch" | "catch" | "with" | "function"
+        | "return" | "throw" | "else" | "do" | "try" | "case" | "default"
+        | "new" | "delete" | "void" | "typeof" | "await" | "yield"
+        | "in" | "of" | "instanceof" | "class" | "const" | "let" | "var"
+        | "import" | "export" | "break" | "continue" | "debugger" => true,
+        _ => false,
+    }
+}
+
+/// Scans an ambient `declare ...` statement starting at `decl_idx` (pointing at `declare`),
+/// returning the token index immediately after the statement, or `.None` if not an ambient decl.
+priv fn try_scan_declare_end(
+    tokens: [Token],
+    source: str,
+    specifier: str,
+    decl_idx: u64,
+) -> Option<u64> fails { StripError } {
+    let n = tokens.len()
+    if decl_idx + 1 >= n || tokens[decl_idx + 1].kind != .Ident || tokens[decl_idx + 1].had_newline_before {
+        return .None
+    }
+    let next_txt = token_text(source, tokens[decl_idx + 1])
+    if next_txt == "const" || next_txt == "let" || next_txt == "var" {
+        let j = decl_idx + 2
+        if j < n && tokens[j].kind == .Ident && token_text(source, tokens[j]) == "enum" {
+            // `declare const enum Foo { ... }`
+            j += 1
+            while j < n && tokens[j].kind != .Eof && tokens[j].kind != .LBrace {
+                j += 1
+            }
+            if j < n && tokens[j].kind == .LBrace {
+                return .Some(skip_balanced(tokens, j, .LBrace, .RBrace))
+            }
+            return .Some(j)
+        }
+        // `declare const/let/var x: Type [, y: Type];`
+        while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+            if tokens[j].kind == .Colon {
+                j = scan_type_expr(tokens, source, specifier, j + 1, true, true, false, false, false)?
+                continue
+            }
+            if tokens[j].kind == .Comma {
+                j += 1
+                continue
+            }
+            if tokens[j].had_newline_before && j > decl_idx + 2 {
+                break
+            }
+            j += 1
+        }
+        let stop = if j < n && tokens[j].kind == .Semi { j + 1 } else { j }
+        return .Some(stop)
+    }
+    if next_txt == "type" {
+        let j = decl_idx + 2
+        if j < n && tokens[j].kind == .Ident { j += 1 }
+        if j < n && tokens[j].kind == .Lt {
+            if match_angle_group(tokens, source, j) is .Some(after_g) {
+                j = after_g
+            }
+        }
+        if j < n && tokens[j].kind == .Eq {
+            let end_i = scan_type_expr(tokens, source, specifier, j + 1, false, false, false, false, false)?
+            let stop = if end_i < n && tokens[end_i].kind == .Semi { end_i + 1 } else { end_i }
+            return .Some(stop)
+        }
+        return .None
+    }
+    if next_txt == "function" || (next_txt == "async" && decl_idx + 2 < n
+        && tokens[decl_idx + 2].kind == .Ident && token_text(source, tokens[decl_idx + 2]) == "function") {
+        let j = if next_txt == "async" { decl_idx + 3 } else { decl_idx + 2 }
+        if j < n && tokens[j].kind == .Ident { j += 1 }
+        if j < n && tokens[j].kind == .Lt {
+            if match_angle_group(tokens, source, j) is .Some(after_g) {
+                j = after_g
+            }
+        }
+        if j < n && tokens[j].kind == .LParen {
+            j = skip_balanced(tokens, j, .LParen, .RParen)
+            if j < n && tokens[j].kind == .Colon {
+                j = scan_type_expr(tokens, source, specifier, j + 1, false, false, false, true, false)?
+            }
+        }
+        let stop = if j < n && tokens[j].kind == .Semi { j + 1 } else { j }
+        return .Some(stop)
+    }
+    if next_txt != "class" && next_txt != "interface" && next_txt != "enum"
+        && next_txt != "namespace" && next_txt != "module" && next_txt != "global"
+        && next_txt != "abstract" {
+        return .None
+    }
+    let j = decl_idx + 2
+    let found_brace = false
+    while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+        if tokens[j].kind == .Lt {
+            if match_angle_group(tokens, source, j) is .Some(after_g) {
+                j = after_g
+                continue
+            }
+        }
+        if tokens[j].kind == .LParen {
+            j = skip_balanced(tokens, j, .LParen, .RParen)
+            continue
+        }
+        if tokens[j].kind == .LBrace {
+            j = skip_balanced(tokens, j, .LBrace, .RBrace)
+            found_brace = true
+            break
+        }
+        if tokens[j].had_newline_before && j > decl_idx + 2 {
+            let pk = tokens[j - 1].kind
+            if pk == .RParen || pk == .Ident || pk == .String || pk == .RBracket {
+                break
+            }
+        }
+        j += 1
+    }
+    let stop = if !found_brace && j < n && tokens[j].kind == .Semi { j + 1 } else { j }
+    .Some(stop)
+}
+
+/// Scans an `interface Foo<...> extends ... { ... }` starting at `iface_idx` (pointing at `interface`),
+/// returning the token index immediately after the closing `}`, or `.None` if not an interface.
+priv fn try_scan_interface_end(tokens: [Token], source: str, iface_idx: u64) -> Option<u64> {
+    let n = tokens.len()
+    if iface_idx + 1 >= n || tokens[iface_idx + 1].kind != .Ident {
+        return .None
+    }
+    let j = iface_idx + 2
+    while j < n && tokens[j].kind != .Eof && tokens[j].kind != .LBrace {
+        if tokens[j].kind == .Lt {
+            if match_angle_group(tokens, source, j) is .Some(after_g) {
+                j = after_g
+                continue
+            }
+        }
+        j += 1
+    }
+    if j < n && tokens[j].kind == .LBrace {
+        return .Some(skip_balanced(tokens, j, .LBrace, .RBrace))
+    }
+    .None
+}
+
 /// Erases erasable TypeScript syntax from `source`, preserving exact line and column
 /// positions of all retained ECMAScript tokens.
 pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError } {
@@ -383,10 +845,10 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
     let i: u64 = 0
     // Track whether the previous token puts us in expression-start position (for `<Type>expr`).
     let expr_start = true
-    let in_var_decl = false
-    let in_class_header = false
-    let in_class_field_init = false
-    let class_brace_depth: u32 = 0u32
+    let var_decl_stack = Vec.new<VarDeclState>()
+    let class_header_stack = Vec.new<ClassHeaderState>()
+    let class_stack = Vec.new<ClassBodyState>()
+    let brace_is_object_stack = Vec.new<bool>()
     let brace_depth: u32 = 0u32
     let paren_depth: u32 = 0u32
     let bracket_depth: u32 = 0u32
@@ -395,8 +857,19 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
         let tok = tokens[i]
         let k = tok.kind
 
+        let cur_class_brace: u32 = if !class_stack.is_empty() {
+            class_stack[class_stack.len() - 1].brace_depth
+        } else {
+            0u32
+        }
+        let in_class_field_init = if !class_stack.is_empty() {
+            class_stack[class_stack.len() - 1].in_field_init
+        } else {
+            false
+        }
+
         // Reset `in_class_field_init` on ASI newline at class body top level.
-        if in_class_field_init && class_brace_depth > 0u32 && brace_depth == class_brace_depth
+        if in_class_field_init && cur_class_brace > 0u32 && brace_depth == cur_class_brace
             && paren_depth == 0u32 && bracket_depth == 0u32 && tok.had_newline_before && i > 0 {
             let pk = tokens[i - 1].kind
             let prev_continues = pk == .Eq || pk == .Plus || pk == .Minus || pk == .Star || pk == .Slash
@@ -407,7 +880,35 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 || k == .Slash || k == .Percent || k == .Question || k == .Colon || k == .AmpAmp
                 || k == .PipePipe || k == .QuestionQuestion || k == .LParen || k == .LBracket
             if !prev_continues && !cur_continues {
+                let cidx = class_stack.len() - 1
+                class_stack[cidx] = ClassBodyState { brace_depth: cur_class_brace, in_field_init: false }
                 in_class_field_init = false
+            }
+        }
+
+        // Pop `var_decl_stack` on ASI newline at the declarator's own nesting level.
+        if !var_decl_stack.is_empty() && tok.had_newline_before && i > 0 {
+            let vtop = var_decl_stack[var_decl_stack.len() - 1]
+            if paren_depth == vtop.paren && brace_depth == vtop.brace && bracket_depth == vtop.bracket {
+                let pk = tokens[i - 1].kind
+                let prev_continues = pk == .Eq || pk == .Comma || pk == .Plus || pk == .Minus
+                    || pk == .Star || pk == .Slash || pk == .Percent || pk == .Question || pk == .Colon
+                    || pk == .Dot || pk == .QuestionDot || pk == .AmpAmp || pk == .PipePipe
+                    || pk == .QuestionQuestion || pk == .AssignOp || pk == .Arrow
+                    || (pk == .Ident && {
+                        let ptxt = token_text(source, tokens[i - 1])
+                        ptxt == "const" || ptxt == "let" || ptxt == "var"
+                            || ptxt == "await" || ptxt == "yield" || ptxt == "typeof"
+                            || ptxt == "void" || ptxt == "delete" || ptxt == "new"
+                            || ptxt == "in" || ptxt == "of" || ptxt == "instanceof"
+                    })
+                let cur_continues = k == .Dot || k == .QuestionDot || k == .Plus || k == .Minus
+                    || k == .Star || k == .Slash || k == .Percent || k == .Question || k == .Colon
+                    || k == .AmpAmp || k == .PipePipe || k == .QuestionQuestion || k == .Eq
+                    || k == .Comma || k == .LParen || k == .LBracket
+                if !prev_continues && !cur_continues {
+                    let _ = var_decl_stack.pop() catch { NotFound { .. } => vtop }
+                }
             }
         }
 
@@ -416,9 +917,9 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             fail unsupported_err(specifier)
         }
 
-        // Class body members: abstract/declare members, method/constructor overloads,
+        // Class body members: abstract/declare members, index signatures, method/constructor overloads,
         // concrete methods/constructors, and concrete fields.
-        if class_brace_depth > 0u32 && brace_depth == class_brace_depth
+        if cur_class_brace > 0u32 && brace_depth == cur_class_brace
             && paren_depth == 0u32 && bracket_depth == 0u32
             && !in_class_field_init && is_member_name_start(k) {
             let m = i
@@ -428,7 +929,7 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 if tokens[m].kind == .Ident {
                     let mtxt = token_text(source, tokens[m])
                     if is_class_member_modifier(mtxt) && m + 1 < n && is_member_name_start(tokens[m + 1].kind) {
-                        let no_nl_mod = mtxt == "async" || mtxt == "get" || mtxt == "set" || mtxt == "abstract"
+                        let no_nl_mod = mtxt == "async" || mtxt == "get" || mtxt == "set" || mtxt == "abstract" || mtxt == "override"
                         if no_nl_mod && tokens[m + 1].had_newline_before {
                             break
                         }
@@ -454,6 +955,20 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                     m + 1
                 }
 
+                // Class index signature (`[key: string]: any;`, `readonly [k: number]: string;`)
+                if tokens[m].kind == .LBracket && m + 2 < n
+                    && tokens[m + 1].kind == .Ident && tokens[m + 2].kind == .Colon
+                    && name_end < n && tokens[name_end].kind == .Colon {
+                    let end_i = scan_type_expr(tokens, source, specifier, name_end + 1, true, false, false, false, false)?
+                    let stop = if end_i < n && tokens[end_i].kind == .Semi { end_i + 1 } else { end_i }
+                    erase_range(mut out, tok.start, tokens[stop - 1].end)
+                    i = stop
+                    expr_start = true
+                    let cidx = class_stack.len() - 1
+                    class_stack[cidx] = ClassBodyState { brace_depth: cur_class_brace, in_field_init: false }
+                    continue
+                }
+
                 // Abstract or ambient `declare` class member: erase entire declaration.
                 if has_abstract || has_declare {
                     let j = name_end
@@ -477,7 +992,8 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                     erase_range(mut out, tok.start, tokens[stop - 1].end)
                     i = stop
                     expr_start = true
-                    in_class_field_init = false
+                    let cidx = class_stack.len() - 1
+                    class_stack[cidx] = ClassBodyState { brace_depth: cur_class_brace, in_field_init: false }
                     continue
                 }
 
@@ -510,7 +1026,8 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                         erase_range(mut out, tok.start, tokens[stop - 1].end)
                         i = stop
                         expr_start = true
-                        in_class_field_init = false
+                        let cidx = class_stack.len() - 1
+                        class_stack[cidx] = ClassBodyState { brace_depth: cur_class_brace, in_field_init: false }
                         continue
                     }
                     // Concrete method or constructor: erase only TS-only modifiers, generics, param types, return type.
@@ -563,33 +1080,75 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
         }
 
+        // Object literal methods (`{ foo<T>(a: T): R { ... }, async bar(x: number): Promise<void> {}, [sym](): void {} }`)
+        let in_object_literal = !brace_is_object_stack.is_empty() && brace_is_object_stack[brace_is_object_stack.len() - 1]
+        if in_object_literal && (cur_class_brace == 0u32 || brace_depth != cur_class_brace)
+            && i > 0 && (k == .Ident || k == .LBracket || k == .String || k == .Number) {
+            let pk = tokens[i - 1].kind
+            let prev_starts_prop = pk == .LBrace || pk == .Comma || pk == .Star
+                || (pk == .Ident && {
+                    let ptxt = token_text(source, tokens[i - 1])
+                    (ptxt == "async" || ptxt == "get" || ptxt == "set") && !tok.had_newline_before
+                })
+            let ok_name = if k == .Ident {
+                !is_non_method_keyword(token_text(source, tok))
+            } else {
+                true
+            }
+            if prev_starts_prop && ok_name {
+                let name_end = if k == .LBracket {
+                    skip_balanced(tokens, i, .LBracket, .RBracket)
+                } else {
+                    i + 1
+                }
+                let j = name_end
+                let j_after_gen = j
+                if j < n && tokens[j].kind == .Lt {
+                    if match_angle_group(tokens, source, j) is .Some(after_g) {
+                        if after_g < n && tokens[after_g].kind == .LParen {
+                            j_after_gen = after_g
+                        }
+                    }
+                }
+                if j_after_gen < n && tokens[j_after_gen].kind == .LParen {
+                    let after_p = skip_balanced(tokens, j_after_gen, .LParen, .RParen)
+                    let after_ret = after_p
+                    let valid_method = false
+                    if after_p < n && tokens[after_p].kind == .LBrace && !tokens[after_p].had_newline_before {
+                        valid_method = true
+                    } else if after_p < n && tokens[after_p].kind == .Colon {
+                        let maybe_ret = scan_type_expr(tokens, source, specifier, after_p + 1, false, false, false, true, false) catch {
+                            StripError { .. } => after_p,
+                        }
+                        if maybe_ret < n && tokens[maybe_ret].kind == .LBrace {
+                            after_ret = maybe_ret
+                            valid_method = true
+                        }
+                    }
+                    if valid_method {
+                        if j_after_gen > j {
+                            erase_range(mut out, tokens[j].start, tokens[j_after_gen - 1].end)
+                        }
+                        let _ = strip_param_list(tokens, source, specifier, j_after_gen, false, mut out)?
+                        if after_ret > after_p {
+                            erase_range(mut out, tokens[after_p].start, tokens[after_ret - 1].end)
+                        }
+                        i = after_ret
+                        expr_start = false
+                        continue
+                    }
+                }
+            }
+        }
+
         if k == .Ident {
             let txt = token_text(source, tok)
+            let is_member_prop = i > 0 && (tokens[i - 1].kind == .Dot || tokens[i - 1].kind == .QuestionDot)
+            let stmt_start = !is_member_prop && (expr_start || tok.had_newline_before || (i > 0 && tokens[i - 1].kind == .RBrace))
 
             // Ambient `declare ...` declarations are completely erasable!
-            if txt == "declare" && expr_start && i + 1 < n && tokens[i + 1].kind == .Ident {
-                let next_txt = token_text(source, tokens[i + 1])
-                if next_txt == "const" || next_txt == "let" || next_txt == "var"
-                    || next_txt == "function" || next_txt == "class" || next_txt == "interface"
-                    || next_txt == "type" || next_txt == "enum" || next_txt == "namespace"
-                    || next_txt == "module" || next_txt == "global" || next_txt == "abstract" {
-                    let j = i + 2
-                    let found_brace = false
-                    while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
-                        if tokens[j].kind == .LBrace {
-                            j = skip_balanced(tokens, j, .LBrace, .RBrace)
-                            found_brace = true
-                            break
-                        }
-                        if tokens[j].had_newline_before && j > i + 2 {
-                            let pk = tokens[j - 1].kind
-                            if pk == .RParen || pk == .Ident || pk == .String || pk == .RBracket {
-                                break
-                            }
-                        }
-                        j += 1
-                    }
-                    let stop = if !found_brace && j < n && tokens[j].kind == .Semi { j + 1 } else { j }
+            if txt == "declare" && stmt_start {
+                if try_scan_declare_end(tokens, source, specifier, i)? is .Some(stop) {
                     erase_range(mut out, tok.start, tokens[stop - 1].end)
                     i = stop
                     expr_start = true
@@ -598,21 +1157,28 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // Non-erasable `enum` or `const enum`
-            if txt == "enum" && expr_start {
+            if txt == "enum" && stmt_start && i + 1 < n
+                && tokens[i + 1].kind == .Ident && !tokens[i + 1].had_newline_before {
                 fail unsupported_err(specifier)
             }
-            if txt == "const" && i + 1 < n && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "enum" {
+            if txt == "const" && !is_member_prop && i + 2 < n
+                && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "enum"
+                && !tokens[i + 1].had_newline_before
+                && tokens[i + 2].kind == .Ident && !tokens[i + 2].had_newline_before {
                 fail unsupported_err(specifier)
             }
 
             // Non-erasable `namespace Foo { ... }`
-            if txt == "namespace" && i + 1 < n && tokens[i + 1].kind == .Ident {
+            if txt == "namespace" && stmt_start && i + 1 < n
+                && tokens[i + 1].kind == .Ident && !tokens[i + 1].had_newline_before {
                 fail unsupported_err(specifier)
             }
 
-            // `import type ...` or non-erasable `import x = require(...)`
-            if txt == "import" {
-                if i + 1 < n && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "type" {
+            // `import type ...`, non-erasable `import x = require(...)`, or `import [def,] { type X, y } from "..."`
+            if txt == "import" && !is_member_prop {
+                if i + 1 < n && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "type"
+                    && i + 2 < n && (tokens[i + 2].kind == .LBrace || tokens[i + 2].kind == .Star
+                        || (tokens[i + 2].kind == .Ident && token_text(source, tokens[i + 2]) != "from")) {
                     let j = i + 2
                     while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
                         if tokens[j].had_newline_before && tokens[j - 1].kind == .String {
@@ -631,67 +1197,95 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 }
                 // Inline `import { type Foo, bar } from "..."`
                 if i + 1 < n && tokens[i + 1].kind == .LBrace {
-                    let j = i + 2
-                    while j < n && tokens[j].kind != .Eof && tokens[j].kind != .RBrace {
-                        if tokens[j].kind == .Ident && token_text(source, tokens[j]) == "type"
-                            && j + 1 < n && tokens[j + 1].kind == .Ident
-                            && token_text(source, tokens[j + 1]) != "as" {
-                            let spec_end = j + 2
-                            if spec_end < n && tokens[spec_end].kind == .Ident && token_text(source, tokens[spec_end]) == "as" && spec_end + 1 < n {
-                                spec_end += 2
-                            }
-                            if spec_end < n && tokens[spec_end].kind == .Comma {
-                                spec_end += 1
-                            }
-                            erase_range(mut out, tokens[j].start, tokens[spec_end - 1].end)
-                            j = spec_end
-                            continue
-                        }
-                        j += 1
-                    }
+                    let after_brace = strip_named_type_specifiers(tokens, source, i + 1, mut out)
+                    i = after_brace
+                    expr_start = false
+                    continue
+                }
+                // Default + named `import def, { type Foo, bar } from "..."`
+                if i + 3 < n && tokens[i + 1].kind == .Ident && tokens[i + 2].kind == .Comma && tokens[i + 3].kind == .LBrace {
+                    let after_brace = strip_named_type_specifiers(tokens, source, i + 3, mut out)
+                    i = after_brace
+                    expr_start = false
+                    continue
                 }
                 expr_start = false
                 i += 1
                 continue
             }
 
-            // `export = ...` (non-erasable), `export type ...`, or `export [default] [async] function ...;` overload
-            if txt == "export" {
+            // `export = ...` (non-erasable), `export type ...`, `export [default] interface ...`,
+            // `export declare ...`, `export { type X, y }`, or `export [default] [async] function ...;` overload
+            if txt == "export" && !is_member_prop {
                 if i + 1 < n && tokens[i + 1].kind == .Eq {
                     fail unsupported_err(specifier)
                 }
-                if i + 1 < n && tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "type" {
-                    let j = i + 2
-                    if j < n && tokens[j].kind == .Ident && j + 1 < n {
-                        // `export type Foo = ...;`
-                        let eq_i = j + 1
-                        if tokens[eq_i].kind == .Lt {
-                            if match_angle_group(tokens, source, eq_i) is .Some(after_g) {
-                                eq_i = after_g
+                if i + 1 < n && tokens[i + 1].kind == .LBrace {
+                    let after_brace = strip_named_type_specifiers(tokens, source, i + 1, mut out)
+                    i = after_brace
+                    expr_start = false
+                    continue
+                }
+                if i + 1 < n && tokens[i + 1].kind == .Ident {
+                    let next_txt = token_text(source, tokens[i + 1])
+                    if next_txt == "type" {
+                        let j = i + 2
+                        if j < n && tokens[j].kind == .Ident && j + 1 < n {
+                            // `export type Foo = ...;`
+                            let eq_i = j + 1
+                            if tokens[eq_i].kind == .Lt {
+                                if match_angle_group(tokens, source, eq_i) is .Some(after_g) {
+                                    eq_i = after_g
+                                }
+                            }
+                            if eq_i < n && tokens[eq_i].kind == .Eq {
+                                let end_i = scan_type_expr(tokens, source, specifier, eq_i + 1, false, false, false, false, false)?
+                                let stop = if end_i < n && tokens[end_i].kind == .Semi { end_i + 1 } else { end_i }
+                                erase_range(mut out, tok.start, tokens[stop - 1].end)
+                                i = stop
+                                expr_start = true
+                                continue
                             }
                         }
-                        if eq_i < n && tokens[eq_i].kind == .Eq {
-                            let end_i = scan_type_expr(tokens, source, specifier, eq_i + 1, false, false, false, false, false)?
-                            let stop = if end_i < n && tokens[end_i].kind == .Semi { end_i + 1 } else { end_i }
+                        // `export type { ... } [from "..."];` or `export type * [as ns] from "...";`
+                        let k2 = i + 2
+                        while k2 < n && tokens[k2].kind != .Eof && tokens[k2].kind != .Semi {
+                            if tokens[k2].had_newline_before && (tokens[k2 - 1].kind == .RBrace || tokens[k2 - 1].kind == .String) {
+                                break
+                            }
+                            k2 += 1
+                        }
+                        let stop2 = if k2 < n && tokens[k2].kind == .Semi { k2 + 1 } else { k2 }
+                        erase_range(mut out, tok.start, tokens[stop2 - 1].end)
+                        i = stop2
+                        expr_start = true
+                        continue
+                    }
+                    if next_txt == "interface" {
+                        if try_scan_interface_end(tokens, source, i + 1) is .Some(after_body) {
+                            erase_range(mut out, tok.start, tokens[after_body - 1].end)
+                            i = after_body
+                            expr_start = true
+                            continue
+                        }
+                    }
+                    if next_txt == "default" && i + 2 < n && tokens[i + 2].kind == .Ident
+                        && token_text(source, tokens[i + 2]) == "interface" {
+                        if try_scan_interface_end(tokens, source, i + 2) is .Some(after_body) {
+                            erase_range(mut out, tok.start, tokens[after_body - 1].end)
+                            i = after_body
+                            expr_start = true
+                            continue
+                        }
+                    }
+                    if next_txt == "declare" {
+                        if try_scan_declare_end(tokens, source, specifier, i + 1)? is .Some(stop) {
                             erase_range(mut out, tok.start, tokens[stop - 1].end)
                             i = stop
                             expr_start = true
                             continue
                         }
                     }
-                    // `export type { ... } [from "..."];`
-                    let k2 = i + 2
-                    while k2 < n && tokens[k2].kind != .Eof && tokens[k2].kind != .Semi {
-                        if tokens[k2].had_newline_before && (tokens[k2 - 1].kind == .RBrace || tokens[k2 - 1].kind == .String) {
-                            break
-                        }
-                        k2 += 1
-                    }
-                    let stop2 = if k2 < n && tokens[k2].kind == .Semi { k2 + 1 } else { k2 }
-                    erase_range(mut out, tok.start, tokens[stop2 - 1].end)
-                    i = stop2
-                    expr_start = true
-                    continue
                 }
                 let fn_k = i + 1
                 if fn_k < n && tokens[fn_k].kind == .Ident && token_text(source, tokens[fn_k]) == "default" {
@@ -714,34 +1308,68 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // `abstract class Foo` (including `export abstract class Foo`, `export default abstract class Foo`)
-            if txt == "abstract" && i + 1 < n && tokens[i + 1].kind == .Ident
-                && token_text(source, tokens[i + 1]) == "class" && !tokens[i + 1].had_newline_before
-                && (i == 0 || tokens[i - 1].kind != .Dot) {
+            if txt == "abstract" && !is_member_prop && i + 1 < n && tokens[i + 1].kind == .Ident
+                && token_text(source, tokens[i + 1]) == "class" && !tokens[i + 1].had_newline_before {
                 erase_range(mut out, tok.start, tok.end)
                 i += 1
                 continue
             }
 
-            // `async function ...;` overload signature (non-exported)
-            if txt == "async" && i + 1 < n && tokens[i + 1].kind == .Ident
-                && token_text(source, tokens[i + 1]) == "function" && !tokens[i + 1].had_newline_before
-                && (i == 0 || (tokens[i - 1].kind != .Dot && tokens[i - 1].kind != .QuestionDot)) {
-                if try_scan_fn_overload_end(tokens, source, specifier, i + 1)? is .Some(stop) {
-                    erase_range(mut out, tok.start, tokens[stop - 1].end)
-                    i = stop
-                    expr_start = true
-                    continue
+            // `async function ...;` overload, `async (params)[: Ret] =>`, and `async <T>(params)[: Ret] =>`
+            if txt == "async" && !is_member_prop && i + 1 < n && !tokens[i + 1].had_newline_before {
+                if tokens[i + 1].kind == .Ident && token_text(source, tokens[i + 1]) == "function" {
+                    if try_scan_fn_overload_end(tokens, source, specifier, i + 1)? is .Some(stop) {
+                        erase_range(mut out, tok.start, tokens[stop - 1].end)
+                        i = stop
+                        expr_start = true
+                        continue
+                    }
+                }
+                if tokens[i + 1].kind == .LParen {
+                    let lp = i + 1
+                    if try_check_arrow_after_lparen(tokens, source, specifier, lp) is .Some((after_p, ret_end)) {
+                        let _ = strip_param_list(tokens, source, specifier, lp, false, mut out)?
+                        if ret_end > after_p {
+                            erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
+                            i = ret_end
+                        } else {
+                            i = after_p
+                        }
+                        expr_start = false
+                        continue
+                    }
+                }
+                if tokens[i + 1].kind == .Lt {
+                    if match_angle_group(tokens, source, i + 1) is .Some(after_g) {
+                        if after_g < n && tokens[after_g].kind == .LParen {
+                            if try_check_arrow_after_lparen(tokens, source, specifier, after_g) is .Some((after_p, ret_end)) {
+                                erase_range(mut out, tokens[i + 1].start, tokens[after_g - 1].end)
+                                let _ = strip_param_list(tokens, source, specifier, after_g, false, mut out)?
+                                if ret_end > after_p {
+                                    erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
+                                    i = ret_end
+                                } else {
+                                    i = after_p
+                                }
+                                expr_start = false
+                                continue
+                            }
+                        }
+                    }
                 }
             }
 
+            // `catch (e: unknown)`
+            if txt == "catch" && !is_member_prop && i + 1 < n && tokens[i + 1].kind == .LParen {
+                let after_p = strip_param_list(tokens, source, specifier, i + 1, false, mut out)?
+                i = after_p
+                expr_start = false
+                continue
+            }
+
             // `interface Foo<T> extends Bar { ... }`
-            if txt == "interface" && expr_start && i + 1 < n && tokens[i + 1].kind == .Ident {
-                let j = i + 2
-                while j < n && tokens[j].kind != .Eof && tokens[j].kind != .LBrace {
-                    j += 1
-                }
-                if j < n && tokens[j].kind == .LBrace {
-                    let after_body = skip_balanced(tokens, j, .LBrace, .RBrace)
+            if txt == "interface" && stmt_start {
+                if try_scan_interface_end(tokens, source, i) is .Some(after_body) {
                     erase_range(mut out, tok.start, tokens[after_body - 1].end)
                     i = after_body
                     expr_start = true
@@ -750,7 +1378,8 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // `type Alias<T> = ...;`
-            if txt == "type" && expr_start && i + 1 < n && tokens[i + 1].kind == .Ident {
+            if txt == "type" && stmt_start && i + 1 < n
+                && tokens[i + 1].kind == .Ident && !tokens[i + 1].had_newline_before {
                 let j = i + 2
                 if j < n && tokens[j].kind == .Lt {
                     if match_angle_group(tokens, source, j) is .Some(after_g) {
@@ -768,16 +1397,23 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // Variable declaration: `const` / `let` / `var`
-            if txt == "const" || txt == "let" || txt == "var" {
-                in_var_decl = true
+            if (txt == "const" || txt == "let" || txt == "var") && !is_member_prop
+                && i + 1 < n && (tokens[i + 1].kind == .Ident || tokens[i + 1].kind == .LBrace || tokens[i + 1].kind == .LBracket) {
+                var_decl_stack.push(VarDeclState {
+                    paren: paren_depth,
+                    brace: brace_depth,
+                    bracket: bracket_depth,
+                    on_lhs: true,
+                })
                 expr_start = false
                 i += 1
                 continue
             }
 
             // `class Foo<T> extends Base<T> implements Bar { ... }`
-            if txt == "class" {
-                in_class_header = true
+            if txt == "class" && !is_member_prop
+                && i + 1 < n && (tokens[i + 1].kind == .Ident || tokens[i + 1].kind == .LBrace || tokens[i + 1].kind == .Lt) {
+                class_header_stack.push(ClassHeaderState { paren: paren_depth, bracket: bracket_depth })
                 let j = i + 1
                 if j < n && tokens[j].kind == .Ident { j += 1 }
                 if j < n && tokens[j].kind == .Lt {
@@ -792,7 +1428,7 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // `function name<T>(a: T): R { ... }` or bodyless `function name<T>(a: T): R;` overload
-            if txt == "function" && (i == 0 || (tokens[i - 1].kind != .Dot && tokens[i - 1].kind != .QuestionDot)) {
+            if txt == "function" && !is_member_prop {
                 if try_scan_fn_overload_end(tokens, source, specifier, i)? is .Some(stop) {
                     erase_range(mut out, tok.start, tokens[stop - 1].end)
                     i = stop
@@ -823,7 +1459,7 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
 
             // `as Type` and `satisfies Type`
-            if (txt == "as" || txt == "satisfies") && !expr_start && !tok.had_newline_before {
+            if (txt == "as" || txt == "satisfies") && !expr_start && !tok.had_newline_before && !is_member_prop {
                 let end_i = scan_type_expr(tokens, source, specifier, i + 1, true, true, true, false, false)?
                 erase_range(mut out, tok.start, tokens[end_i - 1].end)
                 i = end_i
@@ -831,10 +1467,18 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 continue
             }
 
-            // `implements A, B` on class header
-            if txt == "implements" && in_class_header {
+            // `implements A, B<T>` on class header
+            if txt == "implements" && !class_header_stack.is_empty()
+                && paren_depth == class_header_stack[class_header_stack.len() - 1].paren
+                && bracket_depth == class_header_stack[class_header_stack.len() - 1].bracket {
                 let j = i + 1
                 while j < n && tokens[j].kind != .Eof && tokens[j].kind != .LBrace {
+                    if tokens[j].kind == .Lt {
+                        if match_angle_group(tokens, source, j) is .Some(after_g) {
+                            j = after_g
+                            continue
+                        }
+                    }
                     j += 1
                 }
                 erase_range(mut out, tok.start, tokens[j - 1].end)
@@ -842,26 +1486,32 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
                 continue
             }
 
-            // Variable binding type annotation: `const x: Type = ...` or `const x!: Type = ...`
-            if in_var_decl && paren_depth == 0u32 && i + 1 < n {
-                if tokens[i + 1].kind == .Colon {
-                    let end_i = scan_type_expr(tokens, source, specifier, i + 2, true, true, true, false, false)?
-                    erase_range(mut out, tokens[i + 1].start, tokens[end_i - 1].end)
-                    i = end_i
-                    expr_start = false
-                    continue
-                }
-                if tokens[i + 1].kind == .Bang && i + 2 < n && tokens[i + 2].kind == .Colon {
-                    let end_i = scan_type_expr(tokens, source, specifier, i + 3, true, true, true, false, false)?
-                    erase_range(mut out, tokens[i + 1].start, tokens[end_i - 1].end)
-                    i = end_i
-                    expr_start = false
-                    continue
+            // Variable binding type annotation: `const x: Type = ...` or `let x!: Type;`
+            if !var_decl_stack.is_empty() && i + 1 < n {
+                let vtop = var_decl_stack[var_decl_stack.len() - 1]
+                if vtop.on_lhs && paren_depth == vtop.paren && brace_depth == vtop.brace && bracket_depth == vtop.bracket {
+                    if tokens[i + 1].kind == .Colon {
+                        let end_i = scan_type_expr(tokens, source, specifier, i + 2, true, true, true, false, false)?
+                        erase_range(mut out, tokens[i + 1].start, tokens[end_i - 1].end)
+                        i = end_i
+                        expr_start = false
+                        continue
+                    }
+                    if tokens[i + 1].kind == .Bang && i + 2 < n && tokens[i + 2].kind == .Colon {
+                        let end_i = scan_type_expr(tokens, source, specifier, i + 3, true, true, true, false, false)?
+                        erase_range(mut out, tokens[i + 1].start, tokens[end_i - 1].end)
+                        i = end_i
+                        expr_start = false
+                        continue
+                    }
                 }
             }
 
-            if txt == "in" || txt == "of" {
-                in_var_decl = false
+            if (txt == "in" || txt == "of") && !var_decl_stack.is_empty() {
+                let vtop = var_decl_stack[var_decl_stack.len() - 1]
+                if vtop.on_lhs && paren_depth == vtop.paren && brace_depth == vtop.brace && bracket_depth == vtop.bracket {
+                    let _ = var_decl_stack.pop() catch { NotFound { .. } => vtop }
+                }
             }
 
             expr_start = txt == "return" || txt == "throw" || txt == "await" || txt == "yield"
@@ -873,23 +1523,9 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
 
         // Non-generic typed arrow function `(a: T, b?: U): R => ...`
         if k == .LParen && expr_start {
-            let after_p = skip_balanced(tokens, i, .LParen, .RParen)
-            let is_arrow = after_p < n && tokens[after_p].kind == .Arrow
-            let has_ret_type = false
-            let ret_end: u64 = after_p
-            if !is_arrow && after_p < n && tokens[after_p].kind == .Colon {
-                let maybe_end = scan_type_expr(tokens, source, specifier, after_p + 1, false, false, false, false, true) catch {
-                    StripError { .. } => after_p,
-                }
-                if maybe_end < n && tokens[maybe_end].kind == .Arrow {
-                    is_arrow = true
-                    has_ret_type = true
-                    ret_end = maybe_end
-                }
-            }
-            if is_arrow {
+            if try_check_arrow_after_lparen(tokens, source, specifier, i) is .Some((after_p, ret_end)) {
                 let _ = strip_param_list(tokens, source, specifier, i, false, mut out)?
-                if has_ret_type {
+                if ret_end > after_p {
                     erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
                     i = ret_end
                 } else {
@@ -900,24 +1536,25 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
         }
 
-        // Generic arrow `<T,>(x: T): T => ...` vs non-erasable angle-bracket cast `<number>1`
+        // Generic arrow `<T,>(x: T): T => ...` vs non-erasable angle-bracket cast `<number>1` / `<number>(expr)`
         if k == .Lt && expr_start {
             if match_angle_group(tokens, source, i) is .Some(after_g) {
                 if after_g < n && tokens[after_g].kind == .LParen {
-                    // Erasable generic arrow function `<T,>(params): R =>`
-                    erase_range(mut out, tok.start, tokens[after_g - 1].end)
-                    let after_p = strip_param_list(tokens, source, specifier, after_g, false, mut out)?
-                    if after_p < n && tokens[after_p].kind == .Colon {
-                        let ret_end = scan_type_expr(tokens, source, specifier, after_p + 1, false, false, false, false, true)?
-                        erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
-                        i = ret_end
-                    } else {
-                        i = after_p
+                    if try_check_arrow_after_lparen(tokens, source, specifier, after_g) is .Some((after_p, ret_end)) {
+                        // Erasable generic arrow function `<T,>(params): R =>`
+                        erase_range(mut out, tok.start, tokens[after_g - 1].end)
+                        let _ = strip_param_list(tokens, source, specifier, after_g, false, mut out)?
+                        if ret_end > after_p {
+                            erase_range(mut out, tokens[after_p].start, tokens[ret_end - 1].end)
+                            i = ret_end
+                        } else {
+                            i = after_p
+                        }
+                        expr_start = false
+                        continue
                     }
-                    expr_start = false
-                    continue
                 }
-                // Otherwise `<Type>expr` in expression position is a non-erasable angle-bracket cast!
+                // Otherwise `<Type>expr` (including `<Type>(expr)`) in expression position is a non-erasable cast!
                 fail unsupported_err(specifier)
             }
         }
@@ -925,10 +1562,13 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
         // Generic call / `new` / `extends` type arguments: `fn<T>(x)`, `new Map<K, V>()`, `extends Base<T> {`
         if k == .Lt && !expr_start {
             if match_angle_group(tokens, source, i) is .Some(after_g) {
+                let at_class_hdr = !class_header_stack.is_empty()
+                    && paren_depth == class_header_stack[class_header_stack.len() - 1].paren
+                    && bracket_depth == class_header_stack[class_header_stack.len() - 1].bracket
                 if after_g < n && (tokens[after_g].kind == .LParen
                     || tokens[after_g].kind == .TemplateNoSub
                     || tokens[after_g].kind == .TemplateHead
-                    || (in_class_header && (tokens[after_g].kind == .LBrace
+                    || (at_class_hdr && (tokens[after_g].kind == .LBrace
                         || (tokens[after_g].kind == .Ident && token_text(source, tokens[after_g]) == "implements")))) {
                     erase_range(mut out, tok.start, tokens[after_g - 1].end)
                     i = after_g
@@ -937,44 +1577,90 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
             }
         }
 
-        // Destructuring variable binding type annotation: `const [a, b]: Type = ...`
-        if in_var_decl && paren_depth == 0u32 && (k == .RBracket || k == .RBrace) && i + 1 < n && tokens[i + 1].kind == .Colon {
-            if k == .RBracket && bracket_depth > 0u32 { bracket_depth -= 1u32 }
-            if k == .RBrace && brace_depth > 0u32 { brace_depth -= 1u32 }
-            let end_i = scan_type_expr(tokens, source, specifier, i + 2, true, true, true, false, false)?
-            erase_range(mut out, tokens[i + 1].start, tokens[end_i - 1].end)
-            i = end_i
-            expr_start = false
-            continue
+        // Destructuring variable binding type annotation: `const [a, b]: Type = ...` or `const { a, b }: Type = ...`
+        if !var_decl_stack.is_empty() && (k == .RBracket || k == .RBrace) && i + 1 < n && tokens[i + 1].kind == .Colon {
+            let vtop = var_decl_stack[var_decl_stack.len() - 1]
+            let matches_destr = vtop.on_lhs && paren_depth == vtop.paren
+                && ((k == .RBracket && bracket_depth == vtop.bracket + 1u32 && brace_depth == vtop.brace)
+                    || (k == .RBrace && brace_depth == vtop.brace + 1u32 && bracket_depth == vtop.bracket))
+            if matches_destr {
+                if k == .RBracket && bracket_depth > 0u32 { bracket_depth -= 1u32 }
+                if k == .RBrace && brace_depth > 0u32 {
+                    brace_depth -= 1u32
+                    let _ = brace_is_object_stack.pop() catch { NotFound { .. } => false }
+                }
+                let end_i = scan_type_expr(tokens, source, specifier, i + 2, true, true, true, false, false)?
+                erase_range(mut out, tokens[i + 1].start, tokens[end_i - 1].end)
+                i = end_i
+                expr_start = false
+                continue
+            }
         }
 
-        // Track brace/paren/bracket depth for class body & field initializer detection
+        // Track brace/paren/bracket depth for class body & object-literal detection
         if k == .LBrace {
             brace_depth += 1u32
-            if i > 0 && tokens[i - 1].kind == .RParen {
-                in_var_decl = false
-            }
-            if in_class_header {
-                class_brace_depth = brace_depth
-                in_class_header = false
-                in_class_field_init = false
+            let at_class_hdr = !class_header_stack.is_empty()
+                && paren_depth == class_header_stack[class_header_stack.len() - 1].paren
+                && bracket_depth == class_header_stack[class_header_stack.len() - 1].bracket
+            if at_class_hdr {
+                let _ = class_header_stack.pop() catch {
+                    NotFound { .. } => ClassHeaderState { paren: 0u32, bracket: 0u32 }
+                }
+                class_stack.push(ClassBodyState { brace_depth, in_field_init: false })
+                brace_is_object_stack.push(false)
+            } else {
+                let is_obj = i > 0 && {
+                    let pk = tokens[i - 1].kind
+                    pk == .Eq || pk == .LParen || pk == .LBracket || pk == .Comma
+                        || pk == .Colon || pk == .Question || pk == .AssignOp
+                        || pk == .Plus || pk == .Minus || pk == .AmpAmp || pk == .PipePipe
+                        || pk == .QuestionQuestion || pk == .TemplateHead || pk == .TemplateMiddle
+                        || (pk == .Ident && {
+                            let ptxt = token_text(source, tokens[i - 1])
+                            ptxt == "return" || ptxt == "throw" || ptxt == "yield"
+                                || ptxt == "await" || ptxt == "default" || ptxt == "of" || ptxt == "in"
+                        })
+                }
+                brace_is_object_stack.push(is_obj)
             }
         } else if k == .RBrace {
             if brace_depth > 0u32 {
-                if brace_depth == class_brace_depth {
-                    class_brace_depth = 0u32
-                    in_class_field_init = false
+                if cur_class_brace > 0u32 && brace_depth == cur_class_brace {
+                    let _ = class_stack.pop() catch {
+                        NotFound { .. } => ClassBodyState { brace_depth: 0u32, in_field_init: false }
+                    }
                 }
+                let _ = brace_is_object_stack.pop() catch { NotFound { .. } => false }
                 brace_depth -= 1u32
+                while !var_decl_stack.is_empty() && var_decl_stack[var_decl_stack.len() - 1].brace > brace_depth {
+                    let _ = var_decl_stack.pop() catch {
+                        NotFound { .. } => VarDeclState { paren: 0u32, brace: 0u32, bracket: 0u32, on_lhs: false }
+                    }
+                }
             }
         } else if k == .LParen {
             paren_depth += 1u32
         } else if k == .RParen {
-            if paren_depth > 0u32 { paren_depth -= 1u32 }
+            if paren_depth > 0u32 {
+                paren_depth -= 1u32
+                while !var_decl_stack.is_empty() && var_decl_stack[var_decl_stack.len() - 1].paren > paren_depth {
+                    let _ = var_decl_stack.pop() catch {
+                        NotFound { .. } => VarDeclState { paren: 0u32, brace: 0u32, bracket: 0u32, on_lhs: false }
+                    }
+                }
+            }
         } else if k == .LBracket {
             bracket_depth += 1u32
         } else if k == .RBracket {
-            if bracket_depth > 0u32 { bracket_depth -= 1u32 }
+            if bracket_depth > 0u32 {
+                bracket_depth -= 1u32
+                while !var_decl_stack.is_empty() && var_decl_stack[var_decl_stack.len() - 1].bracket > bracket_depth {
+                    let _ = var_decl_stack.pop() catch {
+                        NotFound { .. } => VarDeclState { paren: 0u32, brace: 0u32, bracket: 0u32, on_lhs: false }
+                    }
+                }
+            }
         }
 
         // Non-null assertion postfix `!` (e.g. `pair[0]! + pair[1]`)
@@ -986,21 +1672,56 @@ pub fn strip_typescript(specifier: str, source: str) -> str fails { StripError }
         }
 
         if k == .Eq {
-            in_var_decl = false
-            if class_brace_depth > 0u32 && brace_depth == class_brace_depth {
-                in_class_field_init = true
+            if !var_decl_stack.is_empty() {
+                let vidx = var_decl_stack.len() - 1
+                let vtop = var_decl_stack[vidx]
+                if paren_depth == vtop.paren && brace_depth == vtop.brace && bracket_depth == vtop.bracket {
+                    var_decl_stack[vidx] = VarDeclState {
+                        paren: vtop.paren,
+                        brace: vtop.brace,
+                        bracket: vtop.bracket,
+                        on_lhs: false,
+                    }
+                }
+            }
+            if cur_class_brace > 0u32 && brace_depth == cur_class_brace && paren_depth == 0u32 && bracket_depth == 0u32 {
+                let cidx = class_stack.len() - 1
+                class_stack[cidx] = ClassBodyState { brace_depth: cur_class_brace, in_field_init: true }
             }
             expr_start = true
-        } else if k == .Semi || k == .Comma || k == .LParen || k == .LBracket || k == .LBrace
+        } else if k == .Comma {
+            if !var_decl_stack.is_empty() {
+                let vidx = var_decl_stack.len() - 1
+                let vtop = var_decl_stack[vidx]
+                if paren_depth == vtop.paren && brace_depth == vtop.brace && bracket_depth == vtop.bracket {
+                    var_decl_stack[vidx] = VarDeclState {
+                        paren: vtop.paren,
+                        brace: vtop.brace,
+                        bracket: vtop.bracket,
+                        on_lhs: true,
+                    }
+                }
+            }
+            expr_start = true
+        } else if k == .Semi || k == .LParen || k == .LBracket || k == .LBrace
             || k == .Colon || k == .Question || k == .Arrow
-            || k == .Plus || k == .Minus || k == .Star || k == .Slash || k == .Percent
+            || k == .Bang || k == .Tilde
+            || k == .Plus || k == .Minus || k == .Star || k == .StarStar || k == .Slash || k == .Percent
+            || k == .Amp || k == .Pipe || k == .Caret || k == .ShiftOp
             || k == .EqEq || k == .EqEqEq || k == .BangEq || k == .BangEqEq
             || k == .Lt || k == .LtEq || k == .Gt || k == .GtEq
-            || k == .AmpAmp || k == .PipePipe || k == .QuestionQuestion || k == .AssignOp {
+            || k == .AmpAmp || k == .PipePipe || k == .QuestionQuestion || k == .AssignOp
+            || k == .TemplateHead || k == .TemplateMiddle {
             if k == .Semi {
-                in_var_decl = false
-                if class_brace_depth > 0u32 && brace_depth == class_brace_depth {
-                    in_class_field_init = false
+                if !var_decl_stack.is_empty() {
+                    let vtop = var_decl_stack[var_decl_stack.len() - 1]
+                    if paren_depth == vtop.paren && brace_depth == vtop.brace && bracket_depth == vtop.bracket {
+                        let _ = var_decl_stack.pop() catch { NotFound { .. } => vtop }
+                    }
+                }
+                if cur_class_brace > 0u32 && brace_depth == cur_class_brace && paren_depth == 0u32 && bracket_depth == 0u32 {
+                    let cidx = class_stack.len() - 1
+                    class_stack[cidx] = ClassBodyState { brace_depth: cur_class_brace, in_field_init: false }
                 }
             }
             expr_start = true
