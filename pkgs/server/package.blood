@@ -1,0 +1,6 @@
+/// `vaeljs.server`: live HTTP/1.1 TCP server and ordered timer queue for VaelJS.
+Package {
+    name: "vaeljs.server"
+    caps: [.Net, .Scheduler]
+    deps: []
+}

@@ -1,0 +1,25 @@
+/// Structured error types for `vaeljs.server`.
+namespace vaeljs.server
+
+/// Errors raised by HTTP/1.1 parsing, TCP server networking, and the timer queue.
+@derive(Eq, Show)
+pub enum Error {
+    /// Request line is missing, truncated, or violates HTTP/1.1 syntax.
+    MalformedRequestLine { detail: str },
+    /// A header line is missing `:`, has an invalid name, or contains forbidden control bytes.
+    MalformedHeader { detail: str },
+    /// Header section exceeds `MAX_HEADER_BYTES`.
+    HeadersTooLarge { size: u64, max: u64 },
+    /// Request body or declared `Content-Length` exceeds `MAX_BODY_BYTES`.
+    BodyTooLarge { size: u64, max: u64 },
+    /// `Content-Length` header value is not a valid non-negative decimal integer or conflicts.
+    InvalidContentLength { value: str },
+    /// Fewer body bytes were received than declared by `Content-Length`.
+    IncompleteBody { expected: u64, actual: u64 },
+    /// Host address passed to `TcpServer.bind` is not a valid IP address or `"localhost"`.
+    InvalidHost { host: str },
+    /// Underlying OS/network I/O failure.
+    Network { detail: str },
+    /// Active timer count has reached `MAX_ACTIVE_TIMERS`.
+    TimerLimitExceeded { max: u64 },
+}
