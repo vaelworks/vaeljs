@@ -11,6 +11,9 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
   const _bigIntToString = typeof BigInt === "function" ? _call.bind(BigInt.prototype.toString) : null;
   const _defineProperty = Object.defineProperty;
   const _freeze = Object.freeze;
+  const _create = Object.create;
+  const _assign = Object.assign;
+  const _getOwnPropertyNames = Object.getOwnPropertyNames;
   const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const _fmt = (v) => {
     try {
@@ -78,15 +81,76 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
         let finalVal = v;
         if (v && typeof v === "object" && typeof v.getBuiltInModule === "function") {
           const _origGet = v.getBuiltInModule;
-          finalVal = _freeze({
-            engine: v.engine,
-            version: v.version,
-            getBuiltInModulesList: v.getBuiltInModulesList,
-            getBuiltInModule(spec) {
-              if (spec === "vael:console") return _installedConsole;
-              return _origGet(spec);
-            },
-          });
+          const _nullProtoSpecs = {
+            __proto__: null,
+            "vael:html": 1,
+            "vael:fs/acl": 1,
+            "vael:os/proc": 1,
+            "vael:os/release": 1,
+            "vael:os/signals": 1,
+            "vael:os/sysinfo": 1,
+            "vael:os/user": 1,
+            "vael:os/service": 1,
+            "vael:os/keyring": 1,
+            "vael:unix/user": 1,
+            "vael:unix/signals": 1,
+            "vael:unix/rlimit": 1,
+            "vael:linux/libsecret": 1,
+            "vael:linux/keyring": 1,
+            "vael:linux/systemd": 1,
+            "vael:linux/mounts": 1,
+            "vael:darwin/keychain": 1,
+            "vael:darwin/plist": 1,
+            "vael:darwin/launchd": 1,
+            "vael:freebsd/jails": 1,
+            "vael:freebsd/rc": 1,
+            "vael:win32/accounts": 1,
+            "vael:win32/cred": 1,
+            "vael:win32/env": 1,
+            "vael:win32/pe": 1,
+            "vael:win32/registry": 1,
+            "vael:win32/scheduler": 1,
+            "vael:win32/service": 1,
+            "vael:win32/shortcut": 1,
+            "vael:config/keepass": 1,
+            "vael:config/json": 1,
+            "vael:config/jsonc": 1,
+            "vael:config/toml": 1,
+            "vael:config/yaml": 1,
+            "vael:config/dotenv": 1,
+            "vael:config/env": 1,
+            "vael:config/map": 1,
+            "vael:config/keychain": 1,
+          };
+          const _nullProtoCache = _create(null);
+          const _wrapped = {};
+          const _keys = _getOwnPropertyNames(v);
+          for (let i = 0; i < _keys.length; i++) {
+            const k = _keys[i];
+            if (k === "getBuiltInModule") continue;
+            const d = _getOwnPropertyDescriptor(v, k);
+            if (d) _defineProperty(_wrapped, k, d);
+          }
+          _wrapped.getBuiltInModule = function getBuiltInModule(spec) {
+            if (spec === "vael:console") return _installedConsole;
+            if (spec === "vael:assert") {
+              const m = _origGet(spec);
+              return m && typeof m.assert === "function" ? m.assert : m;
+            }
+            if (typeof spec === "string" && _nullProtoSpecs[spec]) {
+              const cached = _nullProtoCache[spec];
+              if (cached !== undefined) return cached;
+              const m = _origGet(spec);
+              if (m && typeof m === "object") {
+                const wrapped = _freeze(_assign(_create(null), m));
+                _nullProtoCache[spec] = wrapped;
+                return wrapped;
+              }
+              return m;
+            }
+            return _origGet(spec);
+          };
+          finalVal = _freeze(_wrapped);
         }
         _defineProperty(globalThis, "Vael", {
           __proto__: null,
@@ -530,6 +594,47 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:s3", source: MOD_S3_JS })
     mods.push(BuiltinModule { specifier: "vael:keepass", source: MOD_KEEPASS_JS })
     mods.push(BuiltinModule { specifier: "vael:vaults", source: MOD_VAULTS_JS })
+    // Extended OS modules (`mod_os_ext.blood`)
+    mods.push(BuiltinModule { specifier: "vael:os/proc", source: MOD_OS_PROC_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/release", source: MOD_OS_RELEASE_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/signals", source: MOD_OS_SIGNALS_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/sysinfo", source: MOD_OS_SYSINFO_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/user", source: MOD_OS_USER_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/service", source: MOD_OS_SERVICE_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/keyring", source: MOD_OS_KEYRING_JS })
+    // Platform & OS modules (`mod_platform_os.blood`)
+    mods.push(BuiltinModule { specifier: "vael:fs/acl", source: MOD_FS_ACL_JS })
+    mods.push(BuiltinModule { specifier: "vael:unix/user", source: MOD_UNIX_USER_JS })
+    mods.push(BuiltinModule { specifier: "vael:unix/signals", source: MOD_UNIX_SIGNALS_JS })
+    mods.push(BuiltinModule { specifier: "vael:unix/rlimit", source: MOD_UNIX_RLIMIT_JS })
+    mods.push(BuiltinModule { specifier: "vael:linux/libsecret", source: MOD_LINUX_LIBSECRET_JS })
+    mods.push(BuiltinModule { specifier: "vael:linux/keyring", source: MOD_LINUX_KEYRING_JS })
+    mods.push(BuiltinModule { specifier: "vael:linux/systemd", source: MOD_LINUX_SYSTEMD_JS })
+    mods.push(BuiltinModule { specifier: "vael:linux/mounts", source: MOD_LINUX_MOUNTS_JS })
+    mods.push(BuiltinModule { specifier: "vael:darwin/keychain", source: MOD_DARWIN_KEYCHAIN_JS })
+    mods.push(BuiltinModule { specifier: "vael:darwin/plist", source: MOD_DARWIN_PLIST_JS })
+    mods.push(BuiltinModule { specifier: "vael:darwin/launchd", source: MOD_DARWIN_LAUNCHD_JS })
+    mods.push(BuiltinModule { specifier: "vael:freebsd/jails", source: MOD_FREEBSD_JAILS_JS })
+    mods.push(BuiltinModule { specifier: "vael:freebsd/rc", source: MOD_FREEBSD_RC_JS })
+    // Win32 modules (`mod_win32.blood`)
+    mods.push(BuiltinModule { specifier: "vael:win32/accounts", source: MOD_WIN32_ACCOUNTS_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/cred", source: MOD_WIN32_CRED_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/env", source: MOD_WIN32_ENV_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/pe", source: MOD_WIN32_PE_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/registry", source: MOD_WIN32_REGISTRY_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/scheduler", source: MOD_WIN32_SCHEDULER_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/service", source: MOD_WIN32_SERVICE_JS })
+    mods.push(BuiltinModule { specifier: "vael:win32/shortcut", source: MOD_WIN32_SHORTCUT_JS })
+    // Config subpath modules (`mod_config_subpaths.blood`)
+    mods.push(BuiltinModule { specifier: "vael:config/keepass", source: MOD_CONFIG_KEEPASS_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/json", source: MOD_CONFIG_JSON_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/jsonc", source: MOD_CONFIG_JSONC_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/toml", source: MOD_CONFIG_TOML_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/yaml", source: MOD_CONFIG_YAML_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/dotenv", source: MOD_CONFIG_DOTENV_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/env", source: MOD_CONFIG_ENV_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/map", source: MOD_CONFIG_MAP_JS })
+    mods.push(BuiltinModule { specifier: "vael:config/keychain", source: MOD_CONFIG_KEYCHAIN_JS })
     mods
 }
 
@@ -591,6 +696,43 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:s3" => .Some(MOD_S3_JS),
         "vael:keepass" => .Some(MOD_KEEPASS_JS),
         "vael:vaults" => .Some(MOD_VAULTS_JS),
+        "vael:os/proc" => .Some(MOD_OS_PROC_JS),
+        "vael:os/release" => .Some(MOD_OS_RELEASE_JS),
+        "vael:os/signals" => .Some(MOD_OS_SIGNALS_JS),
+        "vael:os/sysinfo" => .Some(MOD_OS_SYSINFO_JS),
+        "vael:os/user" => .Some(MOD_OS_USER_JS),
+        "vael:os/service" => .Some(MOD_OS_SERVICE_JS),
+        "vael:os/keyring" => .Some(MOD_OS_KEYRING_JS),
+        "vael:fs/acl" => .Some(MOD_FS_ACL_JS),
+        "vael:unix/user" => .Some(MOD_UNIX_USER_JS),
+        "vael:unix/signals" => .Some(MOD_UNIX_SIGNALS_JS),
+        "vael:unix/rlimit" => .Some(MOD_UNIX_RLIMIT_JS),
+        "vael:linux/libsecret" => .Some(MOD_LINUX_LIBSECRET_JS),
+        "vael:linux/keyring" => .Some(MOD_LINUX_KEYRING_JS),
+        "vael:linux/systemd" => .Some(MOD_LINUX_SYSTEMD_JS),
+        "vael:linux/mounts" => .Some(MOD_LINUX_MOUNTS_JS),
+        "vael:darwin/keychain" => .Some(MOD_DARWIN_KEYCHAIN_JS),
+        "vael:darwin/plist" => .Some(MOD_DARWIN_PLIST_JS),
+        "vael:darwin/launchd" => .Some(MOD_DARWIN_LAUNCHD_JS),
+        "vael:freebsd/jails" => .Some(MOD_FREEBSD_JAILS_JS),
+        "vael:freebsd/rc" => .Some(MOD_FREEBSD_RC_JS),
+        "vael:win32/accounts" => .Some(MOD_WIN32_ACCOUNTS_JS),
+        "vael:win32/cred" => .Some(MOD_WIN32_CRED_JS),
+        "vael:win32/env" => .Some(MOD_WIN32_ENV_JS),
+        "vael:win32/pe" => .Some(MOD_WIN32_PE_JS),
+        "vael:win32/registry" => .Some(MOD_WIN32_REGISTRY_JS),
+        "vael:win32/scheduler" => .Some(MOD_WIN32_SCHEDULER_JS),
+        "vael:win32/service" => .Some(MOD_WIN32_SERVICE_JS),
+        "vael:win32/shortcut" => .Some(MOD_WIN32_SHORTCUT_JS),
+        "vael:config/keepass" => .Some(MOD_CONFIG_KEEPASS_JS),
+        "vael:config/json" => .Some(MOD_CONFIG_JSON_JS),
+        "vael:config/jsonc" => .Some(MOD_CONFIG_JSONC_JS),
+        "vael:config/toml" => .Some(MOD_CONFIG_TOML_JS),
+        "vael:config/yaml" => .Some(MOD_CONFIG_YAML_JS),
+        "vael:config/dotenv" => .Some(MOD_CONFIG_DOTENV_JS),
+        "vael:config/env" => .Some(MOD_CONFIG_ENV_JS),
+        "vael:config/map" => .Some(MOD_CONFIG_MAP_JS),
+        "vael:config/keychain" => .Some(MOD_CONFIG_KEYCHAIN_JS),
         _ => .None,
     }
 }
