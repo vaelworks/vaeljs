@@ -28,72 +28,10 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
 })();
 """
 
-/// Built-in `vael:assert` ES module source.
-pub const MOD_ASSERT_JS: str = """
-export class AssertionError extends Error {
-  constructor(message) {
-    super(message || "Assertion failed");
-    this.name = "AssertionError";
-  }
-}
-export function assert(cond, message) {
-  if (!cond) throw new AssertionError(message || "Assertion failed");
-}
-export function assertEquals(actual, expected, message) {
-  if (actual !== expected) {
-    throw new AssertionError(message || ("Expected " + String(expected) + ", got " + String(actual)));
-  }
-}
-export default { AssertionError, assert, assertEquals };
-"""
-
-/// Built-in `vael:results` ES module source.
-pub const MOD_RESULTS_JS: str = """
-export function ok(value) { return { ok: true, value }; }
-export function err(error) { return { ok: false, error }; }
-export function isOk(r) { return Boolean(r && r.ok === true); }
-export function isErr(r) { return Boolean(r && r.ok === false); }
-export default { ok, err, isOk, isErr };
-"""
-
-/// Built-in `vael:path` ES module source.
-pub const MOD_PATH_JS: str = """
-export function join(...parts) {
-  return parts.filter(Boolean).join("/").replace(new RegExp("/+", "g"), "/");
-}
-export function dirname(p) {
-  const i = p.lastIndexOf("/");
-  if (i <= 0) return i === 0 ? "/" : ".";
-  return p.slice(0, i);
-}
-export function basename(p) {
-  const i = p.lastIndexOf("/");
-  return i === -1 ? p : p.slice(i + 1);
-}
-export function extname(p) {
-  const b = basename(p);
-  const i = b.lastIndexOf(".");
-  return i <= 0 ? "" : b.slice(i);
-}
-export default { join, dirname, basename, extname };
-"""
-
 /// Built-in `vael:console` ES module source.
 pub const MOD_CONSOLE_JS: str = """
 export const console = globalThis.console;
 export default globalThis.console;
-"""
-
-/// Built-in `vael:error` ES module source.
-pub const MOD_ERROR_JS: str = """
-export class VaelError extends Error {
-  constructor(code, message) {
-    super(message);
-    this.name = "VaelError";
-    this.code = code;
-  }
-}
-export default { VaelError };
 """
 
 /// Built-in module descriptor (`specifier`, `source`).
@@ -103,24 +41,38 @@ pub struct BuiltinModule {
     pub source: str,
 }
 
-/// Returns all built-in `vael:*` ES modules.
+/// Returns all built-in `vael:*` ES modules in dependency-safe registration order.
 pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     let mods = Vec.new<BuiltinModule>()
-    mods.push(BuiltinModule { specifier: "vael:assert", source: MOD_ASSERT_JS })
+    mods.push(BuiltinModule { specifier: "vael:error", source: MOD_ERROR_JS })
     mods.push(BuiltinModule { specifier: "vael:results", source: MOD_RESULTS_JS })
+    mods.push(BuiltinModule { specifier: "vael:assert", source: MOD_ASSERT_JS })
     mods.push(BuiltinModule { specifier: "vael:path", source: MOD_PATH_JS })
     mods.push(BuiltinModule { specifier: "vael:console", source: MOD_CONSOLE_JS })
-    mods.push(BuiltinModule { specifier: "vael:error", source: MOD_ERROR_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt", source: MOD_FMT_JS })
     mods.push(BuiltinModule { specifier: "vael:fmt/bytes", source: MOD_FMT_BYTES_JS })
     mods.push(BuiltinModule { specifier: "vael:fmt/duration", source: MOD_FMT_DURATION_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt/inspect", source: MOD_FMT_INSPECT_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt/printf", source: MOD_FMT_PRINTF_JS })
     mods.push(BuiltinModule { specifier: "vael:fmt/strip-ansi-code", source: MOD_STRIP_ANSI_JS })
+    mods.push(BuiltinModule { specifier: "vael:fmt/strip_ansi_code", source: MOD_STRIP_ANSI_JS })
     mods.push(BuiltinModule { specifier: "vael:ansi", source: MOD_ANSI_JS })
+    mods.push(BuiltinModule { specifier: "vael:chars", source: MOD_CHARS_JS })
     mods.push(BuiltinModule { specifier: "vael:slices", source: MOD_SLICES_JS })
     mods.push(BuiltinModule { specifier: "vael:strings", source: MOD_STRINGS_JS })
-    mods.push(BuiltinModule { specifier: "vael:resilience", source: MOD_RESILIENCE_JS })
     mods.push(BuiltinModule { specifier: "vael:concurrency", source: MOD_CONCURRENCY_JS })
+    mods.push(BuiltinModule { specifier: "vael:resilience", source: MOD_RESILIENCE_JS })
+    mods.push(BuiltinModule { specifier: "vael:resilience/http", source: MOD_RESILIENCE_HTTP_JS })
     mods.push(BuiltinModule { specifier: "vael:test", source: MOD_TEST_JS })
+    mods.push(BuiltinModule { specifier: "vael:log", source: MOD_LOG_JS })
+    mods.push(BuiltinModule { specifier: "vael:log/file", source: MOD_LOG_FILE_JS })
+    mods.push(BuiltinModule { specifier: "vael:log/json", source: MOD_LOG_JSON_JS })
+    mods.push(BuiltinModule { specifier: "vael:trace", source: MOD_TRACE_JS })
+    mods.push(BuiltinModule { specifier: "vael:metrics", source: MOD_METRICS_JS })
+    mods.push(BuiltinModule { specifier: "vael:otel", source: MOD_OTEL_JS })
     mods.push(BuiltinModule { specifier: "vael:uuid", source: MOD_UUID_JS })
+    mods.push(BuiltinModule { specifier: "vael:uuid/v4", source: MOD_UUID_V4_JS })
+    mods.push(BuiltinModule { specifier: "vael:uuid/v7", source: MOD_UUID_V7_JS })
     mods.push(BuiltinModule { specifier: "vael:dotenv", source: MOD_DOTENV_JS })
     mods.push(BuiltinModule { specifier: "vael:fs", source: MOD_FS_JS })
     mods.push(BuiltinModule { specifier: "vael:env", source: MOD_ENV_JS })
@@ -142,21 +94,35 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
 /// Looks up a built-in module source by `specifier`.
 pub fn builtin_module_source(specifier: str) -> Option<str> {
     match specifier {
-        "vael:assert" => .Some(MOD_ASSERT_JS),
+        "vael:error" => .Some(MOD_ERROR_JS),
         "vael:results" => .Some(MOD_RESULTS_JS),
+        "vael:assert" => .Some(MOD_ASSERT_JS),
         "vael:path" => .Some(MOD_PATH_JS),
         "vael:console" => .Some(MOD_CONSOLE_JS),
-        "vael:error" => .Some(MOD_ERROR_JS),
+        "vael:fmt" => .Some(MOD_FMT_JS),
         "vael:fmt/bytes" => .Some(MOD_FMT_BYTES_JS),
         "vael:fmt/duration" => .Some(MOD_FMT_DURATION_JS),
+        "vael:fmt/inspect" => .Some(MOD_FMT_INSPECT_JS),
+        "vael:fmt/printf" => .Some(MOD_FMT_PRINTF_JS),
         "vael:fmt/strip-ansi-code" => .Some(MOD_STRIP_ANSI_JS),
+        "vael:fmt/strip_ansi_code" => .Some(MOD_STRIP_ANSI_JS),
         "vael:ansi" => .Some(MOD_ANSI_JS),
+        "vael:chars" => .Some(MOD_CHARS_JS),
         "vael:slices" => .Some(MOD_SLICES_JS),
         "vael:strings" => .Some(MOD_STRINGS_JS),
-        "vael:resilience" => .Some(MOD_RESILIENCE_JS),
         "vael:concurrency" => .Some(MOD_CONCURRENCY_JS),
+        "vael:resilience" => .Some(MOD_RESILIENCE_JS),
+        "vael:resilience/http" => .Some(MOD_RESILIENCE_HTTP_JS),
         "vael:test" => .Some(MOD_TEST_JS),
+        "vael:log" => .Some(MOD_LOG_JS),
+        "vael:log/file" => .Some(MOD_LOG_FILE_JS),
+        "vael:log/json" => .Some(MOD_LOG_JSON_JS),
+        "vael:trace" => .Some(MOD_TRACE_JS),
+        "vael:metrics" => .Some(MOD_METRICS_JS),
+        "vael:otel" => .Some(MOD_OTEL_JS),
         "vael:uuid" => .Some(MOD_UUID_JS),
+        "vael:uuid/v4" => .Some(MOD_UUID_V4_JS),
+        "vael:uuid/v7" => .Some(MOD_UUID_V7_JS),
         "vael:dotenv" => .Some(MOD_DOTENV_JS),
         "vael:fs" => .Some(MOD_FS_JS),
         "vael:env" => .Some(MOD_ENV_JS),
