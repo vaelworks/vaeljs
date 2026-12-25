@@ -17,6 +17,7 @@ pub linear struct Runtime {
     priv permissions: vaeljs.module_policy.Permissions,
     priv manifest: vaeljs.manifest.Manifest,
     priv manifest_dir: str,
+    priv perm_slot: u64,
 }
 
 /// Returns the underlying V8 engine version string.
@@ -24,30 +25,477 @@ pub fn engine_version() -> str needs { vaeljs.v8.Native } {
     vaeljs.v8.version()
 }
 
+priv const FALLBACK_NODE_PROCESS_JS: str = """
+import { platform as _plat, arch as _arch } from "vael:os";
+export const platform = _plat;
+export const arch = _arch;
+export const versions = { vael: globalThis.Vael ? globalThis.Vael.version : "0.0.0-blood" };
+function _isValidEnvDesc(desc) {
+  if (!desc || typeof desc !== "object") return false;
+  if ("get" in desc || "set" in desc) return false;
+  if (desc.configurable !== true || desc.enumerable !== true || desc.writable !== true) return false;
+  if (!("value" in desc)) return false;
+  return true;
+}
+export const env = new Proxy({}, {
+  get(_t, prop) {
+    if (typeof prop !== "string") return undefined;
+    return globalThis.__vael_op(12, prop) ? globalThis.__vael_op(11, prop) : undefined;
+  },
+  set(_t, prop, value) {
+    if (typeof prop !== "string") return false;
+    globalThis.__vael_env_set(prop, String(value));
+    return true;
+  },
+  deleteProperty(_t, prop) {
+    if (typeof prop !== "string") return true;
+    globalThis.__vael_env_delete(prop);
+    return true;
+  },
+  defineProperty(_t, prop, desc) {
+    if (typeof prop !== "string") throw new TypeError("invalid env key");
+    if (!_isValidEnvDesc(desc)) {
+      throw new TypeError("invalid process.env property descriptor");
+    }
+    globalThis.__vael_env_set(prop, String(desc.value));
+    return true;
+  },
+  has(_t, prop) {
+    return typeof prop === "string" && Boolean(globalThis.__vael_op(12, prop));
+  },
+});
+export default { platform, arch, versions, env };
+"""
+
 priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>) -> str {
-    let out = std.bytes.Bytes.with_capacity(4096)
+    let out = std.bytes.Bytes.with_capacity(8192)
     for i in 0..mods.len() {
         let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
         out.push_str("import * as _m${i} from ${spec_lit};\n")
     }
-    out.push_str("const _list = Object.freeze([")
+    out.push_str("""
+const _JSONParse = JSON.parse;
+const _JSONStringify = JSON.stringify;
+const _Uint8Array = Uint8Array;
+const _ArrayFrom = Array.from;
+const _ArrayIsArray = Array.isArray;
+const _ObjectCreate = Object.create;
+const _ObjectFreeze = Object.freeze;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
+const _ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _ObjectHasOwn = Object.hasOwn;
+const _TypeError = TypeError;
+const _SyntaxError = SyntaxError;
+const _Error = Error;
+const _SymbolToStringTag = Symbol.toStringTag;
+const _Map = Map;
+const _Set = Set;
+const _rawVaelOp = globalThis.__vael_op;
+
+// Ensure `new URL("./rel", "file:///...")` works even if builtins URL uses `b.origin` ("null").
+try {
+  new URL("./x.js", "file:///a/b.js");
+} catch {
+  const _OrigURL = globalThis.URL;
+  function _resolveFilePath(basePath, rel) {
+    let raw;
+    if (rel === "") return basePath;
+    if (rel.startsWith("/")) {
+      raw = rel;
+    } else {
+      const dir = basePath.slice(0, basePath.lastIndexOf("/") + 1);
+      raw = dir + rel;
+    }
+    const segs = raw.split("/");
+    const out = [];
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (seg === "" || seg === ".") continue;
+      if (seg === "..") {
+        if (out.length > 0) out.pop();
+      } else {
+        out.push(seg);
+      }
+    }
+    return "/" + out.join("/");
+  }
+  class _PatchedURL extends _OrigURL {
+    constructor(input, base) {
+      if (base !== undefined) {
+        const s = String(input);
+        const bStr = base instanceof _OrigURL ? base.href : String(base);
+        if (bStr.startsWith("file://") && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+          const b = base instanceof _OrigURL ? base : new _OrigURL(bStr);
+          let resolvedHref;
+          if (s === "") {
+            resolvedHref = b.href;
+          } else if (s.startsWith("#")) {
+            resolvedHref = "file://" + b.pathname + b.search + s;
+          } else if (s.startsWith("?")) {
+            resolvedHref = "file://" + b.pathname + s;
+          } else {
+            let pathPart = s;
+            let tail = "";
+            const qIdx = pathPart.indexOf("?");
+            const hIdx = pathPart.indexOf("#");
+            let cut = -1;
+            if (qIdx >= 0 && hIdx >= 0) cut = qIdx < hIdx ? qIdx : hIdx;
+            else if (qIdx >= 0) cut = qIdx;
+            else if (hIdx >= 0) cut = hIdx;
+            if (cut >= 0) {
+              tail = pathPart.slice(cut);
+              pathPart = pathPart.slice(0, cut);
+            }
+            resolvedHref = "file://" + _resolveFilePath(b.pathname, pathPart) + tail;
+          }
+          super(resolvedHref);
+          return;
+        }
+      }
+      super(input, base);
+    }
+    static canParse(input, base) {
+      try { new _PatchedURL(input, base); return true; } catch { return false; }
+    }
+  }
+  globalThis.URL = _PatchedURL;
+}
+
+// Shared in-runtime env overlay synchronized between `node:process` and `vael:os/env`.
+const _envOverlay = new _Map();
+const _envDeleted = new _Set();
+_ObjectDefineProperty(globalThis, "__vael_env_set", {
+  value(key, val) {
+    const k = String(key);
+    if (!_rawVaelOp(44, "env", k)) {
+      _rawVaelOp(11, k);
+    }
+    _envDeleted.delete(k);
+    _envOverlay.set(k, String(val));
+  },
+  enumerable: false,
+  configurable: false,
+  writable: false,
+});
+_ObjectDefineProperty(globalThis, "__vael_env_delete", {
+  value(key) {
+    const k = String(key);
+    if (!_rawVaelOp(44, "env", k)) {
+      _rawVaelOp(11, k);
+    }
+    _envOverlay.delete(k);
+    _envDeleted.add(k);
+  },
+  enumerable: false,
+  configurable: false,
+  writable: false,
+});
+globalThis.__vael_op = function __vael_op_wrapper(op, a1, a2, a3, a4, a5) {
+  if (op === 11 && typeof a1 === "string") {
+    if (_envDeleted.has(a1)) {
+      if (!_rawVaelOp(44, "env", a1)) return _rawVaelOp(11, a1);
+      return "";
+    }
+    if (_envOverlay.has(a1)) {
+      if (!_rawVaelOp(44, "env", a1)) return _rawVaelOp(11, a1);
+      return _envOverlay.get(a1);
+    }
+  } else if (op === 12 && typeof a1 === "string") {
+    if (_envDeleted.has(a1)) {
+      if (!_rawVaelOp(44, "env", a1)) return _rawVaelOp(12, a1);
+      return false;
+    }
+    if (_envOverlay.has(a1)) {
+      if (!_rawVaelOp(44, "env", a1)) return _rawVaelOp(12, a1);
+      return true;
+    }
+  }
+  return _rawVaelOp.apply(undefined, arguments);
+};
+
+// Shared attribute-module cache (static `import ... with` and dynamic `import(spec, { with })`).
+const _attrCache = _ObjectCreate(null);
+function _attrGet(key, kind, payload) {
+  if (_ObjectHasOwn(_attrCache, key)) {
+    return _attrCache[key].default;
+  }
+  let value;
+  if (kind === "json") {
+    value = _JSONParse(payload);
+  } else if (kind === "text") {
+    value = payload;
+  } else if (kind === "bytes") {
+    value = new _Uint8Array(payload);
+  } else if (kind === "bytes_u8") {
+    value = payload;
+  } else {
+    throw new _TypeError("unknown attribute module kind");
+  }
+  const ns = _ObjectCreate(null);
+  _ObjectDefineProperty(ns, "default", {
+    value,
+    enumerable: true,
+    configurable: false,
+    writable: false,
+  });
+  _ObjectDefineProperty(ns, _SymbolToStringTag, {
+    value: "Module",
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  _ObjectFreeze(ns);
+  _attrCache[key] = ns;
+  return value;
+}
+_ObjectDefineProperty(globalThis, "__vael_attr_get", {
+  value: _attrGet,
+  enumerable: false,
+  configurable: false,
+  writable: false,
+});
+
+_ObjectDefineProperty(globalThis, "__vael_dyn_import", {
+  async value(referrer, specifier, options) {
+    const spec = String(specifier);
+    let attrJson = "";
+    if (options !== undefined) {
+      if (options === null || typeof options !== "object") {
+        throw new _TypeError("import() options must be an object");
+      }
+      const withPd = _ObjectGetOwnPropertyDescriptor(options, "with");
+      const withVal = withPd ? ("value" in withPd ? withPd.value : options.with) : options.with;
+      if (withVal !== undefined) {
+        if (withVal === null || typeof withVal !== "object") {
+          throw new _TypeError("import() options.with must be an object");
+        }
+        const bag = _ObjectCreate(null);
+        const ks = _ObjectGetOwnPropertyNames(withVal);
+        for (let i = 0; i < ks.length; i++) {
+          const k = ks[i];
+          const pd = _ObjectGetOwnPropertyDescriptor(withVal, k);
+          if (!pd || !pd.enumerable) continue;
+          const v = "value" in pd ? pd.value : withVal[k];
+          if (typeof v !== "string") {
+            throw new _TypeError("ERR_IMPORT_ATTRIBUTE_UNSUPPORTED: import attribute value must be a string");
+          }
+          bag[k] = v;
+        }
+        attrJson = _JSONStringify(bag);
+      }
+    }
+    let raw;
+    try {
+      raw = _rawVaelOp(45, String(referrer || ""), spec, attrJson);
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (msg.includes("SyntaxError")) {
+        throw new _SyntaxError(msg);
+      }
+      throw err;
+    }
+    const res = _JSONParse(raw);
+    if (res.kind === "json") {
+      if (!_ObjectHasOwn(_attrCache, res.key)) {
+        _attrGet(res.key, "json", res.text);
+      }
+      return _attrCache[res.key];
+    }
+    if (res.kind === "text") {
+      if (!_ObjectHasOwn(_attrCache, res.key)) {
+        _attrGet(res.key, "text", res.text);
+      }
+      return _attrCache[res.key];
+    }
+    if (res.kind === "bytes") {
+      if (!_ObjectHasOwn(_attrCache, res.key)) {
+        const u8 = _rawVaelOp(45, String(referrer || ""), spec, attrJson, true);
+        _attrGet(res.key, "bytes_u8", u8);
+      }
+      return _attrCache[res.key];
+    }
+    return await import(res.spec);
+  },
+  enumerable: false,
+  configurable: false,
+  writable: false,
+});
+
+// Vael.permissions facade backed by host op 44.
+function _permError(code, msg) {
+  const err = new _Error(msg);
+  err.code = code;
+  return err;
+}
+const _DOMAIN_VERBS = _ObjectCreate(null);
+_DOMAIN_VERBS.fs = _ObjectFreeze(["read", "write", "delete"]);
+_DOMAIN_VERBS.env = _ObjectFreeze(["read", "write", "list"]);
+_DOMAIN_VERBS.net = _ObjectFreeze(["connect", "listen"]);
+_DOMAIN_VERBS.run = _ObjectFreeze(["exec"]);
+_DOMAIN_VERBS.ffi = _ObjectFreeze(["load"]);
+_DOMAIN_VERBS.native = _ObjectFreeze(["load"]);
+_DOMAIN_VERBS.sys = _ObjectFreeze(["read"]);
+
+const _NAME_TARGET_KEY = _ObjectCreate(null);
+_NAME_TARGET_KEY.read = "path";
+_NAME_TARGET_KEY.write = "path";
+_NAME_TARGET_KEY.env = "variable";
+_NAME_TARGET_KEY.net = "host";
+_NAME_TARGET_KEY.run = "command";
+_NAME_TARGET_KEY.ffi = "path";
+
+function _stripTargetPrefix(target) {
+  if (target.startsWith("key:")) return target.slice(4);
+  if (target.startsWith("tree:")) return target.slice(5);
+  if (target.startsWith("path:")) return target.slice(5);
+  if (target.startsWith("host:")) return target.slice(5);
+  if (target.startsWith("cmd:")) return target.slice(4);
+  if (target.startsWith("lib:")) return target.slice(4);
+  return target;
+}
+
+function _validateDescriptor(desc) {
+  if (desc === null || typeof desc !== "object" || _ArrayIsArray(desc)) {
+    throw new _TypeError("permission descriptor must be a plain object");
+  }
+  if (_ObjectGetOwnPropertySymbols(desc).length > 0) {
+    throw new _TypeError("permission descriptor must not contain symbol keys");
+  }
+  const names = _ObjectGetOwnPropertyNames(desc);
+  const own = _ObjectCreate(null);
+  for (let i = 0; i < names.length; i++) {
+    const k = names[i];
+    const pd = _ObjectGetOwnPropertyDescriptor(desc, k);
+    if (!pd || !("value" in pd) || pd.get !== undefined || pd.set !== undefined) {
+      throw new _TypeError("permission descriptor properties must be own data properties");
+    }
+    own[k] = pd.value;
+  }
+
+  if (_ObjectHasOwn(own, "domain")) {
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      if (k !== "domain" && k !== "verb" && k !== "target") {
+        throw new _TypeError("unknown permission descriptor property: " + k);
+      }
+    }
+    const domain = own.domain;
+    if (typeof domain !== "string" || !_ObjectHasOwn(_DOMAIN_VERBS, domain)) {
+      throw new _TypeError("invalid permission domain");
+    }
+    let verb;
+    if (_ObjectHasOwn(own, "verb") && own.verb !== undefined) {
+      if (typeof own.verb !== "string" || !_DOMAIN_VERBS[domain].includes(own.verb)) {
+        throw new _TypeError("invalid permission verb for domain " + domain);
+      }
+      verb = own.verb;
+    }
+    let target;
+    if (_ObjectHasOwn(own, "target") && own.target !== undefined) {
+      if (typeof own.target !== "string") {
+        throw new _TypeError("permission target must be a string");
+      }
+      target = own.target;
+    }
+    let opDomain = domain;
+    if (domain === "fs") {
+      opDomain = (verb === "write" || verb === "delete") ? "write" : "read";
+    } else if (domain === "native") {
+      opDomain = "ffi";
+    } else if (domain === "sys") {
+      opDomain = "env";
+    }
+    const opTarget = target !== undefined ? _stripTargetPrefix(target) : "";
+    const normDesc = { domain };
+    if (verb !== undefined) normDesc.verb = verb;
+    if (target !== undefined) normDesc.target = target;
+    return { opDomain, opTarget, normDesc };
+  }
+
+  if (_ObjectHasOwn(own, "name")) {
+    const name = own.name;
+    if (typeof name !== "string" || !_ObjectHasOwn(_NAME_TARGET_KEY, name)) {
+      throw new _TypeError("invalid permission name");
+    }
+    const targetKey = _NAME_TARGET_KEY[name];
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      if (k !== "name" && k !== targetKey) {
+        throw new _TypeError("unknown permission descriptor property: " + k);
+      }
+    }
+    let targetVal;
+    if (_ObjectHasOwn(own, targetKey) && own[targetKey] !== undefined) {
+      if (typeof own[targetKey] !== "string") {
+        throw new _TypeError("permission " + targetKey + " must be a string");
+      }
+      targetVal = own[targetKey];
+    }
+    const normDesc = { name };
+    if (targetVal !== undefined) normDesc[targetKey] = targetVal;
+    return { opDomain: name, opTarget: targetVal !== undefined ? targetVal : "", normDesc };
+  }
+
+  throw new _TypeError("permission descriptor must specify domain or name");
+}
+
+function _querySync(descriptor) {
+  const mapped = _validateDescriptor(descriptor);
+  const allowed = Boolean(_rawVaelOp(44, mapped.opDomain, mapped.opTarget));
+  return _ObjectFreeze({
+    state: allowed ? "granted" : "denied",
+    locked: true,
+    sealed: true,
+    revision: "0",
+    descriptor: _ObjectFreeze(mapped.normDesc),
+  });
+}
+
+const _permissions = _ObjectFreeze({
+  querySync: _querySync,
+  status: _querySync,
+  async query(descriptor) {
+    return _querySync(descriptor);
+  },
+  isLocked() { return true; },
+  isSealed() { return true; },
+  lock() {},
+  seal() {},
+  on() {
+    throw _permError("VAEL_PERMISSIONS_LOCKED", "permissions listener registration is locked");
+  },
+  once() {
+    throw _permError("VAEL_PERMISSIONS_LOCKED", "permissions listener registration is locked");
+  },
+  revokeSync() {
+    throw _permError("VAEL_PERMISSIONS_SEALED", "permissions are sealed");
+  },
+  async revoke() {
+    throw _permError("VAEL_PERMISSIONS_SEALED", "permissions are sealed");
+  },
+});
+""")
+    out.push_str("const _list = _ObjectFreeze([")
     for i in 0..mods.len() {
         if i > 0u64 { out.push_byte(',') }
         out.push_str(vaeljs.swc.js_string_literal(mods[i].specifier))
     }
-    out.push_str("]);\nconst _reg = Object.create(null);\n")
+    out.push_str("]);\nconst _reg = _ObjectCreate(null);\n")
     for i in 0..mods.len() {
         let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
-        out.push_str("_reg[${spec_lit}] = Object.freeze({ ..._m${i} });\n")
+        out.push_str("_reg[${spec_lit}] = _ObjectFreeze({ ..._m${i} });\n")
     }
     let eng_lit = vaeljs.swc.js_string_literal(engine)
-    out.push_str("globalThis.Vael = Object.freeze({\n")
+    out.push_str("globalThis.Vael = _ObjectFreeze({\n")
     out.push_str("  engine: ${eng_lit},\n")
     out.push_str("  version: \"0.0.0-blood\",\n")
-    out.push_str("  getBuiltInModulesList() { return Array.from(_list); },\n")
+    out.push_str("  permissions: _permissions,\n")
+    out.push_str("  getBuiltInModulesList() { return _ArrayFrom(_list); },\n")
     out.push_str("  getBuiltInModule(spec) {\n")
     out.push_str("    if (typeof spec !== \"string\" || !spec.startsWith(\"vael:\")) return undefined;\n")
-    out.push_str("    return Object.prototype.hasOwnProperty.call(_reg, spec) ? _reg[spec] : undefined;\n")
+    out.push_str("    return _ObjectHasOwn(_reg, spec) ? _reg[spec] : undefined;\n")
     out.push_str("  },\n")
     out.push_str("});\nexport const ok = true;\n")
     out.to_str() ?? ""
@@ -67,8 +515,9 @@ pub fn Runtime.with_manifest(
     let iso = vaeljs.v8.Isolate.new() catch {
         e => fail Error.Engine { detail: std.text.show(e) },
     }
+    let perm_slot = register_perm_slot(permissions)
     let boot_res = try {
-        install_host_ops(iso, permissions)?
+        install_host_ops(iso, perm_slot)?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = iso.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
         let mods = vaeljs.builtins.all_builtin_modules()
@@ -77,12 +526,17 @@ pub fn Runtime.with_manifest(
         }
         let nmods = vaeljs.node_core.all_node_modules()
         for nm in nmods {
-            iso.register_module(nm.specifier, nm.source)?
+            if nm.specifier == "node:process" && !nm.source.contains("defineProperty") {
+                iso.register_module(nm.specifier, FALLBACK_NODE_PROCESS_JS)?
+            } else {
+                iso.register_module(nm.specifier, nm.source)?
+            }
         }
         let _ = iso.eval_module(build_vael_bootstrap_module("vael", mods), "<bootstrap:vael>")?
         true
     } catch {
         e => {
+            unregister_perm_slot(perm_slot)
             iso.close()
             fail Error.Engine { detail: std.text.show(e) }
         }
@@ -93,6 +547,7 @@ pub fn Runtime.with_manifest(
         permissions: permissions.clone(),
         manifest: manifest.clone(),
         manifest_dir: manifest_dir.clone(),
+        perm_slot,
     }
 }
 
@@ -130,63 +585,73 @@ pub fn Runtime.eval_module(rt: Runtime, code: str, filename: str) -> str needs {
     }
 }
 
-priv fn render_bytes_facade(raw: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len() * 4 + 32)
-    out.push_str("export default new Uint8Array([")
+priv fn render_bytes_attr_facade(cache_key: str, raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 4 + 96)
+    let key_lit = vaeljs.swc.js_string_literal(cache_key)
+    out.push_str("export default globalThis.__vael_attr_get($key_lit, \"bytes\", [")
     for i in 0..raw.len() {
         if i > 0 { out.push_byte(',') }
         out.push_u64(raw[i].to_u64())
     }
     out.push_str("]);\n")
-    out.to_str() ?? "export default new Uint8Array([]);\n"
+    out.to_str() ?? "export default globalThis.__vael_attr_get($key_lit, \"bytes\", []);\n"
+}
+
+priv fn load_and_prepare_attr_file(
+    perms: vaeljs.module_policy.Permissions,
+    path: str,
+    kind: vaeljs.module_policy.ImportAttrKind,
+) -> str needs { std.sys.Fs } fails { Error } {
+    vaeljs.worker.check_op_permission(perms, "read", path) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
+        }
+    }
+    let raw_bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read asset file" },
+    }
+    let cache_key = "${kind.as_str()}:$path"
+    let key_lit = vaeljs.swc.js_string_literal(cache_key)
+    match kind {
+        .Json => {
+            vaeljs.module_policy.allow_json_body(path, .None) catch {
+                vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+            let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
+                vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+            vaeljs.module_policy.validate_json(text) catch {
+                vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+            let clean = vaeljs.module_policy.strip_utf8_bom(text)
+            let lit = vaeljs.swc.js_string_literal(clean)
+            "export default globalThis.__vael_attr_get($key_lit, \"json\", $lit);\n"
+        }
+        .Text => {
+            let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
+                vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+            let lit = vaeljs.swc.js_string_literal(text)
+            "export default globalThis.__vael_attr_get($key_lit, \"text\", $lit);\n"
+        }
+        .Bytes => {
+            vaeljs.module_policy.enforce_size(raw_bytes.len()) catch {
+                vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+            render_bytes_attr_facade(cache_key, raw_bytes.view_of())
+        }
+    }
 }
 
 priv fn load_and_prepare_file(
     perms: vaeljs.module_policy.Permissions,
     path: str,
-    attr_type: Option<str>,
 ) -> str needs { std.sys.Fs } fails { Error } {
-    perms.check_read(path) catch {
-        vaeljs.module_policy.PermissionError.Denied { domain, target } => {
+    vaeljs.worker.check_op_permission(perms, "read", path) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
             fail Error.Permission { domain, target }
         }
     }
-    if attr_type is .Some(at) {
-        let kind = vaeljs.module_policy.parse_type_value(at) catch {
-            vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
-        }
-        let raw_bytes = std.sys.Fs.read(path) catch {
-            std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read asset file" },
-        }
-        match kind {
-            .Json => {
-                vaeljs.module_policy.allow_json_body(path, .None) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
-                }
-                let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
-                }
-                vaeljs.module_policy.validate_json(text) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
-                }
-                return vaeljs.module_policy.render_json_facade(vaeljs.module_policy.strip_utf8_bom(text))
-            }
-            .Text => {
-                let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
-                }
-                let lit = vaeljs.swc.js_string_literal(text)
-                return "export default $lit;\n"
-            }
-            .Bytes => {
-                vaeljs.module_policy.enforce_size(raw_bytes.len()) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
-                }
-                return render_bytes_facade(raw_bytes.view_of())
-            }
-        }
-    }
-
     let fmt = vaeljs.module_policy.module_format(path) catch {
         vaeljs.module_policy.FormatError { reason } => {
             fail Error.UnsupportedFormat { path: path.clone(), ext: reason }
@@ -264,8 +729,8 @@ priv fn load_npm_module(
     } else {
         std.path.normalize(std.path.join(pkg_dir, main_rel))
     }
-    perms.check_read(entry_path) catch {
-        vaeljs.module_policy.PermissionError.Denied { domain, target } => fail Error.Permission { domain, target },
+    vaeljs.worker.check_op_permission(perms, "read", entry_path) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => fail Error.Permission { domain, target },
     }
     let raw = std.sys.Fs.read_text(entry_path) catch {
         std.sys.IoError { .. } => fail Error.Io { path: entry_path.clone(), detail: "failed to read npm module file" },
@@ -284,98 +749,321 @@ priv fn load_npm_module(
     (entry_path, raw)
 }
 
-priv fn register_dep_graph(
+priv struct SourceEdit {
+    start: u64,
+    end: u64,
+    replacement: str,
+}
+
+priv fn unquote_js_string(raw: str) -> str {
+    if raw.len() < 2 {
+        return raw.clone()
+    }
+    slice_copy(raw, 1u64, raw.len() - 1u64)
+}
+
+priv struct ParsedWithClause {
+    pairs: Vec<vaeljs.module_policy.ImportAttrPair>,
+    end_token_idx: u64,
+    end_byte: u64,
+}
+
+priv fn parse_with_clause(
+    tokens: [vaeljs.swc.Token],
+    source: str,
+    start: u64,
+) -> Option<ParsedWithClause> fails { Error } {
+    let n = tokens.len()
+    if start + 2 >= n {
+        return .None
+    }
+    if tokens[start].kind != .Ident || vaeljs.swc.token_text(source, tokens[start]) != "with" {
+        return .None
+    }
+    if tokens[start + 1].kind != .LBrace {
+        return .None
+    }
+    let pairs = Vec.new<vaeljs.module_policy.ImportAttrPair>()
+    let j = start + 2u64
+    while j < n && tokens[j].kind != .RBrace && tokens[j].kind != .Eof {
+        let key = if tokens[j].kind == .Ident {
+            vaeljs.swc.token_text(source, tokens[j])
+        } else if tokens[j].kind == .String {
+            unquote_js_string(vaeljs.swc.token_text(source, tokens[j]))
+        } else {
+            fail Error.Engine { detail: "${vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED}: invalid import attribute key" }
+        }
+        if j + 2 >= n || tokens[j + 1].kind != .Colon || tokens[j + 2].kind != .String {
+            fail Error.Engine { detail: "${vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED}: invalid import attribute value" }
+        }
+        let val = unquote_js_string(vaeljs.swc.token_text(source, tokens[j + 2]))
+        pairs.push(vaeljs.module_policy.ImportAttrPair { key, value: val })
+        j += 3u64
+        if j < n && tokens[j].kind == .Comma {
+            j += 1u64
+        }
+    }
+    if j >= n || tokens[j].kind != .RBrace {
+        fail Error.Engine { detail: "${vaeljs.module_policy.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED}: unterminated import attributes" }
+    }
+    .Some(ParsedWithClause {
+        pairs,
+        end_token_idx: j,
+        end_byte: tokens[j].end,
+    })
+}
+
+priv fn apply_source_edits(source: str, edits: [SourceEdit]) -> str {
+    if edits.is_empty() {
+        return source.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(source.len() + 256)
+    let cursor: u64 = 0u64
+    for edit in edits {
+        if edit.start >= cursor && edit.end <= source.len() {
+            if edit.start > cursor {
+                out.push_str(source[cursor..edit.start])
+            }
+            out.push_str(edit.replacement)
+            cursor = edit.end
+        }
+    }
+    if cursor < source.len() {
+        out.push_str(source[cursor..source.len()])
+    }
+    out.to_str() ?? source.clone()
+}
+
+priv fn process_static_edge(
+    rt: Runtime,
+    current_path: str,
+    spec_tok: vaeljs.swc.Token,
+    spec: str,
+    with_opt: Option<ParsedWithClause>,
+    mut visited: Set<str>,
+    mut edits: Vec<SourceEdit>,
+    depth: u32,
+) needs { vaeljs.v8.Native, std.sys.Fs } fails { Error } {
+    let attr_kind: Option<vaeljs.module_policy.ImportAttrKind> = .None
+    let replace_end = spec_tok.end
+    if with_opt is .Some(wc) {
+        attr_kind = vaeljs.module_policy.validate_attributes(wc.pairs.view_of()) catch {
+            vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+        }
+        replace_end = wc.end_byte
+    }
+
+    if vaeljs.module_policy.is_builtin_specifier(spec) {
+        if attr_kind is .Some(k) {
+            vaeljs.module_policy.reject_builtin_attribute(spec, k) catch {
+                vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+        }
+        return
+    }
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        let host_port = extract_url_host_port(spec)
+        vaeljs.worker.check_op_permission(rt.permissions, "net", host_port) catch {
+            vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                fail Error.Permission { domain, target }
+            }
+        }
+        let _ = vaeljs.remote.validate_remote_url(spec) catch {
+            e => fail Error.Engine { detail: std.text.show(e) },
+        }
+        return
+    }
+    if spec.starts_with("npm:") {
+        if !visited.contains(spec) {
+            let _ = visited.insert(spec.clone())
+            let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, spec)?
+            let dep_rewritten = rewrite_and_register_module(rt, entry_path, dep_src, mut visited, depth + 1u32)?
+            rt.register_module(spec, dep_rewritten)?
+        }
+        return
+    }
+
+    let dep_path = ""
+    if vaeljs.module_policy.is_path_specifier(spec) {
+        dep_path = canonicalize_path(vaeljs.module_policy.resolve_relative_path(current_path, spec))
+    } else if rt.manifest.resolve_import(spec) is .Some(mapped) {
+        if mapped.starts_with("npm:") {
+            if !visited.contains(spec) {
+                let _ = visited.insert(spec.clone())
+                let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, mapped)?
+                let dep_rewritten = rewrite_and_register_module(rt, entry_path, dep_src, mut visited, depth + 1u32)?
+                rt.register_module(spec, dep_rewritten)?
+            }
+            return
+        }
+        if vaeljs.module_policy.is_path_specifier(mapped) {
+            dep_path = canonicalize_path(std.path.normalize(std.path.join(rt.manifest_dir, mapped)))
+        } else {
+            return
+        }
+    } else {
+        return
+    }
+
+    if attr_kind is .Some(kind) {
+        let vspec = "vael-attr:${kind.as_str()}:$dep_path"
+        if !visited.contains(vspec) {
+            let _ = visited.insert(vspec.clone())
+            let facade_src = load_and_prepare_attr_file(rt.permissions, dep_path, kind)?
+            rt.register_module(vspec, facade_src)?
+        }
+        edits.push(SourceEdit {
+            start: spec_tok.start,
+            end: replace_end,
+            replacement: vaeljs.swc.js_string_literal(vspec),
+        })
+        return
+    }
+
+    let dep_url = path_to_file_url(dep_path)
+    if !visited.contains(dep_url) {
+        let _ = visited.insert(dep_url.clone())
+        let dep_raw = load_and_prepare_file(rt.permissions, dep_path)?
+        let dep_rewritten = rewrite_and_register_module(rt, dep_path, dep_raw, mut visited, depth + 1u32)?
+        rt.register_module(dep_url, dep_rewritten)?
+    }
+    edits.push(SourceEdit {
+        start: spec_tok.start,
+        end: spec_tok.end,
+        replacement: vaeljs.swc.js_string_literal(dep_url),
+    })
+}
+
+priv fn rewrite_and_register_module(
     rt: Runtime,
     current_path: str,
     current_source: str,
     mut visited: Set<str>,
     depth: u32,
-) needs { vaeljs.v8.Native, std.sys.Fs } fails { Error } {
+) -> str needs { vaeljs.v8.Native, std.sys.Fs } fails { Error } {
     if depth > 64u32 {
-        return
+        return current_source.clone()
     }
-    let edges = vaeljs.swc.scan_esm_static(current_source) catch {
+    let tokens = vaeljs.swc.lex(current_source) catch {
         vaeljs.swc.LexError { message, .. } => fail Error.Engine { detail: message },
     }
-    for edge in edges {
-        let spec = edge.specifier
-        if vaeljs.module_policy.is_builtin_specifier(spec) {
-            if edge.attr_type is .Some(at) {
-                let kind = vaeljs.module_policy.parse_type_value(at) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+    let edits = Vec.new<SourceEdit>()
+    let n = tokens.len()
+    let i: u64 = 0u64
+    let brace_depth: u32 = 0u32
+
+    while i < n && tokens[i].kind != .Eof {
+        let tok = tokens[i]
+        if tok.kind == .LBrace {
+            brace_depth += 1u32
+            i += 1u64
+            continue
+        }
+        if tok.kind == .RBrace {
+            if brace_depth > 0u32 { brace_depth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if tok.kind == .Ident {
+            let txt = vaeljs.swc.token_text(current_source, tok)
+            // Dynamic import(...) at any brace depth (excluding member calls like obj.import(...))
+            if txt == "import" && i + 1u64 < n && tokens[i + 1u64].kind == .LParen {
+                let is_member = i > 0u64 && (tokens[i - 1u64].kind == .Dot || tokens[i - 1u64].kind == .QuestionDot)
+                if !is_member {
+                    let ref_lit = vaeljs.swc.js_string_literal(path_to_file_url(current_path))
+                    edits.push(SourceEdit {
+                        start: tok.start,
+                        end: tokens[i + 1u64].end,
+                        replacement: "globalThis.__vael_dyn_import($ref_lit, ",
+                    })
+                    i += 2u64
+                    continue
                 }
-                vaeljs.module_policy.reject_builtin_attribute(spec, kind) catch {
-                    vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
+            }
+            if brace_depth == 0u32 && txt == "import" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Dot {
+                    i += 1u64
+                    continue
                 }
-            }
-            continue
-        }
-        if spec.starts_with("http://") || spec.starts_with("https://") {
-            if rt.permissions.net == .DenyAll {
-                fail Error.Permission { domain: "net", target: spec.clone() }
-            }
-            let _ = vaeljs.remote.validate_remote_url(spec) catch {
-                e => fail Error.Engine { detail: std.text.show(e) },
-            }
-            continue
-        }
-        if spec.starts_with("npm:") {
-            if visited.contains(spec) { continue }
-            let _ = visited.insert(spec.clone())
-            let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, spec)?
-            register_dep_graph(rt, entry_path, dep_src, mut visited, depth + 1u32)?
-            rt.register_module(spec, dep_src)?
-            continue
-        }
-        let dep_path = ""
-        if vaeljs.module_policy.is_path_specifier(spec) {
-            dep_path = vaeljs.module_policy.resolve_relative_path(current_path, spec)
-        } else if rt.manifest.resolve_import(spec) is .Some(mapped) {
-            if mapped.starts_with("npm:") {
-                if visited.contains(spec) { continue }
-                let _ = visited.insert(spec.clone())
-                let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, mapped)?
-                register_dep_graph(rt, entry_path, dep_src, mut visited, depth + 1u32)?
-                rt.register_module(spec, dep_src)?
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[i + 1u64]) == "type" {
+                    i += 2u64
+                    continue
+                }
+                // Side-effect `import "mod" [with { ... }]`
+                if i + 1u64 < n && tokens[i + 1u64].kind == .String {
+                    let spec_tok = tokens[i + 1u64]
+                    let spec = unquote_js_string(vaeljs.swc.token_text(current_source, spec_tok))
+                    let with_opt = parse_with_clause(tokens.view_of(), current_source, i + 2u64)?
+                    let next_i = if with_opt is .Some(wc) { wc.end_token_idx + 1u64 } else { i + 2u64 }
+                    process_static_edge(rt, current_path, spec_tok, spec, with_opt, mut visited, mut edits, depth)?
+                    i = next_i
+                    continue
+                }
+                // `import ... from "mod" [with { ... }]`
+                let j = i + 1u64
+                while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+                    if tokens[j].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[j]) == "from"
+                        && j + 1u64 < n && tokens[j + 1u64].kind == .String {
+                        let spec_tok = tokens[j + 1u64]
+                        let spec = unquote_js_string(vaeljs.swc.token_text(current_source, spec_tok))
+                        let with_opt = parse_with_clause(tokens.view_of(), current_source, j + 2u64)?
+                        let next_j = if with_opt is .Some(wc) { wc.end_token_idx + 1u64 } else { j + 2u64 }
+                        process_static_edge(rt, current_path, spec_tok, spec, with_opt, mut visited, mut edits, depth)?
+                        j = next_j
+                        break
+                    }
+                    j += 1u64
+                }
+                i = j
                 continue
             }
-            if vaeljs.module_policy.is_path_specifier(mapped) {
-                dep_path = std.path.normalize(std.path.join(rt.manifest_dir, mapped))
-            } else {
+            if brace_depth == 0u32 && txt == "export" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[i + 1u64]) == "type" {
+                    i += 2u64
+                    continue
+                }
+                let j = i + 1u64
+                let d: u32 = 0u32
+                while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+                    if tokens[j].kind == .LBrace { d += 1u32 }
+                    else if tokens[j].kind == .RBrace { if d > 0u32 { d -= 1u32 } }
+                    else if d == 0u32 && tokens[j].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[j]) == "from"
+                        && j + 1u64 < n && tokens[j + 1u64].kind == .String {
+                        let spec_tok = tokens[j + 1u64]
+                        let spec = unquote_js_string(vaeljs.swc.token_text(current_source, spec_tok))
+                        let with_opt = parse_with_clause(tokens.view_of(), current_source, j + 2u64)?
+                        let next_j = if with_opt is .Some(wc) { wc.end_token_idx + 1u64 } else { j + 2u64 }
+                        process_static_edge(rt, current_path, spec_tok, spec, with_opt, mut visited, mut edits, depth)?
+                        j = next_j
+                        break
+                    }
+                    j += 1u64
+                }
+                i = j
                 continue
             }
-        } else {
-            continue
         }
-        if visited.contains(dep_path) {
-            continue
-        }
-        let _ = visited.insert(dep_path.clone())
-        let dep_src = load_and_prepare_file(rt.permissions, dep_path, edge.attr_type)?
-        if edge.attr_type.is_none() {
-            register_dep_graph(rt, dep_path, dep_src, mut visited, depth + 1u32)?
-        }
-        rt.register_module(dep_path, dep_src)?
-        if dep_path != spec {
-            rt.register_module(spec, dep_src)?
-        }
+        i += 1u64
     }
+    apply_source_edits(current_source, edits.view_of())
 }
 
 /// Reads and executes a local JavaScript or erasable TypeScript module file,
 /// recursively loading its relative and import-mapped ES module dependencies
 /// (including `with { type: "json" | "text" | "bytes" }` assets).
 pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.v8.Native, std.sys.Fs } fails { Error } {
-    let norm = std.path.normalize(path)
+    let canon = canonicalize_path(path)
+    let file_url = path_to_file_url(canon)
     let visited = Set.new<str>()
-    let _ = visited.insert(norm.clone())
-    let source = load_and_prepare_file(rt.permissions, norm, .None)?
-    register_dep_graph(rt, norm, source, mut visited, 0u32)?
-    rt.eval_module(source, norm)?
+    let _ = visited.insert(file_url.clone())
+    let raw_source = load_and_prepare_file(rt.permissions, canon)?
+    let source = rewrite_and_register_module(rt, canon, raw_source, mut visited, 0u32)?
+    rt.eval_module(source, file_url)?
 }
 
-/// Releases the underlying V8 isolate.
-pub fn Runtime.close(move rt: Runtime) needs { vaeljs.v8.Native } {
-    let Runtime { isolate, .. } = move rt
+/// Releases the underlying V8 isolate and unregisters its permission slot.
+pub fn Runtime.close(move rt: Runtime) needs { vaeljs.v8.Native, HostOps } {
+    let Runtime { isolate, perm_slot, .. } = move rt
+    unregister_perm_slot(perm_slot)
     isolate.close()
 }
