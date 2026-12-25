@@ -1,0 +1,859 @@
+/// Pure-Blood HTML5-ish parser, entity codec, and CSS selector query engine.
+namespace vaeljs.ecosystem
+
+/// A single HTML attribute (`name="value"`).
+@derive(Eq, Show)
+pub struct HtmlAttr {
+    pub name: str,
+    pub value: str,
+}
+
+/// An arena-allocated HTML DOM node (either an element or a text node).
+@derive(Eq, Show)
+pub struct HtmlNode {
+    pub tag: str,
+    pub text: str,
+    pub is_text: bool,
+    pub attrs: Vec<HtmlAttr>,
+    pub parent: i64,
+    pub children: Vec<u64>,
+}
+
+/// Parsed HTML document stored as a flat node arena rooted at index `0`.
+@derive(Eq, Show)
+pub struct HtmlDocument {
+    pub nodes: Vec<HtmlNode>,
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) into named/numeric entities.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0u32 || cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+        // Replacement character U+FFFD
+        out.push_byte(0xefu8)
+        out.push_byte(0xbfu8)
+        out.push_byte(0xbdu8)
+        return
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4u32) | d
+    }
+    .Some(val)
+}
+
+priv fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10u32 + (b - '0').to_u32()
+    }
+    .Some(val)
+}
+
+/// Decodes common HTML named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, `&nbsp;`, `&mdash;`, `&ndash;`) and numeric entities (`&#...;`, `&#x...;`).
+pub fn unescape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '&' {
+            let semi: Option<u64> = .None
+            let limit = if i + 16 < s.len() { i + 16 } else { s.len() }
+            let j = i + 1
+            while j < limit {
+                if s.byte(j) == ';' {
+                    semi = .Some(j)
+                    break
+                }
+                if s.byte(j) == '&' || s.byte(j) == '<' {
+                    break
+                }
+                j += 1
+            }
+            if semi is .Some(end_idx) {
+                let ent = str_slice(s, i + 1, end_idx)
+                let decoded = true
+                if ent == "amp" {
+                    out.push_byte('&')
+                } else if ent == "lt" {
+                    out.push_byte('<')
+                } else if ent == "gt" {
+                    out.push_byte('>')
+                } else if ent == "quot" {
+                    out.push_byte('"')
+                } else if ent == "apos" {
+                    out.push_byte('\'')
+                } else if ent == "nbsp" {
+                    push_utf8_codepoint(mut out, 0x00a0u32)
+                } else if ent == "mdash" {
+                    push_utf8_codepoint(mut out, 0x2014u32)
+                } else if ent == "ndash" {
+                    push_utf8_codepoint(mut out, 0x2013u32)
+                } else if ent.starts_with("#x") || ent.starts_with("#X") {
+                    if parse_hex_u32(str_slice(ent, 2, ent.len())) is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                    } else {
+                        decoded = false
+                    }
+                } else if ent.starts_with("#") {
+                    if parse_dec_u32(str_slice(ent, 1, ent.len())) is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                    } else {
+                        decoded = false
+                    }
+                } else {
+                    decoded = false
+                }
+                if decoded {
+                    i = end_idx + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "area"
+        || tag == "base"
+        || tag == "br"
+        || tag == "col"
+        || tag == "embed"
+        || tag == "hr"
+        || tag == "img"
+        || tag == "input"
+        || tag == "link"
+        || tag == "meta"
+        || tag == "param"
+        || tag == "source"
+        || tag == "track"
+        || tag == "wbr"
+}
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    tag == "script" || tag == "style"
+}
+
+priv fn is_tag_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == ':'
+}
+
+priv fn is_attr_name_char(b: u8) -> bool {
+    !is_ascii_ws(b) && b != '=' && b != '>' && b != '/' && b != '<' && b != '"' && b != '\''
+}
+
+priv fn find_substr_ci(s: str, needle_lower: str, from: u64) -> Option<u64> {
+    if needle_lower.is_empty() || from + needle_lower.len() > s.len() {
+        return .None
+    }
+    let last = s.len() - needle_lower.len()
+    let i = from
+    while i <= last {
+        let matched = for j in 0..needle_lower.len() {
+            let b = s.byte(i + j)
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lb != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses an HTML document string into an arena-based [[HtmlDocument]].
+///
+/// Handles HTML5 void elements (`meta`, `br`, `hr`, `img`, `input`, `base`,
+/// `link`, etc.), raw-text `<script>`/`<style>` blocks, `<!-- ... -->`
+/// comments, `<!DOCTYPE ...>`, quoted/unquoted/boolean attributes, and HTML
+/// entity decoding.
+pub fn parse_html(html: str) -> HtmlDocument {
+    let nodes = Vec.new<HtmlNode>()
+    nodes.push(HtmlNode {
+        tag: "#document",
+        text: "",
+        is_text: false,
+        attrs: Vec.new<HtmlAttr>(),
+        parent: -1,
+        children: Vec.new<u64>(),
+    })
+    let stack = Vec.new<u64>()
+    stack.push(0)
+
+    let i: u64 = 0
+    let n = html.len()
+    while i < n {
+        if html.byte(i) == '<' {
+            // Comment <!-- ... -->
+            if i + 4 <= n && str_slice(html, i, i + 4) == "<!--" {
+                let end_c = html.find_from("-->", i + 4) catch {
+                    NotFound { .. } => n,
+                }
+                i = if end_c + 3 <= n { end_c + 3 } else { n }
+                continue
+            }
+            // DOCTYPE or declaration <! ... > or <? ... >
+            if i + 1 < n && (html.byte(i + 1) == '!' || html.byte(i + 1) == '?') {
+                let end_d = html.find_from(">", i + 2) catch {
+                    NotFound { .. } => n,
+                }
+                i = if end_d < n { end_d + 1 } else { n }
+                continue
+            }
+            // Closing tag </tag>
+            if i + 1 < n && html.byte(i + 1) == '/' {
+                let j = i + 2
+                while j < n && is_ascii_ws(html.byte(j)) {
+                    j += 1
+                }
+                let name_start = j
+                while j < n && is_tag_name_char(html.byte(j)) {
+                    j += 1
+                }
+                let close_tag = ascii_lower(str_slice(html, name_start, j))
+                let gt = html.find_from(">", j) catch {
+                    NotFound { .. } => n,
+                }
+                i = if gt < n { gt + 1 } else { n }
+                if !close_tag.is_empty() && stack.len() > 1 {
+                    // Pop up to matching open element if present on stack
+                    let found_pos: Option<u64> = .None
+                    let k = stack.len() - 1
+                    while k >= 1 {
+                        if nodes[stack[k]].tag == close_tag {
+                            found_pos = .Some(k)
+                            break
+                        }
+                        k -= 1
+                    }
+                    if found_pos is .Some(pos) {
+                        while stack.len() > pos {
+                            let _ = stack.pop() catch { NotFound { .. } => break }
+                        }
+                    }
+                }
+                continue
+            }
+            // Opening tag <tag ...>
+            if i + 1 < n && is_tag_name_char(html.byte(i + 1)) {
+                let j = i + 1
+                let name_start = j
+                while j < n && is_tag_name_char(html.byte(j)) {
+                    j += 1
+                }
+                let tag = ascii_lower(str_slice(html, name_start, j))
+                let attrs = Vec.new<HtmlAttr>()
+                let self_closing = false
+                while j < n {
+                    while j < n && is_ascii_ws(html.byte(j)) {
+                        j += 1
+                    }
+                    if j >= n {
+                        break
+                    }
+                    if html.byte(j) == '>' {
+                        j += 1
+                        break
+                    }
+                    if html.byte(j) == '/' && j + 1 < n && html.byte(j + 1) == '>' {
+                        self_closing = true
+                        j += 2
+                        break
+                    }
+                    if html.byte(j) == '/' {
+                        j += 1
+                        continue
+                    }
+                    let a_start = j
+                    while j < n && is_attr_name_char(html.byte(j)) {
+                        j += 1
+                    }
+                    if j == a_start {
+                        j += 1
+                        continue
+                    }
+                    let attr_name = ascii_lower(str_slice(html, a_start, j))
+                    while j < n && is_ascii_ws(html.byte(j)) {
+                        j += 1
+                    }
+                    let attr_val = ""
+                    if j < n && html.byte(j) == '=' {
+                        j += 1
+                        while j < n && is_ascii_ws(html.byte(j)) {
+                            j += 1
+                        }
+                        if j < n && (html.byte(j) == '"' || html.byte(j) == '\'') {
+                            let q = html.byte(j)
+                            j += 1
+                            let v_start = j
+                            while j < n && html.byte(j) != q {
+                                j += 1
+                            }
+                            attr_val = unescape_html(str_slice(html, v_start, j))
+                            if j < n && html.byte(j) == q {
+                                j += 1
+                            }
+                        } else {
+                            let v_start = j
+                            while j < n && !is_ascii_ws(html.byte(j)) && html.byte(j) != '>' {
+                                j += 1
+                            }
+                            attr_val = unescape_html(str_slice(html, v_start, j))
+                        }
+                    }
+                    attrs.push(HtmlAttr { name: attr_name, value: attr_val })
+                }
+                i = j
+                let parent_idx = stack[stack.len() - 1]
+                let node_idx = nodes.len()
+                nodes.push(HtmlNode {
+                    tag: tag.clone(),
+                    text: "",
+                    is_text: false,
+                    attrs,
+                    parent: parent_idx.to_i64(),
+                    children: Vec.new<u64>(),
+                })
+                nodes[parent_idx].children.push(node_idx)
+
+                if is_raw_text_tag(tag) && !self_closing {
+                    let end_pat = "</$tag>"
+                    let close_pos = find_substr_ci(html, end_pat, i)
+                    let raw_end = match close_pos {
+                        .Some(pos) => pos,
+                        .None => n,
+                    }
+                    if raw_end > i {
+                        let txt_idx = nodes.len()
+                        nodes.push(HtmlNode {
+                            tag: "#text",
+                            text: str_slice(html, i, raw_end),
+                            is_text: true,
+                            attrs: Vec.new<HtmlAttr>(),
+                            parent: node_idx.to_i64(),
+                            children: Vec.new<u64>(),
+                        })
+                        nodes[node_idx].children.push(txt_idx)
+                    }
+                    i = match close_pos {
+                        .Some(pos) => pos + end_pat.len(),
+                        .None => n,
+                    }
+                } else if !self_closing && !is_void_tag(tag) {
+                    stack.push(node_idx)
+                }
+                continue
+            }
+        }
+        // Text node until next '<'
+        let text_start = i
+        i += 1
+        while i < n && html.byte(i) != '<' {
+            i += 1
+        }
+        let raw_text = str_slice(html, text_start, i)
+        let decoded_text = unescape_html(raw_text)
+        let parent_idx = stack[stack.len() - 1]
+        let txt_idx = nodes.len()
+        nodes.push(HtmlNode {
+            tag: "#text",
+            text: decoded_text,
+            is_text: true,
+            attrs: Vec.new<HtmlAttr>(),
+            parent: parent_idx.to_i64(),
+            children: Vec.new<u64>(),
+        })
+        nodes[parent_idx].children.push(txt_idx)
+    }
+    HtmlDocument { nodes }
+}
+
+priv fn node_get_attr(node: HtmlNode, attr_lower: str) -> Option<str> {
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name == attr_lower {
+            return .Some(node.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn node_has_class(node: HtmlNode, cls: str) -> bool {
+    let .Some(raw) = node_get_attr(node, "class") else {
+        return false
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < raw.len() && !is_ascii_ws(raw.byte(i)) {
+            i += 1
+        }
+        if i > start && str_slice(raw, start, i) == cls {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_text_rec(doc: HtmlDocument, idx: u64, mut out: std.bytes.Bytes) {
+    let node = doc.nodes[idx]
+    if node.is_text {
+        out.push_str(node.text)
+        return
+    }
+    for i in 0..node.children.len() {
+        collect_text_rec(doc, node.children[i], mut out)
+    }
+}
+
+priv fn node_text_content(doc: HtmlDocument, idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    collect_text_rec(doc, idx, mut out)
+    out.to_str() ?? ""
+}
+
+// --- CSS Selector AST & Parser ---
+
+@derive(Copy, Eq, Show)
+priv enum AttrOp {
+    Present,
+    Exact,
+    Prefix,
+    Suffix,
+    Substring,
+    Word,
+}
+
+@derive(Eq, Show)
+priv struct AttrMatcher {
+    name: str,
+    op: AttrOp,
+    value: str,
+}
+
+@derive(Eq, Show)
+priv struct SimpleSelector {
+    tag: Option<str>,
+    wildcard: bool,
+    id: Option<str>,
+    classes: Vec<str>,
+    attrs: Vec<AttrMatcher>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Combinator {
+    Descendant,
+    Child,
+}
+
+@derive(Eq, Show)
+priv struct ComplexSelector {
+    parts: Vec<SimpleSelector>,
+    combinators: Vec<Combinator>,
+}
+
+priv fn is_css_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+}
+
+priv fn parse_simple_selector(s: str, mut pos: u64) -> SimpleSelector fails { Error } {
+    let tag: Option<str> = .None
+    let wildcard = false
+    let id: Option<str> = .None
+    let classes = Vec.new<str>()
+    let attrs = Vec.new<AttrMatcher>()
+    let matched_any = false
+    let n = s.len()
+
+    if pos < n && s.byte(pos) == '*' {
+        wildcard = true
+        matched_any = true
+        pos += 1
+    } else if pos < n && is_css_ident_char(s.byte(pos)) {
+        let start = pos
+        while pos < n && is_css_ident_char(s.byte(pos)) {
+            pos += 1
+        }
+        tag = .Some(ascii_lower(str_slice(s, start, pos)))
+        matched_any = true
+    }
+
+    while pos < n {
+        let b = s.byte(pos)
+        if b == '#' {
+            pos += 1
+            let start = pos
+            while pos < n && is_css_ident_char(s.byte(pos)) {
+                pos += 1
+            }
+            if pos == start {
+                fail Error { message: "invalid CSS selector: empty #id" }
+            }
+            id = .Some(str_slice(s, start, pos))
+            matched_any = true
+        } else if b == '.' {
+            pos += 1
+            let start = pos
+            while pos < n && is_css_ident_char(s.byte(pos)) {
+                pos += 1
+            }
+            if pos == start {
+                fail Error { message: "invalid CSS selector: empty .class" }
+            }
+            classes.push(str_slice(s, start, pos))
+            matched_any = true
+        } else if b == '[' {
+            pos += 1
+            while pos < n && is_ascii_ws(s.byte(pos)) {
+                pos += 1
+            }
+            let name_start = pos
+            while pos < n && (is_css_ident_char(s.byte(pos)) || s.byte(pos) == ':') {
+                pos += 1
+            }
+            if pos == name_start {
+                fail Error { message: "invalid CSS selector: empty attribute name" }
+            }
+            let attr_name = ascii_lower(str_slice(s, name_start, pos))
+            while pos < n && is_ascii_ws(s.byte(pos)) {
+                pos += 1
+            }
+            let op = AttrOp.Present
+            let val = ""
+            if pos < n && s.byte(pos) == ']' {
+                pos += 1
+            } else {
+                if pos + 1 < n && s.byte(pos) == '^' && s.byte(pos + 1) == '=' {
+                    op = AttrOp.Prefix
+                    pos += 2
+                } else if pos + 1 < n && s.byte(pos) == '$' && s.byte(pos + 1) == '=' {
+                    op = AttrOp.Suffix
+                    pos += 2
+                } else if pos + 1 < n && s.byte(pos) == '*' && s.byte(pos + 1) == '=' {
+                    op = AttrOp.Substring
+                    pos += 2
+                } else if pos + 1 < n && s.byte(pos) == '~' && s.byte(pos + 1) == '=' {
+                    op = AttrOp.Word
+                    pos += 2
+                } else if pos < n && s.byte(pos) == '=' {
+                    op = AttrOp.Exact
+                    pos += 1
+                } else {
+                    fail Error { message: "invalid CSS selector: unclosed or malformed attribute selector" }
+                }
+                while pos < n && is_ascii_ws(s.byte(pos)) {
+                    pos += 1
+                }
+                if pos < n && (s.byte(pos) == '"' || s.byte(pos) == '\'') {
+                    let q = s.byte(pos)
+                    pos += 1
+                    let v_start = pos
+                    while pos < n && s.byte(pos) != q {
+                        pos += 1
+                    }
+                    if pos >= n {
+                        fail Error { message: "invalid CSS selector: unterminated attribute value" }
+                    }
+                    val = str_slice(s, v_start, pos)
+                    pos += 1
+                } else {
+                    let v_start = pos
+                    while pos < n && !is_ascii_ws(s.byte(pos)) && s.byte(pos) != ']' {
+                        pos += 1
+                    }
+                    val = str_slice(s, v_start, pos)
+                }
+                while pos < n && is_ascii_ws(s.byte(pos)) {
+                    pos += 1
+                }
+                if pos >= n || s.byte(pos) != ']' {
+                    fail Error { message: "invalid CSS selector: missing closing ']'" }
+                }
+                pos += 1
+            }
+            attrs.push(AttrMatcher { name: attr_name, op, value: val })
+            matched_any = true
+        } else {
+            break
+        }
+    }
+
+    if !matched_any {
+        fail Error { message: "invalid CSS selector: unexpected token at position $pos" }
+    }
+    SimpleSelector { tag, wildcard, id, classes, attrs }
+}
+
+priv fn parse_selector_list(selector: str) -> Vec<ComplexSelector> fails { Error } {
+    let trimmed = trim_ascii(selector)
+    if trimmed.is_empty() {
+        fail Error { message: "invalid CSS selector: selector cannot be empty" }
+    }
+    let list = Vec.new<ComplexSelector>()
+    let pos: u64 = 0
+    let n = trimmed.len()
+    loop {
+        while pos < n && is_ascii_ws(trimmed.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n {
+            fail Error { message: "invalid CSS selector: trailing comma" }
+        }
+        let parts = Vec.new<SimpleSelector>()
+        let combinators = Vec.new<Combinator>()
+        let first = parse_simple_selector(trimmed, mut pos)?
+        parts.push(first)
+
+        loop {
+            let had_ws = false
+            while pos < n && is_ascii_ws(trimmed.byte(pos)) {
+                had_ws = true
+                pos += 1
+            }
+            if pos >= n || trimmed.byte(pos) == ',' {
+                break
+            }
+            if trimmed.byte(pos) == '>' {
+                pos += 1
+                while pos < n && is_ascii_ws(trimmed.byte(pos)) {
+                    pos += 1
+                }
+                if pos >= n || trimmed.byte(pos) == ',' {
+                    fail Error { message: "invalid CSS selector: trailing '>'" }
+                }
+                combinators.push(Combinator.Child)
+                parts.push(parse_simple_selector(trimmed, mut pos)?)
+            } else if had_ws {
+                combinators.push(Combinator.Descendant)
+                parts.push(parse_simple_selector(trimmed, mut pos)?)
+            } else {
+                fail Error { message: "invalid CSS selector: unexpected character at position $pos" }
+            }
+        }
+        list.push(ComplexSelector { parts, combinators })
+        if pos >= n {
+            break
+        }
+        if trimmed.byte(pos) == ',' {
+            pos += 1
+        }
+    }
+    list
+}
+
+priv fn matches_attr(node: HtmlNode, m: AttrMatcher) -> bool {
+    let .Some(val) = node_get_attr(node, m.name) else {
+        return false
+    }
+    match m.op {
+        .Present => true,
+        .Exact => val == m.value,
+        .Prefix => !m.value.is_empty() && val.starts_with(m.value),
+        .Suffix => !m.value.is_empty() && val.ends_with(m.value),
+        .Substring => !m.value.is_empty() && val.contains(m.value),
+        .Word => {
+            if m.value.is_empty() {
+                return false
+            }
+            let i: u64 = 0
+            while i < val.len() {
+                while i < val.len() && is_ascii_ws(val.byte(i)) {
+                    i += 1
+                }
+                let start = i
+                while i < val.len() && !is_ascii_ws(val.byte(i)) {
+                    i += 1
+                }
+                if i > start && str_slice(val, start, i) == m.value {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn matches_simple(node: HtmlNode, sel: SimpleSelector) -> bool {
+    if node.is_text || node.tag == "#document" {
+        return false
+    }
+    if sel.tag is .Some(t) {
+        if node.tag != t {
+            return false
+        }
+    }
+    if sel.id is .Some(expected_id) {
+        match node_get_attr(node, "id") {
+            .Some(actual) => {
+                if actual != expected_id {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+    }
+    for i in 0..sel.classes.len() {
+        if !node_has_class(node, sel.classes[i]) {
+            return false
+        }
+    }
+    for i in 0..sel.attrs.len() {
+        if !matches_attr(node, sel.attrs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_complex_at(doc: HtmlDocument, node_idx: u64, sel: ComplexSelector, part_idx: u64) -> bool {
+    if !matches_simple(doc.nodes[node_idx], sel.parts[part_idx]) {
+        return false
+    }
+    if part_idx == 0 {
+        return true
+    }
+    let comb = sel.combinators[part_idx - 1]
+    let parent_i64 = doc.nodes[node_idx].parent
+    if parent_i64 <= 0 {
+        return false
+    }
+    match comb {
+        .Child => matches_complex_at(doc, parent_i64.to_u64(), sel, part_idx - 1),
+        .Descendant => {
+            let cur = parent_i64
+            while cur > 0 {
+                if matches_complex_at(doc, cur.to_u64(), sel, part_idx - 1) {
+                    return true
+                }
+                cur = doc.nodes[cur.to_u64()].parent
+            }
+            false
+        }
+    }
+}
+
+priv fn query_node_indices(doc: HtmlDocument, selector: str) -> Vec<u64> fails { Error } {
+    let selectors = parse_selector_list(selector)?
+    let matched = Vec.new<u64>()
+    for idx in 1..doc.nodes.len() {
+        if doc.nodes[idx].is_text {
+            continue
+        }
+        let hit = for s_idx in 0..selectors.len() {
+            let sel = selectors[s_idx]
+            if matches_complex_at(doc, idx, sel, sel.parts.len() - 1) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            matched.push(idx)
+        }
+    }
+    matched
+}
+
+/// Queries `html` with CSS `selector` and returns the text content of each
+/// matching element in document order.
+pub fn select_text(html: str, selector: str) -> Vec<str> fails { Error } {
+    let doc = parse_html(html)
+    let indices = query_node_indices(doc, selector)?
+    let out = Vec.with_capacity<str>(indices.len())
+    for i in 0..indices.len() {
+        out.push(node_text_content(doc, indices[i]))
+    }
+    out
+}
+
+/// Queries `html` with CSS `selector` and returns the value of attribute `attr`
+/// for each matching element that defines that attribute, in document order.
+pub fn select_attr(html: str, selector: str, attr: str) -> Vec<str> fails { Error } {
+    let doc = parse_html(html)
+    let indices = query_node_indices(doc, selector)?
+    let attr_lower = ascii_lower(attr)
+    let out = Vec.new<str>()
+    for i in 0..indices.len() {
+        if node_get_attr(doc.nodes[indices[i]], attr_lower) is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}

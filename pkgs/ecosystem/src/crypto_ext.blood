@@ -1,0 +1,705 @@
+/// Cryptographic extensions: age v1 X25519 keygen/encrypt/decrypt with Bech32
+/// and PEM armor, ASN.1 DER X.509 PEM certificate inspection, and AES-GCM hex
+/// helpers backed by `std.crypto` and `neotales.crypto`.
+namespace vaeljs.ecosystem
+
+priv const BECH32_CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+priv const AGE_ARMOR_BEGIN: str = "-----BEGIN AGE ENCRYPTED FILE-----"
+priv const AGE_ARMOR_END: str = "-----END AGE ENCRYPTED FILE-----"
+
+priv fn bech32_polymod(values: Vec<u8>) -> u32 {
+    let chk: u32 = 1u32
+    for i in 0..values.len() {
+        let top = chk >> 25u32
+        chk = ((chk & 0x01ff_ffffu32) << 5u32) ^ values[i].to_u32()
+        if (top & 1u32) != 0u32 { chk = chk ^ 0x3b6a_57b2u32 }
+        if (top & 2u32) != 0u32 { chk = chk ^ 0x2650_8e6du32 }
+        if (top & 4u32) != 0u32 { chk = chk ^ 0x1ea1_19fau32 }
+        if (top & 8u32) != 0u32 { chk = chk ^ 0x3d42_33ddu32 }
+        if (top & 16u32) != 0u32 { chk = chk ^ 0x2a14_62b3u32 }
+    }
+    chk
+}
+
+priv fn bech32_hrp_expand(hrp: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(hrp.len() * 2 + 1)
+    for i in 0..hrp.len() {
+        out.push(hrp.byte(i) >> 5u8)
+    }
+    out.push(0u8)
+    for i in 0..hrp.len() {
+        out.push(hrp.byte(i) & 31u8)
+    }
+    out
+}
+
+priv fn convert_bits(data: [u8], from_bits: u32, to_bits: u32, pad: bool) -> Vec<u8> fails { Error } {
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let maxv: u32 = (1u32 << to_bits) - 1u32
+    let out = Vec.new<u8>()
+    for i in 0..data.len {
+        let value = data[i].to_u32()
+        if (value >> from_bits) != 0u32 {
+            fail Error { message: "bech32: input value out of range" }
+        }
+        acc = (acc << from_bits) | value
+        bits += from_bits
+        while bits >= to_bits {
+            bits -= to_bits
+            out.push(((acc >> bits) & maxv).to_u8())
+        }
+    }
+    if pad {
+        if bits > 0u32 {
+            out.push(((acc << (to_bits - bits)) & maxv).to_u8())
+        }
+    } else if bits >= from_bits || ((acc << (to_bits - bits)) & maxv) != 0u32 {
+        fail Error { message: "bech32: invalid padding bits" }
+    }
+    out
+}
+
+priv fn bech32_encode(hrp: str, data: [u8]) -> str fails { Error } {
+    let hrp_lower = ascii_lower(hrp)
+    let words = convert_bits(data, 8u32, 5u32, true)?
+    let chk_in = bech32_hrp_expand(hrp_lower)
+    for i in 0..words.len() {
+        chk_in.push(words[i])
+    }
+    for _ in 0..6 {
+        chk_in.push(0u8)
+    }
+    let polymod = bech32_polymod(chk_in) ^ 1u32
+    let out = std.bytes.Bytes.with_capacity(hrp_lower.len() + 1 + words.len() + 6)
+    out.push_str(hrp_lower)
+    out.push_byte('1')
+    for i in 0..words.len() {
+        out.push_byte(BECH32_CHARSET.byte(words[i].to_u64()))
+    }
+    for i in 0..6 {
+        let shift = (5 - i).to_u32() * 5u32
+        out.push_byte(BECH32_CHARSET.byte(((polymod >> shift) & 31u32).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn bech32_decode(encoded: str) -> (str, Vec<u8>) fails { Error } {
+    let trimmed = trim_ascii(encoded)
+    if trimmed.len() < 8 {
+        fail Error { message: "bech32: string too short" }
+    }
+    let lower = ascii_lower(trimmed)
+    let sep_opt: Option<u64> = .None
+    for i in 0..lower.len() {
+        if lower.byte(i) == '1' {
+            sep_opt = .Some(i)
+        }
+    }
+    let .Some(sep) = sep_opt else {
+        fail Error { message: "bech32: missing separator '1'" }
+    }
+    if sep == 0 || sep + 7 > lower.len() {
+        fail Error { message: "bech32: invalid separator position" }
+    }
+    let hrp = str_slice(lower, 0, sep)
+    let data_words = Vec.new<u8>()
+    for i in (sep + 1)..lower.len() {
+        let ch = lower.byte(i)
+        let idx_opt: Option<u8> = .None
+        for j in 0..32 {
+            if BECH32_CHARSET.byte(j) == ch {
+                idx_opt = .Some(j.to_u8())
+                break
+            }
+        }
+        let .Some(idx) = idx_opt else {
+            fail Error { message: "bech32: invalid character in data part" }
+        }
+        data_words.push(idx)
+    }
+    let chk_in = bech32_hrp_expand(hrp)
+    for i in 0..data_words.len() {
+        chk_in.push(data_words[i])
+    }
+    if bech32_polymod(chk_in) != 1u32 {
+        fail Error { message: "bech32: checksum mismatch" }
+    }
+    let payload_words = Vec.with_capacity<u8>(data_words.len() - 6)
+    for i in 0..(data_words.len() - 6) {
+        payload_words.push(data_words[i])
+    }
+    let bytes = convert_bits(payload_words.view_of(), 5u32, 8u32, false)?
+    (hrp, bytes)
+}
+
+priv fn vec_to_arr32(v: Vec<u8>) -> [u8; 32] fails { Error } {
+    if v.len() != 32 {
+        fail Error { message: "expected 32-byte key material, got ${v.len()}" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn hkdf_sha256_32(ikm: [u8], salt: [u8], info: str) -> [u8; 32] fails { Error } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    let info_b = str_to_bytes(info)
+    let okm = std.crypto.hkdf_sha256_expand(prk[0..32], info_b.view_of(), 32) catch {
+        e => fail Error { message: "HKDF expand failed: ${std.text.show(e)}" },
+    }
+    vec_to_arr32(okm)?
+}
+
+priv fn armor_wrap_age(binary: [u8]) -> str {
+    let b64 = std.enc.base64_str(binary, std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 128)
+    out.push_str(AGE_ARMOR_BEGIN)
+    out.push_byte('\n')
+    let i: u64 = 0
+    while i < b64.len() {
+        let end = if i + 64 < b64.len() { i + 64 } else { b64.len() }
+        out.push_str(str_slice(b64, i, end))
+        out.push_byte('\n')
+        i = end
+    }
+    out.push_str(AGE_ARMOR_END)
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn armor_unwrap_age(text: str) -> Vec<u8> fails { Error } {
+    let trimmed = trim_ascii(text)
+    if !trimmed.starts_with(AGE_ARMOR_BEGIN) {
+        let raw = str_to_bytes(text)
+        return slice_to_vec(raw.view_of())
+    }
+    let end_pos = trimmed.find(AGE_ARMOR_END) catch {
+        NotFound { .. } => fail Error { message: "age: missing armor footer" },
+    }
+    let body = str_slice(trimmed, AGE_ARMOR_BEGIN.len(), end_pos)
+    let clean = std.bytes.Bytes.with_capacity(body.len())
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if !is_ascii_ws(b) {
+            clean.push_byte(b)
+        }
+    }
+    std.enc.base64_decode_vec(clean.view_of(), std.enc.Base64.Standard) catch {
+        e => fail Error { message: "age: invalid base64 armor: ${std.text.show(e)}" },
+    }
+}
+
+/// Generates a new age X25519 keypair and returns JSON
+/// `{"identity":"AGE-SECRET-KEY-1...","recipient":"age1..."}`.
+pub fn age_keygen_json() -> str needs { std.sys.Random } fails { Error } {
+    let secret_vec = std.sys.Random.bytes(32) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let secret_arr = vec_to_arr32(secret_vec)?
+    let pub_arr = std.crypto.x25519_public(secret_arr)
+    let identity = ascii_upper(bech32_encode("age-secret-key-", secret_arr[0..32])?)
+    let recipient = bech32_encode("age", pub_arr[0..32])?
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"identity\":")
+    json_push_str(mut out, identity)
+    out.push_str(",\"recipient\":")
+    json_push_str(mut out, recipient)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Encrypts `plaintext` to an age X25519 Bech32 `recipient` (`age1...`) and
+/// returns standard PEM-armored age v1 ciphertext.
+pub fn age_encrypt(recipient: str, plaintext: str) -> str needs { std.sys.Random } fails { Error } {
+    let (hrp, rpk_vec) = bech32_decode(recipient)?
+    if hrp != "age" || rpk_vec.len() != 32 {
+        fail Error { message: "age: invalid X25519 recipient" }
+    }
+    let rpk = vec_to_arr32(rpk_vec)?
+
+    let esk_vec = std.sys.Random.bytes(32) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let esk = vec_to_arr32(esk_vec)?
+    let epk = std.crypto.x25519_public(esk)
+    let shared = std.crypto.x25519_shared(esk, rpk) catch {
+        e => fail Error { message: "age: X25519 key exchange failed: ${std.text.show(e)}" },
+    }
+
+    let salt = Vec.with_capacity<u8>(64)
+    for i in 0..32 { salt.push(epk[i]) }
+    for i in 0..32 { salt.push(rpk[i]) }
+    let wrap_key = hkdf_sha256_32(shared[0..32], salt.view_of(), "age-encryption.org/v1/X25519")?
+
+    let file_key = std.sys.Random.bytes(16) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let zero_nonce: [u8; 12] = [0u8; 12]
+    let empty_aad: [u8; 0] = []
+    let wrapped_b = std.bytes.Bytes.with_capacity(32)
+    std.crypto.chacha20_poly1305_seal(wrap_key, zero_nonce, empty_aad[0..0], file_key.view_of(), mut wrapped_b) catch {
+        e => fail Error { message: "age: file key wrap failed: ${std.text.show(e)}" },
+    }
+
+    let epk_b64 = std.enc.base64_str(epk[0..32], std.enc.Base64.StandardNoPad)
+    let body_b64 = std.enc.base64_str(wrapped_b.view_of(), std.enc.Base64.StandardNoPad)
+
+    let header_no_mac = std.bytes.Bytes.with_capacity(256)
+    header_no_mac.push_str("age-encryption.org/v1\n-> X25519 ")
+    header_no_mac.push_str(epk_b64)
+    header_no_mac.push_byte('\n')
+    header_no_mac.push_str(body_b64)
+    header_no_mac.push_str("\n---")
+
+    let mac_key = hkdf_sha256_32(file_key.view_of(), empty_aad[0..0], "header")?
+    let mac = std.crypto.hmac_sha256(mac_key[0..32], header_no_mac.view_of())
+    let mac_b64 = std.enc.base64_str(mac[0..32], std.enc.Base64.StandardNoPad)
+
+    let payload_nonce = std.sys.Random.bytes(16) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let stream_key = hkdf_sha256_32(file_key.view_of(), payload_nonce.view_of(), "payload")?
+    let chunk_nonce: [u8; 12] = [0u8; 12]
+    chunk_nonce[11] = 1u8 // final chunk flag in age STREAM
+    let plain_b = str_to_bytes(plaintext)
+    let enc_payload = std.bytes.Bytes.with_capacity(plaintext.len() + 16)
+    std.crypto.chacha20_poly1305_seal(stream_key, chunk_nonce, empty_aad[0..0], plain_b.view_of(), mut enc_payload) catch {
+        e => fail Error { message: "age: payload encryption failed: ${std.text.show(e)}" },
+    }
+
+    let full = std.bytes.Bytes.with_capacity(header_no_mac.len() + mac_b64.len() + 2 + 16 + enc_payload.len())
+    full.push_bytes(header_no_mac.view_of())
+    full.push_byte(' ')
+    full.push_str(mac_b64)
+    full.push_byte('\n')
+    full.push_bytes(payload_nonce.view_of())
+    full.push_bytes(enc_payload.view_of())
+
+    armor_wrap_age(full.view_of())
+}
+
+/// Decrypts a PEM-armored (or raw binary) age v1 ciphertext using an age
+/// X25519 Bech32 `identity` (`AGE-SECRET-KEY-1...`).
+pub fn age_decrypt(identity: str, ciphertext: str) -> str fails { Error } {
+    let (hrp, sk_vec) = bech32_decode(identity)?
+    if hrp != "age-secret-key-" || sk_vec.len() != 32 {
+        fail Error { message: "age: invalid X25519 identity" }
+    }
+    let sk = vec_to_arr32(sk_vec)?
+    let rpk = std.crypto.x25519_public(sk)
+
+    let bin = armor_unwrap_age(ciphertext)?
+    let view = bin.view_of()
+    // Find "\n--- " separating header from MAC and payload
+    let marker = "\n--- "
+    let marker_pos: Option<u64> = .None
+    if view.len >= marker.len() {
+        let limit = view.len - marker.len()
+        for i in 0..(limit + 1) {
+            let ok = for j in 0..marker.len() {
+                if view[i + j] != marker.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                marker_pos = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(mpos) = marker_pos else {
+        fail Error { message: "age: malformed header (missing '---' footer)" }
+    }
+    // Find newline after MAC
+    let mac_start = mpos + 5
+    let nl_opt: Option<u64> = .None
+    for i in mac_start..view.len {
+        if view[i] == '\n' {
+            nl_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(mac_end) = nl_opt else {
+        fail Error { message: "age: truncated header MAC" }
+    }
+    let header_no_mac = view[0..(mpos + 4)]
+    let header_b = std.bytes.Bytes.with_capacity(mpos)
+    header_b.push_bytes(view[0..mpos])
+    let header_str = header_b.to_str() catch {
+        _ => fail Error { message: "age: non-UTF8 header" },
+    }
+    let mac_b = std.bytes.Bytes.with_capacity(mac_end - mac_start)
+    mac_b.push_bytes(view[mac_start..mac_end])
+    let mac_bytes = std.enc.base64_decode_vec(mac_b.view_of(), std.enc.Base64.StandardNoPad) catch {
+        e => fail Error { message: "age: invalid header MAC base64: ${std.text.show(e)}" },
+    }
+
+    // Parse lines: line0 == "age-encryption.org/v1", line1 == "-> X25519 <epk>", line2 == "<wrapped>"
+    let lines = Vec.new<str>()
+    let lstart: u64 = 0
+    for i in 0..header_str.len() {
+        if header_str.byte(i) == '\n' {
+            lines.push(str_slice(header_str, lstart, i))
+            lstart = i + 1
+        }
+    }
+    if lstart <= header_str.len() {
+        lines.push(str_slice(header_str, lstart, header_str.len()))
+    }
+    if lines.len() < 3 || lines[0] != "age-encryption.org/v1" || !lines[1].starts_with("-> X25519 ") {
+        fail Error { message: "age: unsupported or malformed stanza header" }
+    }
+    let epk_b64 = trim_ascii(str_slice(lines[1], 10, lines[1].len()))
+    let epk_raw = str_to_bytes(epk_b64)
+    let epk_vec = std.enc.base64_decode_vec(epk_raw.view_of(), std.enc.Base64.StandardNoPad) catch {
+        e => fail Error { message: "age: invalid ephemeral key base64: ${std.text.show(e)}" },
+    }
+    let epk = vec_to_arr32(epk_vec)?
+
+    let body_raw = str_to_bytes(trim_ascii(lines[2]))
+    let wrapped = std.enc.base64_decode_vec(body_raw.view_of(), std.enc.Base64.StandardNoPad) catch {
+        e => fail Error { message: "age: invalid stanza body base64: ${std.text.show(e)}" },
+    }
+
+    let shared = std.crypto.x25519_shared(sk, epk) catch {
+        e => fail Error { message: "age: X25519 key exchange failed: ${std.text.show(e)}" },
+    }
+    let salt = Vec.with_capacity<u8>(64)
+    for i in 0..32 { salt.push(epk[i]) }
+    for i in 0..32 { salt.push(rpk[i]) }
+    let wrap_key = hkdf_sha256_32(shared[0..32], salt.view_of(), "age-encryption.org/v1/X25519")?
+
+    let zero_nonce: [u8; 12] = [0u8; 12]
+    let empty_aad: [u8; 0] = []
+    let file_key_b = std.bytes.Bytes.with_capacity(16)
+    std.crypto.chacha20_poly1305_open(wrap_key, zero_nonce, empty_aad[0..0], wrapped.view_of(), mut file_key_b) catch {
+        _ => fail Error { message: "age: decryption failed (wrong identity or corrupted stanza)" },
+    }
+
+    let mac_key = hkdf_sha256_32(file_key_b.view_of(), empty_aad[0..0], "header")?
+    if !std.crypto.hmac_sha256_verify(mac_key[0..32], header_no_mac, mac_bytes.view_of()) {
+        fail Error { message: "age: header MAC verification failed" }
+    }
+
+    let payload_start = mac_end + 1
+    if payload_start + 32 > view.len {
+        fail Error { message: "age: truncated payload" }
+    }
+    let payload_nonce = view[payload_start..(payload_start + 16)]
+    let enc_payload = view[(payload_start + 16)..view.len]
+    let stream_key = hkdf_sha256_32(file_key_b.view_of(), payload_nonce, "payload")?
+    let chunk_nonce: [u8; 12] = [0u8; 12]
+    chunk_nonce[11] = 1u8
+    let plain_b = std.bytes.Bytes.with_capacity(enc_payload.len())
+    std.crypto.chacha20_poly1305_open(stream_key, chunk_nonce, empty_aad[0..0], enc_payload, mut plain_b) catch {
+        _ => fail Error { message: "age: payload authentication failed" },
+    }
+    plain_b.to_str() catch {
+        _ => fail Error { message: "age: decrypted plaintext is not valid UTF-8" },
+    }
+}
+
+// --- AES-GCM Hex Helpers ---
+
+/// Key, nonce, and associated-data parameters for hex AES-GCM operations.
+@derive(Eq, Show)
+pub struct AesGcmParams {
+    pub key_hex: str,
+    pub nonce_hex: str,
+    pub aad: str,
+}
+
+/// Encrypts `plaintext` with AES-128-GCM or AES-256-GCM using hex-encoded
+/// `params.key_hex` (16 or 32 bytes), `params.nonce_hex` (12 bytes), and
+/// `params.aad`, returning lowercase hex ciphertext+tag.
+pub fn aes_gcm_encrypt_hex(params: AesGcmParams, plaintext: str) -> str fails { Error } {
+    let key = std.enc.hex_decode_vec(params.key_hex) catch {
+        e => fail Error { message: "aes_gcm: invalid key_hex: ${std.text.show(e)}" },
+    }
+    let nonce = std.enc.hex_decode_vec(params.nonce_hex) catch {
+        e => fail Error { message: "aes_gcm: invalid nonce_hex: ${std.text.show(e)}" },
+    }
+    let plain_b = str_to_bytes(plaintext)
+    let aad_b = str_to_bytes(params.aad)
+    let out = std.bytes.Bytes.with_capacity(plaintext.len() + 16)
+    std.crypto.aes_gcm_seal(key.view_of(), nonce.view_of(), aad_b.view_of(), plain_b.view_of(), mut out) catch {
+        e => fail Error { message: "aes_gcm encrypt failed: ${std.text.show(e)}" },
+    }
+    std.enc.hex_str(out.view_of())
+}
+
+/// Decrypts lowercase/uppercase hex `ciphertext_hex` (ciphertext+tag) with
+/// AES-128-GCM or AES-256-GCM using `params.key_hex`, `params.nonce_hex`, and
+/// `params.aad`.
+pub fn aes_gcm_decrypt_hex(params: AesGcmParams, ciphertext_hex: str) -> str fails { Error } {
+    let key = std.enc.hex_decode_vec(params.key_hex) catch {
+        e => fail Error { message: "aes_gcm: invalid key_hex: ${std.text.show(e)}" },
+    }
+    let nonce = std.enc.hex_decode_vec(params.nonce_hex) catch {
+        e => fail Error { message: "aes_gcm: invalid nonce_hex: ${std.text.show(e)}" },
+    }
+    let ct = std.enc.hex_decode_vec(ciphertext_hex) catch {
+        e => fail Error { message: "aes_gcm: invalid ciphertext_hex: ${std.text.show(e)}" },
+    }
+    let aad_b = str_to_bytes(params.aad)
+    let out = std.bytes.Bytes.with_capacity(ct.len())
+    std.crypto.aes_gcm_open(key.view_of(), nonce.view_of(), aad_b.view_of(), ct.view_of(), mut out) catch {
+        e => fail Error { message: "aes_gcm decrypt failed: ${std.text.show(e)}" },
+    }
+    out.to_str() catch {
+        _ => fail Error { message: "aes_gcm: decrypted plaintext is not valid UTF-8" },
+    }
+}
+
+// --- ASN.1 DER & X.509 PEM Inspector ---
+
+@derive(Copy, Eq, Show)
+priv struct DerElem {
+    tag: u8,
+    content_start: u64,
+    content_end: u64,
+    next_offset: u64,
+}
+
+priv fn der_read_elem(data: [u8], off: u64, limit: u64) -> DerElem fails { Error } {
+    if off >= limit {
+        fail Error { message: "x509: unexpected end of DER input" }
+    }
+    let tag = data[off]
+    if off + 1 >= limit {
+        fail Error { message: "x509: truncated DER length" }
+    }
+    let len_byte = data[off + 1]
+    let len: u64 = 0
+    let content_start: u64 = 0
+    if (len_byte & 0x80u8) == 0u8 {
+        len = len_byte.to_u64()
+        content_start = off + 2
+    } else {
+        let num_bytes = (len_byte & 0x7fu8).to_u64()
+        if num_bytes == 0 || num_bytes > 4 || off + 2 + num_bytes > limit {
+            fail Error { message: "x509: invalid DER long-form length" }
+        }
+        for i in 0..num_bytes {
+            len = (len << 8) | data[off + 2 + i].to_u64()
+        }
+        content_start = off + 2 + num_bytes
+    }
+    let content_end = content_start + len
+    if content_end > limit {
+        fail Error { message: "x509: DER element exceeds container bounds" }
+    }
+    DerElem {
+        tag,
+        content_start,
+        content_end,
+        next_offset: content_end,
+    }
+}
+
+priv fn der_decode_oid(data: [u8], start: u64, end: u64) -> str fails { Error } {
+    if start >= end {
+        fail Error { message: "x509: empty OID" }
+    }
+    let first = data[start].to_u64()
+    let c0 = first / 40
+    let c1 = first % 40
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("$c0.$c1")
+    let i = start + 1
+    while i < end {
+        let val: u64 = 0
+        let more = true
+        while more {
+            if i >= end {
+                fail Error { message: "x509: truncated OID arc" }
+            }
+            let b = data[i]
+            val = (val << 7) | (b & 0x7fu8).to_u64()
+            more = (b & 0x80u8) != 0u8
+            i += 1
+        }
+        out.push_str(".$val")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn oid_to_rdn_name(oid: str) -> str {
+    if oid == "2.5.4.3" { return "CN" }
+    if oid == "2.5.4.6" { return "C" }
+    if oid == "2.5.4.7" { return "L" }
+    if oid == "2.5.4.8" { return "ST" }
+    if oid == "2.5.4.10" { return "O" }
+    if oid == "2.5.4.11" { return "OU" }
+    oid.clone()
+}
+
+priv fn der_slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(data[i])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn der_parse_name(data: [u8], start: u64, end: u64) -> Vec<(str, str)> fails { Error } {
+    let attrs = Vec.new<(str, str)>()
+    let pos = start
+    while pos < end {
+        let rdn_set = der_read_elem(data, pos, end)?
+        if rdn_set.tag == 0x31u8 {
+            let spos = rdn_set.content_start
+            while spos < rdn_set.content_end {
+                let atv = der_read_elem(data, spos, rdn_set.content_end)?
+                if atv.tag == 0x30u8 {
+                    let oid_el = der_read_elem(data, atv.content_start, atv.content_end)?
+                    let val_el = der_read_elem(data, oid_el.next_offset, atv.content_end)?
+                    if oid_el.tag == 0x06u8 {
+                        let oid = der_decode_oid(data, oid_el.content_start, oid_el.content_end)?
+                        let key = oid_to_rdn_name(oid)
+                        let val = der_slice_to_str(data, val_el.content_start, val_el.content_end)
+                        attrs.push((key, val))
+                    }
+                }
+                spos = atv.next_offset
+            }
+        }
+        pos = rdn_set.next_offset
+    }
+    attrs
+}
+
+priv fn json_push_pairs_obj(mut out: std.bytes.Bytes, pairs: Vec<(str, str)>) {
+    out.push_byte('{')
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_byte(',') }
+        let (k, v) = pairs[i]
+        json_push_str(mut out, k)
+        out.push_byte(':')
+        json_push_str(mut out, v)
+    }
+    out.push_byte('}')
+}
+
+/// Decodes a PEM-encoded X.509 certificate (`-----BEGIN CERTIFICATE-----`)
+/// and inspects its ASN.1 DER structure, returning JSON with `version`,
+/// `serialHex`, `signatureAlgorithmOid`, `issuer`, `subject`, `notBefore`,
+/// `notAfter`, `publicKeyAlgorithmOid`, and `sha256Fingerprint`.
+pub fn x509_inspect_pem_json(pem: str) -> str fails { Error } {
+    let begin_hdr = "-----BEGIN CERTIFICATE-----"
+    let end_hdr = "-----END CERTIFICATE-----"
+    let bpos = pem.find(begin_hdr) catch {
+        NotFound { .. } => fail Error { message: "x509: missing PEM certificate header" },
+    }
+    let epos = pem.find_from(end_hdr, bpos + begin_hdr.len()) catch {
+        NotFound { .. } => fail Error { message: "x509: missing PEM certificate footer" },
+    }
+    let body = str_slice(pem, bpos + begin_hdr.len(), epos)
+    let clean = std.bytes.Bytes.with_capacity(body.len())
+    for i in 0..body.len() {
+        let ch = body.byte(i)
+        if !is_ascii_ws(ch) {
+            clean.push_byte(ch)
+        }
+    }
+    let der_vec = std.enc.base64_decode_vec(clean.view_of(), std.enc.Base64.Standard) catch {
+        e => fail Error { message: "x509: invalid PEM base64: ${std.text.show(e)}" },
+    }
+    let der = der_vec.view_of()
+    let fp = std.crypto.sha256(der)
+    let fp_hex = std.enc.hex_32(fp)
+
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let cert_seq = der_read_elem(der, 0, der.len)?
+    if cert_seq.tag != 0x30u8 {
+        fail Error { message: "x509: outer element is not SEQUENCE" }
+    }
+    let tbs = der_read_elem(der, cert_seq.content_start, cert_seq.content_end)?
+    if tbs.tag != 0x30u8 {
+        fail Error { message: "x509: tbsCertificate is not SEQUENCE" }
+    }
+
+    let pos = tbs.content_start
+    let end = tbs.content_end
+    // Optional [0] EXPLICIT version (default v1 = 0)
+    let version: u64 = 1
+    let first_el = der_read_elem(der, pos, end)?
+    if first_el.tag == 0xa0u8 {
+        let ver_int = der_read_elem(der, first_el.content_start, first_el.content_end)?
+        if ver_int.tag == 0x02u8 && ver_int.content_start < ver_int.content_end {
+            version = der[ver_int.content_start].to_u64() + 1
+        }
+        pos = first_el.next_offset
+    }
+
+    // serialNumber INTEGER
+    let serial_el = der_read_elem(der, pos, end)?
+    if serial_el.tag != 0x02u8 {
+        fail Error { message: "x509: expected INTEGER serialNumber" }
+    }
+    let serial_hex = std.enc.hex_str(der[serial_el.content_start..serial_el.content_end])
+    pos = serial_el.next_offset
+
+    // signature AlgorithmIdentifier SEQUENCE { algorithm OID, ... }
+    let sig_alg_el = der_read_elem(der, pos, end)?
+    let sig_oid_el = der_read_elem(der, sig_alg_el.content_start, sig_alg_el.content_end)?
+    let sig_oid = if sig_oid_el.tag == 0x06u8 {
+        der_decode_oid(der, sig_oid_el.content_start, sig_oid_el.content_end)?
+    } else {
+        ""
+    }
+    pos = sig_alg_el.next_offset
+
+    // issuer Name SEQUENCE
+    let issuer_el = der_read_elem(der, pos, end)?
+    let issuer = der_parse_name(der, issuer_el.content_start, issuer_el.content_end)?
+    pos = issuer_el.next_offset
+
+    // validity SEQUENCE { notBefore, notAfter }
+    let validity_el = der_read_elem(der, pos, end)?
+    let nb_el = der_read_elem(der, validity_el.content_start, validity_el.content_end)?
+    let na_el = der_read_elem(der, nb_el.next_offset, validity_el.content_end)?
+    let not_before = der_slice_to_str(der, nb_el.content_start, nb_el.content_end)
+    let not_after = der_slice_to_str(der, na_el.content_start, na_el.content_end)
+    pos = validity_el.next_offset
+
+    // subject Name SEQUENCE
+    let subject_el = der_read_elem(der, pos, end)?
+    let subject = der_parse_name(der, subject_el.content_start, subject_el.content_end)?
+    pos = subject_el.next_offset
+
+    // subjectPublicKeyInfo SEQUENCE { algorithm SEQUENCE { algorithm OID, ... }, subjectPublicKey BIT STRING }
+    let spki_el = der_read_elem(der, pos, end)?
+    let spki_alg = der_read_elem(der, spki_el.content_start, spki_el.content_end)?
+    let spki_oid_el = der_read_elem(der, spki_alg.content_start, spki_alg.content_end)?
+    let pubkey_oid = if spki_oid_el.tag == 0x06u8 {
+        der_decode_oid(der, spki_oid_el.content_start, spki_oid_el.content_end)?
+    } else {
+        ""
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"version\":$version,\"serialHex\":")
+    json_push_str(mut out, serial_hex)
+    out.push_str(",\"signatureAlgorithmOid\":")
+    json_push_str(mut out, sig_oid)
+    out.push_str(",\"issuer\":")
+    json_push_pairs_obj(mut out, issuer)
+    out.push_str(",\"subject\":")
+    json_push_pairs_obj(mut out, subject)
+    out.push_str(",\"notBefore\":")
+    json_push_str(mut out, not_before)
+    out.push_str(",\"notAfter\":")
+    json_push_str(mut out, not_after)
+    out.push_str(",\"publicKeyAlgorithmOid\":")
+    json_push_str(mut out, pubkey_oid)
+    out.push_str(",\"sha256Fingerprint\":")
+    json_push_str(mut out, fp_hex)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}

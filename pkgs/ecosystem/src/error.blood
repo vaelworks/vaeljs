@@ -1,0 +1,173 @@
+/// Shared error type and internal JSON/byte utilities for `vaeljs.ecosystem`.
+namespace vaeljs.ecosystem
+
+/// Error raised by `vaeljs.ecosystem` operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str,
+}
+
+priv const HEX_LOWER: str = "0123456789abcdef"
+
+/// Appends a JSON-escaped string literal (including surrounding quotes) to `out`.
+priv fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_LOWER.byte((b >> 4u8).to_u64()))
+            out.push_byte(HEX_LOWER.byte((b & 0x0fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Appends an optional JSON string (`"..."` or `null`) to `out`.
+priv fn json_push_opt_str(mut out: std.bytes.Bytes, val: Option<str>) {
+    match val {
+        .Some(s) => json_push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+/// Appends a JSON string array to `out`.
+priv fn json_push_str_vec(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        json_push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Encodes a `Vec<str>` as a JSON array of strings.
+priv fn vec_str_to_json(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 16 + 2)
+    json_push_str_vec(mut out, items)
+    out.to_str() ?? "[]"
+}
+
+/// Copies a string into a `std.bytes.Bytes` buffer.
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Copies a byte slice into a `Vec<u8>`.
+priv fn slice_to_vec(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len)
+    for i in 0..s.len {
+        out.push(s[i])
+    }
+    out
+}
+
+/// Slices a string `[start..end)` into an owned `str`.
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let e = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    out.push_str(s[start..e])
+    out.to_str() ?? ""
+}
+
+/// Returns ASCII-lowercased copy of `s`.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns ASCII-uppercased copy of `s`.
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns `true` if `b` is ASCII whitespace (` `, `\t`, `\r`, `\n`, `\f`).
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0cu8
+}
+
+/// Trims leading and trailing ASCII whitespace from `s`.
+priv fn trim_ascii(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && is_ascii_ws(s.byte(start)) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(s.byte(end - 1)) {
+        end -= 1
+    }
+    str_slice(s, start, end)
+}
+
+/// Parses a JSON string into a `std.json.Value`.
+priv fn parse_json_value(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch {
+        e => fail Error { message: "invalid JSON: ${std.text.show(e)}" },
+    }
+}
+
+/// Reads an optional string field from a JSON object.
+priv fn json_obj_get_str(obj: std.json.Value, key: str) -> Option<str> {
+    let v = obj.get(key) catch { NotFound { .. } => return .None }
+    v.as_str()
+}
+
+/// Reads a required string field from a JSON object.
+priv fn json_obj_req_str(obj: std.json.Value, key: str) -> str fails { Error } {
+    let .Some(s) = json_obj_get_str(obj, key) else {
+        fail Error { message: "missing required string field '$key'" }
+    }
+    s
+}
+
+/// Reads an optional u64 field from a JSON object.
+priv fn json_obj_get_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    let v = obj.get(key) catch { NotFound { .. } => return .None }
+    v.as_u64()
+}
+
+/// Reads an optional bool field from a JSON object.
+priv fn json_obj_get_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let v = obj.get(key) catch { NotFound { .. } => return .None }
+    v.as_bool()
+}

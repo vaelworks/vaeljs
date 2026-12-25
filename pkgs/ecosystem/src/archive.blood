@@ -1,0 +1,712 @@
+/// Pure-Blood archive format detection and in-memory USTAR tar, tar.gz, and ZIP
+/// pack/list/extract codecs backed by `std.compress.gzip`, `std.compress.deflate`,
+/// and `std.hash.crc32_from`.
+namespace vaeljs.ecosystem
+
+priv const MAX_ARCHIVE_BYTES: u64 = 16_777_216
+priv const MAX_ARCHIVE_ENTRIES: u64 = 4096
+
+/// Detects an archive or compression format from leading magic bytes.
+///
+/// Returns one of `"gzip"`, `"zip"`, `"zstd"`, `"bzip2"`, `"xz"`, `"tar"`, or
+/// `"unknown"`.
+pub fn detect_archive_format(data: [u8]) -> str {
+    if data.len >= 2 && data[0] == 0x1fu8 && data[1] == 0x8bu8 {
+        return "gzip"
+    }
+    if data.len >= 4
+        && data[0] == 0x50u8
+        && data[1] == 0x4bu8
+        && ((data[2] == 0x03u8 && data[3] == 0x04u8)
+            || (data[2] == 0x05u8 && data[3] == 0x06u8)
+            || (data[2] == 0x07u8 && data[3] == 0x08u8))
+    {
+        return "zip"
+    }
+    if data.len >= 4
+        && data[0] == 0x28u8
+        && data[1] == 0xb5u8
+        && data[2] == 0x2fu8
+        && data[3] == 0xfdu8
+    {
+        return "zstd"
+    }
+    if data.len >= 3 && data[0] == 0x42u8 && data[1] == 0x5au8 && data[2] == 0x68u8 {
+        return "bzip2"
+    }
+    if data.len >= 6
+        && data[0] == 0xfdu8
+        && data[1] == 0x37u8
+        && data[2] == 0x7au8
+        && data[3] == 0x58u8
+        && data[4] == 0x5au8
+        && data[5] == 0x00u8
+    {
+        return "xz"
+    }
+    if data.len >= 262
+        && data[257] == 'u'
+        && data[258] == 's'
+        && data[259] == 't'
+        && data[260] == 'a'
+        && data[261] == 'r'
+    {
+        return "tar"
+    }
+    "unknown"
+}
+
+priv struct ArchiveInputEntry {
+    name: str,
+    data: Vec<u8>,
+}
+
+priv fn validate_archive_path(name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error { message: "archive entry path cannot be empty" }
+    }
+    if name.starts_with("/") || name.starts_with("\\") {
+        fail Error { message: "archive entry path must be relative: '$name'" }
+    }
+    if name.len() >= 2 && name.byte(1) == ':' {
+        fail Error { message: "archive entry path must not include drive letter: '$name'" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == '\\' {
+            fail Error { message: "archive entry path contains forbidden character" }
+        }
+    }
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '/' {
+            let seg = str_slice(name, start, i)
+            if seg == ".." {
+                fail Error { message: "archive entry path traversal rejected: '$name'" }
+            }
+            start = i + 1
+        }
+    }
+    if str_slice(name, start, name.len()) == ".." {
+        fail Error { message: "archive entry path traversal rejected: '$name'" }
+    }
+}
+
+priv fn decode_b64_input(b64: str) -> Vec<u8> fails { Error } {
+    let raw = str_to_bytes(trim_ascii(b64))
+    std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
+        e => fail Error { message: "invalid base64 archive input: ${std.text.show(e)}" },
+    }
+}
+
+priv fn parse_archive_entries_json(entries_json: str) -> Vec<ArchiveInputEntry> fails { Error } {
+    let root = parse_json_value(entries_json)?
+    if !root.is_array() {
+        fail Error { message: "archive entries must be a JSON array" }
+    }
+    let count = root.len()
+    if count > MAX_ARCHIVE_ENTRIES {
+        fail Error { message: "archive entry count exceeds limit" }
+    }
+    let out = Vec.with_capacity<ArchiveInputEntry>(count)
+    let total: u64 = 0
+    for i in 0..count {
+        let item = root.at(i) catch {
+            NotFound { .. } => fail Error { message: "missing archive entry at index $i" },
+        }
+        let name = json_obj_req_str(item, "name")?
+        validate_archive_path(name)?
+        let data = if json_obj_get_str(item, "contentBase64") is .Some(b64) {
+            decode_b64_input(b64)?
+        } else if json_obj_get_str(item, "content") is .Some(text) {
+            let b = str_to_bytes(text)
+            slice_to_vec(b.view_of())
+        } else {
+            Vec.new<u8>()
+        }
+        total += data.len()
+        if total > MAX_ARCHIVE_BYTES {
+            fail Error { message: "archive total payload exceeds 16 MiB limit" }
+        }
+        out.push(ArchiveInputEntry { name, data })
+    }
+    out
+}
+
+// --- USTAR TAR Codec ---
+
+priv fn write_octal(mut block: [u8; 512], offset: u64, width: u64, value: u64) {
+    let digits = width - 1
+    let v = value
+    let pos = digits
+    while pos > 0 {
+        pos -= 1
+        block[offset + pos] = (0x30u64 + (v & 7)).to_u8()
+        v = v >> 3
+    }
+    block[offset + digits] = 0u8
+}
+
+priv fn read_octal(block: [u8], offset: u64, width: u64) -> u64 fails { Error } {
+    let i = offset
+    let end = offset + width
+    while i < end && (block[i] == ' ' || block[i] == 0u8) {
+        i += 1
+    }
+    let val: u64 = 0
+    let saw_digit = false
+    while i < end && block[i] != 0u8 && block[i] != ' ' {
+        let b = block[i]
+        if b < '0' || b > '7' {
+            fail Error { message: "invalid octal field in tar header" }
+        }
+        saw_digit = true
+        val = (val << 3) | (b - '0').to_u64()
+        i += 1
+    }
+    if !saw_digit {
+        return 0
+    }
+    val
+}
+
+priv fn read_cstr(block: [u8], offset: u64, max_len: u64) -> str {
+    let end = offset
+    let limit = offset + max_len
+    while end < limit && block[end] != 0u8 {
+        end += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - offset)
+    for i in offset..end {
+        out.push_byte(block[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_zero_block(data: [u8], offset: u64) -> bool {
+    for i in 0..512 {
+        if data[offset + i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_pack_bytes(entries: Vec<ArchiveInputEntry>) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    for idx in 0..entries.len() {
+        let entry = entries[idx]
+        if entry.name.len() > 100 {
+            fail Error { message: "tar entry name exceeds 100 bytes: '${entry.name}'" }
+        }
+        let header: [u8; 512] = [0u8; 512]
+        for i in 0..entry.name.len() {
+            header[i] = entry.name.byte(i)
+        }
+        // mode 0000644
+        write_octal(mut header, 100, 8, 0o644)
+        // uid / gid
+        write_octal(mut header, 108, 8, 0)
+        write_octal(mut header, 116, 8, 0)
+        // size
+        write_octal(mut header, 124, 12, entry.data.len())
+        // mtime
+        write_octal(mut header, 136, 12, 0)
+        // checksum placeholder: 8 spaces
+        for i in 148..156 {
+            header[i] = ' '
+        }
+        // typeflag '0' (regular file)
+        header[156] = '0'
+        // ustar magic & version
+        header[257] = 'u'
+        header[258] = 's'
+        header[259] = 't'
+        header[260] = 'a'
+        header[261] = 'r'
+        header[262] = 0u8
+        header[263] = '0'
+        header[264] = '0'
+        // compute unsigned checksum
+        let sum: u64 = 0
+        for i in 0..512 {
+            sum += header[i].to_u64()
+        }
+        write_octal(mut header, 148, 7, sum)
+        header[155] = ' '
+
+        for i in 0..512 {
+            out.push(header[i])
+        }
+        for i in 0..entry.data.len() {
+            out.push(entry.data[i])
+        }
+        let rem = entry.data.len() % 512
+        if rem > 0 {
+            for _ in 0..(512 - rem) {
+                out.push(0u8)
+            }
+        }
+    }
+    // Two 512-byte zero blocks for EOF
+    for _ in 0..1024 {
+        out.push(0u8)
+    }
+    out
+}
+
+priv struct TarParsedEntry {
+    name: str,
+    size: u64,
+    kind: str,
+    data: Vec<u8>,
+}
+
+priv fn tar_parse_bytes(tar: [u8]) -> Vec<TarParsedEntry> fails { Error } {
+    if tar.len < 512 || (tar.len % 512) != 0 {
+        fail Error { message: "invalid tar archive: size must be a non-zero multiple of 512 bytes" }
+    }
+    let out = Vec.new<TarParsedEntry>()
+    let offset: u64 = 0
+    let total_extracted: u64 = 0
+    while offset + 512 <= tar.len {
+        if is_zero_block(tar, offset) {
+            break
+        }
+        let stored_sum = read_octal(tar, offset + 148, 8)?
+        let calc_sum: u64 = 0
+        for i in 0..512 {
+            if i >= 148 && i < 156 {
+                calc_sum += 0x20u64
+            } else {
+                calc_sum += tar[offset + i].to_u64()
+            }
+        }
+        if stored_sum != calc_sum {
+            fail Error { message: "tar header checksum mismatch (expected $stored_sum, got $calc_sum)" }
+        }
+        let name = read_cstr(tar, offset, 100)
+        let prefix = read_cstr(tar, offset + 345, 155)
+        let full_name = if prefix.is_empty() { name } else { "$prefix/$name" }
+        validate_archive_path(full_name)?
+        let size = read_octal(tar, offset + 124, 12)?
+        if size > MAX_ARCHIVE_BYTES || total_extracted + size > MAX_ARCHIVE_BYTES {
+            fail Error { message: "tar archive exceeds 16 MiB extraction cap" }
+        }
+        let typeflag = tar[offset + 156]
+        let kind = if typeflag == '5' {
+            "dir"
+        } else if typeflag == '2' {
+            "symlink"
+        } else {
+            "file"
+        }
+        offset += 512
+        if offset + size > tar.len {
+            fail Error { message: "truncated tar archive entry '$full_name'" }
+        }
+        let data = Vec.with_capacity<u8>(size)
+        for i in 0..size {
+            data.push(tar[offset + i])
+        }
+        total_extracted += size
+        out.push(TarParsedEntry {
+            name: full_name,
+            size,
+            kind,
+            data,
+        })
+        let padded = ((size + 511) / 512) * 512
+        offset += padded
+        if out.len() > MAX_ARCHIVE_ENTRIES {
+            fail Error { message: "tar archive entry count exceeds limit" }
+        }
+    }
+    out
+}
+
+priv fn tar_entries_list_json(entries: Vec<TarParsedEntry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 48 + 2)
+    out.push_byte('[')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = entries[i]
+        out.push_str("{\"name\":")
+        json_push_str(mut out, e.name)
+        out.push_str(",\"size\":${e.size},\"type\":")
+        json_push_str(mut out, e.kind)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn tar_entries_extract_json(entries: Vec<TarParsedEntry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 64 + 2)
+    out.push_byte('[')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = entries[i]
+        let b = std.bytes.Bytes.with_capacity(e.data.len())
+        b.push_bytes(e.data.view_of())
+        let b64 = std.enc.base64_str(e.data.view_of(), std.enc.Base64.Standard)
+        out.push_str("{\"name\":")
+        json_push_str(mut out, e.name)
+        out.push_str(",\"size\":${e.size},\"type\":")
+        json_push_str(mut out, e.kind)
+        out.push_str(",\"content\":")
+        let utf8_opt: Option<str> = try b.to_str()
+        match utf8_opt {
+            .Some(s) => json_push_str(mut out, s),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"contentBase64\":")
+        json_push_str(mut out, b64)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Packs a JSON array of `{name, content | contentBase64}` entries into a
+/// base64-encoded USTAR tar archive.
+pub fn tar_create_json(entries_json: str) -> str fails { Error } {
+    let entries = parse_archive_entries_json(entries_json)?
+    let bytes = tar_pack_bytes(entries)?
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+}
+
+/// Lists entries of a base64-encoded USTAR tar archive as JSON
+/// (`[{name, size, type}]`), verifying header checksums and path safety.
+pub fn tar_list_json(tar_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(tar_b64)?
+    let entries = tar_parse_bytes(raw.view_of())?
+    tar_entries_list_json(entries)
+}
+
+/// Extracts entries of a base64-encoded USTAR tar archive as JSON
+/// (`[{name, size, type, content, contentBase64}]`), enforcing path-traversal
+/// rejection and size caps.
+pub fn tar_extract_json(tar_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(tar_b64)?
+    let entries = tar_parse_bytes(raw.view_of())?
+    tar_entries_extract_json(entries)
+}
+
+/// Packs a JSON array of `{name, content | contentBase64}` entries into a
+/// base64-encoded gzip-compressed USTAR tar (`tar.gz`) archive.
+pub fn tar_gz_create_json(entries_json: str) -> str fails { Error } {
+    let entries = parse_archive_entries_json(entries_json)?
+    let tar_bytes = tar_pack_bytes(entries)?
+    let gz_bytes = std.compress.gzip.compress(tar_bytes.view_of())
+    std.enc.base64_str(gz_bytes.view_of(), std.enc.Base64.Standard)
+}
+
+/// Lists entries of a base64-encoded `tar.gz` archive as JSON.
+pub fn tar_gz_list_json(targz_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(targz_b64)?
+    let tar_bytes = std.compress.gzip.decompress(raw.view_of(), MAX_ARCHIVE_BYTES) catch {
+        e => fail Error { message: "gzip decompress failed: ${std.text.show(e)}" },
+    }
+    let entries = tar_parse_bytes(tar_bytes.view_of())?
+    tar_entries_list_json(entries)
+}
+
+/// Extracts entries of a base64-encoded `tar.gz` archive as JSON.
+pub fn tar_gz_extract_json(targz_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(targz_b64)?
+    let tar_bytes = std.compress.gzip.decompress(raw.view_of(), MAX_ARCHIVE_BYTES) catch {
+        e => fail Error { message: "gzip decompress failed: ${std.text.show(e)}" },
+    }
+    let entries = tar_parse_bytes(tar_bytes.view_of())?
+    tar_entries_extract_json(entries)
+}
+
+// --- ZIP Codec (Store + Deflate via std.compress.deflate & std.hash.crc32_from) ---
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8u32)
+        | (data[off + 2].to_u32() << 16u32)
+        | (data[off + 3].to_u32() << 24u32)
+}
+
+priv struct ZipCentralMeta {
+    name: str,
+    method: u16,
+    crc: u32,
+    comp_size: u32,
+    uncomp_size: u32,
+    local_offset: u32,
+}
+
+/// Packs a JSON array of `{name, content | contentBase64}` entries into a
+/// base64-encoded ZIP archive (using DEFLATE when smaller, otherwise STORE).
+pub fn zip_create_json(entries_json: str) -> str fails { Error } {
+    let entries = parse_archive_entries_json(entries_json)?
+    let out = Vec.new<u8>()
+    let metas = Vec.with_capacity<ZipCentralMeta>(entries.len())
+
+    for idx in 0..entries.len() {
+        let entry = entries[idx]
+        if entry.name.len() > 65_535 {
+            fail Error { message: "zip entry name exceeds 65535 bytes: '${entry.name}'" }
+        }
+        let crc = std.hash.crc32_from(0u32, entry.data.view_of())
+        let deflated = std.compress.deflate.deflate(entry.data.view_of())
+        let use_deflate = deflated.len() < entry.data.len()
+        let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+        let payload = if use_deflate { deflated } else { entry.data.clone() }
+        let local_offset = out.len().to_u32()
+
+        // Local file header signature 0x04034b50
+        push_u32_le(mut out, 0x04034b50u32)
+        push_u16_le(mut out, 20u16) // version needed
+        push_u16_le(mut out, 0u16) // flags
+        push_u16_le(mut out, method)
+        push_u16_le(mut out, 0u16) // mod time
+        push_u16_le(mut out, 0u16) // mod date
+        push_u32_le(mut out, crc)
+        push_u32_le(mut out, payload.len().to_u32())
+        push_u32_le(mut out, entry.data.len().to_u32())
+        push_u16_le(mut out, entry.name.len().to_u16())
+        push_u16_le(mut out, 0u16) // extra len
+        for i in 0..entry.name.len() {
+            out.push(entry.name.byte(i))
+        }
+        for i in 0..payload.len() {
+            out.push(payload[i])
+        }
+
+        metas.push(ZipCentralMeta {
+            name: entry.name.clone(),
+            method,
+            crc,
+            comp_size: payload.len().to_u32(),
+            uncomp_size: entry.data.len().to_u32(),
+            local_offset,
+        })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for idx in 0..metas.len() {
+        let m = metas[idx]
+        // Central directory header signature 0x02014b50
+        push_u32_le(mut out, 0x02014b50u32)
+        push_u16_le(mut out, 20u16) // version made by
+        push_u16_le(mut out, 20u16) // version needed
+        push_u16_le(mut out, 0u16) // flags
+        push_u16_le(mut out, m.method)
+        push_u16_le(mut out, 0u16) // mod time
+        push_u16_le(mut out, 0u16) // mod date
+        push_u32_le(mut out, m.crc)
+        push_u32_le(mut out, m.comp_size)
+        push_u32_le(mut out, m.uncomp_size)
+        push_u16_le(mut out, m.name.len().to_u16())
+        push_u16_le(mut out, 0u16) // extra len
+        push_u16_le(mut out, 0u16) // comment len
+        push_u16_le(mut out, 0u16) // disk start
+        push_u16_le(mut out, 0u16) // internal attrs
+        push_u32_le(mut out, 0u32) // external attrs
+        push_u32_le(mut out, m.local_offset)
+        for i in 0..m.name.len() {
+            out.push(m.name.byte(i))
+        }
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+
+    // End of central directory record 0x06054b50
+    push_u32_le(mut out, 0x06054b50u32)
+    push_u16_le(mut out, 0u16) // disk number
+    push_u16_le(mut out, 0u16) // cd start disk
+    push_u16_le(mut out, metas.len().to_u16())
+    push_u16_le(mut out, metas.len().to_u16())
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16) // comment len
+
+    std.enc.base64_str(out.view_of(), std.enc.Base64.Standard)
+}
+
+priv fn zip_parse_central_dir(zip: [u8]) -> Vec<ZipCentralMeta> fails { Error } {
+    if zip.len < 22 {
+        fail Error { message: "invalid zip archive: too short" }
+    }
+    // Locate EOCD signature 0x06054b50 scanning backwards
+    let min_off: u64 = if zip.len > 65557 { zip.len - 65557 } else { 0 }
+    let eocd_opt: Option<u64> = .None
+    let pos = zip.len - 22
+    loop {
+        if read_u32_le(zip, pos) == 0x06054b50u32 {
+            eocd_opt = .Some(pos)
+            break
+        }
+        if pos == min_off {
+            break
+        }
+        pos -= 1
+    }
+    let .Some(eocd) = eocd_opt else {
+        fail Error { message: "invalid zip archive: missing EOCD record" }
+    }
+    let entry_count = read_u16_le(zip, eocd + 10).to_u64()
+    if entry_count > MAX_ARCHIVE_ENTRIES {
+        fail Error { message: "zip entry count exceeds limit" }
+    }
+    let cd_size = read_u32_le(zip, eocd + 12).to_u64()
+    let cd_offset = read_u32_le(zip, eocd + 16).to_u64()
+    if cd_offset + cd_size > zip.len {
+        fail Error { message: "invalid zip archive: central directory out of bounds" }
+    }
+    let metas = Vec.with_capacity<ZipCentralMeta>(entry_count)
+    let cur = cd_offset
+    for _ in 0..entry_count {
+        if cur + 46 > zip.len || read_u32_le(zip, cur) != 0x02014b50u32 {
+            fail Error { message: "invalid zip archive: malformed central directory entry" }
+        }
+        let method = read_u16_le(zip, cur + 10)
+        let crc = read_u32_le(zip, cur + 16)
+        let comp_size = read_u32_le(zip, cur + 20)
+        let uncomp_size = read_u32_le(zip, cur + 24)
+        let name_len = read_u16_le(zip, cur + 28).to_u64()
+        let extra_len = read_u16_le(zip, cur + 30).to_u64()
+        let comment_len = read_u16_le(zip, cur + 32).to_u64()
+        let local_offset = read_u32_le(zip, cur + 42)
+        if cur + 46 + name_len + extra_len + comment_len > zip.len {
+            fail Error { message: "invalid zip archive: truncated central directory entry" }
+        }
+        let nb = std.bytes.Bytes.with_capacity(name_len)
+        for i in 0..name_len {
+            nb.push_byte(zip[cur + 46 + i])
+        }
+        let name = nb.to_str() ?? ""
+        validate_archive_path(name)?
+        metas.push(ZipCentralMeta {
+            name,
+            method,
+            crc,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        })
+        cur += 46 + name_len + extra_len + comment_len
+    }
+    metas
+}
+
+/// Lists entries of a base64-encoded ZIP archive as JSON
+/// (`[{name, size, compressedSize, method, crc32}]`).
+pub fn zip_list_json(zip_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(zip_b64)?
+    let metas = zip_parse_central_dir(raw.view_of())?
+    let out = std.bytes.Bytes.with_capacity(metas.len() * 64 + 2)
+    out.push_byte('[')
+    for i in 0..metas.len() {
+        if i > 0 { out.push_byte(',') }
+        let m = metas[i]
+        out.push_str("{\"name\":")
+        json_push_str(mut out, m.name)
+        out.push_str(",\"size\":${m.uncomp_size},\"compressedSize\":${m.comp_size},\"method\":${m.method},\"crc32\":${m.crc}}")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Extracts entries of a base64-encoded ZIP archive (STORE or DEFLATE) as JSON
+/// (`[{name, size, content, contentBase64}]`), verifying CRC-32 checksums and
+/// rejecting path traversal or decompression bombs.
+pub fn zip_extract_json(zip_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(zip_b64)?
+    let zip = raw.view_of()
+    let metas = zip_parse_central_dir(zip)?
+    let out = std.bytes.Bytes.with_capacity(metas.len() * 64 + 2)
+    out.push_byte('[')
+    let total_extracted: u64 = 0
+    for i in 0..metas.len() {
+        let m = metas[i]
+        let loff = m.local_offset.to_u64()
+        if loff + 30 > zip.len || read_u32_le(zip, loff) != 0x04034b50u32 {
+            fail Error { message: "invalid zip archive: bad local file header for '${m.name}'" }
+        }
+        let local_flags = read_u16_le(zip, loff + 6)
+        if (local_flags & 1u16) != 0u16 {
+            fail Error { message: "unsupported encrypted zip entry '${m.name}'" }
+        }
+        let lname_len = read_u16_le(zip, loff + 26).to_u64()
+        let lextra_len = read_u16_le(zip, loff + 28).to_u64()
+        if loff + 30 + lname_len > zip.len {
+            fail Error { message: "invalid zip archive: truncated local filename for '${m.name}'" }
+        }
+        let lnb = std.bytes.Bytes.with_capacity(lname_len)
+        for j in 0..lname_len {
+            lnb.push_byte(zip[loff + 30 + j])
+        }
+        let local_name = lnb.to_str() ?? ""
+        if local_name != m.name {
+            fail Error { message: "zip local/central filename mismatch: '$local_name' != '${m.name}'" }
+        }
+        let data_start = loff + 30 + lname_len + lextra_len
+        let comp_len = m.comp_size.to_u64()
+        if data_start + comp_len > zip.len {
+            fail Error { message: "invalid zip archive: truncated entry data for '${m.name}'" }
+        }
+        let comp_slice = zip[data_start..(data_start + comp_len)]
+        let remaining = MAX_ARCHIVE_BYTES - total_extracted
+        let plain = if m.method == 0u16 {
+            if comp_len > remaining {
+                fail Error { message: "zip archive exceeds 16 MiB extraction cap" }
+            }
+            slice_to_vec(comp_slice)
+        } else if m.method == 8u16 {
+            std.compress.deflate.inflate_raw(comp_slice, remaining) catch {
+                e => fail Error { message: "zip inflate failed for '${m.name}': ${std.text.show(e)}" },
+            }
+        } else {
+            fail Error { message: "unsupported zip compression method ${m.method}" }
+        }
+        if plain.len() != m.uncomp_size.to_u64() {
+            fail Error { message: "zip uncompressed size mismatch for '${m.name}'" }
+        }
+        total_extracted += plain.len()
+        if total_extracted > MAX_ARCHIVE_BYTES {
+            fail Error { message: "zip archive exceeds 16 MiB extraction cap" }
+        }
+        let actual_crc = std.hash.crc32_from(0u32, plain.view_of())
+        if actual_crc != m.crc {
+            fail Error { message: "zip CRC-32 mismatch for '${m.name}'" }
+        }
+        if i > 0 { out.push_byte(',') }
+        let b = std.bytes.Bytes.with_capacity(plain.len())
+        b.push_bytes(plain.view_of())
+        let b64 = std.enc.base64_str(plain.view_of(), std.enc.Base64.Standard)
+        out.push_str("{\"name\":")
+        json_push_str(mut out, m.name)
+        out.push_str(",\"size\":${plain.len()},\"content\":")
+        let utf8_opt: Option<str> = try b.to_str()
+        match utf8_opt {
+            .Some(s) => json_push_str(mut out, s),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"contentBase64\":")
+        json_push_str(mut out, b64)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}

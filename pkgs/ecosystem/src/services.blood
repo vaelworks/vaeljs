@@ -1,0 +1,785 @@
+/// Ecosystem service facades:
+/// - `env`: `neotales.os.env` variable expansion, PATH manipulation, and diff rendering
+/// - `config`: layered JSON/`.env` (`neotales.dotenv`) merge with secret redaction
+/// - `ssh`: `~/.ssh/config` parser, host resolver, and OpenSSH public key parser/SHA-256 fingerprint
+/// - `s3`: AWS SigV4 presigned URL generation and `ListBucketResult` XML parsing
+/// - `keepass`: PBKDF2-HMAC-SHA256 (`neotales.crypto`) + AES-256-GCM authenticated vault envelope
+/// - `vaults`: PBKDF2-HMAC-SHA256 (`neotales.crypto`) + ChaCha20-Poly1305 encrypted secret store
+namespace vaeljs.ecosystem
+
+// --- ENV (backed by neotales.os.env) ---
+
+priv fn json_obj_to_env(vars_json: str) -> neotales.os.env.Environment fails { Error } {
+    let env = neotales.os.env.Environment.new(neotales.os.env.Platform.host())
+    if trim_ascii(vars_json).is_empty() {
+        return env
+    }
+    let val = parse_json_value(vars_json)?
+    match val {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = val.get(k) catch { NotFound { .. } => std.json.Value.Null }
+                let s = json_value_to_string(v)
+                let _ = env.insert(k, s) catch {
+                    e => fail Error { message: "env insert '$k' failed: ${e.describe()}" },
+                }
+            }
+        }
+        _ => fail Error { message: "env variables must be a JSON object" },
+    }
+    env
+}
+
+/// Expands `${VAR}` / `$VAR` references in `template` against JSON object
+/// `vars_json` via `neotales.os.env.expand`.
+pub fn env_expand(template: str, vars_json: str) -> str fails { Error } {
+    let scope = json_obj_to_env(vars_json)?
+    neotales.os.env.expand(template, scope) catch {
+        e => fail Error { message: "env expand failed: ${e.describe()}" },
+    }
+}
+
+/// Performs a PATH operation (`"split"`, `"prepend"`, `"append"`, `"remove"`,
+/// `"has"`) on `raw_path` using `neotales.os.env.Platform.host()`.
+pub fn env_path_op(op: str, raw_path: str, entry: str) -> str fails { Error } {
+    let plat = neotales.os.env.Platform.host()
+    if op == "split" {
+        let parts = plat.split_path(raw_path)
+        return vec_str_to_json(parts)
+    }
+    if op == "prepend" {
+        let raw_opt = if raw_path.is_empty() { Option.None<str> } else { Option.Some(raw_path.clone()) }
+        return neotales.os.env.prepend_path_platform(raw_opt, entry, plat) catch {
+            e => fail Error { message: "env path prepend failed: ${e.describe()}" },
+        }
+    }
+    if op == "append" {
+        let raw_opt = if raw_path.is_empty() { Option.None<str> } else { Option.Some(raw_path.clone()) }
+        return neotales.os.env.append_path_platform(raw_opt, entry, plat) catch {
+            e => fail Error { message: "env path append failed: ${e.describe()}" },
+        }
+    }
+    if op == "remove" {
+        return neotales.os.env.remove_path_platform(raw_path, entry, plat)
+    }
+    if op == "has" {
+        let present = neotales.os.env.has_path_platform(raw_path, entry, plat)
+        return if present { "true" } else { "false" }
+    }
+    fail Error { message: "unknown env path op '$op' (expected split|prepend|append|remove|has)" }
+}
+
+/// Computes the environment diff between JSON objects `before_json` and
+/// `after_json` and renders shell commands for `shell_name` (`"bash"`, `"zsh"`,
+/// `"sh"`, `"fish"`, `"pwsh"`, `"cmd"`) via `neotales.os.env.EnvDiff`.
+pub fn env_diff_render(before_json: str, after_json: str, shell_name: str) -> str fails { Error } {
+    let before = json_obj_to_env(before_json)?
+    let after = json_obj_to_env(after_json)?
+    let diff = neotales.os.env.EnvDiff.diff(before, after) catch {
+        e => fail Error { message: "env diff failed: ${e.describe()}" },
+    }
+    let shell = neotales.os.env.parse_shell(shell_name) catch {
+        e => fail Error { message: "unknown shell '$shell_name': ${e.describe()}" },
+    }
+    diff.render(shell) catch {
+        e => fail Error { message: "env diff render failed: ${e.describe()}" },
+    }
+}
+
+// --- CONFIG (layered JSON + neotales.dotenv merge with secret redaction) ---
+
+priv fn is_sensitive_key(key: str) -> bool {
+    let lower = ascii_lower(key)
+    lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("private_key")
+}
+
+priv fn flatten_json_into(prefix: str, val: std.json.Value, mut out: Map<str, str>) {
+    match val {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let child = val.get(k) catch { NotFound { .. } => std.json.Value.Null }
+                let full_key = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
+                flatten_json_into(full_key, child, mut out)
+            }
+        }
+        _ => {
+            if !prefix.is_empty() {
+                out.insert(prefix.clone(), json_value_to_string(val))
+            }
+        }
+    }
+}
+
+/// Merges a JSON array of configuration layers (`{"format":"json"|"dotenv","content":"..."}`
+/// or plain JSON objects) in order (later layers override earlier ones) and
+/// returns `{"values":{...},"redacted":{...}}` with sensitive keys masked in
+/// `redacted`.
+pub fn config_merge_json(layers_json: str) -> str fails { Error } {
+    let root = parse_json_value(layers_json)?
+    if !root.is_array() {
+        fail Error { message: "config layers must be a JSON array" }
+    }
+    let merged = Map.new<str, str>()
+    let order = Vec.new<str>()
+    let count = root.len()
+    for i in 0..count {
+        let layer = root.at(i) catch {
+            NotFound { .. } => fail Error { message: "missing config layer at index $i" },
+        }
+        let fmt_opt = json_obj_get_str(layer, "format")
+        let content_opt = json_obj_get_str(layer, "content")
+        let temp = Map.new<str, str>()
+        if fmt_opt is .Some(fmt) {
+            let content = content_opt ?? ""
+            if fmt == "dotenv" || fmt == "env" {
+                let doc = neotales.dotenv.parse(content)
+                for entry in doc.assignments() {
+                    temp.insert(entry.key.clone(), entry.value.clone())
+                }
+            } else if fmt == "json" {
+                let parsed = parse_json_value(content)?
+                flatten_json_into("", parsed, mut temp)
+            } else {
+                fail Error { message: "unsupported config layer format '$fmt'" }
+            }
+        } else {
+            flatten_json_into("", layer, mut temp)
+        }
+        for (k, v) in temp.entries() {
+            if !merged.contains(k) {
+                order.push(k.clone())
+            }
+            merged.insert(k.clone(), v.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"values\":{")
+    for i in 0..order.len() {
+        if i > 0 { out.push_byte(',') }
+        let k = order[i]
+        let v = merged.get(k) ?? ""
+        json_push_str(mut out, k)
+        out.push_byte(':')
+        json_push_str(mut out, v)
+    }
+    out.push_str("},\"redacted\":{")
+    for i in 0..order.len() {
+        if i > 0 { out.push_byte(',') }
+        let k = order[i]
+        let v = if is_sensitive_key(k) { "***" } else { merged.get(k) ?? "" }
+        json_push_str(mut out, k)
+        out.push_byte(':')
+        json_push_str(mut out, v)
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+/// Looks up dot-separated `path` in `config_json` (either a nested JSON object
+/// or a flattened `{values: ...}` object produced by [[config_merge_json]])
+/// and returns its JSON-encoded value.
+pub fn config_get_json(config_json: str, path: str) -> str fails { Error } {
+    let root = parse_json_value(config_json)?
+    // Try `{values: {...}}` wrapper from config_merge_json first
+    let values_opt: Option<std.json.Value> = try root.get("values")
+    if values_opt is .Some(vals) {
+        if vals.is_object() {
+            let direct_v: Option<std.json.Value> = try vals.get(path)
+            if direct_v is .Some(v) {
+                return v.encode()
+            }
+            let nested_v = resolve_dot_path(vals, vals, ".$path")
+            if !nested_v.is_null() {
+                return nested_v.encode()
+            }
+        }
+    }
+    // Try direct flat key on root
+    let direct: Option<std.json.Value> = try root.get(path)
+    if direct is .Some(v) {
+        return v.encode()
+    }
+    // Try nested dot path on root
+    let resolved = resolve_dot_path(root, root, ".$path")
+    resolved.encode()
+}
+
+// --- SSH (~/.ssh/config parser, host resolver, OpenSSH public key parser) ---
+
+priv struct SshHostBlock {
+    patterns: Vec<str>,
+    options: Vec<(str, str)>,
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        if i >= line.len() {
+            break
+        }
+        let start = i
+        while i < line.len() && !is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        out.push(str_slice(line, start, i))
+    }
+    out
+}
+
+priv fn ssh_glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern.byte(pi) == '?' || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pattern.len() && pattern.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pattern.len()
+}
+
+priv fn parse_ssh_config_blocks(config_text: str) -> Vec<SshHostBlock> {
+    let blocks = Vec.new<SshHostBlock>()
+    let cur_patterns = Vec.new<str>()
+    let cur_options = Vec.new<(str, str)>()
+    let has_block = false
+
+    let lstart: u64 = 0
+    let n = config_text.len()
+    loop {
+        let lend = lstart
+        while lend < n && config_text.byte(lend) != '\n' {
+            lend += 1
+        }
+        let line = trim_ascii(str_slice(config_text, lstart, lend))
+        if !line.is_empty() && !line.starts_with("#") {
+            // Split key and value (whitespace or '=')
+            let sep: u64 = 0
+            while sep < line.len() && !is_ascii_ws(line.byte(sep)) && line.byte(sep) != '=' {
+                sep += 1
+            }
+            let key = ascii_lower(str_slice(line, 0, sep))
+            let vstart = sep
+            while vstart < line.len() && (is_ascii_ws(line.byte(vstart)) || line.byte(vstart) == '=') {
+                vstart += 1
+            }
+            let val = trim_ascii(str_slice(line, vstart, line.len()))
+            if key == "host" {
+                if has_block {
+                    blocks.push(SshHostBlock {
+                        patterns: cur_patterns,
+                        options: cur_options,
+                    })
+                }
+                cur_patterns = split_ws_tokens(val)
+                cur_options = Vec.new<(str, str)>()
+                has_block = true
+            } else if !key.is_empty() && !val.is_empty() {
+                if !has_block {
+                    cur_patterns = Vec.new<str>()
+                    cur_patterns.push("*")
+                    has_block = true
+                }
+                cur_options.push((key, val))
+            }
+        }
+        if lend >= n {
+            break
+        }
+        lstart = lend + 1
+    }
+    if has_block {
+        blocks.push(SshHostBlock {
+            patterns: cur_patterns,
+            options: cur_options,
+        })
+    }
+    blocks
+}
+
+/// Parses an OpenSSH client config (`~/.ssh/config`) into a JSON array of
+/// `{"patterns":[...],"options":{...}}` blocks.
+pub fn ssh_parse_config_json(config_text: str) -> str {
+    let blocks = parse_ssh_config_blocks(config_text)
+    let out = std.bytes.Bytes.with_capacity(config_text.len() + 64)
+    out.push_byte('[')
+    for i in 0..blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        let b = blocks[i]
+        out.push_str("{\"patterns\":")
+        json_push_str_vec(mut out, b.patterns)
+        out.push_str(",\"options\":")
+        json_push_pairs_obj(mut out, b.options)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Resolves effective OpenSSH options for `host` from `config_text` using
+/// OpenSSH first-match-wins semantics (including `*`, `?`, and `!negated`
+/// host patterns).
+pub fn ssh_resolve_host_json(config_text: str, host: str) -> str fails { Error } {
+    if trim_ascii(host).is_empty() {
+        fail Error { message: "ssh: host name cannot be empty" }
+    }
+    let blocks = parse_ssh_config_blocks(config_text)
+    let resolved = Map.new<str, str>()
+    let order = Vec.new<str>()
+
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let matched = false
+        let negated = false
+        for p_idx in 0..b.patterns.len() {
+            let pat = b.patterns[p_idx]
+            if pat.starts_with("!") {
+                if ssh_glob_match(str_slice(pat, 1, pat.len()), host) {
+                    negated = true
+                }
+            } else if ssh_glob_match(pat, host) {
+                matched = true
+            }
+        }
+        if matched && !negated {
+            for o_idx in 0..b.options.len() {
+                let (k, v) = b.options[o_idx]
+                if !resolved.contains(k) {
+                    order.push(k.clone())
+                    resolved.insert(k.clone(), v.clone())
+                }
+            }
+        }
+    }
+    if !resolved.contains("hostname") {
+        order.push("hostname")
+        resolved.insert("hostname", host.clone())
+    }
+    if !resolved.contains("port") {
+        order.push("port")
+        resolved.insert("port", "22")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    for i in 0..order.len() {
+        if i > 0 { out.push_byte(',') }
+        let k = order[i]
+        let v = resolved.get(k) ?? ""
+        json_push_str(mut out, k)
+        out.push_byte(':')
+        json_push_str(mut out, v)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1].to_u32() << 16u32)
+        | (data[off + 2].to_u32() << 8u32)
+        | data[off + 3].to_u32()
+}
+
+/// Parses an OpenSSH public key line (`<key-type> <base64-blob> [comment]`),
+/// validates the wire-format key type string, and computes its standard
+/// `SHA256:<base64-no-pad>` fingerprint.
+pub fn ssh_parse_pubkey_json(pubkey_line: str) -> str fails { Error } {
+    let trimmed = trim_ascii(pubkey_line)
+    let toks = split_ws_tokens(trimmed)
+    if toks.len() < 2 {
+        fail Error { message: "ssh: invalid public key line (expected '<type> <base64> [comment]')" }
+    }
+    let key_type = toks[0]
+    let blob_b64 = toks[1]
+    let raw_b64 = str_to_bytes(blob_b64)
+    let blob = std.enc.base64_decode_vec(raw_b64.view_of(), std.enc.Base64.Standard) catch {
+        e => fail Error { message: "ssh: invalid public key base64: ${std.text.show(e)}" },
+    }
+    if blob.len() < 4 {
+        fail Error { message: "ssh: public key blob too short" }
+    }
+    let wire_type_len = read_u32_be(blob.view_of(), 0).to_u64()
+    if 4 + wire_type_len > blob.len() {
+        fail Error { message: "ssh: truncated public key wire type" }
+    }
+    let wt_b = std.bytes.Bytes.with_capacity(wire_type_len)
+    for i in 0..wire_type_len {
+        wt_b.push_byte(blob[4 + i])
+    }
+    let wire_type = wt_b.to_str() catch {
+        _ => fail Error { message: "ssh: non-UTF8 public key wire type" },
+    }
+    if wire_type != key_type {
+        fail Error { message: "ssh: key type mismatch (prefix '$key_type' != wire '$wire_type')" }
+    }
+    let comment = if toks.len() >= 3 {
+        let c = std.bytes.Bytes.with_capacity(32)
+        for i in 2..toks.len() {
+            if i > 2 { c.push_byte(' ') }
+            c.push_str(toks[i])
+        }
+        c.to_str() ?? ""
+    } else {
+        ""
+    }
+    let digest = std.crypto.sha256(blob.view_of())
+    let fp_b64 = std.enc.base64_str(digest[0..32], std.enc.Base64.StandardNoPad)
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"keyType\":")
+    json_push_str(mut out, key_type)
+    out.push_str(",\"comment\":")
+    json_push_str(mut out, comment)
+    out.push_str(",\"blobBytes\":${blob.len()},\"fingerprintSha256\":")
+    json_push_str(mut out, "SHA256:$fp_b64")
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+// --- S3 (AWS SigV4 presigned URL + ListBucketResult XML parser) ---
+
+priv fn uri_encode(s: str, encode_slash: bool) -> str {
+    let hex_up = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+            || (!encode_slash && b == '/')
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_up.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex_up.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hmac256_str(key: [u8], msg: str) -> [u8; 32] {
+    let mb = str_to_bytes(msg)
+    std.crypto.hmac_sha256(key, mb.view_of())
+}
+
+/// Generates an AWS Signature Version 4 presigned S3 URL from JSON spec
+/// `{"method":"GET","host":"bucket.s3.us-east-1.amazonaws.com","key":"path/file",
+/// "region":"us-east-1","accessKey":"...","secretKey":"...","amzDate":"20260101T000000Z","expires":3600}`.
+pub fn s3_presign_url(spec_json: str) -> str fails { Error } {
+    let spec = parse_json_value(spec_json)?
+    let method = ascii_upper(json_obj_get_str(spec, "method") ?? "GET")
+    let host = json_obj_req_str(spec, "host")?
+    let raw_key = json_obj_req_str(spec, "key")?
+    let aws_region = json_obj_get_str(spec, "region") ?? "us-east-1"
+    let access_key = json_obj_req_str(spec, "accessKey")?
+    let secret_key = json_obj_req_str(spec, "secretKey")?
+    let amz_date = json_obj_req_str(spec, "amzDate")?
+    if amz_date.len() < 8 {
+        fail Error { message: "s3: amzDate must be ISO8601 basic format (YYYYMMDDTHHMMSSZ)" }
+    }
+    let expires = json_obj_get_u64(spec, "expires") ?? 3600
+    let scheme = json_obj_get_str(spec, "scheme") ?? "https"
+    let date_stamp = str_slice(amz_date, 0, 8)
+    let key_path = if raw_key.starts_with("/") { raw_key } else { "/$raw_key" }
+    let canonical_uri = uri_encode(key_path, false)
+    let cred_scope = "$date_stamp/$aws_region/s3/aws4_request"
+    let cred_encoded = uri_encode("$access_key/$cred_scope", true)
+
+    let canonical_query = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=$cred_encoded&X-Amz-Date=$amz_date&X-Amz-Expires=$expires&X-Amz-SignedHeaders=host"
+    let canonical_headers = "host:$host\n"
+    let canonical_request = "$method\n$canonical_uri\n$canonical_query\n$canonical_headers\nhost\nUNSIGNED-PAYLOAD"
+
+    let cr_b = str_to_bytes(canonical_request)
+    let cr_hash = std.enc.hex_32(std.crypto.sha256(cr_b.view_of()))
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$cred_scope\n$cr_hash"
+
+    let k_secret_b = str_to_bytes("AWS4$secret_key")
+    let k_date = hmac256_str(k_secret_b.view_of(), date_stamp)
+    let k_region = hmac256_str(k_date[0..32], aws_region)
+    let k_service = hmac256_str(k_region[0..32], "s3")
+    let k_signing = hmac256_str(k_service[0..32], "aws4_request")
+    let sig = hmac256_str(k_signing[0..32], string_to_sign)
+    let sig_hex = std.enc.hex_32(sig)
+
+    "$scheme://$host$canonical_uri?$canonical_query&X-Amz-Signature=$sig_hex"
+}
+
+priv fn xml_extract_tag(xml: str, tag: str, from: u64) -> Option<(str, u64)> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let start = xml.find_from(open, from) catch {
+        NotFound { .. } => return .None,
+    }
+    let content_start = start + open.len()
+    let end = xml.find_from(close, content_start) catch {
+        NotFound { .. } => return .None,
+    }
+    .Some((unescape_html(str_slice(xml, content_start, end)), end + close.len()))
+}
+
+/// Parses an S3 `ListBucketResult` XML response into JSON
+/// `{"name":...,"prefix":...,"isTruncated":...,"contents":[{"key":...,"lastModified":...,"etag":...,"size":...,"storageClass":...}]}`.
+pub fn s3_parse_list_xml_json(xml: str) -> str fails { Error } {
+    if !xml.contains("<ListBucketResult") {
+        fail Error { message: "s3: XML does not contain <ListBucketResult>" }
+    }
+    let bucket_name = match xml_extract_tag(xml, "Name", 0) {
+        .Some((v, _)) => v,
+        .None => "",
+    }
+    let prefix = match xml_extract_tag(xml, "Prefix", 0) {
+        .Some((v, _)) => v,
+        .None => "",
+    }
+    let is_truncated = match xml_extract_tag(xml, "IsTruncated", 0) {
+        .Some((v, _)) => v == "true",
+        .None => false,
+    }
+
+    let out = std.bytes.Bytes.with_capacity(xml.len() + 64)
+    out.push_str("{\"name\":")
+    json_push_str(mut out, bucket_name)
+    out.push_str(",\"prefix\":")
+    json_push_str(mut out, prefix)
+    out.push_str(",\"isTruncated\":")
+    out.push_str(if is_truncated { "true" } else { "false" })
+    out.push_str(",\"contents\":[")
+
+    let pos: u64 = 0
+    let first = true
+    loop {
+        let block_opt = xml_extract_tag(xml, "Contents", pos)
+        let .Some((block, next_pos)) = block_opt else {
+            break
+        }
+        pos = next_pos
+        let key = match xml_extract_tag(block, "Key", 0) {
+            .Some((v, _)) => v,
+            .None => "",
+        }
+        let last_mod = match xml_extract_tag(block, "LastModified", 0) {
+            .Some((v, _)) => v,
+            .None => "",
+        }
+        let etag = match xml_extract_tag(block, "ETag", 0) {
+            .Some((v, _)) => v,
+            .None => "",
+        }
+        let size_str = match xml_extract_tag(block, "Size", 0) {
+            .Some((v, _)) => v,
+            .None => "0",
+        }
+        let size_opt: Option<u64> = try std.num.parse_u64(size_str)
+        let size_u64 = size_opt ?? 0
+        let storage_class = match xml_extract_tag(block, "StorageClass", 0) {
+            .Some((v, _)) => v,
+            .None => "STANDARD",
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"key\":")
+        json_push_str(mut out, key)
+        out.push_str(",\"lastModified\":")
+        json_push_str(mut out, last_mod)
+        out.push_str(",\"etag\":")
+        json_push_str(mut out, etag)
+        out.push_str(",\"size\":$size_u64,\"storageClass\":")
+        json_push_str(mut out, storage_class)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+// --- KEEPASS & VAULTS (backed by neotales.crypto.pbkdf2_hmac_sha256 + std.crypto AEAD) ---
+
+priv const KEEPASS_MAGIC: str = "KDBX-VJS1"
+priv const KDF_ITERS: u32 = 10_000u32
+
+/// Seals a JSON KeePass entry database under `password` using PBKDF2-HMAC-SHA256
+/// (`neotales.crypto`) + AES-256-GCM, returning a base64 envelope.
+pub fn keepass_seal_json(password: str, entries_json: str) -> str needs { std.sys.Random } fails { Error } {
+    if password.is_empty() {
+        fail Error { message: "keepass: password cannot be empty" }
+    }
+    let _ = parse_json_value(entries_json)?
+    let salt = std.sys.Random.bytes(16) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let nonce = std.sys.Random.bytes(12) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let pw_b = str_to_bytes(password)
+    let key = neotales.crypto.pbkdf2_hmac_sha256(pw_b.view_of(), salt.view_of(), KDF_ITERS, 32) catch {
+        e => fail Error { message: "keepass KDF failed: ${std.text.show(e)}" },
+    }
+    let aad_b = str_to_bytes(KEEPASS_MAGIC)
+    let plain_b = str_to_bytes(entries_json)
+    let ct = std.bytes.Bytes.with_capacity(entries_json.len() + 16)
+    std.crypto.aes_gcm_seal(key.view_of(), nonce.view_of(), aad_b.view_of(), plain_b.view_of(), mut ct) catch {
+        e => fail Error { message: "keepass encrypt failed: ${std.text.show(e)}" },
+    }
+    let env = std.bytes.Bytes.with_capacity(KEEPASS_MAGIC.len() + 16 + 12 + ct.len())
+    env.push_str(KEEPASS_MAGIC)
+    env.push_bytes(salt.view_of())
+    env.push_bytes(nonce.view_of())
+    env.push_bytes(ct.view_of())
+    std.enc.base64_str(env.view_of(), std.enc.Base64.Standard)
+}
+
+/// Opens and authenticates a base64 KeePass envelope produced by
+/// [[keepass_seal_json]] using `password`, returning the decrypted entries JSON.
+pub fn keepass_open_json(password: str, envelope_b64: str) -> str fails { Error } {
+    let raw = decode_b64_input(envelope_b64)?
+    let mlen = KEEPASS_MAGIC.len()
+    if raw.len() < mlen + 16 + 12 + 16 {
+        fail Error { message: "keepass: envelope too short" }
+    }
+    for i in 0..mlen {
+        if raw[i] != KEEPASS_MAGIC.byte(i) {
+            fail Error { message: "keepass: invalid envelope magic" }
+        }
+    }
+    let view = raw.view_of()
+    let salt = view[mlen..(mlen + 16)]
+    let nonce = view[(mlen + 16)..(mlen + 28)]
+    let ct = view[(mlen + 28)..view.len]
+    let pw_b = str_to_bytes(password)
+    let key = neotales.crypto.pbkdf2_hmac_sha256(pw_b.view_of(), salt, KDF_ITERS, 32) catch {
+        e => fail Error { message: "keepass KDF failed: ${std.text.show(e)}" },
+    }
+    let aad_b = str_to_bytes(KEEPASS_MAGIC)
+    let plain = std.bytes.Bytes.with_capacity(ct.len())
+    std.crypto.aes_gcm_open(key.view_of(), nonce, aad_b.view_of(), ct, mut plain) catch {
+        _ => fail Error { message: "keepass: decryption failed (wrong password or tampered data)" },
+    }
+    plain.to_str() catch {
+        _ => fail Error { message: "keepass: decrypted payload is not valid UTF-8" },
+    }
+}
+
+/// Seals a JSON secrets map under `passphrase` using PBKDF2-HMAC-SHA256
+/// (`neotales.crypto`) + ChaCha20-Poly1305, returning a JSON vault envelope.
+pub fn vault_seal_json(passphrase: str, secrets_json: str) -> str needs { std.sys.Random } fails { Error } {
+    if passphrase.is_empty() {
+        fail Error { message: "vault: passphrase cannot be empty" }
+    }
+    let _ = parse_json_value(secrets_json)?
+    let salt = std.sys.Random.bytes(16) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let nonce_vec = std.sys.Random.bytes(12) catch {
+        e => fail Error { message: "random failed: ${std.text.show(e)}" },
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_vec[i] }
+
+    let pw_b = str_to_bytes(passphrase)
+    let key_vec = neotales.crypto.pbkdf2_hmac_sha256(pw_b.view_of(), salt.view_of(), KDF_ITERS, 32) catch {
+        e => fail Error { message: "vault KDF failed: ${std.text.show(e)}" },
+    }
+    let key = vec_to_arr32(key_vec)?
+    let aad_b = str_to_bytes("vaeljs-vault-v1")
+    let plain_b = str_to_bytes(secrets_json)
+    let ct = std.bytes.Bytes.with_capacity(secrets_json.len() + 16)
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad_b.view_of(), plain_b.view_of(), mut ct) catch {
+        e => fail Error { message: "vault encrypt failed: ${std.text.show(e)}" },
+    }
+    let out = std.bytes.Bytes.with_capacity(128 + ct.len() * 2)
+    out.push_str("{\"version\":1,\"cipher\":\"chacha20-poly1305\",\"kdf\":\"pbkdf2-sha256\",\"iterations\":$KDF_ITERS,\"salt\":")
+    json_push_str(mut out, std.enc.base64_str(salt.view_of(), std.enc.Base64.Standard))
+    out.push_str(",\"nonce\":")
+    json_push_str(mut out, std.enc.base64_str(nonce[0..12], std.enc.Base64.Standard))
+    out.push_str(",\"ciphertext\":")
+    json_push_str(mut out, std.enc.base64_str(ct.view_of(), std.enc.Base64.Standard))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Opens and authenticates a JSON vault envelope produced by [[vault_seal_json]]
+/// using `passphrase`, returning the decrypted secrets JSON.
+pub fn vault_open_json(passphrase: str, vault_json: str) -> str fails { Error } {
+    let env = parse_json_value(vault_json)?
+    let .Some(version) = json_obj_get_u64(env, "version") else {
+        fail Error { message: "vault: missing or invalid version" }
+    }
+    if version != 1 {
+        fail Error { message: "vault: unsupported version $version" }
+    }
+    let cipher = json_obj_req_str(env, "cipher")?
+    if cipher != "chacha20-poly1305" {
+        fail Error { message: "vault: unsupported cipher '$cipher'" }
+    }
+    let kdf = json_obj_req_str(env, "kdf")?
+    if kdf != "pbkdf2-sha256" {
+        fail Error { message: "vault: unsupported KDF '$kdf'" }
+    }
+    let .Some(iters_u64) = json_obj_get_u64(env, "iterations") else {
+        fail Error { message: "vault: missing or invalid KDF iteration count" }
+    }
+    if iters_u64 < 1 || iters_u64 > 1_000_000 {
+        fail Error { message: "vault: invalid KDF iteration count" }
+    }
+    let iters = iters_u64.to_u32()
+    let salt_b64 = json_obj_req_str(env, "salt")?
+    let nonce_b64 = json_obj_req_str(env, "nonce")?
+    let ct_b64 = json_obj_req_str(env, "ciphertext")?
+    let salt = decode_b64_input(salt_b64)?
+    if salt.len() < 16 {
+        fail Error { message: "vault: salt must be at least 16 bytes" }
+    }
+    let nonce_vec = decode_b64_input(nonce_b64)?
+    if nonce_vec.len() != 12 {
+        fail Error { message: "vault: invalid nonce length" }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_vec[i] }
+    let ct = decode_b64_input(ct_b64)?
+
+    let pw_b = str_to_bytes(passphrase)
+    let key_vec = neotales.crypto.pbkdf2_hmac_sha256(pw_b.view_of(), salt.view_of(), iters, 32) catch {
+        e => fail Error { message: "vault KDF failed: ${std.text.show(e)}" },
+    }
+    let key = vec_to_arr32(key_vec)?
+    let aad_b = str_to_bytes("vaeljs-vault-v1")
+    let plain = std.bytes.Bytes.with_capacity(ct.len())
+    std.crypto.chacha20_poly1305_open(key, nonce, aad_b.view_of(), ct.view_of(), mut plain) catch {
+        _ => fail Error { message: "vault: decryption failed (wrong passphrase or tampered data)" },
+    }
+    plain.to_str() catch {
+        _ => fail Error { message: "vault: decrypted payload is not valid UTF-8" },
+    }
+}
