@@ -427,3 +427,389 @@ test "for-of destructuring does not erase ternary colon after array literal" {
     let stripped = strip_typescript("file:///work/for_of.ts", src)?
     assert(stripped == src)
 }
+
+test "strips variable annotations inside callbacks, destructuring, multi-declarators, and post-brace types" {
+    let src = """
+run("suite", () => {
+  const xs: unknown[] = [];
+  let leaked: Foo | null = null;
+  const { a: renamed, b }: { a: number; b: string } = { a: 1, b: "x" };
+  const [first, second]: [number, string] = [1, "y"];
+  let m: number = 1, n: string = "two";
+  let deferred!: string;
+  class Box extends Base({ code: "E1" })<{ readonly detail: string }> {}
+  type Local = Box | null;
+  interface LocalIface<T extends { id: number }> { item: T }
+  return [xs, leaked, renamed, b, first, second, m, n, deferred];
+});
+"""
+    let stripped = strip_typescript("file:///work/vars.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+    assert(!strip_lines[1].contains(": unknown[]"))
+    assert(strip_lines[1].find("= [];")? == orig_lines[1].find("= [];")?)
+    assert(!strip_lines[2].contains(": Foo | null"))
+    assert(strip_lines[3].contains("a: renamed"))
+    assert(!strip_lines[3].contains("{ a: number; b: string }"))
+    assert(!strip_lines[4].contains("[number, string]"))
+    assert(!strip_lines[5].contains(": number"))
+    assert(!strip_lines[5].contains(": string"))
+    assert(!strip_lines[6].contains("!: string"))
+    assert(!strip_lines[7].contains("<{ readonly detail: string }>"))
+    assert(strip_lines[7].contains("Base({ code: \"E1\" })"))
+    assert(strip_lines[8].trim().is_empty())
+    assert(strip_lines[9].trim().is_empty())
+}
+
+test "strips parameter destructuring, defaults, rest, this-param, and catch annotations" {
+    let src = """
+function withThis(this: Ctx, a: number): number { return a; }
+function onlyThis(this: Ctx): void {}
+function complex(
+  { a: renamed, b = 2 }: { a: number; b?: number },
+  [x, y]?: [number, number],
+  d = { k: 1 },
+  t = cond ? 1 : 2,
+  casted = null as unknown,
+  ...rest: string[]
+): number {
+  try {
+    return renamed + b + (x ?? 0) + (y ?? 0) + d.k + t + rest.length;
+  } catch (e: unknown) {
+    return casted ? 1 : 0;
+  }
+}
+"""
+    let stripped = strip_typescript("file:///work/params.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+    assert(!strip_lines[0].contains("this:"))
+    assert(!strip_lines[0].contains("this "))
+    assert(strip_lines[0].contains("a"))
+    assert(!strip_lines[1].contains("this"))
+    assert(strip_lines[3].contains("a: renamed"))
+    assert(!strip_lines[3].contains("{ a: number; b?: number }"))
+    assert(!strip_lines[4].contains("?:"))
+    assert(strip_lines[5].contains("d = { k: 1 }"))
+    assert(strip_lines[6].contains("t = cond ? 1 : 2"))
+    assert(!strip_lines[7].contains("as unknown"))
+    assert(!strip_lines[8].contains(": string[]"))
+    assert(strip_lines[8].contains("...rest"))
+    assert(!strip_lines[12].contains(": unknown"))
+    assert(strip_lines[12].contains("catch (e"))
+}
+
+test "strips async/generic arrows and object literal methods" {
+    let src = """
+const a1 = async (x: number, y?: string): Promise<number> => x;
+const a2 = async <T extends { id: number } = { id: number }>(x: T): Promise<T> => x;
+const a3 = <T>(x: T): T => x;
+const obj = {
+  foo<T>(a: T): T { return a; },
+  async bar(x: number): Promise<number> { return x; },
+  get value(): number { return 1; },
+  set value(v: number) {},
+  *gen(n: number): Generator<number> { yield n; },
+  [Symbol.iterator](): Iterator<number> { return [][Symbol.iterator](); },
+};
+"""
+    let stripped = strip_typescript("file:///work/arrows_obj.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+    assert(!strip_lines[0].contains(": number"))
+    assert(!strip_lines[0].contains("Promise"))
+    assert(strip_lines[0].find("=> x;")? == orig_lines[0].find("=> x;")?)
+    assert(!strip_lines[1].contains("extends"))
+    assert(!strip_lines[1].contains("Promise"))
+    assert(strip_lines[1].find("=> x;")? == orig_lines[1].find("=> x;")?)
+    assert(!strip_lines[2].contains("<T>"))
+    assert(!strip_lines[4].contains("<T>"))
+    assert(!strip_lines[4].contains(": T"))
+    assert(!strip_lines[5].contains("Promise"))
+    assert(!strip_lines[6].contains(": number"))
+    assert(!strip_lines[7].contains(": number"))
+    assert(!strip_lines[8].contains("Generator"))
+    assert(!strip_lines[9].contains("Iterator"))
+}
+
+test "preserves import/export aliasing while stripping inline type specifiers and export interface/declare" {
+    let src = """
+import def, { a as b, type RemoteInfo, type Foo as Bar } from "node:dgram";
+export { a as b, type RemoteInfo } from "node:dgram";
+export interface ExportedIface { x: number }
+export default interface DefaultIface { y: string }
+export declare const AMBIENT: number;
+export type * from "./types.ts";
+export type * as TypesNs from "./types.ts";
+const memberAs = obj.as + obj?.satisfies;
+"""
+    let stripped = strip_typescript("file:///work/imports_exports.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+    assert(strip_lines[0].contains("a as b"))
+    assert(!strip_lines[0].contains("RemoteInfo"))
+    assert(!strip_lines[0].contains("Foo as Bar"))
+    assert(strip_lines[1].contains("a as b"))
+    assert(!strip_lines[1].contains("RemoteInfo"))
+    assert(strip_lines[2].trim().is_empty())
+    assert(strip_lines[3].trim().is_empty())
+    assert(strip_lines[4].trim().is_empty())
+    assert(strip_lines[5].trim().is_empty())
+    assert(strip_lines[6].trim().is_empty())
+    assert(strip_lines[7] == orig_lines[7])
+}
+
+test "strips conditional types, template types, as/satisfies in templates and ternaries, predicates, and class index sigs" {
+    let src = """
+type Cond<T> = T extends string ? T extends "a" ? 1 : 2 : 3;
+type Evt<T extends string> = `on$${T}Changed`;
+type Mapped<T> = { [K in keyof T]?: T[K] };
+const sym: unique symbol = Symbol();
+const imp: import("./m.ts").Foo = val;
+const t1 = `hello $${x as string} and $${y satisfies number}!`;
+const t2 = cond ? a as string : b as number;
+const t3 = a as boolean ? 1 : 2;
+function unionObj(): Foo | { a: number } { return { a: 1 }; }
+function isStr(v: unknown): v is string { return typeof v === "string"; }
+function assertStr(v: unknown): asserts v is string { if (typeof v !== "string") throw new Error(); }
+function assertOk(v: unknown): asserts v { if (!v) throw new Error(); }
+class Dict implements Bar<{ a: number }>, Baz {
+  [key: string]: unknown;
+  #priv: number = 1;
+  static readonly TAG: string = "d";
+  override toString(): string { return String(this.#priv); }
+}
+const optCall = fn?.<string>("ok");
+"""
+    let stripped = strip_typescript("file:///work/complex.ts", src)?
+    let orig_lines = src.lines()
+    let strip_lines = stripped.lines()
+    assert(strip_lines.len() == orig_lines.len())
+    assert(strip_lines[0].trim().is_empty())
+    assert(strip_lines[1].trim().is_empty())
+    assert(strip_lines[2].trim().is_empty())
+    assert(!strip_lines[3].contains("unique symbol"))
+    assert(!strip_lines[4].contains("import("))
+    assert(strip_lines[5].contains("} and $${y"))
+    assert(strip_lines[5].contains("}!`;"))
+    assert(!strip_lines[5].contains("as string"))
+    assert(!strip_lines[5].contains("satisfies number"))
+    assert(strip_lines[6].contains("? a"))
+    assert(strip_lines[6].contains(": b"))
+    assert(!strip_lines[6].contains("as string"))
+    assert(!strip_lines[6].contains("as number"))
+    assert(strip_lines[7].contains("? 1 : 2;"))
+    assert(!strip_lines[7].contains("as boolean"))
+    assert(strip_lines[8].find("{ return { a: 1 }; }")? == orig_lines[8].find("{ return { a: 1 }; }")?)
+    assert(!strip_lines[9].contains("v is string"))
+    assert(!strip_lines[10].contains("asserts v is string"))
+    assert(!strip_lines[11].contains("asserts v"))
+    assert(!strip_lines[12].contains("implements"))
+    assert(strip_lines[13].trim().is_empty())
+    assert(strip_lines[14].contains("#priv"))
+    assert(!strip_lines[14].contains(": number"))
+    assert(strip_lines[15].contains("static"))
+    assert(!strip_lines[15].contains("readonly"))
+    assert(!strip_lines[16].contains("override"))
+    assert(!strip_lines[18].contains("<string>"))
+    assert(strip_lines[18].contains("fn?."))
+}
+
+test "strips all tests/js/shared/*.test.ts files preserving exact line counts" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "tests/js/shared/concurrency.test.ts",
+            "tests/js/shared/darwin_plist.test.ts",
+            "tests/js/shared/dotenv.test.ts",
+            "tests/js/shared/env.test.ts",
+            "tests/js/shared/error.test.ts",
+            "tests/js/shared/html.test.ts",
+            "tests/js/shared/os_proc.test.ts",
+            "tests/js/shared/os_release.test.ts",
+            "tests/js/shared/os_signals.test.ts",
+            "tests/js/shared/os_sysinfo.test.ts",
+            "tests/js/shared/os_user.test.ts",
+            "tests/js/shared/platform_os.test.ts",
+            "tests/js/shared/resilience.test.ts",
+            "tests/js/shared/results.test.ts",
+            "tests/js/shared/typescript.test.ts",
+            "tests/js/shared/win32_pe.test.ts",
+            "tests/js/shared/win32.test.ts",
+            "tests/js/fixtures/node_vm_packages/tailwind.config.ts",
+            "tests/types/node_dgram.ts",
+            "tests/types/node_http2_server.ts",
+        ]
+        for f in files {
+            let src = std.sys.Fs.read_text(f)?
+            let stripped = strip_typescript(f, src)?
+            assert(stripped.lines().len() == src.lines().len())
+            assert(stripped.len() == src.len())
+            for line in stripped.lines() {
+                let t = line.trim()
+                assert(!t.starts_with("import type "))
+                assert(!t.starts_with("export interface "))
+                assert(!t.starts_with("export type "))
+            }
+        }
+    }
+}
+
+test "preserves double negation !!x and prefix ! after bitwise, shift, and exponentiation operators" {
+    let src = """
+const a = !!value;
+const b = !!!flag;
+const c = x & !y;
+const d = x | !y;
+const e = x ^ !y;
+const f = ~!y;
+const g = x ** !y;
+const h = x << !y;
+const j = x >> !y;
+const k = x >>> !y;
+function def(p = !!v, q = a | !b, r = x!) { return [p, q, r]; }
+"""
+    let stripped = strip_typescript("file:///work/bang_ops.ts", src)?
+    let lines = stripped.lines()
+    assert(lines[0] == "const a = !!value;")
+    assert(lines[1] == "const b = !!!flag;")
+    assert(lines[2] == "const c = x & !y;")
+    assert(lines[3] == "const d = x | !y;")
+    assert(lines[4] == "const e = x ^ !y;")
+    assert(lines[5] == "const f = ~!y;")
+    assert(lines[6] == "const g = x ** !y;")
+    assert(lines[7] == "const h = x << !y;")
+    assert(lines[8] == "const j = x >> !y;")
+    assert(lines[9] == "const k = x >>> !y;")
+    assert(lines[10].contains("p = !!v"))
+    assert(lines[10].contains("q = a | !b"))
+    assert(!lines[10].contains("x!"))
+}
+
+test "rejects non-erasable angle-bracket casts with parenthesized expressions <Type>(expr)" {
+    let bad_cases: Vec<str> = [
+        "const x = <number>(expr);\n",
+        "const y = <string>(cond ? a : b);\n",
+    ]
+    for src in bad_cases {
+        let err = try {
+            let _ = strip_typescript("file:///work/cast_paren.ts", src)?
+            ""
+        } catch {
+            StripError { message } => message,
+        }
+        assert(err.contains("Unsupported syntax"))
+        assert(err.contains("file:///work/cast_paren.ts"))
+    }
+    // Generic arrow with `=>` still strips cleanly
+    let ok = strip_typescript("file:///work/gen_arrow.ts", "const id = <T>(x: T): T => x;\nconst aid = async <T>(x: T): Promise<T> => x;\n")?
+    assert(!ok.contains("<T>"))
+    assert(ok.contains("=> x;"))
+}
+
+test "scan_type_expr terminates on <=, >=, **, ^, <<, >>, in, instanceof, comparison <, and ASI newline" {
+    let src = """
+const c1 = (x as number) <= 10;
+const c2 = x as number <= 10;
+const c3 = x as number >= 10;
+const c4 = x as number ** 2;
+const c5 = x as number ^ 1;
+const c6 = x as number << 2;
+const c7 = x as number >> 1;
+const c8 = "k" as string in obj;
+const c9 = err as unknown instanceof Error;
+if (x as number < limit) { run(); }
+const c10 = a as number
+!foo();
+type Mapped<T> = { [K in keyof T]: T[K] };
+"""
+    let stripped = strip_typescript("file:///work/type_ops.ts", src)?
+    let lines = stripped.lines()
+    assert(lines[0].contains("<= 10;"))
+    assert(lines[1].contains("<= 10;"))
+    assert(lines[2].contains(">= 10;"))
+    assert(lines[3].contains("** 2;"))
+    assert(lines[4].contains("^ 1;"))
+    assert(lines[5].contains("<< 2;"))
+    assert(lines[6].contains(">> 1;"))
+    assert(lines[7].contains("in obj;"))
+    assert(lines[8].contains("instanceof Error;"))
+    assert(lines[9].contains("< limit) { run(); }"))
+    assert(lines[11] == "!foo();")
+    assert(lines[12].trim().is_empty())
+}
+
+test "preserves block calls followed by block after ASI and reserved-word object properties" {
+    let src = """
+function f() {
+  init(cond ? 1 : 2)
+  { let x = 3; }
+}
+const schema = { enum: ["a"], const: 1, let: 2, var: 3, class: "btn", namespace: "ns" };
+import type from "./runtime-type.js";
+import type, { x } from "./runtime-type2.js";
+let type = 1;
+type
+foo = 2;
+"""
+    let stripped = strip_typescript("file:///work/reserved_asi.ts", src)?
+    assert(stripped == src)
+}
+
+test "handles nested class expressions in extends, complex declare statements, in-operator in multi-var, and generic defaults" {
+    // Nested class in `extends` must still catch constructor parameter property in outer class
+    let bad = "class A extends (class B {}) { constructor(private x: number) {} }\n"
+    let err = try {
+        let _ = strip_typescript("file:///work/nested_cls.ts", bad)?
+        ""
+    } catch {
+        StripError { message } => message,
+    }
+    assert(err.contains("Unsupported syntax"))
+
+    let src = """
+declare const x: { a: number } | string;
+declare function f(o: { a: number }): { b: string } | void;
+export declare const y: { c: boolean } & { d: number };
+let a = "x" in obj, b: number = 2;
+function withGenDefault(m = new Map<string, number>(), s: string = "hi"): number {
+  return m.size + s.length;
+}
+class C {
+  override
+  foo(): number { return 1; }
+}
+"""
+    let stripped = strip_typescript("file:///work/declare_gen_def.ts", src)?
+    let lines = stripped.lines()
+    assert(lines[0].trim().is_empty())
+    assert(lines[1].trim().is_empty())
+    assert(lines[2].trim().is_empty())
+    assert(lines[3].contains("\"x\" in obj"))
+    assert(!lines[3].contains(": number"))
+    assert(lines[3].contains("= 2;"))
+    assert(!lines[4].contains("<string, number>"))
+    assert(!lines[4].contains(": string"))
+    assert(!lines[4].contains(": number"))
+    assert(lines[4].contains("new Map"))
+    assert(lines[8].contains("override"))
+}
+
+test "keeps brace_is_object_stack balanced across typed object destructuring inside object methods" {
+    let src = """
+const o = {
+  f() { const { a }: { a: number } = obj; return a; },
+  g(x: number): number { return x; },
+};
+"""
+    let stripped = strip_typescript("file:///work/destr_obj_method.ts", src)?
+    let lines = stripped.lines()
+    assert(lines.len() == src.lines().len())
+    assert(!lines[1].contains("{ a: number }"))
+    assert(!lines[2].contains(": number"))
+    assert(lines[2].contains("g(x"))
+    assert(lines[2].contains("{ return x; }"))
+}
