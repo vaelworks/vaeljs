@@ -1,0 +1,63 @@
+/// Unit tests for `vaeljs.playground_wasm` constants, limit clamping, and virtual path resolution.
+namespace vaeljs.playground_wasm
+
+test "default_limits and engine metadata match playground_wasm.c contract" {
+    assert(ENGINE_NAME == "vael-quickjs-wasm")
+    assert(TARGET_TRIPLE == "wasm32-wasi")
+    assert(QUICKJS_VERSION == "0.18.0")
+
+    let lim = default_limits()
+    assert(lim.memory_limit_bytes == 16_777_216)
+    assert(lim.stack_size_bytes == 262_144)
+    assert(lim.interrupt_budget == 5_000)
+    assert(lim.max_files == 128)
+    assert(lim.max_request_bytes == 4_194_304)
+}
+
+test "clamp_memory_limit and clamp_interrupt_budget enforce bounds" {
+    assert(clamp_memory_limit(0) == MIN_MEMORY_LIMIT_BYTES)
+    assert(clamp_memory_limit(8_388_608) == 8_388_608)
+    assert(clamp_memory_limit(100_000_000) == MAX_MEMORY_LIMIT_BYTES)
+
+    assert(clamp_interrupt_budget(1) == MIN_INTERRUPT_BUDGET)
+    assert(clamp_interrupt_budget(2_500) == 2_500)
+    assert(clamp_interrupt_budget(999_999) == MAX_INTERRUPT_BUDGET)
+}
+
+test "parse_mode accepts run, module, and script and rejects unknown values" {
+    let run_ok = match parse_mode("run") {
+        .Some(PlaygroundMode.Run) => true,
+        _ => false,
+    }
+    assert(run_ok)
+
+    let mod_ok = match parse_mode("module") {
+        .Some(PlaygroundMode.Module) => true,
+        _ => false,
+    }
+    assert(mod_ok)
+
+    let script_ok = match parse_mode("script") {
+        .Some(PlaygroundMode.Script) => true,
+        _ => false,
+    }
+    assert(script_ok)
+
+    let bad_ok = match parse_mode("invalid") {
+        .None => true,
+        _ => false,
+    }
+    assert(bad_ok)
+}
+
+test "normalize_virtual_path and resolve_virtual_specifier handle relative and nested paths" {
+    assert(normalize_virtual_path("/main.js") == "/main.js")
+    assert(normalize_virtual_path("main.js") == "/main.js")
+    assert(normalize_virtual_path("/a/b/../c/./d.js") == "/a/c/d.js")
+    assert(normalize_virtual_path("/../../x.js") == "/x.js")
+    assert(normalize_virtual_path("/") == "/")
+
+    assert(resolve_virtual_specifier("/main.js", "./sub/math.js") == "/sub/math.js")
+    assert(resolve_virtual_specifier("/sub/math.js", "../util.js") == "/util.js")
+    assert(resolve_virtual_specifier("/sub/deep/a.js", "/root.js") == "/root.js")
+}

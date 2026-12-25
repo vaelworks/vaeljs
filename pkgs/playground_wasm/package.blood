@@ -1,0 +1,7 @@
+/// `vaeljs.playground_wasm`: Blood metadata, sandbox limits, and virtual path helpers
+/// for the VaelJS QuickJS-NG WASM playground (`vael-quickjs-wasm`).
+Package {
+    name: "vaeljs.playground_wasm"
+    caps: []
+    deps: []
+}

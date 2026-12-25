@@ -1,0 +1,6 @@
+{
+  "name": "@neotales/vaeljs-playground-wasm",
+  "private": true,
+  "type": "module",
+  "exports": "./index.js"
+}

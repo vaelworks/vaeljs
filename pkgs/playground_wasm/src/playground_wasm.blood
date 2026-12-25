@@ -1,0 +1,158 @@
+/// Playground WASM constants, limit clamping, and virtual module path helpers.
+///
+/// Mirrors the sandbox limits enforced by `pkgs/playground_wasm/playground_wasm.c`.
+namespace vaeljs.playground_wasm
+
+/// Engine identifier reported by `playground_info()`.
+pub const ENGINE_NAME: str = "vael-quickjs-wasm"
+
+/// Compilation target reported by `playground_info()`.
+pub const TARGET_TRIPLE: str = "wasm32-wasi"
+
+/// QuickJS-NG version bundled in the playground WASM binary.
+pub const QUICKJS_VERSION: str = "0.18.0"
+
+/// Maximum accepted request payload size in bytes (4 MiB).
+pub const MAX_REQUEST_BYTES: i64 = 4_194_304
+
+/// Maximum number of virtual files per playground request.
+pub const MAX_FILES: i64 = 128
+
+/// Minimum heap memory limit in bytes (1 MiB).
+pub const MIN_MEMORY_LIMIT_BYTES: i64 = 1_048_576
+
+/// Default heap memory limit in bytes (16 MiB).
+pub const DEFAULT_MEMORY_LIMIT_BYTES: i64 = 16_777_216
+
+/// Maximum heap memory limit in bytes (32 MiB).
+pub const MAX_MEMORY_LIMIT_BYTES: i64 = 33_554_432
+
+/// QuickJS VM call stack size in bytes (256 KiB).
+pub const STACK_SIZE_BYTES: i64 = 262_144
+
+/// Minimum interrupt handler poll budget.
+pub const MIN_INTERRUPT_BUDGET: i64 = 10
+
+/// Default interrupt handler poll budget.
+pub const DEFAULT_INTERRUPT_BUDGET: i64 = 5_000
+
+/// Maximum interrupt handler poll budget.
+pub const MAX_INTERRUPT_BUDGET: i64 = 50_000
+
+/// Maximum captured stdout/stderr stream size in bytes (512 KiB).
+pub const MAX_STREAM_BYTES: i64 = 524_288
+
+/// Execution mode for `run_playground`.
+@derive(Copy, Eq, Show)
+pub enum PlaygroundMode {
+    Run,
+    Module,
+    Script,
+}
+
+/// Effective sandbox limits for a single playground run.
+@derive(Copy, Eq, Show)
+pub struct PlaygroundLimits {
+    pub memory_limit_bytes: i64,
+    pub stack_size_bytes: i64,
+    pub interrupt_budget: i64,
+    pub max_files: i64,
+    pub max_request_bytes: i64,
+}
+
+/// Returns the default sandbox limits matching `playground_wasm.c`.
+pub fn default_limits() -> PlaygroundLimits {
+    PlaygroundLimits {
+        memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+        stack_size_bytes: STACK_SIZE_BYTES,
+        interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
+        max_files: MAX_FILES,
+        max_request_bytes: MAX_REQUEST_BYTES,
+    }
+}
+
+/// Clamps a requested heap memory limit into `[MIN_MEMORY_LIMIT_BYTES, MAX_MEMORY_LIMIT_BYTES]`.
+pub fn clamp_memory_limit(requested: i64) -> i64 {
+    if requested < MIN_MEMORY_LIMIT_BYTES {
+        return MIN_MEMORY_LIMIT_BYTES
+    }
+    if requested > MAX_MEMORY_LIMIT_BYTES {
+        return MAX_MEMORY_LIMIT_BYTES
+    }
+    requested
+}
+
+/// Clamps a requested interrupt budget into `[MIN_INTERRUPT_BUDGET, MAX_INTERRUPT_BUDGET]`.
+pub fn clamp_interrupt_budget(requested: i64) -> i64 {
+    if requested < MIN_INTERRUPT_BUDGET {
+        return MIN_INTERRUPT_BUDGET
+    }
+    if requested > MAX_INTERRUPT_BUDGET {
+        return MAX_INTERRUPT_BUDGET
+    }
+    requested
+}
+
+/// Parses a playground execution mode string (`"run"`, `"module"`, or `"script"`).
+pub fn parse_mode(raw: str) -> Option<PlaygroundMode> {
+    if raw == "run" {
+        return .Some(PlaygroundMode.Run)
+    }
+    if raw == "module" {
+        return .Some(PlaygroundMode.Module)
+    }
+    if raw == "script" {
+        return .Some(PlaygroundMode.Script)
+    }
+    .None
+}
+
+/// Normalizes a virtual filesystem path by collapsing `.` and `..` segments
+/// and ensuring a single leading `/`.
+pub fn normalize_virtual_path(raw: str) -> str {
+    let parts = raw.split("/")
+    let stack: Vec<str> = []
+    for seg in parts {
+        if seg.len() == 0 || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 {
+                let _ = stack.pop() ?? ""
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    if stack.len() == 0 {
+        return "/"
+    }
+    let out = ""
+    for seg in stack {
+        out = "${out}/${seg}"
+    }
+    out
+}
+
+/// Resolves a relative or absolute virtual module specifier against `base_path`.
+pub fn resolve_virtual_specifier(base_path: str, specifier: str) -> str {
+    if specifier.starts_with("/") {
+        return normalize_virtual_path(specifier)
+    }
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        let base_norm = normalize_virtual_path(base_path)
+        let parts = base_norm.split("/")
+        let dir = ""
+        let i: u64 = 0
+        let last: u64 = if parts.len() > 0 { parts.len() - 1 } else { 0 }
+        while i < last {
+            let seg = parts[i]
+            if seg.len() > 0 {
+                dir = "${dir}/${seg}"
+            }
+            i = i + 1
+        }
+        return normalize_virtual_path("${dir}/${specifier}")
+    }
+    normalize_virtual_path(specifier)
+}
