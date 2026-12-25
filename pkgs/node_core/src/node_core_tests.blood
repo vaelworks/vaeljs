@@ -34,7 +34,11 @@ test "node_core module inventory and sys->util alias" {
     assert(node_module_source("node:crypto").is_some())
     assert(node_module_source("node:path").is_some())
     assert(node_module_source("node:events").is_some())
-    assert(node_module_source("node:sys") == node_module_source("node:util"))
+    assert(node_module_source("node:sys").is_some())
+    assert(node_module_source("node:sys") != node_module_source("node:util"))
+    let sys_mod = node_module_source("node:sys") ?? ""
+    assert(sys_mod.contains("DEP0025"))
+    assert(sys_mod.contains("node:util"))
     assert(node_module_source("node:nonexistent").is_none())
 }
 

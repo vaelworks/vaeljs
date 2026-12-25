@@ -45,6 +45,8 @@ class Timeout {
     this._refed = true;
     this._pubId = 0;
     this._nativeId = null;
+    this._fired = false;
+    this._counted = true;
     this._arm();
   }
   _arm() {
@@ -60,7 +62,13 @@ class Timeout {
     const cb = this._callback;
     const args = this._args;
     if (!this._repeat) {
-      this._cleanup();
+      this._fired = true;
+      if (this._counted) {
+        this._counted = false;
+        _activeCount = Math.max(0, _activeCount - 1);
+      }
+      if (this._pubId > 0) _coercedIds.delete(this._pubId);
+      this._nativeId = null;
     } else if (typeof _origSetInterval !== "function") {
       this._arm();
     }
@@ -80,7 +88,10 @@ class Timeout {
   _cleanup() {
     if (this._destroyed) return;
     this._destroyed = true;
-    _activeCount = Math.max(0, _activeCount - 1);
+    if (this._counted) {
+      this._counted = false;
+      _activeCount = Math.max(0, _activeCount - 1);
+    }
     if (this._pubId > 0) _coercedIds.delete(this._pubId);
     if (this._nativeId !== null) {
       if (this._repeat && typeof _origClearInterval === "function") _origClearInterval(this._nativeId);
@@ -95,6 +106,14 @@ class Timeout {
   hasRef() { return this._refed; }
   refresh() {
     if (this._destroyed) return this;
+    if (this._fired) {
+      this._fired = false;
+      this._counted = true;
+      _activeCount++;
+      if (this._pubId > 0) _coercedIds.set(this._pubId, this);
+      this._arm();
+      return this;
+    }
     if (this._nativeId !== null) {
       if (this._repeat && typeof _origClearInterval === "function") _origClearInterval(this._nativeId);
       else _origClearTimeout(this._nativeId);
@@ -166,6 +185,11 @@ export function clearInterval(timer) {
 
 export function setImmediate(fn, ...args) {
   if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
+  if (_activeCount >= _MAX_ACTIVE) {
+    const err = new RangeError("Active timer limit exceeded");
+    err.code = "ERR_OUT_OF_RANGE";
+    throw err;
+  }
   _activeCount++;
   return new Timeout(fn, 0, args, false);
 }
@@ -180,7 +204,240 @@ export function clearImmediate(timer) {
   clearTimeout(timer);
 }
 
-export default { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate };
+function _promisesInvalidArgType(name, expected, actual) {
+  const err = new TypeError('The "' + name + '" argument must be ' + expected + ". Received " + typeof actual);
+  err.code = "ERR_INVALID_ARG_TYPE";
+  return err;
+}
+
+function _promisesAbortError(signal) {
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  if (signal && signal.reason !== undefined) err.cause = signal.reason;
+  return err;
+}
+
+export const promises = {
+  setTimeout(delay = 1, value = undefined, options = undefined) {
+    return new Promise((resolve, reject) => {
+      if (typeof delay !== "number") {
+        reject(_promisesInvalidArgType("delay", "of type number", delay));
+        return;
+      }
+      let ref = true;
+      let signal;
+      if (options !== undefined) {
+        if (options === null || typeof options !== "object" || Array.isArray(options)) {
+          reject(_promisesInvalidArgType("options", "an object", options));
+          return;
+        }
+        if (options.ref !== undefined) {
+          if (typeof options.ref !== "boolean") {
+            reject(_promisesInvalidArgType("options.ref", "a boolean", options.ref));
+            return;
+          }
+          ref = options.ref;
+        }
+        signal = options.signal;
+        if (signal !== undefined && (signal === null || typeof signal !== "object")) {
+          reject(_promisesInvalidArgType("options.signal", "an AbortSignal", signal));
+          return;
+        }
+      }
+      if (signal && signal.aborted) {
+        reject(_promisesAbortError(signal));
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+        reject(_promisesAbortError(signal));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      }, delay);
+      if (!ref && typeof timer.unref === "function") timer.unref();
+      if (signal && typeof signal.addEventListener === "function") {
+        try {
+          signal.addEventListener("abort", onAbort, { once: true });
+        } catch (e) {
+          settled = true;
+          clearTimeout(timer);
+          reject(e);
+        }
+      }
+    });
+  },
+  setImmediate(value = undefined, options = undefined) {
+    return new Promise((resolve, reject) => {
+      let ref = true;
+      let signal;
+      if (options !== undefined) {
+        if (options === null || typeof options !== "object" || Array.isArray(options)) {
+          reject(_promisesInvalidArgType("options", "an object", options));
+          return;
+        }
+        if (options.ref !== undefined) {
+          if (typeof options.ref !== "boolean") {
+            reject(_promisesInvalidArgType("options.ref", "a boolean", options.ref));
+            return;
+          }
+          ref = options.ref;
+        }
+        signal = options.signal;
+        if (signal !== undefined && (signal === null || typeof signal !== "object")) {
+          reject(_promisesInvalidArgType("options.signal", "an AbortSignal", signal));
+          return;
+        }
+      }
+      if (signal && signal.aborted) {
+        reject(_promisesAbortError(signal));
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearImmediate(timer);
+        if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+        reject(_promisesAbortError(signal));
+      };
+      const timer = setImmediate(() => {
+        if (settled) return;
+        settled = true;
+        if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      });
+      if (!ref && typeof timer.unref === "function") timer.unref();
+      if (signal && typeof signal.addEventListener === "function") {
+        try {
+          signal.addEventListener("abort", onAbort, { once: true });
+        } catch (e) {
+          settled = true;
+          clearImmediate(timer);
+          reject(e);
+        }
+      }
+    });
+  },
+  setInterval(delay = 1, value = undefined, options = undefined) {
+    let done = false;
+    let started = false;
+    let signal;
+    let ref = true;
+    let currentTimer = null;
+    let pendingResolve = null;
+    let pendingOnAbort = null;
+    const cleanup = (settlePending = true) => {
+      done = true;
+      if (currentTimer !== null) {
+        clearTimeout(currentTimer);
+        currentTimer = null;
+      }
+      if (pendingOnAbort !== null) {
+        if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", pendingOnAbort);
+        pendingOnAbort = null;
+      }
+      if (pendingResolve !== null) {
+        const resolvePending = pendingResolve;
+        pendingResolve = null;
+        if (settlePending) resolvePending({ value: undefined, done: true });
+      }
+    };
+    return {
+      next() {
+        if (done) return Promise.resolve({ value: undefined, done: true });
+        if (!started) {
+          started = true;
+          if (typeof delay !== "number") {
+            done = true;
+            return Promise.reject(_promisesInvalidArgType("delay", "of type number", delay));
+          }
+          if (options !== undefined) {
+            if (options === null || typeof options !== "object" || Array.isArray(options)) {
+              done = true;
+              return Promise.reject(_promisesInvalidArgType("options", "an object", options));
+            }
+            if (options.ref !== undefined) {
+              if (typeof options.ref !== "boolean") {
+                done = true;
+                return Promise.reject(_promisesInvalidArgType("options.ref", "a boolean", options.ref));
+              }
+              ref = options.ref;
+            }
+            signal = options.signal;
+            if (signal !== undefined && (signal === null || typeof signal !== "object")) {
+              done = true;
+              return Promise.reject(_promisesInvalidArgType("options.signal", "an AbortSignal", signal));
+            }
+          }
+          if (signal && signal.aborted) {
+            done = true;
+            return Promise.reject(_promisesAbortError(signal));
+          }
+        }
+        if (signal && signal.aborted) {
+          cleanup();
+          return Promise.reject(_promisesAbortError(signal));
+        }
+        return new Promise((resolve, reject) => {
+          pendingResolve = resolve;
+          const onAbort = () => {
+            cleanup(false);
+            reject(_promisesAbortError(signal));
+          };
+          pendingOnAbort = onAbort;
+          if (signal && typeof signal.addEventListener === "function") {
+            try {
+              signal.addEventListener("abort", onAbort, { once: true });
+            } catch (e) {
+              cleanup(false);
+              reject(e);
+              return;
+            }
+          }
+          currentTimer = setTimeout(() => {
+            currentTimer = null;
+            pendingResolve = null;
+            pendingOnAbort = null;
+            if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort);
+            if (done) resolve({ value: undefined, done: true });
+            else resolve({ value, done: false });
+          }, delay);
+          if (!ref && typeof currentTimer.unref === "function") currentTimer.unref();
+        });
+      },
+      return() {
+        cleanup();
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      throw(err) {
+        cleanup();
+        return Promise.reject(err);
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+  },
+  scheduler: {
+    wait(delay = 0, options = undefined) {
+      return promises.setTimeout(delay, undefined, options);
+    },
+    yield() {
+      return promises.setImmediate(undefined);
+    },
+  },
+};
+
+export default { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate, promises };
 """
 
 pub const MOD_NODE_TIMERS_PROMISES_JS: str = """
@@ -257,7 +514,13 @@ export function setTimeout(delay = 1, value = undefined, options = undefined) {
     }, delay);
     if (!ref && typeof timer.unref === "function") timer.unref();
     if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        signal.addEventListener("abort", onAbort, { once: true });
+      } catch (e) {
+        settled = true;
+        _cbClearTimeout(timer);
+        reject(e);
+      }
     }
   });
 }
@@ -296,7 +559,13 @@ export function setImmediate(value = undefined, options = undefined) {
     });
     if (!ref && typeof timer.unref === "function") timer.unref();
     if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        signal.addEventListener("abort", onAbort, { once: true });
+      } catch (e) {
+        settled = true;
+        _cbClearImmediate(timer);
+        reject(e);
+      }
     }
   });
 }
@@ -308,9 +577,10 @@ export function setInterval(delay = 1, value = undefined, options = undefined) {
   let ref = true;
   let currentTimer = null;
   let pendingReject = null;
+  let pendingResolve = null;
   let onAbort = null;
 
-  const cleanup = () => {
+  const cleanup = (settlePending = true) => {
     done = true;
     if (currentTimer !== null) {
       _cbClearTimeout(currentTimer);
@@ -319,6 +589,12 @@ export function setInterval(delay = 1, value = undefined, options = undefined) {
     if (signal && onAbort && typeof signal.removeEventListener === "function") {
       signal.removeEventListener("abort", onAbort);
       onAbort = null;
+    }
+    if (pendingResolve !== null) {
+      const resolvePending = pendingResolve;
+      pendingResolve = null;
+      pendingReject = null;
+      if (settlePending) resolvePending({ value: undefined, done: true });
     }
   };
 
@@ -350,16 +626,24 @@ export function setInterval(delay = 1, value = undefined, options = undefined) {
       }
       return new _Promise((resolve, reject) => {
         pendingReject = reject;
+        pendingResolve = resolve;
         onAbort = () => {
-          cleanup();
+          cleanup(false);
           reject(_makeAbortError(signal));
         };
         if (signal && typeof signal.addEventListener === "function") {
-          signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            signal.addEventListener("abort", onAbort, { once: true });
+          } catch (e) {
+            cleanup(false);
+            reject(e);
+            return;
+          }
         }
         currentTimer = _cbSetTimeout(() => {
           currentTimer = null;
           pendingReject = null;
+          pendingResolve = null;
           if (signal && onAbort && typeof signal.removeEventListener === "function") {
             signal.removeEventListener("abort", onAbort);
             onAbort = null;
@@ -406,6 +690,7 @@ const _observers = [];
 export const constants = Object.freeze({
   NODE_PERFORMANCE_GC_MAJOR: 4,
   NODE_PERFORMANCE_GC_MINOR: 1,
+  NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP: 2,
   NODE_PERFORMANCE_GC_INCREMENTAL: 8,
   NODE_PERFORMANCE_GC_WEAKCB: 16,
   NODE_PERFORMANCE_GC_FLAGS_NO: 0,
@@ -417,63 +702,112 @@ export const constants = Object.freeze({
   NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64,
 });
 
-export class PerformanceEntry {
-  constructor(name, entryType, startTime, duration = 0) {
-    this.name = String(name);
-    this.entryType = String(entryType);
-    this.startTime = Number(startTime);
-    this.duration = Number(duration);
+const _entryState = new WeakMap();
+const _entryToken = Symbol("vael-perf-internal");
+
+function _illegalCtor(name) {
+  const err = new _TypeError(name + " cannot be constructed directly");
+  err.code = "ERR_ILLEGAL_CONSTRUCTOR";
+  return err;
+}
+
+function _entryInit(obj, name, entryType, startTime, duration) {
+  _entryState.set(obj, {
+    name: String(name),
+    entryType: String(entryType),
+    startTime: Number(startTime),
+    duration: Number(duration),
+    detail: null,
+    initiatorType: "",
+    nextHopProtocol: "",
+    transferSize: 0,
+    encodedBodySize: 0,
+    decodedBodySize: 0,
+    entries: null,
+  });
+}
+
+function _cloneDetail(detail) {
+  if (detail === undefined) return null;
+  if (typeof globalThis.structuredClone === "function") {
+    return globalThis.structuredClone(detail);
   }
+  return detail;
+}
+
+export class PerformanceEntry {
+  constructor(name, entryType, startTime, duration = 0, token) {
+    if (token !== _entryToken) throw _illegalCtor("PerformanceEntry");
+    _entryInit(this, name, entryType, startTime, duration);
+  }
+  get name() { return _entryState.get(this).name; }
+  get entryType() { return _entryState.get(this).entryType; }
+  get startTime() { return _entryState.get(this).startTime; }
+  get duration() { return _entryState.get(this).duration; }
   toJSON() {
+    const st = _entryState.get(this);
     return {
-      name: this.name,
-      entryType: this.entryType,
-      startTime: this.startTime,
-      duration: this.duration,
+      name: st.name,
+      entryType: st.entryType,
+      startTime: st.startTime,
+      duration: st.duration,
     };
   }
 }
 
 export class PerformanceMark extends PerformanceEntry {
-  constructor(name, opts = {}) {
+  constructor(name, opts = {}, token) {
+    if (token !== _entryToken) throw _illegalCtor("PerformanceMark");
     const startTime = opts && opts.startTime !== undefined ? Number(opts.startTime) : _now();
-    super(name, "mark", startTime, 0);
-    this.detail = opts && opts.detail !== undefined ? opts.detail : null;
+    super(name, "mark", startTime, 0, _entryToken);
+    _entryState.get(this).detail = opts && opts.detail !== undefined ? opts.detail : null;
   }
+  get detail() { return _entryState.get(this).detail; }
 }
 
 export class PerformanceMeasure extends PerformanceEntry {
-  constructor(name, startTime, duration, detail = null) {
-    super(name, "measure", startTime, duration);
-    this.detail = detail;
+  constructor(name, startTime, duration, detail = null, token) {
+    if (token !== _entryToken) throw _illegalCtor("PerformanceMeasure");
+    super(name, "measure", startTime, duration, _entryToken);
+    _entryState.get(this).detail = detail;
   }
+  get detail() { return _entryState.get(this).detail; }
 }
 
 export class PerformanceResourceTiming extends PerformanceEntry {
-  constructor(name, startTime = 0, duration = 0) {
-    super(name, "resource", startTime, duration);
-    this.initiatorType = "";
-    this.nextHopProtocol = "";
-    this.transferSize = 0;
-    this.encodedBodySize = 0;
-    this.decodedBodySize = 0;
+  constructor(opts = {}, token) {
+    if (token !== _entryToken) throw _illegalCtor("PerformanceResourceTiming");
+    const o = opts && typeof opts === "object" ? opts : {};
+    super(o.name !== undefined ? o.name : "", "resource", o.startTime !== undefined ? Number(o.startTime) : 0, o.duration !== undefined ? Number(o.duration) : 0, _entryToken);
+    const st = _entryState.get(this);
+    if (o.initiatorType !== undefined) st.initiatorType = String(o.initiatorType);
+    if (o.nextHopProtocol !== undefined) st.nextHopProtocol = String(o.nextHopProtocol);
+    if (o.transferSize !== undefined) st.transferSize = Number(o.transferSize);
+    if (o.encodedBodySize !== undefined) st.encodedBodySize = Number(o.encodedBodySize);
+    if (o.decodedBodySize !== undefined) st.decodedBodySize = Number(o.decodedBodySize);
   }
+  get initiatorType() { return _entryState.get(this).initiatorType; }
+  get nextHopProtocol() { return _entryState.get(this).nextHopProtocol; }
+  get transferSize() { return _entryState.get(this).transferSize; }
+  get encodedBodySize() { return _entryState.get(this).encodedBodySize; }
+  get decodedBodySize() { return _entryState.get(this).decodedBodySize; }
 }
 
 export class PerformanceObserverEntryList {
-  constructor(entries) {
-    this._entries = _ArraySlice.call(entries);
+  constructor(entries, token) {
+    if (token !== _entryToken) throw _illegalCtor("PerformanceObserverEntryList");
+    _entryState.set(this, { entries: _ArraySlice.call(entries) });
   }
   getEntries() {
-    return _ArraySlice.call(this._entries);
+    return _ArraySlice.call(_entryState.get(this).entries);
   }
   getEntriesByName(name, type) {
     const n = String(name);
-    return this._entries.filter((e) => e.name === n && (type === undefined || e.entryType === type));
+    return _entryState.get(this).entries.filter((e) => e.name === n && (type === undefined || e.entryType === type));
   }
   getEntriesByType(type) {
     const t = String(type);
-    return this._entries.filter((e) => e.entryType === t);
+    return _entryState.get(this).entries.filter((e) => e.entryType === t);
   }
 }
 
@@ -498,43 +832,110 @@ function _hasObserverFor(entryType) {
   return false;
 }
 
-export class Performance {
-  constructor() {
-    this.timeOrigin = (globalThis.performance && typeof globalThis.performance.timeOrigin === "number")
-      ? globalThis.performance.timeOrigin
-      : _bootWall;
-    this._entries = [];
+const _perfState = new WeakMap();
+const _perfOrigSetTimeout = globalThis.setTimeout;
+
+function _perfTimestampErr() {
+  const err = new _RangeError("Invalid timestamp");
+  err.code = "ERR_PERFORMANCE_INVALID_TIMESTAMP";
+  return err;
+}
+
+function _missingMarkErr(markName) {
+  const msg = "The '" + markName + "' mark does not exist";
+  let err = null;
+  const DE = globalThis.DOMException;
+  if (typeof DE === "function") {
+    try { err = new DE(msg, "SyntaxError"); } catch { err = null; }
   }
+  if (!err) {
+    err = new Error(msg);
+    err.name = "SyntaxError";
+  }
+  try { err.code = 12; } catch {}
+  return err;
+}
+
+function _sortedEntries(entries) {
+  return _ArraySlice.call(entries).sort((a, b) => {
+    const da = a.startTime || 0;
+    const db = b.startTime || 0;
+    return da - db;
+  });
+}
+
+function _trimResourceEntries(st) {
+  let count = 0;
+  for (let i = 0; i < st.entries.length; i++) {
+    if (st.entries[i].entryType === "resource") count++;
+  }
+  let excess = count - st.resourceBufferSize;
+  if (excess <= 0) return;
+  for (let i = 0; i < st.entries.length && excess > 0; i++) {
+    if (st.entries[i].entryType === "resource") {
+      st.entries.splice(i, 1);
+      i--;
+      excess--;
+    }
+  }
+}
+
+export class Performance {
+  constructor(token) {
+    if (token !== _entryToken) throw _illegalCtor("Performance");
+    _perfState.set(this, {
+      entries: [],
+      timeOrigin: (globalThis.performance && typeof globalThis.performance.timeOrigin === "number")
+        ? globalThis.performance.timeOrigin
+        : _bootWall,
+      resourceBufferSize: 250,
+      resourceFullCb: null,
+    });
+  }
+
+  get timeOrigin() { return _perfState.get(this).timeOrigin; }
+  get onresourcetimingbufferfull() { return _perfState.get(this).resourceFullCb; }
+  set onresourcetimingbufferfull(v) { _perfState.get(this).resourceFullCb = v; }
 
   now() {
     return _now();
   }
 
   mark(name, opts = {}) {
-    const entry = new PerformanceMark(name, opts);
-    _ArrayPush.call(this._entries, entry);
+    const o = opts && typeof opts === "object" ? opts : {};
+    let startTime;
+    if (o.startTime !== undefined) {
+      startTime = Number(o.startTime);
+      if (startTime < 0) throw _perfTimestampErr();
+    } else {
+      startTime = this.now();
+    }
+    const detail = _cloneDetail(o.detail);
+    const entry = new PerformanceMark(name, { startTime, detail }, _entryToken);
+    _ArrayPush.call(_perfState.get(this).entries, entry);
     _notifyObservers(entry);
     return entry;
   }
 
   measure(name, startOrOpts, endMark) {
+    const st = _perfState.get(this);
     let startTime = 0;
     let endTime = this.now();
     let detail = null;
 
     const findMarkTime = (markName) => {
-      for (let i = this._entries.length - 1; i >= 0; i--) {
-        const e = this._entries[i];
+      for (let i = st.entries.length - 1; i >= 0; i--) {
+        const e = st.entries[i];
         if (e.entryType === "mark" && e.name === markName) return e.startTime;
       }
-      throw new Error("The mark '" + markName + "' does not exist");
+      throw _missingMarkErr(markName);
     };
 
     if (typeof startOrOpts === "string") {
       startTime = findMarkTime(startOrOpts);
       if (typeof endMark === "string") endTime = findMarkTime(endMark);
     } else if (startOrOpts && typeof startOrOpts === "object") {
-      detail = startOrOpts.detail !== undefined ? startOrOpts.detail : null;
+      detail = _cloneDetail(startOrOpts.detail);
       if (typeof startOrOpts.start === "number") startTime = startOrOpts.start;
       else if (typeof startOrOpts.start === "string") startTime = findMarkTime(startOrOpts.start);
       if (typeof startOrOpts.end === "number") endTime = startOrOpts.end;
@@ -542,46 +943,86 @@ export class Performance {
       else if (typeof startOrOpts.duration === "number") endTime = startTime + startOrOpts.duration;
     }
 
-    const entry = new PerformanceMeasure(name, startTime, Math.max(0, endTime - startTime), detail);
-    _ArrayPush.call(this._entries, entry);
+    const duration = endTime - startTime;
+    if (startTime < 0 || endTime < 0 || duration < 0) throw _perfTimestampErr();
+    const entry = new PerformanceMeasure(name, startTime, duration, detail, _entryToken);
+    _ArrayPush.call(st.entries, entry);
     _notifyObservers(entry);
     return entry;
   }
 
+  markResourceTiming(opts = {}) {
+    const st = _perfState.get(this);
+    const entry = new PerformanceResourceTiming(opts && typeof opts === "object" ? opts : {}, _entryToken);
+    _ArrayPush.call(st.entries, entry);
+    _trimResourceEntries(st);
+    _notifyObservers(entry);
+    return entry;
+  }
+
+  setResourceTimingBufferSize(size) {
+    const st = _perfState.get(this);
+    const n = Number(size);
+    st.resourceBufferSize = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    _trimResourceEntries(st);
+  }
+
   getEntries() {
-    return _ArraySlice.call(this._entries);
+    return _sortedEntries(_perfState.get(this).entries);
   }
 
   getEntriesByName(name, type) {
     const n = String(name);
-    return this._entries.filter((e) => e.name === n && (type === undefined || e.entryType === type));
+    return _sortedEntries(_perfState.get(this).entries).filter((e) => e.name === n && (type === undefined || e.entryType === type));
   }
 
   getEntriesByType(type) {
     const t = String(type);
-    return this._entries.filter((e) => e.entryType === t);
+    return _sortedEntries(_perfState.get(this).entries).filter((e) => e.entryType === t);
   }
 
   clearMarks(name) {
+    const st = _perfState.get(this);
     if (name === undefined) {
-      this._entries = this._entries.filter((e) => e.entryType !== "mark");
+      st.entries = st.entries.filter((e) => e.entryType !== "mark");
     } else {
       const n = String(name);
-      this._entries = this._entries.filter((e) => !(e.entryType === "mark" && e.name === n));
+      st.entries = st.entries.filter((e) => !(e.entryType === "mark" && e.name === n));
     }
   }
 
   clearMeasures(name) {
+    const st = _perfState.get(this);
     if (name === undefined) {
-      this._entries = this._entries.filter((e) => e.entryType !== "measure");
+      st.entries = st.entries.filter((e) => e.entryType !== "measure");
     } else {
       const n = String(name);
-      this._entries = this._entries.filter((e) => !(e.entryType === "measure" && e.name === n));
+      st.entries = st.entries.filter((e) => !(e.entryType === "measure" && e.name === n));
     }
   }
 
-  timerify(fn) {
-    return timerify(fn);
+  toJSON() {
+    const st = _perfState.get(this);
+    return {
+      timeOrigin: st.timeOrigin,
+      eventLoopUtilization: eventLoopUtilization(),
+      nodeTiming: {
+        name: "node",
+        entryType: "node",
+        startTime: 0,
+        duration: 0,
+        nodeStart: 0,
+        v8Start: 0,
+        bootstrapComplete: 0,
+        environment: 0,
+        loops: 0,
+        idleTime: 0,
+      },
+    };
+  }
+
+  timerify(fn, options) {
+    return timerify(fn, options);
   }
 
   eventLoopUtilization(u1, u2) {
@@ -589,26 +1030,91 @@ export class Performance {
   }
 }
 
-export const performance = new Performance();
+export const performance = new Performance(_entryToken);
 
-export function timerify(fn) {
-  if (typeof fn !== "function") throw new _TypeError("The fn argument must be a function");
+function _nowNs() {
+  return Math.round(_now() * 1e6);
+}
+
+const _PromiseCtor = Promise;
+
+export function timerify(fn, options = {}) {
+  if (typeof fn !== "function") {
+    const err = new _TypeError("The fn argument must be a function");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  let hist = null;
+  if (options && typeof options === "object" && options.histogram !== undefined) {
+    hist = options.histogram;
+    if (!_histState.has(hist) || _histSnapshots.has(hist)) {
+      const err = new _TypeError("The histogram option must be a histogram");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+  }
   return function(...args) {
-    if (!_hasObserverFor("function")) {
-      return fn.apply(this, args);
-    }
-    const start = _now();
+    const self = this;
+    const record = (startNs) => {
+      const durNs = Math.max(0, _nowNs() - startNs);
+      if (hist) {
+        _histRecordDirect(hist, durNs);
+      } else if (_hasObserverFor("function")) {
+        const entry = new PerformanceEntry(fn.name || "anonymous", "function", startNs / 1e6, durNs / 1e6, _entryToken);
+        _notifyObservers(entry);
+      }
+    };
+    const startNs = _nowNs();
+    let result;
     try {
-      return fn.apply(this, args);
-    } finally {
-      const dur = _now() - start;
-      const entry = new PerformanceEntry(fn.name || "anonymous", "function", start, dur);
-      _notifyObservers(entry);
+      result = fn.apply(self, args);
+    } catch (err) {
+      if (!hist) record(startNs);
+      throw err;
     }
+    if (result instanceof _PromiseCtor) {
+      return (async () => {
+        try {
+          const v = await result;
+          record(startNs);
+          return v;
+        } catch (e) {
+          record(startNs);
+          throw e;
+        }
+      })();
+    }
+    record(startNs);
+    return result;
   };
 }
 
+function _validateELUArg(x) {
+  if (x === undefined || x === null) return;
+  if (typeof x !== "object") {
+    const err = new _TypeError("The utilization argument must be an object");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  const keys = ["idle", "active"];
+  for (let i = 0; i < keys.length; i++) {
+    const v = x[keys[i]];
+    if (typeof v !== "number") {
+      const err = new _TypeError("The " + keys[i] + " property must be a number");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (!Number.isFinite(v) || v < 0) {
+      const err = new _RangeError("The " + keys[i] + " property is out of range");
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+  }
+}
+
 export function eventLoopUtilization(u1, u2) {
+  _validateELUArg(u1);
+  _validateELUArg(u2);
   const now = Math.max(0.001, _now());
   const cur = { idle: now * 0.5, active: now * 0.5, utilization: 0.5 };
   if (!u1) return cur;
@@ -620,7 +1126,7 @@ export function eventLoopUtilization(u1, u2) {
 }
 
 export class PerformanceObserver {
-  static supportedEntryTypes = ["mark", "measure", "function", "resource"];
+  static supportedEntryTypes = ["mark", "measure", "function", "resource", "quic", "node", "event"];
 
   constructor(cb) {
     if (typeof cb !== "function") throw new _TypeError("PerformanceObserver callback must be a function");
@@ -650,19 +1156,19 @@ export class PerformanceObserver {
 
   _receive(entry) {
     if (!this._active || !this._types.has(entry.entryType)) return;
-    _ArrayPush.call(this._records, entry);
+    if (this._records.length < 10000) _ArrayPush.call(this._records, entry);
     this._scheduleDelivery();
   }
 
   _scheduleDelivery() {
     if (this._scheduled) return;
     this._scheduled = true;
-    globalThis.setTimeout(() => {
+    _perfOrigSetTimeout(() => {
       this._scheduled = false;
       if (!this._active || this._records.length === 0) return;
       const batch = _ArraySlice.call(this._records);
       this._records.length = 0;
-      this._cb(new PerformanceObserverEntryList(batch), this);
+      this._cb(new PerformanceObserverEntryList(batch, _entryToken), this);
     }, 0);
   }
 
@@ -681,9 +1187,73 @@ export class PerformanceObserver {
 }
 
 const _histState = new WeakMap();
+const _histSnapshots = new WeakSet();
+
+function _histTypeErr(msg) {
+  const err = new _TypeError(msg);
+  err.code = "ERR_INVALID_ARG_TYPE";
+  return err;
+}
+
+function _histRangeErr(msg) {
+  const err = new _RangeError(msg);
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+function _validateHistValue(val) {
+  if (typeof val === "bigint") {
+    if (val < 0n || val > 9007199254740991n) throw _histRangeErr("The value of val is out of range");
+    return Number(val);
+  }
+  if (typeof val !== "number") {
+    throw _histTypeErr('The "val" argument must be of type number or bigint');
+  }
+  if (!Number.isInteger(val) || val < 0 || val > 9007199254740991) {
+    throw _histRangeErr("The value of val is out of range");
+  }
+  return val;
+}
+
+function _histRecordDirect(hist, n) {
+  const st = _histState.get(hist);
+  if (!st) throw _histTypeErr("Invalid histogram");
+  _ArrayPush.call(st.samples, n);
+  st.sum += n;
+  st.sumSq += n * n;
+  if (n < st.min) st.min = n;
+  if (n > st.max) st.max = n;
+}
+
+function _validateHistOpts(opts) {
+  const o = opts && typeof opts === "object" ? opts : {};
+  let minV = 1;
+  let maxV = 9007199254740991;
+  let figures = 4;
+  const minRaw = o.min !== undefined ? o.min : o.lowest;
+  if (minRaw !== undefined) {
+    if (typeof minRaw !== "number") throw _histTypeErr('The "min" argument must be of type number');
+    if (!Number.isInteger(minRaw) || minRaw < 0 || minRaw > 9007199254740991) throw _histRangeErr("The min option is out of range");
+    minV = minRaw;
+  }
+  const maxRaw = o.max !== undefined ? o.max : o.highest;
+  if (maxRaw !== undefined) {
+    if (typeof maxRaw !== "number") throw _histTypeErr('The "max" argument must be of type number');
+    if (!Number.isInteger(maxRaw) || maxRaw < 0 || maxRaw > 9007199254740991) throw _histRangeErr("The max option is out of range");
+    maxV = maxRaw;
+  }
+  if (maxV < minV) throw _histRangeErr("The max option must not be less than min");
+  if (o.figures !== undefined) {
+    if (typeof o.figures !== "number") throw _histTypeErr('The "figures" argument must be of type number');
+    if (!Number.isInteger(o.figures) || o.figures < 1 || o.figures > 5) throw _histRangeErr("The figures option is out of range");
+    figures = o.figures;
+  }
+  return { min: minV, max: maxV, figures };
+}
 
 class RecordableHistogram {
   constructor(opts = {}) {
+    const bounds = _validateHistOpts(opts);
     _histState.set(this, {
       samples: [],
       sum: 0,
@@ -691,29 +1261,14 @@ class RecordableHistogram {
       min: Infinity,
       max: 0,
       exceeds: 0,
-      lowest: opts.lowest || 1,
-      highest: opts.highest || Number.MAX_SAFE_INTEGER,
+      lowest: bounds.min,
+      highest: bounds.max,
+      figures: bounds.figures,
       lastDelta: null,
     });
   }
   record(val) {
-    if (typeof val !== "number" && typeof val !== "bigint") {
-      const err = new _TypeError('The "val" argument must be of type number or bigint');
-      err.code = "ERR_INVALID_ARG_TYPE";
-      throw err;
-    }
-    const n = Number(val);
-    if (!Number.isInteger(n) || n < 0) {
-      const err = new _RangeError("The value of val is out of range");
-      err.code = "ERR_OUT_OF_RANGE";
-      throw err;
-    }
-    const st = _histState.get(this);
-    _ArrayPush.call(st.samples, n);
-    st.sum += n;
-    st.sumSq += n * n;
-    if (n < st.min) st.min = n;
-    if (n > st.max) st.max = n;
+    _histRecordDirect(this, _validateHistValue(val));
   }
   recordDelta() {
     const st = _histState.get(this);
@@ -737,7 +1292,16 @@ class RecordableHistogram {
   }
   get count() { return _histState.get(this).samples.length; }
   get min() { const st = _histState.get(this); return st.samples.length ? st.min : 0; }
+  get minBigInt() { return BigInt(this.min); }
   get max() { const st = _histState.get(this); return st.samples.length ? st.max : 0; }
+  get maxBigInt() { return BigInt(this.max); }
+  snapshot() {
+    const st = _histState.get(this);
+    const copy = new RecordableHistogram({ min: st.lowest, max: st.highest, figures: st.figures });
+    for (let i = 0; i < st.samples.length; i++) _histRecordDirect(copy, st.samples[i]);
+    _histSnapshots.add(copy);
+    return copy;
+  }
   get mean() { const st = _histState.get(this); return st.samples.length ? st.sum / st.samples.length : NaN; }
   get stddev() {
     const st = _histState.get(this);
@@ -772,9 +1336,17 @@ class RecordableHistogram {
     }
     return m;
   }
+  percentileBigInt(p) {
+    return BigInt(this.percentile(p));
+  }
   export() {
     const st = _histState.get(this);
-    return new Uint8Array(new globalThis.TextEncoder().encode(JSON.stringify({ samples: st.samples })));
+    const payload = {
+      samples: st.samples,
+      count: st.samples.length,
+      min: st.samples.length ? st.min : null,
+    };
+    return new Uint8Array(new globalThis.TextEncoder().encode(JSON.stringify(payload)));
   }
 }
 
@@ -783,21 +1355,87 @@ export function createHistogram(opts = {}) {
 }
 
 export function importHistogram(data) {
-  const h = new RecordableHistogram();
-  const text = new globalThis.TextDecoder().decode(data);
-  const parsed = JSON.parse(text);
-  if (parsed && Array.isArray(parsed.samples)) {
-    for (let i = 0; i < parsed.samples.length; i++) h.record(parsed.samples[i]);
+  const bad = () => {
+    const err = new Error("Invalid histogram data");
+    err.code = "ERR_INVALID_ARG_VALUE";
+    return err;
+  };
+  let bytes = null;
+  if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+  else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  else throw _histTypeErr('The "data" argument must be a Uint8Array');
+  if (bytes.byteLength > 1024 * 1024) throw bad();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(new globalThis.TextDecoder().decode(bytes));
+  } catch {
+    throw bad();
   }
-  return h;
+  if (!parsed || typeof parsed !== "object") throw bad();
+  const h = new RecordableHistogram();
+  if (Array.isArray(parsed.samples)) {
+    for (let i = 0; i < parsed.samples.length; i++) {
+      const s = parsed.samples[i];
+      if (typeof s !== "number" || !Number.isInteger(s) || s < 0 || s > 9007199254740991) throw bad();
+      _histRecordDirect(h, s);
+    }
+    return h;
+  }
+  if (Array.isArray(parsed.buckets)) {
+    let total = 0;
+    for (let i = 0; i < parsed.buckets.length; i++) {
+      const b = parsed.buckets[i];
+      if (!Array.isArray(b) || b.length !== 2) throw bad();
+      const key = b[0];
+      const cnt = b[1];
+      if (typeof key !== "number" || !Number.isInteger(key) || key < 0 || key > 431) throw bad();
+      if (typeof cnt !== "number" || !Number.isInteger(cnt) || cnt < 0) throw bad();
+      total += cnt;
+      if (total > 4000000) throw bad();
+      for (let j = 0; j < cnt; j++) _histRecordDirect(h, key);
+    }
+    if (parsed.count !== undefined) {
+      if (typeof parsed.count !== "number" || !Number.isInteger(parsed.count) || parsed.count < 0) throw bad();
+      if (parsed.count !== total) throw bad();
+    }
+    return h;
+  }
+  throw bad();
 }
 
 export function createSlidingWindowHistogram(opts = {}) {
-  const h = new RecordableHistogram(opts);
+  const o = opts && typeof opts === "object" ? opts : {};
+  const chunks = o.chunks !== undefined ? o.chunks : 10;
+  const recordsPerChunk = o.recordsPerChunk !== undefined ? o.recordsPerChunk : 1024;
+  if (typeof chunks !== "number") throw _histTypeErr('The "chunks" argument must be of type number');
+  if (!Number.isInteger(chunks) || chunks < 1 || chunks > 4096) throw _histRangeErr("The chunks option is out of range");
+  if (typeof recordsPerChunk !== "number") throw _histTypeErr('The "recordsPerChunk" argument must be of type number');
+  if (!Number.isInteger(recordsPerChunk) || recordsPerChunk < 1) throw _histRangeErr("The recordsPerChunk option is out of range");
+  const retained = [];
+  let current = [];
   return {
-    record(v) { h.record(v); },
-    reset() { h.reset(); },
-    snapshot() { return h; },
+    record(v) {
+      const n = _validateHistValue(v);
+      _ArrayPush.call(current, n);
+      if (current.length >= recordsPerChunk) {
+        _ArrayPush.call(retained, current);
+        while (retained.length > chunks) retained.shift();
+        current = [];
+      }
+    },
+    reset() {
+      retained.length = 0;
+      current = [];
+    },
+    snapshot() {
+      const copy = new RecordableHistogram();
+      for (let i = 0; i < retained.length; i++) {
+        for (let j = 0; j < retained[i].length; j++) _histRecordDirect(copy, retained[i][j]);
+      }
+      for (let j = 0; j < current.length; j++) _histRecordDirect(copy, current[j]);
+      _histSnapshots.add(copy);
+      return copy;
+    },
   };
 }
 
@@ -858,7 +1496,9 @@ class IntervalHistogram {
   }
   get count() { return _histState.get(this).samples.length; }
   get min() { const st = _histState.get(this); return st.samples.length ? st.min : 0; }
+  get minBigInt() { return BigInt(this.min); }
   get max() { const st = _histState.get(this); return st.samples.length ? st.max : 0; }
+  get maxBigInt() { return BigInt(this.max); }
   get mean() { const st = _histState.get(this); return st.samples.length ? st.sum / st.samples.length : NaN; }
   get stddev() {
     const st = _histState.get(this);
@@ -879,6 +1519,9 @@ class IntervalHistogram {
     const sorted = _ArraySlice.call(st.samples).sort((a, b) => a - b);
     const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1));
     return sorted[idx];
+  }
+  percentileBigInt(p) {
+    return BigInt(this.percentile(p));
   }
   get percentiles() {
     const st = _histState.get(this);
@@ -1045,6 +1688,7 @@ export function spawn(command, args = [], opts = {}) {
     opts = args || {};
     args = [];
   }
+  if (typeof command !== "string") throw _makeErr(TypeError, 'The "command" argument must be of type string', "ERR_INVALID_ARG_TYPE");
   _validateArgsAndOpts(args, opts);
   const signal = _ownOpt(opts, "signal");
   if (signal !== undefined && (signal === null || typeof signal !== "object")) {
@@ -1071,6 +1715,11 @@ export function spawn(command, args = [], opts = {}) {
       return;
     }
     child.emit("spawn");
+    if (child.killed) {
+      child.emit("exit", null, child.signalCode);
+      child.emit("close", null, child.signalCode);
+      return;
+    }
     try {
       const res = JSON.parse(globalThis.__vael_op(17, line));
       if (res.stdout) child.stdout.push(Buffer.from(res.stdout, "utf8"));
@@ -1096,39 +1745,21 @@ export function spawn(command, args = [], opts = {}) {
 }
 
 export function exec(command, opts, cb) {
+  if (typeof command !== "string") throw _makeErr(TypeError, 'The "command" argument must be of type string', "ERR_INVALID_ARG_TYPE");
   if (typeof opts === "function") { cb = opts; opts = {}; }
-  const child = new ChildProcess(command, [String(command)]);
-  Promise.resolve().then(() => {
-    child.emit("spawn");
-    try {
-      const res = JSON.parse(globalThis.__vael_op(17, String(command)));
-      if (res.stdout) child.stdout.push(res.stdout);
-      child.stdout.push(null);
-      if (res.stderr) child.stderr.push(res.stderr);
-      child.stderr.push(null);
-      child.exitCode = res.code;
-      child.emit("exit", res.code, null);
-      child.emit("close", res.code, null);
-      if (typeof cb === "function") {
-        if (res.code !== 0) {
-          const err = _makeErr(Error, "Command failed with exit code " + res.code + ": " + res.stderr, res.code);
-          cb(err, res.stdout, res.stderr);
-        } else {
-          cb(null, res.stdout, res.stderr);
-        }
-      }
-    } catch (err) {
-      child.stdout.push(null);
-      child.stderr.push(null);
-      child.emit("error", err);
-      child.emit("close", 1, null);
-      if (typeof cb === "function") cb(err, "", "");
-    }
-  });
-  return child;
+  if (opts === undefined) opts = {};
+  if (opts === null || typeof opts !== "object" || _ArrayIsArray(opts)) {
+    throw _makeErr(TypeError, 'The "options" argument must be an object', "ERR_INVALID_ARG_TYPE");
+  }
+  if (cb !== undefined && typeof cb !== "function") {
+    throw _makeErr(TypeError, 'The "callback" argument must be a function', "ERR_INVALID_ARG_TYPE");
+  }
+  _validateArgsAndOpts([], opts);
+  throw _makeErr(Error, "exec is not supported without a shell", "ERR_UNSUPPORTED");
 }
 
 export function execFile(file, args, opts, cb) {
+  if (typeof file !== "string") throw _makeErr(TypeError, 'The "file" argument must be of type string', "ERR_INVALID_ARG_TYPE");
   if (typeof args === "function") { cb = args; args = []; opts = {}; }
   else if (!Array.isArray(args)) { cb = opts; opts = args || {}; args = []; }
   else if (typeof opts === "function") { cb = opts; opts = {}; }
@@ -1158,19 +1789,18 @@ export function execFile(file, args, opts, cb) {
 }
 
 export function execSync(command, opts = {}) {
-  const res = JSON.parse(globalThis.__vael_op(17, String(command)));
-  if (res.code !== 0) {
-    const err = _makeErr(Error, "Command failed with exit code " + res.code + ": " + res.stderr, res.code);
-    err.status = res.code;
-    err.stdout = res.stdout;
-    err.stderr = res.stderr;
-    throw err;
+  if (typeof command !== "string") throw _makeErr(TypeError, 'The "command" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+  if (opts === undefined) opts = {};
+  if (opts === null || typeof opts !== "object" || _ArrayIsArray(opts)) {
+    throw _makeErr(TypeError, 'The "options" argument must be an object', "ERR_INVALID_ARG_TYPE");
   }
-  return _formatOutput(res.stdout, _ownOpt(opts, "encoding"));
+  _validateArgsAndOpts([], opts);
+  throw _makeErr(Error, "execSync is not supported without a shell", "ERR_UNSUPPORTED");
 }
 
 export function spawnSync(program, args = [], opts = {}) {
   if (!Array.isArray(args)) { opts = args || {}; args = []; }
+  if (typeof program !== "string") throw _makeErr(TypeError, 'The "command" argument must be of type string', "ERR_INVALID_ARG_TYPE");
   _validateArgsAndOpts(args, opts);
   const encoding = _ownOpt(opts, "encoding");
   const maxBuffer = _ownOpt(opts, "maxBuffer");
@@ -2325,6 +2955,7 @@ export class Readable extends Stream {
       this._readableLength -= _chunkLen(chunk, this._objectMode);
       this.emit("data", chunk);
     }
+    if (!this.destroyed && typeof this._processPending === "function") this._processPending();
     if (!this._paused && this._ended && this._chunks.length === 0 && !this._endEmitted) {
       this._endEmitted = true;
       this.emit("end");
@@ -2369,20 +3000,21 @@ export class Readable extends Stream {
   }
   read() {
     this._didRead = true;
+    let result = null;
     if (this._chunks.length > 0) {
-      const c = _ArrayShift.call(this._chunks);
-      this._readableLength -= _chunkLen(c, this._objectMode);
-      return c;
-    }
-    if (typeof this._read === "function" && !this._ended && !this._constructing) {
+      result = _ArrayShift.call(this._chunks);
+      this._readableLength -= _chunkLen(result, this._objectMode);
+    } else if (typeof this._read === "function" && !this._ended && !this._constructing) {
       this._read(this._highWaterMark);
       if (this._chunks.length > 0) {
-        const c = _ArrayShift.call(this._chunks);
-        this._readableLength -= _chunkLen(c, this._objectMode);
-        return c;
+        result = _ArrayShift.call(this._chunks);
+        this._readableLength -= _chunkLen(result, this._objectMode);
       }
     }
-    return null;
+    if (result !== null && !this.destroyed && typeof this._processPending === "function") {
+      this._processPending();
+    }
+    return result;
   }
   destroy(err) {
     if (!this.destroyed) {
@@ -2395,7 +3027,7 @@ export class Readable extends Stream {
         this._iterCleanup = null;
         try { fn(); } catch {}
       }
-      if (err) this.emit("error", err);
+      if (err && this.listenerCount("error") > 0) this.emit("error", err);
       this.emit("close");
     }
     return this;
@@ -2533,10 +3165,16 @@ export class Readable extends Stream {
     if (typeof this._read === "function" && !this._ended && this._chunks.length === 0) {
       this._read(this._highWaterMark);
     }
-    while (this._chunks.length > 0) {
-      const c = _ArrayShift.call(this._chunks);
-      this._readableLength -= _chunkLen(c, this._objectMode);
-      yield c;
+    let _chunkIdx = 0;
+    try {
+      while (_chunkIdx < this._chunks.length) {
+        const c = this._chunks[_chunkIdx++];
+        this._readableLength -= _chunkLen(c, this._objectMode);
+        if (typeof this._processPending === "function") this._processPending();
+        yield c;
+      }
+    } finally {
+      if (_chunkIdx > 0) this._chunks.splice(0, _chunkIdx);
     }
     if (this.errored) throw this.errored;
     if (this._ended || this.destroyed) return;
@@ -2597,6 +3235,7 @@ export class Writable extends Stream {
     this._buffer = [];
     this._writableLength = 0;
     this._writing = false;
+    this._flushing = false;
     this._pendingEndCbs = [];
   }
   get writableLength() { return this._writableLength; }
@@ -2608,30 +3247,38 @@ export class Writable extends Stream {
     if (this._corked === 0) this._flushBuffer();
   }
   _flushBuffer() {
-    if (this._writing || this._corked > 0) return;
-    while (this._buffer.length > 0 && !this.destroyed) {
-      const item = _ArrayShift.call(this._buffer);
-      this._writing = true;
-      let syncDone = false;
-      const done = (err) => {
-        this._writing = false;
-        this._writableLength = Math.max(0, this._writableLength - item.len);
-        if (err) {
-          this.errored = err;
-          this.emit("error", err);
-          if (typeof item.cb === "function") item.cb(err);
-          return;
+    if (this._writing || this._corked > 0 || this._flushing) return;
+    this._flushing = true;
+    try {
+      while (this._buffer.length > 0 && !this.destroyed) {
+        const item = _ArrayShift.call(this._buffer);
+        this._writing = true;
+        let completed = false;
+        const done = (err) => {
+          if (completed) return;
+          completed = true;
+          this._writing = false;
+          this._writableLength = Math.max(0, this._writableLength - item.len);
+          if (err) {
+            this.errored = err;
+            this.emit("error", err);
+            if (typeof item.cb === "function") item.cb(err);
+            return;
+          }
+          if (typeof item.cb === "function") item.cb();
+          if (!this._flushing) this._flushBuffer();
+        };
+        this._writeFn(item.chunk, item.enc, done);
+        if (this._writing) {
+          // Async write in flight; its done callback resumes the flush.
+          break;
         }
-        if (typeof item.cb === "function") item.cb();
-        if (!syncDone) this._flushBuffer();
-      };
-      this._writeFn(item.chunk, item.enc, done);
-      if (this._writing) {
-        // Async write in flight
-        return;
+        // Synchronous completion: keep looping without recursing.
       }
-      syncDone = true;
+    } finally {
+      this._flushing = false;
     }
+    if (this._writing || this.destroyed) return;
     if (this.writableNeedDrain && this._writableLength < this._highWaterMark) {
       this.writableNeedDrain = false;
       this.emit("drain");
@@ -2693,7 +3340,7 @@ export class Writable extends Stream {
       this.writable = false;
       if (!this.writableFinished) this.writableAborted = true;
       if (err) this.errored = err;
-      if (err) this.emit("error", err);
+      if (err && this.listenerCount("error") > 0) this.emit("error", err);
       if (this._emitClose) this.emit("close");
     }
     return this;
@@ -2759,7 +3406,7 @@ export class Duplex extends Readable {
       this.readable = false;
       this.writable = false;
       if (err) this.errored = err;
-      if (err) this.emit("error", err);
+      if (err && this.listenerCount("error") > 0) this.emit("error", err);
       this.emit("close");
     }
     return this;
@@ -2836,15 +3483,10 @@ export class Transform extends Duplex {
     this._transformFn = opts.transform || ((chunk, _enc, cb) => cb(null, chunk));
     this._flushFn = opts.flush || null;
     this._pendingWrites = [];
+    this._endRequested = false;
+    this._endCb = null;
   }
-  write(chunk, enc = "utf8", cb = () => {}) {
-    if (typeof enc === "function") { cb = enc; enc = "utf8"; }
-    if (this.destroyed) return false;
-    _validateByteChunk(chunk, this._objectMode);
-    if (this._readableLength >= this._highWaterMark) {
-      _ArrayPush.call(this._pendingWrites, { chunk, enc, cb });
-      return false;
-    }
+  _transformWrite(chunk, enc, cb) {
     let called = false;
     this._transformFn(chunk, enc, (err, data) => {
       if (called) {
@@ -2862,12 +3504,32 @@ export class Transform extends Duplex {
       if (data !== undefined && data !== null) this.push(data);
       cb();
     });
+  }
+  _processPending() {
+    while (!this.destroyed && this._pendingWrites.length > 0 && this._readableLength < this._highWaterMark) {
+      const item = this._pendingWrites.shift();
+      this._transformWrite(item.chunk, item.enc, item.cb);
+    }
+    if (!this.destroyed && this._pendingWrites.length === 0 && this._endRequested) {
+      this._runEnd();
+    }
+  }
+  write(chunk, enc = "utf8", cb = () => {}) {
+    if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (this.destroyed) return false;
+    _validateByteChunk(chunk, this._objectMode);
+    if (this._readableLength >= this._highWaterMark) {
+      _ArrayPush.call(this._pendingWrites, { chunk, enc, cb });
+      return false;
+    }
+    this._transformWrite(chunk, enc, cb);
     return this._readableLength < this._highWaterMark;
   }
-  end(chunk, enc, cb) {
-    if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
-    else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
-    if (chunk !== undefined) this.write(chunk, enc || "utf8");
+  _runEnd() {
+    if (!this._endRequested) return;
+    this._endRequested = false;
+    const cb = this._endCb;
+    this._endCb = null;
     const done = () => {
       this.writableEnded = true;
       Promise.resolve().then(() => {
@@ -2887,6 +3549,15 @@ export class Transform extends Duplex {
     } else {
       done();
     }
+  }
+  end(chunk, enc, cb) {
+    if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
+    else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (chunk !== undefined) this.write(chunk, enc || "utf8");
+    this._endCb = typeof cb === "function" ? cb : null;
+    this._endRequested = true;
+    this._processPending();
+    if (this._pendingWrites.length === 0) this._runEnd();
     return this;
   }
 }
@@ -3056,6 +3727,12 @@ export function pipeline(...args) {
   if (cb) {
     p.then(() => cb(null), (err) => cb(err));
   }
+  for (let i = args.length - 1; i >= 0; i--) {
+    const s = args[i];
+    if (s && typeof s === "object" && (typeof s.pipe === "function" || typeof s.write === "function" || typeof s.read === "function")) {
+      return s;
+    }
+  }
   return args[args.length - 1];
 }
 
@@ -3066,24 +3743,93 @@ export const promises = {
   }),
 };
 
-export default {
-  Stream,
-  Readable,
-  Writable,
-  Duplex,
-  Transform,
-  PassThrough,
-  addAbortSignal,
-  compose,
-  finished,
-  pipeline,
-  promises,
-  getDefaultHighWaterMark,
-  setDefaultHighWaterMark,
-  isErrored,
-  isReadable,
-  isWritable,
+const _CONSUMERS_MAX_CHUNKS = 65536;
+const _CONSUMERS_MAX_BYTES = 64 * 1024 * 1024;
+
+function _consumersCapError(msg) {
+  const err = new RangeError(msg);
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+async function _collectStreamChunks(stream) {
+  const parts = [];
+  let count = 0;
+  let total = 0;
+  for await (const chunk of stream) {
+    count++;
+    if (count > _CONSUMERS_MAX_CHUNKS) throw _consumersCapError("Stream exceeded maximum chunk count");
+    let u8;
+    if (typeof chunk === "string") u8 = new TextEncoder().encode(chunk);
+    else if (chunk instanceof Uint8Array) u8 = chunk;
+    else if (ArrayBuffer.isView(chunk)) u8 = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    else if (chunk instanceof ArrayBuffer) u8 = new Uint8Array(chunk);
+    else u8 = new TextEncoder().encode(String(chunk));
+    total += u8.byteLength;
+    if (total > _CONSUMERS_MAX_BYTES) throw _consumersCapError("Stream exceeded maximum byte length");
+    _ArrayPush.call(parts, u8);
+  }
+  return { parts, total };
+}
+
+export const consumers = {
+  async buffer(stream) {
+    const collected = await _collectStreamChunks(stream);
+    const out = new Uint8Array(collected.total);
+    let off = 0;
+    for (const p of collected.parts) {
+      out.set(p, off);
+      off += p.byteLength;
+    }
+    return out;
+  },
+  async arrayBuffer(stream) {
+    const collected = await _collectStreamChunks(stream);
+    const out = new Uint8Array(collected.total);
+    let off = 0;
+    for (const p of collected.parts) {
+      out.set(p, off);
+      off += p.byteLength;
+    }
+    return out.buffer;
+  },
+  async blob(stream) {
+    const buf = await consumers.buffer(stream);
+    return new globalThis.Blob([buf]);
+  },
+  async bytes(stream) {
+    const collected = await _collectStreamChunks(stream);
+    return collected.parts;
+  },
+  async json(stream) {
+    const buf = await consumers.buffer(stream);
+    return JSON.parse(new TextDecoder().decode(buf));
+  },
+  async text(stream) {
+    const buf = await consumers.buffer(stream);
+    return new TextDecoder().decode(buf);
+  },
 };
+
+Stream.Stream = Stream;
+Stream.Readable = Readable;
+Stream.Writable = Writable;
+Stream.Duplex = Duplex;
+Stream.Transform = Transform;
+Stream.PassThrough = PassThrough;
+Stream.addAbortSignal = addAbortSignal;
+Stream.compose = compose;
+Stream.finished = finished;
+Stream.pipeline = pipeline;
+Stream.promises = promises;
+Stream.consumers = consumers;
+Stream.getDefaultHighWaterMark = getDefaultHighWaterMark;
+Stream.setDefaultHighWaterMark = setDefaultHighWaterMark;
+Stream.isErrored = isErrored;
+Stream.isReadable = isReadable;
+Stream.isWritable = isWritable;
+
+export default Stream;
 """
 
 pub const MOD_NODE_STRING_DECODER_JS: str = """
@@ -3181,6 +3927,62 @@ function _decodeUtf8Bytes(bytes) {
   return out;
 }
 
+function _decodeUtf8Final(bytes) {
+  let out = "";
+  let i = 0;
+  const n = bytes.length;
+  const FFFD = String.fromCharCode(0xfffd);
+  while (i < n) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      i++;
+      continue;
+    }
+    const need = _utf8Need(b0);
+    if (need === 1) {
+      out += FFFD;
+      i++;
+      continue;
+    }
+    const avail = n - i;
+    const checkCount = Math.min(avail, need);
+    let validPrefix = true;
+    for (let j = 1; j < checkCount; j++) {
+      if ((bytes[i + j] & 0xc0) !== 0x80) {
+        validPrefix = false;
+        break;
+      }
+    }
+    if (validPrefix && checkCount >= 2) {
+      const b1 = bytes[i + 1];
+      if (b0 === 0xe0 && b1 < 0xa0) validPrefix = false;
+      else if (b0 === 0xed && b1 >= 0xa0) validPrefix = false;
+      else if (b0 === 0xf0 && b1 < 0x90) validPrefix = false;
+      else if (b0 === 0xf4 && b1 >= 0x90) validPrefix = false;
+    }
+    if (avail >= need && validPrefix) {
+      if (need === 2) {
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+      } else if (need === 3) {
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+      } else {
+        const cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+        out += String.fromCodePoint(cp);
+      }
+      i += need;
+      continue;
+    }
+    if (avail < need && validPrefix) {
+      out += FFFD;
+      break;
+    }
+    out += FFFD;
+    i++;
+  }
+  return out;
+}
+
 function _encodeBase64(bytes, urlSafe) {
   const chars = urlSafe
     ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -3221,6 +4023,29 @@ function _getState(self) {
   return st;
 }
 
+StringDecoder.prototype.end = function end(buf) {
+  const st = _getState(this);
+  let out = "";
+  if (buf !== undefined) out += this.write(buf);
+  if (st.pendingLen > 0) {
+    const rem = new Uint8Array(st.pendingLen);
+    for (let i = 0; i < st.pendingLen; i++) rem[i] = st.pending[i];
+    st.pendingLen = 0;
+    st.lastNeed = 0;
+    st.lastTotal = 0;
+    if (st.encoding === "base64" || st.encoding === "base64url") {
+      out += _encodeBase64(rem, st.encoding === "base64url");
+    } else if (st.encoding === "utf16le") {
+      if (rem.length >= 2) {
+        out += String.fromCharCode(rem[0] | (rem[1] << 8));
+      }
+    } else {
+      out += _decodeUtf8Final(rem);
+    }
+  }
+  return out;
+};
+
 Object.defineProperty(StringDecoder.prototype, "lastChar", {
   configurable: true,
   enumerable: false,
@@ -3244,7 +4069,7 @@ Object.defineProperty(StringDecoder.prototype, "lastTotal", {
   get() { return _getState(this).lastTotal; },
 });
 
-StringDecoder.prototype.write = function write(buf) {
+const _sdWriteFn = function write(buf) {
   if (typeof buf === "string") return buf;
   const bytes = _getBytes(buf);
   const st = _getState(this);
@@ -3295,16 +4120,22 @@ StringDecoder.prototype.write = function write(buf) {
     return _encodeBase64(slice, enc === "base64url");
   }
   if (enc === "utf16le") {
-    const total = st.pendingLen + bytes.length;
+    const prevPending = st.pendingLen;
+    const total = prevPending + bytes.length;
     const combined = new Uint8Array(total);
-    for (let i = 0; i < st.pendingLen; i++) combined[i] = st.pending[i];
-    for (let i = 0; i < bytes.length; i++) combined[st.pendingLen + i] = bytes[i];
+    for (let i = 0; i < prevPending; i++) combined[i] = st.pending[i];
+    for (let i = 0; i < bytes.length; i++) combined[prevPending + i] = bytes[i];
     let usable = total & ~1;
     let heldHigh = false;
-    if (usable >= 2 && total === usable) {
+    if (usable >= 2) {
       const lastUnit = combined[usable - 2] | (combined[usable - 1] << 8);
-      if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) {
+      const unitStart = usable - 2;
+      const isHighSurrogate = lastUnit >= 0xd800 && lastUnit <= 0xdbff;
+      if (isHighSurrogate && total === usable && unitStart >= prevPending) {
         usable -= 2;
+        heldHigh = true;
+      } else if (isHighSurrogate && total > usable && unitStart + 2 === prevPending && prevPending >= 2) {
+        usable = 0;
         heldHigh = true;
       }
     }
@@ -3361,29 +4192,6 @@ StringDecoder.prototype.write = function write(buf) {
   return _decodeUtf8Bytes(slice);
 };
 
-StringDecoder.prototype.end = function end(buf) {
-  const st = _getState(this);
-  let out = "";
-  if (buf !== undefined) out += this.write(buf);
-  if (st.pendingLen > 0) {
-    const rem = new Uint8Array(st.pendingLen);
-    for (let i = 0; i < st.pendingLen; i++) rem[i] = st.pending[i];
-    st.pendingLen = 0;
-    st.lastNeed = 0;
-    st.lastTotal = 0;
-    if (st.encoding === "base64" || st.encoding === "base64url") {
-      out += _encodeBase64(rem, st.encoding === "base64url");
-    } else if (st.encoding === "utf16le") {
-      if (rem.length >= 2) {
-        out += String.fromCharCode(rem[0] | (rem[1] << 8));
-      }
-    } else {
-      out += _decodeUtf8Bytes(rem);
-    }
-  }
-  return out;
-};
-
 StringDecoder.prototype.text = function text(buf, i = 0) {
   const st = _getState(this);
   st.pendingLen = 0;
@@ -3398,7 +4206,10 @@ StringDecoder.prototype.text = function text(buf, i = 0) {
   return this.write(slice);
 };
 
-export default { StringDecoder };
+StringDecoder.prototype.write = _sdWriteFn;
+StringDecoder.StringDecoder = StringDecoder;
+
+export default StringDecoder;
 """
 
 pub const MOD_NODE_DIAGNOSTICS_CHANNEL_JS: str = """
@@ -3686,18 +4497,21 @@ function _err(Ctor, msg, code) {
   return e;
 }
 
-export const builtinModules = [
+// Prefix-only entries are listed with the "node:" prefix and have no bare
+// form: "node:ffi" (not "ffi"), "node:quic" (not "quic"), "node:sea" (not
+// "sea"). "inspector" and "inspector/promises" are deliberately absent.
+export const builtinModules = Object.freeze([
   "assert", "assert/strict", "async_hooks", "buffer", "child_process",
   "console", "constants", "crypto", "dgram", "diagnostics_channel",
-  "dns", "dns/promises", "events", "ffi", "fs", "fs/promises",
-  "http", "http2", "https", "inspector", "inspector/promises",
+  "dns", "dns/promises", "events", "node:ffi", "fs", "fs/promises",
+  "http", "http2", "https",
   "module", "net", "os", "path", "path/posix", "path/win32",
-  "perf_hooks", "process", "punycode", "querystring", "quic",
-  "readline", "readline/promises", "repl", "sea", "sqlite",
+  "perf_hooks", "process", "punycode", "querystring", "node:quic",
+  "readline", "readline/promises", "repl", "node:sea", "sqlite",
   "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder",
   "sys", "test", "test/reporters", "timers", "timers/promises", "tls", "tty",
   "url", "util", "util/types", "v8", "vm", "worker_threads", "zlib"
-];
+]);
 
 export const constants = Object.freeze({
   compileCacheStatus: Object.freeze({
@@ -3710,8 +4524,11 @@ export const constants = Object.freeze({
 
 export function isBuiltin(specifier) {
   const s = String(specifier);
-  const bare = _strStartsWith.call(s, "node:") ? _strSlice.call(s, 5) : s;
-  return builtinModules.includes(bare);
+  if (builtinModules.includes(s)) return true;
+  if (_strStartsWith.call(s, "node:")) {
+    return builtinModules.includes(_strSlice.call(s, 5));
+  }
+  return false;
 }
 
 export function register(_specifier, _parentURL, _options) {
@@ -3755,6 +4572,103 @@ export function _resolveLookupPaths(request, _parent) {
     return ["."];
   }
   return ["node_modules"];
+}
+
+export const globalPaths = [];
+
+export const _cache = Object.create(null);
+
+function _extStub(_mod, filename) {
+  throw _err(Error, "Loading '" + String(filename) + "' is not supported", "ERR_UNSUPPORTED");
+}
+
+export const _extensions = Object.create(null);
+_extensions[".js"] = _extStub;
+_extensions[".json"] = function _loadJson(mod, filename) {
+  let text = null;
+  try {
+    text = globalThis.__vael_op(7, String(filename));
+  } catch {
+    text = null;
+  }
+  if (typeof text !== "string") {
+    throw _err(Error, "Loading '" + String(filename) + "' is not supported", "ERR_UNSUPPORTED");
+  }
+  mod.exports = JSON.parse(text);
+};
+_extensions[".node"] = _extStub;
+
+export function _findPath(request, paths, _isMain) {
+  const req = String(request);
+  if (isBuiltin(req)) return false;
+  if (!Array.isArray(paths)) return false;
+  const exts = ["", ".js", ".json", ".node"];
+  for (let i = 0; i < paths.length; i++) {
+    const dir = String(paths[i]);
+    for (let j = 0; j < exts.length; j++) {
+      const candidate = _joinStr(dir, req) + exts[j];
+      if (_fsExists(candidate)) return candidate;
+      if (exts[j] !== "") {
+        const indexCandidate = _joinStr(_joinStr(dir, req), "index" + exts[j]);
+        if (_fsExists(indexCandidate)) return indexCandidate;
+      }
+    }
+  }
+  return false;
+}
+
+export function _nodeModulePaths(from) {
+  let cur = from === undefined || from === null ? "." : String(from);
+  const lastSlash = _strLastIndexOf.call(cur, "/");
+  const lastSeg = lastSlash >= 0 ? _strSlice.call(cur, lastSlash + 1) : cur;
+  if (_strIndexOf.call(lastSeg, ".") > 0) {
+    cur = lastSlash > 0 ? _strSlice.call(cur, 0, lastSlash) : (lastSlash === 0 ? "/" : ".");
+  }
+  let dir = _normalizeSimple(cur);
+  if (dir === "") dir = ".";
+  const out = [];
+  for (let depth = 0; depth < 64; depth++) {
+    out.push(_joinStr(dir, "node_modules"));
+    const parent = _dirnameStr(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return out;
+}
+
+export function _resolveFilename(request, parent, _isMain, _options) {
+  const req = String(request);
+  if (isBuiltin(req)) return req;
+  let baseDir = ".";
+  const parentFile = parent && (parent.filename || parent.id);
+  if (typeof parentFile === "string" && parentFile.length > 0) {
+    baseDir = _dirnameStr(_normalizeSimple(parentFile));
+  }
+  let target = null;
+  if (_strStartsWith.call(req, "/")) {
+    target = _normalizeSimple(req);
+  } else if (_strStartsWith.call(req, "./") || _strStartsWith.call(req, "../") || req === "." || req === "..") {
+    target = _normalizeSimple(_joinStr(baseDir, req));
+  } else {
+    const dirs = _nodeModulePaths(baseDir);
+    const found = _findPath(req, dirs, false);
+    if (found) return found;
+    throw _err(Error, "Cannot find module '" + req + "'", "MODULE_NOT_FOUND");
+  }
+  const exts = ["", ".js", ".json", ".node"];
+  for (let j = 0; j < exts.length; j++) {
+    if (_fsExists(target + exts[j])) return target + exts[j];
+    if (exts[j] !== "" && _fsExists(_joinStr(target, "index" + exts[j]))) {
+      return _joinStr(target, "index" + exts[j]);
+    }
+  }
+  throw _err(Error, "Cannot find module '" + req + "'", "MODULE_NOT_FOUND");
+}
+
+export const wrapper = ["(function (exports, require, module, __filename, __dirname) { ", "\\n});"];
+
+export function wrap(script) {
+  return wrapper[0] + script + wrapper[1];
 }
 
 export function syncBuiltinESMExports() {}
@@ -4009,31 +4923,18 @@ export function findPackageJSON(specifier, base) {
 }
 
 export function createRequire(filename) {
-  const base = String(filename || "");
-  const cache = Object.create(null);
-  const extensions = Object.create(null);
-  function requireFn(id) {
-    const key = String(id);
-    if (Object.prototype.hasOwnProperty.call(cache, key)) return cache[key].exports;
-    if (isBuiltin(key)) {
-      const spec = _strStartsWith.call(key, "node:") ? key : "node:" + key;
-      if (globalThis.Vael && typeof globalThis.Vael.getBuiltInModule === "function") {
-        const m = globalThis.Vael.getBuiltInModule(spec);
-        if (m !== undefined) return m;
-      }
+  let hostFn = undefined;
+  try {
+    if (typeof host !== "undefined" && host && typeof host.createRequire === "function") {
+      hostFn = host.createRequire;
     }
-    throw _err(Error, "Cannot find module '" + key + "' from '" + base + "'", "MODULE_NOT_FOUND");
+  } catch {}
+  if (typeof hostFn !== "function") {
+    const root = globalThis.__vaelNativeNodeModules;
+    if (root && typeof root.createRequire === "function") hostFn = root.createRequire;
   }
-  requireFn.resolve = function resolve(id) {
-    return String(id);
-  };
-  requireFn.resolve.paths = function paths(id) {
-    if (typeof id !== "string") throw _err(_TypeError, 'The "request" argument must be of type string', "ERR_INVALID_ARG_TYPE");
-    return _resolveLookupPaths(id, null);
-  };
-  requireFn.cache = cache;
-  requireFn.extensions = extensions;
-  return requireFn;
+  if (typeof hostFn === "function") return hostFn(filename);
+  throw _err(Error, "createRequire is not supported in this context", "ERR_UNSUPPORTED");
 }
 
 export class Module {
@@ -4046,49 +4947,45 @@ export class Module {
     this.children = [];
     this.paths = [];
   }
-  require(specifier) {
-    return createRequire(this.filename)(specifier);
+  require(_specifier) {
+    throw _err(Error, "Module.prototype.require is not supported", "ERR_UNSUPPORTED");
+  }
+  _compile(_content, _filename, _wrapped) {
+    throw _err(Error, "Module.prototype._compile is not supported", "ERR_UNSUPPORTED");
   }
 }
 
+Module.Module = Module;
 Module.builtinModules = builtinModules;
 Module.isBuiltin = isBuiltin;
 Module.createRequire = createRequire;
 Module.syncBuiltinESMExports = syncBuiltinESMExports;
 Module._cache = Object.create(null);
+Module._extensions = _extensions;
+Module._findPath = _findPath;
+Module._nodeModulePaths = _nodeModulePaths;
 Module._pathCache = _pathCache;
 Module._load = _load;
 Module._resolveLookupPaths = _resolveLookupPaths;
+Module._resolveFilename = _resolveFilename;
 Module._initPaths = _initPaths;
 Module._preloadModules = _preloadModules;
 Module.runMain = runMain;
-Module._resolveFilename = function _resolveFilename(request) {
-  return String(request);
-};
+Module.globalPaths = globalPaths;
+Module.wrap = wrap;
+Module.wrapper = wrapper;
+Module.findPackageJSON = findPackageJSON;
+Module.findSourceMap = findSourceMap;
+Module.getSourceMapsSupport = getSourceMapsSupport;
+Module.setSourceMapsSupport = setSourceMapsSupport;
+Module.enableCompileCache = enableCompileCache;
+Module.getCompileCacheDir = getCompileCacheDir;
+Module.flushCompileCache = flushCompileCache;
+Module.stripTypeScriptTypes = stripTypeScriptTypes;
+Module.register = register;
+Module.registerHooks = registerHooks;
+Module.constants = constants;
+Module.SourceMap = SourceMap;
 
-export default {
-  builtinModules,
-  constants,
-  isBuiltin,
-  Module,
-  SourceMap,
-  createRequire,
-  register,
-  registerHooks,
-  runMain,
-  syncBuiltinESMExports,
-  findPackageJSON,
-  findSourceMap,
-  getSourceMapsSupport,
-  setSourceMapsSupport,
-  enableCompileCache,
-  getCompileCacheDir,
-  flushCompileCache,
-  stripTypeScriptTypes,
-  _load,
-  _pathCache,
-  _preloadModules,
-  _resolveLookupPaths,
-  _initPaths,
-};
+export default Module;
 """
