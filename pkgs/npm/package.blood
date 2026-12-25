@@ -1,8 +1,11 @@
 /// `vaeljs.npm`: npm specifier parsing, package-name/subpath security validation,
-/// and `package.json` boundary classification ported from `vaeljs-npm`.
+/// `package.json` boundary classification, lockfile parsing/rendering, tarball
+/// USTAR extraction with cryptographic integrity verification, and CAS/`node_modules`
+/// materialization.
 Package {
     name: "vaeljs.npm"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "semver", source: .Blood }
