@@ -1,0 +1,314 @@
+/// Unified dispatch entrypoint for `vaeljs.ecosystem`, enabling `pkgs/core`
+/// and `pkgs/lite_core` to wire all ecosystem subsystems through a single op.
+namespace vaeljs.ecosystem
+
+/// Request envelope for [[dispatch_ecosystem_op]].
+@derive(Eq, Show)
+pub struct EcosystemRequest {
+    pub module: str,
+    pub op: str,
+    pub arg1: str,
+    pub arg2: str,
+}
+
+/// Returns the JSON array of all supported ecosystem module names.
+pub fn list_ecosystem_modules_json() -> str {
+    "[\"template\",\"os_dirs\",\"html\",\"archive\",\"crypto_ext\",\"env\",\"config\",\"ssh\",\"s3\",\"keepass\",\"vaults\"]"
+}
+
+/// Returns the JSON array of supported operations for `module`.
+pub fn list_ecosystem_ops_json(module: str) -> str fails { Error } {
+    if module == "template" {
+        return "[\"render\",\"render_with_options\",\"escape_html\"]"
+    }
+    if module == "os_dirs" {
+        return "[\"dirs\",\"special_folder\"]"
+    }
+    if module == "html" {
+        return "[\"select_text\",\"select_attr\",\"escape_html\",\"unescape_html\"]"
+    }
+    if module == "archive" {
+        return "[\"detect_format\",\"tar_create\",\"tar_list\",\"tar_extract\",\"tar_gz_create\",\"tar_gz_list\",\"tar_gz_extract\",\"zip_create\",\"zip_list\",\"zip_extract\"]"
+    }
+    if module == "crypto_ext" {
+        return "[\"age_keygen\",\"age_encrypt\",\"age_decrypt\",\"x509_inspect_pem\",\"aes_gcm_encrypt\",\"aes_gcm_decrypt\"]"
+    }
+    if module == "env" {
+        return "[\"expand\",\"path_split\",\"path_prepend\",\"path_append\",\"path_remove\",\"path_has\",\"diff_render\"]"
+    }
+    if module == "config" {
+        return "[\"merge\",\"get\"]"
+    }
+    if module == "ssh" {
+        return "[\"parse_config\",\"resolve_host\",\"parse_pubkey\"]"
+    }
+    if module == "s3" {
+        return "[\"presign_url\",\"parse_list_xml\"]"
+    }
+    if module == "keepass" {
+        return "[\"seal\",\"open\"]"
+    }
+    if module == "vaults" {
+        return "[\"seal\",\"open\"]"
+    }
+    fail Error { message: "unknown ecosystem module '$module'" }
+}
+
+/// Dispatches an ecosystem operation specified by [[EcosystemRequest]] to the
+/// corresponding `vaeljs.ecosystem` subsystem and returns the JSON or string
+/// result.
+///
+/// Supported `(module, op)` routes and `(arg1, arg2)` schemas:
+/// - `("list_modules", _)` -> JSON array of module names.
+/// - `("list_ops", _)` -> `arg1`: module name; returns JSON array of ops.
+/// - `("template", "render")` -> `arg1`: template, `arg2`: data JSON.
+/// - `("template", "render_with_options")` -> `arg1`: template, `arg2`: `{"data":...,"sprig":bool,"hermetic":bool}`.
+/// - `("template", "escape_html")` -> `arg1`: raw text.
+/// - `("os_dirs", "dirs")` -> returns full OS/XDG dirs JSON.
+/// - `("os_dirs", "special_folder")` -> `arg1`: folder name; returns JSON string or `null`.
+/// - `("html", "select_text")` -> `arg1`: HTML, `arg2`: CSS selector.
+/// - `("html", "select_attr")` -> `arg1`: HTML, `arg2`: `{"selector":"...","attr":"..."}`.
+/// - `("html", "escape_html" | "unescape_html")` -> `arg1`: text.
+/// - `("archive", "detect_format")` -> `arg1`: base64 bytes.
+/// - `("archive", "tar_create" | "tar_gz_create" | "zip_create")` -> `arg1`: JSON array of `{"name":"...","content"|"contentBase64":"..."}`.
+/// - `("archive", "tar_list" | "tar_extract" | "tar_gz_list" | "tar_gz_extract" | "zip_list" | "zip_extract")` -> `arg1`: base64 archive.
+/// - `("crypto_ext", "age_keygen")` -> returns `{"identity":"...","recipient":"..."}`.
+/// - `("crypto_ext", "age_encrypt")` -> `arg1`: recipient (`age1...`), `arg2`: plaintext.
+/// - `("crypto_ext", "age_decrypt")` -> `arg1`: identity (`AGE-SECRET-KEY-1...`), `arg2`: armored ciphertext.
+/// - `("crypto_ext", "x509_inspect_pem")` -> `arg1`: PEM certificate string.
+/// - `("crypto_ext", "aes_gcm_encrypt" | "aes_gcm_decrypt")` -> `arg1`: `{"keyHex":"...","nonceHex":"...","aad":"..."}`, `arg2`: plaintext or hex ciphertext.
+/// - `("env", "expand")` -> `arg1`: template, `arg2`: vars JSON object.
+/// - `("env", "path_split" | "path_prepend" | "path_append" | "path_remove" | "path_has")` -> `arg1`: raw PATH, `arg2`: entry.
+/// - `("env", "diff_render")` -> `arg1`: `{"before":{...},"after":{...}}`, `arg2`: shell name.
+/// - `("config", "merge")` -> `arg1`: JSON array of layers.
+/// - `("config", "get")` -> `arg1`: config JSON, `arg2`: dot path.
+/// - `("ssh", "parse_config")` -> `arg1`: ssh config text.
+/// - `("ssh", "resolve_host")` -> `arg1`: ssh config text, `arg2`: host name.
+/// - `("ssh", "parse_pubkey")` -> `arg1`: OpenSSH public key line.
+/// - `("s3", "presign_url")` -> `arg1`: SigV4 spec JSON.
+/// - `("s3", "parse_list_xml")` -> `arg1`: `ListBucketResult` XML.
+/// - `("keepass", "seal" | "open")` -> `arg1`: password, `arg2`: entries JSON or base64 envelope.
+/// - `("vaults", "seal" | "open")` -> `arg1`: passphrase, `arg2`: secrets JSON or vault JSON envelope.
+pub fn dispatch_ecosystem_op(req: EcosystemRequest) -> str needs { std.sys.Env, std.sys.Random } fails { Error } {
+    let module = req.module
+    let op = req.op
+    let arg1 = req.arg1
+    let arg2 = req.arg2
+
+    if module == "list_modules" || op == "list_modules" {
+        return list_ecosystem_modules_json()
+    }
+    if module == "list_ops" || op == "list_ops" {
+        let target = if module == "list_ops" { arg1 } else { module }
+        return list_ecosystem_ops_json(target)?
+    }
+
+    if module == "template" {
+        if op == "render" {
+            return render_template(arg1, arg2)?
+        }
+        if op == "render_with_options" {
+            let opts_val = parse_json_value(arg2)?
+            let data_val = opts_val.get("data") catch { NotFound { .. } => std.json.Value.Null }
+            let data_str = if data_val.is_null() { "{}" } else { data_val.encode() }
+            let sprig = json_obj_get_bool(opts_val, "sprig") ?? true
+            let hermetic = json_obj_get_bool(opts_val, "hermetic") ?? true
+            return render_template_with_options(arg1, data_str, TemplateOptions { sprig, hermetic })?
+        }
+        if op == "escape_html" {
+            return escape_html(arg1)
+        }
+        fail Error { message: "unknown template op '$op'" }
+    }
+
+    if module == "os_dirs" {
+        if op == "dirs" {
+            return os_dirs_json()
+        }
+        if op == "special_folder" {
+            if !is_valid_special_folder(arg1) {
+                fail Error { message: "unknown special folder '$arg1'" }
+            }
+            let out = std.bytes.Bytes.with_capacity(64)
+            json_push_opt_str(mut out, special_folder(arg1))
+            return out.to_str() ?? "null"
+        }
+        fail Error { message: "unknown os_dirs op '$op'" }
+    }
+
+    if module == "html" {
+        if op == "select_text" {
+            let items = select_text(arg1, arg2)?
+            return vec_str_to_json(items)
+        }
+        if op == "select_attr" {
+            let q = parse_json_value(arg2)?
+            let sel = json_obj_req_str(q, "selector")?
+            let attr = json_obj_req_str(q, "attr")?
+            let items = select_attr(arg1, sel, attr)?
+            return vec_str_to_json(items)
+        }
+        if op == "escape_html" {
+            return escape_html(arg1)
+        }
+        if op == "unescape_html" {
+            return unescape_html(arg1)
+        }
+        fail Error { message: "unknown html op '$op'" }
+    }
+
+    if module == "archive" {
+        if op == "detect_format" {
+            let raw = decode_b64_input(arg1)?
+            return detect_archive_format(raw.view_of())
+        }
+        if op == "tar_create" {
+            return tar_create_json(arg1)?
+        }
+        if op == "tar_list" {
+            return tar_list_json(arg1)?
+        }
+        if op == "tar_extract" {
+            return tar_extract_json(arg1)?
+        }
+        if op == "tar_gz_create" {
+            return tar_gz_create_json(arg1)?
+        }
+        if op == "tar_gz_list" {
+            return tar_gz_list_json(arg1)?
+        }
+        if op == "tar_gz_extract" {
+            return tar_gz_extract_json(arg1)?
+        }
+        if op == "zip_create" {
+            return zip_create_json(arg1)?
+        }
+        if op == "zip_list" {
+            return zip_list_json(arg1)?
+        }
+        if op == "zip_extract" {
+            return zip_extract_json(arg1)?
+        }
+        fail Error { message: "unknown archive op '$op'" }
+    }
+
+    if module == "crypto_ext" {
+        if op == "age_keygen" {
+            return age_keygen_json()?
+        }
+        if op == "age_encrypt" {
+            return age_encrypt(arg1, arg2)?
+        }
+        if op == "age_decrypt" {
+            return age_decrypt(arg1, arg2)?
+        }
+        if op == "x509_inspect_pem" {
+            return x509_inspect_pem_json(arg1)?
+        }
+        if op == "aes_gcm_encrypt" {
+            let p = parse_json_value(arg1)?
+            let params = AesGcmParams {
+                key_hex: json_obj_req_str(p, "keyHex")?,
+                nonce_hex: json_obj_req_str(p, "nonceHex")?,
+                aad: json_obj_get_str(p, "aad") ?? "",
+            }
+            return aes_gcm_encrypt_hex(params, arg2)?
+        }
+        if op == "aes_gcm_decrypt" {
+            let p = parse_json_value(arg1)?
+            let params = AesGcmParams {
+                key_hex: json_obj_req_str(p, "keyHex")?,
+                nonce_hex: json_obj_req_str(p, "nonceHex")?,
+                aad: json_obj_get_str(p, "aad") ?? "",
+            }
+            return aes_gcm_decrypt_hex(params, arg2)?
+        }
+        fail Error { message: "unknown crypto_ext op '$op'" }
+    }
+
+    if module == "env" {
+        if op == "expand" {
+            return env_expand(arg1, arg2)?
+        }
+        if op == "path_split" {
+            return env_path_op("split", arg1, "")?
+        }
+        if op == "path_prepend" {
+            return env_path_op("prepend", arg1, arg2)?
+        }
+        if op == "path_append" {
+            return env_path_op("append", arg1, arg2)?
+        }
+        if op == "path_remove" {
+            return env_path_op("remove", arg1, arg2)?
+        }
+        if op == "path_has" {
+            return env_path_op("has", arg1, arg2)?
+        }
+        if op == "diff_render" {
+            let spec = parse_json_value(arg1)?
+            let before_val = spec.get("before") catch { NotFound { .. } => std.json.Value.Null }
+            let after_val = spec.get("after") catch { NotFound { .. } => std.json.Value.Null }
+            let before = if before_val.is_null() { "{}" } else { before_val.encode() }
+            let after = if after_val.is_null() { "{}" } else { after_val.encode() }
+            let shell = if trim_ascii(arg2).is_empty() { "bash" } else { arg2 }
+            return env_diff_render(before, after, shell)?
+        }
+        fail Error { message: "unknown env op '$op'" }
+    }
+
+    if module == "config" {
+        if op == "merge" {
+            return config_merge_json(arg1)?
+        }
+        if op == "get" {
+            return config_get_json(arg1, arg2)?
+        }
+        fail Error { message: "unknown config op '$op'" }
+    }
+
+    if module == "ssh" {
+        if op == "parse_config" {
+            return ssh_parse_config_json(arg1)
+        }
+        if op == "resolve_host" {
+            return ssh_resolve_host_json(arg1, arg2)?
+        }
+        if op == "parse_pubkey" {
+            return ssh_parse_pubkey_json(arg1)?
+        }
+        fail Error { message: "unknown ssh op '$op'" }
+    }
+
+    if module == "s3" {
+        if op == "presign_url" {
+            return s3_presign_url(arg1)?
+        }
+        if op == "parse_list_xml" {
+            return s3_parse_list_xml_json(arg1)?
+        }
+        fail Error { message: "unknown s3 op '$op'" }
+    }
+
+    if module == "keepass" {
+        if op == "seal" {
+            return keepass_seal_json(arg1, arg2)?
+        }
+        if op == "open" {
+            return keepass_open_json(arg1, arg2)?
+        }
+        fail Error { message: "unknown keepass op '$op'" }
+    }
+
+    if module == "vaults" {
+        if op == "seal" {
+            return vault_seal_json(arg1, arg2)?
+        }
+        if op == "open" {
+            return vault_open_json(arg1, arg2)?
+        }
+        fail Error { message: "unknown vaults op '$op'" }
+    }
+
+    fail Error { message: "unknown ecosystem module '$module'" }
+}

@@ -1,0 +1,399 @@
+/// Cross-platform OS user directories (XDG Base Directory, macOS, Windows)
+/// and special folder resolution backed by `std.sys.Env` and `neotales.os.env`.
+namespace vaeljs.ecosystem
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.is_empty() {
+                .None
+            } else {
+                .Some(v)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn join_path_seg(base: str, seg: str, sep: str) -> str {
+    if base.is_empty() {
+        return seg.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + sep.len() + seg.len())
+    out.push_str(base)
+    if !base.ends_with("/") && !base.ends_with("\\") {
+        out.push_str(sep)
+    }
+    out.push_str(seg)
+    out.to_str() ?? ""
+}
+
+priv fn opt_join(base: Option<str>, seg: str, sep: str) -> Option<str> {
+    match base {
+        .Some(b) => .Some(join_path_seg(b, seg, sep)),
+        .None => .None,
+    }
+}
+
+priv fn is_windows_host() -> bool {
+    neotales.os.env.Platform.host() == .Windows
+}
+
+priv fn is_macos_host() -> bool {
+    std.os.DLL_SUFFIX == ".dylib"
+}
+
+priv fn path_sep() -> str {
+    if is_windows_host() { "\\" } else { "/" }
+}
+
+priv fn resolve_home() -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        if env_nonempty("USERPROFILE") is .Some(v) {
+            return .Some(v)
+        }
+        if env_nonempty("HOMEDRIVE") is .Some(drive) {
+            if env_nonempty("HOMEPATH") is .Some(p) {
+                return .Some("${drive}${p}")
+            }
+        }
+        return env_nonempty("HOME")
+    }
+    env_nonempty("HOME")
+}
+
+priv fn resolve_temp() -> str needs { std.sys.Env } {
+    if is_windows_host() {
+        if env_nonempty("TEMP") is .Some(v) { return v }
+        if env_nonempty("TMP") is .Some(v) { return v }
+        if env_nonempty("LOCALAPPDATA") is .Some(v) { return join_path_seg(v, "Temp", "\\") }
+        return "C:\\Windows\\Temp"
+    }
+    if env_nonempty("TMPDIR") is .Some(v) { return v }
+    if env_nonempty("TEMP") is .Some(v) { return v }
+    if env_nonempty("TMP") is .Some(v) { return v }
+    "/tmp"
+}
+
+priv fn resolve_xdg_config_home(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("XDG_CONFIG_HOME") is .Some(v) {
+        return .Some(v)
+    }
+    opt_join(home, ".config", "/")
+}
+
+priv fn resolve_xdg_data_home(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("XDG_DATA_HOME") is .Some(v) {
+        return .Some(v)
+    }
+    opt_join(home, ".local/share", "/")
+}
+
+priv fn resolve_xdg_cache_home(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("XDG_CACHE_HOME") is .Some(v) {
+        return .Some(v)
+    }
+    opt_join(home, ".cache", "/")
+}
+
+priv fn resolve_xdg_state_home(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("XDG_STATE_HOME") is .Some(v) {
+        return .Some(v)
+    }
+    opt_join(home, ".local/state", "/")
+}
+
+priv fn resolve_xdg_runtime_dir() -> Option<str> needs { std.sys.Env } {
+    env_nonempty("XDG_RUNTIME_DIR")
+}
+
+priv fn split_nonempty_list(raw: str, sep_byte: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) == sep_byte {
+            if i > start {
+                out.push(str_slice(raw, start, i))
+            }
+            start = i + 1
+        }
+    }
+    if raw.len() > start {
+        out.push(str_slice(raw, start, raw.len()))
+    }
+    out
+}
+
+priv fn resolve_xdg_data_dirs() -> Vec<str> needs { std.sys.Env } {
+    if env_nonempty("XDG_DATA_DIRS") is .Some(raw) {
+        let items = split_nonempty_list(raw, ':')
+        if !items.is_empty() {
+            return items
+        }
+    }
+    let defaults = Vec.new<str>()
+    defaults.push("/usr/local/share")
+    defaults.push("/usr/share")
+    defaults
+}
+
+priv fn resolve_xdg_config_dirs() -> Vec<str> needs { std.sys.Env } {
+    if env_nonempty("XDG_CONFIG_DIRS") is .Some(raw) {
+        let items = split_nonempty_list(raw, ':')
+        if !items.is_empty() {
+            return items
+        }
+    }
+    let defaults = Vec.new<str>()
+    defaults.push("/etc/xdg")
+    defaults
+}
+
+priv fn resolve_config_dir(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        if env_nonempty("APPDATA") is .Some(v) { return .Some(v) }
+        return opt_join(home, "AppData\\Roaming", "\\")
+    }
+    if is_macos_host() {
+        return opt_join(home, "Library/Application Support", "/")
+    }
+    resolve_xdg_config_home(home)
+}
+
+priv fn resolve_data_dir(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        if env_nonempty("APPDATA") is .Some(v) { return .Some(v) }
+        return opt_join(home, "AppData\\Roaming", "\\")
+    }
+    if is_macos_host() {
+        return opt_join(home, "Library/Application Support", "/")
+    }
+    resolve_xdg_data_home(home)
+}
+
+priv fn resolve_data_local_dir(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        if env_nonempty("LOCALAPPDATA") is .Some(v) { return .Some(v) }
+        return opt_join(home, "AppData\\Local", "\\")
+    }
+    if is_macos_host() {
+        return opt_join(home, "Library/Application Support", "/")
+    }
+    resolve_xdg_data_home(home)
+}
+
+priv fn resolve_cache_dir(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        if env_nonempty("LOCALAPPDATA") is .Some(v) { return .Some(join_path_seg(v, "Cache", "\\")) }
+        return opt_join(home, "AppData\\Local\\Cache", "\\")
+    }
+    if is_macos_host() {
+        return opt_join(home, "Library/Caches", "/")
+    }
+    resolve_xdg_cache_home(home)
+}
+
+priv fn resolve_state_dir(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        return resolve_data_local_dir(home)
+    }
+    if is_macos_host() {
+        return opt_join(home, "Library/Application Support", "/")
+    }
+    resolve_xdg_state_home(home)
+}
+
+priv fn resolve_executable_dir(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if is_windows_host() {
+        return .None
+    }
+    if env_nonempty("XDG_BIN_HOME") is .Some(v) {
+        return .Some(v)
+    }
+    opt_join(home, ".local/bin", "/")
+}
+
+priv fn resolve_user_subdir(env_key: str, default_name: str, home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if env_nonempty(env_key) is .Some(v) {
+        return .Some(v)
+    }
+    opt_join(home, default_name, path_sep())
+}
+
+/// Computes OS user directories and XDG base directories as a JSON object string.
+///
+/// Keys: `home`, `config`, `cache`, `data`, `dataLocal`, `state`, `temp`,
+/// `runtime`, `executable`, `desktop`, `documents`, `downloads`, `pictures`,
+/// and `xdg` (`configHome`, `dataHome`, `cacheHome`, `stateHome`, `runtimeDir`,
+/// `dataDirs`, `configDirs`).
+pub fn os_dirs_json() -> str needs { std.sys.Env } {
+    let home = resolve_home()
+    let config = resolve_config_dir(home)
+    let cache = resolve_cache_dir(home)
+    let data = resolve_data_dir(home)
+    let data_local = resolve_data_local_dir(home)
+    let state = resolve_state_dir(home)
+    let temp = resolve_temp()
+    let runtime = resolve_xdg_runtime_dir()
+    let executable = resolve_executable_dir(home)
+    let desktop = resolve_user_subdir("XDG_DESKTOP_DIR", "Desktop", home)
+    let documents = resolve_user_subdir("XDG_DOCUMENTS_DIR", "Documents", home)
+    let downloads = resolve_user_subdir("XDG_DOWNLOAD_DIR", "Downloads", home)
+    let pictures = resolve_user_subdir("XDG_PICTURES_DIR", "Pictures", home)
+
+    let xdg_config = resolve_xdg_config_home(home)
+    let xdg_data = resolve_xdg_data_home(home)
+    let xdg_cache = resolve_xdg_cache_home(home)
+    let xdg_state = resolve_xdg_state_home(home)
+    let xdg_runtime = resolve_xdg_runtime_dir()
+    let xdg_data_dirs = resolve_xdg_data_dirs()
+    let xdg_config_dirs = resolve_xdg_config_dirs()
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"home\":")
+    json_push_opt_str(mut out, home)
+    out.push_str(",\"config\":")
+    json_push_opt_str(mut out, config)
+    out.push_str(",\"cache\":")
+    json_push_opt_str(mut out, cache)
+    out.push_str(",\"data\":")
+    json_push_opt_str(mut out, data)
+    out.push_str(",\"dataLocal\":")
+    json_push_opt_str(mut out, data_local)
+    out.push_str(",\"state\":")
+    json_push_opt_str(mut out, state)
+    out.push_str(",\"temp\":")
+    json_push_str(mut out, temp)
+    out.push_str(",\"runtime\":")
+    json_push_opt_str(mut out, runtime)
+    out.push_str(",\"executable\":")
+    json_push_opt_str(mut out, executable)
+    out.push_str(",\"desktop\":")
+    json_push_opt_str(mut out, desktop)
+    out.push_str(",\"documents\":")
+    json_push_opt_str(mut out, documents)
+    out.push_str(",\"downloads\":")
+    json_push_opt_str(mut out, downloads)
+    out.push_str(",\"pictures\":")
+    json_push_opt_str(mut out, pictures)
+    out.push_str(",\"xdg\":{\"configHome\":")
+    json_push_opt_str(mut out, xdg_config)
+    out.push_str(",\"dataHome\":")
+    json_push_opt_str(mut out, xdg_data)
+    out.push_str(",\"cacheHome\":")
+    json_push_opt_str(mut out, xdg_cache)
+    out.push_str(",\"stateHome\":")
+    json_push_opt_str(mut out, xdg_state)
+    out.push_str(",\"runtimeDir\":")
+    json_push_opt_str(mut out, xdg_runtime)
+    out.push_str(",\"dataDirs\":")
+    json_push_str_vec(mut out, xdg_data_dirs)
+    out.push_str(",\"configDirs\":")
+    json_push_str_vec(mut out, xdg_config_dirs)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+/// Resolves a named OS special folder (`"Temp"`, `"UserProfile"`,
+/// `"ApplicationData"`, `"LocalApplicationData"`, `"CommonApplicationData"`,
+/// `"Desktop"`, `"MyDocuments"`, `"Personal"`, `"Downloads"`, `"MyPictures"`,
+/// `"MyMusic"`, `"MyVideos"`, `"Templates"`, `"Fonts"`, `"ProgramFiles"`,
+/// `"ProgramFilesX86"`, `"System"`, `"Windows"`).
+///
+/// Returns `.None` when the folder is unavailable on the current platform or
+/// the name is not recognized.
+pub fn special_folder(name: str) -> Option<str> needs { std.sys.Env } {
+    let home = resolve_home()
+    if name == "Temp" {
+        return .Some(resolve_temp())
+    }
+    if name == "UserProfile" {
+        return home
+    }
+    if name == "ApplicationData" {
+        return resolve_config_dir(home)
+    }
+    if name == "LocalApplicationData" {
+        return resolve_data_local_dir(home)
+    }
+    if name == "CommonApplicationData" {
+        if is_windows_host() {
+            return env_nonempty("ProgramData")
+        }
+        if is_macos_host() {
+            return .Some("/Library/Application Support")
+        }
+        return .Some("/usr/share")
+    }
+    if name == "Desktop" {
+        return resolve_user_subdir("XDG_DESKTOP_DIR", "Desktop", home)
+    }
+    if name == "MyDocuments" || name == "Personal" {
+        return resolve_user_subdir("XDG_DOCUMENTS_DIR", "Documents", home)
+    }
+    if name == "Downloads" {
+        return resolve_user_subdir("XDG_DOWNLOAD_DIR", "Downloads", home)
+    }
+    if name == "MyPictures" {
+        return resolve_user_subdir("XDG_PICTURES_DIR", "Pictures", home)
+    }
+    if name == "MyMusic" {
+        return resolve_user_subdir("XDG_MUSIC_DIR", "Music", home)
+    }
+    if name == "MyVideos" {
+        return resolve_user_subdir("XDG_VIDEOS_DIR", "Videos", home)
+    }
+    if name == "Templates" {
+        return resolve_user_subdir("XDG_TEMPLATES_DIR", "Templates", home)
+    }
+    if name == "Fonts" {
+        if is_windows_host() {
+            return opt_join(env_nonempty("WINDIR"), "Fonts", "\\")
+        }
+        if is_macos_host() {
+            return opt_join(home, "Library/Fonts", "/")
+        }
+        return opt_join(resolve_xdg_data_home(home), "fonts", "/")
+    }
+    if name == "ProgramFiles" {
+        if is_windows_host() { return env_nonempty("ProgramFiles") }
+        return .None
+    }
+    if name == "ProgramFilesX86" {
+        if is_windows_host() { return env_nonempty("ProgramFiles(x86)") }
+        return .None
+    }
+    if name == "System" {
+        if is_windows_host() {
+            return opt_join(env_nonempty("WINDIR"), "System32", "\\")
+        }
+        return .None
+    }
+    if name == "Windows" {
+        if is_windows_host() { return env_nonempty("WINDIR") }
+        return .None
+    }
+    .None
+}
+
+/// Returns `true` if `name` is a recognized `special_folder` identifier.
+pub fn is_valid_special_folder(name: str) -> bool {
+    name == "Temp"
+        || name == "UserProfile"
+        || name == "ApplicationData"
+        || name == "LocalApplicationData"
+        || name == "CommonApplicationData"
+        || name == "Desktop"
+        || name == "MyDocuments"
+        || name == "Personal"
+        || name == "Downloads"
+        || name == "MyPictures"
+        || name == "MyMusic"
+        || name == "MyVideos"
+        || name == "Templates"
+        || name == "Fonts"
+        || name == "ProgramFiles"
+        || name == "ProgramFilesX86"
+        || name == "System"
+        || name == "Windows"
+}
