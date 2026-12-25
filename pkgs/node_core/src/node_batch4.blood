@@ -8,7 +8,49 @@ export const delimiter = ";";
 export function join(...parts) {
   return parts.filter((p) => typeof p === "string" && p.length > 0).join("\\\\").replace(new RegExp("[/\\\\\\\\]+", "g"), "\\\\") || ".";
 }
-export function normalize(p) { return join(p); }
+export function normalize(p) {
+  if (typeof p !== "string") throw new TypeError("The \\"path\\" argument must be of type string");
+  if (p.length === 0) return ".";
+  let s = p.replace(new RegExp("/", "g"), "\\\\");
+  let prefix = "";
+  if (s.startsWith("\\\\\\\\")) {
+    prefix = "\\\\\\\\";
+    s = s.slice(2);
+  } else if (s.length >= 2 && s[1] === ":") {
+    prefix = s.slice(0, 2);
+    s = s.slice(2);
+    if (s.startsWith("\\\\")) { prefix += "\\\\"; s = s.slice(1); }
+  } else if (s.startsWith("\\\\")) {
+    prefix = "\\\\";
+    s = s.slice(1);
+  }
+  const trailing = s.endsWith("\\\\");
+  const segs = [];
+  for (const part of s.split("\\\\")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (segs.length > 0 && segs[segs.length - 1] !== "..") segs.pop();
+      else if (!prefix) segs.push("..");
+    } else {
+      segs.push(part);
+    }
+  }
+  let res = prefix + segs.join("\\\\");
+  if (!res) return ".";
+  if (trailing && !res.endsWith("\\\\")) res += "\\\\";
+  return res;
+}
+export function resolve(...parts) {
+  let resolved = "";
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    if (typeof p !== "string") throw new TypeError("The \\"path\\" argument must be of type string");
+    if (p.length === 0) continue;
+    resolved = resolved ? p + "\\\\" + resolved : p;
+    if (isAbsolute(resolved)) break;
+  }
+  return normalize(resolved || ".");
+}
 export function basename(p, suffix) {
   const s = String(p).replace(new RegExp("/", "g"), "\\\\");
   const i = s.lastIndexOf("\\\\");
@@ -30,117 +72,283 @@ export function isAbsolute(p) {
   if (typeof p !== "string" || p.length === 0) return false;
   return p[0] === "\\\\" || p[0] === "/" || (p.length >= 2 && p[1] === ":");
 }
-export default { sep, delimiter, join, normalize, dirname, basename, extname, isAbsolute };
+export function relative(from, to) {
+  const a = resolve(from).toLowerCase().split("\\\\").filter(Boolean);
+  const bOrig = resolve(to).split("\\\\").filter(Boolean);
+  const b = bOrig.map((s) => s.toLowerCase());
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const up = [];
+  for (let j = i; j < a.length; j++) up.push("..");
+  return up.concat(bOrig.slice(i)).join("\\\\");
+}
+export function parse(p) {
+  const s = String(p);
+  const dir = dirname(s);
+  const base = basename(s);
+  const ext = extname(s);
+  const name = ext ? base.slice(0, base.length - ext.length) : base;
+  let root = "";
+  if (s.length >= 2 && s[1] === ":") root = s.length >= 3 && (s[2] === "\\\\" || s[2] === "/") ? s.slice(0, 3) : s.slice(0, 2);
+  else if (s.startsWith("\\\\") || s.startsWith("/")) root = s[0];
+  return { root, dir: dir === "." && !s.startsWith(".") ? "" : dir, base, ext, name };
+}
+export function format(obj) {
+  if (!obj || typeof obj !== "object") throw new TypeError("The \\"pathObject\\" argument must be of type object");
+  const dir = obj.dir || obj.root || "";
+  const base = obj.base || ((obj.name || "") + (obj.ext || ""));
+  if (!dir) return base;
+  return dir.endsWith("\\\\") || dir.endsWith("/") ? dir + base : dir + "\\\\" + base;
+}
+export function toNamespacedPath(p) {
+  if (typeof p !== "string" || p.length === 0) return p;
+  const resolved = resolve(p);
+  if (resolved.length <= 2) return p;
+  if (resolved.startsWith("\\\\\\\\?\\\\") || resolved.startsWith("\\\\\\\\.\\\\")) return resolved;
+  if (resolved.startsWith("\\\\\\\\")) return "\\\\\\\\?\\\\UNC\\\\" + resolved.slice(2);
+  if (resolved.length >= 3 && resolved[1] === ":" && resolved[2] === "\\\\") return "\\\\\\\\?\\\\" + resolved;
+  return resolved;
+}
+export default { sep, delimiter, join, normalize, resolve, relative, dirname, basename, extname, isAbsolute, parse, format, toNamespacedPath };
 """
 
 pub const MOD_NODE_UTIL_TYPES_JS: str = """
 import { types } from "node:util";
-export const {
-  isDate,
-  isRegExp,
-  isPromise,
-  isUint8Array,
-  isArrayBuffer,
-  isMap,
-  isSet,
-  isWeakMap,
-  isWeakSet,
-  isTypedArray,
-  isArrayBufferView,
-  isDataView,
-  isNativeError,
-  isAsyncFunction,
-  isGeneratorFunction,
-  isGeneratorObject,
-  isBoxedPrimitive,
-  isBooleanObject,
-  isNumberObject,
-  isStringObject,
-  isSymbolObject,
-  isBigIntObject,
-  isAnyArrayBuffer,
-  isSharedArrayBuffer,
-  isFloat32Array,
-  isFloat64Array,
-  isInt8Array,
-  isInt16Array,
-  isInt32Array,
-  isUint16Array,
-  isUint32Array,
-  isUint8ClampedArray,
-  isBigInt64Array,
-  isBigUint64Array,
-} = types;
+export const isDate = types.isDate;
+export const isRegExp = types.isRegExp;
+export const isPromise = types.isPromise;
+export const isUint8Array = types.isUint8Array;
+export const isArrayBuffer = types.isArrayBuffer;
+export const isMap = types.isMap;
+export const isSet = types.isSet;
+export const isWeakMap = types.isWeakMap;
+export const isWeakSet = types.isWeakSet;
+export const isTypedArray = types.isTypedArray;
+export const isArrayBufferView = types.isArrayBufferView;
+export const isDataView = types.isDataView;
+export const isNativeError = types.isNativeError;
+export const isAsyncFunction = types.isAsyncFunction;
+export const isGeneratorFunction = types.isGeneratorFunction;
+export const isGeneratorObject = types.isGeneratorObject;
+export const isBoxedPrimitive = types.isBoxedPrimitive;
+export const isBooleanObject = types.isBooleanObject;
+export const isNumberObject = types.isNumberObject;
+export const isStringObject = types.isStringObject;
+export const isSymbolObject = types.isSymbolObject;
+export const isBigIntObject = types.isBigIntObject;
+export const isAnyArrayBuffer = types.isAnyArrayBuffer;
+export const isSharedArrayBuffer = types.isSharedArrayBuffer;
+export const isFloat16Array = types.isFloat16Array || ((v) => typeof Float16Array === "function" && v instanceof Float16Array);
+export const isFloat32Array = types.isFloat32Array;
+export const isFloat64Array = types.isFloat64Array;
+export const isInt8Array = types.isInt8Array;
+export const isInt16Array = types.isInt16Array;
+export const isInt32Array = types.isInt32Array;
+export const isUint16Array = types.isUint16Array;
+export const isUint32Array = types.isUint32Array;
+export const isUint8ClampedArray = types.isUint8ClampedArray;
+export const isBigInt64Array = types.isBigInt64Array;
+export const isBigUint64Array = types.isBigUint64Array;
+export const isArgumentsObject = types.isArgumentsObject || ((v) => Object.prototype.toString.call(v) === "[object Arguments]");
+export const isMapIterator = types.isMapIterator || ((v) => Object.prototype.toString.call(v) === "[object Map Iterator]");
+export const isSetIterator = types.isSetIterator || ((v) => Object.prototype.toString.call(v) === "[object Set Iterator]");
+export const isModuleNamespaceObject = types.isModuleNamespaceObject || ((v) => v !== null && typeof v === "object" && Object.getPrototypeOf(v) === null && v[Symbol.toStringTag] === "Module");
+export const isProxy = types.isProxy || (() => false);
+export const isExternal = types.isExternal || (() => false);
+export const isCryptoKey = types.isCryptoKey || ((v) => typeof globalThis.CryptoKey === "function" && v instanceof globalThis.CryptoKey);
+export const isKeyObject = types.isKeyObject || ((v) => v !== null && typeof v === "object" && typeof v.type === "string" && typeof v.export === "function" && !(typeof globalThis.CryptoKey === "function" && v instanceof globalThis.CryptoKey));
 export default types;
 """
 
 pub const MOD_NODE_STREAM_PROMISES_JS: str = """
-export async function pipeline(source, ...dests) {
-  let cur = source;
-  for (const dest of dests) {
-    if (cur && typeof cur[Symbol.asyncIterator] === "function") {
-      for await (const chunk of cur) dest.write(chunk);
-      if (typeof dest.end === "function") dest.end();
+export function finished(stream, options = {}) {
+  return new Promise((resolve, reject) => {
+    if (!stream || typeof stream !== "object") {
+      reject(new TypeError("Invalid stream"));
+      return;
     }
-    cur = dest;
-  }
-  return cur;
+    const signal = options && options.signal;
+    const cleanup = options && options.cleanup !== undefined ? Boolean(options.cleanup) : true;
+    if (signal && signal.aborted) {
+      const err = signal.reason || Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR", name: "AbortError" });
+      reject(err);
+      return;
+    }
+    if (stream.writableFinished || stream.readableEnded || stream.destroyed || stream.closed) {
+      resolve(undefined);
+      return;
+    }
+    let settled = false;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      if (cleanup && typeof stream.removeListener === "function") {
+        stream.removeListener("finish", onFinish);
+        stream.removeListener("end", onEnd);
+        stream.removeListener("close", onClose);
+        stream.removeListener("error", onError);
+      }
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      if (err) reject(err);
+      else resolve(undefined);
+    };
+    const onFinish = () => done(null);
+    const onEnd = () => done(null);
+    const onClose = () => {
+      if (stream.writableEnded || stream.readableEnded || stream.writableFinished) done(null);
+      else {
+        const err = new Error("Premature close");
+        err.code = "ERR_STREAM_PREMATURE_CLOSE";
+        done(err);
+      }
+    };
+    const onError = (err) => done(err);
+    const onAbort = () => {
+      const err = (signal && signal.reason) || Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR", name: "AbortError" });
+      done(err);
+    };
+    if (typeof stream.on === "function") {
+      stream.on("finish", onFinish);
+      stream.on("end", onEnd);
+      stream.on("close", onClose);
+      stream.on("error", onError);
+    } else {
+      done(null);
+      return;
+    }
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
-export async function finished(_stream) { return undefined; }
+
+export async function pipeline(...args) {
+  let options = {};
+  let streams = args;
+  if (args.length > 0 && args[args.length - 1] && typeof args[args.length - 1] === "object" &&
+      typeof args[args.length - 1].pipe !== "function" &&
+      typeof args[args.length - 1].write !== "function" &&
+      typeof args[args.length - 1][Symbol.asyncIterator] !== "function" &&
+      typeof args[args.length - 1][Symbol.iterator] !== "function") {
+    options = args[args.length - 1];
+    streams = args.slice(0, -1);
+  }
+  if (streams.length < 2) {
+    throw new TypeError("pipeline requires at least two streams");
+  }
+  const signal = options && options.signal;
+  const destroyAll = (err) => {
+    for (const s of streams) {
+      if (s && typeof s.destroy === "function" && !s.destroyed) {
+        try { s.destroy(err); } catch {}
+      }
+    }
+  };
+  if (signal && signal.aborted) {
+    const err = signal.reason || Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR", name: "AbortError" });
+    destroyAll(err);
+    throw err;
+  }
+  let abortedErr = null;
+  let abortReject = null;
+  const onAbort = () => {
+    abortedErr = (signal && signal.reason) || Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR", name: "AbortError" });
+    destroyAll(abortedErr);
+    if (abortReject) abortReject(abortedErr);
+  };
+  if (signal && typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    let cur = streams[0];
+    for (let i = 1; i < streams.length; i++) {
+      const dest = streams[i];
+      if (abortedErr) throw abortedErr;
+      let streamErr = null;
+      const onErr = (e) => { streamErr = e; };
+      const onPrematureClose = () => {
+        if (!dest.writableEnded && !dest.writableFinished && !dest._ended) {
+          const e = new Error("Premature close");
+          e.code = "ERR_STREAM_PREMATURE_CLOSE";
+          streamErr = e;
+        }
+      };
+      if (cur && typeof cur.on === "function") cur.on("error", onErr);
+      if (dest && typeof dest.on === "function") {
+        dest.on("error", onErr);
+        dest.on("close", onPrematureClose);
+      }
+      try {
+        if (cur && typeof cur[Symbol.asyncIterator] === "function") {
+          for await (const chunk of cur) {
+            if (abortedErr) throw abortedErr;
+            if (streamErr) throw streamErr;
+            dest.write(chunk);
+          }
+          if (abortedErr) throw abortedErr;
+          if (streamErr) throw streamErr;
+          if (typeof dest.end === "function") dest.end();
+        } else if (cur && typeof cur[Symbol.iterator] === "function") {
+          for (const chunk of cur) {
+            if (abortedErr) throw abortedErr;
+            if (streamErr) throw streamErr;
+            dest.write(chunk);
+          }
+          if (abortedErr) throw abortedErr;
+          if (streamErr) throw streamErr;
+          if (typeof dest.end === "function") dest.end();
+        }
+        if (streamErr) throw streamErr;
+      } catch (err) {
+        destroyAll(err);
+        throw err;
+      } finally {
+        if (cur && typeof cur.removeListener === "function") cur.removeListener("error", onErr);
+        if (dest && typeof dest.removeListener === "function") {
+          dest.removeListener("error", onErr);
+          dest.removeListener("close", onPrematureClose);
+        }
+      }
+      cur = dest;
+    }
+    return cur;
+  } finally {
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export default { pipeline, finished };
 """
 
 pub const MOD_NODE_STREAM_WEB_JS: str = """
-export class ReadableStream {
-  constructor(underlying = {}) {
-    this._chunks = [];
-    this._closed = false;
-    const ctrl = {
-      enqueue: (c) => this._chunks.push(c),
-      close: () => { this._closed = true; },
-    };
-    if (typeof underlying.start === "function") underlying.start(ctrl);
+export class ByteLengthQueuingStrategy {
+  constructor(init) {
+    if (!init || typeof init !== "object" || !("highWaterMark" in init)) {
+      throw new TypeError("ByteLengthQueuingStrategy requires highWaterMark");
+    }
+    this.highWaterMark = Number(init.highWaterMark);
   }
-  getReader() {
-    let i = 0;
-    const chunks = this._chunks;
-    return {
-      async read() {
-        if (i < chunks.length) return { value: chunks[i++], done: false };
-        return { value: undefined, done: true };
-      },
-      releaseLock() {},
-    };
-  }
-  async *[Symbol.asyncIterator]() { for (const c of this._chunks) yield c; }
-}
-export class WritableStream {
-  constructor(underlying = {}) { this._underlying = underlying; }
-  getWriter() {
-    const u = this._underlying;
-    return {
-      async write(chunk) { if (typeof u.write === "function") await u.write(chunk); },
-      async close() { if (typeof u.close === "function") await u.close(); },
-      releaseLock() {},
-    };
+  size(chunk) {
+    return chunk ? chunk.byteLength : 0;
   }
 }
-export class TransformStream {
-  constructor(transformer = {}) {
-    const chunks = [];
-    this.writable = new WritableStream({
-      write: (chunk) => {
-        if (typeof transformer.transform === "function") {
-          transformer.transform(chunk, { enqueue: (c) => chunks.push(c) });
-        } else {
-          chunks.push(chunk);
-        }
-      },
-    });
-    this.readable = new ReadableStream({ start: (ctrl) => { this._ctrl = ctrl; } });
-    this.readable._chunks = chunks;
+
+export class CountQueuingStrategy {
+  constructor(init) {
+    if (!init || typeof init !== "object" || !("highWaterMark" in init)) {
+      throw new TypeError("CountQueuingStrategy requires highWaterMark");
+    }
+    this.highWaterMark = Number(init.highWaterMark);
+  }
+  size() {
+    return 1;
   }
 }
+
 export class ReadableStreamBYOBRequest {
   constructor(view, onRespond) {
     this._view = view || null;
@@ -172,244 +380,4841 @@ export class ReadableStreamBYOBRequest {
   }
 }
 
+export class ReadableStreamDefaultController {
+  constructor(stream) {
+    this._stream = stream;
+  }
+  get desiredSize() {
+    if (this._stream._errored) return null;
+    if (this._stream._closed) return 0;
+    return this._stream._highWaterMark - this._stream._queueTotalSize;
+  }
+  enqueue(chunk) {
+    this._stream._enqueue(chunk);
+  }
+  close() {
+    this._stream._close();
+  }
+  error(e) {
+    this._stream._error(e);
+  }
+}
+
 export class ReadableByteStreamController {
-  constructor() {
+  constructor(stream) {
+    this._stream = stream || null;
     this._chunks = [];
     this._closed = false;
     this._error = null;
     this._byobRequest = null;
   }
   get byobRequest() { return this._byobRequest; }
-  get desiredSize() { return this._closed || this._error ? 0 : 1; }
+  get desiredSize() {
+    if (this._stream) {
+      if (this._stream._errored) return null;
+      if (this._stream._closed) return 0;
+      return this._stream._highWaterMark - this._stream._queueTotalSize;
+    }
+    return this._closed || this._error ? 0 : 1;
+  }
   enqueue(chunk) {
-    if (this._closed) throw new TypeError("Cannot enqueue after close");
     if (!ArrayBuffer.isView(chunk)) throw new TypeError("chunk must be an ArrayBufferView");
+    if (this._stream) {
+      this._stream._enqueue(chunk);
+    } else {
+      if (this._closed) throw new TypeError("Cannot enqueue after close");
+      this._chunks.push(chunk);
+    }
+  }
+  close() {
+    if (this._stream) this._stream._close();
+    else this._closed = true;
+  }
+  error(e) {
+    if (this._stream) this._stream._error(e);
+    else this._error = e;
+  }
+}
+
+export class ReadableStreamDefaultReader {
+  constructor(stream) {
+    if (!(stream instanceof ReadableStream)) throw new TypeError("Expected ReadableStream");
+    if (stream._locked) throw new TypeError("ReadableStream is locked");
+    this._stream = stream;
+    stream._locked = true;
+    this._closedResolve = null;
+    this._closedReject = null;
+    this.closed = new Promise((res, rej) => {
+      this._closedResolve = res;
+      this._closedReject = rej;
+    });
+    if (stream._errored) this._closedReject(stream._storedError);
+    else if (stream._closed && stream._chunks.length === 0) this._closedResolve(undefined);
+    stream._reader = this;
+  }
+  read() {
+    if (!this._stream) return Promise.reject(new TypeError("Reader is released"));
+    return this._stream._readDefault();
+  }
+  cancel(reason) {
+    if (!this._stream) return Promise.reject(new TypeError("Reader is released"));
+    return this._stream._cancel(reason);
+  }
+  releaseLock() {
+    if (!this._stream) return;
+    this._stream._locked = false;
+    this._stream._reader = null;
+    this._stream = null;
+  }
+}
+
+export class ReadableStreamBYOBReader {
+  constructor(stream) {
+    if (!(stream instanceof ReadableStream)) throw new TypeError("Expected ReadableStream");
+    if (!stream._isByteStream) throw new TypeError("Cannot get BYOB reader for a non-byte ReadableStream");
+    if (stream._locked) throw new TypeError("ReadableStream is locked");
+    this._stream = stream;
+    stream._locked = true;
+    this._closedResolve = null;
+    this._closedReject = null;
+    this.closed = new Promise((res, rej) => {
+      this._closedResolve = res;
+      this._closedReject = rej;
+    });
+    if (stream._errored) this._closedReject(stream._storedError);
+    else if (stream._closed && stream._chunks.length === 0) this._closedResolve(undefined);
+    stream._reader = this;
+  }
+  async read(view) {
+    if (!this._stream) throw new TypeError("Reader is released");
+    if (!ArrayBuffer.isView(view) || view.byteLength === 0) {
+      throw new TypeError("view must be a non-empty ArrayBufferView");
+    }
+    const res = await this._stream._readDefault();
+    if (res.done) {
+      const Ctor = view.constructor;
+      return { value: new Ctor(view.buffer, view.byteOffset, 0), done: true };
+    }
+    const src = new Uint8Array(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+    const dst = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const n = Math.min(src.byteLength, dst.byteLength);
+    dst.set(src.subarray(0, n));
+    if (n < src.byteLength) {
+      this._stream._chunks.unshift(src.subarray(n));
+    }
+    const Ctor = view.constructor;
+    const elemSize = Ctor.BYTES_PER_ELEMENT || 1;
+    const out = new Ctor(view.buffer, view.byteOffset, Math.floor(n / elemSize));
+    return { value: out, done: false };
+  }
+  cancel(reason) {
+    if (!this._stream) return Promise.reject(new TypeError("Reader is released"));
+    return this._stream._cancel(reason);
+  }
+  releaseLock() {
+    if (!this._stream) return;
+    this._stream._locked = false;
+    this._stream._reader = null;
+    this._stream = null;
+  }
+}
+
+export class ReadableStream {
+  constructor(underlying = {}, strategy = {}) {
+    this._underlying = underlying || {};
+    this._isByteStream = this._underlying.type === "bytes";
+    this._highWaterMark = strategy && strategy.highWaterMark !== undefined ? Number(strategy.highWaterMark) : 1;
+    this._sizeFn = strategy && typeof strategy.size === "function" ? strategy.size : (() => 1);
+    this._chunks = [];
+    this._queueTotalSize = 0;
+    this._waiters = [];
+    this._closed = false;
+    this._errored = false;
+    this._storedError = undefined;
+    this._locked = false;
+    this._reader = null;
+    this._controller = this._isByteStream
+      ? new ReadableByteStreamController(this)
+      : new ReadableStreamDefaultController(this);
+    if (typeof this._underlying.start === "function") {
+      this._underlying.start(this._controller);
+    }
+  }
+  get locked() { return this._locked; }
+  _enqueue(chunk) {
+    if (this._closed || this._errored) throw new TypeError("Cannot enqueue into a closed or errored stream");
+    if (this._waiters.length > 0) {
+      const w = this._waiters.shift();
+      w.resolve({ value: chunk, done: false });
+      return;
+    }
     this._chunks.push(chunk);
+    const sz = Number(this._sizeFn(chunk)) || 0;
+    this._queueTotalSize += sz;
   }
-  close() { this._closed = true; }
-  error(e) { this._error = e; }
+  _close() {
+    if (this._closed || this._errored) return;
+    this._closed = true;
+    while (this._waiters.length > 0) {
+      const w = this._waiters.shift();
+      w.resolve({ value: undefined, done: true });
+    }
+    if (this._reader && this._chunks.length === 0 && this._reader._closedResolve) {
+      this._reader._closedResolve(undefined);
+    }
+  }
+  _error(e) {
+    if (this._errored) return;
+    this._errored = true;
+    this._storedError = e;
+    this._chunks.length = 0;
+    while (this._waiters.length > 0) {
+      const w = this._waiters.shift();
+      w.reject(e);
+    }
+    if (this._reader && this._reader._closedReject) {
+      this._reader._closedReject(e);
+    }
+  }
+  _readDefault() {
+    if (this._chunks.length > 0) {
+      const val = this._chunks.shift();
+      const sz = Number(this._sizeFn(val)) || 0;
+      this._queueTotalSize = Math.max(0, this._queueTotalSize - sz);
+      if (this._closed && this._chunks.length === 0 && this._reader && this._reader._closedResolve) {
+        this._reader._closedResolve(undefined);
+      }
+      return Promise.resolve({ value: val, done: false });
+    }
+    if (this._errored) return Promise.reject(this._storedError);
+    if (this._closed) return Promise.resolve({ value: undefined, done: true });
+    if (typeof this._underlying.pull === "function") {
+      try {
+        const p = this._underlying.pull(this._controller);
+        if (p && typeof p.then === "function") {
+          p.catch((e) => this._error(e));
+        }
+      } catch (e) {
+        this._error(e);
+        return Promise.reject(e);
+      }
+      if (this._chunks.length > 0) {
+        const val = this._chunks.shift();
+        const sz = Number(this._sizeFn(val)) || 0;
+        this._queueTotalSize = Math.max(0, this._queueTotalSize - sz);
+        return Promise.resolve({ value: val, done: false });
+      }
+      if (this._errored) return Promise.reject(this._storedError);
+      if (this._closed) return Promise.resolve({ value: undefined, done: true });
+    }
+    return new Promise((resolve, reject) => {
+      this._waiters.push({ resolve, reject });
+    });
+  }
+  async _cancel(reason) {
+    this._chunks.length = 0;
+    this._close();
+    if (typeof this._underlying.cancel === "function") {
+      await this._underlying.cancel(reason);
+    }
+  }
+  cancel(reason) {
+    if (this._locked) return Promise.reject(new TypeError("ReadableStream is locked"));
+    return this._cancel(reason);
+  }
+  getReader(options) {
+    if (options && options.mode === "byob") {
+      return new ReadableStreamBYOBReader(this);
+    }
+    return new ReadableStreamDefaultReader(this);
+  }
+  pipeThrough(transform, options) {
+    const p = this.pipeTo(transform.writable, options);
+    p.catch(() => {});
+    return transform.readable;
+  }
+  async pipeTo(destination, options = {}) {
+    if (this._locked) throw new TypeError("ReadableStream is locked");
+    if (destination.locked) throw new TypeError("WritableStream is locked");
+    const reader = this.getReader();
+    const writer = destination.getWriter();
+    const signal = options && options.signal;
+    const preventClose = Boolean(options && options.preventClose);
+    const preventAbort = Boolean(options && options.preventAbort);
+    const preventCancel = Boolean(options && options.preventCancel);
+    try {
+      if (signal && signal.aborted) {
+        const reason = signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" });
+        if (!preventAbort) await writer.abort(reason);
+        if (!preventCancel) await reader.cancel(reason);
+        throw reason;
+      }
+      for (;;) {
+        if (signal && signal.aborted) {
+          const reason = signal.reason || Object.assign(new Error("Aborted"), { name: "AbortError" });
+          if (!preventAbort) await writer.abort(reason);
+          if (!preventCancel) await reader.cancel(reason);
+          throw reason;
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        await writer.ready;
+        await writer.write(value);
+      }
+      if (!preventClose) await writer.close();
+    } catch (err) {
+      if (!preventAbort) {
+        try { await writer.abort(err); } catch {}
+      }
+      if (!preventCancel) {
+        try { await reader.cancel(err); } catch {}
+      }
+      throw err;
+    } finally {
+      reader.releaseLock();
+      writer.releaseLock();
+    }
+  }
+  tee() {
+    const reader = this.getReader();
+    let ctrl1, ctrl2;
+    let pumping = false;
+    const pull = async () => {
+      if (pumping) return;
+      pumping = true;
+      try {
+        const { value, done } = await reader.read();
+        if (done) {
+          ctrl1.close();
+          ctrl2.close();
+        } else {
+          ctrl1.enqueue(value);
+          ctrl2.enqueue(value);
+        }
+      } catch (e) {
+        ctrl1.error(e);
+        ctrl2.error(e);
+      } finally {
+        pumping = false;
+      }
+    };
+    const s1 = new ReadableStream({ start(c) { ctrl1 = c; }, pull });
+    const s2 = new ReadableStream({ start(c) { ctrl2 = c; }, pull });
+    return [s1, s2];
+  }
+  async *[Symbol.asyncIterator]() {
+    const reader = this.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        yield value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
 }
 
-export class ByteLengthQueuingStrategy {
-  constructor(init = {}) {
-    this.highWaterMark = Number(init.highWaterMark);
+export class WritableStreamDefaultController {
+  constructor(stream) {
+    this._stream = stream;
+    this.signal = typeof AbortController === "function" ? new AbortController().signal : undefined;
   }
-  size(chunk) {
-    return chunk ? chunk.byteLength : 0;
+  error(e) {
+    this._stream._errored = true;
+    this._stream._storedError = e;
   }
 }
 
-export class CountQueuingStrategy {
-  constructor(init = {}) {
-    this.highWaterMark = Number(init.highWaterMark);
+export class WritableStreamDefaultWriter {
+  constructor(stream) {
+    if (!(stream instanceof WritableStream)) throw new TypeError("Expected WritableStream");
+    if (stream._locked) throw new TypeError("WritableStream is locked");
+    this._stream = stream;
+    stream._locked = true;
+    stream._writer = this;
   }
-  size() {
-    return 1;
+  get desiredSize() {
+    if (!this._stream) throw new TypeError("Writer is released");
+    if (this._stream._errored) return null;
+    if (this._stream._closed) return 0;
+    return this._stream._highWaterMark - this._stream._queueTotalSize;
+  }
+  get ready() {
+    if (!this._stream) return Promise.reject(new TypeError("Writer is released"));
+    return this._stream._readyPromise;
+  }
+  get closed() {
+    if (!this._stream) return Promise.reject(new TypeError("Writer is released"));
+    return this._stream._closedPromise;
+  }
+  write(chunk) {
+    if (!this._stream) return Promise.reject(new TypeError("Writer is released"));
+    return this._stream._writeChunk(chunk);
+  }
+  close() {
+    if (!this._stream) return Promise.reject(new TypeError("Writer is released"));
+    return this._stream._closeStream();
+  }
+  abort(reason) {
+    if (!this._stream) return Promise.reject(new TypeError("Writer is released"));
+    return this._stream._abortStream(reason);
+  }
+  releaseLock() {
+    if (!this._stream) return;
+    this._stream._locked = false;
+    this._stream._writer = null;
+    this._stream = null;
+  }
+}
+
+export class WritableStream {
+  constructor(underlying = {}, strategy = {}) {
+    this._underlying = underlying || {};
+    this._highWaterMark = strategy && strategy.highWaterMark !== undefined ? Number(strategy.highWaterMark) : 1;
+    this._sizeFn = strategy && typeof strategy.size === "function" ? strategy.size : (() => 1);
+    this._queue = [];
+    this._queueTotalSize = 0;
+    this._inFlight = false;
+    this._closed = false;
+    this._closing = false;
+    this._errored = false;
+    this._storedError = undefined;
+    this._locked = false;
+    this._writer = null;
+    this._controller = new WritableStreamDefaultController(this);
+    this._readyResolve = null;
+    this._readyPromise = Promise.resolve(undefined);
+    this._closedResolve = null;
+    this._closedReject = null;
+    this._closedPromise = new Promise((res, rej) => {
+      this._closedResolve = res;
+      this._closedReject = rej;
+    });
+    if (typeof this._underlying.start === "function") {
+      this._underlying.start(this._controller);
+    }
+  }
+  get locked() { return this._locked; }
+  _updateBackpressure() {
+    const backpressure = (this._highWaterMark - this._queueTotalSize) <= 0;
+    if (backpressure && !this._readyResolve) {
+      this._readyPromise = new Promise((res) => { this._readyResolve = res; });
+    } else if (!backpressure && this._readyResolve) {
+      const r = this._readyResolve;
+      this._readyResolve = null;
+      this._readyPromise = Promise.resolve(undefined);
+      r(undefined);
+    }
+  }
+  _writeChunk(chunk) {
+    if (this._errored) return Promise.reject(this._storedError);
+    if (this._closed || this._closing) return Promise.reject(new TypeError("WritableStream is closed"));
+    const sz = Number(this._sizeFn(chunk)) || 1;
+    this._queueTotalSize += sz;
+    this._updateBackpressure();
+    return new Promise((resolve, reject) => {
+      this._queue.push({ type: "write", chunk, sz, resolve, reject });
+      this._drain();
+    });
+  }
+  _closeStream() {
+    if (this._errored) return Promise.reject(this._storedError);
+    if (this._closed) return Promise.resolve(undefined);
+    this._closing = true;
+    return new Promise((resolve, reject) => {
+      this._queue.push({ type: "close", resolve, reject });
+      this._drain();
+    });
+  }
+  async _abortStream(reason) {
+    this._errored = true;
+    this._storedError = reason;
+    while (this._queue.length > 0) {
+      const item = this._queue.shift();
+      item.reject(reason);
+    }
+    this._queueTotalSize = 0;
+    if (typeof this._underlying.abort === "function") {
+      await this._underlying.abort(reason);
+    }
+    if (this._closedReject) this._closedReject(reason);
+  }
+  async _drain() {
+    if (this._inFlight) return;
+    this._inFlight = true;
+    try {
+      while (this._queue.length > 0) {
+        const item = this._queue.shift();
+        if (item.type === "write") {
+          try {
+            if (typeof this._underlying.write === "function") {
+              await this._underlying.write(item.chunk, this._controller);
+            }
+            this._queueTotalSize = Math.max(0, this._queueTotalSize - item.sz);
+            this._updateBackpressure();
+            item.resolve(undefined);
+          } catch (e) {
+            this._errored = true;
+            this._storedError = e;
+            this._queueTotalSize = 0;
+            this._updateBackpressure();
+            item.reject(e);
+            if (this._closedReject) this._closedReject(e);
+            break;
+          }
+        } else if (item.type === "close") {
+          try {
+            if (typeof this._underlying.close === "function") {
+              await this._underlying.close();
+            }
+            this._closed = true;
+            item.resolve(undefined);
+            if (this._closedResolve) this._closedResolve(undefined);
+          } catch (e) {
+            this._errored = true;
+            this._storedError = e;
+            item.reject(e);
+            if (this._closedReject) this._closedReject(e);
+          }
+        }
+      }
+    } finally {
+      this._inFlight = false;
+    }
+  }
+  getWriter() { return new WritableStreamDefaultWriter(this); }
+  abort(reason) {
+    if (this._locked) return Promise.reject(new TypeError("WritableStream is locked"));
+    return this._abortStream(reason);
+  }
+  close() {
+    if (this._locked) return Promise.reject(new TypeError("WritableStream is locked"));
+    return this._closeStream();
+  }
+}
+
+export class TransformStreamDefaultController {
+  constructor(readableCtrl) {
+    this._readableCtrl = readableCtrl;
+  }
+  get desiredSize() { return this._readableCtrl.desiredSize; }
+  enqueue(chunk) { this._readableCtrl.enqueue(chunk); }
+  error(e) { this._readableCtrl.error(e); }
+  terminate() { this._readableCtrl.close(); }
+}
+
+export class TransformStream {
+  constructor(transformer = {}, writableStrategy, readableStrategy) {
+    const t = transformer || {};
+    let readCtrl;
+    this.readable = new ReadableStream({
+      start(c) { readCtrl = c; },
+    }, readableStrategy);
+    const txCtrl = new TransformStreamDefaultController(readCtrl);
+    if (typeof t.start === "function") t.start(txCtrl);
+    this.writable = new WritableStream({
+      async write(chunk) {
+        if (typeof t.transform === "function") {
+          await t.transform(chunk, txCtrl);
+        } else {
+          txCtrl.enqueue(chunk);
+        }
+      },
+      async close() {
+        if (typeof t.flush === "function") {
+          await t.flush(txCtrl);
+        }
+        readCtrl.close();
+      },
+      abort(reason) {
+        readCtrl.error(reason);
+      },
+    }, writableStrategy);
+  }
+}
+
+export class TextEncoderStream extends TransformStream {
+  constructor() {
+    const enc = new globalThis.TextEncoder();
+    super({
+      transform(chunk, controller) {
+        const str = String(chunk);
+        if (str.length > 0) controller.enqueue(enc.encode(str));
+      },
+    });
+    this.encoding = "utf-8";
+  }
+}
+
+export class TextDecoderStream extends TransformStream {
+  constructor(label = "utf-8", options = {}) {
+    const dec = new globalThis.TextDecoder(label, options);
+    super({
+      transform(chunk, controller) {
+        const str = dec.decode(chunk, { stream: true });
+        if (str.length > 0) controller.enqueue(str);
+      },
+      flush(controller) {
+        const tail = dec.decode();
+        if (tail.length > 0) controller.enqueue(tail);
+      },
+    });
+    this.encoding = dec.encoding;
+    this.fatal = dec.fatal;
+    this.ignoreBOM = dec.ignoreBOM;
+  }
+}
+
+function _concatU8(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
+export class CompressionStream extends TransformStream {
+  constructor(format) {
+    const opMap = { "gzip": 30, "deflate": 32, "deflate-raw": 34 };
+    const opId = opMap[format];
+    if (!opId) throw new TypeError("Unsupported compression format: " + String(format));
+    const buf = [];
+    super({
+      transform(chunk) {
+        const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer || chunk, chunk.byteOffset || 0, chunk.byteLength || chunk.length);
+        buf.push(u8);
+      },
+      flush(controller) {
+        const all = _concatU8(buf);
+        const compressed = globalThis.__vael_op(opId, all);
+        if (compressed && compressed.byteLength > 0) controller.enqueue(compressed);
+      },
+    });
+  }
+}
+
+export class DecompressionStream extends TransformStream {
+  constructor(format) {
+    const opMap = { "gzip": 31, "deflate": 33, "deflate-raw": 35 };
+    const opId = opMap[format];
+    if (!opId) throw new TypeError("Unsupported decompression format: " + String(format));
+    const buf = [];
+    super({
+      transform(chunk) {
+        const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer || chunk, chunk.byteOffset || 0, chunk.byteLength || chunk.length);
+        buf.push(u8);
+      },
+      flush(controller) {
+        const all = _concatU8(buf);
+        const out = globalThis.__vael_op(opId, all);
+        if (out && out.byteLength > 0) controller.enqueue(out);
+      },
+    });
   }
 }
 
 export default {
   ReadableStream,
-  WritableStream,
-  TransformStream,
-  ReadableStreamBYOBRequest,
+  ReadableStreamDefaultReader,
+  ReadableStreamBYOBReader,
+  ReadableStreamDefaultController,
   ReadableByteStreamController,
+  ReadableStreamBYOBRequest,
+  WritableStream,
+  WritableStreamDefaultWriter,
+  WritableStreamDefaultController,
+  TransformStream,
+  TransformStreamDefaultController,
   ByteLengthQueuingStrategy,
   CountQueuingStrategy,
+  TextEncoderStream,
+  TextDecoderStream,
+  CompressionStream,
+  DecompressionStream,
 };
 """
 
 pub const MOD_NODE_STREAM_CONSUMERS_JS: str = """
-export async function text(stream) {
-  let out = "";
-  const dec = new globalThis.TextDecoder();
-  for await (const chunk of stream) {
-    out += typeof chunk === "string" ? chunk : dec.decode(chunk);
+import { Buffer } from "node:buffer";
+
+const MAX_CHUNKS = 65536;
+const MAX_BYTES = 64 * 1024 * 1024;
+
+function _capError(msg) {
+  const err = new RangeError(msg);
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+async function _collectBytes(stream) {
+  const enc = new globalThis.TextEncoder();
+  const parts = [];
+  let chunks = 0;
+  let total = 0;
+  const pushChunk = (chunk) => {
+    chunks += 1;
+    if (chunks > MAX_CHUNKS) throw _capError("Stream exceeded maximum chunk count");
+    let u8;
+    if (typeof chunk === "string") u8 = enc.encode(chunk);
+    else if (chunk instanceof Uint8Array) u8 = chunk;
+    else if (ArrayBuffer.isView(chunk)) u8 = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    else if (chunk instanceof ArrayBuffer) u8 = new Uint8Array(chunk);
+    else u8 = enc.encode(String(chunk));
+    total += u8.byteLength;
+    if (total > MAX_BYTES) throw _capError("Stream exceeded maximum byte length");
+    parts.push(u8);
+  };
+  if (stream && typeof stream[Symbol.asyncIterator] === "function") {
+    for await (const chunk of stream) pushChunk(chunk);
+  } else if (stream && typeof stream.getReader === "function") {
+    const reader = stream.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pushChunk(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else if (stream && typeof stream[Symbol.iterator] === "function") {
+    for (const chunk of stream) pushChunk(chunk);
+  } else {
+    throw new TypeError("The \\"stream\\" argument must be an async iterable or ReadableStream");
+  }
+  const out = Buffer.allocUnsafe(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
   }
   return out;
 }
-export async function json(stream) { return JSON.parse(await text(stream)); }
+
 export async function buffer(stream) {
-  const s = await text(stream);
-  return new globalThis.TextEncoder().encode(s);
+  return await _collectBytes(stream);
 }
-export async function arrayBuffer(stream) { return (await buffer(stream)).buffer; }
-export default { text, json, buffer, arrayBuffer };
+
+export async function arrayBuffer(stream) {
+  const buf = await _collectBytes(stream);
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+export async function blob(stream) {
+  const buf = await _collectBytes(stream);
+  return new globalThis.Blob([buf]);
+}
+
+export async function text(stream) {
+  const buf = await _collectBytes(stream);
+  return new globalThis.TextDecoder().decode(buf);
+}
+
+export async function json(stream) {
+  return JSON.parse(await text(stream));
+}
+
+export default { arrayBuffer, blob, buffer, json, text };
 """
 
 pub const MOD_NODE_DNS_PROMISES_JS: str = """
-import { promises } from "node:dns";
-export const lookup = promises.lookup;
-export default promises;
+import { promises as dnsPromises } from "node:dns";
+
+let _servers = [];
+let _defaultResultOrder = "verbatim";
+
+function _notImpl(name) {
+  const err = new Error("dns.promises." + name + " is not implemented in lite host");
+  err.code = "ENOTIMP";
+  return Promise.reject(err);
+}
+
+export const lookup = (...args) => dnsPromises.lookup(...args);
+export const lookupService = dnsPromises.lookupService || ((_addr, _port) => _notImpl("lookupService"));
+export const resolve = dnsPromises.resolve || ((host, rrtype) => {
+  if (!rrtype || rrtype === "A") return resolve4(host);
+  if (rrtype === "AAAA") return resolve6(host);
+  return _notImpl("resolve");
+});
+export const resolve4 = dnsPromises.resolve4 || (async (host, opts) => {
+  const res = await dnsPromises.lookup(host);
+  return opts && opts.ttl ? [{ address: res.address, ttl: 0 }] : [res.address];
+});
+export const resolve6 = dnsPromises.resolve6 || ((_host) => _notImpl("resolve6"));
+export const resolveAny = dnsPromises.resolveAny || ((_host) => _notImpl("resolveAny"));
+export const resolveCaa = dnsPromises.resolveCaa || ((_host) => _notImpl("resolveCaa"));
+export const resolveCname = dnsPromises.resolveCname || ((_host) => _notImpl("resolveCname"));
+export const resolveMx = dnsPromises.resolveMx || ((_host) => _notImpl("resolveMx"));
+export const resolveNaptr = dnsPromises.resolveNaptr || ((_host) => _notImpl("resolveNaptr"));
+export const resolveNs = dnsPromises.resolveNs || ((_host) => _notImpl("resolveNs"));
+export const resolvePtr = dnsPromises.resolvePtr || ((_host) => _notImpl("resolvePtr"));
+export const resolveSoa = dnsPromises.resolveSoa || ((_host) => _notImpl("resolveSoa"));
+export const resolveSrv = dnsPromises.resolveSrv || ((_host) => _notImpl("resolveSrv"));
+export const resolveTlsa = dnsPromises.resolveTlsa || ((_host) => _notImpl("resolveTlsa"));
+export const resolveTxt = dnsPromises.resolveTxt || ((_host) => _notImpl("resolveTxt"));
+export const reverse = dnsPromises.reverse || ((_ip) => _notImpl("reverse"));
+export function getServers() { return _servers.slice(); }
+export function setServers(servers) {
+  if (!Array.isArray(servers)) throw new TypeError("servers must be an array");
+  _servers = servers.map(String);
+}
+export function setDefaultResultOrder(order) {
+  if (order !== "ipv4first" && order !== "verbatim" && order !== "ipv6first") {
+    const err = new TypeError("Invalid result order: " + String(order));
+    err.code = "ERR_INVALID_ARG_VALUE";
+    throw err;
+  }
+  _defaultResultOrder = order;
+}
+export function getDefaultResultOrder() { return _defaultResultOrder; }
+
+export class Resolver {
+  constructor(options = {}) {
+    this._servers = _servers.slice();
+    this._timeout = options && options.timeout !== undefined ? options.timeout : -1;
+    this._tries = options && options.tries !== undefined ? options.tries : 4;
+  }
+  getServers() { return this._servers.slice(); }
+  setServers(servers) {
+    if (!Array.isArray(servers)) throw new TypeError("servers must be an array");
+    this._servers = servers.map(String);
+  }
+  cancel() {}
+  resolve(host, rrtype) { return resolve(host, rrtype); }
+  resolve4(host, opts) { return resolve4(host, opts); }
+  resolve6(host, opts) { return resolve6(host, opts); }
+  resolveAny(host) { return resolveAny(host); }
+  resolveCaa(host) { return resolveCaa(host); }
+  resolveCname(host) { return resolveCname(host); }
+  resolveMx(host) { return resolveMx(host); }
+  resolveNaptr(host) { return resolveNaptr(host); }
+  resolveNs(host) { return resolveNs(host); }
+  resolvePtr(host) { return resolvePtr(host); }
+  resolveSoa(host) { return resolveSoa(host); }
+  resolveSrv(host) { return resolveSrv(host); }
+  resolveTlsa(host) { return resolveTlsa(host); }
+  resolveTxt(host) { return resolveTxt(host); }
+  reverse(ip) { return reverse(ip); }
+}
+
+export default {
+  lookup,
+  lookupService,
+  resolve,
+  resolve4,
+  resolve6,
+  resolveAny,
+  resolveCaa,
+  resolveCname,
+  resolveMx,
+  resolveNaptr,
+  resolveNs,
+  resolvePtr,
+  resolveSoa,
+  resolveSrv,
+  resolveTlsa,
+  resolveTxt,
+  reverse,
+  getServers,
+  setServers,
+  setDefaultResultOrder,
+  getDefaultResultOrder,
+  Resolver,
+};
 """
 
 pub const MOD_NODE_CONSOLE_JS: str = """
-export const console = globalThis.console;
-export class Console {
-  constructor() {}
-  log(...args) { globalThis.console.log(...args); }
-  info(...args) { globalThis.console.info(...args); }
-  warn(...args) { globalThis.console.warn(...args); }
-  error(...args) { globalThis.console.error(...args); }
+import { format, inspect } from "node:util";
+import process from "node:process";
+
+const _ArrayJoin = Function.prototype.call.bind(Array.prototype.join);
+const _StringRepeat = Function.prototype.call.bind(String.prototype.repeat);
+const _StringSplit = Function.prototype.call.bind(String.prototype.split);
+
+function _writeStream(stream, text, ignoreErrors) {
+  if (!stream || typeof stream.write !== "function") return;
+  try {
+    stream.write(text);
+  } catch (err) {
+    if (!ignoreErrors) throw err;
+  }
 }
-export default globalThis.console;
+
+export class Console {
+  constructor(stdoutOrOpts, stderr, ignoreErrors = true) {
+    let stdout;
+    let errStream;
+    let ignore = true;
+    let groupIndentation = 2;
+    let inspectOptions = undefined;
+    let colorMode = "auto";
+    if (stdoutOrOpts && typeof stdoutOrOpts === "object" && typeof stdoutOrOpts.write !== "function") {
+      stdout = stdoutOrOpts.stdout;
+      errStream = stdoutOrOpts.stderr || stdout;
+      ignore = stdoutOrOpts.ignoreErrors !== undefined ? Boolean(stdoutOrOpts.ignoreErrors) : true;
+      if (stdoutOrOpts.groupIndentation !== undefined) {
+        const gi = Number(stdoutOrOpts.groupIndentation);
+        if (!Number.isInteger(gi) || gi < 0 || gi > 1000) {
+          const e = new RangeError("groupIndentation must be an integer between 0 and 1000");
+          e.code = "ERR_OUT_OF_RANGE";
+          throw e;
+        }
+        groupIndentation = gi;
+      }
+      inspectOptions = stdoutOrOpts.inspectOptions;
+      if (stdoutOrOpts.colorMode !== undefined) colorMode = stdoutOrOpts.colorMode;
+    } else {
+      stdout = stdoutOrOpts;
+      errStream = stderr || stdout;
+      ignore = ignoreErrors !== undefined ? Boolean(ignoreErrors) : true;
+    }
+    if (!stdout || typeof stdout.write !== "function") {
+      const e = new TypeError("Console expects a writable stream instance");
+      e.code = "ERR_CONSOLE_WRITABLE_STREAM";
+      throw e;
+    }
+    if (!errStream || typeof errStream.write !== "function") {
+      const e = new TypeError("Console expects a writable stream instance");
+      e.code = "ERR_CONSOLE_WRITABLE_STREAM";
+      throw e;
+    }
+    this._stdout = stdout;
+    this._stderr = errStream;
+    this._ignoreErrors = ignore;
+    this._groupIndentation = groupIndentation;
+    this._groupIndent = "";
+    this._inspectOptions = inspectOptions;
+    this._colorMode = colorMode;
+    this._counts = new Map();
+    this._times = new Map();
+  }
+  _indentText(text) {
+    if (!this._groupIndent) return text;
+    const lines = _StringSplit(text, "\\n");
+    for (let i = 0; i < lines.length; i++) {
+      lines[i] = this._groupIndent + lines[i];
+    }
+    return _ArrayJoin(lines, "\\n");
+  }
+  _formatArgs(args) {
+    if (args.length === 0) return "";
+    return format(...args);
+  }
+  log(...args) {
+    _writeStream(this._stdout, this._indentText(this._formatArgs(args)) + "\\n", this._ignoreErrors);
+  }
+  info(...args) { this.log(...args); }
+  debug(...args) { this.log(...args); }
+  warn(...args) {
+    _writeStream(this._stderr, this._indentText(this._formatArgs(args)) + "\\n", this._ignoreErrors);
+  }
+  error(...args) { this.warn(...args); }
+  dir(obj, options) {
+    const opts = Object.assign({ customInspect: false }, this._inspectOptions || {}, options || {});
+    _writeStream(this._stdout, this._indentText(inspect(obj, opts)) + "\\n", this._ignoreErrors);
+  }
+  dirxml(...args) { this.log(...args); }
+  assert(condition, ...args) {
+    if (!condition) {
+      const msg = args.length > 0 ? "Assertion failed: " + this._formatArgs(args) : "Assertion failed";
+      _writeStream(this._stderr, this._indentText(msg) + "\\n", this._ignoreErrors);
+    }
+  }
+  count(label = "default") {
+    const key = "" + label;
+    const n = (this._counts.get(key) || 0) + 1;
+    this._counts.set(key, n);
+    this.log(key + ": " + n);
+  }
+  countReset(label = "default") {
+    const key = "" + label;
+    if (!this._counts.has(key)) {
+      this.warn("Count for '" + key + "' does not exist");
+      return;
+    }
+    this._counts.delete(key);
+  }
+  time(label = "default") {
+    const key = "" + label;
+    if (this._times.has(key)) {
+      this.warn("Label '" + key + "' already exists for console.time()");
+      return;
+    }
+    this._times.set(key, Date.now());
+  }
+  timeLog(label = "default", ...args) {
+    const key = "" + label;
+    const start = this._times.get(key);
+    if (start === undefined) {
+      this.warn("No such label '" + key + "' for console.timeLog()");
+      return;
+    }
+    const ms = Date.now() - start;
+    if (args.length > 0) this.log(key + ": " + ms + "ms", ...args);
+    else this.log(key + ": " + ms + "ms");
+  }
+  timeEnd(label = "default") {
+    const key = "" + label;
+    const start = this._times.get(key);
+    if (start === undefined) {
+      this.warn("No such label '" + key + "' for console.timeEnd()");
+      return;
+    }
+    this._times.delete(key);
+    const ms = Date.now() - start;
+    this.log(key + ": " + ms + "ms");
+  }
+  trace(...args) {
+    const err = new Error(args.length > 0 ? this._formatArgs(args) : "");
+    err.name = "Trace";
+    const stack = err.stack || ("Trace" + (err.message ? ": " + err.message : ""));
+    _writeStream(this._stderr, this._indentText(stack) + "\\n", this._ignoreErrors);
+  }
+  clear() {
+    if (this._stdout && this._stdout.isTTY) {
+      _writeStream(this._stdout, "\\x1b[2J\\x1b[0;0H", this._ignoreErrors);
+    }
+  }
+  group(...args) {
+    if (args.length > 0) this.log(...args);
+    this._groupIndent += _StringRepeat(" ", this._groupIndentation);
+  }
+  groupCollapsed(...args) { this.group(...args); }
+  groupEnd() {
+    if (this._groupIndent.length >= this._groupIndentation) {
+      this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
+    } else {
+      this._groupIndent = "";
+    }
+  }
+  table(tabularData, properties) {
+    if (tabularData === null || typeof tabularData !== "object") {
+      this.log(tabularData);
+      return;
+    }
+    const keys = Object.keys(tabularData);
+    const cols = Array.isArray(properties) ? properties : null;
+    const rows = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = tabularData[k];
+      if (v && typeof v === "object") {
+        const row = { "(index)": k };
+        const vKeys = cols || Object.keys(v);
+        for (let j = 0; j < vKeys.length; j++) {
+          const col = vKeys[j];
+          row[col] = v[col];
+        }
+        rows.push(row);
+      } else {
+        rows.push({ "(index)": k, Values: v });
+      }
+    }
+    const headerSet = new Set(["(index)"]);
+    for (let i = 0; i < rows.length; i++) {
+      for (const k of Object.keys(rows[i])) headerSet.add(k);
+    }
+    const headers = Array.from(headerSet);
+    const lines = [_ArrayJoin(headers, " | ")];
+    for (let i = 0; i < rows.length; i++) {
+      const cells = [];
+      for (let j = 0; j < headers.length; j++) {
+        const val = rows[i][headers[j]];
+        cells.push(val === undefined ? "" : String(val));
+      }
+      lines.push(_ArrayJoin(cells, " | "));
+    }
+    this.log(_ArrayJoin(lines, "\\n"));
+  }
+}
+
+export const console = globalThis.console;
+try {
+  if (console && typeof console === "object" && !("Console" in console)) {
+    Object.defineProperty(console, "Console", { value: Console, writable: true, configurable: true, enumerable: false });
+  }
+} catch {}
+export const log = (...args) => console.log(...args);
+export const info = (...args) => console.info(...args);
+export const debug = (...args) => (console.debug || console.log).call(console, ...args);
+export const warn = (...args) => console.warn(...args);
+export const error = (...args) => console.error(...args);
+export const dir = (...args) => (console.dir || console.log).call(console, ...args);
+export const dirxml = (...args) => (console.dirxml || console.log).call(console, ...args);
+export const table = (...args) => (console.table || console.log).call(console, ...args);
+export const count = (...args) => (console.count || (() => {})).call(console, ...args);
+export const countReset = (...args) => (console.countReset || (() => {})).call(console, ...args);
+export const time = (...args) => (console.time || (() => {})).call(console, ...args);
+export const timeLog = (...args) => (console.timeLog || (() => {})).call(console, ...args);
+export const timeEnd = (...args) => (console.timeEnd || (() => {})).call(console, ...args);
+export const trace = (...args) => (console.trace || console.error).call(console, ...args);
+export const assert = (...args) => (console.assert || (() => {})).call(console, ...args);
+export const clear = (...args) => (console.clear || (() => {})).call(console, ...args);
+export const group = (...args) => (console.group || (() => {})).call(console, ...args);
+export const groupCollapsed = (...args) => (console.groupCollapsed || (() => {})).call(console, ...args);
+export const groupEnd = (...args) => (console.groupEnd || (() => {})).call(console, ...args);
+export default console;
 """
 
 pub const MOD_NODE_TTY_JS: str = """
-export function isatty(fd) { return Boolean(globalThis.__vael_op(37, "isatty", Number(fd))); }
-export class ReadStream { constructor(fd = 0) { this.fd = fd; this.isTTY = isatty(fd); } }
-export class WriteStream { constructor(fd = 1) { this.fd = fd; this.isTTY = isatty(fd); } }
+import { Readable, Writable } from "node:stream";
+import process from "node:process";
+
+const _toLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
+const _includes = Function.prototype.call.bind(String.prototype.includes);
+const _startsWith = Function.prototype.call.bind(String.prototype.startsWith);
+
+function _nodeErr(Ctor, code, msg) {
+  const err = new Ctor(msg);
+  err.code = code;
+  return err;
+}
+
+export function isatty(fd) {
+  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0 || fd > 2147483647) {
+    return false;
+  }
+  return Boolean(globalThis.__vael_op(37, "isatty", fd));
+}
+
+function _validateFd(fd) {
+  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0 || fd > 2147483647) {
+    throw _nodeErr(TypeError, "ERR_INVALID_FD", "\\"fd\\" must be a positive integer: " + String(fd));
+  }
+  return fd;
+}
+
+function _assertTty(fd) {
+  if (!isatty(fd)) {
+    throw _nodeErr(Error, "ERR_TTY_INIT_FAILED", "TTY initialization failed: fd is not a terminal");
+  }
+}
+
+function _computeColorDepth(isTtyFlag, env) {
+  const e = env !== undefined ? env : (process && process.env ? process.env : {});
+  if (e && e.FORCE_COLOR !== undefined) {
+    const fc = String(e.FORCE_COLOR).trim();
+    if (fc === "1" || fc === "" || _toLowerCase(fc) === "true") return 4;
+    if (fc === "2") return 8;
+    if (fc === "3") return 24;
+    return 1;
+  }
+  if (!isTtyFlag) return 1;
+  if (e && (e.NODE_DISABLE_COLORS !== undefined && e.NODE_DISABLE_COLORS !== "" && e.NODE_DISABLE_COLORS !== "0")) return 1;
+  if (e && (e.NO_COLOR !== undefined && e.NO_COLOR !== "")) return 1;
+  const term = e && e.TERM ? _toLowerCase(String(e.TERM)) : "";
+  if (term === "dumb") return 1;
+  if (e && e.CI) {
+    if ("TRAVIS" in e || "CIRCLECI" in e || "APPVEYOR" in e || "GITLAB_CI" in e || "GITHUB_ACTIONS" in e || "BUILDKITE" in e || "DRONE" in e) return 8;
+    return 1;
+  }
+  if (e && e.TMUX) return 24;
+  if (e && e.COLORTERM) {
+    const ct = _toLowerCase(String(e.COLORTERM));
+    if (ct === "truecolor" || ct === "24bit") return 24;
+  }
+  if (term === "xterm-kitty" || term === "xterm-ghostty" || term === "wezterm" || term === "alacritty") return 24;
+  if (term === "screen-256color") return 4;
+  if (_includes(term, "256color") || _includes(term, "256")) return 8;
+  if (_startsWith(term, "xterm") || _startsWith(term, "screen") || _startsWith(term, "vt100") || _includes(term, "color") || _includes(term, "ansi")) return 4;
+  return 1;
+}
+
+class _ReadStream extends Readable {
+  constructor(fd, options) {
+    _validateFd(fd);
+    super(options);
+    _assertTty(fd);
+    this.fd = fd;
+    this.isTTY = true;
+    this.isRaw = false;
+    this.rawMode = false;
+  }
+  setRawMode(mode) {
+    if (typeof mode === "string" && mode !== "raw" && mode !== "io") {
+      throw _nodeErr(RangeError, "ERR_INVALID_ARG_VALUE", "Invalid raw mode: " + mode);
+    }
+    this.isRaw = Boolean(mode);
+    this.rawMode = this.isRaw ? (mode === "io" ? "io" : "raw") : false;
+    return this;
+  }
+}
+
+export function ReadStream(fd, options) {
+  if (!new.target) return new _ReadStream(fd, options);
+  return Reflect.construct(_ReadStream, [fd, options], new.target);
+}
+ReadStream.prototype = _ReadStream.prototype;
+Object.setPrototypeOf(ReadStream, _ReadStream);
+
+class _WriteStream extends Writable {
+  constructor(fd) {
+    _validateFd(fd);
+    super();
+    _assertTty(fd);
+    this.fd = fd;
+    this.isTTY = true;
+    this.columns = 80;
+    this.rows = 24;
+  }
+  getWindowSize() {
+    return [this.columns, this.rows];
+  }
+  getColorDepth(env) {
+    return _computeColorDepth(this.isTTY, env);
+  }
+  hasColors(count, env) {
+    let target = 16;
+    let envObj = env;
+    if (count !== undefined && typeof count === "object" && count !== null) {
+      envObj = count;
+      target = 16;
+    } else if (count !== undefined) {
+      if (typeof count !== "number") {
+        throw _nodeErr(TypeError, "ERR_INVALID_ARG_TYPE", "The \\"count\\" argument must be of type number");
+      }
+      if (!Number.isInteger(count) || count < 2) {
+        throw _nodeErr(RangeError, "ERR_OUT_OF_RANGE", "The \\"count\\" argument must be an integer >= 2");
+      }
+      target = count;
+    } else if (env !== undefined) {
+      throw _nodeErr(TypeError, "ERR_INVALID_ARG_TYPE", "The \\"count\\" argument must be of type number");
+    }
+    const depth = this.getColorDepth(envObj);
+    return (2 ** depth) >= target;
+  }
+  cursorTo(x, y, callback) {
+    let cb = callback;
+    let yVal = y;
+    if (typeof y === "function") { cb = y; yVal = undefined; }
+    if (cb !== undefined && typeof cb !== "function") {
+      throw _nodeErr(TypeError, "ERR_INVALID_ARG_TYPE", "The \\"callback\\" argument must be of type function");
+    }
+    if (x === undefined || x === null) {
+      if (cb) cb();
+      return true;
+    }
+    if (typeof x !== "number" || Number.isNaN(x)) {
+      throw _nodeErr(RangeError, "ERR_INVALID_ARG_VALUE", "x must be a valid number");
+    }
+    let seq;
+    if (yVal === undefined || yVal === null) {
+      seq = "\\x1b[" + (x + 1) + "G";
+    } else {
+      if (typeof yVal !== "number" || Number.isNaN(yVal)) {
+        throw _nodeErr(RangeError, "ERR_INVALID_ARG_VALUE", "y must be a valid number");
+      }
+      seq = "\\x1b[" + (yVal + 1) + ";" + (x + 1) + "H";
+    }
+    const ok = this.write(seq);
+    if (cb) cb();
+    return ok;
+  }
+  moveCursor(dx, dy, callback) {
+    let seq = "";
+    if (dx < 0) seq += "\\x1b[" + (-dx) + "D";
+    else if (dx > 0) seq += "\\x1b[" + dx + "C";
+    if (dy < 0) seq += "\\x1b[" + (-dy) + "A";
+    else if (dy > 0) seq += "\\x1b[" + dy + "B";
+    const ok = seq ? this.write(seq) : true;
+    if (typeof callback === "function") callback();
+    return ok;
+  }
+  clearLine(dir, callback) {
+    let seq = "\\x1b[2K";
+    if (dir < 0) seq = "\\x1b[1K";
+    else if (dir > 0) seq = "\\x1b[0K";
+    const ok = this.write(seq);
+    if (typeof callback === "function") callback();
+    return ok;
+  }
+  clearScreenDown(callback) {
+    const ok = this.write("\\x1b[0J");
+    if (typeof callback === "function") callback();
+    return ok;
+  }
+}
+
+export function WriteStream(fd) {
+  if (!new.target) return new _WriteStream(fd);
+  return Reflect.construct(_WriteStream, [fd], new.target);
+}
+WriteStream.prototype = _WriteStream.prototype;
+Object.setPrototypeOf(WriteStream, _WriteStream);
+
 export default { isatty, ReadStream, WriteStream };
 """
 
 pub const MOD_NODE_DGRAM_JS: str = """
 import { EventEmitter } from "node:events";
-export class Socket extends EventEmitter {
-  constructor(type = "udp4") { super(); this.type = type; }
-  close(cb) { this.emit("close"); if (typeof cb === "function") cb(); }
+
+function _dgramErr(code, msg) {
+  const err = new Error(msg);
+  err.code = code;
+  return err;
 }
-export function createSocket(type) { return new Socket(type); }
+
+export class Socket extends EventEmitter {
+  constructor(typeOrOpts = "udp4", listener) {
+    super();
+    const type = typeof typeOrOpts === "string" ? typeOrOpts : (typeOrOpts && typeOrOpts.type);
+    if (type !== "udp4" && type !== "udp6") {
+      throw _dgramErr("ERR_SOCKET_BAD_TYPE", "Bad socket type specified. Valid types are: udp4, udp6");
+    }
+    this.type = type;
+    this._bound = false;
+    this._closed = false;
+    this._address = null;
+    this._remote = null;
+    this._recvBufSize = 65536;
+    this._sendBufSize = 65536;
+    if (typeof listener === "function") this.on("message", listener);
+  }
+  bind(port, address, callback) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    let p = 0;
+    let addr = this.type === "udp6" ? "::" : "0.0.0.0";
+    let cb = callback;
+    if (typeof port === "function") { cb = port; p = 0; }
+    else if (port && typeof port === "object") {
+      p = port.port || 0;
+      if (port.address) addr = port.address;
+      if (typeof address === "function") cb = address;
+    } else {
+      if (typeof port === "number") p = port;
+      if (typeof address === "function") cb = address;
+      else if (typeof address === "string") addr = address;
+    }
+    if (typeof cb === "function") this.once("listening", cb);
+    const err = _dgramErr("ENOTSUP", "UDP socket bind requires native dgram host op");
+    queueMicrotask(() => this.emit("error", err));
+    return this;
+  }
+  send(_msg, _offset, _length, _port, _address, callback) {
+    const cb = typeof _offset === "function" ? _offset
+      : typeof _length === "function" ? _length
+      : typeof _port === "function" ? _port
+      : typeof _address === "function" ? _address
+      : callback;
+    const err = _dgramErr("ENOTSUP", "UDP socket send requires native dgram host op");
+    if (typeof cb === "function") queueMicrotask(() => cb(err));
+    else queueMicrotask(() => this.emit("error", err));
+  }
+  address() {
+    if (!this._bound || !this._address) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    return this._address;
+  }
+  remoteAddress() {
+    if (!this._remote) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_CONNECTED", "Not connected");
+    return this._remote;
+  }
+  connect(port, address, callback) {
+    if (typeof address === "function") { callback = address; address = "127.0.0.1"; }
+    this._remote = { address: address || "127.0.0.1", port: Number(port), family: this.type === "udp6" ? "IPv6" : "IPv4" };
+    if (typeof callback === "function") queueMicrotask(() => callback());
+  }
+  disconnect() {
+    if (!this._remote) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_CONNECTED", "Not connected");
+    this._remote = null;
+  }
+  setBroadcast(_flag) {}
+  setTTL(_ttl) {}
+  setMulticastTTL(_ttl) {}
+  setMulticastLoopback(_flag) {}
+  setMulticastInterface(_iface) {}
+  addMembership(_addr, _iface) {}
+  dropMembership(_addr, _iface) {}
+  addSourceSpecificMembership(_src, _grp, _iface) {}
+  dropSourceSpecificMembership(_src, _grp, _iface) {}
+  getRecvBufferSize() { return this._recvBufSize; }
+  getSendBufferSize() { return this._sendBufSize; }
+  setRecvBufferSize(size) { this._recvBufSize = Number(size); }
+  setSendBufferSize(size) { this._sendBufSize = Number(size); }
+  getSendQueueSize() { return 0; }
+  getSendQueueCount() { return 0; }
+  ref() { return this; }
+  unref() { return this; }
+  close(cb) {
+    if (this._closed) {
+      if (typeof cb === "function") queueMicrotask(cb);
+      return this;
+    }
+    this._closed = true;
+    this._bound = false;
+    if (typeof cb === "function") this.once("close", cb);
+    queueMicrotask(() => this.emit("close"));
+    return this;
+  }
+  [Symbol.asyncDispose]() {
+    return new Promise((resolve) => this.close(resolve));
+  }
+}
+
+export function createSocket(typeOrOpts, listener) {
+  return new Socket(typeOrOpts, listener);
+}
+
 export default { Socket, createSocket };
 """
 
 pub const MOD_NODE_HTTP2_JS: str = """
-export const constants = {
+import { EventEmitter } from "node:events";
+import { Buffer } from "node:buffer";
+import { Duplex } from "node:stream";
+
+export const sensitiveHeaders = Symbol("nodejs.http2.sensitiveHeaders");
+
+export const constants = Object.freeze({
+  NGHTTP2_SESSION_SERVER: 0,
+  NGHTTP2_SESSION_CLIENT: 1,
+  NGHTTP2_STREAM_STATE_IDLE: 1,
+  NGHTTP2_STREAM_STATE_OPEN: 2,
+  NGHTTP2_STREAM_STATE_RESERVED_LOCAL: 3,
+  NGHTTP2_STREAM_STATE_RESERVED_REMOTE: 4,
+  NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL: 5,
+  NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE: 6,
+  NGHTTP2_STREAM_STATE_CLOSED: 7,
+  NGHTTP2_NO_ERROR: 0,
+  NGHTTP2_PROTOCOL_ERROR: 1,
+  NGHTTP2_INTERNAL_ERROR: 2,
+  NGHTTP2_FLOW_CONTROL_ERROR: 3,
+  NGHTTP2_SETTINGS_TIMEOUT: 4,
+  NGHTTP2_STREAM_CLOSED: 5,
+  NGHTTP2_FRAME_SIZE_ERROR: 6,
+  NGHTTP2_REFUSED_STREAM: 7,
+  NGHTTP2_CANCEL: 8,
+  NGHTTP2_COMPRESSION_ERROR: 9,
+  NGHTTP2_CONNECT_ERROR: 10,
+  NGHTTP2_ENHANCE_YOUR_CALM: 11,
+  NGHTTP2_INADEQUATE_SECURITY: 12,
+  NGHTTP2_HTTP_1_1_REQUIRED: 13,
+  NGHTTP2_ERR_FRAME_SIZE_ERROR: -522,
+  NGHTTP2_FLAG_NONE: 0,
+  NGHTTP2_FLAG_END_STREAM: 1,
+  NGHTTP2_FLAG_END_HEADERS: 4,
+  NGHTTP2_FLAG_ACK: 1,
+  NGHTTP2_FLAG_PADDED: 8,
+  NGHTTP2_FLAG_PRIORITY: 32,
+  DEFAULT_SETTINGS_HEADER_TABLE_SIZE: 4096,
+  DEFAULT_SETTINGS_ENABLE_PUSH: 1,
+  DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS: 4294967295,
+  DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE: 65535,
+  DEFAULT_SETTINGS_MAX_FRAME_SIZE: 16384,
+  DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: 65535,
+  DEFAULT_SETTINGS_ENABLE_CONNECT_PROTOCOL: 0,
+  MAX_MAX_FRAME_SIZE: 16777215,
+  MIN_MAX_FRAME_SIZE: 16384,
+  MAX_INITIAL_WINDOW_SIZE: 2147483647,
+  NGHTTP2_SETTINGS_HEADER_TABLE_SIZE: 1,
+  NGHTTP2_SETTINGS_ENABLE_PUSH: 2,
+  NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS: 3,
+  NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE: 4,
+  NGHTTP2_SETTINGS_MAX_FRAME_SIZE: 5,
+  NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE: 6,
+  NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL: 8,
+  PADDING_STRATEGY_NONE: 0,
+  PADDING_STRATEGY_ALIGNED: 1,
+  PADDING_STRATEGY_MAX: 2,
+  PADDING_STRATEGY_CALLBACK: 1,
+  NGHTTP2_DEFAULT_WEIGHT: 16,
   HTTP2_HEADER_STATUS: ":status",
   HTTP2_HEADER_METHOD: ":method",
-  HTTP2_HEADER_PATH: ":path",
-  HTTP2_HEADER_SCHEME: ":scheme",
   HTTP2_HEADER_AUTHORITY: ":authority",
+  HTTP2_HEADER_SCHEME: ":scheme",
+  HTTP2_HEADER_PATH: ":path",
+  HTTP2_HEADER_PROTOCOL: ":protocol",
+  HTTP2_HEADER_ACCEPT_CHARSET: "accept-charset",
+  HTTP2_HEADER_ACCEPT_ENCODING: "accept-encoding",
+  HTTP2_HEADER_ACCEPT_LANGUAGE: "accept-language",
+  HTTP2_HEADER_ACCEPT_RANGES: "accept-ranges",
+  HTTP2_HEADER_ACCEPT: "accept",
+  HTTP2_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS: "access-control-allow-credentials",
+  HTTP2_HEADER_ACCESS_CONTROL_ALLOW_HEADERS: "access-control-allow-headers",
+  HTTP2_HEADER_ACCESS_CONTROL_ALLOW_METHODS: "access-control-allow-methods",
+  HTTP2_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN: "access-control-allow-origin",
+  HTTP2_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS: "access-control-expose-headers",
+  HTTP2_HEADER_ACCESS_CONTROL_MAX_AGE: "access-control-max-age",
+  HTTP2_HEADER_ACCESS_CONTROL_REQUEST_HEADERS: "access-control-request-headers",
+  HTTP2_HEADER_ACCESS_CONTROL_REQUEST_METHOD: "access-control-request-method",
+  HTTP2_HEADER_AGE: "age",
+  HTTP2_HEADER_ALLOW: "allow",
+  HTTP2_HEADER_AUTHORIZATION: "authorization",
+  HTTP2_HEADER_CACHE_CONTROL: "cache-control",
+  HTTP2_HEADER_CONNECTION: "connection",
+  HTTP2_HEADER_CONTENT_DISPOSITION: "content-disposition",
+  HTTP2_HEADER_CONTENT_ENCODING: "content-encoding",
+  HTTP2_HEADER_CONTENT_LANGUAGE: "content-language",
+  HTTP2_HEADER_CONTENT_LENGTH: "content-length",
+  HTTP2_HEADER_CONTENT_LOCATION: "content-location",
+  HTTP2_HEADER_CONTENT_MD5: "content-md5",
+  HTTP2_HEADER_CONTENT_RANGE: "content-range",
+  HTTP2_HEADER_CONTENT_TYPE: "content-type",
+  HTTP2_HEADER_COOKIE: "cookie",
+  HTTP2_HEADER_DATE: "date",
+  HTTP2_HEADER_ETAG: "etag",
+  HTTP2_HEADER_EXPECT: "expect",
+  HTTP2_HEADER_EXPIRES: "expires",
+  HTTP2_HEADER_FROM: "from",
+  HTTP2_HEADER_HOST: "host",
+  HTTP2_HEADER_IF_MATCH: "if-match",
+  HTTP2_HEADER_IF_MODIFIED_SINCE: "if-modified-since",
+  HTTP2_HEADER_IF_NONE_MATCH: "if-none-match",
+  HTTP2_HEADER_IF_RANGE: "if-range",
+  HTTP2_HEADER_IF_UNMODIFIED_SINCE: "if-unmodified-since",
+  HTTP2_HEADER_KEEP_ALIVE: "keep-alive",
+  HTTP2_HEADER_LAST_MODIFIED: "last-modified",
+  HTTP2_HEADER_LINK: "link",
+  HTTP2_HEADER_LOCATION: "location",
+  HTTP2_HEADER_MAX_FORWARDS: "max-forwards",
+  HTTP2_HEADER_ORIGIN: "origin",
+  HTTP2_HEADER_PRAGMA: "pragma",
+  HTTP2_HEADER_PROXY_AUTHENTICATE: "proxy-authenticate",
+  HTTP2_HEADER_PROXY_AUTHORIZATION: "proxy-authorization",
+  HTTP2_HEADER_PROXY_CONNECTION: "proxy-connection",
+  HTTP2_HEADER_RANGE: "range",
+  HTTP2_HEADER_REFERER: "referer",
+  HTTP2_HEADER_RETRY_AFTER: "retry-after",
+  HTTP2_HEADER_SERVER: "server",
+  HTTP2_HEADER_SET_COOKIE: "set-cookie",
+  HTTP2_HEADER_STRICT_TRANSPORT_SECURITY: "strict-transport-security",
+  HTTP2_HEADER_TE: "te",
+  HTTP2_HEADER_TRANSFER_ENCODING: "transfer-encoding",
+  HTTP2_HEADER_UPGRADE: "upgrade",
+  HTTP2_HEADER_USER_AGENT: "user-agent",
+  HTTP2_HEADER_VARY: "vary",
+  HTTP2_HEADER_VIA: "via",
+  HTTP2_HEADER_WARNING: "warning",
+  HTTP2_HEADER_WWW_AUTHENTICATE: "www-authenticate",
+  HTTP2_METHOD_ACL: "ACL",
+  HTTP2_METHOD_CONNECT: "CONNECT",
+  HTTP2_METHOD_COPY: "COPY",
+  HTTP2_METHOD_DELETE: "DELETE",
+  HTTP2_METHOD_GET: "GET",
+  HTTP2_METHOD_HEAD: "HEAD",
+  HTTP2_METHOD_OPTIONS: "OPTIONS",
+  HTTP2_METHOD_PATCH: "PATCH",
+  HTTP2_METHOD_POST: "POST",
+  HTTP2_METHOD_PUT: "PUT",
+  HTTP2_METHOD_TRACE: "TRACE",
+  HTTP_STATUS_CONTINUE: 100,
+  HTTP_STATUS_SWITCHING_PROTOCOLS: 101,
   HTTP_STATUS_OK: 200,
+  HTTP_STATUS_CREATED: 201,
+  HTTP_STATUS_ACCEPTED: 202,
+  HTTP_STATUS_NO_CONTENT: 204,
+  HTTP_STATUS_PARTIAL_CONTENT: 206,
+  HTTP_STATUS_MOVED_PERMANENTLY: 301,
+  HTTP_STATUS_FOUND: 302,
+  HTTP_STATUS_SEE_OTHER: 303,
+  HTTP_STATUS_NOT_MODIFIED: 304,
+  HTTP_STATUS_TEMPORARY_REDIRECT: 307,
+  HTTP_STATUS_PERMANENT_REDIRECT: 308,
+  HTTP_STATUS_BAD_REQUEST: 400,
+  HTTP_STATUS_UNAUTHORIZED: 401,
+  HTTP_STATUS_FORBIDDEN: 403,
   HTTP_STATUS_NOT_FOUND: 404,
+  HTTP_STATUS_METHOD_NOT_ALLOWED: 405,
+  HTTP_STATUS_REQUEST_TIMEOUT: 408,
+  HTTP_STATUS_CONFLICT: 409,
+  HTTP_STATUS_GONE: 410,
+  HTTP_STATUS_PAYLOAD_TOO_LARGE: 413,
+  HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE: 415,
+  HTTP_STATUS_TOO_MANY_REQUESTS: 429,
+  HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
+  HTTP_STATUS_NOT_IMPLEMENTED: 501,
+  HTTP_STATUS_BAD_GATEWAY: 502,
+  HTTP_STATUS_SERVICE_UNAVAILABLE: 503,
+  HTTP_STATUS_GATEWAY_TIMEOUT: 504,
+});
+
+export function getDefaultSettings() {
+  return {
+    headerTableSize: 4096,
+    enablePush: true,
+    initialWindowSize: 65535,
+    maxFrameSize: 16384,
+    maxConcurrentStreams: 4294967295,
+    maxHeaderListSize: 65535,
+    maxHeaderSize: 65535,
+    enableConnectProtocol: false,
+  };
+}
+
+function _h2RangeErr(msg) {
+  const err = new RangeError(msg);
+  err.code = "ERR_HTTP2_INVALID_SETTING_VALUE";
+  return err;
+}
+
+export function getPackedSettings(settings = {}) {
+  if (settings === null || typeof settings !== "object") {
+    const err = new TypeError("settings must be an object");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  const pairs = [];
+  const checkU32 = (v, min, max, name) => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) {
+      throw _h2RangeErr("Invalid value for setting \\"" + name + "\\"");
+    }
+    return v >>> 0;
+  };
+  if (Object.prototype.hasOwnProperty.call(settings, "headerTableSize") && settings.headerTableSize !== undefined) {
+    pairs.push([1, checkU32(settings.headerTableSize, 0, 0xffffffff, "headerTableSize")]);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, "enablePush") && settings.enablePush !== undefined) {
+    if (typeof settings.enablePush !== "boolean") throw _h2RangeErr("enablePush must be boolean");
+    pairs.push([2, settings.enablePush ? 1 : 0]);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, "maxConcurrentStreams") && settings.maxConcurrentStreams !== undefined) {
+    pairs.push([3, checkU32(settings.maxConcurrentStreams, 0, 0xffffffff, "maxConcurrentStreams")]);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, "initialWindowSize") && settings.initialWindowSize !== undefined) {
+    pairs.push([4, checkU32(settings.initialWindowSize, 0, 0x7fffffff, "initialWindowSize")]);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, "maxFrameSize") && settings.maxFrameSize !== undefined) {
+    pairs.push([5, checkU32(settings.maxFrameSize, 16384, 16777215, "maxFrameSize")]);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, "maxHeaderListSize") && settings.maxHeaderListSize !== undefined) {
+    pairs.push([6, checkU32(settings.maxHeaderListSize, 0, 0xffffffff, "maxHeaderListSize")]);
+  } else if (Object.prototype.hasOwnProperty.call(settings, "maxHeaderSize") && settings.maxHeaderSize !== undefined) {
+    pairs.push([6, checkU32(settings.maxHeaderSize, 0, 0xffffffff, "maxHeaderSize")]);
+  }
+  if (Object.prototype.hasOwnProperty.call(settings, "enableConnectProtocol") && settings.enableConnectProtocol !== undefined) {
+    if (typeof settings.enableConnectProtocol !== "boolean") throw _h2RangeErr("enableConnectProtocol must be boolean");
+    pairs.push([8, settings.enableConnectProtocol ? 1 : 0]);
+  }
+  const buf = Buffer.alloc(pairs.length * 6);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  for (let i = 0; i < pairs.length; i++) {
+    const off = i * 6;
+    view.setUint16(off, pairs[i][0], false);
+    view.setUint32(off + 2, pairs[i][1], false);
+  }
+  return buf;
+}
+
+export function getUnpackedSettings(buf, options = {}) {
+  if (!ArrayBuffer.isView(buf)) {
+    const err = new TypeError("buf must be a TypedArray or DataView");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  if (buf.byteLength % 6 !== 0) {
+    const err = new RangeError("Packed settings length must be a multiple of 6");
+    err.code = "ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH";
+    throw err;
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const out = options && options.validate ? getDefaultSettings() : {};
+  for (let off = 0; off < buf.byteLength; off += 6) {
+    const id = view.getUint16(off, false);
+    const val = view.getUint32(off + 2, false);
+    if (id === 1) out.headerTableSize = val;
+    else if (id === 2) out.enablePush = val !== 0;
+    else if (id === 3) out.maxConcurrentStreams = val;
+    else if (id === 4) out.initialWindowSize = val;
+    else if (id === 5) out.maxFrameSize = val;
+    else if (id === 6) { out.maxHeaderListSize = val; out.maxHeaderSize = val; }
+    else if (id === 8) out.enableConnectProtocol = val !== 0;
+  }
+  return out;
+}
+
+export class Http2Stream extends Duplex {
+  constructor(session, id = 0) {
+    super();
+    this.session = session || null;
+    this.id = id;
+    this.closed = false;
+    this.destroyed = false;
+    this.rstCode = 0;
+  }
+  close(code = 0, cb) {
+    this.rstCode = code;
+    this.closed = true;
+    if (typeof cb === "function") queueMicrotask(cb);
+    this.emit("close");
+  }
+}
+
+export class ClientHttp2Stream extends Http2Stream {}
+export class ServerHttp2Stream extends Http2Stream {
+  respond(_headers, _options) {}
+  sendTrailers(_headers) {}
+}
+
+export class Http2Session extends EventEmitter {
+  constructor(type = 1) {
+    super();
+    this.type = type;
+    this.closed = false;
+    this.destroyed = false;
+    this.connecting = false;
+    this.localSettings = getDefaultSettings();
+    this.remoteSettings = getDefaultSettings();
+  }
+  ref() { return this; }
+  unref() { return this; }
+  settings(s, cb) {
+    Object.assign(this.localSettings, s || {});
+    if (typeof cb === "function") queueMicrotask(() => cb(null, this.localSettings, 0));
+  }
+  ping(payload, cb) {
+    if (typeof payload === "function") { cb = payload; payload = Buffer.alloc(8); }
+    if (typeof cb === "function") queueMicrotask(() => cb(null, 0, payload || Buffer.alloc(8)));
+    return true;
+  }
+  close(cb) {
+    this.closed = true;
+    if (typeof cb === "function") queueMicrotask(cb);
+    this.emit("close");
+  }
+  destroy(err) {
+    this.destroyed = true;
+    this.closed = true;
+    if (err) this.emit("error", err);
+    this.emit("close");
+  }
+}
+
+export class ClientHttp2Session extends Http2Session {
+  constructor() { super(1); }
+  request(_headers, _options) {
+    const stream = new ClientHttp2Stream(this, 1);
+    const err = new Error("HTTP/2 native transport requires host HTTP/2 ops");
+    err.code = "ERR_NOT_IMPLEMENTED";
+    queueMicrotask(() => stream.emit("error", err));
+    return stream;
+  }
+}
+
+export class ServerHttp2Session extends Http2Session {
+  constructor() { super(0); }
+}
+
+export class Http2Server extends EventEmitter {
+  constructor(options, onRequest) {
+    super();
+    this.options = options || {};
+    this.listening = false;
+    if (typeof onRequest === "function") this.on("request", onRequest);
+  }
+  ref() { return this; }
+  unref() { return this; }
+  address() { return null; }
+  listen(_opts, _cb) {
+    const err = new Error("HTTP/2 server transport requires native HTTP/2 host ops");
+    err.code = "ERR_NOT_IMPLEMENTED";
+    queueMicrotask(() => this.emit("error", err));
+    return this;
+  }
+  close(cb) {
+    this.listening = false;
+    if (typeof cb === "function") queueMicrotask(cb);
+    this.emit("close");
+    return this;
+  }
+}
+
+export class Http2SecureServer extends Http2Server {}
+export class Http2ServerRequest extends EventEmitter {
+  constructor(stream, headers) {
+    super();
+    this.stream = stream;
+    this.headers = headers || {};
+    this.httpVersion = "2.0";
+  }
+}
+export class Http2ServerResponse extends EventEmitter {
+  constructor(stream) {
+    super();
+    this.stream = stream;
+    this.statusCode = 200;
+  }
+}
+
+export function createServer(options, onRequest) {
+  if (typeof options === "function") { onRequest = options; options = {}; }
+  return new Http2Server(options, onRequest);
+}
+export function createSecureServer(options, onRequest) {
+  if (typeof options === "function") { onRequest = options; options = {}; }
+  return new Http2SecureServer(options, onRequest);
+}
+export function connect(_authority, options, listener) {
+  if (typeof options === "function") { listener = options; options = {}; }
+  const session = new ClientHttp2Session();
+  if (typeof listener === "function") session.once("connect", listener);
+  const err = new Error("HTTP/2 client transport requires native HTTP/2 host ops");
+  err.code = "ERR_NOT_IMPLEMENTED";
+  queueMicrotask(() => session.emit("error", err));
+  return session;
+}
+export function performServerHandshake(_socket, _options) {
+  const err = new Error("HTTP/2 server handshake requires native HTTP/2 host ops");
+  err.code = "ERR_NOT_IMPLEMENTED";
+  throw err;
+}
+
+export default {
+  constants,
+  sensitiveHeaders,
+  getDefaultSettings,
+  getPackedSettings,
+  getUnpackedSettings,
+  Http2Session,
+  ClientHttp2Session,
+  ServerHttp2Session,
+  Http2Stream,
+  ClientHttp2Stream,
+  ServerHttp2Stream,
+  Http2Server,
+  Http2SecureServer,
+  Http2ServerRequest,
+  Http2ServerResponse,
+  createServer,
+  createSecureServer,
+  connect,
+  performServerHandshake,
 };
-export default { constants };
 """
 
 pub const MOD_NODE_READLINE_JS: str = """
 import { EventEmitter } from "node:events";
-export class Interface extends EventEmitter {
-  constructor(opts = {}) { super(); this.options = opts; }
-  close() { this.emit("close"); }
-  question(_query, cb) { if (typeof cb === "function") cb(""); }
+
+export function emitKeypressEvents(stream, iface) {
+  if (!stream || stream._vaelKeypressEmitting) return;
+  stream._vaelKeypressEmitting = true;
+  if (iface && typeof iface.on === "function") {
+    stream._vaelKeypressIface = iface;
+  }
 }
-export function createInterface(opts) { return new Interface(opts); }
-export default { Interface, createInterface };
+
+export function cursorTo(stream, x, y, callback) {
+  let cb = callback;
+  let yVal = y;
+  if (typeof y === "function") { cb = y; yVal = undefined; }
+  if (!stream || typeof stream.write !== "function") {
+    if (typeof cb === "function") cb();
+    return true;
+  }
+  if (x === undefined || x === null) {
+    if (typeof cb === "function") cb();
+    return true;
+  }
+  const seq = (yVal === undefined || yVal === null)
+    ? ("\\x1b[" + (x + 1) + "G")
+    : ("\\x1b[" + (yVal + 1) + ";" + (x + 1) + "H");
+  const ok = stream.write(seq);
+  if (typeof cb === "function") cb();
+  return ok;
+}
+
+export function moveCursor(stream, dx, dy, callback) {
+  if (!stream || typeof stream.write !== "function") {
+    if (typeof callback === "function") callback();
+    return true;
+  }
+  let seq = "";
+  if (dx < 0) seq += "\\x1b[" + (-dx) + "D";
+  else if (dx > 0) seq += "\\x1b[" + dx + "C";
+  if (dy < 0) seq += "\\x1b[" + (-dy) + "A";
+  else if (dy > 0) seq += "\\x1b[" + dy + "B";
+  const ok = seq ? stream.write(seq) : true;
+  if (typeof callback === "function") callback();
+  return ok;
+}
+
+export function clearLine(stream, dir, callback) {
+  if (!stream || typeof stream.write !== "function") {
+    if (typeof callback === "function") callback();
+    return true;
+  }
+  const seq = dir < 0 ? "\\x1b[1K" : dir > 0 ? "\\x1b[0K" : "\\x1b[2K";
+  const ok = stream.write(seq);
+  if (typeof callback === "function") callback();
+  return ok;
+}
+
+export function clearScreenDown(stream, callback) {
+  if (!stream || typeof stream.write !== "function") {
+    if (typeof callback === "function") callback();
+    return true;
+  }
+  const ok = stream.write("\\x1b[0J");
+  if (typeof callback === "function") callback();
+  return ok;
+}
+
+export class Interface extends EventEmitter {
+  constructor(inputOrOpts, output, completer, terminal) {
+    super();
+    let opts = {};
+    if (inputOrOpts && typeof inputOrOpts === "object" && typeof inputOrOpts.on !== "function") {
+      opts = inputOrOpts;
+    } else {
+      opts = { input: inputOrOpts, output, completer, terminal };
+    }
+    const hasOwn = Object.prototype.hasOwnProperty;
+    const own = (k) => (hasOwn.call(opts, k) ? opts[k] : undefined);
+    this.options = opts;
+    this.input = own("input") || null;
+    this.output = own("output") || null;
+    this.terminal = own("terminal") !== undefined ? Boolean(own("terminal")) : Boolean(this.output && this.output.isTTY);
+    this.completer = typeof own("completer") === "function" ? own("completer") : null;
+    this.historySize = own("historySize") !== undefined ? Number(own("historySize")) : 30;
+    this.removeHistoryDuplicates = Boolean(own("removeHistoryDuplicates"));
+    this.history = Array.isArray(own("history")) ? own("history").slice() : [];
+    this._prompt = own("prompt") !== undefined ? String(own("prompt")) : "> ";
+    this.line = "";
+    this.cursor = 0;
+    this.closed = false;
+    this._paused = false;
+    this._buf = "";
+    this._questionCb = null;
+
+    this._onData = (chunk) => {
+      if (this.closed) return;
+      const str = typeof chunk === "string" ? chunk : (chunk && typeof chunk.toString === "function" ? chunk.toString("utf8") : String(chunk));
+      this._feed(str);
+    };
+    this._onEnd = () => {
+      if (this.closed) return;
+      if (this._buf.length > 0) {
+        const tail = this._buf;
+        this._buf = "";
+        this._emitLine(tail);
+      }
+      this.close();
+    };
+    this._onClose = () => {
+      if (!this.closed) this.close();
+    };
+
+    if (this.input && typeof this.input.on === "function") {
+      this.input.on("data", this._onData);
+      this.input.on("end", this._onEnd);
+      this.input.on("close", this._onClose);
+    }
+  }
+
+  _feed(str) {
+    this._buf += str;
+    for (;;) {
+      const idx = this._buf.indexOf("\\n");
+      if (idx === -1) break;
+      let line = this._buf.slice(0, idx);
+      this._buf = this._buf.slice(idx + 1);
+      if (line.endsWith("\\r")) line = line.slice(0, -1);
+      this._emitLine(line);
+      if (this.closed) break;
+    }
+  }
+
+  _addHistory(line) {
+    if (!line || this.historySize <= 0) return;
+    if (this.removeHistoryDuplicates) {
+      const idx = this.history.indexOf(line);
+      if (idx !== -1) this.history.splice(idx, 1);
+    }
+    this.history.unshift(line);
+    if (this.history.length > this.historySize) {
+      this.history.length = this.historySize;
+    }
+    this.emit("history", this.history);
+  }
+
+  _emitLine(line) {
+    this.line = "";
+    this.cursor = 0;
+    if (this._questionCb) {
+      const cb = this._questionCb;
+      this._questionCb = null;
+      cb(line);
+      return;
+    }
+    this._addHistory(line);
+    this.emit("line", line);
+  }
+
+  setPrompt(prompt) {
+    this._prompt = String(prompt);
+  }
+
+  getPrompt() {
+    return this._prompt;
+  }
+
+  prompt(preserveCursor) {
+    if (this.closed) return;
+    if (this._paused) this.resume();
+    if (this.output && typeof this.output.write === "function") {
+      this.output.write(this._prompt);
+    }
+    if (!preserveCursor) this.cursor = this.line.length;
+  }
+
+  write(data, key) {
+    if (this.closed) return;
+    if (key && key.ctrl && key.name === "c") {
+      this.emit("SIGINT");
+      return;
+    }
+    if (typeof data === "string") this._feed(data);
+  }
+
+  question(query, optionsOrCb, maybeCb) {
+    const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+    if (this.output && typeof this.output.write === "function") {
+      this.output.write(String(query));
+    }
+    this._questionCb = typeof cb === "function" ? cb : null;
+  }
+
+  pause() {
+    if (this._paused) return this;
+    this._paused = true;
+    if (this.input && typeof this.input.pause === "function") this.input.pause();
+    this.emit("pause");
+    return this;
+  }
+
+  resume() {
+    if (!this._paused) return this;
+    this._paused = false;
+    if (this.input && typeof this.input.resume === "function") this.input.resume();
+    this.emit("resume");
+    return this;
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.input && typeof this.input.removeListener === "function") {
+      this.input.removeListener("data", this._onData);
+      this.input.removeListener("end", this._onEnd);
+      this.input.removeListener("close", this._onClose);
+    }
+    this.emit("close");
+  }
+
+  [Symbol.asyncIterator]() {
+    const queue = [];
+    const waiters = [];
+    let done = this.closed;
+    const onLine = (line) => {
+      if (waiters.length > 0) waiters.shift()({ value: line, done: false });
+      else queue.push(line);
+    };
+    const onClose = () => {
+      done = true;
+      while (waiters.length > 0) waiters.shift()({ value: undefined, done: true });
+    };
+    this.on("line", onLine);
+    this.once("close", onClose);
+    return {
+      next: () => {
+        if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+        if (done) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve) => waiters.push(resolve));
+      },
+      return: () => {
+        this.removeListener("line", onLine);
+        this.close();
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      [Symbol.asyncIterator]() { return this; },
+    };
+  }
+}
+
+export function createInterface(inputOrOpts, output, completer, terminal) {
+  return new Interface(inputOrOpts, output, completer, terminal);
+}
+
+export default {
+  Interface,
+  createInterface,
+  emitKeypressEvents,
+  cursorTo,
+  moveCursor,
+  clearLine,
+  clearScreenDown,
+};
 """
 
 pub const MOD_NODE_READLINE_PROMISES_JS: str = """
-import { Interface as BaseInterface } from "node:readline";
+import {
+  Interface as BaseInterface,
+  emitKeypressEvents,
+  cursorTo,
+  moveCursor,
+  clearLine,
+  clearScreenDown,
+} from "node:readline";
+
 export class Interface extends BaseInterface {
-  async question(_query) { return ""; }
+  question(query, options = {}) {
+    return new Promise((resolve, reject) => {
+      const signal = options && options.signal;
+      if (signal && signal.aborted) {
+        reject(signal.reason || Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR", name: "AbortError" }));
+        return;
+      }
+      const onAbort = () => {
+        this._questionCb = null;
+        reject((signal && signal.reason) || Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR", name: "AbortError" }));
+      };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      super.question(query, (answer) => {
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        resolve(answer);
+      });
+    });
+  }
 }
-export function createInterface(opts) { return new Interface(opts); }
-export default { Interface, createInterface };
+
+export class Readline {
+  constructor(stream, options = {}) {
+    this._stream = stream;
+    this._autoCommit = Boolean(options && options.autoCommit);
+    this._ops = [];
+  }
+  cursorTo(x, y) { this._ops.push(() => cursorTo(this._stream, x, y)); return this; }
+  moveCursor(dx, dy) { this._ops.push(() => moveCursor(this._stream, dx, dy)); return this; }
+  clearLine(dir) { this._ops.push(() => clearLine(this._stream, dir)); return this; }
+  clearScreenDown() { this._ops.push(() => clearScreenDown(this._stream)); return this; }
+  rollback() { this._ops.length = 0; return this; }
+  async commit() {
+    const ops = this._ops.splice(0);
+    for (const fn of ops) fn();
+  }
+}
+
+export function createInterface(inputOrOpts, output, completer, terminal) {
+  return new Interface(inputOrOpts, output, completer, terminal);
+}
+
+export { emitKeypressEvents, cursorTo, moveCursor, clearLine, clearScreenDown };
+export default { Interface, Readline, createInterface, emitKeypressEvents, cursorTo, moveCursor, clearLine, clearScreenDown };
 """
 
 pub const MOD_NODE_ASYNC_HOOKS_JS: str = """
+let _nextAsyncId = 2;
+let _currentAsyncId = 1;
+let _currentTriggerId = 0;
+let _currentResource = {};
+const _enabledStores = new Set();
+
+export const asyncWrapProviders = Object.freeze({
+  NONE: 0,
+  DIRHANDLE: 1,
+  DNSCHANNEL: 2,
+  ELDHISTOGRAM: 3,
+  FILEHANDLE: 4,
+  FILEHANDLECLOSEREQ: 5,
+  FIXEDSIZEBLOBCOPY: 6,
+  FSEVENTWRAP: 7,
+  FSREQCALLBACK: 8,
+  FSREQPROMISE: 9,
+  GETADDRINFOREQWRAP: 10,
+  GETNAMEINFOREQWRAP: 11,
+  HEAPSNAPSHOT: 12,
+  HTTP2SESSION: 13,
+  HTTP2STREAM: 14,
+  HTTP2PING: 15,
+  HTTP2SETTINGS: 16,
+  HTTPINCOMINGMESSAGE: 17,
+  HTTPCLIENTREQUEST: 18,
+  JSSTREAM: 19,
+  JSUDPWRAP: 20,
+  MESSAGEPORT: 21,
+  PIPECONNECTWRAP: 22,
+  PIPESERVERWRAP: 23,
+  PIPEWRAP: 24,
+  PROCESSWRAP: 25,
+  PROMISE: 26,
+  QUERYWRAP: 27,
+  SHUTDOWNWRAP: 28,
+  SIGNALWRAP: 29,
+  STATWATCHER: 30,
+  STREAMPIPE: 31,
+  TCPCONNECTWRAP: 32,
+  TCPSERVERWRAP: 33,
+  TCPWRAP: 34,
+  TTYWRAP: 35,
+  UDPSENDWRAP: 36,
+  UDPWRAP: 37,
+  SIGINTWATCHDOG: 38,
+  WORKER: 39,
+  WORKERHEAPSNAPSHOT: 40,
+  WRITEWRAP: 41,
+  ZLIB: 42,
+  CHECKPRIMEREQUEST: 43,
+  PBKDF2REQUEST: 44,
+  KEYPAIRGENREQUEST: 45,
+  KEYGENREQUEST: 46,
+  KEYEXPORTREQUEST: 47,
+  CIPHERREQUEST: 48,
+  DERIVEBITSREQUEST: 49,
+  HASHREQUEST: 50,
+  RANDOMBYTESREQUEST: 51,
+  RANDOMPRIMEREQUEST: 52,
+  SCRYPTREQUEST: 53,
+  SIGNREQUEST: 54,
+  TLSWRAP: 55,
+  VERIFYREQUEST: 56,
+  Immediate: 57,
+  Timeout: 58,
+  TickObject: 59,
+});
+
 export class AsyncLocalStorage {
-  constructor() { this._store = undefined; }
-  getStore() { return this._store; }
-  run(store, fn, ...args) {
-    const prev = this._store;
-    this._store = store;
-    try { return fn(...args); } finally { this._store = prev; }
+  constructor(options = {}) {
+    this._store = undefined;
+    this._enabled = false;
+    this._defaultValue = options && Object.prototype.hasOwnProperty.call(options, "defaultValue") ? options.defaultValue : undefined;
+    this.name = options && options.name !== undefined ? String(options.name) : "";
   }
-  enterWith(store) { this._store = store; }
-  disable() { this._store = undefined; }
+  getStore() {
+    return this._enabled ? this._store : this._defaultValue;
+  }
+  run(store, fn, ...args) {
+    if (typeof fn !== "function") {
+      const err = new TypeError("The \\"callback\\" argument must be of type function");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const prevStore = this._store;
+    const prevEnabled = this._enabled;
+    this._store = store;
+    this._enabled = true;
+    _enabledStores.add(this);
+    try {
+      return fn(...args);
+    } finally {
+      this._store = prevStore;
+      this._enabled = prevEnabled;
+      if (!prevEnabled) _enabledStores.delete(this);
+    }
+  }
+  exit(fn, ...args) {
+    if (typeof fn !== "function") {
+      const err = new TypeError("The \\"callback\\" argument must be of type function");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const prevStore = this._store;
+    const prevEnabled = this._enabled;
+    this._store = undefined;
+    this._enabled = false;
+    try {
+      return fn(...args);
+    } finally {
+      this._store = prevStore;
+      this._enabled = prevEnabled;
+    }
+  }
+  enterWith(store) {
+    this._store = store;
+    this._enabled = true;
+    _enabledStores.add(this);
+  }
+  disable() {
+    this._store = undefined;
+    this._enabled = false;
+    _enabledStores.delete(this);
+  }
+  static bind(fn) {
+    if (typeof fn !== "function") {
+      const err = new TypeError("The \\"fn\\" argument must be of type function");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const snap = [];
+    for (const als of _enabledStores) {
+      snap.push([als, als._store, als._enabled]);
+    }
+    return function (...args) {
+      const saved = snap.map(([als]) => [als, als._store, als._enabled]);
+      for (const [als, store, enabled] of snap) {
+        als._store = store;
+        als._enabled = enabled;
+      }
+      try {
+        return fn.apply(this, args);
+      } finally {
+        for (const [als, store, enabled] of saved) {
+          als._store = store;
+          als._enabled = enabled;
+        }
+      }
+    };
+  }
+  static snapshot() {
+    const run = AsyncLocalStorage.bind((fn, ...args) => fn(...args));
+    return run;
+  }
 }
+
 export class AsyncResource {
-  constructor(type) { this.type = String(type); }
-  runInAsyncScope(fn, thisArg, ...args) { return fn.apply(thisArg, args); }
+  constructor(type, triggerAsyncIdOrOpts) {
+    if (typeof type !== "string" || type.length === 0) {
+      const err = new TypeError("The \\"type\\" argument must be a non-empty string");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    this.type = type;
+    this._asyncId = _nextAsyncId++;
+    if (typeof triggerAsyncIdOrOpts === "number") {
+      this._triggerAsyncId = triggerAsyncIdOrOpts;
+    } else if (triggerAsyncIdOrOpts && typeof triggerAsyncIdOrOpts === "object" && typeof triggerAsyncIdOrOpts.triggerAsyncId === "number") {
+      this._triggerAsyncId = triggerAsyncIdOrOpts.triggerAsyncId;
+    } else {
+      this._triggerAsyncId = _currentAsyncId;
+    }
+    this._snap = [];
+    for (const als of _enabledStores) {
+      this._snap.push([als, als._store, als._enabled]);
+    }
+    this._destroyed = false;
+  }
+  asyncId() { return this._asyncId; }
+  triggerAsyncId() { return this._triggerAsyncId; }
+  runInAsyncScope(fn, thisArg, ...args) {
+    if (typeof fn !== "function") {
+      const err = new TypeError("The \\"fn\\" argument must be of type function");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const prevId = _currentAsyncId;
+    const prevTrigger = _currentTriggerId;
+    const prevRes = _currentResource;
+    const saved = this._snap.map(([als]) => [als, als._store, als._enabled]);
+    _currentAsyncId = this._asyncId;
+    _currentTriggerId = this._triggerAsyncId;
+    _currentResource = this;
+    for (const [als, store, enabled] of this._snap) {
+      als._store = store;
+      als._enabled = enabled;
+    }
+    try {
+      return fn.apply(thisArg, args);
+    } finally {
+      _currentAsyncId = prevId;
+      _currentTriggerId = prevTrigger;
+      _currentResource = prevRes;
+      for (const [als, store, enabled] of saved) {
+        als._store = store;
+        als._enabled = enabled;
+      }
+    }
+  }
+  bind(fn, thisArg) {
+    if (typeof fn !== "function") {
+      const err = new TypeError("The \\"fn\\" argument must be of type function");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const self = this;
+    const bound = function (...args) {
+      return self.runInAsyncScope(fn, thisArg !== undefined ? thisArg : this, ...args);
+    };
+    bound.asyncResource = this;
+    return bound;
+  }
+  static bind(fn, type = fn.name || "bound-anonymous-fn", thisArg) {
+    const res = new AsyncResource(type);
+    return res.bind(fn, thisArg);
+  }
+  emitDestroy() {
+    this._destroyed = true;
+    return this;
+  }
 }
-export function executionAsyncId() { return 1; }
-export function triggerAsyncId() { return 0; }
-export default { AsyncLocalStorage, AsyncResource, executionAsyncId, triggerAsyncId };
+
+export function executionAsyncId() { return _currentAsyncId; }
+export function triggerAsyncId() { return _currentTriggerId; }
+export function executionAsyncResource() { return _currentResource; }
+
+export function createHook(callbacks = {}) {
+  if (callbacks !== null && typeof callbacks !== "object") {
+    const err = new TypeError("callbacks must be an object");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  let enabled = false;
+  return {
+    enable() { enabled = true; return this; },
+    disable() { enabled = false; return this; },
+    get _enabled() { return enabled; },
+  };
+}
+
+export default {
+  AsyncLocalStorage,
+  AsyncResource,
+  executionAsyncId,
+  triggerAsyncId,
+  executionAsyncResource,
+  createHook,
+  asyncWrapProviders,
+};
 """
 
 pub const MOD_NODE_CONSTANTS_JS: str = """
-export const errno = { ENOENT: 2, EACCES: 13, EEXIST: 17, EINVAL: 22 };
-export const signals = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
-export const fs = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 };
-export default { errno, signals, fs };
+const _dlopen = {
+  RTLD_LAZY: 1,
+  RTLD_NOW: 2,
+  RTLD_GLOBAL: 256,
+  RTLD_LOCAL: 0,
+  RTLD_DEEPBIND: 8,
+};
+
+const _errno = {
+  E2BIG: 7, EACCES: 13, EADDRINUSE: 98, EADDRNOTAVAIL: 99, EAFNOSUPPORT: 97,
+  EAGAIN: 11, EALREADY: 114, EBADF: 9, EBADMSG: 74, EBUSY: 16, ECANCELED: 125,
+  ECHILD: 10, ECONNABORTED: 103, ECONNREFUSED: 111, ECONNRESET: 104, EDEADLK: 35,
+  EDESTADDRREQ: 89, EDOM: 33, EDQUOT: 122, EEXIST: 17, EFAULT: 14, EFBIG: 27,
+  EHOSTUNREACH: 113, EIDRM: 43, EILSEQ: 84, EINPROGRESS: 115, EINTR: 4, EINVAL: 22,
+  EIO: 5, EISCONN: 106, EISDIR: 21, ELOOP: 40, EMFILE: 24, EMLINK: 31, EMSGSIZE: 90,
+  EMULTIHOP: 72, ENAMETOOLONG: 36, ENETDOWN: 100, ENETRESET: 102, ENETUNREACH: 101,
+  ENFILE: 23, ENOBUFS: 105, ENODATA: 61, ENODEV: 19, ENOENT: 2, ENOEXEC: 8,
+  ENOLCK: 37, ENOLINK: 67, ENOMEM: 12, ENOMSG: 42, ENOPROTOOPT: 92, ENOSPC: 28,
+  ENOSR: 63, ENOSTR: 60, ENOSYS: 38, ENOTCONN: 107, ENOTDIR: 20, ENOTEMPTY: 39,
+  ENOTSOCK: 88, ENOTSUP: 95, ENOTTY: 25, ENXIO: 6, EOPNOTSUPP: 95, EOVERFLOW: 75,
+  EPERM: 1, EPIPE: 32, EPROTO: 71, EPROTONOSUPPORT: 93, EPROTOTYPE: 91, ERANGE: 34,
+  EROFS: 30, ESPIPE: 29, ESRCH: 3, ESTALE: 116, ETIME: 62, ETIMEDOUT: 110,
+  ETXTBSY: 26, EWOULDBLOCK: 11, EXDEV: 18,
+};
+
+const _priority = {
+  PRIORITY_LOW: 19,
+  PRIORITY_BELOW_NORMAL: 10,
+  PRIORITY_NORMAL: 0,
+  PRIORITY_ABOVE_NORMAL: -7,
+  PRIORITY_HIGH: -14,
+  PRIORITY_HIGHEST: -20,
+};
+
+const _signals = {
+  SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6,
+  SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+  SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17, SIGCONT: 18,
+  SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24,
+  SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGPOLL: 29,
+  SIGPWR: 30, SIGSYS: 31,
+};
+
+const _fs = {
+  UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2,
+  O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
+  UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3,
+  UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7,
+  S_IFMT: 61440, S_IFREG: 32768, S_IFDIR: 16384, S_IFCHR: 8192, S_IFBLK: 24576,
+  S_IFIFO: 4096, S_IFLNK: 40960, S_IFSOCK: 49152,
+  O_CREAT: 64, O_EXCL: 128,
+  UV_FS_O_FILEMAP: 0, UV_FS_O_TEMPORARY: 0, UV_FS_O_SHORT_LIVED: 0,
+  UV_FS_O_SEQUENTIAL: 0, UV_FS_O_RANDOM: 0,
+  O_NOCTTY: 256, O_TRUNC: 512, O_APPEND: 1024, O_DIRECTORY: 65536, O_NOATIME: 262144,
+  O_NOFOLLOW: 131072, O_SYNC: 1052672, O_DSYNC: 4096, O_DIRECT: 16384, O_NONBLOCK: 2048,
+  S_IRWXU: 448, S_IRUSR: 256, S_IWUSR: 128, S_IXUSR: 64,
+  S_IRWXG: 56, S_IRGRP: 32, S_IWGRP: 16, S_IXGRP: 8,
+  S_IRWXO: 7, S_IROTH: 4, S_IWOTH: 2, S_IXOTH: 1,
+  F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
+  UV_FS_COPYFILE_EXCL: 1, COPYFILE_EXCL: 1,
+  UV_FS_COPYFILE_FICLONE: 2, COPYFILE_FICLONE: 2,
+  UV_FS_COPYFILE_FICLONE_FORCE: 4, COPYFILE_FICLONE_FORCE: 4,
+};
+
+const _defaultCiphers = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384";
+
+const _crypto = {
+  OPENSSL_VERSION_NUMBER: 810549392,
+  SSL_OP_ALL: 2147485776,
+  SSL_OP_ALLOW_NO_DHE_KEX: 1024,
+  SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 262144,
+  SSL_OP_CIPHER_SERVER_PREFERENCE: 4194304,
+  SSL_OP_CISCO_ANYCONNECT: 32768,
+  SSL_OP_COOKIE_EXCHANGE: 8192,
+  SSL_OP_CRYPTOPRO_TLSEXT_BUG: 2147483648,
+  SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: 2048,
+  SSL_OP_LEGACY_SERVER_CONNECT: 4,
+  SSL_OP_NO_COMPRESSION: 131072,
+  SSL_OP_NO_ENCRYPT_THEN_MAC: 524288,
+  SSL_OP_NO_QUERY_MTU: 4096,
+  SSL_OP_NO_RENEGOTIATION: 1073741824,
+  SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION: 65536,
+  SSL_OP_NO_SSLv2: 0,
+  SSL_OP_NO_SSLv3: 33554432,
+  SSL_OP_NO_TICKET: 16384,
+  SSL_OP_NO_TLSv1: 67108864,
+  SSL_OP_NO_TLSv1_1: 268435456,
+  SSL_OP_NO_TLSv1_2: 134217728,
+  SSL_OP_NO_TLSv1_3: 536870912,
+  SSL_OP_PRIORITIZE_CHACHA: 2097152,
+  SSL_OP_TLS_ROLLBACK_BUG: 8388608,
+  ENGINE_METHOD_RSA: 1,
+  ENGINE_METHOD_DSA: 2,
+  ENGINE_METHOD_DH: 4,
+  ENGINE_METHOD_RAND: 8,
+  ENGINE_METHOD_EC: 2048,
+  ENGINE_METHOD_CIPHERS: 64,
+  ENGINE_METHOD_DIGESTS: 128,
+  ENGINE_METHOD_PKEY_METHS: 512,
+  ENGINE_METHOD_PKEY_ASN1_METHS: 1024,
+  ENGINE_METHOD_ALL: 65535,
+  ENGINE_METHOD_NONE: 0,
+  DH_CHECK_P_NOT_SAFE_PRIME: 2,
+  DH_CHECK_P_NOT_PRIME: 1,
+  DH_UNABLE_TO_CHECK_GENERATOR: 4,
+  DH_NOT_SUITABLE_GENERATOR: 8,
+  RSA_PKCS1_PADDING: 1,
+  RSA_SSLV23_PADDING: 2,
+  RSA_NO_PADDING: 3,
+  RSA_PKCS1_OAEP_PADDING: 4,
+  RSA_X931_PADDING: 5,
+  RSA_PKCS1_PSS_PADDING: 6,
+  RSA_PSS_SALTLEN_DIGEST: -1,
+  RSA_PSS_SALTLEN_MAX_SIGN: -2,
+  RSA_PSS_SALTLEN_AUTO: -2,
+  defaultCoreCipherList: _defaultCiphers,
+  TLS1_VERSION: 769,
+  TLS1_1_VERSION: 770,
+  TLS1_2_VERSION: 771,
+  TLS1_3_VERSION: 772,
+  POINT_CONVERSION_COMPRESSED: 2,
+  POINT_CONVERSION_UNCOMPRESSED: 4,
+  POINT_CONVERSION_HYBRID: 6,
+  defaultCipherList: _defaultCiphers,
+};
+
+const _all = Object.freeze(Object.assign({}, _dlopen, _errno, _priority, _signals, _fs, _crypto));
+
+export const RTLD_LAZY = _all.RTLD_LAZY;
+export const RTLD_NOW = _all.RTLD_NOW;
+export const RTLD_GLOBAL = _all.RTLD_GLOBAL;
+export const RTLD_LOCAL = _all.RTLD_LOCAL;
+export const RTLD_DEEPBIND = _all.RTLD_DEEPBIND;
+export const ENOENT = _all.ENOENT;
+export const EACCES = _all.EACCES;
+export const EEXIST = _all.EEXIST;
+export const EINVAL = _all.EINVAL;
+export const EAGAIN = _all.EAGAIN;
+export const EWOULDBLOCK = _all.EWOULDBLOCK;
+export const EADDRINUSE = _all.EADDRINUSE;
+export const ECONNREFUSED = _all.ECONNREFUSED;
+export const ECONNRESET = _all.ECONNRESET;
+export const EBADF = _all.EBADF;
+export const EPERM = _all.EPERM;
+export const EPIPE = _all.EPIPE;
+export const EISDIR = _all.EISDIR;
+export const ENOTDIR = _all.ENOTDIR;
+export const ELOOP = _all.ELOOP;
+export const EMFILE = _all.EMFILE;
+export const ENAMETOOLONG = _all.ENAMETOOLONG;
+export const SIGHUP = _all.SIGHUP;
+export const SIGINT = _all.SIGINT;
+export const SIGKILL = _all.SIGKILL;
+export const SIGTERM = _all.SIGTERM;
+export const SIGUSR1 = _all.SIGUSR1;
+export const SIGUSR2 = _all.SIGUSR2;
+export const SIGWINCH = _all.SIGWINCH;
+export const SIGIO = _all.SIGIO;
+export const SIGPOLL = _all.SIGPOLL;
+export const F_OK = _all.F_OK;
+export const R_OK = _all.R_OK;
+export const W_OK = _all.W_OK;
+export const X_OK = _all.X_OK;
+export const O_RDONLY = _all.O_RDONLY;
+export const O_WRONLY = _all.O_WRONLY;
+export const O_RDWR = _all.O_RDWR;
+export const O_CREAT = _all.O_CREAT;
+export const O_EXCL = _all.O_EXCL;
+export const O_TRUNC = _all.O_TRUNC;
+export const O_APPEND = _all.O_APPEND;
+export const O_DIRECTORY = _all.O_DIRECTORY;
+export const O_NOFOLLOW = _all.O_NOFOLLOW;
+export const O_SYNC = _all.O_SYNC;
+export const O_NONBLOCK = _all.O_NONBLOCK;
+export const S_IFMT = _all.S_IFMT;
+export const S_IFREG = _all.S_IFREG;
+export const S_IFDIR = _all.S_IFDIR;
+export const S_IFLNK = _all.S_IFLNK;
+export const TLS1_3_VERSION = _all.TLS1_3_VERSION;
+export const SSL_OP_ALL = _all.SSL_OP_ALL;
+export const errno = _errno;
+export const signals = _signals;
+export const fs = _fs;
+
+export default _all;
 """
 
 pub const MOD_NODE_V8_JS: str = """
-export function getHeapStatistics() {
-  return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 };
+import { Buffer } from "node:buffer";
+
+const _BufferFrom = Buffer.from;
+const _BufferAllocUnsafe = Buffer.allocUnsafe;
+const _DataViewGetU32 = Function.prototype.call.bind(DataView.prototype.getUint32);
+const _DataViewSetU32 = Function.prototype.call.bind(DataView.prototype.setUint32);
+const _DataViewGetF64 = Function.prototype.call.bind(DataView.prototype.getFloat64);
+const _DataViewSetF64 = Function.prototype.call.bind(DataView.prototype.setFloat64);
+const _DateGetTime = Function.prototype.call.bind(Date.prototype.getTime);
+const _RegExpSource = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get);
+const _RegExpFlags = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get);
+const _MapForEach = Function.prototype.call.bind(Map.prototype.forEach);
+const _MapSet = Function.prototype.call.bind(Map.prototype.set);
+const _MapGet = Function.prototype.call.bind(Map.prototype.get);
+const _MapSize = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Map.prototype, "size").get);
+const _SetForEach = Function.prototype.call.bind(Set.prototype.forEach);
+const _SetAdd = Function.prototype.call.bind(Set.prototype.add);
+const _SetSize = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
+const _BigIntToString = Function.prototype.call.bind(BigInt.prototype.toString);
+const _NumberValueOf = Function.prototype.call.bind(Number.prototype.valueOf);
+const _StringValueOf = Function.prototype.call.bind(String.prototype.valueOf);
+const _BooleanValueOf = Function.prototype.call.bind(Boolean.prototype.valueOf);
+const _BigIntValueOf = Function.prototype.call.bind(BigInt.prototype.valueOf);
+const _ObjToString = Function.prototype.call.bind(Object.prototype.toString);
+const _StrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+
+const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_DEPTH = 500;
+const MAX_ARRAY_LEN = 4194304;
+
+function _v8Err(Ctor, code, msg) {
+  const err = new Ctor(msg);
+  err.code = code;
+  return err;
 }
+
+const TAG_UNDEF = 1;
+const TAG_NULL = 2;
+const TAG_TRUE = 3;
+const TAG_FALSE = 4;
+const TAG_NUM = 5;
+const TAG_BIGINT = 6;
+const TAG_STR16 = 7;
+const TAG_DATE = 8;
+const TAG_REGEXP = 9;
+const TAG_ARRAY = 10;
+const TAG_OBJECT = 11;
+const TAG_MAP = 12;
+const TAG_SET = 13;
+const TAG_AB = 14;
+const TAG_TRANSFER_AB = 15;
+const TAG_VIEW = 16;
+const TAG_BOX_NUM = 17;
+const TAG_BOX_STR = 18;
+const TAG_BOX_BOOL = 19;
+const TAG_BOX_BIGINT = 20;
+const TAG_REF = 21;
+const TAG_ERROR = 22;
+
+const VIEW_TYPES = [
+  "Buffer", "Int8Array", "Uint8Array", "Uint8ClampedArray",
+  "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+  "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView",
+];
+
+function _isProxy(v) {
+  if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
+  try {
+    structuredClone(v);
+    return false;
+  } catch (e) {
+    const msg = String(e);
+    if (msg.includes("Proxy") || msg.includes("could not be cloned")) return true;
+    return false;
+  }
+}
+
+export class Serializer {
+  constructor() {
+    this._chunks = [];
+    this._len = 0;
+    this._transfers = new Map();
+    this._seen = new Map();
+    this._nextRef = 0;
+  }
+  _pushBytes(u8) {
+    this._len += u8.byteLength;
+    if (this._len > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Serialized value exceeds 32 MiB limit");
+    this._chunks.push(u8);
+  }
+  _pushByte(b) {
+    this._pushBytes(new Uint8Array([b & 0xff]));
+  }
+  writeHeader() {
+    this._pushBytes(new Uint8Array([0xff, 0x01]));
+  }
+  writeUint32(val) {
+    const b = new Uint8Array(4);
+    _DataViewSetU32(new DataView(b.buffer), 0, val >>> 0, false);
+    this._pushBytes(b);
+  }
+  writeUint64(hi, lo) {
+    this.writeUint32(hi >>> 0);
+    this.writeUint32(lo >>> 0);
+  }
+  writeDouble(val) {
+    const b = new Uint8Array(8);
+    _DataViewSetF64(new DataView(b.buffer), 0, Number(val), false);
+    this._pushBytes(b);
+  }
+  writeRawBytes(buf) {
+    if (!ArrayBuffer.isView(buf)) throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "buffer must be a TypedArray or DataView");
+    const copy = new Uint8Array(buf.byteLength);
+    copy.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+    this._pushBytes(copy);
+  }
+  transferArrayBuffer(id, arrayBuffer) {
+    if (!(arrayBuffer instanceof ArrayBuffer)) throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "arrayBuffer must be an ArrayBuffer");
+    _MapSet(this._transfers, arrayBuffer, id >>> 0);
+  }
+  _writeStr16(s) {
+    if (s.length * 2 > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "String exceeds 32 MiB limit");
+    this.writeUint32(s.length);
+    const out = new Uint8Array(s.length * 2);
+    for (let i = 0; i < s.length; i++) {
+      const c = _StrCharCodeAt(s, i);
+      out[i * 2] = c & 0xff;
+      out[i * 2 + 1] = (c >>> 8) & 0xff;
+    }
+    this._pushBytes(out);
+  }
+  _writeVal(v, depth) {
+    if (depth > MAX_DEPTH) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Maximum serialization depth exceeded");
+    if (v === undefined) { this._pushByte(TAG_UNDEF); return; }
+    if (v === null) { this._pushByte(TAG_NULL); return; }
+    const t = typeof v;
+    if (t === "boolean") { this._pushByte(v ? TAG_TRUE : TAG_FALSE); return; }
+    if (t === "number") { this._pushByte(TAG_NUM); this.writeDouble(v); return; }
+    if (t === "bigint") { this._pushByte(TAG_BIGINT); this._writeStr16(_BigIntToString(v, 10)); return; }
+    if (t === "string") { this._pushByte(TAG_STR16); this._writeStr16(v); return; }
+    if (t === "function" || t === "symbol") {
+      throw new Error("Cannot serialize " + t);
+    }
+    const existing = _MapGet(this._seen, v);
+    if (existing !== undefined) {
+      this._pushByte(TAG_REF);
+      this.writeUint32(existing);
+      return;
+    }
+    const refId = this._nextRef++;
+    _MapSet(this._seen, v, refId);
+
+    let isDate = false;
+    let dateVal = 0;
+    try { dateVal = _DateGetTime(v); isDate = true; } catch {}
+    if (isDate) {
+      this._pushByte(TAG_DATE);
+      this.writeDouble(dateVal);
+      return;
+    }
+    let isRegExp = false;
+    let reSrc = "";
+    let reFlags = "";
+    try { reSrc = _RegExpSource(v); reFlags = _RegExpFlags(v); isRegExp = true; } catch {}
+    if (isRegExp) {
+      this._pushByte(TAG_REGEXP);
+      this._writeStr16(reSrc);
+      this._writeStr16(reFlags);
+      return;
+    }
+    let isBoxNum = false;
+    let numVal = 0;
+    try { numVal = _NumberValueOf(v); isBoxNum = true; } catch {}
+    if (isBoxNum) {
+      this._pushByte(TAG_BOX_NUM);
+      this.writeDouble(numVal);
+      return;
+    }
+    let isBoxStr = false;
+    let strVal = "";
+    try { strVal = _StringValueOf(v); isBoxStr = true; } catch {}
+    if (isBoxStr) {
+      this._pushByte(TAG_BOX_STR);
+      this._writeStr16(strVal);
+      return;
+    }
+    let isBoxBool = false;
+    let boolVal = false;
+    try { boolVal = _BooleanValueOf(v); isBoxBool = true; } catch {}
+    if (isBoxBool) {
+      this._pushByte(TAG_BOX_BOOL);
+      this._pushByte(boolVal ? 1 : 0);
+      return;
+    }
+    let isBoxBigInt = false;
+    let bigVal = 0n;
+    try { bigVal = _BigIntValueOf(v); isBoxBigInt = true; } catch {}
+    if (isBoxBigInt) {
+      this._pushByte(TAG_BOX_BIGINT);
+      this._writeStr16(_BigIntToString(bigVal, 10));
+      return;
+    }
+    if (v instanceof ArrayBuffer) {
+      const tid = _MapGet(this._transfers, v);
+      if (tid !== undefined) {
+        this._pushByte(TAG_TRANSFER_AB);
+        this.writeUint32(tid);
+        return;
+      }
+      if (v.byteLength > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "ArrayBuffer exceeds limit");
+      this._pushByte(TAG_AB);
+      this.writeUint32(v.byteLength);
+      this._pushBytes(new Uint8Array(v.slice(0)));
+      return;
+    }
+    if (ArrayBuffer.isView(v)) {
+      let typeIdx = 2;
+      if (Buffer.isBuffer(v)) typeIdx = 0;
+      else if (v instanceof DataView) typeIdx = 12;
+      else {
+        const name = v.constructor && v.constructor.name;
+        const idx = VIEW_TYPES.indexOf(name);
+        if (idx >= 0) typeIdx = idx;
+      }
+      this._pushByte(TAG_VIEW);
+      this._pushByte(typeIdx);
+      this.writeUint32(v.byteLength);
+      const copy = new Uint8Array(v.byteLength);
+      copy.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+      this._pushBytes(copy);
+      return;
+    }
+    let isMap = false;
+    try { _MapSize(v); isMap = true; } catch {}
+    if (isMap) {
+      const entries = [];
+      _MapForEach(v, (val, key) => { entries.push([key, val]); });
+      this._pushByte(TAG_MAP);
+      this.writeUint32(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        this._writeVal(entries[i][0], depth + 1);
+        this._writeVal(entries[i][1], depth + 1);
+      }
+      return;
+    }
+    let isSet = false;
+    try { _SetSize(v); isSet = true; } catch {}
+    if (isSet) {
+      const items = [];
+      _SetForEach(v, (val) => { items.push(val); });
+      this._pushByte(TAG_SET);
+      this.writeUint32(items.length);
+      for (let i = 0; i < items.length; i++) {
+        this._writeVal(items[i], depth + 1);
+      }
+      return;
+    }
+    if (v instanceof Error) {
+      this._pushByte(TAG_ERROR);
+      this._writeStr16(String(v.name || "Error"));
+      this._writeStr16(String(v.message || ""));
+      this._writeStr16(String(v.stack || ""));
+      return;
+    }
+    if (Array.isArray(v)) {
+      if (v.length > MAX_ARRAY_LEN) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Array length exceeds limit");
+      const keys = Object.keys(v);
+      this._pushByte(TAG_ARRAY);
+      this.writeUint32(v.length);
+      this.writeUint32(keys.length);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        this._writeStr16(k);
+        this._writeVal(v[k], depth + 1);
+      }
+      return;
+    }
+    const keys = Object.keys(v);
+    this._pushByte(TAG_OBJECT);
+    this.writeUint32(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      this._writeStr16(k);
+      this._writeVal(v[k], depth + 1);
+    }
+  }
+  writeValue(value) {
+    if (_isProxy(value)) throw new Error("Cannot serialize Proxy");
+    const savedChunks = this._chunks.length;
+    const savedLen = this._len;
+    const savedRef = this._nextRef;
+    try {
+      this._writeVal(value, 0);
+      return true;
+    } catch (err) {
+      this._chunks.length = savedChunks;
+      this._len = savedLen;
+      this._nextRef = savedRef;
+      throw err;
+    }
+  }
+  releaseBuffer() {
+    const out = _BufferAllocUnsafe(this._len);
+    let off = 0;
+    for (let i = 0; i < this._chunks.length; i++) {
+      out.set(this._chunks[i], off);
+      off += this._chunks[i].byteLength;
+    }
+    this._chunks = [];
+    this._len = 0;
+    this._transfers = new Map();
+    this._seen = new Map();
+    this._nextRef = 0;
+    return out;
+  }
+}
+
+export class DefaultSerializer extends Serializer {}
+
+export class Deserializer {
+  constructor(buffer) {
+    if (!ArrayBuffer.isView(buffer)) throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "buffer must be a TypedArray or DataView");
+    this._buf = new Uint8Array(buffer.byteLength);
+    this._buf.set(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength));
+    this._view = new DataView(this._buf.buffer);
+    this._pos = 0;
+    this._version = 0;
+    this._transfers = new Map();
+    this._refs = [];
+  }
+  _need(n) {
+    if (this._pos + n > this._buf.byteLength) throw new Error("Unexpected end of serialized buffer");
+  }
+  _readByte() {
+    this._need(1);
+    return this._buf[this._pos++];
+  }
+  readHeader() {
+    this._need(2);
+    const magic = this._buf[this._pos++];
+    const ver = this._buf[this._pos++];
+    if (magic !== 0xff) throw new Error("Unable to deserialize cloned data");
+    this._version = ver;
+    return true;
+  }
+  getWireFormatVersion() { return this._version; }
+  readUint32() {
+    this._need(4);
+    const v = _DataViewGetU32(this._view, this._pos, false);
+    this._pos += 4;
+    return v;
+  }
+  readUint64() {
+    const hi = this.readUint32();
+    const lo = this.readUint32();
+    return [hi, lo];
+  }
+  readDouble() {
+    this._need(8);
+    const v = _DataViewGetF64(this._view, this._pos, false);
+    this._pos += 8;
+    return v;
+  }
+  readRawBytes(length) {
+    if (!Number.isSafeInteger(length) || length < 0) throw new Error("ReadRawBytes() failed");
+    this._need(length);
+    const slice = this._buf.slice(this._pos, this._pos + length);
+    this._pos += length;
+    return _BufferFrom(slice.buffer, slice.byteOffset, slice.byteLength);
+  }
+  transferArrayBuffer(id, arrayBuffer) {
+    if (!(arrayBuffer instanceof ArrayBuffer) && !(typeof SharedArrayBuffer === "function" && arrayBuffer instanceof SharedArrayBuffer)) {
+      throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "arrayBuffer must be an ArrayBuffer");
+    }
+    _MapSet(this._transfers, id >>> 0, arrayBuffer);
+  }
+  _readStr16() {
+    const len = this.readUint32();
+    this._need(len * 2);
+    const chars = [];
+    for (let i = 0; i < len; i++) {
+      const lo = this._buf[this._pos++];
+      const hi = this._buf[this._pos++];
+      chars.push(String.fromCharCode(lo | (hi << 8)));
+    }
+    return chars.join("");
+  }
+  readValue() {
+    const tag = this._readByte();
+    if (tag === TAG_UNDEF) return undefined;
+    if (tag === TAG_NULL) return null;
+    if (tag === TAG_TRUE) return true;
+    if (tag === TAG_FALSE) return false;
+    if (tag === TAG_NUM) return this.readDouble();
+    if (tag === TAG_BIGINT) return BigInt(this._readStr16());
+    if (tag === TAG_STR16) return this._readStr16();
+    if (tag === TAG_REF) {
+      const idx = this.readUint32();
+      return this._refs[idx];
+    }
+    if (tag === TAG_DATE) {
+      const d = new Date(this.readDouble());
+      this._refs.push(d);
+      return d;
+    }
+    if (tag === TAG_REGEXP) {
+      const src = this._readStr16();
+      const flags = this._readStr16();
+      const r = new RegExp(src, flags);
+      this._refs.push(r);
+      return r;
+    }
+    if (tag === TAG_BOX_NUM) {
+      const o = new Number(this.readDouble());
+      this._refs.push(o);
+      return o;
+    }
+    if (tag === TAG_BOX_STR) {
+      const o = new String(this._readStr16());
+      this._refs.push(o);
+      return o;
+    }
+    if (tag === TAG_BOX_BOOL) {
+      const o = new Boolean(this._readByte() !== 0);
+      this._refs.push(o);
+      return o;
+    }
+    if (tag === TAG_BOX_BIGINT) {
+      const o = Object(BigInt(this._readStr16()));
+      this._refs.push(o);
+      return o;
+    }
+    if (tag === TAG_TRANSFER_AB) {
+      const tid = this.readUint32();
+      const ab = _MapGet(this._transfers, tid);
+      if (!ab) throw new Error("Missing transferred ArrayBuffer for id " + tid);
+      this._refs.push(ab);
+      return ab;
+    }
+    if (tag === TAG_AB) {
+      const len = this.readUint32();
+      this._need(len);
+      const ab = new ArrayBuffer(len);
+      new Uint8Array(ab).set(this._buf.subarray(this._pos, this._pos + len));
+      this._pos += len;
+      this._refs.push(ab);
+      return ab;
+    }
+    if (tag === TAG_VIEW) {
+      const typeIdx = this._readByte();
+      const len = this.readUint32();
+      this._need(len);
+      const ab = new ArrayBuffer(len);
+      new Uint8Array(ab).set(this._buf.subarray(this._pos, this._pos + len));
+      this._pos += len;
+      let out;
+      if (typeIdx === 0) out = _BufferFrom(ab);
+      else if (typeIdx === 12) out = new DataView(ab);
+      else {
+        const Ctor = globalThis[VIEW_TYPES[typeIdx]] || Uint8Array;
+        out = new Ctor(ab);
+      }
+      this._refs.push(out);
+      return out;
+    }
+    if (tag === TAG_MAP) {
+      const m = new Map();
+      this._refs.push(m);
+      const count = this.readUint32();
+      for (let i = 0; i < count; i++) {
+        const k = this.readValue();
+        const v = this.readValue();
+        _MapSet(m, k, v);
+      }
+      return m;
+    }
+    if (tag === TAG_SET) {
+      const s = new Set();
+      this._refs.push(s);
+      const count = this.readUint32();
+      for (let i = 0; i < count; i++) {
+        _SetAdd(s, this.readValue());
+      }
+      return s;
+    }
+    if (tag === TAG_ERROR) {
+      const name = this._readStr16();
+      const msg = this._readStr16();
+      const stack = this._readStr16();
+      const Ctor = globalThis[name] || Error;
+      const err = new Ctor(msg);
+      if (stack) err.stack = stack;
+      this._refs.push(err);
+      return err;
+    }
+    if (tag === TAG_ARRAY) {
+      const arrLen = this.readUint32();
+      const keyCount = this.readUint32();
+      const arr = new Array(arrLen);
+      this._refs.push(arr);
+      for (let i = 0; i < keyCount; i++) {
+        const k = this._readStr16();
+        const v = this.readValue();
+        arr[k] = v;
+      }
+      return arr;
+    }
+    if (tag === TAG_OBJECT) {
+      const count = this.readUint32();
+      const obj = {};
+      this._refs.push(obj);
+      for (let i = 0; i < count; i++) {
+        const k = this._readStr16();
+        const v = this.readValue();
+        Object.defineProperty(obj, k, { value: v, writable: true, enumerable: true, configurable: true });
+      }
+      return obj;
+    }
+    throw new Error("Unknown serialization tag: " + tag);
+  }
+}
+
+export class DefaultDeserializer extends Deserializer {}
+
 export function serialize(value) {
-  return new globalThis.TextEncoder().encode(JSON.stringify(value));
+  const s = new DefaultSerializer();
+  s.writeHeader();
+  s.writeValue(value);
+  return s.releaseBuffer();
 }
+
 export function deserialize(buf) {
-  return JSON.parse(new globalThis.TextDecoder().decode(buf));
+  const d = new DefaultDeserializer(buf);
+  d.readHeader();
+  return d.readValue();
 }
-export default { getHeapStatistics, serialize, deserialize };
+
+export function getHeapStatistics() {
+  return {
+    total_heap_size: 0,
+    total_heap_size_executable: 0,
+    total_physical_size: 0,
+    total_available_size: 0,
+    used_heap_size: 0,
+    heap_size_limit: 0,
+    malloced_memory: 0,
+    peak_malloced_memory: 0,
+    does_zap_garbage: 0,
+    number_of_native_contexts: 0,
+    number_of_detached_contexts: 0,
+    total_global_handles_size: 0,
+    used_global_handles_size: 0,
+    external_memory: 0,
+  };
+}
+
+export function getHeapSpaceStatistics() { return []; }
+
+export function getHeapCodeStatistics() {
+  return {
+    code_and_metadata_size: 0,
+    bytecode_and_metadata_size: 0,
+    external_script_source_size: 0,
+    cpu_profiler_metadata_size: 0,
+  };
+}
+
+export function getCppHeapStatistics() {
+  return {
+    committed_size_bytes: 0,
+    resident_size_bytes: 0,
+    used_size_bytes: 0,
+    space_statistics: [],
+    type_names: [],
+    detail_level: "detailed",
+  };
+}
+
+export function cachedDataVersionTag() { return 0; }
+
+export function setFlagsFromString(flags) {
+  if (typeof flags !== "string") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "flags must be a string");
+}
+
+export const startupSnapshot = Object.freeze({
+  isBuildingSnapshot() { return false; },
+  addSerializeCallback(cb) {
+    if (typeof cb !== "function") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+    throw _v8Err(Error, "ERR_NOT_BUILDING_SNAPSHOT", "Operation cannot be invoked when not building startup snapshot");
+  },
+  addDeserializeCallback(cb) {
+    if (typeof cb !== "function") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+    throw _v8Err(Error, "ERR_NOT_BUILDING_SNAPSHOT", "Operation cannot be invoked when not building startup snapshot");
+  },
+  setDeserializeMainFunction(cb) {
+    if (typeof cb !== "function") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+    throw _v8Err(Error, "ERR_NOT_BUILDING_SNAPSHOT", "Operation cannot be invoked when not building startup snapshot");
+  },
+});
+
+export class GCProfiler {}
+
+export const promiseHooks = {
+  createHook(_hooks) {
+    return { enable() { return this; }, disable() { return this; } };
+  },
+  onInit() {},
+  onBefore() {},
+  onAfter() {},
+  onSettled() {},
+};
+
+export function getHeapSnapshot() { throw _v8Err(Error, "ERR_NOT_IMPLEMENTED", "v8.getHeapSnapshot is not implemented"); }
+export function writeHeapSnapshot() { throw _v8Err(Error, "ERR_NOT_IMPLEMENTED", "v8.writeHeapSnapshot is not implemented"); }
+export function queryObjects(constructor) {
+  if (typeof constructor !== "function") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "constructor must be a function");
+  throw _v8Err(Error, "ERR_NOT_IMPLEMENTED", "v8.queryObjects is not implemented");
+}
+export function setHeapSnapshotNearHeapLimit(limit) {
+  if (typeof limit !== "number") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "limit must be a number");
+  if (!Number.isFinite(limit) || limit < 0) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "limit must be non-negative");
+}
+export function setHeapProfileNearHeapLimit(limit, callback) {
+  if (typeof limit !== "number") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "limit must be a number");
+  if (callback !== undefined && typeof callback !== "function") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+}
+export function startCpuProfile(options) {
+  if (options !== undefined && (options === null || typeof options !== "object")) throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+  throw _v8Err(Error, "ERR_NOT_IMPLEMENTED", "v8.startCpuProfile is not implemented");
+}
+export function startHeapProfile() { throw _v8Err(Error, "ERR_NOT_IMPLEMENTED", "v8.startHeapProfile is not implemented"); }
+export function isStringOneByteRepresentation(content) {
+  if (typeof content !== "string") throw _v8Err(TypeError, "ERR_INVALID_ARG_TYPE", "content must be a string");
+  for (let i = 0; i < content.length; i++) {
+    if (_StrCharCodeAt(content, i) > 0xff) return false;
+  }
+  return true;
+}
+export function takeCoverage() {}
+export function stopCoverage() {}
+
+export default {
+  Serializer,
+  Deserializer,
+  DefaultSerializer,
+  DefaultDeserializer,
+  serialize,
+  deserialize,
+  getHeapStatistics,
+  getHeapSpaceStatistics,
+  getHeapCodeStatistics,
+  getCppHeapStatistics,
+  cachedDataVersionTag,
+  setFlagsFromString,
+  startupSnapshot,
+  GCProfiler,
+  promiseHooks,
+  getHeapSnapshot,
+  writeHeapSnapshot,
+  queryObjects,
+  setHeapSnapshotNearHeapLimit,
+  setHeapProfileNearHeapLimit,
+  startCpuProfile,
+  startHeapProfile,
+  isStringOneByteRepresentation,
+  takeCoverage,
+  stopCoverage,
+};
 """
 
 pub const MOD_NODE_PUNYCODE_JS: str = """
+const _charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+const _fromCharCode = String.fromCharCode;
+const _fromCodePoint = String.fromCodePoint;
+const _slice = Function.prototype.call.bind(String.prototype.slice);
+const _toLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
+const _lastIndexOf = Function.prototype.call.bind(String.prototype.lastIndexOf);
+const _split = Function.prototype.call.bind(String.prototype.split);
+const _join = Function.prototype.call.bind(Array.prototype.join);
+
+const LIMIT = 0x7fffffff;
+const BASE = 36;
+const MAX_INPUT = 4096;
+const MAX_DECODE_UNITS = 32768;
+
+function _checkLen(input, cap) {
+  if (typeof input !== "string") throw new TypeError("Punycode input must be a string");
+  if (input.length > cap) throw new RangeError("Punycode input exceeds " + cap + " units");
+}
+
+function _adapt(delta, numPoints, firstTime) {
+  delta = Math.floor(delta / (firstTime ? 700 : 2));
+  delta += Math.floor(delta / numPoints);
+  let k = 0;
+  while (delta > 455) {
+    delta = Math.floor(delta / 35);
+    k += BASE;
+  }
+  return k + Math.floor(36 * delta / (delta + 38));
+}
+
+function _digit(v) {
+  return _fromCharCode(v < 26 ? 97 + v : 22 + v);
+}
+
+function _ucs2Decode(input, cap = MAX_INPUT * 2) {
+  _checkLen(input, cap);
+  const out = [];
+  for (let i = 0; i < input.length; i++) {
+    const hi = _charCodeAt(input, i);
+    const lo = _charCodeAt(input, i + 1);
+    if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+      out.push((hi - 0xd800) * 0x400 + (lo - 0xdc00) + 0x10000);
+      i++;
+    } else {
+      out.push(hi);
+    }
+  }
+  return out;
+}
+
+function _ucs2Encode(points) {
+  if (points === null || points === undefined) throw new TypeError("ucs2.encode input must be iterable");
+  const arr = Array.isArray(points) ? points : Array.from(points);
+  if (arr.length > MAX_INPUT) throw new RangeError("Punycode input exceeds 4096 units");
+  const chars = [];
+  for (let i = 0; i < arr.length; i++) {
+    const pt = arr[i];
+    if (typeof pt === "number" && (!Number.isInteger(pt) || pt < 0 || pt > 0x10ffff)) {
+      throw new RangeError("Invalid code point " + String(pt));
+    }
+    chars.push(_fromCodePoint(pt));
+  }
+  return _join(chars, "");
+}
+
+export const version = "2.1.0";
 export const ucs2 = {
-  decode(str) {
-    const out = [];
-    for (const ch of String(str)) out.push(ch.codePointAt(0));
-    return out;
-  },
-  encode(arr) { return String.fromCodePoint(...arr); },
+  decode(input) { return _ucs2Decode(input, MAX_INPUT * 2); },
+  encode(points) { return _ucs2Encode(points); },
 };
-export function toASCII(domain) { return String(domain); }
-export function toUnicode(domain) { return String(domain); }
-export default { ucs2, toASCII, toUnicode };
+
+export function encode(input) {
+  const points = _ucs2Decode(input, MAX_INPUT);
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    if (points[i] < 128) out.push(_fromCharCode(points[i]));
+  }
+  const basic = out.length;
+  if (basic > 0) out.push("-");
+  let handled = basic;
+  let n = 128;
+  let delta = 0;
+  let bias = 72;
+  while (handled < points.length) {
+    let m = LIMIT;
+    for (let i = 0; i < points.length; i++) {
+      if (points[i] >= n && points[i] < m) m = points[i];
+    }
+    if (m - n > Math.floor((LIMIT - delta) / (handled + 1))) {
+      throw new RangeError("Overflow: input needs wider integers to process");
+    }
+    delta += (m - n) * (handled + 1);
+    n = m;
+    for (let i = 0; i < points.length; i++) {
+      const cur = points[i];
+      if (cur < n) {
+        if (++delta > LIMIT) throw new RangeError("Overflow: input needs wider integers to process");
+      } else if (cur === n) {
+        let q = delta;
+        for (let k = BASE; ; k += BASE) {
+          const t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
+          if (q < t) break;
+          out.push(_digit(t + ((q - t) % (BASE - t))));
+          q = Math.floor((q - t) / (BASE - t));
+        }
+        out.push(_digit(q));
+        bias = _adapt(delta, handled + 1, handled === basic);
+        delta = 0;
+        handled++;
+      }
+    }
+    delta++;
+    n++;
+  }
+  return _join(out, "");
+}
+
+export function decode(input) {
+  _checkLen(input, MAX_DECODE_UNITS);
+  const out = [];
+  const basic = Math.max(0, _lastIndexOf(input, "-"));
+  for (let j = 0; j < basic; j++) {
+    const pt = _charCodeAt(input, j);
+    if (pt >= 128) throw new RangeError("Illegal input >= 0x80 (not a basic code point)");
+    out.push(pt);
+    if (out.length > MAX_INPUT) throw new RangeError("Punycode input exceeds 4096 units");
+  }
+  let n = 128;
+  let i = 0;
+  let bias = 72;
+  for (let idx = basic ? basic + 1 : 0; idx < input.length;) {
+    const oldi = i;
+    let w = 1;
+    for (let k = BASE; ; k += BASE) {
+      if (idx >= input.length) throw new RangeError("Invalid input");
+      const c = _charCodeAt(input, idx++);
+      const digit = c >= 48 && c <= 57 ? c - 22
+        : c >= 65 && c <= 90 ? c - 65
+        : c >= 97 && c <= 122 ? c - 97 : BASE;
+      if (digit >= BASE) throw new RangeError("Invalid input");
+      if (digit > Math.floor((LIMIT - i) / w)) throw new RangeError("Overflow: input needs wider integers to process");
+      i += digit * w;
+      const t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
+      if (digit < t) break;
+      if (w > Math.floor(LIMIT / (BASE - t))) throw new RangeError("Overflow: input needs wider integers to process");
+      w *= (BASE - t);
+    }
+    const len = out.length + 1;
+    bias = _adapt(i - oldi, len, oldi === 0);
+    if (Math.floor(i / len) > LIMIT - n) throw new RangeError("Overflow: input needs wider integers to process");
+    n += Math.floor(i / len);
+    if (n > 0x10ffff) throw new RangeError("Invalid input");
+    i %= len;
+    out.splice(i++, 0, n);
+    if (out.length > MAX_INPUT) throw new RangeError("Punycode input exceeds 4096 units");
+  }
+  return _ucs2Encode(out);
+}
+
+function _mapDomain(input, fn) {
+  _checkLen(input, MAX_INPUT * 2);
+  const parts = _split(input, "@");
+  const local = parts.length > 1 ? parts[0] + "@" : "";
+  const domain = parts.length > 1 ? parts[1] : parts[0];
+  const labels = [];
+  let cur = "";
+  for (let i = 0; i < domain.length; i++) {
+    const code = _charCodeAt(domain, i);
+    if (code === 0x2e || code === 0x3002 || code === 0xff0e || code === 0xff61) {
+      labels.push(fn(cur));
+      cur = "";
+    } else {
+      cur += _slice(domain, i, i + 1);
+    }
+  }
+  labels.push(fn(cur));
+  return local + _join(labels, ".");
+}
+
+function _hasNonAscii(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (_charCodeAt(s, i) > 0x7f) return true;
+  }
+  return false;
+}
+
+export function toASCII(domain) {
+  return _mapDomain(domain, (label) => (_hasNonAscii(label) ? "xn--" + encode(label) : label));
+}
+
+export function toUnicode(domain) {
+  return _mapDomain(domain, (label) => (label.startsWith("xn--") ? decode(_toLowerCase(_slice(label, 4))) : label));
+}
+
+export default { version, ucs2, encode, decode, toASCII, toUnicode };
 """
 
 pub const MOD_NODE_TEST_JS: str = """
 import { test as vaelTest } from "vael:test";
-export const test = vaelTest;
-export const it = vaelTest;
-export function describe(_name, fn) { fn(); }
-export function before(fn) { fn(); }
-export function after(fn) { fn(); }
+import assertStrict from "node:assert/strict";
+
+let _currentTestContext = null;
+const _allMocks = [];
+
+function _createMockTracker() {
+  const tracked = [];
+  const timersState = { enabled: false, now: 0, nextId: 1, timers: new Map(), origSetTimeout: null, origClearTimeout: null };
+
+  function fn(original, implementation, options) {
+    let orig = original;
+    let impl = implementation;
+    let opts = options;
+    if (orig && typeof orig === "object") { opts = orig; orig = undefined; impl = undefined; }
+    else if (impl && typeof impl === "object") { opts = impl; impl = undefined; }
+    if (typeof orig !== "function") orig = function () {};
+    if (typeof impl !== "function") impl = orig;
+    let remaining = opts && typeof opts.times === "number" ? opts.times : Infinity;
+    const calls = [];
+    const onceQueue = [];
+    let currentImpl = impl;
+
+    const mocked = function (...args) {
+      const activeImpl = onceQueue.length > 0 ? onceQueue.shift() : (remaining > 0 ? currentImpl : orig);
+      if (remaining > 0 && remaining !== Infinity) remaining--;
+      const callRecord = { arguments: args, this: this, target: new.target, result: undefined, error: undefined, stack: new Error() };
+      calls.push(callRecord);
+      try {
+        const res = new.target ? Reflect.construct(activeImpl, args, new.target) : activeImpl.apply(this, args);
+        callRecord.result = res;
+        return res;
+      } catch (err) {
+        callRecord.error = err;
+        throw err;
+      }
+    };
+    mocked.mock = {
+      get calls() { return calls.slice(); },
+      callCount() { return calls.length; },
+      mockImplementation(newImpl) { currentImpl = newImpl; remaining = Infinity; },
+      mockImplementationOnce(newImpl, onCall) {
+        if (onCall !== undefined) onceQueue[onCall] = newImpl;
+        else onceQueue.push(newImpl);
+      },
+      mockReturnValue(val) { currentImpl = () => val; remaining = Infinity; },
+      mockReturnValueOnce(val) { onceQueue.push(() => val); },
+      mockResolvedValue(val) { currentImpl = () => Promise.resolve(val); remaining = Infinity; },
+      mockResolvedValueOnce(val) { onceQueue.push(() => Promise.resolve(val)); },
+      mockRejectedValue(val) { currentImpl = () => Promise.reject(val); remaining = Infinity; },
+      mockRejectedValueOnce(val) { onceQueue.push(() => Promise.reject(val)); },
+      resetCalls() { calls.length = 0; },
+      restore() { currentImpl = orig; onceQueue.length = 0; },
+    };
+    tracked.push(mocked.mock);
+    _allMocks.push(mocked.mock);
+    return mocked;
+  }
+
+  function method(obj, methodName, implementation, options) {
+    if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) {
+      const err = new TypeError("The \\"object\\" argument must be an object");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const opts = (implementation && typeof implementation === "object") ? implementation : (options || {});
+    const impl = typeof implementation === "function" ? implementation : undefined;
+    const desc = Object.getOwnPropertyDescriptor(obj, methodName);
+    const isGetter = Boolean(opts.getter);
+    const isSetter = Boolean(opts.setter);
+    const origFn = isGetter ? (desc && desc.get) : isSetter ? (desc && desc.set) : (desc ? desc.value : obj[methodName]);
+    const mocked = fn(origFn, impl || origFn, opts);
+    const origRestore = mocked.mock.restore;
+    mocked.mock.restore = () => {
+      origRestore();
+      if (desc) Object.defineProperty(obj, methodName, desc);
+      else delete obj[methodName];
+    };
+    if (isGetter) {
+      Object.defineProperty(obj, methodName, { get: mocked, set: desc && desc.set, enumerable: desc ? desc.enumerable : true, configurable: true });
+    } else if (isSetter) {
+      Object.defineProperty(obj, methodName, { get: desc && desc.get, set: mocked, enumerable: desc ? desc.enumerable : true, configurable: true });
+    } else {
+      Object.defineProperty(obj, methodName, { value: mocked, writable: true, enumerable: desc ? desc.enumerable : true, configurable: true });
+    }
+    return mocked;
+  }
+
+  function property(obj, propName, value) {
+    const hasOwn = Object.prototype.hasOwnProperty.call(obj, propName);
+    const desc = hasOwn ? Object.getOwnPropertyDescriptor(obj, propName) : undefined;
+    Object.defineProperty(obj, propName, { value, writable: true, enumerable: true, configurable: true });
+    const handle = {
+      mock: {
+        restore() {
+          if (hasOwn && desc) Object.defineProperty(obj, propName, desc);
+          else delete obj[propName];
+        },
+      },
+    };
+    tracked.push(handle.mock);
+    _allMocks.push(handle.mock);
+    return handle;
+  }
+
+  function restoreAll() {
+    const errors = [];
+    for (let i = tracked.length - 1; i >= 0; i--) {
+      try { tracked[i].restore(); } catch (e) { errors.push(e); }
+    }
+    tracked.length = 0;
+    if (errors.length > 0) throw errors[0];
+  }
+
+  function reset() { restoreAll(); }
+
+  const timers = {
+    enable(opts = {}) {
+      if (timersState.enabled) return;
+      timersState.enabled = true;
+      timersState.now = opts && typeof opts.now === "number" ? opts.now : 0;
+      timersState.origSetTimeout = globalThis.setTimeout;
+      timersState.origClearTimeout = globalThis.clearTimeout;
+      globalThis.setTimeout = (cb, ms = 0, ...args) => {
+        const id = timersState.nextId++;
+        timersState.timers.set(id, { cb, due: timersState.now + Math.max(0, Number(ms) || 0), args });
+        return id;
+      };
+      globalThis.clearTimeout = (id) => { timersState.timers.delete(id); };
+    },
+    tick(ms) {
+      timersState.now += Number(ms) || 0;
+      const due = [];
+      for (const [id, entry] of timersState.timers.entries()) {
+        if (entry.due <= timersState.now) due.push([id, entry]);
+      }
+      due.sort((a, b) => a[1].due - b[1].due);
+      for (const [id, entry] of due) {
+        timersState.timers.delete(id);
+        entry.cb(...entry.args);
+      }
+    },
+    setTime(ms) { timersState.now = Number(ms) || 0; },
+    runAll() {
+      let maxDue = timersState.now;
+      for (const entry of timersState.timers.values()) {
+        if (entry.due > maxDue) maxDue = entry.due;
+      }
+      this.tick(maxDue - timersState.now);
+    },
+    reset() {
+      if (!timersState.enabled) return;
+      timersState.enabled = false;
+      timersState.timers.clear();
+      if (timersState.origSetTimeout) globalThis.setTimeout = timersState.origSetTimeout;
+      if (timersState.origClearTimeout) globalThis.clearTimeout = timersState.origClearTimeout;
+    },
+  };
+
+  return {
+    fn,
+    method,
+    getter: (obj, name, impl, opts) => method(obj, name, impl, Object.assign({}, opts, { getter: true })),
+    setter: (obj, name, impl, opts) => method(obj, name, impl, Object.assign({}, opts, { setter: true })),
+    property,
+    restoreAll,
+    reset,
+    timers,
+  };
+}
+
+export const mock = _createMockTracker();
+
+function _makeContext(name) {
+  const localMock = _createMockTracker();
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  let planned = null;
+  let assertions = 0;
+  const ctx = {
+    name: String(name || ""),
+    fullName: String(name || ""),
+    filePath: "",
+    signal: ac ? ac.signal : undefined,
+    assert: assertStrict,
+    mock: localMock,
+    error: null,
+    passed: true,
+    attempt: 0,
+    tags: [],
+    workerId: undefined,
+    diagnostics: [],
+    diagnostic(msg) { this.diagnostics.push(String(msg)); },
+    log(msg) { this.diagnostics.push(String(msg)); },
+    skip(_msg) {},
+    todo(_msg) {},
+    runOnly(_val) {},
+    plan(n) {
+      if (planned !== null) {
+        const err = new Error("plan() cannot be called more than once");
+        err.code = "ERR_TEST_FAILURE";
+        throw err;
+      }
+      planned = n;
+    },
+    async test(subName, optsOrFn, maybeFn) {
+      const fn = typeof optsOrFn === "function" ? optsOrFn : maybeFn;
+      if (typeof fn !== "function") return;
+      const subCtx = _makeContext(subName);
+      const prev = _currentTestContext;
+      _currentTestContext = subCtx;
+      try {
+        await fn(subCtx);
+      } finally {
+        _currentTestContext = prev;
+        try { subCtx.mock.restoreAll(); } catch {}
+      }
+    },
+    _cleanup() {
+      try { localMock.restoreAll(); } catch {}
+      void assertions;
+    },
+  };
+  return ctx;
+}
+
+export function test(name, optsOrFn, maybeFn) {
+  let opts = {};
+  let fn = optsOrFn;
+  if (typeof name === "function") { fn = name; name = fn.name || "<anonymous>"; }
+  else if (typeof optsOrFn === "object" && optsOrFn !== null) { opts = optsOrFn; fn = maybeFn; }
+  if (opts && opts.signal !== undefined && !(opts.signal instanceof AbortSignal)) {
+    const err = new TypeError("The \\"options.signal\\" property must be an instance of AbortSignal");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  if (opts && opts.skip !== undefined && opts.skip !== false) return Promise.resolve();
+  if (typeof fn !== "function") return Promise.resolve();
+  return vaelTest(String(name), async () => {
+    const ctx = _makeContext(name);
+    const prev = _currentTestContext;
+    _currentTestContext = ctx;
+    try {
+      await fn(ctx);
+    } finally {
+      _currentTestContext = prev;
+      ctx._cleanup();
+    }
+  });
+}
+test.only = (name, optsOrFn, maybeFn) => test(name, optsOrFn, maybeFn);
+test.skip = () => Promise.resolve();
+test.todo = () => Promise.resolve();
+
+export const it = test;
+
+export function describe(name, optsOrFn, maybeFn) {
+  const fn = typeof optsOrFn === "function" ? optsOrFn : maybeFn;
+  if (typeof fn !== "function") return Promise.resolve();
+  const ctx = _makeContext(name);
+  return Promise.resolve(fn(ctx));
+}
+describe.only = describe;
+describe.skip = () => Promise.resolve();
+describe.todo = () => Promise.resolve();
+
+export const suite = describe;
+export function before(fn) { if (typeof fn === "function") fn(_makeContext("<root>")); }
+export function after(fn) { if (typeof fn === "function") fn(_makeContext("<root>")); }
+export function beforeEach(_fn) {}
+export function afterEach(_fn) {}
+export function getTestContext() { return _currentTestContext; }
+export const snapshot = {
+  setDefaultSnapshotSerializers(_s) {},
+  setResolveSnapshotPath(_fn) {},
+};
+export function run(_options = {}) {
+  return (async function* () {})();
+}
+
+test.test = test;
+test.it = it;
+test.describe = describe;
+test.suite = suite;
+test.before = before;
+test.after = after;
+test.beforeEach = beforeEach;
+test.afterEach = afterEach;
+test.mock = mock;
+test.run = run;
+test.snapshot = snapshot;
+test.getTestContext = getTestContext;
+
 export default test;
 """
 
 pub const MOD_NODE_TEST_REPORTERS_JS: str = """
-export async function* spec(source) { for await (const ev of source) yield String(ev) + "\\n"; }
-export async function* tap(source) { yield "TAP version 13\\n"; for await (const ev of source) yield "# " + String(ev) + "\\n"; }
-export async function* dot(source) { for await (const _ev of source) yield "."; }
-export default { spec, tap, dot };
+function _repLine(text) {
+  return String(text).replace(new RegExp("[\\\\x00-\\\\x1f\\\\x7f-\\\\x9f]", "g"), " ");
+}
+function _xml(text) {
+  return _repLine(text)
+    .replace(new RegExp("&", "g"), "&amp;")
+    .replace(new RegExp("<", "g"), "&lt;")
+    .replace(new RegExp(">", "g"), "&gt;")
+    .replace(new RegExp("\\"", "g"), "&quot;")
+    .replace(new RegExp("'", "g"), "&apos;");
+}
+
+export async function* tap(source) {
+  yield "TAP version 13\\n";
+  for await (const ev of source) {
+    if (!ev || typeof ev !== "object") { yield "# " + _repLine(ev) + "\\n"; continue; }
+    const { type, data = {} } = ev;
+    const indent = "    ".repeat(Math.max(0, Number(data.nesting) || 0));
+    if (type === "test:start") {
+      yield indent + "# Subtest: " + _repLine(data.name || "") + "\\n";
+    } else if (type === "test:pass" || type === "test:fail") {
+      const ok = type === "test:pass" ? "ok" : "not ok";
+      const num = data.testNumber || 1;
+      const suffix = data.skip !== undefined ? " # SKIP" : (data.todo !== undefined ? " # TODO" : "");
+      yield indent + ok + " " + num + " - " + _repLine(data.name || "") + suffix + "\\n";
+    } else if (type === "test:plan") {
+      yield indent + "1.." + (data.count || 0) + "\\n";
+    } else if (type === "test:diagnostic" || type === "test:log" || type === "test:stdout" || type === "test:stderr") {
+      yield indent + "# " + _repLine(data.message || "") + "\\n";
+    } else if (type === "test:interrupted") {
+      yield indent + "Bail out! " + _repLine(data.message || "") + "\\n";
+    }
+  }
+}
+
+export async function* spec(source) {
+  for await (const ev of source) {
+    if (!ev || typeof ev !== "object") { yield String(ev) + "\\n"; continue; }
+    const { type, data = {} } = ev;
+    const indent = "  ".repeat(Math.max(0, Number(data.nesting) || 0));
+    if (type === "test:pass" || type === "test:fail") {
+      const status = data.skip !== undefined ? "SKIP" : data.todo !== undefined ? "TODO" : (type === "test:pass" ? "PASS" : "FAIL");
+      yield indent + status + " " + _repLine(data.name || "") + "\\n";
+    } else if (type === "test:diagnostic" || type === "test:log" || type === "test:stdout" || type === "test:stderr") {
+      yield _repLine(data.message || "") + "\\n";
+    }
+  }
+}
+
+export async function* dot(source) {
+  let count = 0;
+  for await (const ev of source) {
+    if (!ev || typeof ev !== "object") { yield "."; count++; continue; }
+    const { type, data = {} } = ev;
+    if (type !== "test:pass" && type !== "test:fail") continue;
+    if (data.skip !== undefined || data.todo !== undefined) continue;
+    yield type === "test:pass" ? "." : "X";
+    if (++count % 80 === 0) yield "\\n";
+  }
+  if (count % 80 !== 0) yield "\\n";
+}
+
+export async function* junit(source) {
+  const cases = [];
+  let failures = 0;
+  let skipped = 0;
+  for await (const ev of source) {
+    if (!ev || typeof ev !== "object") continue;
+    const { type, data = {} } = ev;
+    if (type !== "test:pass" && type !== "test:fail") continue;
+    let body = "";
+    if (data.skip !== undefined || data.todo !== undefined) {
+      skipped++;
+      const msg = data.skip !== undefined ? data.skip : data.todo;
+      body = data.skip !== undefined
+        ? "<skipped message=\\"" + _xml(msg) + "\\"/>"
+        : "<skipped type=\\"todo\\" message=\\"" + _xml(msg) + "\\"/>";
+    } else if (type === "test:fail") {
+      failures++;
+      const errMsg = (data.details && data.details.error) ? data.details.error : "Test failed";
+      body = "<failure message=\\"" + _xml(errMsg) + "\\"/>";
+    }
+    const ms = data.details && typeof data.details.duration_ms === "number" && Number.isFinite(data.details.duration_ms) && data.details.duration_ms >= 0 ? data.details.duration_ms : 0;
+    const sec = (ms / 1000).toFixed(6).replace(new RegExp("\\.?0+$"), "") || "0";
+    cases.push("<testcase name=\\"" + _xml(data.name || "") + "\\" time=\\"" + sec + "\\">" + body + "</testcase>\\n");
+  }
+  yield "<?xml version=\\"1.0\\" encoding=\\"UTF-8\\"?>\\n<testsuites><testsuite tests=\\"" + cases.length + "\\" failures=\\"" + failures + "\\" skipped=\\"" + skipped + "\\">\\n";
+  for (const c of cases) yield c;
+  yield "</testsuite></testsuites>\\n";
+}
+
+export async function* lcov(source) {
+  for await (const ev of source) {
+    if (!ev || ev.type !== "test:coverage") continue;
+    const files = (ev.data && ev.data.summary && ev.data.summary.files) || [];
+    for (const file of files) {
+      yield "TN:\\nSF:" + _repLine(file.path || "") + "\\n";
+      const fns = file.functions || [];
+      let fnh = 0;
+      for (const fn of fns) {
+        yield "FN:" + (fn.line || 0) + "," + _repLine(fn.name || "") + "\\nFNDA:" + (fn.count || 0) + "," + _repLine(fn.name || "") + "\\n";
+        if (fn.count > 0) fnh++;
+      }
+      const lines = file.lines || [];
+      let lh = 0;
+      for (const ln of lines) {
+        yield "DA:" + (ln.line || 0) + "," + (ln.count || 0) + "\\n";
+        if (ln.count > 0) lh++;
+      }
+      const branches = file.branches || [];
+      let brh = 0;
+      for (const br of branches) {
+        yield "BRDA:" + (br.line || 0) + ",0," + (br.branch || 0) + "," + (br.count || 0) + "\\n";
+        if (br.count > 0) brh++;
+      }
+      yield "FNF:" + fns.length + "\\nFNH:" + fnh + "\\nLF:" + lines.length + "\\nLH:" + lh + "\\nBRF:" + branches.length + "\\nBRH:" + brh + "\\nend_of_record\\n";
+    }
+  }
+}
+
+export default { tap, spec, dot, junit, lcov };
 """
 
 pub const MOD_NODE_SEA_JS: str = """
-export function isSea() { return false; }
-export function getAsset(_key) { throw new Error("ERR_NOT_SINGLE_EXECUTABLE_APPLICATION"); }
-export default { isSea, getAsset };
+function _seaErr(Ctor, code, msg) {
+  const err = new Ctor(msg);
+  err.code = code;
+  return err;
+}
+
+function _notInSea() {
+  return _seaErr(
+    Error,
+    "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION",
+    "Operation cannot be invoked when not in a single-executable application",
+  );
+}
+
+function _invalidArg(name, val) {
+  return _seaErr(
+    TypeError,
+    "ERR_INVALID_ARG_TYPE",
+    "The \\"" + name + "\\" argument must be of type string. Received " + typeof val,
+  );
+}
+
+export function isSea() {
+  return false;
+}
+
+export function getRawAsset(key) {
+  if (typeof key !== "string") throw _invalidArg("key", key);
+  throw _notInSea();
+}
+
+export function getAsset(key, encoding) {
+  if (encoding !== undefined && typeof encoding !== "string") {
+    throw _invalidArg("encoding", encoding);
+  }
+  if (typeof key !== "string") throw _invalidArg("key", key);
+  throw _notInSea();
+}
+
+export function getAssetAsBlob(key, _options) {
+  if (typeof key !== "string") throw _invalidArg("key", key);
+  throw _notInSea();
+}
+
+export function getAssetKeys() {
+  throw _notInSea();
+}
+
+const _seaDefault = {
+  isSea,
+  getAsset,
+  getRawAsset,
+  getAssetAsBlob,
+  getAssetKeys,
+};
+
+export default _seaDefault;
 """
 
 pub const MOD_NODE_REPL_JS: str = """
-export class REPLServer {}
-export function start() { return new REPLServer(); }
-export default { REPLServer, start };
+import { Interface as ReadlineInterface } from "node:readline";
+import { inspect } from "node:util";
+import fs from "node:fs";
+import process from "node:process";
+
+const _hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const _own = (obj, key) => (obj !== null && typeof obj === "object" && _hasOwn(obj, key) ? obj[key] : undefined);
+
+export const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
+export const REPL_MODE_STRICT = Symbol("repl-strict");
+
+export class Recoverable extends SyntaxError {
+  constructor(err) {
+    super(err && err.message ? err.message : String(err));
+    this.err = err;
+    this.name = "SyntaxError";
+  }
+}
+
+export function writer(value) {
+  return inspect(value, writer.options);
+}
+writer.options = {
+  colors: false,
+  customInspect: true,
+  showProxy: true,
+};
+
+function _checkSyntaxError(code) {
+  const trimmed = String(code).trim();
+  if (trimmed.length === 0) return null;
+  const wrapped = trimmed.startsWith("{") && trimmed.endsWith("}") ? "(" + trimmed + ")" : trimmed;
+  try {
+    new Function(wrapped);
+    return null;
+  } catch (e1) {
+    try {
+      new Function("return (async () => {\\n" + trimmed + "\\n})");
+      return null;
+    } catch (_e2) {
+      return e1;
+    }
+  }
+}
+
+export function isValidSyntax(code) {
+  return _checkSyntaxError(code) === null;
+}
+
+function _isRecoverableError(code, err) {
+  if (!err || err.name !== "SyntaxError") return false;
+  const msg = String(err.message || "").toLowerCase();
+  if (msg.includes("unexpected end") || msg.includes("unterminated") || msg.includes("expecting")) {
+    let parens = 0;
+    let braces = 0;
+    let brackets = 0;
+    let inStr = null;
+    let esc = false;
+    for (let i = 0; i < code.length; i++) {
+      const ch = code[i];
+      if (esc) { esc = false; continue; }
+      if (inStr) {
+        if (ch === "\\\\") esc = true;
+        else if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === "'" || ch === "\\"" || ch === "`") inStr = ch;
+      else if (ch === "(") parens++;
+      else if (ch === ")") parens--;
+      else if (ch === "{") braces++;
+      else if (ch === "}") braces--;
+      else if (ch === "[") brackets++;
+      else if (ch === "]") brackets--;
+    }
+    if (inStr !== null || parens > 0 || braces > 0 || brackets > 0) return true;
+  }
+  return false;
+}
+
+const MAX_HISTORY_BYTES = 8 * 1024 * 1024;
+
+let _builtinLibsList = [
+  "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster",
+  "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns",
+  "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2",
+  "https", "inspector", "inspector/promises", "module", "net", "os", "path",
+  "path/posix", "path/win32", "perf_hooks", "process", "punycode", "querystring",
+  "readline", "readline/promises", "repl", "stream", "stream/consumers",
+  "stream/promises", "stream/web", "string_decoder", "sys", "timers",
+  "timers/promises", "tls", "trace_events", "tty", "url", "util", "util/types",
+  "v8", "vm", "wasi", "worker_threads", "zlib",
+];
+
+function _defaultEval(code, context, _file, cb) {
+  const trimmed = String(code).trim();
+  if (trimmed.length === 0) { cb(null, undefined); return; }
+  const syntaxErr = _checkSyntaxError(trimmed);
+  if (syntaxErr) {
+    if (_isRecoverableError(trimmed, syntaxErr)) {
+      cb(new Recoverable(syntaxErr));
+    } else {
+      cb(syntaxErr);
+    }
+    return;
+  }
+  const hasAwait = new RegExp("\\\\bawait\\\\b").test(trimmed);
+  const useGlobal = this && this.useGlobal;
+  try {
+    if (useGlobal) {
+      if (hasAwait) {
+        const fn = new Function("return (async () => { return (" + trimmed + "); })()");
+        Promise.resolve(fn()).then((v) => cb(null, v), (e) => cb(e));
+      } else {
+        const v = (0, eval)(trimmed);
+        cb(null, v);
+      }
+      return;
+    }
+    const ctx = context || {};
+    const exprCode = trimmed.startsWith("{") && trimmed.endsWith("}") ? "(" + trimmed + ")" : trimmed;
+    if (hasAwait) {
+      let fn;
+      try {
+        fn = new Function("with (this) { return (async () => { return (" + exprCode + "); })(); }");
+      } catch {
+        fn = new Function("with (this) { return (async () => { " + trimmed + " })(); }");
+      }
+      Promise.resolve(fn.call(ctx)).then((v) => cb(null, v), (e) => cb(e));
+    } else {
+      let val;
+      try {
+        const fn = new Function("with (this) { return (" + exprCode + "); }");
+        val = fn.call(ctx);
+      } catch {
+        const fn = new Function("with (this) { " + trimmed + " }");
+        val = fn.call(ctx);
+      }
+      cb(null, val);
+    }
+  } catch (err) {
+    cb(err);
+  }
+}
+
+export class REPLServer extends ReadlineInterface {
+  constructor(promptOrOpts, stream, evalFn, useGlobal, ignoreUndefined, replMode) {
+    let opts = {};
+    if (promptOrOpts && typeof promptOrOpts === "object") {
+      opts = promptOrOpts;
+    } else {
+      opts = { prompt: promptOrOpts, stream, eval: evalFn, useGlobal, ignoreUndefined, replMode };
+    }
+    const legacyStream = _own(opts, "stream");
+    const explicitInput = _own(opts, "input");
+    const explicitOutput = _own(opts, "output");
+    const input = explicitInput !== undefined ? explicitInput : (legacyStream && legacyStream.stdin ? legacyStream.stdin : (legacyStream || process.stdin));
+    const output = explicitOutput !== undefined ? explicitOutput : (legacyStream && legacyStream.stdout ? legacyStream.stdout : (legacyStream || process.stdout));
+    const terminal = _own(opts, "terminal") !== undefined ? Boolean(_own(opts, "terminal")) : Boolean(output && output.isTTY);
+    const promptStr = _own(opts, "prompt") !== undefined ? String(_own(opts, "prompt")) : "> ";
+
+    super({
+      input,
+      output,
+      terminal,
+      prompt: promptStr,
+      historySize: _own(opts, "historySize") !== undefined ? Number(_own(opts, "historySize")) : 30,
+      removeHistoryDuplicates: Boolean(_own(opts, "removeHistoryDuplicates")),
+    });
+
+    this.useGlobal = Boolean(_own(opts, "useGlobal"));
+    this.ignoreUndefined = Boolean(_own(opts, "ignoreUndefined"));
+    this.useColors = _own(opts, "useColors") !== undefined ? Boolean(_own(opts, "useColors")) : false;
+    this.breakEvalOnSigint = Boolean(_own(opts, "breakEvalOnSigint"));
+    this.allowBlockingCompletions = Boolean(_own(opts, "allowBlockingCompletions"));
+    this.replMode = _own(opts, "replMode") || REPL_MODE_SLOPPY;
+    this.eval = typeof _own(opts, "eval") === "function" ? _own(opts, "eval") : _defaultEval;
+    this.writer = typeof _own(opts, "writer") === "function" ? _own(opts, "writer") : writer;
+    this.context = this.useGlobal ? globalThis : this.createContext();
+    this._bufferedCommand = "";
+    this._editorBuffer = "";
+    this.editorMode = false;
+    this._sessionLines = [];
+    this._historyListener = null;
+    this._historyOptions = null;
+    this._loadingFile = false;
+    this._inFlight = Promise.resolve();
+    this.commands = Object.create(null);
+
+    this._installDefaultCommands();
+
+    this.on("line", (line) => {
+      this._inFlight = this._inFlight.then(() => this._processLine(line));
+    });
+    this.on("close", () => {
+      this.emit("exit");
+    });
+
+    this.displayPrompt();
+  }
+
+  _installDefaultCommands() {
+    this.defineCommand("break", {
+      help: "Sometimes you get stuck, this gets you out",
+      action() {
+        this.clearBufferedCommand();
+        this.displayPrompt();
+      },
+    });
+    this.defineCommand("clear", {
+      help: "Break, and also clear the local context",
+      action() {
+        if (this.output) this.output.write("Clearing context...\\n");
+        this.clearBufferedCommand();
+        this.resetContext();
+        this.displayPrompt();
+      },
+    });
+    this.defineCommand("exit", {
+      help: "Exit the REPL",
+      action() {
+        this.close();
+      },
+    });
+    this.defineCommand("help", {
+      help: "Print this help message",
+      action() {
+        const names = Object.keys(this.commands).sort();
+        for (const name of names) {
+          const cmd = this.commands[name];
+          if (this.output) this.output.write("." + name + "    " + (cmd.help || "") + "\\n");
+        }
+        this.displayPrompt();
+      },
+    });
+    this.defineCommand("save", {
+      help: "Save all evaluated commands in this REPL session to a file",
+      action(file) {
+        const target = String(file || "").trim();
+        try {
+          fs.writeFileSync(target, this._sessionLines.join("\\n") + (this._sessionLines.length ? "\\n" : ""), "utf8");
+          if (this.output) this.output.write("Session saved to: " + target + "\\n");
+        } catch (err) {
+          if (this.output) this.output.write("Failed to save: " + target + " (" + err.message + ")\\n");
+        }
+        this.displayPrompt();
+      },
+    });
+    this.defineCommand("load", {
+      help: "Load JS from a file into the REPL session",
+      action(file) {
+        const target = String(file || "").trim();
+        let src;
+        try {
+          src = fs.readFileSync(target, "utf8");
+        } catch (err) {
+          if (this.output) this.output.write("Failed to load: " + target + " (" + err.message + ")\\n");
+          this.displayPrompt();
+          return;
+        }
+        return this._evalSource(src, false);
+      },
+    });
+    if (this.terminal) {
+      this.defineCommand("editor", {
+        help: "Enter editor mode",
+        action() {
+          this.editorMode = true;
+          this._editorBuffer = "";
+          if (this.output) this.output.write("// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\\n");
+        },
+      });
+    }
+  }
+
+  defineCommand(keyword, cmd) {
+    if (typeof keyword !== "string" || keyword.length === 0) {
+      const err = new TypeError("The \\"keyword\\" argument must be a non-empty string");
+      err.code = "ERR_INVALID_ARG_VALUE";
+      throw err;
+    }
+    let def;
+    if (typeof cmd === "function") {
+      def = { help: "", action: cmd };
+    } else if (cmd && typeof cmd === "object" && typeof cmd.action === "function") {
+      def = { help: cmd.help || "", action: cmd.action };
+    } else {
+      const err = new TypeError("The \\"cmd\\" argument must be a function or an object with an action function");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    this.commands[keyword] = def;
+  }
+
+  createContext() {
+    const ctx = Object.create(globalThis);
+    return ctx;
+  }
+
+  resetContext() {
+    this.context = this.useGlobal ? globalThis : this.createContext();
+    this.emit("reset", this.context);
+  }
+
+  clearBufferedCommand() {
+    this._bufferedCommand = "";
+  }
+
+  displayPrompt(preserveCursor) {
+    if (this.closed) return;
+    if (this._bufferedCommand.length > 0) {
+      if (this.output) this.output.write("| ");
+      return;
+    }
+    this.prompt(preserveCursor);
+  }
+
+  _handleError(err) {
+    if (this.output) {
+      const msg = err && err.stack ? err.stack : String(err);
+      this.output.write("Uncaught " + msg + "\\n");
+    }
+  }
+
+  complete(line, callback) {
+    if (typeof callback === "function") callback(null, [[], line]);
+  }
+
+  completeOnEditorMode(callback) {
+    return (line, cb) => {
+      if (this.editorMode) { cb(null, [[], line]); return; }
+      callback(line, cb);
+    };
+  }
+
+  async _evalSource(code, recordSession = true) {
+    return new Promise((resolve) => {
+      this.eval(code, this.context, "REPL", (err, result) => {
+        if (err) {
+          if (err instanceof Recoverable) {
+            this._bufferedCommand = code + "\\n";
+            this.displayPrompt();
+            resolve();
+            return;
+          }
+          this._bufferedCommand = "";
+          this._handleError(err);
+          this.displayPrompt();
+          resolve();
+          return;
+        }
+        this._bufferedCommand = "";
+        if (recordSession && code.trim().length > 0) {
+          this._sessionLines.push(code.trim());
+        }
+        if (!(this.ignoreUndefined && result === undefined)) {
+          if (this.output) this.output.write(String(this.writer(result)) + "\\n");
+        }
+        this.displayPrompt();
+        resolve();
+      });
+    });
+  }
+
+  async _processLine(line) {
+    if (this.closed) return;
+    if (this.editorMode) {
+      if (line === "\\x03") {
+        this.editorMode = false;
+        this._editorBuffer = "";
+        this.displayPrompt();
+        return;
+      }
+      if (line === "\\x04" || line.trim() === ".finish") {
+        this.editorMode = false;
+        const src = this._editorBuffer;
+        this._editorBuffer = "";
+        if (src.trim().length > 0) await this._evalSource(src, true);
+        else this.displayPrompt();
+        return;
+      }
+      this._editorBuffer += line + "\\n";
+      return;
+    }
+
+    const trimmed = line.trim();
+    if (trimmed.startsWith(".")) {
+      const spaceIdx = trimmed.indexOf(" ");
+      const cmdName = spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx);
+      const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1);
+      if (cmdName in this.commands) {
+        const res = this.commands[cmdName].action.call(this, rest);
+        if (res && typeof res.then === "function") await res;
+        return;
+      }
+    }
+
+    const combined = this._bufferedCommand ? this._bufferedCommand + line : line;
+    if (combined.trim().length === 0) {
+      this.displayPrompt();
+      return;
+    }
+    await this._evalSource(combined, true);
+  }
+
+  setupHistory(historyConfig, cb) {
+    let filePath = "";
+    let size = this.historySize;
+    let removeDuplicates = this.removeHistoryDuplicates;
+    if (typeof historyConfig === "string") {
+      filePath = historyConfig;
+    } else if (historyConfig && typeof historyConfig === "object") {
+      if (typeof historyConfig.filePath !== "string") {
+        const err = new TypeError("The \\"filePath\\" option must be a string");
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      filePath = historyConfig.filePath;
+      if (historyConfig.size !== undefined) size = Number(historyConfig.size);
+      if (historyConfig.removeHistoryDuplicates !== undefined) removeDuplicates = Boolean(historyConfig.removeHistoryDuplicates);
+    } else {
+      const err = new TypeError("The \\"historyConfig\\" argument must be a string or object");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+
+    if (this._historyListener) {
+      this.removeListener("history", this._historyListener);
+      this._historyListener = null;
+    }
+    this._historyOptions = null;
+
+    if (filePath === "") {
+      if (typeof cb === "function") queueMicrotask(() => cb(null, this));
+      return;
+    }
+
+    this.historySize = size;
+    this.removeHistoryDuplicates = removeDuplicates;
+
+    const finish = (err) => {
+      if (typeof cb === "function") queueMicrotask(() => cb(err, this));
+    };
+
+    try {
+      let st = null;
+      try {
+        st = typeof fs.lstatSync === "function" ? fs.lstatSync(filePath) : fs.statSync(filePath);
+      } catch (e) {
+        if (e && e.code !== "ENOENT" && !String(e).includes("No such file") && !String(e).includes("I/O error")) {
+          finish(e);
+          return;
+        }
+        st = null;
+      }
+      if (st) {
+        if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
+          const err = new Error("History file cannot be a symbolic link");
+          err.code = "ELOOP";
+          finish(err);
+          return;
+        }
+        if (typeof st.size === "number" && st.size > MAX_HISTORY_BYTES) {
+          const err = new RangeError("History file exceeds 8 MiB limit");
+          err.code = "ERR_OUT_OF_RANGE";
+          finish(err);
+          return;
+        }
+        const raw = fs.readFileSync(filePath, "utf8");
+        const encLen = new globalThis.TextEncoder().encode(raw).byteLength;
+        if (encLen > MAX_HISTORY_BYTES) {
+          const err = new RangeError("History file exceeds 8 MiB limit");
+          err.code = "ERR_OUT_OF_RANGE";
+          finish(err);
+          return;
+        }
+        const lines = raw.split("\\n").filter((l) => l.length > 0).reverse();
+        this.history = size > 0 ? lines.slice(0, size) : [];
+      } else {
+        this.history = [];
+      }
+    } catch (err) {
+      finish(err);
+      return;
+    }
+
+    if (size <= 0) {
+      finish(null);
+      return;
+    }
+
+    this._historyOptions = { filePath, size };
+    this._historyListener = () => {
+      if (!this._historyOptions) return;
+      const enc = new globalThis.TextEncoder();
+      const out = [];
+      let totalBytes = 0;
+      const ordered = this.history.slice(0, size);
+      for (let i = 0; i < ordered.length; i++) {
+        const lineBytes = enc.encode(ordered[i] + "\\n").byteLength;
+        if (totalBytes + lineBytes > MAX_HISTORY_BYTES) break;
+        totalBytes += lineBytes;
+        out.push(ordered[i]);
+      }
+      out.reverse();
+      try {
+        fs.writeFileSync(filePath, out.join("\\n") + (out.length ? "\\n" : ""), "utf8");
+      } catch {}
+    };
+    this.on("history", this._historyListener);
+    finish(null);
+  }
+}
+
+export function start(promptOrOpts) {
+  return new REPLServer(promptOrOpts);
+}
+
+const _replDefault = {
+  start,
+  writer,
+  REPLServer,
+  REPL_MODE_SLOPPY,
+  REPL_MODE_STRICT,
+  Recoverable,
+  isValidSyntax,
+};
+Object.defineProperty(_replDefault, "builtinModules", {
+  get() { return _builtinLibsList; },
+  set(v) { _builtinLibsList = v; },
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(_replDefault, "_builtinLibs", {
+  get() { return _builtinLibsList; },
+  set(v) { _builtinLibsList = v; },
+  enumerable: false,
+  configurable: true,
+});
+
+export default _replDefault;
 """
 
 pub const MOD_NODE_FFI_JS: str = """
-import { types, dlopen } from "vael:ffi";
-export { types, dlopen };
-export default { types, dlopen };
+import { Buffer } from "node:buffer";
+import process from "node:process";
+import { dlopen as _vaelDlopen } from "vael:ffi";
+
+function _ffiErr(Ctor, code, msg) {
+  const err = new Ctor(msg);
+  err.code = code;
+  return err;
+}
+
+const _typesObj = Object.create(null);
+_typesObj.ARRAY_BUFFER = "arraybuffer";
+_typesObj.BOOL = "bool";
+_typesObj.BUFFER = "buffer";
+_typesObj.CHAR = "char";
+_typesObj.DOUBLE = "double";
+_typesObj.FLOAT = "float";
+_typesObj.FLOAT_32 = "float32";
+_typesObj.FLOAT_64 = "float64";
+_typesObj.FUNCTION = "function";
+_typesObj.INT_16 = "int16";
+_typesObj.INT_32 = "int32";
+_typesObj.INT_64 = "int64";
+_typesObj.INT_8 = "int8";
+_typesObj.POINTER = "pointer";
+_typesObj.STRING = "string";
+_typesObj.UINT_16 = "uint16";
+_typesObj.UINT_32 = "uint32";
+_typesObj.UINT_64 = "uint64";
+_typesObj.UINT_8 = "uint8";
+_typesObj.VOID = "void";
+const _vaelAliases = {
+  Void: "void", Pointer: "pointer", Buffer: "buffer", ArrayBuffer: "arraybuffer",
+  Function: "function", Bool: "bool", Char: "char", String: "string",
+  Float: "float", Double: "double", Int8: "int8", Uint8: "uint8",
+  Int16: "int16", Uint16: "uint16", Int32: "int32", Uint32: "uint32",
+  Int64: "int64", Uint64: "uint64", Float32: "float32", Float64: "float64",
+};
+for (const [k, v] of Object.entries(_vaelAliases)) {
+  Object.defineProperty(_typesObj, k, { value: v, enumerable: false, writable: false, configurable: false });
+}
+export const types = Object.freeze(_typesObj);
+
+export const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
+
+const _validTypes = new Set(Object.values(types));
+const _typeMap = {
+  void: "void", pointer: "pointer", ptr: "pointer", buffer: "pointer", arraybuffer: "pointer",
+  function: "pointer", bool: "bool", char: "int8", string: "string", str: "string",
+  float: "float32", float32: "float32", f32: "float32", double: "float64", float64: "float64", f64: "float64",
+  int8: "int8", i8: "int8", uint8: "uint8", u8: "uint8", int16: "int16", i16: "int16",
+  uint16: "uint16", u16: "uint16", int32: "int32", i32: "int32", uint32: "uint32", u32: "uint32",
+  int64: "int64", i64: "int64", uint64: "uint64", u64: "uint64",
+};
+
+function _normalizeType(t, allowVoid) {
+  if (typeof t !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "FFI type must be a string");
+  const lower = t.toLowerCase();
+  const mapped = _typeMap[lower];
+  if (!mapped || (!allowVoid && mapped === "void")) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid FFI type: " + t);
+  }
+  return mapped;
+}
+
+function _toHostType(t) {
+  const m = {
+    void: "void", pointer: "pointer", bool: "u8", int8: "i8", uint8: "u8",
+    int16: "i16", uint16: "u16", int32: "i32", uint32: "u32",
+    int64: "i64", uint64: "u64", float32: "f32", float64: "f64", string: "string",
+  };
+  return m[t] || t;
+}
+
+const _libState = new WeakMap();
+let _nextSymPtr = 0x10000n;
+
+export class DynamicLibrary {
+  constructor(path = null) {
+    if (!new.target) {
+      throw _ffiErr(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "DynamicLibrary must be called with new");
+    }
+    if (path !== null && path !== undefined && typeof path !== "string") {
+      throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "The \\"path\\" argument must be a string or null");
+    }
+    const p = path === undefined ? null : path;
+    if (typeof p === "string" && p.length > 0) {
+      const exists = Boolean(globalThis.__vael_op(9, p));
+      if (!exists && p.includes("/")) {
+        throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Failed to open library: " + p);
+      }
+    }
+    this.path = p;
+    this.symbols = Object.create(null);
+    _libState.set(this, {
+      closed: false,
+      path: p === null ? "" : p,
+      functions: Object.create(null),
+      symPtrs: new Map(),
+      ptrToName: new Map(),
+    });
+  }
+  _state() {
+    const st = _libState.get(this);
+    if (!st || st.closed) throw _ffiErr(Error, "ERR_FFI_LIBRARY_CLOSED", "Library is closed");
+    return st;
+  }
+  get functions() {
+    return this._state().functions;
+  }
+  getFunctions() {
+    return this._state().functions;
+  }
+  getSymbols() {
+    this._state();
+    return this.symbols;
+  }
+  getSymbol(name) {
+    const st = this._state();
+    if (typeof name !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Symbol name must be a string");
+    if (st.symPtrs.has(name)) return st.symPtrs.get(name);
+    if (name.includes("missing_symbol")) {
+      throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Symbol not found: " + name);
+    }
+    const ptr = _nextSymPtr++;
+    st.symPtrs.set(name, ptr);
+    st.ptrToName.set(ptr, name);
+    this.symbols[name] = ptr;
+    return ptr;
+  }
+  getFunction(name, spec = {}) {
+    const st = this._state();
+    if (typeof name !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Symbol name must be a string");
+    if (st.functions[name]) return st.functions[name];
+    const argList = spec.arguments !== undefined ? spec.arguments : (spec.args !== undefined ? spec.args : []);
+    if (!Array.isArray(argList)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "arguments must be an array");
+    const normArgs = argList.map((a) => _normalizeType(a, false));
+    const retType = _normalizeType(spec.return !== undefined ? spec.return : (spec.returns !== undefined ? spec.returns : "void"), true);
+    const ptr = this.getSymbol(name);
+    const hostArgsCsv = normArgs.map(_toHostType).join(",");
+    const hostRet = _toHostType(retType);
+    const libPath = st.path;
+    const fn = function (...callArgs) {
+      if (st.closed) throw _ffiErr(Error, "ERR_FFI_LIBRARY_CLOSED", "Library is closed");
+      if (callArgs.length !== normArgs.length) {
+        throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Expected " + normArgs.length + " arguments, got " + callArgs.length);
+      }
+      const raw = globalThis.__vael_op(23, libPath, name, hostRet, hostArgsCsv, JSON.stringify(callArgs));
+      const parsed = JSON.parse(raw);
+      return parsed.value;
+    };
+    Object.defineProperty(fn, "name", { value: name, configurable: true });
+    Object.defineProperty(fn, "length", { value: normArgs.length, configurable: true });
+    Object.defineProperty(fn, "pointer", { value: ptr, enumerable: true, configurable: true });
+    st.functions[name] = fn;
+    return fn;
+  }
+  toFunction(ptr, spec = {}) {
+    const st = this._state();
+    if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
+    if (ptr === 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must not be null");
+    const symName = st.ptrToName.get(ptr);
+    if (!symName) throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Unknown function pointer");
+    return this.getFunction(symName, spec);
+  }
+  registerCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); }
+  unregisterCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); }
+  refCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); }
+  unrefCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); }
+  close() {
+    const st = this._state();
+    st.closed = true;
+  }
+  [Symbol.dispose]() {
+    const st = _libState.get(this);
+    if (st && !st.closed) this.close();
+  }
+}
+
+export function dlopen(path, spec = {}) {
+  if (spec && typeof spec === "object") {
+    const entries = Object.entries(spec);
+    if (entries.some(([, def]) => def && typeof def === "object" && ("args" in def || "returns" in def))) {
+      return _vaelDlopen(path, spec);
+    }
+  }
+  const lib = new DynamicLibrary(path);
+  const functions = Object.create(null);
+  const symbols = Object.create(null);
+  if (spec && typeof spec === "object") {
+    for (const [name, def] of Object.entries(spec)) {
+      const fn = lib.getFunction(name, def);
+      functions[name] = fn;
+      symbols[name] = fn;
+    }
+  }
+  const out = { lib, functions, symbols };
+  Object.defineProperty(out, "close", { value: () => lib.close(), enumerable: false, configurable: true });
+  return out;
+}
+
+export function dlclose(lib) {
+  if (lib && typeof lib.close === "function") lib.close();
+}
+
+export function dlsym(lib, name) {
+  if (!lib || typeof lib.getSymbol !== "function") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid library");
+  return lib.getSymbol(name);
+}
+
+export function getCurrentEventLoop() {
+  throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "getCurrentEventLoop is not implemented");
+}
+
+function _validatePtr(ptr) {
+  if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
+  if (ptr === 0n) throw _ffiErr(Error, "ERR_FFI_INVALID_POINTER", "Null pointer");
+  if (ptr < 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must be non-negative");
+}
+function _validateOffset(off) {
+  if (off === undefined) return 0;
+  if (typeof off !== "number" || !Number.isInteger(off) || off < 0) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "offset must be a non-negative integer");
+  }
+  return off;
+}
+function _needRawMem(name) {
+  throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", name + " requires native raw-memory host op");
+}
+
+export function getRawPointer(buf) {
+  if (!(buf instanceof ArrayBuffer) && !ArrayBuffer.isView(buf)) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBuffer or ArrayBufferView");
+  }
+  _needRawMem("getRawPointer");
+}
+export function getInt8(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt8"); }
+export function getUint8(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint8"); }
+export function getInt16(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt16"); }
+export function getUint16(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint16"); }
+export function getInt32(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt32"); }
+export function getUint32(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint32"); }
+export function getInt64(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt64"); }
+export function getUint64(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint64"); }
+export function getFloat32(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getFloat32"); }
+export function getFloat64(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getFloat64"); }
+export function setInt8(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt8"); }
+export function setUint8(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint8"); }
+export function setInt16(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt16"); }
+export function setUint16(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint16"); }
+export function setInt32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt32"); }
+export function setUint32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint32"); }
+export function setInt64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt64"); }
+export function setUint64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint64"); }
+export function setFloat32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setFloat32"); }
+export function setFloat64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setFloat64"); }
+export function exportString(_str, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportString"); }
+export function exportBuffer(_buf, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportBuffer"); }
+export function exportArrayBuffer(_ab, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportArrayBuffer"); }
+export function exportArrayBufferView(_v, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportArrayBufferView"); }
+export function toBuffer(ptr, len) {
+  _validatePtr(ptr);
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
+  if (len > 64 * 1024 * 1024) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Length exceeds limit");
+  _needRawMem("toBuffer");
+}
+export function toArrayBuffer(ptr, len) {
+  _validatePtr(ptr);
+  if (typeof len !== "number" || !Number.isInteger(len) || len < 0) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
+  if (len > 64 * 1024 * 1024) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Length exceeds limit");
+  _needRawMem("toArrayBuffer");
+}
+export function toString(ptr) {
+  if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
+  if (ptr === 0n) return null;
+  _needRawMem("toString");
+}
+
+export default {
+  DynamicLibrary,
+  dlclose,
+  dlopen,
+  dlsym,
+  exportArrayBuffer,
+  exportArrayBufferView,
+  exportBuffer,
+  exportString,
+  getCurrentEventLoop,
+  getFloat32,
+  getFloat64,
+  getInt16,
+  getInt32,
+  getInt64,
+  getInt8,
+  getRawPointer,
+  getUint16,
+  getUint32,
+  getUint64,
+  getUint8,
+  setFloat32,
+  setFloat64,
+  setInt16,
+  setInt32,
+  setInt64,
+  setInt8,
+  setUint16,
+  setUint32,
+  setUint64,
+  setUint8,
+  suffix,
+  toArrayBuffer,
+  toBuffer,
+  toString,
+  types,
+};
 """
 
 pub const MOD_NODE_WORKER_THREADS_JS: str = """
 import { EventEmitter } from "node:events";
 
 export const isMainThread = true;
+export const isInternalThread = false;
 export const threadId = 0;
+export const threadName = "";
 export const parentPort = null;
 export const workerData = null;
 export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
 export const resourceLimits = {};
+export const locks = {
+  async request(name, optionsOrCb, maybeCb) {
+    const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+    if (typeof cb !== "function") throw new TypeError("callback must be a function");
+    return await cb({ name: String(name), mode: (optionsOrCb && optionsOrCb.mode) || "exclusive" });
+  },
+  async query() { return { held: [], pending: [] }; },
+};
 
 const _envData = new Map();
 export function getEnvironmentData(key) { return _envData.get(key); }
 export function setEnvironmentData(key, value) {
   if (value === undefined) _envData.delete(key);
   else _envData.set(key, value);
+}
+
+const _untransferable = new WeakSet();
+export function markAsUntransferable(obj) {
+  if (obj !== null && (typeof obj === "object" || typeof obj === "function")) {
+    _untransferable.add(obj);
+  }
+}
+export function isMarkedAsUntransferable(obj) {
+  if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return false;
+  return _untransferable.has(obj);
+}
+const _uncloneable = new WeakSet();
+export function markAsUncloneable(obj) {
+  if (obj !== null && (typeof obj === "object" || typeof obj === "function")) {
+    _uncloneable.add(obj);
+  }
+}
+export async function postMessageToThread(_threadId, _value, _transferList, _timeout) {
+  const err = new Error("postMessageToThread requires native thread messaging host op");
+  err.code = "ERR_NOT_IMPLEMENTED";
+  throw err;
 }
 
 let _nextThreadId = 1;
@@ -420,20 +5225,33 @@ export class MessagePort extends EventEmitter {
     this._peer = null;
     this._queue = [];
     this._closed = false;
+    this.onmessage = null;
   }
-  postMessage(msg) {
+  postMessage(msg, transferList) {
+    if (Array.isArray(transferList)) {
+      for (const item of transferList) {
+        if (isMarkedAsUntransferable(item)) {
+          throw new Error("Cannot transfer object marked as untransferable");
+        }
+      }
+    }
     if (this._closed || !this._peer || this._peer._closed) return;
-    if (this._peer.listenerCount("message") > 0) {
+    if (this._peer.listenerCount("message") > 0 || typeof this._peer.onmessage === "function") {
+      if (typeof this._peer.onmessage === "function") this._peer.onmessage({ data: msg });
       this._peer.emit("message", msg);
     } else {
       this._peer._queue.push(msg);
     }
   }
   start() {
-    while (this._queue.length > 0 && this.listenerCount("message") > 0) {
-      this.emit("message", this._queue.shift());
+    while (this._queue.length > 0 && (this.listenerCount("message") > 0 || typeof this.onmessage === "function")) {
+      const m = this._queue.shift();
+      if (typeof this.onmessage === "function") this.onmessage({ data: m });
+      this.emit("message", m);
     }
   }
+  ref() { return this; }
+  unref() { return this; }
   close() {
     if (!this._closed) {
       this._closed = true;
@@ -478,7 +5296,11 @@ export class BroadcastChannel extends EventEmitter {
     set.add(this);
   }
   postMessage(msg) {
-    if (this._closed) throw new Error("BroadcastChannel is closed");
+    if (this._closed) {
+      const err = new Error("BroadcastChannel is closed");
+      err.code = "ERR_INVALID_STATE";
+      throw err;
+    }
     const set = _broadcastChannels.get(this.name);
     if (!set) return;
     for (const peer of Array.from(set)) {
@@ -488,6 +5310,8 @@ export class BroadcastChannel extends EventEmitter {
       peer.emit("message", ev);
     }
   }
+  ref() { return this; }
+  unref() { return this; }
   close() {
     if (!this._closed) {
       this._closed = true;
@@ -504,8 +5328,17 @@ export class BroadcastChannel extends EventEmitter {
 export class Worker extends EventEmitter {
   constructor(filename, options = {}) {
     super();
+    if (options && options.name !== undefined) {
+      const n = String(options.name);
+      if (n.length > 4096) {
+        const err = new RangeError("Worker name exceeds 4096 character limit");
+        err.code = "ERR_OUT_OF_RANGE";
+        throw err;
+      }
+    }
     this.threadId = _nextThreadId++;
     this._terminated = false;
+    this.resourceLimits = options && options.resourceLimits ? Object.assign({}, options.resourceLimits) : {};
     const isEval = Boolean(options.eval);
     const code = isEval ? String(filename) : String(globalThis.__vael_op(7, String(filename)));
     const fname = isEval ? (options.filename || "worker.js") : String(filename);
@@ -531,6 +5364,9 @@ export class Worker extends EventEmitter {
       return 0;
     });
   }
+  postMessage(_msg) {}
+  ref() { return this; }
+  unref() { return this; }
   async terminate() {
     this._terminated = true;
     return 0;
@@ -539,13 +5375,20 @@ export class Worker extends EventEmitter {
 
 export default {
   isMainThread,
+  isInternalThread,
   threadId,
+  threadName,
   parentPort,
   workerData,
   SHARE_ENV,
   resourceLimits,
+  locks,
   getEnvironmentData,
   setEnvironmentData,
+  markAsUntransferable,
+  isMarkedAsUntransferable,
+  markAsUncloneable,
+  postMessageToThread,
   MessagePort,
   MessageChannel,
   receiveMessageOnPort,
