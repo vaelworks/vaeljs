@@ -1,6 +1,6 @@
 # Tag-only Blood release pipeline for vaeljs:
 # - Cross-compiles all release targets on fast `ubuntu-24.04` runners (`zig cc` for
-#   linux-arm64 & macos-arm64, `clang` + `lld-link` + `xwin` for windows-amd64).
+#   linux-arm64, macos-arm64 & macos-x64, `clang` + `lld-link` + `xwin` for windows-amd64).
 # - Runs the portable `tests/js/*/*.test.js` e2e conformance suite on native OS runners
 #   before packaging and publishing an immutable GitHub Release with SHA256SUMS + SLSA provenance.
 name: Release
@@ -74,6 +74,11 @@ jobs:
             kind: zig
             zig_target: aarch64-macos
             bin_name: vjs-lite
+          - slug: macos-x64
+            target: x86_64-apple-darwin
+            kind: zig
+            zig_target: x86_64-macos
+            bin_name: vjs-lite
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
             kind: xwin
@@ -98,7 +103,7 @@ jobs:
             bash "$RUNNER_TEMP/install-blood.sh"
           echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
 
-      - name: Install Zig (for linux-arm64 / macos-arm64 cross-link)
+      - name: Install Zig (for linux-arm64 / macos-arm64 / macos-x64 cross-link)
         if: matrix.kind == 'zig'
         shell: bash
         run: |
@@ -136,7 +141,7 @@ jobs:
           set -euo pipefail
           blood pkg fetch
           mkdir -p dist release-out
-          chmod +x scripts/blood-zig-cc.sh scripts/blood-win-cc.sh
+          chmod +x scripts/blood-zig-cc.sh scripts/blood-win-cc.sh scripts/macho-adhoc-sign.py
           if [ "$KIND" = "native" ]; then
             blood build --release pkgs/vjs_lite -o "dist/${BIN_NAME}"
           elif [ "$KIND" = "zig" ]; then
@@ -178,6 +183,8 @@ jobs:
             runs-on: ubuntu-24.04-arm
           - slug: macos-arm64
             runs-on: macos-15
+          - slug: macos-x64
+            runs-on: macos-15-intel
           - slug: windows-amd64
             runs-on: windows-2025
     runs-on: ${{ matrix.runs-on }}
