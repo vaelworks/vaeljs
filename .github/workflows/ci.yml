@@ -1,10 +1,11 @@
 # Blood-only CI for vaeljs:
 # 1. All compilation & Blood unit tests run on fast `ubuntu-24.04` runners
-#    (using `zig cc` for linux-arm64 & macos-arm64, and `clang` + `lld-link` + `xwin`
-#    for windows-amd64).
-# 2. Target OS runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-2025`)
-#    only download the pre-built binary and run the portable `tests/js/*/*.test.js`
-#    e2e conformance suite — no Blood/compiler setup needed on non-Linux runners!
+#    (using `zig cc` for linux-arm64, macos-arm64 & macos-x64, and `clang` +
+#    `lld-link` + `xwin` for windows-amd64).
+# 2. Target OS runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`,
+#    `macos-15-intel`, `windows-2025`) only download the pre-built binary and
+#    run the portable `tests/js/*/*.test.js` e2e conformance suite — no
+#    Blood/compiler setup needed on non-Linux runners!
 name: ci
 
 on:
@@ -25,6 +26,7 @@ env:
   ZIG_VERSION: "0.14.0"
   XWIN_VERSION: "0.6.6"
   RUSTY_V8_VERSION: "v158.1.0"
+  TEMPORAL_CAPI_VERSION: "0.2.3"
 
 jobs:
   check-and-unit-tests:
@@ -71,7 +73,19 @@ jobs:
           blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/server pkgs/worker pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
           blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/server pkgs/worker pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
 
-      - name: Check & lint V8 packages (verify pinned rusty_v8 archive)
+      - name: Cache temporal_capi static library
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: pkgs/v8/lib/libtemporal_capi.a
+          key: ${{ runner.os }}-${{ runner.arch }}-temporal-capi-${{ env.TEMPORAL_CAPI_VERSION }}-${{ hashFiles('scripts/build-temporal-capi.sh') }}
+
+      - name: Build temporal_capi ${{ env.TEMPORAL_CAPI_VERSION }} (if not cached)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-temporal-capi.sh
+
+      - name: Check, lint, test & build V8 packages (verify pinned rusty_v8 archive)
         shell: bash
         run: |
           set -euo pipefail
@@ -85,6 +99,8 @@ jobs:
           gzip -dc "$RUNNER_TEMP/${v8_archive}" > pkgs/v8/lib/librusty_v8.a
           blood check pkgs/v8 pkgs/core pkgs/vjs
           blood lint pkgs/v8 pkgs/core pkgs/vjs
+          blood test pkgs/v8 pkgs/core pkgs/vjs
+          blood build pkgs/vjs -o "$RUNNER_TEMP/vjs"
 
   cross-build:
     name: cross-build (${{ matrix.slug }}) on ubuntu-24.04
@@ -108,6 +124,11 @@ jobs:
             target: aarch64-apple-darwin
             kind: zig
             zig_target: aarch64-macos
+            bin_name: vjs-lite
+          - slug: macos-x64
+            target: x86_64-apple-darwin
+            kind: zig
+            zig_target: x86_64-macos
             bin_name: vjs-lite
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
@@ -133,7 +154,7 @@ jobs:
             bash "$RUNNER_TEMP/install-blood.sh"
           echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
 
-      - name: Install Zig (for linux-arm64 / macos-arm64 cross-link)
+      - name: Install Zig (for linux-arm64 / macos-arm64 / macos-x64 cross-link)
         if: matrix.kind == 'zig'
         shell: bash
         run: |
@@ -170,7 +191,7 @@ jobs:
           set -euo pipefail
           blood pkg fetch
           mkdir -p dist
-          chmod +x scripts/blood-zig-cc.sh scripts/blood-win-cc.sh
+          chmod +x scripts/blood-zig-cc.sh scripts/blood-win-cc.sh scripts/macho-adhoc-sign.py
           if [ "$KIND" = "native" ]; then
             blood build pkgs/vjs_lite -o "dist/${BIN_NAME}"
           elif [ "$KIND" = "zig" ]; then
@@ -203,6 +224,9 @@ jobs:
             bin_name: vjs-lite
           - slug: macos-arm64
             runs-on: macos-15
+            bin_name: vjs-lite
+          - slug: macos-x64
+            runs-on: macos-15-intel
             bin_name: vjs-lite
           - slug: windows-amd64
             runs-on: windows-2025
