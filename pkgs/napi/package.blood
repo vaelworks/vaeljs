@@ -1,0 +1,38 @@
+/// `vaeljs.napi`: Real C11 Node-API (N-API v1) runtime backed by QuickJS-NG.
+///
+/// Exports the public `napi_*` C ABI symbols from the host process so real
+/// dynamically loaded `.node` native addons resolve against them at `dlopen` /
+/// `LoadLibrary` time, and provides a safe Blood API (`NapiEnv`, `load_addon`).
+Package {
+    name: "vaeljs.napi"
+    caps: []
+    test_caps: [.Fs, .Env, .Process]
+    deps: [
+        Dep { name: "vaeljs.quickjs", allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "vael_napi_*",
+        ]
+        common: Link {
+            c_sources: ["napi_shim.c"]
+            include_dirs: ["include"]
+            c_flags: [
+                "-std=c11",
+                "-D_GNU_SOURCE",
+                "-Wall",
+                "-Wextra",
+                "-O2",
+            ]
+        }
+        linux: Link {
+            libs: ["dl", "pthread", "m"]
+        }
+        macos: Link {
+            libs: ["m"]
+        }
+        windows: Link {
+            c_flags: ["-DWIN32_LEAN_AND_MEAN"]
+        }
+    }
+}
