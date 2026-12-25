@@ -15,5 +15,6 @@ Package {
         Dep { name: "vaeljs.dts", caps: [.Fs] }
         Dep { name: "vaeljs.lsp", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
+        Dep { name: "vaeljs.npm", caps: [.Fs] }
     ]
 }
