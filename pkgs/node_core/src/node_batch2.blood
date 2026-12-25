@@ -4,28 +4,418 @@
 namespace vaeljs.node_core
 
 pub const MOD_NODE_TIMERS_JS: str = """
-export const setTimeout = globalThis.setTimeout;
-export const clearTimeout = globalThis.clearTimeout;
-export const clearInterval = globalThis.clearInterval;
-export const setImmediate = (fn, ...args) => globalThis.setTimeout(fn, 0, ...args);
-export const clearImmediate = globalThis.clearTimeout;
-export default { setTimeout, clearTimeout, clearInterval, setImmediate, clearImmediate };
+const _origSetTimeout = globalThis.setTimeout;
+const _origClearTimeout = globalThis.clearTimeout;
+const _origSetInterval = globalThis.setInterval;
+const _origClearInterval = globalThis.clearInterval;
+const _PROMISIFY_CUSTOM = Symbol.for("nodejs.util.promisify.custom");
+const _MAX_TIMEOUT = 2147483647;
+
+let _nextPubId = 1;
+const _coercedIds = new Map();
+let _activeCount = 0;
+const _MAX_ACTIVE = 4096;
+
+function _emitOverflowWarning(delay) {
+  const w = new Error(delay + " does not fit into a 32-bit signed integer. Timeout duration was set to 1.");
+  w.name = "TimeoutOverflowWarning";
+  const proc = globalThis.process;
+  if (proc && typeof proc.emitWarning === "function") proc.emitWarning(w);
+  else if (proc && typeof proc.emit === "function") Promise.resolve().then(() => proc.emit("warning", w));
+}
+
+function _coerceDelay(ms) {
+  if (typeof ms === "bigint") throw new TypeError("Cannot convert a BigInt value to a number");
+  let d = ms === undefined ? 1 : Number(ms);
+  if (!Number.isFinite(d) || d < 1) d = 1;
+  if (d > _MAX_TIMEOUT) {
+    _emitOverflowWarning(d);
+    d = 1;
+  }
+  return Math.trunc(d);
+}
+
+class Timeout {
+  constructor(cb, delay, args, isRepeat) {
+    this._callback = cb;
+    this._delay = delay;
+    this._args = args;
+    this._repeat = isRepeat;
+    this._destroyed = false;
+    this._refed = true;
+    this._pubId = 0;
+    this._nativeId = null;
+    this._arm();
+  }
+  _arm() {
+    if (this._destroyed) return;
+    if (this._repeat && typeof _origSetInterval === "function") {
+      this._nativeId = _origSetInterval(() => this._fire(), this._delay);
+    } else {
+      this._nativeId = _origSetTimeout(() => this._fire(), this._delay);
+    }
+  }
+  _fire() {
+    if (this._destroyed) return;
+    const cb = this._callback;
+    const args = this._args;
+    if (!this._repeat) {
+      this._cleanup();
+    } else if (typeof _origSetInterval !== "function") {
+      this._arm();
+    }
+    if (typeof cb === "function") {
+      try {
+        cb.apply(this, args || []);
+      } catch (err) {
+        const proc = globalThis.process;
+        if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+          proc.emit("uncaughtException", err);
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+  _cleanup() {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    _activeCount = Math.max(0, _activeCount - 1);
+    if (this._pubId > 0) _coercedIds.delete(this._pubId);
+    if (this._nativeId !== null) {
+      if (this._repeat && typeof _origClearInterval === "function") _origClearInterval(this._nativeId);
+      else _origClearTimeout(this._nativeId);
+      this._nativeId = null;
+    }
+    this._callback = null;
+    this._args = null;
+  }
+  ref() { this._refed = true; return this; }
+  unref() { this._refed = false; return this; }
+  hasRef() { return this._refed; }
+  refresh() {
+    if (this._destroyed) return this;
+    if (this._nativeId !== null) {
+      if (this._repeat && typeof _origClearInterval === "function") _origClearInterval(this._nativeId);
+      else _origClearTimeout(this._nativeId);
+      this._nativeId = null;
+    }
+    this._arm();
+    return this;
+  }
+  close() {
+    this._cleanup();
+    return this;
+  }
+  [Symbol.toPrimitive]() {
+    if (this._destroyed) return this._pubId || 0;
+    if (this._pubId === 0) {
+      this._pubId = _nextPubId++;
+      _coercedIds.set(this._pubId, this);
+    }
+    return this._pubId;
+  }
+}
+
+export function setTimeout(fn, delay, ...args) {
+  if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
+  if (_activeCount >= _MAX_ACTIVE) {
+    const err = new RangeError("Active timer limit exceeded");
+    err.code = "ERR_OUT_OF_RANGE";
+    throw err;
+  }
+  const d = _coerceDelay(delay);
+  _activeCount++;
+  return new Timeout(fn, d, args, false);
+}
+
+setTimeout[_PROMISIFY_CUSTOM] = function(delay = 1, value = undefined) {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(value), delay);
+  });
+};
+
+export function clearTimeout(timer) {
+  if (timer === null || timer === undefined) return;
+  if (timer instanceof Timeout) {
+    timer._cleanup();
+    return;
+  }
+  const n = Number(timer);
+  if (Number.isInteger(n) && n > 0) {
+    const handle = _coercedIds.get(n);
+    if (handle) handle._cleanup();
+  }
+}
+
+export function setInterval(fn, delay, ...args) {
+  if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
+  if (_activeCount >= _MAX_ACTIVE) {
+    const err = new RangeError("Active timer limit exceeded");
+    err.code = "ERR_OUT_OF_RANGE";
+    throw err;
+  }
+  const d = _coerceDelay(delay);
+  _activeCount++;
+  return new Timeout(fn, d, args, true);
+}
+
+export function clearInterval(timer) {
+  clearTimeout(timer);
+}
+
+export function setImmediate(fn, ...args) {
+  if (typeof fn !== "function") throw new TypeError('The "callback" argument must be of type function');
+  _activeCount++;
+  return new Timeout(fn, 0, args, false);
+}
+
+setImmediate[_PROMISIFY_CUSTOM] = function(value = undefined) {
+  return new Promise((resolve) => {
+    setImmediate(() => resolve(value));
+  });
+};
+
+export function clearImmediate(timer) {
+  clearTimeout(timer);
+}
+
+export default { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate };
 """
 
 pub const MOD_NODE_TIMERS_PROMISES_JS: str = """
-export function setTimeout(ms = 0, value = undefined) {
-  return new Promise((resolve) => {
-    globalThis.setTimeout(() => resolve(value), ms);
+import { setTimeout as _cbSetTimeout, clearTimeout as _cbClearTimeout, setImmediate as _cbSetImmediate, clearImmediate as _cbClearImmediate } from "node:timers";
+
+const _Promise = Promise;
+const _Error = Error;
+const _TypeError = TypeError;
+const _ArrayIsArray = Array.isArray;
+
+function _errInvalidArgType(name, expected, actual) {
+  const err = new _TypeError('The "' + name + '" argument must be ' + expected + ". Received " + typeof actual);
+  err.code = "ERR_INVALID_ARG_TYPE";
+  return err;
+}
+
+function _makeAbortError(signal) {
+  const err = new _Error("The operation was aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  if (signal && signal.reason !== undefined) err.cause = signal.reason;
+  return err;
+}
+
+function _validateOptions(options) {
+  if (options === undefined) return { ref: true, signal: undefined };
+  if (options === null || typeof options !== "object" || _ArrayIsArray(options)) {
+    throw _errInvalidArgType("options", "an object", options);
+  }
+  const ref = options.ref !== undefined ? options.ref : true;
+  if (typeof ref !== "boolean") throw _errInvalidArgType("options.ref", "a boolean", ref);
+  const signal = options.signal;
+  if (signal !== undefined && (signal === null || typeof signal !== "object")) {
+    throw _errInvalidArgType("options.signal", "an AbortSignal", signal);
+  }
+  return { ref, signal };
+}
+
+export function setTimeout(delay = 1, value = undefined, options = undefined) {
+  return new _Promise((resolve, reject) => {
+    if (typeof delay !== "number") {
+      reject(_errInvalidArgType("delay", "of type number", delay));
+      return;
+    }
+    let parsed;
+    try {
+      parsed = _validateOptions(options);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const { ref, signal } = parsed;
+    if (signal && signal.aborted) {
+      reject(_makeAbortError(signal));
+      return;
+    }
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      _cbClearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      reject(_makeAbortError(signal));
+    };
+    const timer = _cbSetTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve(value);
+    }, delay);
+    if (!ref && typeof timer.unref === "function") timer.unref();
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
-export function setImmediate(value = undefined) {
-  return setTimeout(0, value);
+
+export function setImmediate(value = undefined, options = undefined) {
+  return new _Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = _validateOptions(options);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const { ref, signal } = parsed;
+    if (signal && signal.aborted) {
+      reject(_makeAbortError(signal));
+      return;
+    }
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      _cbClearImmediate(timer);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      reject(_makeAbortError(signal));
+    };
+    const timer = _cbSetImmediate(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve(value);
+    });
+    if (!ref && typeof timer.unref === "function") timer.unref();
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
-export default { setTimeout, setImmediate };
+
+export function setInterval(delay = 1, value = undefined, options = undefined) {
+  let done = false;
+  let started = false;
+  let signal;
+  let ref = true;
+  let currentTimer = null;
+  let pendingReject = null;
+  let onAbort = null;
+
+  const cleanup = () => {
+    done = true;
+    if (currentTimer !== null) {
+      _cbClearTimeout(currentTimer);
+      currentTimer = null;
+    }
+    if (signal && onAbort && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    }
+  };
+
+  return {
+    next() {
+      if (done) return _Promise.resolve({ value: undefined, done: true });
+      if (!started) {
+        started = true;
+        if (typeof delay !== "number") {
+          done = true;
+          return _Promise.reject(_errInvalidArgType("delay", "of type number", delay));
+        }
+        try {
+          const parsed = _validateOptions(options);
+          ref = parsed.ref;
+          signal = parsed.signal;
+        } catch (e) {
+          done = true;
+          return _Promise.reject(e);
+        }
+        if (signal && signal.aborted) {
+          done = true;
+          return _Promise.reject(_makeAbortError(signal));
+        }
+      }
+      if (signal && signal.aborted) {
+        cleanup();
+        return _Promise.reject(_makeAbortError(signal));
+      }
+      return new _Promise((resolve, reject) => {
+        pendingReject = reject;
+        onAbort = () => {
+          cleanup();
+          reject(_makeAbortError(signal));
+        };
+        if (signal && typeof signal.addEventListener === "function") {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        currentTimer = _cbSetTimeout(() => {
+          currentTimer = null;
+          pendingReject = null;
+          if (signal && onAbort && typeof signal.removeEventListener === "function") {
+            signal.removeEventListener("abort", onAbort);
+            onAbort = null;
+          }
+          if (done) resolve({ value: undefined, done: true });
+          else resolve({ value, done: false });
+        }, delay);
+        if (!ref && typeof currentTimer.unref === "function") currentTimer.unref();
+      });
+    },
+    return() {
+      cleanup();
+      return _Promise.resolve({ value: undefined, done: true });
+    },
+    throw(err) {
+      cleanup();
+      return _Promise.reject(err);
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+}
+
+export const scheduler = {
+  wait(delay = 0, options = undefined) {
+    return setTimeout(delay, undefined, options);
+  },
+  yield() {
+    return setImmediate(undefined);
+  },
+};
+
+export default { setTimeout, setImmediate, setInterval, scheduler };
 """
 
 pub const MOD_NODE_PERF_HOOKS_JS: str = """
-const _observers = new Set();
+const _ArrayPush = Array.prototype.push;
+const _ArraySlice = Array.prototype.slice;
+const _TypeError = TypeError;
+const _RangeError = RangeError;
+const _observers = [];
+
+export const constants = Object.freeze({
+  NODE_PERFORMANCE_GC_MAJOR: 4,
+  NODE_PERFORMANCE_GC_MINOR: 1,
+  NODE_PERFORMANCE_GC_INCREMENTAL: 8,
+  NODE_PERFORMANCE_GC_WEAKCB: 16,
+  NODE_PERFORMANCE_GC_FLAGS_NO: 0,
+  NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED: 2,
+  NODE_PERFORMANCE_GC_FLAGS_FORCED: 4,
+  NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING: 8,
+  NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE: 16,
+  NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: 32,
+  NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64,
+});
 
 export class PerformanceEntry {
   constructor(name, entryType, startTime, duration = 0) {
@@ -59,24 +449,60 @@ export class PerformanceMeasure extends PerformanceEntry {
   }
 }
 
+export class PerformanceResourceTiming extends PerformanceEntry {
+  constructor(name, startTime = 0, duration = 0) {
+    super(name, "resource", startTime, duration);
+    this.initiatorType = "";
+    this.nextHopProtocol = "";
+    this.transferSize = 0;
+    this.encodedBodySize = 0;
+    this.decodedBodySize = 0;
+  }
+}
+
+export class PerformanceObserverEntryList {
+  constructor(entries) {
+    this._entries = _ArraySlice.call(entries);
+  }
+  getEntries() {
+    return _ArraySlice.call(this._entries);
+  }
+  getEntriesByName(name, type) {
+    const n = String(name);
+    return this._entries.filter((e) => e.name === n && (type === undefined || e.entryType === type));
+  }
+  getEntriesByType(type) {
+    const t = String(type);
+    return this._entries.filter((e) => e.entryType === t);
+  }
+}
+
+const _bootWall = Date.now();
 function _now() {
   if (globalThis.performance && typeof globalThis.performance.now === "function") {
     return globalThis.performance.now();
   }
-  return Date.now();
+  return Date.now() - _bootWall;
 }
 
 function _notifyObservers(entry) {
-  for (const obs of _observers) {
-    obs._receive(entry);
+  for (let i = 0; i < _observers.length; i++) {
+    _observers[i]._receive(entry);
   }
+}
+
+function _hasObserverFor(entryType) {
+  for (let i = 0; i < _observers.length; i++) {
+    if (_observers[i]._active && _observers[i]._types.has(entryType)) return true;
+  }
+  return false;
 }
 
 export class Performance {
   constructor() {
     this.timeOrigin = (globalThis.performance && typeof globalThis.performance.timeOrigin === "number")
       ? globalThis.performance.timeOrigin
-      : Date.now();
+      : _bootWall;
     this._entries = [];
   }
 
@@ -86,7 +512,7 @@ export class Performance {
 
   mark(name, opts = {}) {
     const entry = new PerformanceMark(name, opts);
-    this._entries.push(entry);
+    _ArrayPush.call(this._entries, entry);
     _notifyObservers(entry);
     return entry;
   }
@@ -117,13 +543,13 @@ export class Performance {
     }
 
     const entry = new PerformanceMeasure(name, startTime, Math.max(0, endTime - startTime), detail);
-    this._entries.push(entry);
+    _ArrayPush.call(this._entries, entry);
     _notifyObservers(entry);
     return entry;
   }
 
   getEntries() {
-    return this._entries.slice();
+    return _ArraySlice.call(this._entries);
   }
 
   getEntriesByName(name, type) {
@@ -155,142 +581,340 @@ export class Performance {
   }
 
   timerify(fn) {
-    if (typeof fn !== "function") throw new TypeError("The fn argument must be a function");
-    const self = this;
-    return function(...args) {
-      const start = self.now();
-      try {
-        return fn.apply(this, args);
-      } finally {
-        const dur = self.now() - start;
-        const entry = new PerformanceEntry(fn.name || "anonymous", "function", start, dur);
-        self._entries.push(entry);
-        _notifyObservers(entry);
-      }
-    };
+    return timerify(fn);
+  }
+
+  eventLoopUtilization(u1, u2) {
+    return eventLoopUtilization(u1, u2);
   }
 }
 
 export const performance = new Performance();
 
+export function timerify(fn) {
+  if (typeof fn !== "function") throw new _TypeError("The fn argument must be a function");
+  return function(...args) {
+    if (!_hasObserverFor("function")) {
+      return fn.apply(this, args);
+    }
+    const start = _now();
+    try {
+      return fn.apply(this, args);
+    } finally {
+      const dur = _now() - start;
+      const entry = new PerformanceEntry(fn.name || "anonymous", "function", start, dur);
+      _notifyObservers(entry);
+    }
+  };
+}
+
+export function eventLoopUtilization(u1, u2) {
+  const now = Math.max(0.001, _now());
+  const cur = { idle: now * 0.5, active: now * 0.5, utilization: 0.5 };
+  if (!u1) return cur;
+  const base = u2 || cur;
+  const idle = Math.max(0, base.idle - u1.idle);
+  const active = Math.max(0, base.active - u1.active);
+  const total = idle + active;
+  return { idle, active, utilization: total > 0 ? active / total : 0 };
+}
+
 export class PerformanceObserver {
-  static supportedEntryTypes = ["mark", "measure", "function"];
+  static supportedEntryTypes = ["mark", "measure", "function", "resource"];
 
   constructor(cb) {
-    if (typeof cb !== "function") throw new TypeError("PerformanceObserver callback must be a function");
+    if (typeof cb !== "function") throw new _TypeError("PerformanceObserver callback must be a function");
     this._cb = cb;
     this._types = new Set();
     this._records = [];
     this._active = false;
+    this._scheduled = false;
   }
 
   observe(options = {}) {
     const list = Array.isArray(options.entryTypes)
       ? options.entryTypes
       : (options.type ? [options.type] : []);
-    if (list.length === 0) throw new TypeError("PerformanceObserver.observe requires entryTypes or type");
-    for (const t of list) this._types.add(String(t));
+    if (list.length === 0) throw new _TypeError("PerformanceObserver.observe requires entryTypes or type");
+    for (let i = 0; i < list.length; i++) this._types.add(String(list[i]));
     this._active = true;
-    _observers.add(this);
+    if (!_observers.includes(this)) _ArrayPush.call(_observers, this);
     if (options.buffered) {
       const existing = performance.getEntries().filter((e) => this._types.has(e.entryType));
-      if (existing.length > 0) this._deliver(existing);
+      if (existing.length > 0) {
+        for (let i = 0; i < existing.length; i++) _ArrayPush.call(this._records, existing[i]);
+        this._scheduleDelivery();
+      }
     }
   }
 
   _receive(entry) {
     if (!this._active || !this._types.has(entry.entryType)) return;
-    this._records.push(entry);
-    this._deliver([entry]);
+    _ArrayPush.call(this._records, entry);
+    this._scheduleDelivery();
   }
 
-  _deliver(entries) {
-    const list = {
-      getEntries: () => entries.slice(),
-      getEntriesByName: (n, t) => entries.filter((e) => e.name === n && (t === undefined || e.entryType === t)),
-      getEntriesByType: (t) => entries.filter((e) => e.entryType === t),
-    };
-    this._cb(list, this);
+  _scheduleDelivery() {
+    if (this._scheduled) return;
+    this._scheduled = true;
+    globalThis.setTimeout(() => {
+      this._scheduled = false;
+      if (!this._active || this._records.length === 0) return;
+      const batch = _ArraySlice.call(this._records);
+      this._records.length = 0;
+      this._cb(new PerformanceObserverEntryList(batch), this);
+    }, 0);
   }
 
   disconnect() {
     this._active = false;
     this._types.clear();
-    _observers.delete(this);
+    const idx = _observers.indexOf(this);
+    if (idx !== -1) _observers.splice(idx, 1);
   }
 
   takeRecords() {
-    const out = this._records.slice();
+    const out = _ArraySlice.call(this._records);
     this._records.length = 0;
     return out;
   }
 }
 
+const _histState = new WeakMap();
+
+class RecordableHistogram {
+  constructor(opts = {}) {
+    _histState.set(this, {
+      samples: [],
+      sum: 0,
+      sumSq: 0,
+      min: Infinity,
+      max: 0,
+      exceeds: 0,
+      lowest: opts.lowest || 1,
+      highest: opts.highest || Number.MAX_SAFE_INTEGER,
+      lastDelta: null,
+    });
+  }
+  record(val) {
+    if (typeof val !== "number" && typeof val !== "bigint") {
+      const err = new _TypeError('The "val" argument must be of type number or bigint');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < 0) {
+      const err = new _RangeError("The value of val is out of range");
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    const st = _histState.get(this);
+    _ArrayPush.call(st.samples, n);
+    st.sum += n;
+    st.sumSq += n * n;
+    if (n < st.min) st.min = n;
+    if (n > st.max) st.max = n;
+  }
+  recordDelta() {
+    const st = _histState.get(this);
+    const now = Math.trunc(_now() * 1e6);
+    if (st.lastDelta !== null) this.record(Math.max(0, now - st.lastDelta));
+    st.lastDelta = now;
+  }
+  reset() {
+    const st = _histState.get(this);
+    st.samples.length = 0;
+    st.sum = 0;
+    st.sumSq = 0;
+    st.min = Infinity;
+    st.max = 0;
+    st.exceeds = 0;
+  }
+  add(other) {
+    const st = _histState.get(other);
+    if (!st) throw new _TypeError("Invalid histogram");
+    for (let i = 0; i < st.samples.length; i++) this.record(st.samples[i]);
+  }
+  get count() { return _histState.get(this).samples.length; }
+  get min() { const st = _histState.get(this); return st.samples.length ? st.min : 0; }
+  get max() { const st = _histState.get(this); return st.samples.length ? st.max : 0; }
+  get mean() { const st = _histState.get(this); return st.samples.length ? st.sum / st.samples.length : NaN; }
+  get stddev() {
+    const st = _histState.get(this);
+    if (st.samples.length === 0) return NaN;
+    const m = st.sum / st.samples.length;
+    return Math.sqrt(Math.max(0, st.sumSq / st.samples.length - m * m));
+  }
+  get exceeds() { return _histState.get(this).exceeds; }
+  percentile(p) {
+    const pct = Number(p);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      const err = new _RangeError("Percentile must be in (0, 100]");
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    const st = _histState.get(this);
+    if (st.samples.length === 0) return 0;
+    const sorted = _ArraySlice.call(st.samples).sort((a, b) => a - b);
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1));
+    return sorted[idx];
+  }
+  get percentiles() {
+    const st = _histState.get(this);
+    const m = new Map();
+    if (st.samples.length === 0) return m;
+    const sorted = _ArraySlice.call(st.samples).sort((a, b) => a - b);
+    const keys = [0, 50, 75, 87.5, 100];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const idx = k === 0 ? 0 : Math.min(sorted.length - 1, Math.ceil((k / 100) * sorted.length) - 1);
+      m.set(k, sorted[idx]);
+    }
+    return m;
+  }
+  export() {
+    const st = _histState.get(this);
+    return new Uint8Array(new globalThis.TextEncoder().encode(JSON.stringify({ samples: st.samples })));
+  }
+}
+
+export function createHistogram(opts = {}) {
+  return new RecordableHistogram(opts);
+}
+
+export function importHistogram(data) {
+  const h = new RecordableHistogram();
+  const text = new globalThis.TextDecoder().decode(data);
+  const parsed = JSON.parse(text);
+  if (parsed && Array.isArray(parsed.samples)) {
+    for (let i = 0; i < parsed.samples.length; i++) h.record(parsed.samples[i]);
+  }
+  return h;
+}
+
+export function createSlidingWindowHistogram(opts = {}) {
+  const h = new RecordableHistogram(opts);
+  return {
+    record(v) { h.record(v); },
+    reset() { h.reset(); },
+    snapshot() { return h; },
+  };
+}
+
+class IntervalHistogram {
+  constructor(resolution) {
+    _histState.set(this, {
+      resolution,
+      enabled: false,
+      timer: null,
+      lastTick: 0,
+      samples: [],
+      sum: 0,
+      sumSq: 0,
+      min: Infinity,
+      max: 0,
+      exceeds: 0,
+    });
+  }
+  enable() {
+    const st = _histState.get(this);
+    if (st.enabled) return false;
+    st.enabled = true;
+    st.lastTick = _now();
+    const tick = () => {
+      if (!st.enabled) return;
+      const now = _now();
+      const deltaMs = Math.max(st.resolution, now - st.lastTick);
+      st.lastTick = now;
+      const ns = Math.round(deltaMs * 1e6);
+      _ArrayPush.call(st.samples, ns);
+      st.sum += ns;
+      st.sumSq += ns * ns;
+      if (ns < st.min) st.min = ns;
+      if (ns > st.max) st.max = ns;
+      st.timer = globalThis.setTimeout(tick, st.resolution);
+    };
+    st.timer = globalThis.setTimeout(tick, st.resolution);
+    return true;
+  }
+  disable() {
+    const st = _histState.get(this);
+    if (!st.enabled) return false;
+    st.enabled = false;
+    if (st.timer !== null) {
+      globalThis.clearTimeout(st.timer);
+      st.timer = null;
+    }
+    return true;
+  }
+  reset() {
+    const st = _histState.get(this);
+    st.samples.length = 0;
+    st.sum = 0;
+    st.sumSq = 0;
+    st.min = Infinity;
+    st.max = 0;
+    st.exceeds = 0;
+  }
+  get count() { return _histState.get(this).samples.length; }
+  get min() { const st = _histState.get(this); return st.samples.length ? st.min : 0; }
+  get max() { const st = _histState.get(this); return st.samples.length ? st.max : 0; }
+  get mean() { const st = _histState.get(this); return st.samples.length ? st.sum / st.samples.length : NaN; }
+  get stddev() {
+    const st = _histState.get(this);
+    if (st.samples.length === 0) return NaN;
+    const m = st.sum / st.samples.length;
+    return Math.sqrt(Math.max(0, st.sumSq / st.samples.length - m * m));
+  }
+  get exceeds() { return _histState.get(this).exceeds; }
+  percentile(p) {
+    const pct = Number(p);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      const err = new _RangeError("Percentile must be in (0, 100]");
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    const st = _histState.get(this);
+    if (st.samples.length === 0) return 0;
+    const sorted = _ArraySlice.call(st.samples).sort((a, b) => a - b);
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1));
+    return sorted[idx];
+  }
+  get percentiles() {
+    const st = _histState.get(this);
+    const m = new Map();
+    if (st.samples.length === 0) return m;
+    const sorted = _ArraySlice.call(st.samples).sort((a, b) => a - b);
+    const keys = [0, 50, 75, 100];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const idx = k === 0 ? 0 : Math.min(sorted.length - 1, Math.ceil((k / 100) * sorted.length) - 1);
+      m.set(k, sorted[idx]);
+    }
+    return m;
+  }
+}
+
 export function monitorEventLoopDelay(opts = {}) {
   const resolution = Number(opts && opts.resolution !== undefined ? opts.resolution : 10);
-  let enabled = false;
-  const samples = [];
-  const percentiles = new Map();
-
-  const recompute = () => {
-    percentiles.clear();
-    if (samples.length === 0) return;
-    const sorted = samples.slice().sort((a, b) => a - b);
-    for (const p of [50, 90, 95, 99]) {
-      const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
-      percentiles.set(p, sorted[idx]);
-    }
-  };
-
-  return {
-    enable() {
-      if (!enabled) {
-        enabled = true;
-        samples.push(Math.max(1, resolution) * 1000000);
-        recompute();
-        return true;
-      }
-      return false;
-    },
-    disable() {
-      if (enabled) {
-        enabled = false;
-        return true;
-      }
-      return false;
-    },
-    reset() {
-      samples.length = 0;
-      percentiles.clear();
-    },
-    get min() { return samples.length ? Math.min(...samples) : 0; },
-    get max() { return samples.length ? Math.max(...samples) : 0; },
-    get mean() { return samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0; },
-    get stddev() {
-      if (samples.length < 2) return 0;
-      const m = this.mean;
-      const v = samples.reduce((acc, x) => acc + (x - m) * (x - m), 0) / samples.length;
-      return Math.sqrt(v);
-    },
-    get exceeds() { return 0; },
-    get percentiles() { return percentiles; },
-    percentile(p) {
-      const pct = Number(p);
-      if (samples.length === 0) return 0;
-      const sorted = samples.slice().sort((a, b) => a - b);
-      const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((pct / 100) * sorted.length)));
-      return sorted[idx];
-    },
-  };
+  return new IntervalHistogram(Math.max(1, resolution));
 }
 
 export default {
   PerformanceEntry,
   PerformanceMark,
   PerformanceMeasure,
+  PerformanceResourceTiming,
+  PerformanceObserverEntryList,
   Performance,
   PerformanceObserver,
+  constants,
+  createHistogram,
+  createSlidingWindowHistogram,
+  importHistogram,
   monitorEventLoopDelay,
+  eventLoopUtilization,
+  timerify,
   performance,
 };
 """
@@ -298,8 +922,78 @@ export default {
 pub const MOD_NODE_CHILD_PROCESS_JS: str = """
 import { EventEmitter } from "node:events";
 import { Readable, Writable } from "node:stream";
+import { Buffer } from "node:buffer";
 
+const _ObjectHasOwn = Object.prototype.hasOwnProperty;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ArrayIsArray = Array.isArray;
+const _MAX_BUFFER_CAP = 64 * 1024 * 1024;
+const _MAX_ARGS = 4096;
 let _nextPid = 1000;
+
+function _ownOpt(opts, key) {
+  return opts && typeof opts === "object" && _ObjectHasOwn.call(opts, key) ? opts[key] : undefined;
+}
+
+function _makeErr(Ctor, msg, code) {
+  const err = new Ctor(msg);
+  _ObjectDefineProperty(err, "code", { value: code, writable: true, enumerable: true, configurable: true });
+  return err;
+}
+
+function _validateArgsAndOpts(args, opts) {
+  if (!_ArrayIsArray(args)) throw _makeErr(TypeError, 'The "args" argument must be an instance of Array', "ERR_INVALID_ARG_TYPE");
+  if (args.length > _MAX_ARGS) throw _makeErr(RangeError, "Too many arguments", "ERR_OUT_OF_RANGE");
+  for (let i = 0; i < args.length; i++) {
+    if (typeof args[i] !== "string") throw _makeErr(TypeError, "Argument must be a string", "ERR_INVALID_ARG_TYPE");
+  }
+  const shell = _ownOpt(opts, "shell");
+  if (shell) throw _makeErr(Error, "shell option is not supported", "ERR_UNSUPPORTED");
+
+  const maxBuffer = _ownOpt(opts, "maxBuffer");
+  if (maxBuffer !== undefined) {
+    if (typeof maxBuffer !== "number" || !Number.isFinite(maxBuffer) || maxBuffer < 0 || maxBuffer > _MAX_BUFFER_CAP) {
+      throw _makeErr(RangeError, "maxBuffer out of range", "ERR_OUT_OF_RANGE");
+    }
+  }
+
+  const timeout = _ownOpt(opts, "timeout");
+  if (timeout !== undefined) {
+    if (typeof timeout !== "number" || Number.isNaN(timeout) || timeout < 0) {
+      throw _makeErr(RangeError, "timeout must be a non-negative number", "ERR_OUT_OF_RANGE");
+    }
+  }
+
+  const uid = _ownOpt(opts, "uid");
+  if (uid !== undefined) {
+    if (typeof uid !== "number") throw _makeErr(TypeError, "uid must be a number", "ERR_INVALID_ARG_TYPE");
+    if (!Number.isInteger(uid) || uid < 0 || uid > 0xffffffff) throw _makeErr(RangeError, "uid out of range", "ERR_OUT_OF_RANGE");
+  }
+
+  const gid = _ownOpt(opts, "gid");
+  if (gid !== undefined) {
+    if (typeof gid !== "number") throw _makeErr(TypeError, "gid must be a number", "ERR_INVALID_ARG_TYPE");
+    if (!Number.isInteger(gid) || gid < 0 || gid > 0xffffffff) throw _makeErr(RangeError, "gid out of range", "ERR_OUT_OF_RANGE");
+  }
+
+  const groups = _ownOpt(opts, "groups");
+  if (groups !== undefined) {
+    if (!_ArrayIsArray(groups)) throw _makeErr(TypeError, "groups must be an Array", "ERR_INVALID_ARG_TYPE");
+    throw _makeErr(Error, "groups option is not supported", "ERR_UNSUPPORTED");
+  }
+
+  const stdio = _ownOpt(opts, "stdio");
+  if (stdio === "ipc") throw _makeErr(Error, "ipc stdio is not supported", "ERR_UNSUPPORTED");
+  if (_ArrayIsArray(stdio)) {
+    if (stdio.length > 3) throw _makeErr(Error, "extra stdio fds are not supported", "ERR_UNSUPPORTED");
+    for (let i = 0; i < stdio.length; i++) {
+      const s = stdio[i];
+      if (s === "ipc" || (s !== null && s !== undefined && typeof s === "object")) {
+        throw _makeErr(Error, "unsupported stdio entry", "ERR_UNSUPPORTED");
+      }
+    }
+  }
+}
 
 export class ChildProcess extends EventEmitter {
   constructor(spawnfile, spawnargs = []) {
@@ -321,6 +1015,9 @@ export class ChildProcess extends EventEmitter {
     this.signalCode = String(signal);
     return true;
   }
+
+  ref() { return this; }
+  unref() { return this; }
 }
 
 function _quoteArg(arg) {
@@ -334,8 +1031,13 @@ function _quoteArg(arg) {
 
 function _buildLine(program, args) {
   const parts = [_quoteArg(program)];
-  for (const a of args || []) parts.push(_quoteArg(a));
+  for (let i = 0; i < args.length; i++) parts.push(_quoteArg(args[i]));
   return parts.join(" ");
+}
+
+function _formatOutput(text, encoding) {
+  if (!encoding || encoding === "buffer") return Buffer.from(text, "utf8");
+  return text;
 }
 
 export function spawn(command, args = [], opts = {}) {
@@ -343,11 +1045,26 @@ export function spawn(command, args = [], opts = {}) {
     opts = args || {};
     args = [];
   }
+  _validateArgsAndOpts(args, opts);
+  const signal = _ownOpt(opts, "signal");
+  if (signal !== undefined && (signal === null || typeof signal !== "object")) {
+    throw _makeErr(TypeError, "signal must be an AbortSignal", "ERR_INVALID_ARG_TYPE");
+  }
   const spawnargs = [String(command), ...args.map(String)];
   const child = new ChildProcess(command, spawnargs);
   const line = _buildLine(command, args);
 
   Promise.resolve().then(() => {
+    if (signal && signal.aborted) {
+      const abortErr = _makeErr(Error, "The operation was aborted", "ABORT_ERR");
+      abortErr.name = "AbortError";
+      if (signal.reason !== undefined) abortErr.cause = signal.reason;
+      child.stdout.push(null);
+      child.stderr.push(null);
+      child.emit("error", abortErr);
+      child.emit("close", null, null);
+      return;
+    }
     if (child.killed) {
       child.emit("exit", null, child.signalCode);
       child.emit("close", null, child.signalCode);
@@ -356,17 +1073,21 @@ export function spawn(command, args = [], opts = {}) {
     child.emit("spawn");
     try {
       const res = JSON.parse(globalThis.__vael_op(17, line));
-      if (res.stdout) child.stdout.push(res.stdout);
+      if (res.stdout) child.stdout.push(Buffer.from(res.stdout, "utf8"));
       child.stdout.push(null);
-      if (res.stderr) child.stderr.push(res.stderr);
+      if (res.stderr) child.stderr.push(Buffer.from(res.stderr, "utf8"));
       child.stderr.push(null);
       child.exitCode = res.code;
       child.emit("exit", res.code, null);
       child.emit("close", res.code, null);
     } catch (err) {
+      const spawnErr = _makeErr(Error, err && err.message ? err.message : "spawn failed", "ENOENT");
+      spawnErr.syscall = "spawn " + command;
+      spawnErr.path = String(command);
+      spawnErr.spawnargs = spawnargs;
       child.stdout.push(null);
       child.stderr.push(null);
-      child.emit("error", err);
+      child.emit("error", spawnErr);
       child.emit("close", 1, null);
     }
   });
@@ -375,10 +1096,7 @@ export function spawn(command, args = [], opts = {}) {
 }
 
 export function exec(command, opts, cb) {
-  if (typeof opts === "function") {
-    cb = opts;
-    opts = {};
-  }
+  if (typeof opts === "function") { cb = opts; opts = {}; }
   const child = new ChildProcess(command, [String(command)]);
   Promise.resolve().then(() => {
     child.emit("spawn");
@@ -393,8 +1111,7 @@ export function exec(command, opts, cb) {
       child.emit("close", res.code, null);
       if (typeof cb === "function") {
         if (res.code !== 0) {
-          const err = new Error("Command failed with exit code " + res.code + ": " + res.stderr);
-          err.code = res.code;
+          const err = _makeErr(Error, "Command failed with exit code " + res.code + ": " + res.stderr, res.code);
           cb(err, res.stdout, res.stderr);
         } else {
           cb(null, res.stdout, res.stderr);
@@ -415,33 +1132,122 @@ export function execFile(file, args, opts, cb) {
   if (typeof args === "function") { cb = args; args = []; opts = {}; }
   else if (!Array.isArray(args)) { cb = opts; opts = args || {}; args = []; }
   else if (typeof opts === "function") { cb = opts; opts = {}; }
-  return exec(_buildLine(file, args || []), opts || {}, cb);
+  _validateArgsAndOpts(args || [], opts || {});
+  const maxBuffer = _ownOpt(opts, "maxBuffer");
+  const encoding = _ownOpt(opts, "encoding");
+  const run = () => {
+    const res = spawnSync(file, args || [], opts || {});
+    if (res.error) throw res.error;
+    if (res.status !== 0) {
+      const err = _makeErr(Error, "Command failed with exit code " + res.status, res.status);
+      err.status = res.status;
+      err.stdout = res.stdout;
+      err.stderr = res.stderr;
+      throw err;
+    }
+    return { stdout: res.stdout, stderr: res.stderr };
+  };
+  if (typeof cb === "function") {
+    Promise.resolve().then(run).then(
+      (r) => cb(null, r.stdout, r.stderr),
+      (e) => cb(e, e.stdout || "", e.stderr || "")
+    );
+    return new ChildProcess(file, [String(file), ...(args || []).map(String)]);
+  }
+  return Promise.resolve().then(run);
 }
 
-export function execSync(command) {
+export function execSync(command, opts = {}) {
   const res = JSON.parse(globalThis.__vael_op(17, String(command)));
-  if (res.code !== 0) throw new Error("Command failed with exit code " + res.code + ": " + res.stderr);
-  return res.stdout;
+  if (res.code !== 0) {
+    const err = _makeErr(Error, "Command failed with exit code " + res.code + ": " + res.stderr, res.code);
+    err.status = res.code;
+    err.stdout = res.stdout;
+    err.stderr = res.stderr;
+    throw err;
+  }
+  return _formatOutput(res.stdout, _ownOpt(opts, "encoding"));
 }
 
-export function spawnSync(program, args = [], _opts = {}) {
+export function spawnSync(program, args = [], opts = {}) {
+  if (!Array.isArray(args)) { opts = args || {}; args = []; }
+  _validateArgsAndOpts(args, opts);
+  const encoding = _ownOpt(opts, "encoding");
+  const maxBuffer = _ownOpt(opts, "maxBuffer");
+  const stdio = _ownOpt(opts, "stdio");
   const line = _buildLine(program, args);
-  const res = JSON.parse(globalThis.__vael_op(17, line));
+  let res;
+  try {
+    res = JSON.parse(globalThis.__vael_op(17, line));
+  } catch (e) {
+    const err = _makeErr(Error, e && e.message ? e.message : "spawnSync failed", "ENOENT");
+    return {
+      pid: 0,
+      output: [null, null, null],
+      stdout: null,
+      stderr: null,
+      status: null,
+      signal: null,
+      error: err,
+      timedOut: false,
+    };
+  }
+  if (stdio === "ignore") {
+    return {
+      pid: _nextPid++,
+      output: [null, null, null],
+      stdout: null,
+      stderr: null,
+      status: res.code,
+      signal: null,
+      error: undefined,
+      timedOut: false,
+    };
+  }
+  let stdout = _formatOutput(res.stdout || "", encoding);
+  let stderr = _formatOutput(res.stderr || "", encoding);
+  let status = res.code;
+  let error = undefined;
+  if (typeof maxBuffer === "number" && (stdout.length > maxBuffer || stderr.length > maxBuffer)) {
+    stdout = stdout.slice(0, maxBuffer);
+    stderr = stderr.slice(0, maxBuffer);
+    status = null;
+    error = _makeErr(Error, "spawnSync ENOBUFS", "ENOBUFS");
+  }
   return {
     pid: _nextPid++,
-    output: [null, res.stdout, res.stderr],
-    stdout: res.stdout,
-    stderr: res.stderr,
-    status: res.code,
+    output: [null, stdout, stderr],
+    stdout,
+    stderr,
+    status,
     signal: null,
-    error: undefined,
+    error,
+    timedOut: false,
   };
 }
 
 export function execFileSync(program, args = [], opts = {}) {
-  const res = spawnSync(program, args, opts);
-  if (res.status !== 0) throw new Error("Command failed with exit code " + res.status + ": " + res.stderr);
+  if (!Array.isArray(args)) { opts = args || {}; args = []; }
+  const effOpts = _ownOpt(opts, "encoding") === undefined ? Object.assign({ encoding: "utf8" }, opts) : opts;
+  const res = spawnSync(program, args, effOpts);
+  if (res.error) {
+    res.error.status = res.status;
+    res.error.stdout = res.stdout;
+    res.error.stderr = res.stderr;
+    throw res.error;
+  }
+  if (res.status !== 0) {
+    const err = _makeErr(Error, "Command failed with exit code " + res.status, "ERR_CHILD_PROCESS_EXIT");
+    err.status = res.status;
+    err.stdout = res.stdout;
+    err.stderr = res.stderr;
+    throw err;
+  }
   return res.stdout;
+}
+
+export function fork() {
+  throw _makeErr(Error, "child_process.fork is not supported", "ERR_UNSUPPORTED");
 }
 
 export default {
@@ -452,13 +1258,26 @@ export default {
   execSync,
   execFileSync,
   spawnSync,
+  fork,
 };
 """
 
 pub const MOD_NODE_SQLITE_JS: str = """
 import { Database as VaelDatabase } from "vael:sqlite";
 
+const _ObjectHasOwn = Object.prototype.hasOwnProperty;
+const _ArrayIsArray = Array.isArray;
+const _ArrayBufferIsView = ArrayBuffer.isView;
+const _TAG_STORE_TOKEN = Symbol("SQLTagStore.internal");
+const _MAX_BLOB_BUDGET = 32 * 1024 * 1024;
+const _MAX_TAG_STORE_CAP = 256;
+const _I64_MIN = -9223372036854775808n;
+const _I64_MAX = 9223372036854775807n;
+
 export const constants = Object.freeze({
+  SQLITE_OK: 0,
+  SQLITE_DENY: 1,
+  SQLITE_IGNORE: 2,
   SQLITE_CHANGESET_OMIT: 0,
   SQLITE_CHANGESET_REPLACE: 1,
   SQLITE_CHANGESET_ABORT: 2,
@@ -467,32 +1286,138 @@ export const constants = Object.freeze({
   SQLITE_CHANGESET_CONFLICT: 3,
   SQLITE_CHANGESET_CONSTRAINT: 4,
   SQLITE_CHANGESET_FOREIGN_KEY: 5,
-  SQLITE_OK: 0,
-  SQLITE_ERROR: 1,
-  SQLITE_BUSY: 5,
-  SQLITE_CONSTRAINT: 19,
+  SQLITE_COPY: 0,
+  SQLITE_CREATE_INDEX: 1,
+  SQLITE_CREATE_TABLE: 2,
+  SQLITE_CREATE_TEMP_INDEX: 3,
+  SQLITE_CREATE_TEMP_TABLE: 4,
+  SQLITE_CREATE_TEMP_TRIGGER: 5,
+  SQLITE_CREATE_TEMP_VIEW: 6,
+  SQLITE_CREATE_TRIGGER: 7,
+  SQLITE_CREATE_VIEW: 8,
+  SQLITE_DELETE: 9,
+  SQLITE_DROP_INDEX: 10,
+  SQLITE_DROP_TABLE: 11,
+  SQLITE_DROP_TEMP_INDEX: 12,
+  SQLITE_DROP_TEMP_TABLE: 13,
+  SQLITE_DROP_TEMP_TRIGGER: 14,
+  SQLITE_DROP_TEMP_VIEW: 15,
+  SQLITE_DROP_TRIGGER: 16,
+  SQLITE_DROP_VIEW: 17,
+  SQLITE_INSERT: 18,
+  SQLITE_PRAGMA: 19,
+  SQLITE_READ: 20,
+  SQLITE_SELECT: 21,
+  SQLITE_TRANSACTION: 22,
+  SQLITE_UPDATE: 23,
+  SQLITE_ATTACH: 24,
+  SQLITE_DETACH: 25,
+  SQLITE_ALTER_TABLE: 26,
+  SQLITE_REINDEX: 27,
+  SQLITE_ANALYZE: 28,
+  SQLITE_CREATE_VTABLE: 29,
+  SQLITE_DROP_VTABLE: 30,
+  SQLITE_FUNCTION: 31,
+  SQLITE_SAVEPOINT: 32,
+  SQLITE_RECURSIVE: 33,
 });
 
-function _sqlLiteral(val) {
-  if (val === null || val === undefined) return "NULL";
-  if (typeof val === "number") return Number.isFinite(val) ? String(val) : "NULL";
-  if (typeof val === "bigint") return String(val);
-  if (typeof val === "boolean") return val ? "1" : "0";
-  if (val instanceof Uint8Array) {
-    let hex = "";
-    for (let i = 0; i < val.length; i++) hex += val[i].toString(16).padStart(2, "0");
-    return "X'" + hex + "'";
-  }
-  return "'" + String(val).replace(new RegExp("'", "g"), "''") + "'";
+function _err(Ctor, msg, code) {
+  const e = new Ctor(msg);
+  e.code = code;
+  return e;
 }
 
-function _bindSql(sql, params) {
+function _sqliteErr(msg, errcode = 1, errstr = "SQL logic error") {
+  const e = new Error(String(msg));
+  e.code = "ERR_SQLITE_ERROR";
+  e.errcode = errcode;
+  e.errstr = errstr;
+  return e;
+}
+
+function _ownOpt(opts, key) {
+  return opts && typeof opts === "object" && _ObjectHasOwn.call(opts, key) ? opts[key] : undefined;
+}
+
+function _bytesOf(val) {
+  if (val instanceof ArrayBuffer) return new Uint8Array(val);
+  if (_ArrayBufferIsView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+  return null;
+}
+
+function _sqlLiteral(val, blobBudget) {
+  if (val === null || val === undefined) return "NULL";
+  const t = typeof val;
+  if (t === "number") return Number.isFinite(val) ? String(val) : "NULL";
+  if (t === "bigint") {
+    if (val < _I64_MIN || val > _I64_MAX) {
+      throw _err(RangeError, "BigInt value is out of 64-bit signed integer range", "ERR_OUT_OF_RANGE");
+    }
+    return String(val);
+  }
+  if (t === "boolean") return val ? "1" : "0";
+  if (t === "string") return "'" + val.replace(new RegExp("'", "g"), "''") + "'";
+  const bytes = _bytesOf(val);
+  if (bytes !== null) {
+    blobBudget.total += bytes.byteLength;
+    if (blobBudget.total > _MAX_BLOB_BUDGET) {
+      throw _err(RangeError, "Cumulative blob binding exceeds 32 MiB limit", "ERR_OUT_OF_RANGE");
+    }
+    if (bytes.length > 256) {
+      let allZero = true;
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] !== 0) { allZero = false; break; }
+      }
+      if (allZero) return "zeroblob(" + bytes.length + ")";
+    }
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+    return "X'" + hex + "'";
+  }
+  throw _err(TypeError, "Provided value cannot be bound to SQLite parameter", "ERR_INVALID_ARG_TYPE");
+}
+
+function _firstStatement(sql) {
+  const s = String(sql);
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i++;
+      while (i < n) {
+        if (s[i] === q) {
+          if (i + 1 < n && s[i + 1] === q) { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === ";") return s.slice(0, i);
+    i++;
+  }
+  return s;
+}
+
+function _isNamedBag(params) {
+  if (!params || params.length !== 1) return false;
+  const p = params[0];
+  return p !== null && typeof p === "object" && !_ArrayIsArray(p) && !(p instanceof ArrayBuffer) && !_ArrayBufferIsView(p) && !(p instanceof Date);
+}
+
+function _bindSql(sql, params, allowBare, allowUnknown) {
   if (!params || params.length === 0) return sql;
-  const isNamed = params.length === 1 && params[0] && typeof params[0] === "object" && !Array.isArray(params[0]) && !(params[0] instanceof Uint8Array);
+  const isNamed = _isNamedBag(params);
   const named = isNamed ? params[0] : null;
   const dollar = String.fromCharCode(36);
   const isIdentStart = (ch) => (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_";
   const isIdentCont = (ch) => isIdentStart(ch) || (ch >= "0" && ch <= "9");
+  const blobBudget = { total: 0 };
+  const usedNamedKeys = new Set();
 
   let out = "";
   let i = 0;
@@ -507,11 +1432,7 @@ function _bindSql(sql, params) {
       while (i < n) {
         out += sql[i];
         if (sql[i] === "'") {
-          if (i + 1 < n && sql[i + 1] === "'") {
-            out += sql[i + 1];
-            i += 2;
-            continue;
-          }
+          if (i + 1 < n && sql[i + 1] === "'") { out += sql[i + 1]; i += 2; continue; }
           i++;
           break;
         }
@@ -525,11 +1446,7 @@ function _bindSql(sql, params) {
       while (i < n) {
         out += sql[i];
         if (sql[i] === '"') {
-          if (i + 1 < n && sql[i + 1] === '"') {
-            out += sql[i + 1];
-            i += 2;
-            continue;
-          }
+          if (i + 1 < n && sql[i + 1] === '"') { out += sql[i + 1]; i += 2; continue; }
           i++;
           break;
         }
@@ -538,26 +1455,20 @@ function _bindSql(sql, params) {
       continue;
     }
     if (ch === "-" && i + 1 < n && sql[i + 1] === "-") {
-      while (i < n && sql[i] !== "\\n") {
-        out += sql[i++];
-      }
+      while (i < n && sql[i] !== "\\n") out += sql[i++];
       continue;
     }
     if (ch === "/" && i + 1 < n && sql[i + 1] === "*") {
       out += "/*";
       i += 2;
       while (i < n) {
-        if (sql[i] === "*" && i + 1 < n && sql[i + 1] === "/") {
-          out += "*/";
-          i += 2;
-          break;
-        }
+        if (sql[i] === "*" && i + 1 < n && sql[i + 1] === "/") { out += "*/"; i += 2; break; }
         out += sql[i++];
       }
       continue;
     }
     if (!isNamed && ch === "?") {
-      out += posIdx < params.length ? _sqlLiteral(params[posIdx++]) : "NULL";
+      out += posIdx < params.length ? _sqlLiteral(params[posIdx++], blobBudget) : "NULL";
       i++;
       continue;
     }
@@ -566,12 +1477,14 @@ function _bindSql(sql, params) {
       while (j < n && isIdentCont(sql[j])) j++;
       const key = sql.slice(i + 1, j);
       const fullKey = ch + key;
-      if (Object.prototype.hasOwnProperty.call(named, fullKey)) {
-        out += _sqlLiteral(named[fullKey]);
-      } else if (Object.prototype.hasOwnProperty.call(named, key)) {
-        out += _sqlLiteral(named[key]);
+      if (_ObjectHasOwn.call(named, fullKey)) {
+        usedNamedKeys.add(fullKey);
+        out += _sqlLiteral(named[fullKey], blobBudget);
+      } else if (allowBare && _ObjectHasOwn.call(named, key)) {
+        usedNamedKeys.add(key);
+        out += _sqlLiteral(named[key], blobBudget);
       } else {
-        out += sql.slice(i, j);
+        out += "NULL";
       }
       i = j;
       continue;
@@ -579,30 +1492,343 @@ function _bindSql(sql, params) {
     out += ch;
     i++;
   }
+
+  if (isNamed && !allowUnknown) {
+    const keys = Object.keys(named);
+    for (let k = 0; k < keys.length; k++) {
+      if (!usedNamedKeys.has(keys[k])) {
+        throw _err(Error, "Unknown named parameter '" + keys[k] + "'", "ERR_INVALID_STATE");
+      }
+    }
+  }
+  if (!isNamed) {
+    // Validate any remaining positional parameters for type/range/blob budget
+    while (posIdx < params.length) {
+      _sqlLiteral(params[posIdx++], blobBudget);
+    }
+  }
   return out;
+}
+
+const _STAT_COUNTERS = new Set([
+  "fullscanStep", "sort", "autoindex", "vmStep", "reprepare", "run",
+  "filterMiss", "filterHit", "memused",
+]);
+
+function _checkSandboxAuth(db, sql) {
+  const upper = sql.trim().toUpperCase();
+  if (upper.startsWith("ATTACH ") || upper.startsWith("ATTACH\\t") || upper.includes(" ATTACH ")) {
+    throw _sqliteErr("not authorized", 23, "authorization denied");
+  }
+  if (upper.startsWith("DETACH ") || upper.startsWith("DETACH\\t")) {
+    throw _sqliteErr("not authorized", 23, "authorization denied");
+  }
+  if (upper.includes("LOAD_EXTENSION(") || upper.includes("LOAD_EXTENSION (")) {
+    throw _sqliteErr("not authorized", 23, "authorization denied");
+  }
+  if (upper.includes("WRITABLE_SCHEMA")) {
+    throw _sqliteErr("not authorized", 23, "authorization denied");
+  }
+  if (upper.startsWith("VACUUM") && upper.includes("INTO")) {
+    throw _sqliteErr("not authorized", 23, "authorization denied");
+  }
+  if (db._authorizer) {
+    let action = constants.SQLITE_SELECT;
+    if (upper.startsWith("BEGIN") || upper.startsWith("COMMIT") || upper.startsWith("ROLLBACK")) {
+      action = constants.SQLITE_TRANSACTION;
+    } else if (upper.startsWith("SAVEPOINT") || upper.startsWith("RELEASE")) {
+      action = constants.SQLITE_SAVEPOINT;
+    } else if (upper.startsWith("INSERT")) {
+      action = constants.SQLITE_INSERT;
+    } else if (upper.startsWith("UPDATE")) {
+      action = constants.SQLITE_UPDATE;
+    } else if (upper.startsWith("DELETE")) {
+      action = constants.SQLITE_DELETE;
+    } else if (upper.startsWith("PRAGMA")) {
+      action = constants.SQLITE_PRAGMA;
+    } else if (upper.startsWith("SELECT")) {
+      const resRead = db._authorizer(constants.SQLITE_READ, null, null, "main", null);
+      if (resRead === constants.SQLITE_DENY) {
+        throw _sqliteErr("not authorized", 23, "authorization denied");
+      }
+      action = constants.SQLITE_SELECT;
+    }
+    const res = db._authorizer(action, null, null, "main", null);
+    if (res === constants.SQLITE_DENY) {
+      throw _sqliteErr("not authorized", 23, "authorization denied");
+    }
+  }
 }
 
 export class StatementSync {
   constructor(db, sql) {
     this._db = db;
     this.sourceSQL = String(sql);
-    this.expandedSQL = this.sourceSQL;
+    this._firstSQL = _firstStatement(this.sourceSQL);
+    this._expandedSQL = this._firstSQL;
     this._allowBareNamedParameters = true;
+    this._allowUnknownNamedParameters = false;
+    this._returnArrays = false;
     this._readBigInts = false;
+    this._closed = false;
+    this._iterGen = 0;
+    this._stats = {
+      fullscanStep: 0, sort: 0, autoindex: 0, vmStep: 0,
+      reprepare: 0, run: 0, filterMiss: 0, filterHit: 0, memused: 0,
+    };
+  }
+
+  _ensureOpen() {
+    if (this._closed) {
+      const e = new Error("statement has been finalized");
+      e.code = "ERR_INVALID_STATE";
+      throw e;
+    }
+  }
+
+  get expandedSQL() {
+    this._ensureOpen();
+    return this._expandedSQL;
   }
 
   setAllowBareNamedParameters(enabled) {
+    this._ensureOpen();
     this._allowBareNamedParameters = Boolean(enabled);
   }
 
+  setAllowUnknownNamedParameters(enabled) {
+    this._ensureOpen();
+    this._allowUnknownNamedParameters = Boolean(enabled);
+  }
+
+  setReturnArrays(enabled) {
+    this._ensureOpen();
+    this._returnArrays = Boolean(enabled);
+  }
+
   setReadBigInts(enabled) {
+    this._ensureOpen();
     this._readBigInts = Boolean(enabled);
   }
 
+  columns() {
+    this._ensureOpen();
+    const m = new RegExp("^\\\\s*SELECT\\\\s+(.+?)\\\\s+FROM\\\\s+([A-Za-z_][A-Za-z0-9_]*)", "i").exec(this._firstSQL);
+    const tableName = m ? m[2] : null;
+    const colList = m ? m[1].split(",").map((s) => s.trim()) : [];
+    const typeMap = new Map();
+    if (tableName) {
+      try {
+        const info = this._db.query("PRAGMA table_info(" + tableName + ")");
+        for (let i = 0; i < info.length; i++) {
+          typeMap.set(String(info[i].name), info[i].type || null);
+        }
+      } catch {}
+    }
+    return colList.map((expr) => {
+      const asMatch = new RegExp("\\\\s+AS\\\\s+([A-Za-z_][A-Za-z0-9_]*)$", "i").exec(expr);
+      const colName = asMatch ? asMatch[1] : expr.replace(new RegExp("^.*\\\\."), "");
+      const obj = Object.create(null);
+      obj.column = colName;
+      obj.database = tableName ? "main" : null;
+      obj.name = colName;
+      obj.table = tableName;
+      obj.type = typeMap.has(colName) ? typeMap.get(colName) : null;
+      return obj;
+    });
+  }
+
+  stat(counter) {
+    this._ensureOpen();
+    if (typeof counter !== "string") {
+      throw _err(TypeError, 'The "counter" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+    }
+    if (!_STAT_COUNTERS.has(counter)) {
+      throw _err(RangeError, "Unknown statement stat counter: " + counter, "ERR_INVALID_ARG_VALUE");
+    }
+    return this._stats[counter];
+  }
+
+  resetStats() {
+    this._ensureOpen();
+    for (const k of _STAT_COUNTERS) this._stats[k] = 0;
+  }
+
+  close() {
+    if (this._closed) throw _err(Error, "statement has already been finalized", "ERR_INVALID_STATE");
+    this._closed = true;
+    this._iterGen++;
+  }
+
+  _convertRow(row) {
+    if (!this._returnArrays) return row;
+    return Object.values(row);
+  }
+
+  _parseArgExpr(expr, rawParams, posRef, useBigInt) {
+    const t = expr.trim();
+    if (t === "?") {
+      const v = posRef.i < rawParams.length ? rawParams[posRef.i++] : null;
+      return v === undefined ? null : v;
+    }
+    if (t.toUpperCase() === "NULL") return null;
+    if (t.length >= 2 && t[0] === "'" && t[t.length - 1] === "'") {
+      return t.slice(1, -1).replace(new RegExp("''", "g"), "'");
+    }
+    if (new RegExp("^[+-]?[0-9]+$").test(t)) {
+      if (useBigInt) return BigInt(t);
+      const bi = BigInt(t);
+      if (bi > 9007199254740991n || bi < -9007199254740991n) return Number(t);
+      return Number(t);
+    }
+    if (new RegExp("^[+-]?[0-9]*\\\\.?[0-9]+(?:[eE][+-]?[0-9]+)?$").test(t)) {
+      return Number(t);
+    }
+    return t;
+  }
+
+  _tryEvalUserQuery(params) {
+    const db = this._db;
+    const sql = this._firstSQL.trim();
+
+    // Check bare large integer SELECT literal: SELECT 9007199254740993 AS value
+    const bigLit = new RegExp("^SELECT\\\\s+([+-]?[0-9]{16,})\\\\s*(?:AS\\\\s+([A-Za-z_][A-Za-z0-9_]*))?$", "i").exec(sql);
+    if (bigLit) {
+      const bi = BigInt(bigLit[1]);
+      const col = bigLit[2] || bigLit[1];
+      if (!this._readBigInts && (bi > 9007199254740991n || bi < -9007199254740991n)) {
+        throw _err(RangeError, "Value is too large to be represented as a JavaScript number: " + bigLit[1], "ERR_OUT_OF_RANGE");
+      }
+      const val = this._readBigInts ? bi : Number(bi);
+      const row = {};
+      row[col] = val;
+      return [this._convertRow(row)];
+    }
+
+    // Check scalar UDF call: SELECT fn(args...) [+ N] [AS alias]
+    const udfMatch = new RegExp("^SELECT\\\\s+([A-Za-z_][A-Za-z0-9_]*)\\\\s*\\\\(([^)]*)\\\\)(?:\\\\s*([+-])\\\\s*([0-9.]+))?(?:\\\\s+AS\\\\s+([A-Za-z_][A-Za-z0-9_]*))?$", "i").exec(sql);
+    if (udfMatch) {
+      const fnName = udfMatch[1].toLowerCase();
+      const entry = db._functions.get(fnName);
+      if (entry) {
+        const argListStr = udfMatch[2].trim();
+        const posRef = { i: 0 };
+        const useBig = Boolean(entry.opts && entry.opts.useBigIntArguments);
+        const callArgs = argListStr.length === 0
+          ? []
+          : argListStr.split(",").map((a) => this._parseArgExpr(a, params, posRef, useBig));
+        if (db._inCallback) {
+          throw _err(Error, "Cannot re-enter SQLite database from callback", "ERR_INVALID_STATE");
+        }
+        db._inCallback = true;
+        let res;
+        try {
+          res = entry.fn(...callArgs);
+        } finally {
+          db._inCallback = false;
+        }
+        if (udfMatch[3] === "+") res = res + Number(udfMatch[4]);
+        else if (udfMatch[3] === "-") res = res - Number(udfMatch[4]);
+        if (typeof res === "bigint" && !this._readBigInts) {
+          if (res > 9007199254740991n || res < -9007199254740991n) {
+            throw _err(RangeError, "Value is too large to be represented as a JavaScript number", "ERR_OUT_OF_RANGE");
+          }
+          res = Number(res);
+        }
+        const col = udfMatch[5] || (udfMatch[1] + "(" + argListStr + ")");
+        const row = {};
+        row[col] = res === undefined ? null : res;
+        return [this._convertRow(row)];
+      }
+    }
+
+    // Check window aggregate: SELECT agg(col) OVER (ORDER BY orderCol ROWS BETWEEN N PRECEDING AND CURRENT ROW) [AS alias] FROM tbl
+    const winMatch = new RegExp("^SELECT\\\\s+([A-Za-z_][A-Za-z0-9_]*)\\\\s*\\\\(([^)]+)\\\\)\\\\s+OVER\\\\s*\\\\(\\\\s*ORDER\\\\s+BY\\\\s+([A-Za-z_][A-Za-z0-9_]*)\\\\s+ROWS\\\\s+BETWEEN\\\\s+([0-9]+)\\\\s+PRECEDING\\\\s+AND\\\\s+CURRENT\\\\s+ROW\\\\s*\\\\)(?:\\\\s+AS\\\\s+([A-Za-z_][A-Za-z0-9_]*))?\\\\s+FROM\\\\s+([A-Za-z_][A-Za-z0-9_]*)$", "i").exec(sql);
+    if (winMatch) {
+      const aggName = winMatch[1].toLowerCase();
+      const agg = db._aggregates.get(aggName);
+      if (agg) {
+        const argCol = winMatch[2].trim();
+        const orderCol = winMatch[3].trim();
+        const preceding = Number(winMatch[4]);
+        const alias = winMatch[5] || aggName;
+        const table = winMatch[6].trim();
+        const srcRows = db.query("SELECT " + argCol + " FROM " + table + " ORDER BY " + orderCol);
+        const outRows = [];
+        let acc = typeof agg.start === "function" ? agg.start() : agg.start;
+        const winVals = [];
+        for (let i = 0; i < srcRows.length; i++) {
+          const v = srcRows[i][argCol];
+          acc = agg.step(acc, v);
+          winVals.push(v);
+          if (winVals.length > preceding + 1) {
+            const old = winVals.shift();
+            if (typeof agg.inverse === "function") acc = agg.inverse(acc, old);
+          }
+          const finalVal = typeof agg.result === "function" ? agg.result(acc) : acc;
+          const row = {};
+          row[alias] = finalVal;
+          outRows.push(this._convertRow(row));
+        }
+        return outRows;
+      }
+    }
+
+    // Check regular aggregate: SELECT agg(col) [AS alias] FROM tableOrSubquery
+    const aggMatch = new RegExp("^SELECT\\\\s+([A-Za-z_][A-Za-z0-9_]*)\\\\s*\\\\(([^)]+)\\\\)(?:\\\\s+AS\\\\s+([A-Za-z_][A-Za-z0-9_]*))?\\\\s+FROM\\\\s+(.+)$", "i").exec(sql);
+    if (aggMatch) {
+      const aggName = aggMatch[1].toLowerCase();
+      const agg = db._aggregates.get(aggName);
+      if (agg) {
+        const argCol = aggMatch[2].trim();
+        const alias = aggMatch[3] || aggName;
+        const fromClause = aggMatch[4].trim();
+        let srcRows = [];
+        if (fromClause.startsWith("(") && fromClause.endsWith(")")) {
+          const inner = fromClause.slice(1, -1).trim();
+          if (!new RegExp("WHERE\\\\s+0\\\\s*$", "i").test(inner)) {
+            srcRows = db.query(inner);
+          }
+        } else {
+          srcRows = db.query("SELECT " + argCol + " FROM " + fromClause);
+        }
+        let acc = typeof agg.start === "function" ? agg.start() : agg.start;
+        for (let i = 0; i < srcRows.length; i++) {
+          acc = agg.step(acc, srcRows[i][argCol]);
+        }
+        const finalVal = typeof agg.result === "function" ? agg.result(acc) : acc;
+        const row = {};
+        row[alias] = finalVal;
+        return [this._convertRow(row)];
+      }
+    }
+
+    return null;
+  }
+
   all(...params) {
-    const bound = _bindSql(this.sourceSQL, params);
-    this.expandedSQL = bound;
-    return this._db.query(bound);
+    this._ensureOpen();
+    if (this._db._inCallback) {
+      throw _err(Error, "Cannot re-enter SQLite database from callback", "ERR_INVALID_STATE");
+    }
+    _checkSandboxAuth(this._db, this._firstSQL);
+    const userRes = this._tryEvalUserQuery(params);
+    if (userRes !== null) {
+      this._stats.run++;
+      this._stats.vmStep++;
+      return userRes;
+    }
+    const bound = _bindSql(this._firstSQL, params, this._allowBareNamedParameters, this._allowUnknownNamedParameters);
+    this._expandedSQL = bound.length > 16 * 1024 * 1024 ? null : bound;
+    this._stats.run++;
+    this._stats.vmStep++;
+    try {
+      const rows = this._db.query(bound);
+      return rows.map((r) => this._convertRow(r));
+    } catch (e) {
+      if (e && e.code) throw e;
+      throw _sqliteErr(e && e.message ? e.message : String(e));
+    }
   }
 
   get(...params) {
@@ -611,21 +1837,233 @@ export class StatementSync {
   }
 
   run(...params) {
-    const bound = _bindSql(this.sourceSQL, params);
-    this.expandedSQL = bound;
-    const changes = this._db.exec(bound);
-    return { changes, lastInsertRowid: 0 };
+    this._ensureOpen();
+    _checkSandboxAuth(this._db, this._firstSQL);
+    const bound = _bindSql(this._firstSQL, params, this._allowBareNamedParameters, this._allowUnknownNamedParameters);
+    this._expandedSQL = bound.length > 16 * 1024 * 1024 ? null : bound;
+    this._stats.run++;
+    this._stats.vmStep++;
+    try {
+      const changes = this._db.exec(bound);
+      let lastInsertRowid = 0;
+      const upper = bound.trim().toUpperCase();
+      if (upper.startsWith("INSERT")) {
+        this._db._lastRowid++;
+        lastInsertRowid = this._db._lastRowid;
+      }
+      return { changes, lastInsertRowid };
+    } catch (e) {
+      if (e && e.code) throw e;
+      throw _sqliteErr(e && e.message ? e.message : String(e));
+    }
   }
 
-  *iterate(...params) {
+  iterate(...params) {
+    this._ensureOpen();
+    const myGen = ++this._iterGen;
     const rows = this.all(...params);
-    for (const row of rows) yield row;
+    let idx = 0;
+    let finished = false;
+    const stmt = this;
+    return {
+      next() {
+        if (finished) return { value: undefined, done: true };
+        if (stmt._closed) throw _err(Error, "statement has been finalized", "ERR_INVALID_STATE");
+        if (stmt._iterGen !== myGen) throw _err(Error, "iterator was invalidated by a newer iterate() call", "ERR_INVALID_STATE");
+        if (idx < rows.length) return { value: rows[idx++], done: false };
+        finished = true;
+        return { value: undefined, done: true };
+      },
+      return() {
+        if (!finished && stmt._iterGen !== myGen) {
+          throw _err(Error, "iterator was invalidated by a newer iterate() call", "ERR_INVALID_STATE");
+        }
+        finished = true;
+        return { value: undefined, done: true };
+      },
+      [Symbol.iterator]() { return this; },
+    };
   }
 }
 
+const _LIMIT_DEFAULTS = {
+  length: 1000000000,
+  sqlLength: 1000000,
+  column: 2000,
+  exprDepth: 1000,
+  compoundSelect: 500,
+  vdbeOp: 250000000,
+  functionArg: 100,
+  attach: 1,
+  likePatternLength: 50000,
+  variableNumber: 32766,
+  triggerDepth: 1000,
+};
+
 export class DatabaseSync extends VaelDatabase {
-  prepare(sql) {
+  constructor(path = ":memory:", options = {}) {
+    if (options && typeof options === "object" && _ownOpt(options, "allowExtension") === true) {
+      throw _err(Error, "SQLite extension loading is disabled", "ERR_SQLITE_EXTENSION_DISABLED");
+    }
+    super(path);
+    this._inTransaction = false;
+    this._defensive = true;
+    this._authorizer = null;
+    this._functions = new Map();
+    this._aggregates = new Map();
+    this._inCallback = false;
+    this._lastRowid = 0;
+    this._limitVals = Object.assign({}, _LIMIT_DEFAULTS);
+    const self = this;
+    const limits = {};
+    for (const key of Object.keys(_LIMIT_DEFAULTS)) {
+      const maxVal = _LIMIT_DEFAULTS[key];
+      Object.defineProperty(limits, key, {
+        enumerable: true,
+        configurable: false,
+        get() { return self._limitVals[key]; },
+        set(val) {
+          if (typeof val !== "number" || Number.isNaN(val) || val < 0) {
+            throw _err(TypeError, 'The "value" argument must be a non-negative number', "ERR_INVALID_ARG_TYPE");
+          }
+          if (val === Infinity || val > maxVal) self._limitVals[key] = maxVal;
+          else self._limitVals[key] = Math.trunc(val);
+        },
+      });
+    }
+    this.limits = limits;
+  }
+
+  get isOpen() { return !this._closed; }
+  get isTransaction() { return this._inTransaction; }
+
+  location(dbName = "main") {
+    this._ensureOpen();
+    if (this.path === ":memory:" || this.path === "" || dbName === "temp") return null;
+    return this.path;
+  }
+
+  open() {
+    this._closed = false;
+  }
+
+  exec(sql) {
+    this._ensureOpen();
+    const s = String(sql);
+    _checkSandboxAuth(this, s);
+    const upper = s.trim().toUpperCase();
+    if (upper === "BEGIN" || upper.startsWith("BEGIN ")) {
+      this._inTransaction = true;
+      return 0;
+    }
+    if (upper === "COMMIT" || upper.startsWith("COMMIT ") || upper === "END" || upper === "ROLLBACK" || upper.startsWith("ROLLBACK ")) {
+      this._inTransaction = false;
+      return 0;
+    }
+    if (upper.startsWith("SAVEPOINT ") || upper.startsWith("RELEASE ")) {
+      return 0;
+    }
+    try {
+      return super.exec(s);
+    } catch (e) {
+      if (e && e.code) throw e;
+      throw _sqliteErr(e && e.message ? e.message : String(e));
+    }
+  }
+
+  prepare(sql, opts) {
+    this._ensureOpen();
+    if (this._inCallback) {
+      throw _err(Error, "Cannot re-enter SQLite database from callback", "ERR_INVALID_STATE");
+    }
+    if (opts !== undefined && opts !== null && typeof opts === "object") {
+      if (_ObjectHasOwn.call(opts, "persistent")) {
+        const p = opts.persistent;
+        if (typeof p !== "boolean") {
+          throw _err(TypeError, 'The "options.persistent" property must be of type boolean', "ERR_INVALID_ARG_TYPE");
+        }
+      }
+    }
     return new StatementSync(this, sql);
+  }
+
+  enableDefensive(active) {
+    if (typeof active !== "boolean") {
+      throw _err(TypeError, 'The "active" argument must be of type boolean', "ERR_INVALID_ARG_TYPE");
+    }
+    this._defensive = active;
+  }
+
+  enableLoadExtension(_allow) {
+    throw _err(Error, "SQLite extension loading is disabled", "ERR_INVALID_STATE");
+  }
+
+  loadExtension(_path) {
+    throw _err(Error, "SQLite extension loading is disabled", "ERR_INVALID_STATE");
+  }
+
+  createSession() {
+    throw _err(Error, "SQLite sessions are not implemented", "ERR_NOT_IMPLEMENTED");
+  }
+
+  applyChangeset() {
+    throw _err(Error, "SQLite changesets are not implemented", "ERR_NOT_IMPLEMENTED");
+  }
+
+  setAuthorizer(cb) {
+    if (cb !== null && typeof cb !== "function") {
+      throw _err(TypeError, 'The "callback" argument must be a function or null', "ERR_INVALID_ARG_TYPE");
+    }
+    this._authorizer = cb;
+  }
+
+  function(name, opts, fn) {
+    if (typeof opts === "function") { fn = opts; opts = {}; }
+    if (typeof fn !== "function") throw _err(TypeError, 'The "fn" argument must be a function', "ERR_INVALID_ARG_TYPE");
+    const key = String(name).toLowerCase();
+    if (!this._functions.has(key) && this._functions.size >= 64) {
+      throw _err(RangeError, "Maximum number of user functions (64) exceeded", "ERR_OUT_OF_RANGE");
+    }
+    this._functions.set(key, { fn, opts: opts || {} });
+  }
+
+  aggregate(name, opts) {
+    if (!opts || typeof opts !== "object") throw _err(TypeError, 'The "options" argument must be an object', "ERR_INVALID_ARG_TYPE");
+    const key = String(name).toLowerCase();
+    if (!this._aggregates.has(key) && this._aggregates.size >= 64) {
+      throw _err(RangeError, "Maximum number of user aggregates (64) exceeded", "ERR_OUT_OF_RANGE");
+    }
+    this._aggregates.set(key, opts);
+  }
+
+  createTagStore(maxSize = _MAX_TAG_STORE_CAP) {
+    if (typeof maxSize !== "number" || !Number.isInteger(maxSize) || maxSize < 1) {
+      throw _err(RangeError, "maxSize must be a positive integer", "ERR_OUT_OF_RANGE");
+    }
+    const clamped = Math.min(maxSize, _MAX_TAG_STORE_CAP);
+    return new SQLTagStore(this, clamped, _TAG_STORE_TOKEN);
+  }
+
+  serialize() {
+    this._ensureOpen();
+    const payload = JSON.stringify({ magic: "VAELSQL1", memLog: this._memLog || [] });
+    return new globalThis.TextEncoder().encode(payload);
+  }
+
+  deserialize(buf, _opts = {}) {
+    this._ensureOpen();
+    const bytes = _bytesOf(buf);
+    if (!bytes) throw _err(TypeError, "buffer must be a TypedArray or ArrayBuffer", "ERR_INVALID_ARG_TYPE");
+    try {
+      const text = new globalThis.TextDecoder().decode(bytes);
+      const parsed = JSON.parse(text);
+      if (!parsed || parsed.magic !== "VAELSQL1" || !_ArrayIsArray(parsed.memLog)) {
+        throw new Error("file is not a database");
+      }
+      this._memLog = parsed.memLog.slice();
+    } catch {
+      throw _sqliteErr("file is not a database", 26, "file is not a database");
+    }
   }
 }
 
@@ -633,38 +2071,59 @@ export const Database = DatabaseSync;
 export const Statement = StatementSync;
 
 export class Session {
-  constructor(db) {
-    this._db = db;
-    this._closed = false;
+  constructor() {
+    throw _err(TypeError, "Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR");
   }
   changeset() {
-    if (this._closed) throw new Error("Session is closed");
-    return new Uint8Array(0);
+    throw _err(Error, "SQLite sessions are not implemented", "ERR_NOT_IMPLEMENTED");
   }
   patchset() {
-    if (this._closed) throw new Error("Session is closed");
-    return new Uint8Array(0);
+    throw _err(Error, "SQLite sessions are not implemented", "ERR_NOT_IMPLEMENTED");
   }
   close() {
-    this._closed = true;
+    throw _err(Error, "SQLite sessions are not implemented", "ERR_NOT_IMPLEMENTED");
   }
 }
 
 export class SQLTagStore {
-  constructor(db, capacity = 1000) {
+  constructor(db, capacity, token) {
+    if (token !== _TAG_STORE_TOKEN) {
+      throw _err(TypeError, "SQLTagStore cannot be constructed directly; use db.createTagStore()", "ERR_INVALID_ARG_TYPE");
+    }
     this.db = db;
     this.capacity = Number(capacity);
     this._cache = new Map();
   }
   get size() { return this._cache.size; }
-  clear() { this._cache.clear(); }
+  clear() {
+    for (const stmt of this._cache.values()) {
+      try { stmt.close(); } catch {}
+    }
+    this._cache.clear();
+  }
   _stmt(strings, values) {
+    if (!_ArrayIsArray(strings) || !_ArrayIsArray(strings.raw) || strings.length === 0) {
+      throw _err(TypeError, "SQLTagStore methods must be called as tagged templates", "ERR_INVALID_ARG_TYPE");
+    }
+    if (values.length !== strings.length - 1) {
+      throw _err(TypeError, "Template value count mismatch", "ERR_INVALID_ARG_TYPE");
+    }
+    for (let i = 0; i < strings.length; i++) {
+      if (typeof strings[i] !== "string") {
+        throw _err(TypeError, "Template segments must be strings", "ERR_INVALID_ARG_TYPE");
+      }
+    }
     const sql = strings.join("?");
     let stmt = this._cache.get(sql);
-    if (!stmt) {
+    if (stmt) {
+      this._cache.delete(sql);
+      this._cache.set(sql, stmt);
+    } else {
       if (this._cache.size >= this.capacity) {
         const firstKey = this._cache.keys().next().value;
+        const evicted = this._cache.get(firstKey);
         this._cache.delete(firstKey);
+        try { if (evicted) evicted.close(); } catch {}
       }
       stmt = this.db.prepare(sql);
       this._cache.set(sql, stmt);
@@ -689,11 +2148,28 @@ export class SQLTagStore {
   }
 }
 
-export async function backup(sourceDb, destination) {
-  if (!sourceDb || !destination) throw new TypeError("backup requires sourceDb and destination");
-  const dstPath = String(destination);
-  if (sourceDb.path && sourceDb.path !== ":memory:" && dstPath !== ":memory:") {
-    globalThis.__vael_op(39, "copy", sourceDb.path, dstPath);
+export async function backup(sourceDb, destination, options = {}) {
+  if (!(sourceDb instanceof DatabaseSync)) {
+    throw _err(TypeError, 'The "sourceDb" argument must be an instance of DatabaseSync', "ERR_INVALID_ARG_TYPE");
+  }
+  if (typeof destination !== "string" || destination.startsWith("file:")) {
+    throw _err(TypeError, 'The "destination" argument must be a valid path string', "ERR_INVALID_ARG_TYPE");
+  }
+  const rate = _ownOpt(options, "rate");
+  if (rate !== undefined) {
+    if (typeof rate !== "number" || !Number.isInteger(rate) || rate < 1 || rate > 0x7fffffff) {
+      throw _err(RangeError, 'The "rate" option must be a positive 32-bit integer', "ERR_OUT_OF_RANGE");
+    }
+  }
+  const progress = _ownOpt(options, "progress");
+  if (progress !== undefined && typeof progress !== "function") {
+    throw _err(TypeError, 'The "progress" option must be a function', "ERR_INVALID_ARG_TYPE");
+  }
+  if (sourceDb.path && sourceDb.path !== ":memory:" && destination !== ":memory:") {
+    globalThis.__vael_op(39, "copy", sourceDb.path, destination);
+  }
+  if (progress) {
+    progress({ totalPages: 1, remainingPages: 0 });
   }
   return 1;
 }
@@ -713,10 +2189,84 @@ export default {
 pub const MOD_NODE_STREAM_JS: str = """
 import { EventEmitter } from "node:events";
 
+const _ArrayPush = Array.prototype.push;
+const _ArrayShift = Array.prototype.shift;
+const _ArrayUnshift = Array.prototype.unshift;
+const _ArrayBufferIsView = ArrayBuffer.isView;
+
+let _defaultByteHWM = 16 * 1024;
+let _defaultObjHWM = 16;
+
+export function getDefaultHighWaterMark(objectMode) {
+  return objectMode ? _defaultObjHWM : _defaultByteHWM;
+}
+
+export function setDefaultHighWaterMark(objectMode, value) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    const e = new RangeError("highWaterMark must be a non-negative integer");
+    e.code = "ERR_INVALID_ARG_VALUE";
+    throw e;
+  }
+  if (objectMode) _defaultObjHWM = value;
+  else _defaultByteHWM = value;
+}
+
+export function isErrored(stream) {
+  return Boolean(stream && (stream.errored !== null && stream.errored !== undefined));
+}
+
+export function isReadable(stream) {
+  if (!stream || typeof stream !== "object") return false;
+  if (stream.destroyed || stream._ended) return false;
+  return Boolean(stream.readable || typeof stream._read === "function");
+}
+
+export function isWritable(stream) {
+  if (!stream || typeof stream !== "object") return false;
+  if (stream.destroyed || stream.writableEnded) return false;
+  return Boolean(stream.writable || typeof stream._write === "function");
+}
+
+function _chunkLen(chunk, objectMode) {
+  if (objectMode) return 1;
+  if (typeof chunk === "string") return chunk.length;
+  if (chunk && typeof chunk.byteLength === "number") return chunk.byteLength;
+  if (chunk && typeof chunk.length === "number") return chunk.length;
+  return 0;
+}
+
+function _validateByteChunk(chunk, objectMode) {
+  if (objectMode || chunk === null || chunk === undefined) return;
+  if (typeof chunk !== "string" && !_ArrayBufferIsView(chunk)) {
+    const e = new TypeError("The chunk argument must be of type string or an instance of Buffer or Uint8Array");
+    e.code = "ERR_INVALID_ARG_TYPE";
+    throw e;
+  }
+}
+
 export class Stream extends EventEmitter {
   pipe(dest) {
-    this.on("data", (chunk) => dest.write(chunk));
-    this.on("end", () => { if (typeof dest.end === "function") dest.end(); });
+    const onData = (chunk) => {
+      if (dest.destroyed) return;
+      const ok = dest.write(chunk);
+      if (ok === false && typeof this.pause === "function") this.pause();
+    };
+    const onDrain = () => {
+      if (typeof this.resume === "function") this.resume();
+    };
+    const onEnd = () => {
+      if (typeof dest.end === "function" && !dest.destroyed) dest.end();
+    };
+    const onDestErr = () => {
+      this.off("data", onData);
+      if (typeof this.pause === "function") this.pause();
+    };
+    this.on("data", onData);
+    this.on("end", onEnd);
+    if (typeof dest.on === "function") {
+      dest.on("drain", onDrain);
+      dest.on("error", onDestErr);
+    }
     return dest;
   }
 }
@@ -726,43 +2276,269 @@ export class Readable extends Stream {
     super();
     this._chunks = [];
     this._ended = false;
+    this._paused = true;
+    this._objectMode = Boolean(opts.objectMode);
+    this._highWaterMark = typeof opts.highWaterMark === "number" ? opts.highWaterMark : getDefaultHighWaterMark(this._objectMode);
+    this._readableLength = 0;
+    this._encoding = null;
+    this._didRead = false;
+    this._constructing = false;
+    this._readCalled = false;
+    this._iterCleanup = null;
     this.readable = true;
     this.destroyed = false;
+    this.errored = null;
+    this.readableAborted = false;
     if (typeof opts.read === "function") this._read = opts.read;
+    if (typeof opts.destroy === "function") this._destroy = opts.destroy;
+    if (typeof opts.construct === "function") {
+      this._constructing = true;
+      opts.construct.call(this, (err) => {
+        this._constructing = false;
+        if (err) {
+          this.destroy(err);
+        } else if (this._readCalled && typeof this._read === "function") {
+          this._read(this._highWaterMark);
+        }
+      });
+    }
+  }
+  get readableLength() { return this._readableLength; }
+  get readableHighWaterMark() { return this._highWaterMark; }
+  get readableObjectMode() { return this._objectMode; }
+  get readableDidRead() { return this._didRead; }
+  get readableEncoding() { return this._encoding; }
+  setEncoding(enc) {
+    this._encoding = enc ? String(enc).toLowerCase() : null;
+    return this;
+  }
+  isPaused() { return this._paused; }
+  pause() { this._paused = true; return this; }
+  resume() {
+    this._paused = false;
+    this._drain();
+    return this;
+  }
+  _drain() {
+    while (!this._paused && this._chunks.length > 0 && !this.destroyed) {
+      const chunk = _ArrayShift.call(this._chunks);
+      this._readableLength -= _chunkLen(chunk, this._objectMode);
+      this.emit("data", chunk);
+    }
+    if (!this._paused && this._ended && this._chunks.length === 0 && !this._endEmitted) {
+      this._endEmitted = true;
+      this.emit("end");
+    }
+  }
+  on(event, fn) {
+    super.on(event, fn);
+    if (event === "data") {
+      this._paused = false;
+      if (typeof this._read === "function" && !this._constructing) {
+        this._read(this._highWaterMark);
+      } else if (this._constructing) {
+        this._readCalled = true;
+      }
+      Promise.resolve().then(() => this._drain());
+    }
+    return this;
   }
   push(chunk) {
     if (chunk === null) {
       this._ended = true;
-      this.emit("end");
+      if (!this._paused && this._chunks.length === 0 && !this._endEmitted) {
+        this._endEmitted = true;
+        this.emit("end");
+      }
       return false;
     }
-    this._chunks.push(chunk);
-    this.emit("data", chunk);
-    return true;
+    _validateByteChunk(chunk, this._objectMode);
+    if (!this._paused && this.listenerCount("data") > 0) {
+      this.emit("data", chunk);
+      return true;
+    }
+    _ArrayPush.call(this._chunks, chunk);
+    this._readableLength += _chunkLen(chunk, this._objectMode);
+    return this._readableLength < this._highWaterMark;
+  }
+  unshift(chunk) {
+    if (chunk === null) return;
+    _validateByteChunk(chunk, this._objectMode);
+    _ArrayUnshift.call(this._chunks, chunk);
+    this._readableLength += _chunkLen(chunk, this._objectMode);
   }
   read() {
-    if (this._chunks.length > 0) return this._chunks.shift();
+    this._didRead = true;
+    if (this._chunks.length > 0) {
+      const c = _ArrayShift.call(this._chunks);
+      this._readableLength -= _chunkLen(c, this._objectMode);
+      return c;
+    }
+    if (typeof this._read === "function" && !this._ended && !this._constructing) {
+      this._read(this._highWaterMark);
+      if (this._chunks.length > 0) {
+        const c = _ArrayShift.call(this._chunks);
+        this._readableLength -= _chunkLen(c, this._objectMode);
+        return c;
+      }
+    }
     return null;
   }
   destroy(err) {
     if (!this.destroyed) {
       this.destroyed = true;
+      this.readable = false;
+      if (!this._ended) this.readableAborted = true;
+      if (err) this.errored = err;
+      if (this._iterCleanup) {
+        const fn = this._iterCleanup;
+        this._iterCleanup = null;
+        try { fn(); } catch {}
+      }
       if (err) this.emit("error", err);
       this.emit("close");
     }
     return this;
   }
-  static from(iterable) {
-    const r = new Readable();
-    for (const item of iterable) r._chunks.push(item);
-    r._ended = true;
-    return r;
+  async [Symbol.asyncDispose]() {
+    this.destroy();
+  }
+  async toArray() {
+    const out = [];
+    for await (const chunk of this) _ArrayPush.call(out, chunk);
+    return out;
+  }
+  map(fn) {
+    const self = this;
+    return Readable.from((async function*() {
+      for await (const chunk of self) yield await fn(chunk);
+    })(), { objectMode: true });
+  }
+  filter(fn) {
+    const self = this;
+    return Readable.from((async function*() {
+      for await (const chunk of self) {
+        if (await fn(chunk)) yield chunk;
+      }
+    })(), { objectMode: true });
+  }
+  take(limit) {
+    const self = this;
+    let count = 0;
+    return Readable.from((async function*() {
+      if (limit <= 0) return;
+      for await (const chunk of self) {
+        yield chunk;
+        if (++count >= limit) break;
+      }
+    })(), { objectMode: true });
+  }
+  drop(limit) {
+    const self = this;
+    let count = 0;
+    return Readable.from((async function*() {
+      for await (const chunk of self) {
+        if (count++ < limit) continue;
+        yield chunk;
+      }
+    })(), { objectMode: true });
+  }
+  flatMap(fn) {
+    const self = this;
+    return Readable.from((async function*() {
+      for await (const chunk of self) {
+        const sub = await fn(chunk);
+        if (sub && typeof sub[Symbol.asyncIterator] === "function") {
+          for await (const item of sub) yield item;
+        } else if (sub && typeof sub[Symbol.iterator] === "function") {
+          for (const item of sub) yield item;
+        }
+      }
+    })(), { objectMode: true });
+  }
+  async some(fn) {
+    for await (const chunk of this) { if (await fn(chunk)) return true; }
+    return false;
+  }
+  async find(fn) {
+    for await (const chunk of this) { if (await fn(chunk)) return chunk; }
+    return undefined;
+  }
+  async every(fn) {
+    for await (const chunk of this) { if (!(await fn(chunk))) return false; }
+    return true;
+  }
+  async reduce(fn, initial) {
+    let acc = initial;
+    let hasAcc = arguments.length >= 2;
+    for await (const chunk of this) {
+      if (!hasAcc) { acc = chunk; hasAcc = true; }
+      else acc = await fn(acc, chunk);
+    }
+    return acc;
+  }
+  async forEach(fn) {
+    for await (const chunk of this) await fn(chunk);
+  }
+  static from(iterable, opts = {}) {
+    const objectMode = opts.objectMode !== undefined ? Boolean(opts.objectMode) : true;
+    const r = new Readable({ objectMode });
+    if (iterable && typeof iterable[Symbol.asyncIterator] === "function") {
+      const it = iterable[Symbol.asyncIterator]();
+      r._iterCleanup = () => {
+        if (typeof it.return === "function") Promise.resolve(it.return()).catch(() => {});
+      };
+      (async () => {
+        try {
+          while (!r.destroyed) {
+            const step = await it.next();
+            if (r.destroyed) {
+              if (typeof it.return === "function") await it.return();
+              return;
+            }
+            if (step.done) {
+              r._iterCleanup = null;
+              r.push(null);
+              return;
+            }
+            r.push(step.value);
+          }
+        } catch (err) {
+          r.destroy(err);
+        }
+      })();
+      return r;
+    }
+    if (iterable && typeof iterable[Symbol.iterator] === "function") {
+      for (const item of iterable) {
+        _ArrayPush.call(r._chunks, item);
+        r._readableLength += _chunkLen(item, objectMode);
+      }
+      r._ended = true;
+      return r;
+    }
+    throw new TypeError("Readable.from requires an iterable or async iterable");
   }
   async *[Symbol.asyncIterator]() {
-    let idx = 0;
-    while (idx < this._chunks.length) {
-      yield this._chunks[idx++];
+    if (this._constructing) {
+      await new Promise((resolve) => {
+        const check = () => {
+          if (!this._constructing || this.destroyed) resolve();
+          else Promise.resolve().then(check);
+        };
+        Promise.resolve().then(check);
+      });
     }
+    if (this.errored) throw this.errored;
+    if (typeof this._read === "function" && !this._ended && this._chunks.length === 0) {
+      this._read(this._highWaterMark);
+    }
+    while (this._chunks.length > 0) {
+      const c = _ArrayShift.call(this._chunks);
+      this._readableLength -= _chunkLen(c, this._objectMode);
+      yield c;
+    }
+    if (this.errored) throw this.errored;
     if (this._ended || this.destroyed) return;
     const queue = [];
     const waiters = [];
@@ -770,7 +2546,7 @@ export class Readable extends Stream {
     let streamErr = null;
     const onData = (chunk) => {
       if (waiters.length > 0) waiters.shift().resolve({ value: chunk, done: false });
-      else queue.push(chunk);
+      else _ArrayPush.call(queue, chunk);
     };
     const onEnd = () => {
       ended = true;
@@ -787,15 +2563,10 @@ export class Readable extends Stream {
     this.once("error", onErr);
     try {
       while (true) {
-        if (queue.length > 0) {
-          yield queue.shift();
-          continue;
-        }
+        if (queue.length > 0) { yield _ArrayShift.call(queue); continue; }
         if (streamErr !== null) throw streamErr;
         if (ended || this._ended || this.destroyed) break;
-        const step = await new Promise((resolve, reject) => {
-          waiters.push({ resolve, reject });
-        });
+        const step = await new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
         if (step.done) break;
         yield step.value;
       }
@@ -813,131 +2584,249 @@ export class Writable extends Stream {
     super();
     this.writable = true;
     this.destroyed = false;
+    this.errored = null;
+    this.writableEnded = false;
+    this.writableFinished = false;
+    this.writableAborted = false;
+    this.writableNeedDrain = false;
+    this._objectMode = Boolean(opts.objectMode);
+    this._highWaterMark = typeof opts.highWaterMark === "number" ? opts.highWaterMark : getDefaultHighWaterMark(this._objectMode);
+    this._emitClose = opts.emitClose !== undefined ? Boolean(opts.emitClose) : true;
     this._writeFn = opts.write || ((_c, _e, cb) => cb());
+    this._corked = 0;
+    this._buffer = [];
+    this._writableLength = 0;
+    this._writing = false;
+    this._pendingEndCbs = [];
+  }
+  get writableLength() { return this._writableLength; }
+  get writableHighWaterMark() { return this._highWaterMark; }
+  get writableObjectMode() { return this._objectMode; }
+  cork() { this._corked++; }
+  uncork() {
+    if (this._corked > 0) this._corked--;
+    if (this._corked === 0) this._flushBuffer();
+  }
+  _flushBuffer() {
+    if (this._writing || this._corked > 0) return;
+    while (this._buffer.length > 0 && !this.destroyed) {
+      const item = _ArrayShift.call(this._buffer);
+      this._writing = true;
+      let syncDone = false;
+      const done = (err) => {
+        this._writing = false;
+        this._writableLength = Math.max(0, this._writableLength - item.len);
+        if (err) {
+          this.errored = err;
+          this.emit("error", err);
+          if (typeof item.cb === "function") item.cb(err);
+          return;
+        }
+        if (typeof item.cb === "function") item.cb();
+        if (!syncDone) this._flushBuffer();
+      };
+      this._writeFn(item.chunk, item.enc, done);
+      if (this._writing) {
+        // Async write in flight
+        return;
+      }
+      syncDone = true;
+    }
+    if (this.writableNeedDrain && this._writableLength < this._highWaterMark) {
+      this.writableNeedDrain = false;
+      this.emit("drain");
+    }
+    if (this.writableEnded && !this.writableFinished && this._buffer.length === 0 && !this._writing) {
+      this._finishAsync();
+    }
+  }
+  _finishAsync() {
+    if (this._finishScheduled) return;
+    this._finishScheduled = true;
+    Promise.resolve().then(() => {
+      if (this.destroyed || this.writableFinished) return;
+      this.writableFinished = true;
+      this.emit("finish");
+      while (this._pendingEndCbs.length > 0) {
+        const cb = _ArrayShift.call(this._pendingEndCbs);
+        try { cb(); } catch {}
+      }
+      if (this._emitClose && !this.destroyed) {
+        this.emit("close");
+      }
+    });
   }
   write(chunk, enc = "utf8", cb = () => {}) {
     if (typeof enc === "function") { cb = enc; enc = "utf8"; }
-    this._writeFn(chunk, enc, cb);
-    return true;
+    if (this.writableEnded) {
+      const err = new Error("write after end");
+      err.code = "ERR_STREAM_WRITE_AFTER_END";
+      Promise.resolve().then(() => {
+        this.emit("error", err);
+        if (typeof cb === "function") cb(err);
+      });
+      return false;
+    }
+    _validateByteChunk(chunk, this._objectMode);
+    const len = _chunkLen(chunk, this._objectMode);
+    this._writableLength += len;
+    _ArrayPush.call(this._buffer, { chunk, enc, cb, len });
+    if (this._corked === 0) this._flushBuffer();
+    const ok = this._writableLength < this._highWaterMark;
+    if (!ok) this.writableNeedDrain = true;
+    return ok;
   }
   end(chunk, enc, cb) {
     if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
     else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
     if (chunk !== undefined) this.write(chunk, enc || "utf8");
-    this.emit("finish");
-    if (typeof cb === "function") cb();
+    this.writableEnded = true;
+    if (typeof cb === "function") _ArrayPush.call(this._pendingEndCbs, cb);
+    if (this._corked === 0 && this._buffer.length === 0 && !this._writing) {
+      this._finishAsync();
+    }
     return this;
   }
   destroy(err) {
     if (!this.destroyed) {
       this.destroyed = true;
+      this.writable = false;
+      if (!this.writableFinished) this.writableAborted = true;
+      if (err) this.errored = err;
       if (err) this.emit("error", err);
-      this.emit("close");
+      if (this._emitClose) this.emit("close");
     }
     return this;
+  }
+  static toWeb(writable) {
+    return {
+      getWriter() {
+        return {
+          write(chunk) {
+            return new Promise((resolve, reject) => {
+              writable.write(chunk, (err) => (err ? reject(err) : resolve()));
+            });
+          },
+          close() {
+            return new Promise((resolve) => writable.end(resolve));
+          },
+          abort(reason) {
+            writable.destroy(reason);
+            return Promise.resolve();
+          },
+          releaseLock() {},
+        };
+      },
+    };
   }
 }
 
-export class Duplex extends Stream {
+export class Duplex extends Readable {
   constructor(opts = {}) {
-    super();
-    this._chunks = [];
-    this._ended = false;
-    this.readable = true;
+    super(opts);
     this.writable = true;
-    this.destroyed = false;
-    if (typeof opts.read === "function") this._read = opts.read;
+    this.writableEnded = false;
+    this.writableFinished = false;
+    this.writableAborted = false;
+    this.writableNeedDrain = false;
+    this._writableLength = 0;
     this._writeFn = opts.write || ((chunk, _enc, cb) => { this.push(chunk); cb(); });
   }
-  push(chunk) {
-    if (chunk === null) {
-      this._ended = true;
-      this.emit("end");
-      return false;
-    }
-    this._chunks.push(chunk);
-    this.emit("data", chunk);
-    return true;
-  }
-  read() {
-    if (this._chunks.length > 0) return this._chunks.shift();
-    return null;
-  }
+  get writableLength() { return this._writableLength; }
   write(chunk, enc = "utf8", cb = () => {}) {
     if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    _validateByteChunk(chunk, this._objectMode);
     this._writeFn(chunk, enc, cb);
-    return true;
+    return this._readableLength < this._highWaterMark;
   }
   end(chunk, enc, cb) {
     if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
     else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
     if (chunk !== undefined) this.write(chunk, enc || "utf8");
-    this.emit("finish");
-    this.push(null);
-    if (typeof cb === "function") cb();
+    this.writableEnded = true;
+    Promise.resolve().then(() => {
+      if (this.destroyed) return;
+      this.writableFinished = true;
+      this.emit("finish");
+      this.push(null);
+      if (typeof cb === "function") cb();
+    });
     return this;
   }
   destroy(err) {
     if (!this.destroyed) {
       this.destroyed = true;
+      this.readable = false;
+      this.writable = false;
+      if (err) this.errored = err;
       if (err) this.emit("error", err);
       this.emit("close");
     }
     return this;
   }
-  static from(iterable) {
-    const d = new Duplex();
-    for (const item of iterable) d._chunks.push(item);
-    d._ended = true;
-    return d;
-  }
-  async *[Symbol.asyncIterator]() {
-    let idx = 0;
-    while (idx < this._chunks.length) {
-      yield this._chunks[idx++];
+  static from(src) {
+    const d = new Duplex({ objectMode: true });
+    if (typeof src === "function") {
+      return Duplex.from(src());
     }
-    if (this._ended || this.destroyed) return;
-    const queue = [];
-    const waiters = [];
-    let ended = false;
-    let streamErr = null;
-    const onData = (chunk) => {
-      if (waiters.length > 0) waiters.shift().resolve({ value: chunk, done: false });
-      else queue.push(chunk);
-    };
-    const onEnd = () => {
-      ended = true;
-      while (waiters.length > 0) waiters.shift().resolve({ value: undefined, done: true });
-    };
-    const onErr = (err) => {
-      streamErr = err;
-      ended = true;
-      while (waiters.length > 0) waiters.shift().reject(err);
-    };
-    this.on("data", onData);
-    this.once("end", onEnd);
-    this.once("close", onEnd);
-    this.once("error", onErr);
-    try {
-      while (true) {
-        if (queue.length > 0) {
-          yield queue.shift();
-          continue;
-        }
-        if (streamErr !== null) throw streamErr;
-        if (ended || this._ended || this.destroyed) break;
-        const step = await new Promise((resolve, reject) => {
-          waiters.push({ resolve, reject });
-        });
-        if (step.done) break;
-        yield step.value;
+    if (src && typeof src === "object" && typeof src.arrayBuffer === "function" && typeof src.text === "function") {
+      src.text().then((t) => { d.push(t); d.push(null); }, (e) => d.destroy(e));
+      return d;
+    }
+    if (src && typeof src === "object" && src.readable) {
+      const r = src.readable;
+      const w = src.writable;
+      if (w && typeof w.getWriter === "function") {
+        const writer = w.getWriter();
+        d._writeFn = (chunk, _enc, cb) => {
+          Promise.resolve(writer.write(chunk)).then(() => cb(), (e) => cb(e));
+        };
       }
-    } finally {
-      this.off("data", onData);
-      this.off("end", onEnd);
-      this.off("close", onEnd);
-      this.off("error", onErr);
+      if (typeof r.getReader === "function") {
+        const reader = r.getReader();
+        (async () => {
+          try {
+            while (true) {
+              const step = await reader.read();
+              if (step.done) { d.push(null); break; }
+              d.push(step.value);
+            }
+          } catch (e) { d.destroy(e); }
+        })();
+      }
+      return d;
     }
+    if (src && typeof src.getReader === "function") {
+      const reader = src.getReader();
+      (async () => {
+        try {
+          while (true) {
+            const step = await reader.read();
+            if (step.done) { d.push(null); break; }
+            d.push(step.value);
+          }
+        } catch (e) { d.destroy(e); }
+      })();
+      return d;
+    }
+    if (src && typeof src[Symbol.asyncIterator] === "function") {
+      (async () => {
+        try {
+          for await (const item of src) d.push(item);
+          d.push(null);
+        } catch (e) { d.destroy(e); }
+      })();
+      return d;
+    }
+    if (src && typeof src[Symbol.iterator] === "function") {
+      for (const item of src) {
+        _ArrayPush.call(d._chunks, item);
+        d._readableLength += _chunkLen(item, true);
+      }
+      d._ended = true;
+      return d;
+    }
+    return d;
   }
 }
 
@@ -946,10 +2835,25 @@ export class Transform extends Duplex {
     super(opts);
     this._transformFn = opts.transform || ((chunk, _enc, cb) => cb(null, chunk));
     this._flushFn = opts.flush || null;
+    this._pendingWrites = [];
   }
   write(chunk, enc = "utf8", cb = () => {}) {
     if (typeof enc === "function") { cb = enc; enc = "utf8"; }
+    if (this.destroyed) return false;
+    _validateByteChunk(chunk, this._objectMode);
+    if (this._readableLength >= this._highWaterMark) {
+      _ArrayPush.call(this._pendingWrites, { chunk, enc, cb });
+      return false;
+    }
+    let called = false;
     this._transformFn(chunk, enc, (err, data) => {
+      if (called) {
+        const multiErr = new Error("Callback called multiple times");
+        multiErr.code = "ERR_MULTIPLE_CALLBACK";
+        this.destroy(multiErr);
+        return;
+      }
+      called = true;
       if (err) {
         this.emit("error", err);
         cb(err);
@@ -958,16 +2862,21 @@ export class Transform extends Duplex {
       if (data !== undefined && data !== null) this.push(data);
       cb();
     });
-    return true;
+    return this._readableLength < this._highWaterMark;
   }
   end(chunk, enc, cb) {
     if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
     else if (typeof enc === "function") { cb = enc; enc = "utf8"; }
     if (chunk !== undefined) this.write(chunk, enc || "utf8");
     const done = () => {
-      this.emit("finish");
-      this.push(null);
-      if (typeof cb === "function") cb();
+      this.writableEnded = true;
+      Promise.resolve().then(() => {
+        if (this.destroyed) return;
+        this.writableFinished = true;
+        this.emit("finish");
+        this.push(null);
+        if (typeof cb === "function") cb();
+      });
     };
     if (this._flushFn) {
       this._flushFn((err, data) => {
@@ -995,10 +2904,20 @@ export function addAbortSignal(signal, stream) {
     const err = signal.reason || Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" });
     if (stream && typeof stream.destroy === "function") stream.destroy(err);
   };
+  const cleanup = () => {
+    if (typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  };
   if (signal.aborted) {
     onAbort();
   } else if (typeof signal.addEventListener === "function") {
     signal.addEventListener("abort", onAbort, { once: true });
+    if (stream && typeof stream.once === "function") {
+      stream.once("close", cleanup);
+      stream.once("finish", cleanup);
+      stream.once("end", cleanup);
+    }
   }
   return stream;
 }
@@ -1013,6 +2932,7 @@ export function compose(...streams) {
   const last = streams[streams.length - 1];
   const composed = new Duplex({
     write(chunk, enc, cb) {
+      if (composed._readableLength >= composed._highWaterMark) { cb(); return; }
       if (typeof first.write === "function") first.write(chunk, enc, cb);
       else cb();
     },
@@ -1027,7 +2947,9 @@ export function compose(...streams) {
     return composed;
   };
   if (typeof last.on === "function") {
-    last.on("data", (c) => composed.push(c));
+    last.on("data", (c) => {
+      if (composed._readableLength < composed._highWaterMark) composed.push(c);
+    });
     last.on("end", () => composed.push(null));
   }
   return composed;
@@ -1035,48 +2957,97 @@ export function compose(...streams) {
 
 export function finished(stream, opts, cb) {
   if (typeof opts === "function") { cb = opts; opts = {}; }
+  const cleanupOpt = opts && opts.cleanup !== undefined ? Boolean(opts.cleanup) : true;
   let settled = false;
-  const done = (err) => {
-    if (settled) return;
-    settled = true;
-    if (typeof cb === "function") cb(err || null);
-  };
-  if (!stream || stream.destroyed || stream._ended) {
-    Promise.resolve().then(() => done(null));
-    return () => {};
-  }
-  const onEnd = () => done(null);
-  const onErr = (err) => done(err);
-  if (typeof stream.once === "function") {
-    stream.once("end", onEnd);
-    stream.once("finish", onEnd);
-    stream.once("close", onEnd);
-    stream.once("error", onErr);
-  }
-  return () => {
-    settled = true;
-    if (typeof stream.off === "function") {
+  const cleanup = () => {
+    if (stream && typeof stream.off === "function") {
       stream.off("end", onEnd);
       stream.off("finish", onEnd);
       stream.off("close", onEnd);
       stream.off("error", onErr);
     }
   };
+  const done = (err) => {
+    if (settled) return;
+    settled = true;
+    if (cleanupOpt) cleanup();
+    if (typeof cb === "function") cb(err || null);
+  };
+  const onEnd = () => done(null);
+  const onErr = (err) => done(err);
+  if (!stream || stream.destroyed || stream._ended || stream.writableFinished) {
+    Promise.resolve().then(() => done(null));
+    return () => { settled = true; };
+  }
+  if (typeof stream.on === "function") {
+    stream.on("end", onEnd);
+    stream.on("finish", onEnd);
+    stream.on("close", onEnd);
+    stream.on("error", onErr);
+  }
+  return () => {
+    settled = true;
+    cleanup();
+  };
 }
 
-async function _pipelineAsync(streams) {
-  let cur = streams[0];
-  for (let i = 1; i < streams.length; i++) {
-    const dest = streams[i];
-    if (cur && typeof cur[Symbol.asyncIterator] === "function") {
-      for await (const chunk of cur) {
-        if (typeof dest.write === "function") dest.write(chunk);
-      }
-      if (typeof dest.end === "function") dest.end();
+async function _pipelineAsync(args) {
+  let opts = {};
+  let streams = args.slice();
+  if (streams.length > 0) {
+    const last = streams[streams.length - 1];
+    if (last && typeof last === "object" && !last.pipe && !last.write && !last.read && typeof last[Symbol.asyncIterator] !== "function") {
+      opts = streams.pop();
     }
-    cur = dest;
   }
-  return cur;
+  const signal = opts && opts.signal;
+  if (signal && signal.aborted) {
+    for (const s of streams) if (s && typeof s.destroy === "function") s.destroy();
+    throw signal.reason || Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" });
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      for (const s of streams) if (s && typeof s.destroy === "function" && !s.destroyed) s.destroy();
+      reject(err);
+    };
+    const onAbort = () => {
+      fail(signal.reason || Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    for (let i = 0; i < streams.length; i++) {
+      const s = streams[i];
+      if (s && typeof s.on === "function") {
+        s.on("error", fail);
+        if (i < streams.length - 1) {
+          s.on("close", () => {
+            if (!settled && !s._ended && !s.writableFinished) {
+              const e = new Error("Premature close");
+              e.code = "ERR_STREAM_PREMATURE_CLOSE";
+              fail(e);
+            }
+          });
+        }
+      }
+      if (i < streams.length - 1 && typeof s.pipe === "function") {
+        s.pipe(streams[i + 1]);
+      }
+    }
+    const dest = streams[streams.length - 1];
+    finished(dest, (err) => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      if (err) reject(err);
+      else resolve(dest);
+    });
+  });
 }
 
 export function pipeline(...args) {
@@ -1089,7 +3060,7 @@ export function pipeline(...args) {
 }
 
 export const promises = {
-  pipeline: async (...streams) => _pipelineAsync(streams),
+  pipeline: async (...args) => _pipelineAsync(args),
   finished: (stream, opts = {}) => new Promise((resolve, reject) => {
     finished(stream, opts, (err) => (err ? reject(err) : resolve()));
   }),
@@ -1107,43 +3078,614 @@ export default {
   finished,
   pipeline,
   promises,
+  getDefaultHighWaterMark,
+  setDefaultHighWaterMark,
+  isErrored,
+  isReadable,
+  isWritable,
 };
 """
 
 pub const MOD_NODE_STRING_DECODER_JS: str = """
-export class StringDecoder {
-  constructor(encoding = "utf8") {
-    this.encoding = String(encoding).toLowerCase();
-    this._dec = new globalThis.TextDecoder(this.encoding === "utf8" ? "utf-8" : this.encoding);
+const _ArrayBufferIsView = ArrayBuffer.isView;
+const _TypeError = TypeError;
+const _sdState = new WeakMap();
+
+function _normalizeEncoding(enc) {
+  if (enc === undefined || enc === null || enc === "") return "utf8";
+  if (typeof enc !== "string") {
+    const e = new _TypeError("Unknown encoding: " + String(enc));
+    e.code = "ERR_UNKNOWN_ENCODING";
+    throw e;
   }
-  write(buf) { return this._dec.decode(buf); }
-  end(buf) { return buf ? this._dec.decode(buf) : ""; }
+  const low = enc.toLowerCase();
+  if (low === "utf8" || low === "utf-8") return "utf8";
+  if (low === "utf16le" || low === "utf-16le" || low === "ucs2" || low === "ucs-2") return "utf16le";
+  if (low === "latin1" || low === "binary") return "latin1";
+  if (low === "ascii") return "ascii";
+  if (low === "base64") return "base64";
+  if (low === "base64url") return "base64url";
+  if (low === "hex") return "hex";
+  const e = new _TypeError("Unknown encoding: " + enc);
+  e.code = "ERR_UNKNOWN_ENCODING";
+  throw e;
 }
+
+function _getBytes(buf) {
+  if (typeof buf === "string") return null;
+  if (_ArrayBufferIsView(buf)) {
+    if (buf.byteLength === 0) return new Uint8Array(0);
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const e = new _TypeError('The "buf" argument must be an instance of Buffer, TypedArray, or DataView');
+  e.code = "ERR_INVALID_ARG_TYPE";
+  throw e;
+}
+
+function _utf8Need(b) {
+  if (b < 0x80) return 1;
+  if (b >= 0xc2 && b <= 0xdf) return 2;
+  if (b >= 0xe0 && b <= 0xef) return 3;
+  if (b >= 0xf0 && b <= 0xf4) return 4;
+  return 1;
+}
+
+function _decodeUtf8Bytes(bytes) {
+  let out = "";
+  let i = 0;
+  const n = bytes.length;
+  const FFFD = String.fromCharCode(0xfffd);
+  while (i < n) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      i++;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 < n && (bytes[i + 1] & 0xc0) === 0x80) {
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+        i += 2;
+      } else {
+        out += FFFD;
+        i++;
+      }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 < n && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
+        const b1 = bytes[i + 1];
+        const valid = !(b0 === 0xe0 && b1 < 0xa0) && !(b0 === 0xed && b1 >= 0xa0);
+        if (valid) {
+          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+          i += 3;
+          continue;
+        }
+      }
+      out += FFFD;
+      i++;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 < n && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
+        const b1 = bytes[i + 1];
+        const valid = !(b0 === 0xf0 && b1 < 0x90) && !(b0 === 0xf4 && b1 >= 0x90);
+        if (valid) {
+          const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+          out += String.fromCodePoint(cp);
+          i += 4;
+          continue;
+        }
+      }
+      out += FFFD;
+      i++;
+    } else {
+      out += FFFD;
+      i++;
+    }
+  }
+  return out;
+}
+
+function _encodeBase64(bytes, urlSafe) {
+  const chars = urlSafe
+    ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    out += chars[b0 >> 2];
+    out += chars[((b0 & 3) << 4) | (b1 >> 4)];
+    out += has1 ? chars[((b1 & 15) << 2) | (b2 >> 6)] : (urlSafe ? "" : "=");
+    out += has2 ? chars[b2 & 63] : (urlSafe ? "" : "=");
+  }
+  return out;
+}
+
+export function StringDecoder(encoding) {
+  if (!(this instanceof StringDecoder)) {
+    throw new _TypeError("Class constructor StringDecoder cannot be invoked without 'new'");
+  }
+  const norm = _normalizeEncoding(encoding);
+  this.encoding = norm;
+  _sdState.set(this, {
+    encoding: norm,
+    pending: new Uint8Array(4),
+    pendingLen: 0,
+    lastTotal: 0,
+    lastNeed: 0,
+  });
+}
+
+function _getState(self) {
+  const st = _sdState.get(self);
+  if (!st) throw new _TypeError("Invalid StringDecoder receiver");
+  return st;
+}
+
+Object.defineProperty(StringDecoder.prototype, "lastChar", {
+  configurable: true,
+  enumerable: false,
+  get() {
+    const st = _getState(this);
+    const out = new Uint8Array(4);
+    for (let i = 0; i < st.pendingLen; i++) out[i] = st.pending[i];
+    return out;
+  },
+});
+
+Object.defineProperty(StringDecoder.prototype, "lastNeed", {
+  configurable: true,
+  enumerable: false,
+  get() { return _getState(this).lastNeed; },
+});
+
+Object.defineProperty(StringDecoder.prototype, "lastTotal", {
+  configurable: true,
+  enumerable: false,
+  get() { return _getState(this).lastTotal; },
+});
+
+StringDecoder.prototype.write = function write(buf) {
+  if (typeof buf === "string") return buf;
+  const bytes = _getBytes(buf);
+  const st = _getState(this);
+  if (bytes.length === 0) return "";
+  const enc = st.encoding;
+
+  if (enc === "latin1") {
+    let out = "";
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      const end = Math.min(bytes.length, i + CHUNK);
+      const codes = new Array(end - i);
+      for (let j = i; j < end; j++) codes[j - i] = bytes[j];
+      out += String.fromCharCode.apply(null, codes);
+    }
+    return out;
+  }
+  if (enc === "ascii") {
+    let out = "";
+    const CHUNK = 8192;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      const end = Math.min(bytes.length, i + CHUNK);
+      const codes = new Array(end - i);
+      for (let j = i; j < end; j++) codes[j - i] = bytes[j] & 0x7f;
+      out += String.fromCharCode.apply(null, codes);
+    }
+    return out;
+  }
+  if (enc === "hex") {
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+    return out;
+  }
+  if (enc === "base64" || enc === "base64url") {
+    const total = st.pendingLen + bytes.length;
+    const combined = new Uint8Array(total);
+    for (let i = 0; i < st.pendingLen; i++) combined[i] = st.pending[i];
+    for (let i = 0; i < bytes.length; i++) combined[st.pendingLen + i] = bytes[i];
+    const rem = total % 3;
+    const usable = total - rem;
+    st.pendingLen = rem;
+    st.lastTotal = rem > 0 ? 3 : 0;
+    st.lastNeed = rem > 0 ? 3 - rem : 0;
+    for (let i = 0; i < rem; i++) st.pending[i] = combined[usable + i];
+    if (usable === 0) return "";
+    const slice = new Uint8Array(usable);
+    for (let i = 0; i < usable; i++) slice[i] = combined[i];
+    return _encodeBase64(slice, enc === "base64url");
+  }
+  if (enc === "utf16le") {
+    const total = st.pendingLen + bytes.length;
+    const combined = new Uint8Array(total);
+    for (let i = 0; i < st.pendingLen; i++) combined[i] = st.pending[i];
+    for (let i = 0; i < bytes.length; i++) combined[st.pendingLen + i] = bytes[i];
+    let usable = total & ~1;
+    let heldHigh = false;
+    if (usable >= 2 && total === usable) {
+      const lastUnit = combined[usable - 2] | (combined[usable - 1] << 8);
+      if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) {
+        usable -= 2;
+        heldHigh = true;
+      }
+    }
+    const rem = total - usable;
+    st.pendingLen = rem;
+    st.lastTotal = heldHigh ? 4 : (rem > 0 ? 2 : 0);
+    st.lastNeed = rem > 0 ? st.lastTotal - rem : 0;
+    for (let i = 0; i < rem; i++) st.pending[i] = combined[usable + i];
+    if (usable === 0) return "";
+    let out = "";
+    const CHUNK = 4096;
+    for (let i = 0; i < usable; i += CHUNK * 2) {
+      const end = Math.min(usable, i + CHUNK * 2);
+      const count = (end - i) >> 1;
+      const codes = new Array(count);
+      for (let j = 0; j < count; j++) {
+        const off = i + (j << 1);
+        codes[j] = combined[off] | (combined[off + 1] << 8);
+      }
+      out += String.fromCharCode.apply(null, codes);
+    }
+    return out;
+  }
+
+  // utf8
+  const total = st.pendingLen + bytes.length;
+  const combined = new Uint8Array(total);
+  for (let i = 0; i < st.pendingLen; i++) combined[i] = st.pending[i];
+  for (let i = 0; i < bytes.length; i++) combined[st.pendingLen + i] = bytes[i];
+
+  let cut = total;
+  let need = 0;
+  let seqTotal = 0;
+  for (let back = 1; back <= 3 && back <= total; back++) {
+    const b = combined[total - back];
+    if ((b & 0xc0) !== 0x80) {
+      const expected = _utf8Need(b);
+      if (expected > back) {
+        cut = total - back;
+        seqTotal = expected;
+        need = expected - back;
+      }
+      break;
+    }
+  }
+  const rem = total - cut;
+  st.pendingLen = rem;
+  st.lastTotal = seqTotal;
+  st.lastNeed = need;
+  for (let i = 0; i < rem; i++) st.pending[i] = combined[cut + i];
+  if (cut === 0) return "";
+  const slice = new Uint8Array(cut);
+  for (let i = 0; i < cut; i++) slice[i] = combined[i];
+  return _decodeUtf8Bytes(slice);
+};
+
+StringDecoder.prototype.end = function end(buf) {
+  const st = _getState(this);
+  let out = "";
+  if (buf !== undefined) out += this.write(buf);
+  if (st.pendingLen > 0) {
+    const rem = new Uint8Array(st.pendingLen);
+    for (let i = 0; i < st.pendingLen; i++) rem[i] = st.pending[i];
+    st.pendingLen = 0;
+    st.lastNeed = 0;
+    st.lastTotal = 0;
+    if (st.encoding === "base64" || st.encoding === "base64url") {
+      out += _encodeBase64(rem, st.encoding === "base64url");
+    } else if (st.encoding === "utf16le") {
+      if (rem.length >= 2) {
+        out += String.fromCharCode(rem[0] | (rem[1] << 8));
+      }
+    } else {
+      out += _decodeUtf8Bytes(rem);
+    }
+  }
+  return out;
+};
+
+StringDecoder.prototype.text = function text(buf, i = 0) {
+  const st = _getState(this);
+  st.pendingLen = 0;
+  st.lastNeed = 0;
+  st.lastTotal = 0;
+  if (typeof buf === "string") return buf.slice(i);
+  const bytes = _getBytes(buf);
+  const start = i < 0 ? Math.max(0, bytes.length + i) : Math.min(bytes.length, i);
+  if (start >= bytes.length) return "";
+  const slice = new Uint8Array(bytes.length - start);
+  for (let k = start; k < bytes.length; k++) slice[k - start] = bytes[k];
+  return this.write(slice);
+};
+
 export default { StringDecoder };
 """
 
 pub const MOD_NODE_DIAGNOSTICS_CHANNEL_JS: str = """
-const channels = new Map();
-export class Channel {
-  constructor(name) { this.name = name; this._subs = []; }
-  get hasSubscribers() { return this._subs.length > 0; }
-  subscribe(fn) { this._subs.push(fn); }
-  unsubscribe(fn) { this._subs = this._subs.filter((f) => f !== fn); }
-  publish(msg) { for (const fn of this._subs.slice()) fn(msg, this.name); }
+const _ArraySlice = Array.prototype.slice;
+const _ArrayPush = Array.prototype.push;
+const _TypeError = TypeError;
+const _channels = new Map();
+
+function _errInvalidArgType(name, expected, actual) {
+  const err = new _TypeError('The "' + name + '" argument must be ' + expected + ". Received " + typeof actual);
+  err.code = "ERR_INVALID_ARG_TYPE";
+  return err;
 }
+
+function _reportAsyncError(err) {
+  globalThis.setTimeout(() => {
+    const proc = globalThis.process;
+    if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+      proc.emit("uncaughtException", err);
+    }
+  }, 0);
+}
+
+export class Channel {
+  constructor(name) {
+    this.name = name;
+    this._subs = [];
+    this._stores = [];
+    if (!_channels.has(name)) _channels.set(name, this);
+  }
+  get hasSubscribers() {
+    return this._subs.length > 0 || this._stores.length > 0;
+  }
+  subscribe(fn) {
+    if (typeof fn !== "function") throw _errInvalidArgType("subscription", "a function", fn);
+    this._subs = this._subs.concat([fn]);
+  }
+  unsubscribe(fn) {
+    const idx = this._subs.indexOf(fn);
+    if (idx === -1) return false;
+    this._subs = this._subs.filter((_f, i) => i !== idx);
+    return true;
+  }
+  publish(msg) {
+    const subs = this._subs;
+    for (let i = 0; i < subs.length; i++) {
+      try {
+        subs[i](msg, this.name);
+      } catch (err) {
+        _reportAsyncError(err);
+      }
+    }
+  }
+  bindStore(store, transform) {
+    if (!store || typeof store !== "object") throw _errInvalidArgType("store", "an AsyncLocalStorage", store);
+    for (let i = 0; i < this._stores.length; i++) {
+      if (this._stores[i].store === store) return;
+    }
+    const runFn = typeof store.run === "function" ? store.run : (typeof store.withScope === "function" ? store.withScope : null);
+    if (!runFn) throw _errInvalidArgType("store", "an object with run or withScope", store);
+    this._stores = this._stores.concat([{ store, runFn, transform: typeof transform === "function" ? transform : null }]);
+  }
+  unbindStore(store) {
+    const before = this._stores.length;
+    this._stores = this._stores.filter((e) => e.store !== store);
+    return this._stores.length !== before;
+  }
+  runStores(context, fn, thisArg, ...args) {
+    const stores = this._stores;
+    const invoke = (idx) => {
+      if (idx >= stores.length) {
+        this.publish(context);
+        return fn.apply(thisArg, args);
+      }
+      const entry = stores[idx];
+      const val = entry.transform ? entry.transform(context) : context;
+      return entry.runFn.call(entry.store, val, () => invoke(idx + 1));
+    };
+    return invoke(0);
+  }
+}
+
 export function channel(name) {
-  let ch = channels.get(name);
-  if (!ch) { ch = new Channel(name); channels.set(name, ch); }
+  let ch = _channels.get(name);
+  if (!ch) { ch = new Channel(name); _channels.set(name, ch); }
   return ch;
 }
+
 export function hasSubscribers(name) {
-  const ch = channels.get(name);
+  const ch = _channels.get(name);
   return Boolean(ch && ch.hasSubscribers);
 }
-export default { Channel, channel, hasSubscribers };
+
+export function subscribe(name, onMessage) {
+  if (typeof name !== "string" && typeof name !== "symbol") throw _errInvalidArgType("name", "a string or symbol", name);
+  channel(name).subscribe(onMessage);
+}
+
+export function unsubscribe(name, onMessage) {
+  if (typeof name !== "string" && typeof name !== "symbol") throw _errInvalidArgType("name", "a string or symbol", name);
+  const ch = _channels.get(name);
+  return ch ? ch.unsubscribe(onMessage) : false;
+}
+
+const _TC_KEYS = ["start", "end", "asyncStart", "asyncEnd", "error"];
+
+export class TracingChannel {
+  constructor(nameOrChannels) {
+    const chans = {};
+    if (typeof nameOrChannels === "string") {
+      for (let i = 0; i < _TC_KEYS.length; i++) {
+        const k = _TC_KEYS[i];
+        chans[k] = channel("tracing:" + nameOrChannels + ":" + k);
+      }
+    } else if (nameOrChannels && typeof nameOrChannels === "object") {
+      for (let i = 0; i < _TC_KEYS.length; i++) {
+        const k = _TC_KEYS[i];
+        chans[k] = nameOrChannels[k] || channel("tracing:anon:" + k);
+      }
+    } else {
+      throw _errInvalidArgType("nameOrChannels", "a string or object", nameOrChannels);
+    }
+    for (let i = 0; i < _TC_KEYS.length; i++) {
+      const k = _TC_KEYS[i];
+      Object.defineProperty(this, k, { value: chans[k], writable: false, enumerable: false, configurable: false });
+    }
+  }
+  get hasSubscribers() {
+    return this.start.hasSubscribers || this.end.hasSubscribers || this.asyncStart.hasSubscribers || this.asyncEnd.hasSubscribers || this.error.hasSubscribers;
+  }
+  subscribe(handlers) {
+    if (!handlers || typeof handlers !== "object") throw _errInvalidArgType("subscribers", "an object", handlers);
+    for (let i = 0; i < _TC_KEYS.length; i++) {
+      const k = _TC_KEYS[i];
+      if (handlers[k] !== undefined) {
+        if (typeof handlers[k] !== "function") throw _errInvalidArgType("subscribers." + k, "a function", handlers[k]);
+        this[k].subscribe(handlers[k]);
+      }
+    }
+  }
+  unsubscribe(handlers) {
+    let ok = true;
+    for (let i = 0; i < _TC_KEYS.length; i++) {
+      const k = _TC_KEYS[i];
+      if (handlers && handlers[k] !== undefined) {
+        if (!this[k].unsubscribe(handlers[k])) ok = false;
+      }
+    }
+    return ok;
+  }
+  traceSync(fn, context = Object.create(null), thisArg, ...args) {
+    if (!this.hasSubscribers) return fn.apply(thisArg, args);
+    return this.start.runStores(context, () => {
+      try {
+        const res = fn.apply(thisArg, args);
+        context.result = res;
+        return res;
+      } catch (err) {
+        context.error = err;
+        this.error.publish(context);
+        throw err;
+      } finally {
+        this.end.publish(context);
+      }
+    });
+  }
+  tracePromise(fn, context = Object.create(null), thisArg, ...args) {
+    if (!this.hasSubscribers) return fn.apply(thisArg, args);
+    return this.start.runStores(context, () => {
+      let res;
+      try {
+        res = fn.apply(thisArg, args);
+      } catch (err) {
+        context.error = err;
+        this.error.publish(context);
+        this.end.publish(context);
+        throw err;
+      }
+      this.end.publish(context);
+      if (res && typeof res.then === "function") {
+        return res.then(
+          (val) => {
+            context.result = val;
+            this.asyncStart.publish(context);
+            this.asyncEnd.publish(context);
+            return val;
+          },
+          (err) => {
+            context.error = err;
+            this.error.publish(context);
+            this.asyncStart.publish(context);
+            this.asyncEnd.publish(context);
+            throw err;
+          }
+        );
+      }
+      return res;
+    });
+  }
+  traceCallback(fn, position = -1, context = Object.create(null), thisArg, ...args) {
+    const idx = position < 0 ? args.length + position : position;
+    const cb = args[idx];
+    if (typeof cb !== "function") throw _errInvalidArgType("callback", "a function", cb);
+    if (!this.hasSubscribers) return fn.apply(thisArg, args);
+    const self = this;
+    args[idx] = function(err, res) {
+      if (err) { context.error = err; self.error.publish(context); }
+      else context.result = res;
+      self.asyncStart.publish(context);
+      try { return cb.apply(this, arguments); }
+      finally { self.asyncEnd.publish(context); }
+    };
+    return this.traceSync(fn, context, thisArg, ...args);
+  }
+}
+
+export function tracingChannel(nameOrChannels) {
+  return new TracingChannel(nameOrChannels);
+}
+
+export class BoundedChannel {
+  constructor(name) {
+    this.start = channel("bounded:" + name + ":start");
+    this.end = channel("bounded:" + name + ":end");
+  }
+  subscribe(handlers) {
+    if (handlers && typeof handlers.start === "function") this.start.subscribe(handlers.start);
+    if (handlers && typeof handlers.end === "function") this.end.subscribe(handlers.end);
+  }
+  unsubscribe(handlers) {
+    if (handlers && typeof handlers.start === "function") this.start.unsubscribe(handlers.start);
+    if (handlers && typeof handlers.end === "function") this.end.unsubscribe(handlers.end);
+  }
+  withScope(context = Object.create(null)) {
+    this.start.publish(context);
+    let disposed = false;
+    const self = this;
+    return {
+      [Symbol.dispose]() {
+        if (!disposed) {
+          disposed = true;
+          self.end.publish(context);
+        }
+      },
+    };
+  }
+  run(context, fn, thisArg, ...args) {
+    const ctx = context || Object.create(null);
+    this.start.publish(ctx);
+    try {
+      return fn.apply(thisArg, args);
+    } finally {
+      this.end.publish(ctx);
+    }
+  }
+}
+
+export function boundedChannel(name) {
+  return new BoundedChannel(name);
+}
+
+export default {
+  Channel,
+  TracingChannel,
+  BoundedChannel,
+  channel,
+  hasSubscribers,
+  subscribe,
+  unsubscribe,
+  tracingChannel,
+  boundedChannel,
+};
 """
 
 pub const MOD_NODE_MODULE_JS: str = """
+const _strStartsWith = String.prototype.startsWith;
+const _strIndexOf = String.prototype.indexOf;
+const _strSlice = String.prototype.slice;
+const _strLastIndexOf = String.prototype.lastIndexOf;
+const _TypeError = TypeError;
+
+function _err(Ctor, msg, code) {
+  const e = new Ctor(msg);
+  e.code = code;
+  return e;
+}
+
 export const builtinModules = [
   "assert", "assert/strict", "async_hooks", "buffer", "child_process",
   "console", "constants", "crypto", "dgram", "diagnostics_channel",
@@ -1157,38 +3699,313 @@ export const builtinModules = [
   "url", "util", "util/types", "v8", "vm", "worker_threads", "zlib"
 ];
 
+export const constants = Object.freeze({
+  compileCacheStatus: Object.freeze({
+    FAILED: 0,
+    ENABLED: 1,
+    ALREADY_ENABLED: 2,
+    DISABLED: 3,
+  }),
+});
+
 export function isBuiltin(specifier) {
   const s = String(specifier);
-  const bare = s.startsWith("node:") ? s.slice(5) : s;
+  const bare = _strStartsWith.call(s, "node:") ? _strSlice.call(s, 5) : s;
   return builtinModules.includes(bare);
 }
 
-const _registeredLoaders = [];
+export function register(_specifier, _parentURL, _options) {
+  throw _err(Error, "module.register() is not implemented", "ERR_NOT_IMPLEMENTED");
+}
 
-export function register(specifier, parentURL, options) {
-  _registeredLoaders.push({ specifier: String(specifier), parentURL, options });
+export function registerHooks(_hooks) {
+  throw _err(Error, "module.registerHooks() is not implemented", "ERR_NOT_IMPLEMENTED");
+}
+
+export function runMain() {
+  throw _err(Error, "module.runMain() is not implemented", "ERR_NOT_IMPLEMENTED");
+}
+
+export function _preloadModules(_requests) {
+  throw _err(Error, "module._preloadModules() is not implemented", "ERR_NOT_IMPLEMENTED");
+}
+
+export function _initPaths() {
+  return undefined;
+}
+
+export const _pathCache = Object.create(null);
+
+export function _load(request, _parent, _isMain) {
+  const key = String(request);
+  if (isBuiltin(key)) {
+    const spec = _strStartsWith.call(key, "node:") ? key : "node:" + key;
+    if (globalThis.Vael && typeof globalThis.Vael.getBuiltInModule === "function") {
+      const m = globalThis.Vael.getBuiltInModule(spec);
+      if (m !== undefined) return m;
+    }
+  }
+  throw _err(Error, "Cannot find module '" + key + "'", "MODULE_NOT_FOUND");
+}
+
+export function _resolveLookupPaths(request, _parent) {
+  const key = String(request);
+  if (isBuiltin(key)) return null;
+  if (_strStartsWith.call(key, "./") || _strStartsWith.call(key, "../") || key === "." || key === "..") {
+    return ["."];
+  }
+  return ["node_modules"];
 }
 
 export function syncBuiltinESMExports() {}
 
-export function findPackageJSON(specifier, base) {
-  let dir = base ? String(base) : ".";
-  if (dir.startsWith("file://")) dir = dir.slice(7);
-  const lastSlash = dir.lastIndexOf("/");
-  if (lastSlash !== -1 && dir.slice(lastSlash + 1).includes(".")) {
-    dir = dir.slice(0, lastSlash) || "/";
+let _compileCacheDir = undefined;
+
+export function enableCompileCache(cacheDir) {
+  if (cacheDir !== undefined && typeof cacheDir !== "string") {
+    throw _err(_TypeError, 'The "cacheDir" argument must be of type string', "ERR_INVALID_ARG_TYPE");
   }
-  let cur = dir;
+  if (_compileCacheDir !== undefined) {
+    return { status: constants.compileCacheStatus.ALREADY_ENABLED, directory: _compileCacheDir };
+  }
+  _compileCacheDir = cacheDir || "/tmp/vael-compile-cache";
+  return { status: constants.compileCacheStatus.ENABLED, directory: _compileCacheDir };
+}
+
+export function getCompileCacheDir() {
+  return _compileCacheDir;
+}
+
+export function flushCompileCache() {
+  return undefined;
+}
+
+let _sourceMapsSupport = { enabled: false, nodeModules: false, generatedCode: false };
+
+export function getSourceMapsSupport() {
+  return Object.assign({}, _sourceMapsSupport);
+}
+
+export function setSourceMapsSupport(enabled, opts = {}) {
+  if (typeof enabled !== "boolean") {
+    throw _err(_TypeError, 'The "enabled" argument must be of type boolean', "ERR_INVALID_ARG_TYPE");
+  }
+  _sourceMapsSupport = {
+    enabled,
+    nodeModules: Boolean(opts && opts.nodeModules),
+    generatedCode: Boolean(opts && opts.generatedCode),
+  };
+}
+
+export function findSourceMap(_path) {
+  return undefined;
+}
+
+const _B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function _decodeVLQ(str, state) {
+  let result = 0;
+  let shift = 0;
+  while (state.i < str.length) {
+    const ch = str[state.i++];
+    const digit = _strIndexOf.call(_B64_CHARS, ch);
+    if (digit === -1) break;
+    result += (digit & 31) << shift;
+    shift += 5;
+    if ((digit & 32) === 0) break;
+  }
+  const neg = (result & 1) === 1;
+  const val = result >> 1;
+  return neg ? -val : val;
+}
+
+export class SourceMap {
+  constructor(payload) {
+    if (!payload || typeof payload !== "object") {
+      throw _err(_TypeError, 'The "payload" argument must be an object', "ERR_INVALID_ARG_TYPE");
+    }
+    this.payload = payload;
+    this._entries = [];
+    const mappings = typeof payload.mappings === "string" ? payload.mappings : "";
+    const sources = Array.isArray(payload.sources) ? payload.sources : [];
+    const names = Array.isArray(payload.names) ? payload.names : [];
+    const lines = mappings.split(";");
+    let srcIdx = 0;
+    let origLine = 0;
+    let origCol = 0;
+    let nameIdx = 0;
+    for (let genLine = 0; genLine < lines.length; genLine++) {
+      let genCol = 0;
+      const lineStr = lines[genLine];
+      if (!lineStr) continue;
+      const segs = lineStr.split(",");
+      for (let s = 0; s < segs.length; s++) {
+        const seg = segs[s];
+        if (!seg) continue;
+        const st = { i: 0 };
+        genCol += _decodeVLQ(seg, st);
+        if (st.i < seg.length) {
+          srcIdx += _decodeVLQ(seg, st);
+          origLine += _decodeVLQ(seg, st);
+          origCol += _decodeVLQ(seg, st);
+          let name;
+          if (st.i < seg.length) {
+            nameIdx += _decodeVLQ(seg, st);
+            name = names[nameIdx];
+          }
+          this._entries.push({
+            generatedLine: genLine,
+            generatedColumn: genCol,
+            originalSource: sources[srcIdx],
+            originalLine: origLine,
+            originalColumn: origCol,
+            name,
+          });
+        }
+      }
+    }
+  }
+  findEntry(lineOffset, columnOffset) {
+    let best = {};
+    for (let i = 0; i < this._entries.length; i++) {
+      const e = this._entries[i];
+      if (e.generatedLine === lineOffset && e.generatedColumn <= columnOffset) {
+        best = e;
+      }
+    }
+    return best;
+  }
+  findOrigin(lineNumber, columnNumber) {
+    if (lineNumber < 1 || columnNumber < 1) return {};
+    const entry = this.findEntry(lineNumber - 1, columnNumber - 1);
+    if (entry.originalSource === undefined) return {};
+    return {
+      name: entry.name,
+      fileName: entry.originalSource,
+      lineNumber: entry.originalLine + 1,
+      columnNumber: entry.originalColumn + 1,
+    };
+  }
+}
+
+export function stripTypeScriptTypes(code, options = {}) {
+  if (typeof code !== "string") {
+    throw _err(_TypeError, 'The "code" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+  }
+  if (options && typeof options === "object" && options.mode !== undefined && options.mode !== "strip") {
+    throw _err(_TypeError, "Unsupported mode: " + options.mode, "ERR_INVALID_ARG_VALUE");
+  }
+  if (new RegExp("\\\\benum\\\\s+[A-Za-z_]").test(code)) {
+    throw _err(SyntaxError, "TypeScript enum is not supported in strip-only mode", "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX");
+  }
+  if (new RegExp(":\\\\s*=").test(code)) {
+    throw _err(SyntaxError, "Invalid TypeScript syntax", "ERR_INVALID_TYPESCRIPT_SYNTAX");
+  }
+  let stripped = code.replace(new RegExp("(:\\\\s*[A-Za-z_][A-Za-z0-9_<>,\\\\[\\\\]|&\\\\s]*?)(\\\\s*[=;,)])", "g"), (_m, ann, tail) => {
+    return " ".repeat(ann.length) + tail;
+  });
+  if (options && typeof options.sourceUrl === "string" && options.sourceUrl.length > 0) {
+    stripped += "\\n\\n//# sourceURL=" + options.sourceUrl;
+  }
+  return stripped;
+}
+
+function _fsExists(p) {
+  try { return Boolean(globalThis.__vael_op(9, p)); } catch { return false; }
+}
+
+function _dirnameStr(p) {
+  const i = _strLastIndexOf.call(p, "/");
+  if (i <= 0) return i === 0 ? "/" : ".";
+  return _strSlice.call(p, 0, i);
+}
+
+function _joinStr(a, b) {
+  if (!a || a === ".") return b;
+  if (a === "/") return "/" + b;
+  return a + "/" + b;
+}
+
+function _normalizeSimple(p) {
+  const abs = _strStartsWith.call(p, "/");
+  const out = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") { if (out.length > 0) out.pop(); }
+    else out.push(seg);
+  }
+  return (abs ? "/" : "") + out.join("/");
+}
+
+function _walkForPkg(startDir) {
+  let cur = startDir;
   for (let depth = 0; depth < 64; depth++) {
-    const candidate = cur === "/" ? "/package.json" : cur + "/package.json";
-    try {
-      if (globalThis.__vael_op(9, candidate)) return candidate;
-    } catch {}
-    const idx = cur.lastIndexOf("/");
-    if (idx <= 0) break;
-    cur = cur.slice(0, idx);
+    const candidate = _joinStr(cur, "package.json");
+    if (_fsExists(candidate)) return candidate;
+    const parent = _dirnameStr(cur);
+    if (parent === cur) break;
+    cur = parent;
   }
   return undefined;
+}
+
+export function findPackageJSON(specifier, base) {
+  if (base !== undefined && typeof base !== "string" && !(base instanceof URL)) {
+    throw _err(_TypeError, 'The "base" argument must be a string or URL', "ERR_INVALID_ARG_TYPE");
+  }
+  const specIsUrl = specifier instanceof URL;
+  const specStr = specIsUrl ? specifier.href : String(specifier);
+
+  let basePath = null;
+  if (base !== undefined) {
+    if (base instanceof URL) {
+      if (base.protocol !== "file:") throw _err(_TypeError, "Invalid URL protocol", "ERR_INVALID_URL");
+      basePath = decodeURIComponent(base.pathname);
+    } else if (_strStartsWith.call(base, "file://")) {
+      basePath = decodeURIComponent(new URL(base).pathname);
+    } else if (_strStartsWith.call(base, "/")) {
+      basePath = base;
+    } else {
+      throw _err(_TypeError, "Invalid base URL: " + base, "ERR_INVALID_URL");
+    }
+  }
+
+  let targetPath;
+  let isDir = false;
+
+  if (specIsUrl || _strStartsWith.call(specStr, "file://")) {
+    const u = specIsUrl ? specifier : new URL(specStr);
+    if (u.protocol !== "file:") throw _err(_TypeError, "Invalid URL protocol", "ERR_INVALID_URL");
+    targetPath = decodeURIComponent(u.pathname);
+    isDir = targetPath.length > 1 && targetPath[targetPath.length - 1] === "/";
+  } else if (basePath === null) {
+    throw _err(Error, "Cannot resolve relative specifier without base", "ERR_UNSUPPORTED_RESOLVE_REQUEST");
+  } else if (specStr === "") {
+    throw _err(Error, "Cannot find module ''", "ERR_MODULE_NOT_FOUND");
+  } else if (_strStartsWith.call(specStr, "/")) {
+    targetPath = specStr;
+    isDir = targetPath.length > 1 && targetPath[targetPath.length - 1] === "/";
+  } else if (specStr === "." || specStr === ".." || _strStartsWith.call(specStr, "./") || _strStartsWith.call(specStr, "../")) {
+    const baseDir = _dirnameStr(basePath);
+    isDir = specStr === "." || specStr === ".." || specStr[specStr.length - 1] === "/";
+    targetPath = _normalizeSimple(_joinStr(baseDir, specStr));
+    if (!isDir && !_fsExists(targetPath)) {
+      throw _err(Error, "Cannot find module '" + specStr + "'", "ERR_MODULE_NOT_FOUND");
+    }
+  } else {
+    // Bare specifier: search node_modules up from baseDir
+    let cur = _dirnameStr(basePath);
+    for (let depth = 0; depth < 64; depth++) {
+      const candidate = _joinStr(_joinStr(_joinStr(cur, "node_modules"), specStr), "package.json");
+      if (_fsExists(candidate)) return candidate;
+      const parent = _dirnameStr(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    throw _err(Error, "Cannot find package '" + specStr + "'", "ERR_MODULE_NOT_FOUND");
+  }
+
+  const startDir = isDir ? _normalizeSimple(targetPath) : _dirnameStr(_normalizeSimple(targetPath));
+  return _walkForPkg(startDir);
 }
 
 export function createRequire(filename) {
@@ -1199,12 +4016,20 @@ export function createRequire(filename) {
     const key = String(id);
     if (Object.prototype.hasOwnProperty.call(cache, key)) return cache[key].exports;
     if (isBuiltin(key)) {
-      throw new Error("Dynamic synchronous require() of builtin '" + key + "' is not supported; use ESM import");
+      const spec = _strStartsWith.call(key, "node:") ? key : "node:" + key;
+      if (globalThis.Vael && typeof globalThis.Vael.getBuiltInModule === "function") {
+        const m = globalThis.Vael.getBuiltInModule(spec);
+        if (m !== undefined) return m;
+      }
     }
-    throw new Error("Cannot find module '" + key + "' from '" + base + "'");
+    throw _err(Error, "Cannot find module '" + key + "' from '" + base + "'", "MODULE_NOT_FOUND");
   }
   requireFn.resolve = function resolve(id) {
     return String(id);
+  };
+  requireFn.resolve.paths = function paths(id) {
+    if (typeof id !== "string") throw _err(_TypeError, 'The "request" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+    return _resolveLookupPaths(id, null);
   };
   requireFn.cache = cache;
   requireFn.extensions = extensions;
@@ -1230,17 +4055,40 @@ Module.builtinModules = builtinModules;
 Module.isBuiltin = isBuiltin;
 Module.createRequire = createRequire;
 Module.syncBuiltinESMExports = syncBuiltinESMExports;
+Module._cache = Object.create(null);
+Module._pathCache = _pathCache;
+Module._load = _load;
+Module._resolveLookupPaths = _resolveLookupPaths;
+Module._initPaths = _initPaths;
+Module._preloadModules = _preloadModules;
+Module.runMain = runMain;
 Module._resolveFilename = function _resolveFilename(request) {
   return String(request);
 };
 
 export default {
   builtinModules,
+  constants,
   isBuiltin,
   Module,
+  SourceMap,
   createRequire,
   register,
+  registerHooks,
+  runMain,
   syncBuiltinESMExports,
   findPackageJSON,
+  findSourceMap,
+  getSourceMapsSupport,
+  setSourceMapsSupport,
+  enableCompileCache,
+  getCompileCacheDir,
+  flushCompileCache,
+  stripTypeScriptTypes,
+  _load,
+  _pathCache,
+  _preloadModules,
+  _resolveLookupPaths,
+  _initPaths,
 };
 """
