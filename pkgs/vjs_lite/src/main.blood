@@ -184,6 +184,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         let in_buf = std.bytes.Bytes.new()
         let _ = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
         let raw = in_buf.to_str() ?? ""
+        let srv = vaeljs.lsp.LspServer.new()
         let pos: u64 = 0
         while pos < raw.len() {
             let slice_b = std.bytes.Bytes.with_capacity(raw.len() - pos)
@@ -197,7 +198,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 }
             }
             pos += consumed
-            if vaeljs.lsp.handle_message(body) is .Some(resp_body) {
+            if srv.handle_message(body) is .Some(resp_body) {
                 let resp = vaeljs.lsp.encode_frame(resp_body)
                 let rb = std.bytes.Bytes.with_capacity(resp.len())
                 rb.push_str(resp)

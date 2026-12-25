@@ -77,12 +77,19 @@ export default { URL, URLSearchParams, fileURLToPath, pathToFileURL };
 """
 
 pub const MOD_NODE_OS_JS: str = """
-import { platform as _plat, arch as _arch, isWindows, EOL as _eol } from "vael:os";
+import { platform as _plat, arch as _arch, EOL as _eol } from "vael:os";
 export const EOL = _eol;
 export function platform() { return _plat; }
 export function arch() { return _arch; }
-export function tmpdir() { return isWindows ? "C:\\\\Windows\\\\Temp" : "/tmp"; }
-export default { EOL, platform, arch, tmpdir };
+export function hostname() { return String(globalThis.__vael_op(37, "hostname")); }
+export function homedir() { return String(globalThis.__vael_op(37, "homedir")); }
+export function tmpdir() { return String(globalThis.__vael_op(37, "tmpdir")); }
+export function cpus() {
+  const n = Math.max(1, Number(globalThis.__vael_op(37, "cpus")));
+  return Array.from({ length: n }, () => ({ model: "cpu", speed: 0 }));
+}
+export function availableParallelism() { return Math.max(1, Number(globalThis.__vael_op(37, "cpus"))); }
+export default { EOL, platform, arch, hostname, homedir, tmpdir, cpus, availableParallelism };
 """
 
 pub const MOD_NODE_PROCESS_JS: str = """
@@ -107,19 +114,41 @@ export function readFileSync(path, _opts) { return globalThis.__vael_op(7, Strin
 export function writeFileSync(path, data) { globalThis.__vael_op(8, String(path), String(data)); }
 export function existsSync(path) { return Boolean(globalThis.__vael_op(9, String(path))); }
 export function mkdirSync(path) { globalThis.__vael_op(10, String(path)); }
+export function statSync(path) {
+  const raw = JSON.parse(globalThis.__vael_op(39, "stat", String(path)));
+  return {
+    size: raw.size,
+    isFile: () => Boolean(raw.isFile),
+    isDirectory: () => Boolean(raw.isDirectory),
+  };
+}
+export function readdirSync(path) { return JSON.parse(globalThis.__vael_op(39, "readdir", String(path))); }
+export function rmSync(path, opts = {}) { globalThis.__vael_op(39, "rm", String(path), Boolean(opts && opts.recursive)); }
+export function unlinkSync(path) { rmSync(path, { recursive: false }); }
+export function renameSync(src, dst) { globalThis.__vael_op(39, "rename", String(src), String(dst)); }
+export function copyFileSync(src, dst) { globalThis.__vael_op(39, "copy", String(src), String(dst)); }
 export const promises = {
   readFile: async (p, o) => readFileSync(p, o),
   writeFile: async (p, d) => writeFileSync(p, d),
   mkdir: async (p) => mkdirSync(p),
+  stat: async (p) => statSync(p),
+  readdir: async (p) => readdirSync(p),
+  rm: async (p, o) => rmSync(p, o),
+  unlink: async (p) => unlinkSync(p),
+  rename: async (s, d) => renameSync(s, d),
+  copyFile: async (s, d) => copyFileSync(s, d),
 };
-export default { readFileSync, writeFileSync, existsSync, mkdirSync, promises };
+export default {
+  readFileSync, writeFileSync, existsSync, mkdirSync,
+  statSync, readdirSync, rmSync, unlinkSync, renameSync, copyFileSync,
+  promises,
+};
 """
 
 pub const MOD_NODE_FS_PROMISES_JS: str = """
-export async function readFile(path, _opts) { return globalThis.__vael_op(7, String(path)); }
-export async function writeFile(path, data) { globalThis.__vael_op(8, String(path), String(data)); }
-export async function mkdir(path) { globalThis.__vael_op(10, String(path)); }
-export default { readFile, writeFile, mkdir };
+import { promises } from "node:fs";
+export const { readFile, writeFile, mkdir, stat, readdir, rm, unlink, rename, copyFile } = promises;
+export default promises;
 """
 
 pub const MOD_NODE_CRYPTO_JS: str = """

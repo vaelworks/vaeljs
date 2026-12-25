@@ -371,6 +371,168 @@ pub fn vael_lite_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let r = info.new_uint8_array(decomp.view_of())?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 30 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.gzip_compress(raw.view_of())
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 31 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.gunzip_decompress(raw.view_of()) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 32 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.deflate_zlib(raw.view_of())
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 33 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.inflate_zlib(raw.view_of()) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 34 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.deflate_raw(raw.view_of())
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 35 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.inflate_raw(raw.view_of()) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 36 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let raw = a1.as_bytes()?
+                    let out = vaeljs.std.brotli_decompress(raw.view_of()) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_uint8_array(out.view_of())?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 37 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let sub = a1.as_str()?
+                    provide { vaeljs.os_native.Native } {
+                        if sub == "isatty" {
+                            let a2 = info.arg(2u32)?
+                            defer a2.close()
+                            let fd = a2.as_f64()?.to_i32()
+                            let r = info.new_bool(vaeljs.os_native.is_tty(fd))?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "hostname" {
+                            let r = info.new_string(vaeljs.os_native.hostname())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "cpus" {
+                            let r = info.new_number(vaeljs.os_native.cpu_count().to_f64())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "homedir" {
+                            let r = info.new_string(vaeljs.os_native.homedir())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else if sub == "tmpdir" {
+                            let r = info.new_string(vaeljs.os_native.tmpdir())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else {
+                            info.set_error("unknown os_native sub-op")
+                            return -1i32
+                        }
+                    }
+                } else if op_id == 38 {
+                    if (perm_mask & PERM_NET) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: net access denied"); return -1i32 }
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let host = a1.as_str()?
+                    let res = provide { vaeljs.os_native.Native } {
+                        vaeljs.os_native.dns_lookup(host) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    }
+                    let json = "{\"address\":${vaeljs.swc.js_string_literal(res.address)},\"family\":${res.family}}"
+                    let r = info.new_string(json)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 39 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let sub = a1.as_str()?
+                    let p1 = a2.as_str()?
+                    if sub == "stat" {
+                        if (perm_mask & PERM_READ) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read access denied"); return -1i32 }
+                        let json = vaeljs.os_native.stat_json(p1) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let r = info.new_string(json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "readdir" {
+                        if (perm_mask & PERM_READ) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read access denied"); return -1i32 }
+                        let json = vaeljs.os_native.readdir_json(p1) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let r = info.new_string(json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "rm" {
+                        if (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: write access denied"); return -1i32 }
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        let rec = a3.as_bool()?
+                        vaeljs.os_native.remove_path(p1, rec) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else if sub == "rename" {
+                        if (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: write access denied"); return -1i32 }
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        let p2 = a3.as_str()?
+                        vaeljs.os_native.rename_path(p1, p2) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else if sub == "copy" {
+                        if (perm_mask & PERM_READ) == 0u64 || (perm_mask & PERM_WRITE) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: read/write access denied"); return -1i32 }
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        let p2 = a3.as_str()?
+                        vaeljs.os_native.copy_file(p1, p2) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    } else {
+                        info.set_error("unknown fs_extra sub-op")
+                        return -1i32
+                    }
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

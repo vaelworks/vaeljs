@@ -280,6 +280,8 @@ test "lite_core parity: executes portable JS conformance suite under tests/js/" 
                 "tests/js/node/runtime.test.js",
                 "tests/js/node/net_vm_zlib.test.js",
                 "tests/js/node/net_path_edge.test.js",
+                "tests/js/node/zlib.test.js",
+                "tests/js/node/fs_dns_tty_os.test.js",
                 "tests/js/node/test_skip.test.js",
                 "tests/js/ffi/ffi.test.js",
                 "tests/js/esm/esm_regexp.test.js",

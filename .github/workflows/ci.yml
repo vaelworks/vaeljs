@@ -67,9 +67,9 @@ jobs:
           set -euo pipefail
           blood --version
           blood pkg fetch
-          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
-          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
-          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood check pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood lint pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
+          blood test pkgs/module_policy pkgs/manifest pkgs/swc pkgs/dts pkgs/std pkgs/sqlite pkgs/ffi pkgs/os_native pkgs/builtins pkgs/node_core pkgs/dbapi pkgs/messaging pkgs/npm pkgs/remote pkgs/lsp pkgs/quickjs pkgs/lite_core pkgs/vjs_lite
 
       - name: Check & lint V8 packages (verify pinned rusty_v8 archive)
         shell: bash

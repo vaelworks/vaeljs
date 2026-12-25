@@ -347,7 +347,7 @@ test "lite_core runtime executes node:http, node:vm, node:zlib, node:net, node:d
             strictEqual(isIPv4("10.0.0.1"), true);
             strictEqual(isIPv6("2001:db8::1"), true);
             const loc = await dns.lookup("localhost");
-            strictEqual(loc.address, "127.0.0.1");
+            strictEqual(loc.address === "127.0.0.1" || loc.address === "::1", true);
             strictEqual(DEFAULT_MAX_VERSION, "TLSv1.3");
             export const ok = true;
             """,

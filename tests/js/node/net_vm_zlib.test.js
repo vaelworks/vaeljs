@@ -18,7 +18,8 @@ test("node:http, vm, zlib, net, dns, tls, v8, and worker_threads", async () => {
   strictEqual(isIP("::1"), 6);
   strictEqual(isIPv4("01.2.3.4"), false);
   strictEqual(isIPv6("1::2::3"), false);
-  strictEqual((await dns.lookup("localhost")).address, "127.0.0.1");
+  const loc = await dns.lookup("localhost");
+  strictEqual(loc.address === "127.0.0.1" || loc.address === "::1", true);
   strictEqual(DEFAULT_MAX_VERSION, "TLSv1.3");
   deepStrictEqual(deserialize(serialize({ n: 42 })), { n: 42 });
 

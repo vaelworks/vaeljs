@@ -9,6 +9,7 @@ Package {
     deps: [
         Dep { name: "vaeljs.v8", allow_ffi: true }
         Dep { name: "vaeljs.ffi", allow_ffi: true }
+        Dep { name: "vaeljs.os_native", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "vaeljs.builtins" }
         Dep { name: "vaeljs.node_core" }
         Dep { name: "vaeljs.module_policy" }

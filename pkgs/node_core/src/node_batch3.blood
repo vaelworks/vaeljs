@@ -86,20 +86,45 @@ export function crc32(data, value = 0) {
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
-export default { constants, crc32 };
+function _toBytes(input) {
+  if (typeof input === "string") return new globalThis.TextEncoder().encode(input);
+  if (input instanceof Uint8Array) return input;
+  return new Uint8Array(input);
+}
+export function gzipSync(data) { return globalThis.__vael_op(30, _toBytes(data)); }
+export function gunzipSync(data) { return globalThis.__vael_op(31, _toBytes(data)); }
+export function deflateSync(data) { return globalThis.__vael_op(32, _toBytes(data)); }
+export function inflateSync(data) { return globalThis.__vael_op(33, _toBytes(data)); }
+export function deflateRawSync(data) { return globalThis.__vael_op(34, _toBytes(data)); }
+export function inflateRawSync(data) { return globalThis.__vael_op(35, _toBytes(data)); }
+export function brotliDecompressSync(data) { return globalThis.__vael_op(36, _toBytes(data)); }
+export default {
+  constants,
+  crc32,
+  gzipSync,
+  gunzipSync,
+  deflateSync,
+  inflateSync,
+  deflateRawSync,
+  inflateRawSync,
+  brotliDecompressSync,
+};
 """
 
 pub const MOD_NODE_DNS_JS: str = """
 export const ADDRCONFIG = 32;
 export const V4MAPPED = 8;
 export function lookup(hostname, cb) {
-  if (hostname === "localhost") { cb(null, "127.0.0.1", 4); return; }
-  cb(new Error("ENOTFOUND " + hostname));
+  try {
+    const res = JSON.parse(globalThis.__vael_op(38, String(hostname)));
+    cb(null, res.address, res.family);
+  } catch (err) {
+    cb(err);
+  }
 }
 export const promises = {
   async lookup(hostname) {
-    if (hostname === "localhost") return { address: "127.0.0.1", family: 4 };
-    throw new Error("ENOTFOUND " + hostname);
+    return JSON.parse(globalThis.__vael_op(38, String(hostname)));
   },
 };
 export default { ADDRCONFIG, V4MAPPED, lookup, promises };

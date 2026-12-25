@@ -233,7 +233,9 @@ priv fn load_npm_module(
             std.Malformed { .. } => fail Error.Io { path: pkg_json_path.clone(), detail: "package.json is not valid UTF-8" },
         }
         pkg_type = vaeljs.npm.parse_package_type(pj)
-        if extract_pkg_entry(pj) is .Some(entry) {
+        if vaeljs.npm.resolve_package_export(pj, parsed.subpath) is .Some(exp_entry) {
+            main_rel = exp_entry
+        } else if extract_pkg_entry(pj) is .Some(entry) {
             main_rel = entry
         }
     }

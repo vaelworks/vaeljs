@@ -146,9 +146,9 @@ export default globalThis.console;
 """
 
 pub const MOD_NODE_TTY_JS: str = """
-export function isatty(_fd) { return false; }
-export class ReadStream { constructor() { this.isTTY = false; } }
-export class WriteStream { constructor() { this.isTTY = false; } }
+export function isatty(fd) { return Boolean(globalThis.__vael_op(37, "isatty", Number(fd))); }
+export class ReadStream { constructor(fd = 0) { this.fd = fd; this.isTTY = isatty(fd); } }
+export class WriteStream { constructor(fd = 1) { this.fd = fd; this.isTTY = isatty(fd); } }
 export default { isatty, ReadStream, WriteStream };
 """
 
