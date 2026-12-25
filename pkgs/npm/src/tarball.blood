@@ -1,0 +1,403 @@
+/// Tarball USTAR extraction and cryptographic integrity verification for `vaeljs.npm`.
+namespace vaeljs.npm
+
+/// Maximum size of a single extracted file in a tarball (16 MiB).
+pub const MAX_TARBALL_FILE_BYTES: u64 = 16_777_216
+
+/// Maximum total extracted byte size across all entries in a tarball (64 MiB).
+pub const MAX_TARBALL_TOTAL_BYTES: u64 = 67_108_864
+
+/// Maximum number of entries allowed in a single tarball.
+pub const MAX_TARBALL_ENTRIES: u64 = 8_192
+
+/// A single extracted file from an npm tarball.
+@derive(Eq, Show)
+pub struct TarEntry {
+    pub path: str,
+    pub data: Vec<u8>,
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+/// Verifies `data` against a 64-character hexadecimal SHA-256 digest using
+/// constant-time comparison (`std.crypto.ct_eq`).
+pub fn verify_sha256_hex(data: [u8], expected_hex: str) fails { NpmError } {
+    if expected_hex.len() != 64 {
+        fail NpmError.InvalidIntegrity { reason: "expected 64-character SHA-256 hex digest" }
+    }
+    let expected_bytes = std.enc.hex_decode_vec(expected_hex) catch {
+        _ => fail NpmError.InvalidIntegrity { reason: "invalid hexadecimal characters in SHA-256 digest" },
+    }
+    if expected_bytes.len() != 32 {
+        fail NpmError.InvalidIntegrity { reason: "decoded SHA-256 digest must be 32 bytes" }
+    }
+    let actual = std.crypto.sha256(data)
+    if !std.crypto.ct_eq(actual[0..32], expected_bytes.view_of()) {
+        fail NpmError.IntegrityMismatch {
+            expected: expected_hex.clone(),
+            actual: std.enc.hex_32(actual),
+        }
+    }
+}
+
+/// Verifies `data` against a Subresource Integrity (SRI) string supporting
+/// `sha256-<base64>` and `sha512-<base64>` using constant-time comparison.
+///
+/// Rejects weak or unsupported algorithms (such as `sha1-` or `md5-`),
+/// malformed base64, wrong digest lengths, and digest mismatches.
+pub fn verify_sri(data: [u8], sri: str) fails { NpmError } {
+    if sri.starts_with("sha256-") {
+        let b64_len = sri.len() - 7
+        if b64_len == 0 {
+            fail NpmError.InvalidIntegrity { reason: "empty base64 digest in sha256 SRI" }
+        }
+        let b64_buf = std.bytes.Bytes.with_capacity(b64_len)
+        b64_buf.push_str(sri[7..sri.len()])
+        let expected_bytes = std.enc.base64_decode_vec(b64_buf.view_of(), .Standard) catch {
+            _ => fail NpmError.InvalidIntegrity { reason: "malformed base64 in sha256 SRI" },
+        }
+        if expected_bytes.len() != 32 {
+            fail NpmError.InvalidIntegrity { reason: "sha256 SRI must decode to 32 bytes" }
+        }
+        let actual = std.crypto.sha256(data)
+        if !std.crypto.ct_eq(actual[0..32], expected_bytes.view_of()) {
+            let actual_b64 = std.enc.base64_str(actual[0..32], .Standard)
+            fail NpmError.IntegrityMismatch {
+                expected: sri.clone(),
+                actual: "sha256-$actual_b64",
+            }
+        }
+        return
+    }
+
+    if sri.starts_with("sha512-") {
+        let b64_len = sri.len() - 7
+        if b64_len == 0 {
+            fail NpmError.InvalidIntegrity { reason: "empty base64 digest in sha512 SRI" }
+        }
+        let b64_buf = std.bytes.Bytes.with_capacity(b64_len)
+        b64_buf.push_str(sri[7..sri.len()])
+        let expected_bytes = std.enc.base64_decode_vec(b64_buf.view_of(), .Standard) catch {
+            _ => fail NpmError.InvalidIntegrity { reason: "malformed base64 in sha512 SRI" },
+        }
+        if expected_bytes.len() != 64 {
+            fail NpmError.InvalidIntegrity { reason: "sha512 SRI must decode to 64 bytes" }
+        }
+        let actual = std.crypto.sha512(data)
+        if !std.crypto.ct_eq(actual[0..64], expected_bytes.view_of()) {
+            let actual_b64 = std.enc.base64_str(actual[0..64], .Standard)
+            fail NpmError.IntegrityMismatch {
+                expected: sri.clone(),
+                actual: "sha512-$actual_b64",
+            }
+        }
+        return
+    }
+
+    fail NpmError.InvalidIntegrity {
+        reason: "unsupported or malformed SRI integrity string (expected `sha256-...` or `sha512-...`)",
+    }
+}
+
+priv fn is_zero_block(block: [u8]) -> bool {
+    for i in 0..block.len() {
+        if block[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_tar_octal(field: [u8], field_name: str) -> u64 fails { NpmError } {
+    let start: u64 = 0
+    while start < field.len() && (field[start] == ' ' || field[start] == 0u8) {
+        start += 1
+    }
+    let end = field.len()
+    while end > start && (field[end - 1] == ' ' || field[end - 1] == 0u8) {
+        end -= 1
+    }
+    if start == end {
+        fail NpmError.InvalidTarball { reason: "empty octal field `$field_name`" }
+    }
+    let acc: u64 = 0
+    for i in start..end {
+        let b = field[i]
+        if b < '0' || b > '7' {
+            fail NpmError.InvalidTarball { reason: "invalid octal digit in `$field_name`" }
+        }
+        let digit = (b - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - digit) / 8u64 {
+            fail NpmError.SizeLimitExceeded { reason: "octal overflow in `$field_name`" }
+        }
+        acc = acc * 8u64 + digit
+    }
+    acc
+}
+
+priv fn verify_tar_header_checksum(header: [u8]) fails { NpmError } {
+    let expected = parse_tar_octal(header[148..156], "checksum")?
+    let sum: u64 = 0
+    for i in 0..512 {
+        if i >= 148 && i < 156 {
+            sum += 0x20u64
+        } else {
+            sum += header[i].to_u64()
+        }
+    }
+    if sum != expected {
+        fail NpmError.InvalidTarball { reason: "tar header checksum mismatch" }
+    }
+}
+
+priv fn extract_tar_cstring(field: [u8]) -> str fails { NpmError } {
+    let end: u64 = field.len()
+    let saw_nul = false
+    for i in 0..field.len() {
+        let b = field[i]
+        if !saw_nul {
+            if b == 0u8 {
+                end = i
+                saw_nul = true
+            }
+        } else if b != 0u8 {
+            fail NpmError.UnsafePath { path: "", reason: "embedded NUL byte in tar path field" }
+        }
+    }
+    if end == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(field[0..end])
+    out.to_str() catch {
+        _ => fail NpmError.UnsafePath { path: "", reason: "tar path is not valid UTF-8" },
+    }
+}
+
+priv fn sanitize_tar_path(raw_path: str, is_dir: bool) -> str fails { NpmError } {
+    if raw_path.is_empty() {
+        fail NpmError.UnsafePath { path: raw_path.clone(), reason: "empty tar entry path" }
+    }
+    for i in 0..raw_path.len() {
+        let b = raw_path.byte(i)
+        if b == 0u8 {
+            fail NpmError.UnsafePath { path: raw_path.clone(), reason: "NUL byte in tar path" }
+        }
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail NpmError.UnsafePath { path: raw_path.clone(), reason: "control character in tar path" }
+        }
+        if b == '\\' {
+            fail NpmError.UnsafePath { path: raw_path.clone(), reason: "backslash not permitted in tar path" }
+        }
+    }
+    if raw_path.starts_with("/") {
+        fail NpmError.UnsafePath { path: raw_path.clone(), reason: "absolute path not permitted in tarball" }
+    }
+
+    // Reject any `..` traversal segment BEFORE stripping `package/` or `./`.
+    for seg in raw_path.split("/") {
+        if seg == ".." {
+            fail NpmError.UnsafePath { path: raw_path.clone(), reason: "path traversal (`..`) not permitted in tarball" }
+        }
+    }
+
+    let p = raw_path.clone()
+    // Strip leading `./` if present.
+    if p.starts_with("./") {
+        let b = std.bytes.Bytes.with_capacity(p.len() - 2)
+        b.push_str(p[2..p.len()])
+        p = b.to_str() ?? ""
+    }
+
+    // Strip leading `package/` prefix from npm tarballs.
+    if p.starts_with("package/") {
+        let b = std.bytes.Bytes.with_capacity(p.len() - 8)
+        b.push_str(p[8..p.len()])
+        p = b.to_str() ?? ""
+    } else if is_dir && (p == "package" || p == ".") {
+        return ""
+    }
+
+    if is_dir {
+        if p.ends_with("/") {
+            let b = std.bytes.Bytes.with_capacity(p.len() - 1)
+            b.push_str(p[0..(p.len() - 1)])
+            p = b.to_str() ?? ""
+        }
+        if p.is_empty() {
+            return ""
+        }
+    } else {
+        if p.is_empty() || p.ends_with("/") {
+            fail NpmError.UnsafePath { path: raw_path.clone(), reason: "empty or trailing-slash file path" }
+        }
+    }
+
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail NpmError.UnsafePath { path: raw_path.clone(), reason: "invalid path segment in tarball entry" }
+        }
+    }
+
+    p
+}
+
+priv fn is_ustar_header(header: [u8]) -> bool {
+    header[257] == 'u'
+        && header[258] == 's'
+        && header[259] == 't'
+        && header[260] == 'a'
+        && header[261] == 'r'
+        && header[262] == 0u8
+        && header[263] == '0'
+        && header[264] == '0'
+}
+
+priv fn record_parent_dirs(
+    path: str,
+    seen_files: Map<str, bool>,
+    mut seen_dirs: Map<str, bool>,
+) fails { NpmError } {
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            let pb = std.bytes.Bytes.with_capacity(i)
+            pb.push_str(path[0..i])
+            let parent = pb.to_str() ?? ""
+            if seen_files.contains_str(parent) {
+                fail NpmError.InvalidTarball { reason: "path collision between file and directory `$parent`" }
+            }
+            if !seen_dirs.contains_str(parent) {
+                seen_dirs.insert(parent, true)
+            }
+        }
+    }
+}
+
+/// Parses a USTAR tar archive from `tar_bytes` and returns all extracted regular
+/// file entries.
+///
+/// Enforces USTAR header checksums, rejects symlinks/hardlinks/devices/FIFOs,
+/// rejects path traversal/absolute paths/backslashes/control characters/NULs,
+/// strips leading `package/` (and `./package/`), rejects duplicate file paths
+/// and file-vs-directory collisions, and enforces per-file (16 MiB), total
+/// (64 MiB), and entry count (8192) caps.
+pub fn extract_tar(tar_bytes: [u8]) -> Vec<TarEntry> fails { NpmError } {
+    if tar_bytes.len() == 0 || tar_bytes.len() % 512 != 0 {
+        fail NpmError.InvalidTarball { reason: "tar archive must be non-empty and 512-byte aligned" }
+    }
+
+    let entries: Vec<TarEntry> = []
+    let seen_files = Map.new<str, bool>()
+    let seen_dirs = Map.new<str, bool>()
+    let total_bytes: u64 = 0
+    let entry_count: u64 = 0
+    let offset: u64 = 0
+    let saw_eof = false
+
+    while offset < tar_bytes.len() {
+        let header = tar_bytes[offset..(offset + 512)]
+        if is_zero_block(header) {
+            if tar_bytes.len() - offset < 1024 {
+                fail NpmError.InvalidTarball { reason: "truncated tar EOF zero blocks" }
+            }
+            let second_zero = tar_bytes[(offset + 512)..(offset + 1024)]
+            if !is_zero_block(second_zero) {
+                fail NpmError.InvalidTarball { reason: "expected two consecutive zero blocks at tar EOF" }
+            }
+            saw_eof = true
+            break
+        }
+
+        verify_tar_header_checksum(header)?
+
+        entry_count += 1
+        if entry_count > MAX_TARBALL_ENTRIES {
+            fail NpmError.SizeLimitExceeded { reason: "tarball exceeds maximum entry count ($MAX_TARBALL_ENTRIES)" }
+        }
+
+        let name = extract_tar_cstring(header[0..100])?
+        let prefix = if is_ustar_header(header) {
+            extract_tar_cstring(header[345..500])?
+        } else {
+            ""
+        }
+        let raw_path = if prefix.is_empty() { name } else { "$prefix/$name" }
+
+        let size = parse_tar_octal(header[124..136], "size")?
+        let typeflag = header[156]
+
+        let is_file = typeflag == '0' || typeflag == 0u8
+        let is_dir = typeflag == '5'
+        if !is_file && !is_dir {
+            fail NpmError.UnsupportedEntryType { path: raw_path, typeflag }
+        }
+
+        if size > MAX_TARBALL_FILE_BYTES {
+            fail NpmError.SizeLimitExceeded { reason: "tar entry `$raw_path` exceeds 16 MiB file size limit" }
+        }
+        if total_bytes > MAX_TARBALL_TOTAL_BYTES - size {
+            fail NpmError.SizeLimitExceeded { reason: "tarball exceeds 64 MiB total extracted size limit" }
+        }
+
+        let clean_path = sanitize_tar_path(raw_path, is_dir)?
+
+        offset += 512
+        let padded_size = ((size + 511) / 512) * 512
+        if tar_bytes.len() - offset < padded_size {
+            fail NpmError.InvalidTarball { reason: "truncated tar entry payload" }
+        }
+
+        if is_dir {
+            if size != 0 {
+                fail NpmError.InvalidTarball { reason: "directory tar entry must have zero size" }
+            }
+            if !clean_path.is_empty() {
+                if seen_files.contains_str(clean_path) {
+                    fail NpmError.InvalidTarball { reason: "directory entry `$clean_path` collides with existing file" }
+                }
+                record_parent_dirs(clean_path, seen_files, mut seen_dirs)?
+                if !seen_dirs.contains_str(clean_path) {
+                    seen_dirs.insert(clean_path, true)
+                }
+            }
+            offset += padded_size
+            continue
+        }
+
+        if seen_files.contains_str(clean_path) {
+            fail NpmError.InvalidTarball { reason: "duplicate file path `$clean_path` in tarball" }
+        }
+        if seen_dirs.contains_str(clean_path) {
+            fail NpmError.InvalidTarball { reason: "file entry `$clean_path` collides with existing directory" }
+        }
+        record_parent_dirs(clean_path, seen_files, mut seen_dirs)?
+        seen_files.insert(clean_path.clone(), true)
+
+        let data: Vec<u8> = Vec.with_capacity(size)
+        for i in 0..size {
+            data.push(tar_bytes[offset + i])
+        }
+        total_bytes += size
+        entries.push(TarEntry { path: clean_path, data })
+        offset += padded_size
+    }
+
+    if !saw_eof {
+        fail NpmError.InvalidTarball { reason: "tar archive missing EOF zero blocks" }
+    }
+
+    entries
+}
+
+/// Decompresses a gzip-compressed `.tgz` npm tarball via `std.compress.gzip.decompress`
+/// (capped at 64 MiB) and extracts its USTAR entries via [[extract_tar]].
+pub fn extract_tgz(tgz_bytes: [u8]) -> Vec<TarEntry> fails { NpmError } {
+    let tar_bytes = std.compress.gzip.decompress(tgz_bytes, MAX_TARBALL_TOTAL_BYTES) catch {
+        e => fail NpmError.DecompressFailed { reason: std.text.show(e) },
+    }
+    extract_tar(tar_bytes.view_of())?
+}

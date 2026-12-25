@@ -1,0 +1,551 @@
+/// Content-Addressable Store (CAS) extraction and `node_modules` materialization for `vaeljs.npm`.
+namespace vaeljs.npm
+
+/// Maximum directory recursion depth permitted when materializing CAS trees.
+priv const MAX_CAS_COPY_DEPTH: u32 = 64
+
+priv fn join_fs_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        "$base$rel"
+    } else {
+        "$base/$rel"
+    }
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let .Some(idx) = last_slash else { return .None }
+    if idx == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(idx)
+    out.push_str(path[0..idx])
+    .Some(out.to_str() ?? "")
+}
+
+priv fn validate_relative_subpath(rel: str) fails { NpmError } {
+    if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") {
+        fail NpmError.UnsafePath { path: rel.clone(), reason: "path must be a non-empty relative path" }
+    }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail NpmError.UnsafePath { path: rel.clone(), reason: "path contains forbidden characters" }
+        }
+    }
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail NpmError.UnsafePath { path: rel.clone(), reason: "path contains invalid or traversal segment" }
+        }
+    }
+}
+
+priv fn ensure_real_dir(path: str) needs { std.sys.Fs } fails { NpmError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath { path: path.clone(), reason: "symlink not permitted in directory path" }
+        }
+        if st.kind != .Dir {
+            fail NpmError.UnsafePath { path: path.clone(), reason: "non-directory stands in directory path" }
+        }
+        return
+    }
+    let created = try {
+        std.sys.Fs.create_dir(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        e => fail NpmError.IoError { operation: "create_dir", reason: std.text.show(e) },
+    }
+    if !created {
+        let st = std.sys.Fs.lstat(path) catch {
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath { path: path.clone(), reason: "symlink not permitted in directory path" }
+        }
+        if st.kind != .Dir {
+            fail NpmError.UnsafePath { path: path.clone(), reason: "non-directory stands in directory path" }
+        }
+    }
+}
+
+priv fn ensure_root_real_dir(root: str) needs { std.sys.Fs } fails { NpmError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(root)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    if st_opt is .Some(st) {
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath { path: root.clone(), reason: "root directory must not be a symlink" }
+        }
+        if st.kind != .Dir {
+            fail NpmError.UnsafePath { path: root.clone(), reason: "root path is not a directory" }
+        }
+        return
+    }
+    std.sys.Fs.make_dir_all(root) catch {
+        e => fail NpmError.IoError { operation: "make_dir_all", reason: std.text.show(e) },
+    }
+    let st = std.sys.Fs.lstat(root) catch {
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    if st.kind == .Symlink || st.kind != .Dir {
+        fail NpmError.UnsafePath { path: root.clone(), reason: "root path is not a real directory" }
+    }
+}
+
+/// Walks every path segment in `rel_path` beneath `root`, verifying via `lstat`
+/// that no segment is a symlink or non-directory and creating missing directories
+/// with `create_dir`.
+priv fn ensure_real_dir_chain(root: str, rel_path: str) needs { std.sys.Fs } fails { NpmError } {
+    ensure_root_real_dir(root)?
+    if rel_path.is_empty() {
+        return
+    }
+    validate_relative_subpath(rel_path)?
+    let cur = root.clone()
+    for seg in rel_path.split("/") {
+        cur = join_fs_path(cur, seg)
+        ensure_real_dir(cur)?
+    }
+}
+
+priv fn reject_existing_symlink_chain(root: str, rel_path: str) needs { std.sys.Fs } fails { NpmError } {
+    if rel_path.is_empty() {
+        return
+    }
+    validate_relative_subpath(rel_path)?
+    let cur = root.clone()
+    for seg in rel_path.split("/") {
+        cur = join_fs_path(cur, seg)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(cur)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        let .Some(st) = st_opt else { return }
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath { path: cur, reason: "symlink not permitted inside package directory" }
+        }
+        if st.kind != .Dir {
+            fail NpmError.UnsafePath { path: cur, reason: "non-directory stands in package directory path" }
+        }
+    }
+}
+
+priv fn is_valid_cas_version(version: str) -> bool {
+    if version.is_empty() || version == "." || version == ".." {
+        return false
+    }
+    let n = version.len()
+    for i in 0..n {
+        let b = version.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' {
+            return false
+        }
+        if b == '.' && i + 1 < n && version.byte(i + 1) == '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an npm package `name` (bare or `@scope/name`) and `version`,
+/// returning the safe CAS directory name `<safe_name>@<version>` where
+/// scoped `@scope/pkg` is encoded as `@scope+pkg`.
+pub fn safe_cas_dir_name(name: str, version: str) -> str fails { NpmError } {
+    if name.is_empty() {
+        fail NpmError.InvalidPackageName { name: name.clone(), reason: "package name must not be empty" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail NpmError.InvalidPackageName { name: name.clone(), reason: "package name contains forbidden characters" }
+        }
+    }
+
+    let safe_name = ""
+    if name.starts_with("@") {
+        let slash = name.find("/") catch {
+            NotFound { .. } => fail NpmError.InvalidPackageName {
+                name: name.clone(),
+                reason: "scoped package name must have form `@scope/name`",
+            },
+        }
+        // Reject any second slash in scoped name.
+        let extra_slash = name.find_from("/", slash + 1) catch { NotFound { .. } => name.len() }
+        if extra_slash < name.len() {
+            fail NpmError.InvalidPackageName {
+                name: name.clone(),
+                reason: "scoped package name must contain only one `/`",
+            }
+        }
+        let sc_b = std.bytes.Bytes.with_capacity(slash - 1)
+        sc_b.push_str(name[1..slash])
+        let scope = sc_b.to_str() ?? ""
+        let pkg_b = std.bytes.Bytes.with_capacity(name.len() - slash - 1)
+        pkg_b.push_str(name[(slash + 1)..name.len()])
+        let pkg = pkg_b.to_str() ?? ""
+        if !is_valid_npm_segment(scope) || !is_valid_npm_segment(pkg) {
+            fail NpmError.InvalidPackageName {
+                name: name.clone(),
+                reason: "invalid scoped package segments in `$name`",
+            }
+        }
+        safe_name = "@$scope+$pkg"
+    } else {
+        if !is_valid_npm_segment(name) {
+            fail NpmError.InvalidPackageName {
+                name: name.clone(),
+                reason: "invalid npm package name `$name`",
+            }
+        }
+        safe_name = name.clone()
+    }
+
+    if !is_valid_cas_version(version) {
+        fail NpmError.InvalidPackageName {
+            name: name.clone(),
+            reason: "invalid package version `$version`",
+        }
+    }
+
+    "$safe_name@$version"
+}
+
+priv fn has_hyphen(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == '-' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn create_unique_staging_dir(cas_root: str, tag: str) -> str needs { std.sys.Fs } fails { NpmError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    for attempt in 0..64 {
+        let candidate = join_fs_path(cas_root, ".stage-$tag-$pid-$nonce-$attempt")
+        let created = try {
+            std.sys.Fs.create_dir(candidate)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            e => fail NpmError.IoError { operation: "create_dir", reason: std.text.show(e) },
+        }
+        if created {
+            return candidate
+        }
+    }
+    fail NpmError.IoError { operation: "create_dir", reason: "unable to allocate unique CAS staging directory" }
+}
+
+priv fn unique_backup_path(cas_root: str, tag: str) -> str needs { std.sys.Fs } fails { NpmError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    for attempt in 0..64 {
+        let candidate = join_fs_path(cas_root, ".old-$tag-$pid-$nonce-$attempt")
+        let is_free = try {
+            let _ = std.sys.Fs.lstat(candidate)?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        if is_free {
+            return candidate
+        }
+    }
+    fail NpmError.IoError { operation: "rename", reason: "unable to allocate backup path for CAS publish" }
+}
+
+priv fn remove_tree_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Verifies `tgz_bytes` against `expected_sha256` (either SRI `sha256-...`/`sha512-...`
+/// or 64-character SHA-256 hex), extracts the tarball into a sibling staging directory
+/// under `cas_root`, and atomically publishes it into `<cas_root>/<safe_name>@<version>/`.
+///
+/// Integrity is verified strictly before decompression or any filesystem writes.
+/// Refuses symlinks at every directory component and cleans up staging directories on error.
+/// Returns the path `<cas_root>/<safe_name>@<version>`.
+pub fn extract_tarball_to_cas(
+    cas_root: str,
+    name: str,
+    version: str,
+    tgz_bytes: [u8],
+    expected_sha256: str,
+) -> str needs { std.sys.Fs } fails { NpmError } {
+    let dir_name = safe_cas_dir_name(name, version)?
+
+    // Verify cryptographic integrity BEFORE decompression or any filesystem mutation.
+    if has_hyphen(expected_sha256) {
+        verify_sri(tgz_bytes, expected_sha256)?
+    } else {
+        verify_sha256_hex(tgz_bytes, expected_sha256)?
+    }
+
+    let entries = extract_tgz(tgz_bytes)?
+
+    ensure_root_real_dir(cas_root)?
+    let pkg_dir = join_fs_path(cas_root, dir_name)
+
+    // If destination already exists, refuse symlinks / non-directories and any
+    // symlinked subdirectory along the extracted entry paths before staging.
+    let existing_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(pkg_dir)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    if existing_opt is .Some(st) {
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath { path: pkg_dir, reason: "CAS destination must not be a symlink" }
+        }
+        if st.kind != .Dir {
+            fail NpmError.UnsafePath { path: pkg_dir, reason: "CAS destination is not a directory" }
+        }
+        for entry in entries {
+            validate_relative_subpath(entry.path)?
+            if parent_dir_of(entry.path) is .Some(rel_parent) {
+                reject_existing_symlink_chain(pkg_dir, rel_parent)?
+            }
+        }
+    }
+
+    let stage_dir = create_unique_staging_dir(cas_root, dir_name)?
+    let staged = try {
+        for entry in entries {
+            validate_relative_subpath(entry.path)?
+            if parent_dir_of(entry.path) is .Some(rel_parent) {
+                ensure_real_dir_chain(stage_dir, rel_parent)?
+            }
+            let full_path = join_fs_path(stage_dir, entry.path)
+            std.sys.Fs.write_atomic(full_path, entry.data.view_of()) catch {
+                e => fail NpmError.IoError { operation: "write_atomic", reason: std.text.show(e) },
+            }
+        }
+
+        // Atomically publish `stage_dir` to `pkg_dir`.
+        let cur_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(pkg_dir)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        match cur_opt {
+            .None => {
+                std.sys.Fs.rename(stage_dir, pkg_dir) catch {
+                    e => fail NpmError.IoError { operation: "rename", reason: std.text.show(e) },
+                }
+            }
+            .Some(cur_st) => {
+                if cur_st.kind == .Symlink {
+                    fail NpmError.UnsafePath { path: pkg_dir, reason: "CAS destination must not be a symlink" }
+                }
+                if cur_st.kind != .Dir {
+                    fail NpmError.UnsafePath { path: pkg_dir, reason: "CAS destination is not a directory" }
+                }
+                let backup_dir = unique_backup_path(cas_root, dir_name)?
+                std.sys.Fs.rename(pkg_dir, backup_dir) catch {
+                    e => fail NpmError.IoError { operation: "rename", reason: std.text.show(e) },
+                }
+                let published = try {
+                    std.sys.Fs.rename(stage_dir, pkg_dir)?
+                    true
+                } catch {
+                    e => {
+                        // Best-effort restore of previous CAS directory if final rename fails.
+                        let _ = try { std.sys.Fs.rename(backup_dir, pkg_dir)?; true } catch { std.sys.IoError { .. } => false }
+                        fail NpmError.IoError { operation: "rename", reason: std.text.show(e) }
+                    }
+                }
+                if published {
+                    remove_tree_best_effort(backup_dir)
+                }
+            }
+        }
+        true
+    } catch {
+        e => {
+            remove_tree_best_effort(stage_dir)
+            fail e
+        }
+    }
+
+    if !staged {
+        fail NpmError.IoError { operation: "rename", reason: "CAS staging did not complete" }
+    }
+    pkg_dir
+}
+
+priv fn validate_dir_entry_name(name: str) fails { NpmError } {
+    if name.is_empty() || name == "." || name == ".." {
+        fail NpmError.UnsafePath { path: name.clone(), reason: "invalid directory entry name" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' {
+            fail NpmError.UnsafePath { path: name.clone(), reason: "forbidden character in directory entry name" }
+        }
+    }
+}
+
+priv fn copy_dir_recursive(src_dir: str, dest_dir: str, depth: u32) needs { std.sys.Fs } fails { NpmError } {
+    if depth > MAX_CAS_COPY_DEPTH {
+        fail NpmError.SizeLimitExceeded { reason: "CAS directory nesting exceeds maximum depth ($MAX_CAS_COPY_DEPTH)" }
+    }
+
+    ensure_real_dir(dest_dir)?
+
+    let entries = std.sys.Fs.list(src_dir) catch {
+        e => fail NpmError.IoError { operation: "list", reason: std.text.show(e) },
+    }
+
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        validate_dir_entry_name(entry.name)?
+        names.push(entry.name.clone())
+    }
+    names.sort()
+
+    for entry_name in names {
+        let src_child = join_fs_path(src_dir, entry_name)
+        let dest_child = join_fs_path(dest_dir, entry_name)
+        let st = std.sys.Fs.lstat(src_child) catch {
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        match st.kind {
+            .Symlink => fail NpmError.UnsafePath {
+                path: src_child,
+                reason: "symlinks are not permitted inside CAS packages",
+            },
+            .Dir => copy_dir_recursive(src_child, dest_child, depth + 1u32)?,
+            .File => {
+                if st.len > MAX_TARBALL_FILE_BYTES {
+                    fail NpmError.SizeLimitExceeded {
+                        reason: "CAS file `$src_child` exceeds 16 MiB file size limit",
+                    }
+                }
+                let dest_st_opt: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(dest_child)?)
+                } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => .None,
+                    e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+                }
+                if dest_st_opt is .Some(dst) {
+                    if dst.kind == .Symlink {
+                        fail NpmError.UnsafePath {
+                            path: dest_child,
+                            reason: "destination file must not be a symlink",
+                        }
+                    }
+                    if dst.kind == .Dir {
+                        fail NpmError.UnsafePath {
+                            path: dest_child,
+                            reason: "destination file collides with existing directory",
+                        }
+                    }
+                }
+                let data = std.sys.Fs.read_regular_bounded_nofollow(src_child, MAX_TARBALL_FILE_BYTES) catch {
+                    e => fail NpmError.IoError { operation: "read_regular_bounded_nofollow", reason: std.text.show(e) },
+                }
+                std.sys.Fs.write_atomic(dest_child, data.view_of()) catch {
+                    e => fail NpmError.IoError { operation: "write_atomic", reason: std.text.show(e) },
+                }
+            }
+            .Other => fail NpmError.UnsafePath {
+                path: src_child,
+                reason: "unsupported special file kind inside CAS package",
+            },
+        }
+    }
+}
+
+/// Materializes all packages in `lock` from `cas_root` into
+/// `<project_root>/node_modules/<name>/` in deterministic lexicographic order.
+///
+/// Validates every package name and version against traversal, rejects duplicate
+/// package names colliding in flat `node_modules`, verifies each CAS entry and
+/// destination directory chain via `lstat` (refusing symlinks and non-directories),
+/// and recursively copies files using bounded no-follow reads and atomic writes.
+pub fn materialize_node_modules(
+    project_root: str,
+    cas_root: str,
+    lock: Lockfile,
+) needs { std.sys.Fs } fails { NpmError } {
+    let keys = lock.packages.keys()
+    keys.sort()
+
+    let seen_names = Map.new<str, bool>()
+    for key in keys {
+        let .Some(pkg) = lock.packages.get_view_str(key) else {
+            fail NpmError.PackageNotFound { key: key.clone() }
+        }
+        let _ = safe_cas_dir_name(pkg.name, pkg.version)?
+        if seen_names.contains_str(pkg.name) {
+            fail NpmError.InvalidLockfile {
+                reason: "duplicate package name `${pkg.name}` collides in `node_modules`",
+            }
+        }
+        seen_names.insert(pkg.name.clone(), true)
+    }
+
+    ensure_real_dir_chain(project_root, "node_modules")?
+    let node_modules_dir = join_fs_path(project_root, "node_modules")
+
+    for key in keys {
+        let .Some(pkg) = lock.packages.get_view_str(key) else {
+            fail NpmError.PackageNotFound { key: key.clone() }
+        }
+        let dir_name = safe_cas_dir_name(pkg.name, pkg.version)?
+        let src_dir = join_fs_path(cas_root, dir_name)
+
+        let st = std.sys.Fs.lstat(src_dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail NpmError.PackageNotFound { key: dir_name },
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath {
+                path: src_dir,
+                reason: "CAS package directory must not be a symlink",
+            }
+        }
+        if st.kind != .Dir {
+            fail NpmError.UnsafePath {
+                path: src_dir,
+                reason: "CAS package entry is not a directory",
+            }
+        }
+
+        ensure_real_dir_chain(node_modules_dir, pkg.name)?
+        let dest_dir = join_fs_path(node_modules_dir, pkg.name)
+        copy_dir_recursive(src_dir, dest_dir, 0u32)?
+    }
+}

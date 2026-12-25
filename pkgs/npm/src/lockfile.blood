@@ -1,0 +1,385 @@
+/// Lockfile parsing, deterministic rendering, and shared error types for `vaeljs.npm`.
+namespace vaeljs.npm
+
+/// Maximum lockfile document size accepted by [[parse_lockfile]] (16 MiB).
+priv const MAX_LOCKFILE_BYTES: u64 = 16_777_216
+
+/// Lowercase hexadecimal digits used for JSON control-character escaping.
+priv const LOCKFILE_HEX_DIGITS: str = "0123456789abcdef"
+
+/// Error raised during npm lockfile, tarball, integrity, or CAS operations.
+@derive(Eq, Show)
+pub enum NpmError {
+    InvalidLockfile { reason: str },
+    UnsupportedLockfileVersion { version: u32 },
+    InvalidIntegrity { reason: str },
+    IntegrityMismatch { expected: str, actual: str },
+    DecompressFailed { reason: str },
+    InvalidTarball { reason: str },
+    UnsafePath { path: str, reason: str },
+    UnsupportedEntryType { path: str, typeflag: u8 },
+    SizeLimitExceeded { reason: str },
+    IoError { operation: str, reason: str },
+    InvalidPackageName { name: str, reason: str },
+    PackageNotFound { key: str },
+}
+
+/// A single resolved npm package entry in a [[Lockfile]].
+@derive(Eq, Show)
+pub struct LockedPackage {
+    pub name: str,
+    pub version: str,
+    pub integrity: str,
+    pub tarball_url: str,
+    pub dependencies: Map<str, str>,
+}
+
+/// Parsed npm lockfile containing the schema version and resolved package map.
+@derive(Eq, Show)
+pub struct Lockfile {
+    pub version: u32,
+    pub packages: Map<str, LockedPackage>,
+}
+
+priv fn parse_dependencies_map(cur: std.json.Cursor) -> Map<str, str> fails { NpmError } {
+    let kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "invalid `dependencies`: ${std.text.show(e)}" },
+    }
+    if kind != .Object {
+        fail NpmError.InvalidLockfile { reason: "`dependencies` must be a JSON object" }
+    }
+    let deps = Map.new<str, str>()
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            e => fail NpmError.InvalidLockfile { reason: "malformed `dependencies` object: ${std.text.show(e)}" },
+        }
+        let .Some(field) = field_opt else { break }
+        let dep_name = field.key_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid dependency key: ${std.text.show(e)}" },
+        }
+        if deps.contains_str(dep_name) {
+            fail NpmError.InvalidLockfile { reason: "duplicate dependency key `$dep_name`" }
+        }
+        let val_kind = field.value.kind() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid dependency value for `$dep_name`: ${std.text.show(e)}" },
+        }
+        if val_kind != .Str {
+            fail NpmError.InvalidLockfile { reason: "dependency `$dep_name` version must be a string" }
+        }
+        let dep_ver = field.value.as_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid dependency version for `$dep_name`: ${std.text.show(e)}" },
+        }
+        deps.insert(dep_name, dep_ver)
+    }
+    deps
+}
+
+priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackage fails { NpmError } {
+    let kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "invalid package `$pkg_key`: ${std.text.show(e)}" },
+    }
+    if kind != .Object {
+        fail NpmError.InvalidLockfile { reason: "package entry `$pkg_key` must be a JSON object" }
+    }
+
+    let seen = Map.new<str, bool>()
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let integrity: Option<str> = .None
+    let tarball_url = ""
+    let dependencies = Map.new<str, str>()
+
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            e => fail NpmError.InvalidLockfile { reason: "malformed package `$pkg_key`: ${std.text.show(e)}" },
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid field key in `$pkg_key`: ${std.text.show(e)}" },
+        }
+        if seen.contains_str(key) {
+            fail NpmError.InvalidLockfile { reason: "duplicate key `$key` in package `$pkg_key`" }
+        }
+        seen.insert(key.clone(), true)
+
+        if key == "name" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `name` in `$pkg_key`: ${std.text.show(e)}" },
+            }
+            if vk != .Str {
+                fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `name` must be a string" }
+            }
+            name = .Some(field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `name` in `$pkg_key`: ${std.text.show(e)}" },
+            })
+        } else if key == "version" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `version` in `$pkg_key`: ${std.text.show(e)}" },
+            }
+            if vk != .Str {
+                fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `version` must be a string" }
+            }
+            version = .Some(field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `version` in `$pkg_key`: ${std.text.show(e)}" },
+            })
+        } else if key == "integrity" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `integrity` in `$pkg_key`: ${std.text.show(e)}" },
+            }
+            if vk != .Str {
+                fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `integrity` must be a string" }
+            }
+            integrity = .Some(field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `integrity` in `$pkg_key`: ${std.text.show(e)}" },
+            })
+        } else if key == "tarball_url" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `tarball_url` in `$pkg_key`: ${std.text.show(e)}" },
+            }
+            if vk != .Str {
+                fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `tarball_url` must be a string" }
+            }
+            tarball_url = field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `tarball_url` in `$pkg_key`: ${std.text.show(e)}" },
+            }
+        } else if key == "dependencies" {
+            dependencies = parse_dependencies_map(field.value)?
+        } else {
+            fail NpmError.InvalidLockfile { reason: "unknown field `$key` in package `$pkg_key`" }
+        }
+    }
+
+    let .Some(pkg_name) = name else {
+        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` missing required field `name`" }
+    }
+    if pkg_name.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `name` must not be empty" }
+    }
+    let .Some(pkg_version) = version else {
+        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` missing required field `version`" }
+    }
+    if pkg_version.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `version` must not be empty" }
+    }
+    let .Some(pkg_integrity) = integrity else {
+        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` missing required field `integrity`" }
+    }
+    if pkg_integrity.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `integrity` must not be empty" }
+    }
+
+    LockedPackage {
+        name: pkg_name,
+        version: pkg_version,
+        integrity: pkg_integrity,
+        tarball_url,
+        dependencies,
+    }
+}
+
+/// Strictly parses a JSON lockfile document into a [[Lockfile]].
+///
+/// Rejects oversized inputs (> 16 MiB), malformed JSON, trailing tokens,
+/// non-object roots, duplicate keys, missing required fields (`version`,
+/// `packages`, and per-package `name`, `version`, `integrity`), wrong field
+/// types, and lockfile versions other than 1 or 2.
+pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
+    if json.len() > MAX_LOCKFILE_BYTES {
+        fail NpmError.SizeLimitExceeded { reason: "lockfile exceeds 16 MiB limit" }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(json.len())
+    buf.push_str(json)
+    let cur = std.json.Cursor.new(buf.view_of())
+
+    let root_kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "malformed JSON: ${std.text.show(e)}" },
+    }
+    if root_kind != .Object {
+        fail NpmError.InvalidLockfile { reason: "lockfile root must be a JSON object" }
+    }
+
+    let check_cur = cur
+    check_cur.skip_value() catch {
+        e => fail NpmError.InvalidLockfile { reason: "malformed JSON: ${std.text.show(e)}" },
+    }
+    if !check_cur.at_end() {
+        fail NpmError.InvalidLockfile { reason: "unexpected trailing tokens after lockfile JSON" }
+    }
+
+    let seen = Map.new<str, bool>()
+    let version_opt: Option<u32> = .None
+    let packages_opt: Option<Map<str, LockedPackage>> = .None
+
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            e => fail NpmError.InvalidLockfile { reason: "malformed lockfile object: ${std.text.show(e)}" },
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid root key: ${std.text.show(e)}" },
+        }
+        if seen.contains_str(key) {
+            fail NpmError.InvalidLockfile { reason: "duplicate root key `$key`" }
+        }
+        seen.insert(key.clone(), true)
+
+        if key == "version" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `version`: ${std.text.show(e)}" },
+            }
+            if vk != .Number {
+                fail NpmError.InvalidLockfile { reason: "`version` must be an integer" }
+            }
+            let raw_ver = field.value.as_u64() catch {
+                e => fail NpmError.InvalidLockfile { reason: "`version` must be an unsigned integer: ${std.text.show(e)}" },
+            }
+            if raw_ver > 4_294_967_295u64 {
+                fail NpmError.InvalidLockfile { reason: "`version` exceeds u32 range" }
+            }
+            let ver = raw_ver.to_u32()
+            if ver != 1u32 && ver != 2u32 {
+                fail NpmError.UnsupportedLockfileVersion { version: ver }
+            }
+            version_opt = .Some(ver)
+        } else if key == "packages" {
+            let pk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `packages`: ${std.text.show(e)}" },
+            }
+            if pk != .Object {
+                fail NpmError.InvalidLockfile { reason: "`packages` must be a JSON object" }
+            }
+            let pkgs = Map.new<str, LockedPackage>()
+            let pkg_scan = field.value
+            loop {
+                let p_opt = pkg_scan.next_field() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "malformed `packages` object: ${std.text.show(e)}" },
+                }
+                let .Some(p_field) = p_opt else { break }
+                let pkg_key = p_field.key_str() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "invalid package key: ${std.text.show(e)}" },
+                }
+                if pkgs.contains_str(pkg_key) {
+                    fail NpmError.InvalidLockfile { reason: "duplicate package key `$pkg_key`" }
+                }
+                let pkg = parse_locked_package(pkg_key, p_field.value)?
+                pkgs.insert(pkg_key, pkg)
+            }
+            packages_opt = .Some(pkgs)
+        } else {
+            fail NpmError.InvalidLockfile { reason: "unknown root field `$key` in lockfile" }
+        }
+    }
+
+    let .Some(version) = version_opt else {
+        fail NpmError.InvalidLockfile { reason: "missing required root field `version`" }
+    }
+    let .Some(packages) = packages_opt else {
+        fail NpmError.InvalidLockfile { reason: "missing required root field `packages`" }
+    }
+
+    Lockfile { version, packages }
+}
+
+priv fn push_escaped_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(LOCKFILE_HEX_DIGITS.byte((b >> 4u8).to_u64()))
+            out.push_byte(LOCKFILE_HEX_DIGITS.byte((b & 0x0fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Renders a [[Lockfile]] as deterministic, formatted JSON with lexicographically
+/// sorted package and dependency keys.
+pub fn render_lockfile(lock: Lockfile) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\n  \"version\": ${lock.version},\n  \"packages\": {")
+
+    let pkg_keys = lock.packages.keys()
+    pkg_keys.sort()
+
+    if pkg_keys.len() > 0 {
+        out.push_byte('\n')
+        for i in 0..pkg_keys.len() {
+            let key = pkg_keys[i]
+            let .Some(pkg) = lock.packages.get_view_str(key) else { continue }
+            out.push_str("    ")
+            push_escaped_json_str(mut out, key)
+            out.push_str(": {\n")
+
+            out.push_str("      \"name\": ")
+            push_escaped_json_str(mut out, pkg.name)
+            out.push_str(",\n")
+
+            out.push_str("      \"version\": ")
+            push_escaped_json_str(mut out, pkg.version)
+            out.push_str(",\n")
+
+            out.push_str("      \"integrity\": ")
+            push_escaped_json_str(mut out, pkg.integrity)
+            out.push_str(",\n")
+
+            out.push_str("      \"tarball_url\": ")
+            push_escaped_json_str(mut out, pkg.tarball_url)
+            out.push_str(",\n")
+
+            out.push_str("      \"dependencies\": {")
+            let dep_keys = pkg.dependencies.keys()
+            dep_keys.sort()
+            if dep_keys.len() > 0 {
+                out.push_byte('\n')
+                for j in 0..dep_keys.len() {
+                    let dk = dep_keys[j]
+                    let .Some(dv) = pkg.dependencies.get_view_str(dk) else { continue }
+                    out.push_str("        ")
+                    push_escaped_json_str(mut out, dk)
+                    out.push_str(": ")
+                    push_escaped_json_str(mut out, dv)
+                    if j + 1 < dep_keys.len() {
+                        out.push_byte(',')
+                    }
+                    out.push_byte('\n')
+                }
+                out.push_str("      }")
+            } else {
+                out.push_byte('}')
+            }
+            out.push_byte('\n')
+            out.push_str("    }")
+            if i + 1 < pkg_keys.len() {
+                out.push_byte(',')
+            }
+            out.push_byte('\n')
+        }
+        out.push_str("  }")
+    } else {
+        out.push_byte('}')
+    }
+
+    out.push_str("\n}\n")
+    out.to_str() ?? "{}"
+}

@@ -1,0 +1,1130 @@
+/// Unit and adversarial tests for V15 npm lockfile, tarball extraction,
+/// integrity verification, CAS storage, and `node_modules` materialization.
+namespace vaeljs.npm
+
+priv struct SyntheticTarFile {
+    path: str,
+    prefix: str,
+    typeflag: u8,
+    size_override: Option<u64>,
+    data: Vec<u8>,
+}
+
+priv fn write_octal_field(mut hdr: Vec<u8>, offset: u64, width: u64, value: u64) {
+    // Write `width - 1` octal digits followed by NUL terminator.
+    let digits = width - 1
+    let v = value
+    for k in 0..digits {
+        let pos = offset + (digits - 1 - k)
+        let d = (v % 8u64).to_u8()
+        hdr[pos] = '0' + d
+        v = v / 8u64
+    }
+    hdr[offset + digits] = 0u8
+}
+
+priv fn build_ustar_header(
+    name: str,
+    prefix: str,
+    size: u64,
+    typeflag: u8,
+) -> Vec<u8> {
+    let hdr: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 {
+        hdr.push(0u8)
+    }
+
+    // Name [0..100]
+    let name_len = if name.len() < 100 { name.len() } else { 100 }
+    for i in 0..name_len {
+        hdr[i] = name.byte(i)
+    }
+
+    // Mode [100..108] -> "0000644\0"
+    write_octal_field(mut hdr, 100, 8, 420u64)
+    // UID [108..116], GID [116..124]
+    write_octal_field(mut hdr, 108, 8, 0u64)
+    write_octal_field(mut hdr, 116, 8, 0u64)
+    // Size [124..136]
+    write_octal_field(mut hdr, 124, 12, size)
+    // Mtime [136..148]
+    write_octal_field(mut hdr, 136, 12, 1_700_000_000u64)
+
+    // Checksum placeholder [148..156] as spaces
+    for i in 148..156 {
+        hdr[i] = ' '
+    }
+
+    // Typeflag [156]
+    hdr[156] = typeflag
+
+    // USTAR magic "ustar\0" [257..263] and version "00" [263..265]
+    hdr[257] = 'u'
+    hdr[258] = 's'
+    hdr[259] = 't'
+    hdr[260] = 'a'
+    hdr[261] = 'r'
+    hdr[262] = 0u8
+    hdr[263] = '0'
+    hdr[264] = '0'
+
+    // Prefix [345..500]
+    let pref_len = if prefix.len() < 155 { prefix.len() } else { 155 }
+    for i in 0..pref_len {
+        hdr[345 + i] = prefix.byte(i)
+    }
+
+    // Compute unsigned checksum
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += hdr[i].to_u64()
+    }
+    write_octal_field(mut hdr, 148, 7, sum)
+    hdr[155] = ' '
+
+    hdr
+}
+
+priv fn build_tar(files: [SyntheticTarFile]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in files {
+        let declared_size = match f.size_override {
+            .Some(s) => s,
+            .None => f.data.len(),
+        }
+        let hdr = build_ustar_header(f.path, f.prefix, declared_size, f.typeflag)
+        for i in 0..hdr.len() {
+            out.push(hdr[i])
+        }
+        if f.size_override.is_none() && f.data.len() > 0 {
+            for i in 0..f.data.len() {
+                out.push(f.data[i])
+            }
+            let rem = f.data.len() % 512
+            if rem != 0 {
+                let pad = 512 - rem
+                for _ in 0..pad {
+                    out.push(0u8)
+                }
+            }
+        }
+    }
+    // Two 512-byte zero EOF blocks.
+    for _ in 0..1024 {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        v.push(s.byte(i))
+    }
+    v
+}
+
+priv fn build_tgz(files: [SyntheticTarFile]) -> Vec<u8> {
+    let tar = build_tar(files)
+    std.compress.gzip.compress(tar.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Lockfile tests
+// ---------------------------------------------------------------------------
+
+test "lockfile round-trip preserves packages and renders deterministic sorted keys" {
+    let raw = "{
+        \"version\": 2,
+        \"packages\": {
+            \"zeta@1.0.0\": {
+                \"name\": \"zeta\",
+                \"version\": \"1.0.0\",
+                \"integrity\": \"sha256-aaaa\",
+                \"tarball_url\": \"https://registry.npmjs.org/zeta/-/zeta-1.0.0.tgz\",
+                \"dependencies\": {
+                    \"z-dep\": \"^2.0.0\",
+                    \"a-dep\": \"^1.0.0\"
+                }
+            },
+            \"@acme/alpha@0.5.0\": {
+                \"name\": \"@acme/alpha\",
+                \"version\": \"0.5.0\",
+                \"integrity\": \"sha512-bbbb\"
+            }
+        }
+    }"
+
+    let lock = parse_lockfile(raw)?
+    assert(lock.version == 2u32)
+    assert(lock.packages.len() == 2)
+
+    let alpha = lock.packages.get_view_str("@acme/alpha@0.5.0")
+    assert(alpha.is_some())
+    if alpha is .Some(a) {
+        assert(a.name == "@acme/alpha")
+        assert(a.version == "0.5.0")
+        assert(a.integrity == "sha512-bbbb")
+        assert(a.tarball_url == "")
+        assert(a.dependencies.is_empty())
+    }
+
+    let rendered = render_lockfile(lock)
+    // Verify deterministic key ordering: `@acme/alpha@0.5.0` before `zeta@1.0.0`,
+    // and `a-dep` before `z-dep`.
+    let idx_alpha = rendered.find("\"@acme/alpha@0.5.0\"")?
+    let idx_zeta = rendered.find("\"zeta@1.0.0\"")?
+    assert(idx_alpha < idx_zeta)
+
+    let idx_adep = rendered.find("\"a-dep\"")?
+    let idx_zdep = rendered.find("\"z-dep\"")?
+    assert(idx_adep < idx_zdep)
+
+    // Round-trip parse and re-render must be byte-identical.
+    let reparsed = parse_lockfile(rendered)?
+    assert(reparsed == lock)
+    assert(render_lockfile(reparsed) == rendered)
+}
+
+test "lockfile rejects malformed JSON, trailing tokens, unsupported versions, missing fields, and duplicate keys" {
+    // Malformed JSON
+    let bad_json = try { let _ = parse_lockfile("{not json}")?; true } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!bad_json)
+
+    // Trailing tokens
+    let trailing = try { let _ = parse_lockfile("{\"version\":1,\"packages\":{}} extra")?; true } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!trailing)
+
+    // Non-object root
+    let arr_root = try { let _ = parse_lockfile("[]")?; true } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!arr_root)
+
+    // Unsupported lockfile version
+    let bad_ver = try { let _ = parse_lockfile("{\"version\":3,\"packages\":{}}")?; true } catch {
+        NpmError.UnsupportedLockfileVersion { version: 3u32 } => false,
+        _ => ?,
+    }
+    assert(!bad_ver)
+
+    // Missing required root `packages`
+    let no_pkgs = try { let _ = parse_lockfile("{\"version\":1}")?; true } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!no_pkgs)
+
+    // Missing required package `integrity`
+    let no_int = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"1.0.0\"}}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!no_int)
+
+    // Duplicate root key
+    let dup_root = try {
+        let _ = parse_lockfile("{\"version\":1,\"version\":1,\"packages\":{}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!dup_root)
+
+    // Duplicate package key
+    let dup_pkg = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha256-x\"},\"a\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha256-x\"}}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!dup_pkg)
+
+    // Wrong field type for dependencies value
+    let bad_dep = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha256-x\",\"dependencies\":{\"b\":123}}}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!bad_dep)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Integrity verification tests
+// ---------------------------------------------------------------------------
+
+test "integrity verification accepts valid SHA-256 hex and sha256/sha512 SRI and rejects bad or weak hashes" {
+    let empty: Vec<u8> = []
+    assert(sha256_hex_bytes(empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    let payload = str_to_vec("vaeljs-npm-integrity-test")
+    let hex_digest = sha256_hex_bytes(payload.view_of())
+    verify_sha256_hex(payload.view_of(), hex_digest)?
+
+    let d256 = std.crypto.sha256(payload.view_of())
+    let sri256 = "sha256-${std.enc.base64_str(d256[0..32], .Standard)}"
+    verify_sri(payload.view_of(), sri256)?
+
+    let d512 = std.crypto.sha512(payload.view_of())
+    let sri512 = "sha512-${std.enc.base64_str(d512[0..64], .Standard)}"
+    verify_sri(payload.view_of(), sri512)?
+
+    // Wrong hex digest rejected with IntegrityMismatch
+    let wrong_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+    let hex_mismatch = try { verify_sha256_hex(payload.view_of(), wrong_hex)?; true } catch {
+        NpmError.IntegrityMismatch { .. } => false,
+        _ => ?,
+    }
+    assert(!hex_mismatch)
+
+    // Wrong SRI digest rejected with IntegrityMismatch
+    let other_d256 = std.crypto.sha256(empty.view_of())
+    let other_sri = "sha256-${std.enc.base64_str(other_d256[0..32], .Standard)}"
+    let sri_mismatch = try { verify_sri(payload.view_of(), other_sri)?; true } catch {
+        NpmError.IntegrityMismatch { .. } => false,
+        _ => ?,
+    }
+    assert(!sri_mismatch)
+
+    // Weak algorithm sha1- rejected with InvalidIntegrity
+    let weak_sha1 = try { verify_sri(payload.view_of(), "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=")?; true } catch {
+        NpmError.InvalidIntegrity { .. } => false,
+        _ => ?,
+    }
+    assert(!weak_sha1)
+
+    // Malformed hex rejected with InvalidIntegrity
+    let bad_hex_len = try { verify_sha256_hex(payload.view_of(), "abcd")?; true } catch {
+        NpmError.InvalidIntegrity { .. } => false,
+        _ => ?,
+    }
+    assert(!bad_hex_len)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real `.tar.gz` extraction, CAS storage & node_modules materialization
+// ---------------------------------------------------------------------------
+
+test "extract_tarball_to_cas and materialize_node_modules round-trip bare and scoped packages on disk" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("vaeljs_npm_v15_cas_test")
+        let work_dir = "/tmp/vaeljs_npm_v15_cas_test-$pid-$nonce"
+        let cas_root = "$work_dir/cas"
+        let proj_root = "$work_dir/project"
+
+        std.sys.Fs.remove_tree(work_dir)?
+        let ok = try {
+            std.sys.Fs.make_dir_all(cas_root)?
+            std.sys.Fs.make_dir_all(proj_root)?
+
+            // Build bare package tarball (`left-pad@1.3.0`) with `package/` prefix and dir entry.
+            let bare_tgz = build_tgz([
+                SyntheticTarFile {
+                    path: "package/",
+                    prefix: "",
+                    typeflag: '5',
+                    size_override: .None,
+                    data: [],
+                },
+                SyntheticTarFile {
+                    path: "package/package.json",
+                    prefix: "",
+                    typeflag: '0',
+                    size_override: .None,
+                    data: str_to_vec("{\"name\":\"left-pad\",\"version\":\"1.3.0\"}"),
+                },
+                SyntheticTarFile {
+                    path: "package/lib/index.js",
+                    prefix: "",
+                    typeflag: '0',
+                    size_override: .None,
+                    data: str_to_vec("export default function leftPad(s) { return s; }\n"),
+                },
+            ])
+            let bare_hex = sha256_hex_bytes(bare_tgz.view_of())
+
+            // Build scoped package tarball (`@acme/utils@2.1.0`) with `./package/` prefix and USTAR prefix field.
+            let scoped_tgz = build_tgz([
+                SyntheticTarFile {
+                    path: "index.mjs",
+                    prefix: "./package/dist",
+                    typeflag: '0',
+                    size_override: .None,
+                    data: str_to_vec("export const answer = 42;\n"),
+                },
+            ])
+            let scoped_d512 = std.crypto.sha512(scoped_tgz.view_of())
+            let scoped_sri = "sha512-${std.enc.base64_str(scoped_d512[0..64], .Standard)}"
+
+            let bare_cas = extract_tarball_to_cas(cas_root, "left-pad", "1.3.0", bare_tgz.view_of(), bare_hex)?
+            assert(bare_cas == "$cas_root/left-pad@1.3.0")
+
+            let scoped_cas = extract_tarball_to_cas(cas_root, "@acme/utils", "2.1.0", scoped_tgz.view_of(), scoped_sri)?
+            assert(scoped_cas == "$cas_root/@acme+utils@2.1.0")
+
+            let pkgs = Map.new<str, LockedPackage>()
+            pkgs.insert("left-pad@1.3.0", LockedPackage {
+                name: "left-pad",
+                version: "1.3.0",
+                integrity: bare_hex,
+                tarball_url: "",
+                dependencies: Map.new<str, str>(),
+            })
+            pkgs.insert("@acme/utils@2.1.0", LockedPackage {
+                name: "@acme/utils",
+                version: "2.1.0",
+                integrity: scoped_sri,
+                tarball_url: "",
+                dependencies: Map.new<str, str>(),
+            })
+            let lock = Lockfile { version: 2u32, packages: pkgs }
+
+            materialize_node_modules(proj_root, cas_root, lock)?
+
+            let bare_js = std.sys.Fs.read_text("$proj_root/node_modules/left-pad/lib/index.js")?
+            assert(bare_js == "export default function leftPad(s) { return s; }\n")
+
+            let bare_pkg = std.sys.Fs.read_text("$proj_root/node_modules/left-pad/package.json")?
+            assert(bare_pkg == "{\"name\":\"left-pad\",\"version\":\"1.3.0\"}")
+
+            let scoped_js = std.sys.Fs.read_text("$proj_root/node_modules/@acme/utils/dist/index.mjs")?
+            assert(scoped_js == "export const answer = 42;\n")
+            true
+        } catch {
+            e => {
+                remove_tree_best_effort(work_dir)
+                fail e
+            }
+        }
+        assert(ok)
+        std.sys.Fs.remove_tree(work_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Adversarial security & limit tests
+// ---------------------------------------------------------------------------
+
+test "extract_tar rejects path traversal, absolute paths, symlinks, hardlinks, and duplicate paths" {
+    // `../evil.js`
+    let trav1 = build_tar([
+        SyntheticTarFile {
+            path: "../evil.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("evil"),
+        },
+    ])
+    let r1 = try { let _ = extract_tar(trav1.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r1)
+
+    // `package/../../evil.js`
+    let trav2 = build_tar([
+        SyntheticTarFile {
+            path: "package/../../evil.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("evil"),
+        },
+    ])
+    let r2 = try { let _ = extract_tar(trav2.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r2)
+
+    // Absolute `/etc/passwd`
+    let abs_tar = build_tar([
+        SyntheticTarFile {
+            path: "/etc/passwd",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("root:x:0:0"),
+        },
+    ])
+    let r3 = try { let _ = extract_tar(abs_tar.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r3)
+
+    // Symlink ('2')
+    let sym_tar = build_tar([
+        SyntheticTarFile {
+            path: "package/link.js",
+            prefix: "",
+            typeflag: '2',
+            size_override: .None,
+            data: [],
+        },
+    ])
+    let r4 = try { let _ = extract_tar(sym_tar.view_of())?; true } catch {
+        NpmError.UnsupportedEntryType { typeflag: '2', .. } => false,
+        _ => ?,
+    }
+    assert(!r4)
+
+    // Hardlink ('1')
+    let hard_tar = build_tar([
+        SyntheticTarFile {
+            path: "package/hard.js",
+            prefix: "",
+            typeflag: '1',
+            size_override: .None,
+            data: [],
+        },
+    ])
+    let r5 = try { let _ = extract_tar(hard_tar.view_of())?; true } catch {
+        NpmError.UnsupportedEntryType { typeflag: '1', .. } => false,
+        _ => ?,
+    }
+    assert(!r5)
+
+    // Duplicate file path
+    let dup_tar = build_tar([
+        SyntheticTarFile {
+            path: "package/index.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("a"),
+        },
+        SyntheticTarFile {
+            path: "package/index.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("b"),
+        },
+    ])
+    let r6 = try { let _ = extract_tar(dup_tar.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r6)
+}
+
+test "extract_tar rejects oversized file header (> 16 MiB) and archive bomb (> 64 MiB total)" {
+    // Single file header claiming 16 MiB + 1 byte
+    let big_file_tar = build_tar([
+        SyntheticTarFile {
+            path: "package/huge.bin",
+            prefix: "",
+            typeflag: '0',
+            size_override: .Some(MAX_TARBALL_FILE_BYTES + 1),
+            data: [],
+        },
+    ])
+    let r_file = try { let _ = extract_tar(big_file_tar.view_of())?; true } catch {
+        NpmError.SizeLimitExceeded { .. } => false,
+        _ => ?,
+    }
+    assert(!r_file)
+
+    // Archive bomb: 5 files of 14 MiB each (70 MiB > 64 MiB total).
+    // First 4 are valid 14 MiB zero-padded entries (we use a 5-entry sequence where
+    // entry 5 pushes total_bytes + size over 64 MiB). To keep test memory fast,
+    // test 4 headers of 16 MiB + 1 header of 1 byte? Wait: extract_tar advances
+    // over entry payloads, so let's build 5 real 13.5 MiB-ish or test the exact
+    // total cap cleanly: 4 * 16 MiB = 64 MiB, 5th entry of 1 byte -> > 64 MiB.
+    // Even lighter: allocate a 16 MiB zero Vec once and build 4 entries + 1 tiny entry.
+    let chunk: Vec<u8> = Vec.with_capacity(MAX_TARBALL_FILE_BYTES)
+    for _ in 0..MAX_TARBALL_FILE_BYTES {
+        chunk.push(0u8)
+    }
+    let bomb: Vec<u8> = Vec.with_capacity(MAX_TARBALL_TOTAL_BYTES + 4096)
+    let names: Vec<str> = ["package/a.bin", "package/b.bin", "package/c.bin", "package/d.bin"]
+    for nm in names {
+        let hdr = build_ustar_header(nm, "", MAX_TARBALL_FILE_BYTES, '0')
+        for i in 0..hdr.len() { bomb.push(hdr[i]) }
+        for i in 0..chunk.len() { bomb.push(chunk[i]) }
+    }
+    // 5th header pushes total to 64 MiB + 1 byte (no payload needed; rejected on header check).
+    let hdr5 = build_ustar_header("package/e.bin", "", 1u64, '0')
+    for i in 0..hdr5.len() { bomb.push(hdr5[i]) }
+    for _ in 0..1024 { bomb.push(0u8) }
+
+    let r_bomb = try { let _ = extract_tar(bomb.view_of())?; true } catch {
+        NpmError.SizeLimitExceeded { .. } => false,
+        _ => ?,
+    }
+    assert(!r_bomb)
+}
+
+test "bad integrity hash is rejected before extraction and does not create CAS directory" {
+    provide { std.sys.MemFs } {
+    let work_dir = "/vaeljs_npm_v15_bad_hash_test"
+    let cas_root = "$work_dir/cas"
+    std.sys.Fs.remove_tree(work_dir)?
+    std.sys.Fs.make_dir_all(cas_root)?
+
+    let tgz = build_tgz([
+        SyntheticTarFile {
+            path: "package/index.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("console.log('hi');\n"),
+        },
+    ])
+
+    let wrong_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let ok = try {
+        let _ = extract_tarball_to_cas(cas_root, "demo-pkg", "1.0.0", tgz.view_of(), wrong_hash)?
+        true
+    } catch {
+        NpmError.IntegrityMismatch { .. } => false,
+        _ => ?,
+    }
+    assert(!ok)
+
+    // CAS directory for `demo-pkg@1.0.0` must NOT exist.
+    assert(!std.sys.Fs.exists("$cas_root/demo-pkg@1.0.0")?)
+
+    std.sys.Fs.remove_tree(work_dir)?
+    }
+}
+
+test "materialize_node_modules rejects traversal in lockfile package name and version" {
+    provide { std.sys.MemFs } {
+    let work_dir = "/vaeljs_npm_v15_trav_mat_test"
+    let cas_root = "$work_dir/cas"
+    let proj_root = "$work_dir/project"
+    std.sys.Fs.remove_tree(work_dir)?
+    std.sys.Fs.make_dir_all(cas_root)?
+    std.sys.Fs.make_dir_all(proj_root)?
+
+    let pkgs = Map.new<str, LockedPackage>()
+    pkgs.insert("evil", LockedPackage {
+        name: "../escape",
+        version: "1.0.0",
+        integrity: "sha256-aaaa",
+        tarball_url: "",
+        dependencies: Map.new<str, str>(),
+    })
+    let lock = Lockfile { version: 2u32, packages: pkgs }
+
+    let ok = try {
+        materialize_node_modules(proj_root, cas_root, lock)?
+        true
+    } catch {
+        NpmError.InvalidPackageName { .. } => false,
+        _ => ?,
+    }
+    assert(!ok)
+
+    // Also test version traversal via safe_cas_dir_name.
+    let bad_ver = try {
+        let _ = safe_cas_dir_name("good-pkg", "1.0.0/../../evil")?
+        true
+    } catch {
+        NpmError.InvalidPackageName { .. } => false,
+        _ => ?,
+    }
+    assert(!bad_ver)
+
+    std.sys.Fs.remove_tree(work_dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Expanded adversarial & edge-case tests
+// ---------------------------------------------------------------------------
+
+test "symlink refusal in extract_tarball_to_cas and materialize_node_modules via MemFs" {
+    provide { std.sys.MemFs } {
+        let cas_root = "/cas"
+        let proj_root = "/proj"
+        std.sys.Fs.make_dir_all(cas_root)?
+        std.sys.Fs.make_dir_all(proj_root)?
+        std.sys.Fs.make_dir_all("/outside")?
+
+        let tgz = build_tgz([
+            SyntheticTarFile {
+                path: "package/sub/index.js",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("export const x = 1;\n"),
+            },
+        ])
+        let hex = sha256_hex_bytes(tgz.view_of())
+
+        // 1. Symlinked pkg_dir refused by extract_tarball_to_cas
+        std.sys.Fs.symlink("/outside", "/cas/sym-pkg@1.0.0")?
+        let r1 = try {
+            let _ = extract_tarball_to_cas(cas_root, "sym-pkg", "1.0.0", tgz.view_of(), hex)?
+            true
+        } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r1)
+
+        // 2. Symlinked subdir under existing pkg_dir refused by extract_tarball_to_cas
+        std.sys.Fs.make_dir_all("/cas/sub-sym@1.0.0")?
+        std.sys.Fs.symlink("/outside", "/cas/sub-sym@1.0.0/sub")?
+        let r2 = try {
+            let _ = extract_tarball_to_cas(cas_root, "sub-sym", "1.0.0", tgz.view_of(), hex)?
+            true
+        } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r2)
+
+        // 3. Atomic overwrite of existing real pkg_dir replaces stale files cleanly
+        let _ = extract_tarball_to_cas(cas_root, "real-pkg", "1.0.0", tgz.view_of(), hex)?
+        std.sys.Fs.write_atomic("/cas/real-pkg@1.0.0/stale.txt", str_to_vec("old").view_of())?
+        let _ = extract_tarball_to_cas(cas_root, "real-pkg", "1.0.0", tgz.view_of(), hex)?
+        assert(!std.sys.Fs.exists("/cas/real-pkg@1.0.0/stale.txt")?)
+        assert(std.sys.Fs.read_text("/cas/real-pkg@1.0.0/sub/index.js")? == "export const x = 1;\n")
+
+        // 4. materialize_node_modules refuses symlinked CAS dir
+        let p_sym_cas = Map.new<str, LockedPackage>()
+        p_sym_cas.insert("sym-pkg@1.0.0", LockedPackage {
+            name: "sym-pkg",
+            version: "1.0.0",
+            integrity: hex.clone(),
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        let r3 = try {
+            materialize_node_modules(proj_root, cas_root, Lockfile { version: 2u32, packages: p_sym_cas })?
+            true
+        } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r3)
+
+        // 5. materialize_node_modules refuses symlinked CAS child
+        std.sys.Fs.make_dir_all("/cas/child-sym@1.0.0")?
+        std.sys.Fs.symlink("/outside", "/cas/child-sym@1.0.0/evil.js")?
+        let p_child_sym = Map.new<str, LockedPackage>()
+        p_child_sym.insert("child-sym@1.0.0", LockedPackage {
+            name: "child-sym",
+            version: "1.0.0",
+            integrity: hex.clone(),
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        let r4 = try {
+            materialize_node_modules(proj_root, cas_root, Lockfile { version: 2u32, packages: p_child_sym })?
+            true
+        } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r4)
+
+        // 6. materialize_node_modules refuses symlinked `node_modules` dir
+        std.sys.Fs.make_dir_all("/proj_nm_sym")?
+        std.sys.Fs.symlink("/outside", "/proj_nm_sym/node_modules")?
+        let p_real = Map.new<str, LockedPackage>()
+        p_real.insert("real-pkg@1.0.0", LockedPackage {
+            name: "real-pkg",
+            version: "1.0.0",
+            integrity: hex.clone(),
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        let r5 = try {
+            materialize_node_modules("/proj_nm_sym", cas_root, Lockfile { version: 2u32, packages: p_real })?
+            true
+        } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r5)
+
+        // 7. materialize_node_modules refuses symlinked package destination dir
+        std.sys.Fs.make_dir_all("/proj_pkg_sym/node_modules")?
+        std.sys.Fs.symlink("/outside", "/proj_pkg_sym/node_modules/real-pkg")?
+        let p_real2 = Map.new<str, LockedPackage>()
+        p_real2.insert("real-pkg@1.0.0", LockedPackage {
+            name: "real-pkg",
+            version: "1.0.0",
+            integrity: hex.clone(),
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        let r6 = try {
+            materialize_node_modules("/proj_pkg_sym", cas_root, Lockfile { version: 2u32, packages: p_real2 })?
+            true
+        } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r6)
+
+        // 8. Duplicate pkg.name collision in flat node_modules rejected
+        let p_dup = Map.new<str, LockedPackage>()
+        p_dup.insert("real-pkg@1.0.0", LockedPackage {
+            name: "real-pkg",
+            version: "1.0.0",
+            integrity: hex.clone(),
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        p_dup.insert("real-pkg@2.0.0", LockedPackage {
+            name: "real-pkg",
+            version: "2.0.0",
+            integrity: hex,
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        let r7 = try {
+            materialize_node_modules(proj_root, cas_root, Lockfile { version: 2u32, packages: p_dup })?
+            true
+        } catch {
+            NpmError.InvalidLockfile { .. } => false,
+            _ => ?,
+        }
+        assert(!r7)
+    }
+}
+
+test "tarball edge cases: checksum, truncation, non-zero dir, disallowed typeflags, collisions, unsafe chars" {
+    // Bad USTAR header checksum
+    let bad_cksum = build_tar([
+        SyntheticTarFile {
+            path: "package/a.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("ok"),
+        },
+    ])
+    bad_cksum[0] = 'x'
+    let r_cksum = try { let _ = extract_tar(bad_cksum.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r_cksum)
+
+    // Non-512-byte-aligned / truncated tar
+    let short_tar = str_to_vec("not-a-tar")
+    let r_short = try { let _ = extract_tar(short_tar.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r_short)
+
+    // Truncated EOF (only one zero block instead of two)
+    let one_zero: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 { one_zero.push(0u8) }
+    let r_eof = try { let _ = extract_tar(one_zero.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r_eof)
+
+    // Non-zero-sized directory entry
+    let bad_dir = build_tar([
+        SyntheticTarFile {
+            path: "package/sub/",
+            prefix: "",
+            typeflag: '5',
+            size_override: .None,
+            data: str_to_vec("unexpected"),
+        },
+    ])
+    let r_dir = try { let _ = extract_tar(bad_dir.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r_dir)
+
+    // Disallowed typeflags: '3' (char), '4' (block), '6' (FIFO), 'L' (GNU longname), 'x' (PAX), 'g' (PAX global)
+    let bad_flags: Vec<u8> = ['3', '4', '6', 'L', 'x', 'g']
+    for tf in bad_flags {
+        let t = build_tar([
+            SyntheticTarFile {
+                path: "package/entry",
+                prefix: "",
+                typeflag: tf,
+                size_override: .None,
+                data: [],
+            },
+        ])
+        let r_tf = try { let _ = extract_tar(t.view_of())?; true } catch {
+            NpmError.UnsupportedEntryType { .. } => false,
+            _ => ?,
+        }
+        assert(!r_tf)
+    }
+
+    // File-vs-directory collision: `package/dir` file + `package/dir/sub.js` file
+    let col1 = build_tar([
+        SyntheticTarFile {
+            path: "package/dir",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("file"),
+        },
+        SyntheticTarFile {
+            path: "package/dir/sub.js",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("sub"),
+        },
+    ])
+    let r_col1 = try { let _ = extract_tar(col1.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r_col1)
+
+    // File-vs-directory collision: `package/a` file + `package/a/` dir
+    let col2 = build_tar([
+        SyntheticTarFile {
+            path: "package/a",
+            prefix: "",
+            typeflag: '0',
+            size_override: .None,
+            data: str_to_vec("file"),
+        },
+        SyntheticTarFile {
+            path: "package/a/",
+            prefix: "",
+            typeflag: '5',
+            size_override: .None,
+            data: [],
+        },
+    ])
+    let r_col2 = try { let _ = extract_tar(col2.view_of())?; true } catch {
+        NpmError.InvalidTarball { .. } => false,
+        _ => ?,
+    }
+    assert(!r_col2)
+
+    // Backslash, empty segment (`package//a.js`), dot segment (`package/./a.js`), control char
+    let bad_paths: Vec<str> = [
+        "package/foo\\bar.js",
+        "package//a.js",
+        "package/./a.js",
+        "package/bad\nname.js",
+    ]
+    for bp in bad_paths {
+        let t = build_tar([
+            SyntheticTarFile {
+                path: bp.clone(),
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("x"),
+            },
+        ])
+        let r_bp = try { let _ = extract_tar(t.view_of())?; true } catch {
+            NpmError.UnsafePath { .. } => false,
+            _ => ?,
+        }
+        assert(!r_bp)
+    }
+
+    // Embedded NUL byte in tar header name field (non-zero byte after NUL)
+    let nul_hdr = build_ustar_header("package/a.js", "", 1u64, '0')
+    nul_hdr[12] = 0u8
+    nul_hdr[13] = 'x'
+    // Recompute header checksum after mutation
+    for i in 148..156 { nul_hdr[i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512 { sum += nul_hdr[i].to_u64() }
+    write_octal_field(mut nul_hdr, 148, 7, sum)
+    nul_hdr[155] = ' '
+    let nul_tar: Vec<u8> = []
+    for i in 0..512 { nul_tar.push(nul_hdr[i]) }
+    nul_tar.push('a')
+    for _ in 0..511 { nul_tar.push(0u8) }
+    for _ in 0..1024 { nul_tar.push(0u8) }
+    let r_nul = try { let _ = extract_tar(nul_tar.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r_nul)
+}
+
+test "integrity edge cases and weak sha1 rejected by extract_tarball_to_cas" {
+    let data = str_to_vec("payload")
+
+    // Malformed sha256- / sha512- base64 and wrong decoded length, md5-, invalid hex
+    let bad_sris: Vec<str> = [
+        "sha256-!!!not-base64!!!",
+        "sha256-AAAA",
+        "sha512-!!!not-base64!!!",
+        "sha512-AAAA",
+        "md5-XrY7u+Ae7tCTyyK7j1rNww==",
+        "sha256-",
+        "sha512-",
+    ]
+    for sri in bad_sris {
+        let r = try { verify_sri(data.view_of(), sri)?; true } catch {
+            NpmError.InvalidIntegrity { .. } => false,
+            _ => ?,
+        }
+        assert(!r)
+    }
+
+    let bad_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    let r_hex = try { verify_sha256_hex(data.view_of(), bad_hex)?; true } catch {
+        NpmError.InvalidIntegrity { .. } => false,
+        _ => ?,
+    }
+    assert(!r_hex)
+
+    // Weak sha1- rejected by extract_tarball_to_cas with no CAS dir created
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cas_sri")?
+        let tgz = build_tgz([
+            SyntheticTarFile {
+                path: "package/index.js",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("ok"),
+            },
+        ])
+        let r_sha1 = try {
+            let _ = extract_tarball_to_cas("/cas_sri", "weak-pkg", "1.0.0", tgz.view_of(), "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=")?
+            true
+        } catch {
+            NpmError.InvalidIntegrity { .. } => false,
+            _ => ?,
+        }
+        assert(!r_sha1)
+        assert(!std.sys.Fs.exists("/cas_sri/weak-pkg@1.0.0")?)
+    }
+}
+
+test "lockfile edge cases: escaping round-trip, unknown fields, empty required strings, duplicate deps, invalid versions" {
+    // Escaping round-trip: quotes, backslash, newline, carriage return, tab, control char \u0001
+    let special_url = "https://example.com/\"a\"\\b\nc\rd\te"
+    let special_b = std.bytes.Bytes.with_capacity(special_url.len() + 1)
+    special_b.push_str(special_url)
+    special_b.push_byte(0x01u8)
+    let url_with_ctrl = special_b.to_str() ?? ""
+
+    let pkgs = Map.new<str, LockedPackage>()
+    pkgs.insert("esc@1.0.0", LockedPackage {
+        name: "esc",
+        version: "1.0.0",
+        integrity: "sha256-aaaa",
+        tarball_url: url_with_ctrl.clone(),
+        dependencies: Map.new<str, str>(),
+    })
+    let lock = Lockfile { version: 1u32, packages: pkgs }
+    let rendered = render_lockfile(lock)
+    assert(rendered.contains("\\u0001"))
+    let reparsed = parse_lockfile(rendered)?
+    assert(reparsed == lock)
+
+    // Unknown root field rejected
+    let r_unk_root = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{},\"extra\":true}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!r_unk_root)
+
+    // Unknown package field rejected
+    let r_unk_pkg = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha256-x\",\"bogus\":1}}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!r_unk_pkg)
+
+    // Empty required strings rejected
+    let empty_cases: Vec<str> = [
+        "{\"version\":1,\"packages\":{\"a\":{\"name\":\"\",\"version\":\"1.0.0\",\"integrity\":\"sha256-x\"}}}",
+        "{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"\",\"integrity\":\"sha256-x\"}}}",
+        "{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"\"}}}",
+    ]
+    for doc in empty_cases {
+        let r = try { let _ = parse_lockfile(doc)?; true } catch {
+            NpmError.InvalidLockfile { .. } => false,
+            _ => ?,
+        }
+        assert(!r)
+    }
+
+    // Duplicate dependency key rejected
+    let r_dup_dep = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{\"a\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha256-x\",\"dependencies\":{\"d\":\"1.0.0\",\"d\":\"2.0.0\"}}}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!r_dup_dep)
+
+    // Invalid versions 0 and 99 rejected
+    let r_v0 = try { let _ = parse_lockfile("{\"version\":0,\"packages\":{}}")?; true } catch {
+        NpmError.UnsupportedLockfileVersion { version: 0u32 } => false,
+        _ => ?,
+    }
+    assert(!r_v0)
+
+    let r_v99 = try { let _ = parse_lockfile("{\"version\":99,\"packages\":{}}")?; true } catch {
+        NpmError.UnsupportedLockfileVersion { version: 99u32 } => false,
+        _ => ?,
+    }
+    assert(!r_v99)
+}
+
+test "safe_cas_dir_name rejects scoped traversal, extra slash, uppercase, and bad versions" {
+    assert(safe_cas_dir_name("zod", "3.23.8")? == "zod@3.23.8")
+    assert(safe_cas_dir_name("@types/node", "22.0.0")? == "@types+node@22.0.0")
+
+    let bad_names: Vec<str> = [
+        "@scope/../evil",
+        "@scope/a/b",
+        "@Scope/pkg",
+        "BadPkg",
+        "../pkg",
+        "",
+    ]
+    for bn in bad_names {
+        let r = try { let _ = safe_cas_dir_name(bn, "1.0.0")?; true } catch {
+            NpmError.InvalidPackageName { .. } => false,
+            _ => ?,
+        }
+        assert(!r)
+    }
+
+    let bad_versions: Vec<str> = [".", "..", "1.0..2", "1.0/2", "1.0\\2", ""]
+    for bv in bad_versions {
+        let r = try { let _ = safe_cas_dir_name("good-pkg", bv)?; true } catch {
+            NpmError.InvalidPackageName { .. } => false,
+            _ => ?,
+        }
+        assert(!r)
+    }
+}
