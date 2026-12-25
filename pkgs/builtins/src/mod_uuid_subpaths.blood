@@ -2,19 +2,13 @@
 namespace vaeljs.builtins
 
 pub const MOD_UUID_V4_JS: str = """
-const _TypeError = TypeError;
-export function v4() {
-  if (arguments.length !== 0) throw new _TypeError("v4 takes no arguments");
-  return globalThis.__vael_op(1);
-}
+import { v4 } from "vael:uuid";
+export { v4 };
 export default v4;
 """
 
 pub const MOD_UUID_V7_JS: str = """
-const _TypeError = TypeError;
-export function v7() {
-  if (arguments.length !== 0) throw new _TypeError("v7 takes no arguments");
-  return globalThis.__vael_op(2);
-}
+import { v7 } from "vael:uuid";
+export { v7 };
 export default v7;
 """

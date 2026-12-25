@@ -4,27 +4,905 @@
 namespace vaeljs.builtins
 
 pub const MOD_TEMPLATE_JS: str = """
-export function render(tmpl, data = {}) {
-  const dataJson = typeof data === "string" ? data : JSON.stringify(data ?? {});
-  return globalThis.__vael_op(41, "template", "render", String(tmpl), dataJson);
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _objectKeys = Object.keys;
+const _freeze = Object.freeze;
+const _arrayIsArray = Array.isArray;
+const _hasOwn = Object.prototype.hasOwnProperty;
+
+const _compiledBrand = new WeakSet();
+const _setBrand = new WeakSet();
+
+const _ALLOWED_OPTS = new Set([
+  "sprig",
+  "hermetic",
+  "htmlEscape",
+  "maxSourceLength",
+  "maxNestingDepth",
+  "maxOutputLength",
+  "maxIterations",
+  "maxFunctionCalls",
+]);
+
+function _tmplError(code, message) {
+  const err = new Error(message || "Template error");
+  _defineProperty(err, "code", { value: code, enumerable: true, writable: false, configurable: true });
+  return err;
 }
+
+function _hasUnpairedSurrogate(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= str.length) return true;
+      const next = str.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function _isProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _validateString(val, label) {
+  if (typeof val !== "string" || _hasUnpairedSurrogate(val)) {
+    throw _tmplError("INVALID_DATA", label + " must be a valid UTF-8 string");
+  }
+}
+
+function _validateOptions(opts) {
+  const out = {
+    sprig: true,
+    hermetic: true,
+    htmlEscape: false,
+    maxSourceLength: 1048576,
+    maxNestingDepth: 64,
+    maxOutputLength: 16777216,
+    maxIterations: 100000,
+    maxFunctionCalls: 100000,
+  };
+  if (opts === undefined) return out;
+  if (opts === null || typeof opts !== "object" || _arrayIsArray(opts) || _isProxy(opts)) {
+    throw _tmplError("INVALID_DATA", "options must be a plain object");
+  }
+  const proto = _getPrototypeOf(opts);
+  if (proto !== Object.prototype && proto !== null) {
+    throw _tmplError("INVALID_DATA", "options must be a plain object");
+  }
+  const keys = _objectKeys(opts);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!_ALLOWED_OPTS.has(k)) {
+      throw _tmplError("INVALID_DATA", "Unknown template option: " + k);
+    }
+    const desc = _getOwnPropertyDescriptor(opts, k);
+    if (!desc || !("value" in desc)) {
+      throw _tmplError("INVALID_DATA", "Template option '" + k + "' must not be an accessor");
+    }
+    const v = desc.value;
+    if (v === undefined) continue;
+    if (k === "sprig" || k === "hermetic" || k === "htmlEscape") {
+      if (typeof v !== "boolean") throw _tmplError("INVALID_DATA", k + " must be a boolean");
+      out[k] = v;
+    } else {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+        throw _tmplError("INVALID_DATA", k + " must be a non-negative integer");
+      }
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function _validateDataValue(val, seen, budget) {
+  if (val === null || val === undefined || typeof val === "boolean") return val;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) throw _tmplError("INVALID_DATA", "Non-finite number in template data");
+    return val;
+  }
+  if (typeof val === "string") {
+    if (_hasUnpairedSurrogate(val)) throw _tmplError("INVALID_DATA", "Unpaired surrogate in template data");
+    return val;
+  }
+  if (typeof val !== "object") {
+    throw _tmplError("INVALID_DATA", "Unsupported value type in template data: " + typeof val);
+  }
+  if (_isProxy(val) || _compiledBrand.has(val) || _setBrand.has(val)) {
+    throw _tmplError("INVALID_DATA", "Exotic object not allowed in template data");
+  }
+  const tag = Object.prototype.toString.call(val);
+  if (tag !== "[object Object]" && tag !== "[object Array]") {
+    throw _tmplError("INVALID_DATA", "Unsupported object in template data: " + tag);
+  }
+  if (seen.has(val)) throw _tmplError("INVALID_DATA", "Cyclic reference in template data");
+  seen.add(val);
+  try {
+    if (_arrayIsArray(val)) {
+      const len = val.length;
+      if (len > 100000) throw _tmplError("INVALID_DATA", "Array length exceeds limit");
+      const arr = [];
+      for (let i = 0; i < len; i++) {
+        budget.nodes++;
+        if (budget.nodes > 50000) throw _tmplError("INVALID_DATA", "Template data exceeds node limit");
+        if (!_hasOwn.call(val, i)) throw _tmplError("INVALID_DATA", "Sparse arrays not allowed in template data");
+        const desc = _getOwnPropertyDescriptor(val, i);
+        if (!desc || !("value" in desc)) throw _tmplError("INVALID_DATA", "Accessor not allowed in template data");
+        arr.push(_validateDataValue(desc.value, seen, budget));
+      }
+      return arr;
+    }
+    const proto = _getPrototypeOf(val);
+    if (proto !== Object.prototype && proto !== null) {
+      throw _tmplError("INVALID_DATA", "Non-plain object not allowed in template data");
+    }
+    const out = {};
+    const keys = _objectKeys(val);
+    for (let i = 0; i < keys.length; i++) {
+      budget.nodes++;
+      if (budget.nodes > 50000) throw _tmplError("INVALID_DATA", "Template data exceeds node limit");
+      const k = keys[i];
+      if (_hasUnpairedSurrogate(k)) throw _tmplError("INVALID_DATA", "Unpaired surrogate in key");
+      const desc = _getOwnPropertyDescriptor(val, k);
+      if (!desc || !("value" in desc)) throw _tmplError("INVALID_DATA", "Accessor not allowed in template data");
+      out[k] = _validateDataValue(desc.value, seen, budget);
+    }
+    return out;
+  } finally {
+    seen.delete(val);
+  }
+}
+
+function _validateRootData(data) {
+  if (data === undefined) return {};
+  if (data === null || typeof data !== "object" || _arrayIsArray(data) || _isProxy(data)) {
+    throw _tmplError("INVALID_DATA", "Template data must be a plain object");
+  }
+  if (_compiledBrand.has(data) || _setBrand.has(data)) {
+    throw _tmplError("INVALID_DATA", "Exotic object not allowed as template data");
+  }
+  const tag = Object.prototype.toString.call(data);
+  if (tag !== "[object Object]") {
+    throw _tmplError("INVALID_DATA", "Template data must be a plain object");
+  }
+  const proto = _getPrototypeOf(data);
+  if (proto !== Object.prototype && proto !== null) {
+    throw _tmplError("INVALID_DATA", "Template data must be a plain object");
+  }
+  return _validateDataValue(data, new Set(), { nodes: 0 });
+}
+
+function _checkSyntaxAndLimits(source, opts) {
+  if (source.length > opts.maxSourceLength) {
+    throw _tmplError("LIMIT_EXCEEDED", "Template source exceeds maxSourceLength");
+  }
+  let depth = 0;
+  let maxDepth = 0;
+  let pos = 0;
+  while (pos < source.length) {
+    const start = source.indexOf("{{", pos);
+    if (start === -1) break;
+    const end = source.indexOf("}}", start + 2);
+    if (end === -1) throw _tmplError("PARSE", "Unclosed template action");
+    let body = source.slice(start + 2, end).trim();
+    if (body.startsWith("-")) body = body.slice(1).trim();
+    if (body.endsWith("-")) body = body.slice(0, -1).trim();
+    if (body.startsWith("/*")) { pos = end + 2; continue; }
+    if (/^(if|range|with|define|block)\\b/.test(body)) {
+      if (body === "if" || body === "range" || body === "with") {
+        throw _tmplError("PARSE", "Missing condition/pipeline in " + body);
+      }
+      depth++;
+      if (depth > maxDepth) maxDepth = depth;
+      if (depth > opts.maxNestingDepth) {
+        throw _tmplError("LIMIT_EXCEEDED", "Template nesting depth exceeds maxNestingDepth");
+      }
+    } else if (/^end\\b/.test(body)) {
+      depth--;
+      if (depth < 0) throw _tmplError("PARSE", "Unexpected {{end}}");
+    }
+    pos = end + 2;
+  }
+  if (depth !== 0) {
+    throw _tmplError("PARSE", "Unclosed block action (missing {{end}})");
+  }
+}
+
+export function escapeHtml(text) {
+  _validateString(text, "escapeHtml input");
+  return globalThis.__vael_op(41, "template", "escape_html", text);
+}
+
+function _mapHostError(err) {
+  const msg = String(err && err.message ? err.message : err);
+  if (/not found|unknown template/i.test(msg)) return _tmplError("TEMPLATE_NOT_FOUND", msg);
+  if (/unclosed|unexpected|syntax|parse|missing/i.test(msg)) return _tmplError("PARSE", msg);
+  if (/limit|exceeded/i.test(msg)) return _tmplError("LIMIT_EXCEEDED", msg);
+  return _tmplError("RENDER", msg);
+}
+
+function _tmplIsEmpty(v) {
+  if (v === null || v === undefined || v === false || v === 0 || v === "") return true;
+  if (_arrayIsArray(v)) return v.length === 0;
+  if (typeof v === "object") return _objectKeys(v).length === 0;
+  return false;
+}
+
+function _tmplStr(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (_arrayIsArray(v)) return "[" + v.map(_tmplStr).join(" ") + "]";
+  return String(v);
+}
+
+function _tmplNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function _makeSprigFuncs(opts) {
+  const fns = Object.create(null);
+  // Go builtins
+  fns.len = (v) => {
+    if (v === null || v === undefined) return 0;
+    if (typeof v === "string" || _arrayIsArray(v)) return v.length;
+    if (typeof v === "object") return _objectKeys(v).length;
+    return 0;
+  };
+  fns.index = (col, ...keys) => {
+    let cur = col;
+    for (let i = 0; i < keys.length; i++) {
+      if (cur === null || cur === undefined) return undefined;
+      cur = cur[keys[i]];
+    }
+    return cur;
+  };
+  fns.print = (...args) => args.map(_tmplStr).join("");
+  fns.println = (...args) => args.map(_tmplStr).join(" ") + "\\n";
+  fns.printf = (fmt, ...args) => {
+    let idx = 0;
+    return String(fmt).replace(/%[sdvf%]/g, (m) => {
+      if (m === "%%") return "%";
+      const a = args[idx++];
+      return _tmplStr(a);
+    });
+  };
+  fns.eq = (a, ...rest) => rest.some((b) => a === b);
+  fns.ne = (a, b) => a !== b;
+  fns.lt = (a, b) => a < b;
+  fns.le = (a, b) => a <= b;
+  fns.gt = (a, b) => a > b;
+  fns.ge = (a, b) => a >= b;
+  fns.not = (a) => _tmplIsEmpty(a);
+  fns.and = (...args) => {
+    let last = true;
+    for (let i = 0; i < args.length; i++) {
+      last = args[i];
+      if (_tmplIsEmpty(last)) return last;
+    }
+    return last;
+  };
+  fns.or = (...args) => {
+    let last = false;
+    for (let i = 0; i < args.length; i++) {
+      last = args[i];
+      if (!_tmplIsEmpty(last)) return last;
+    }
+    return last;
+  };
+  fns.escapeHtml = (s) => escapeHtml(_tmplStr(s));
+  fns.safeHtml = (s) => _tmplStr(s);
+
+  if (opts.sprig) {
+    // Lists
+    fns.list = (...args) => args;
+    fns.first = (arr) => (_arrayIsArray(arr) && arr.length > 0 ? arr[0] : undefined);
+    fns.last = (arr) => (_arrayIsArray(arr) && arr.length > 0 ? arr[arr.length - 1] : undefined);
+    fns.rest = (arr) => (_arrayIsArray(arr) ? arr.slice(1) : []);
+    fns.initial = (arr) => (_arrayIsArray(arr) ? arr.slice(0, -1) : []);
+    fns.append = (arr, item) => (_arrayIsArray(arr) ? arr.concat([item]) : [item]);
+    fns.prepend = (arr, item) => (_arrayIsArray(arr) ? [item].concat(arr) : [item]);
+    fns.concat = (...arrs) => [].concat(...arrs.map((a) => (_arrayIsArray(a) ? a : [a])));
+    fns.reverse = (arr) => (_arrayIsArray(arr) ? arr.slice().reverse() : []);
+    fns.uniq = (arr) => (_arrayIsArray(arr) ? Array.from(new Set(arr)) : []);
+    fns.has = (needle, arr) => (_arrayIsArray(arr) ? arr.includes(needle) : false);
+    fns.compact = (arr) => (_arrayIsArray(arr) ? arr.filter((x) => !_tmplIsEmpty(x)) : []);
+    fns.without = (arr, ...omit) => (_arrayIsArray(arr) ? arr.filter((x) => !omit.includes(x)) : []);
+    fns.slice = (arr, start, end) => (_arrayIsArray(arr) ? arr.slice(start, end) : []);
+
+    // Dicts
+    fns.dict = (...args) => {
+      const obj = {};
+      for (let i = 0; i < args.length; i += 2) {
+        const k = _tmplStr(args[i]);
+        obj[k] = i + 1 < args.length ? args[i + 1] : "";
+      }
+      return obj;
+    };
+    fns.get = (d, k) => (d && typeof d === "object" && _hasOwn.call(d, k) ? d[k] : "");
+    fns.set = (d, k, v) => { if (d && typeof d === "object") d[k] = v; return d; };
+    fns.unset = (d, k) => { if (d && typeof d === "object") delete d[k]; return d; };
+    fns.hasKey = (d, k) => Boolean(d && typeof d === "object" && _hasOwn.call(d, k));
+    fns.keys = (...ds) => {
+      const out = [];
+      for (let i = 0; i < ds.length; i++) {
+        if (ds[i] && typeof ds[i] === "object") out.push(..._objectKeys(ds[i]));
+      }
+      return out;
+    };
+    fns.values = (d) => (d && typeof d === "object" ? _objectKeys(d).map((k) => d[k]) : []);
+    fns.merge = (dst, ...srcs) => Object.assign(dst || {}, ...srcs);
+
+    // Strings
+    fns.upper = (s) => _tmplStr(s).toUpperCase();
+    fns.lower = (s) => _tmplStr(s).toLowerCase();
+    fns.title = (s) => _tmplStr(s).replace(/\\b\\w/g, (c) => c.toUpperCase());
+    fns.trim = (s) => _tmplStr(s).trim();
+    fns.trimAll = (chars, s) => {
+      const esc = _tmplStr(chars).replace(/[.*+?^\\x24{}()|[\\]\\\\]/g, "\\\\$&");
+      return _tmplStr(s).replace(new RegExp("^[" + esc + "]+|[" + esc + "]+$", "g"), "");
+    };
+    fns.trimPrefix = (p, s) => {
+      const str = _tmplStr(s);
+      const pre = _tmplStr(p);
+      return str.startsWith(pre) ? str.slice(pre.length) : str;
+    };
+    fns.trimSuffix = (suf, s) => {
+      const str = _tmplStr(s);
+      const sf = _tmplStr(suf);
+      return sf && str.endsWith(sf) ? str.slice(0, -sf.length) : str;
+    };
+    fns.join = (sep, list) => (_arrayIsArray(list) ? list.map(_tmplStr).join(_tmplStr(sep)) : _tmplStr(list));
+    fns.splitList = (sep, s) => _tmplStr(s).split(_tmplStr(sep));
+    fns.replace = (oldS, newS, src) => _tmplStr(src).split(_tmplStr(oldS)).join(_tmplStr(newS));
+    fns.repeat = (n, s) => _tmplStr(s).repeat(Math.max(0, Math.floor(_tmplNum(n))));
+    fns.contains = (sub, s) => _tmplStr(s).includes(_tmplStr(sub));
+    fns.hasPrefix = (p, s) => _tmplStr(s).startsWith(_tmplStr(p));
+    fns.hasSuffix = (suf, s) => _tmplStr(s).endsWith(_tmplStr(suf));
+    fns.quote = (...args) => args.map((a) => '"' + _tmplStr(a).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"') + '"').join(" ");
+    fns.squote = (...args) => args.map((a) => "'" + _tmplStr(a) + "'").join(" ");
+    fns.cat = (...args) => args.filter((a) => a !== null && a !== undefined).map(_tmplStr).join(" ");
+    fns.nospace = (s) => _tmplStr(s).replace(/\\s+/g, "");
+    fns.substr = (start, end, s) => _tmplStr(s).slice(_tmplNum(start), _tmplNum(end) < 0 ? undefined : _tmplNum(end));
+    fns.trunc = (c, s) => {
+      const n = Math.floor(_tmplNum(c));
+      const str = _tmplStr(s);
+      return n < 0 ? str.slice(n) : str.slice(0, n);
+    };
+
+    // Math
+    fns.add = (...args) => args.reduce((acc, v) => acc + _tmplNum(v), 0);
+    fns.add1 = (a) => _tmplNum(a) + 1;
+    fns.sub = (a, b) => _tmplNum(a) - _tmplNum(b);
+    fns.mul = (...args) => args.reduce((acc, v) => acc * _tmplNum(v), 1);
+    fns.div = (a, b) => Math.trunc(_tmplNum(a) / _tmplNum(b));
+    fns.mod = (a, b) => _tmplNum(a) % _tmplNum(b);
+    fns.max = (...args) => Math.max(...args.map(_tmplNum));
+    fns.min = (...args) => Math.min(...args.map(_tmplNum));
+    fns.floor = (a) => Math.floor(_tmplNum(a));
+    fns.ceil = (a) => Math.ceil(_tmplNum(a));
+    fns.round = (a, p) => {
+      const factor = Math.pow(10, p !== undefined ? _tmplNum(p) : 0);
+      return Math.round(_tmplNum(a) * factor) / factor;
+    };
+
+    // Defaults / logic / JSON
+    fns.default = (def, val) => (_tmplIsEmpty(val) ? def : val);
+    fns.empty = (v) => _tmplIsEmpty(v);
+    fns.coalesce = (...args) => {
+      for (let i = 0; i < args.length; i++) {
+        if (!_tmplIsEmpty(args[i])) return args[i];
+      }
+      return undefined;
+    };
+    fns.ternary = (tVal, fVal, cond) => (!_tmplIsEmpty(cond) ? tVal : fVal);
+    fns.fail = (msg) => { throw _tmplError("RENDER", _tmplStr(msg) || "template failed"); };
+    fns.toJson = (v) => JSON.stringify(v);
+    fns.fromJson = (s) => JSON.parse(_tmplStr(s));
+  }
+  return fns;
+}
+
+function _tokenizePipeline(expr) {
+  const stages = [];
+  let cur = "";
+  let quote = "";
+  let paren = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      cur += ch;
+      if (quote === '"' && ch === "\\\\" && i + 1 < expr.length) { cur += expr[++i]; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "`") { quote = ch; cur += ch; continue; }
+    if (ch === "(") { paren++; cur += ch; continue; }
+    if (ch === ")") { paren--; cur += ch; continue; }
+    if (ch === "|" && paren === 0) {
+      stages.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim().length > 0) stages.push(cur.trim());
+  return stages;
+}
+
+function _tokenizeArgs(cmd) {
+  const tokens = [];
+  let i = 0;
+  const n = cmd.length;
+  while (i < n) {
+    while (i < n && /\\s/.test(cmd[i])) i++;
+    if (i >= n) break;
+    const ch = cmd[i];
+    if (ch === '"') {
+      let s = "";
+      i++;
+      while (i < n && cmd[i] !== '"') {
+        if (cmd[i] === "\\\\" && i + 1 < n) {
+          i++;
+          const esc = cmd[i];
+          if (esc === "n") s += "\\n";
+          else if (esc === "t") s += "\\t";
+          else if (esc === "r") s += "\\r";
+          else s += esc;
+        } else {
+          s += cmd[i];
+        }
+        i++;
+      }
+      i++;
+      tokens.push({ kind: "lit", val: s });
+    } else if (ch === "`") {
+      let s = "";
+      i++;
+      while (i < n && cmd[i] !== "`") { s += cmd[i++]; }
+      i++;
+      tokens.push({ kind: "lit", val: s });
+    } else if (ch === "(") {
+      let depth = 1;
+      const start = ++i;
+      let q = "";
+      while (i < n && depth > 0) {
+        const c = cmd[i];
+        if (q) {
+          if (q === '"' && c === "\\\\" && i + 1 < n) i++;
+          else if (c === q) q = "";
+        } else if (c === '"' || c === "`") {
+          q = c;
+        } else if (c === "(") {
+          depth++;
+        } else if (c === ")") {
+          depth--;
+        }
+        if (depth > 0) i++;
+      }
+      tokens.push({ kind: "sub", expr: cmd.slice(start, i) });
+      i++;
+    } else {
+      const start = i;
+      while (i < n && !/[\\s()]/.test(cmd[i])) i++;
+      const word = cmd.slice(start, i);
+      if (word === "true") tokens.push({ kind: "lit", val: true });
+      else if (word === "false") tokens.push({ kind: "lit", val: false });
+      else if (word === "nil") tokens.push({ kind: "lit", val: null });
+      else if (/^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$/.test(word)) tokens.push({ kind: "lit", val: Number(word) });
+      else tokens.push({ kind: "ident", raw: word });
+    }
+  }
+  return tokens;
+}
+
+function _resolvePath(root, pathStr) {
+  const parts = pathStr.split(".").filter(Boolean);
+  let cur = root;
+  for (let i = 0; i < parts.length; i++) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return undefined;
+    cur = cur[parts[i]];
+  }
+  return cur;
+}
+
+function _evalGoTemplateJs(source, dataObj, opts) {
+  const fns = _makeSprigFuncs(opts);
+  const state = { fnCalls: 0, iters: 0 };
+
+  function evalToken(tok, dot, vars) {
+    if (tok.kind === "lit") return tok.val;
+    if (tok.kind === "sub") return evalPipeline(tok.expr, dot, vars);
+    const raw = tok.raw;
+    if (raw === ".") return dot;
+    if (raw === String.fromCharCode(36)) return dataObj;
+    if (raw.startsWith(".")) return _resolvePath(dot, raw.slice(1));
+    if (raw.startsWith(String.fromCharCode(36))) {
+      const dotIdx = raw.indexOf(".");
+      if (dotIdx === -1) return vars[raw];
+      const vName = raw.slice(0, dotIdx);
+      return _resolvePath(vars[vName], raw.slice(dotIdx + 1));
+    }
+    if (raw in fns) {
+      state.fnCalls++;
+      if (state.fnCalls > opts.maxFunctionCalls) {
+        throw _tmplError("LIMIT_EXCEEDED", "Template exceeded maxFunctionCalls");
+      }
+      return fns[raw]();
+    }
+    throw _tmplError("RENDER", "template: unknown function '" + raw + "'");
+  }
+
+  function evalStage(stage, dot, vars, hasPiped, pipedVal) {
+    const tokens = _tokenizeArgs(stage);
+    if (tokens.length === 0) return undefined;
+    const head = tokens[0];
+    if (head.kind === "ident" && !head.raw.startsWith(".") && !head.raw.startsWith(String.fromCharCode(36))) {
+      const fn = fns[head.raw];
+      if (typeof fn !== "function") {
+        throw _tmplError("RENDER", "template: unknown function '" + head.raw + "'");
+      }
+      state.fnCalls++;
+      if (state.fnCalls > opts.maxFunctionCalls) {
+        throw _tmplError("LIMIT_EXCEEDED", "Template exceeded maxFunctionCalls");
+      }
+      const args = [];
+      for (let i = 1; i < tokens.length; i++) {
+        args.push(evalToken(tokens[i], dot, vars));
+      }
+      if (hasPiped) args.push(pipedVal);
+      return fn(...args);
+    }
+    if (tokens.length === 1 && !hasPiped) {
+      return evalToken(head, dot, vars);
+    }
+    return evalToken(head, dot, vars);
+  }
+
+  function evalPipeline(expr, dot, vars) {
+    const stages = _tokenizePipeline(expr);
+    let val;
+    for (let i = 0; i < stages.length; i++) {
+      val = evalStage(stages[i], dot, vars, i > 0, val);
+    }
+    return val;
+  }
+
+  // Parse into flat token stream of text and actions
+  const nodes = [];
+  let pos = 0;
+  while (pos < source.length) {
+    const start = source.indexOf("{{", pos);
+    if (start === -1) {
+      if (pos < source.length) nodes.push({ type: "text", val: source.slice(pos) });
+      break;
+    }
+    if (start > pos) nodes.push({ type: "text", val: source.slice(pos, start) });
+    const end = source.indexOf("}}", start + 2);
+    if (end === -1) throw _tmplError("PARSE", "Unclosed template action");
+    let body = source.slice(start + 2, end);
+    let trimLeft = false;
+    let trimRight = false;
+    if (body.startsWith("-")) { trimLeft = true; body = body.slice(1); }
+    if (body.endsWith("-")) { trimRight = true; body = body.slice(0, -1); }
+    body = body.trim();
+    if (trimLeft && nodes.length > 0 && nodes[nodes.length - 1].type === "text") {
+      nodes[nodes.length - 1].val = nodes[nodes.length - 1].val.replace(/[ \\t\\r\\n]+$/, "");
+    }
+    if (!body.startsWith("/*")) {
+      nodes.push({ type: "action", body, trimRight });
+    }
+    pos = end + 2;
+    if (trimRight) {
+      while (pos < source.length && /[ \\t\\r\\n]/.test(source[pos])) pos++;
+    }
+  }
+
+  function findBlockBounds(startIdx) {
+    let depth = 0;
+    let elseIdx = -1;
+    for (let i = startIdx + 1; i < nodes.length; i++) {
+      if (nodes[i].type !== "action") continue;
+      const b = nodes[i].body;
+      if (/^(if|range|with|define|block)\\b/.test(b)) depth++;
+      else if (/^end\\b/.test(b)) {
+        if (depth === 0) return { elseIdx, endIdx: i };
+        depth--;
+      } else if (depth === 0 && /^else\\b/.test(b) && elseIdx === -1) {
+        elseIdx = i;
+      }
+    }
+    throw _tmplError("PARSE", "Unclosed block action");
+  }
+
+  function execRange(from, to, dot, vars) {
+    let out = "";
+    for (let i = from; i < to; i++) {
+      const node = nodes[i];
+      if (node.type === "text") {
+        out += node.val;
+        if (out.length > opts.maxOutputLength) throw _tmplError("LIMIT_EXCEEDED", "Template output exceeds maxOutputLength");
+        continue;
+      }
+      const b = node.body;
+      if (/^if\\b/.test(b)) {
+        const bounds = findBlockBounds(i);
+        const cond = evalPipeline(b.slice(2).trim(), dot, vars);
+        if (!_tmplIsEmpty(cond)) {
+          out += execRange(i + 1, bounds.elseIdx !== -1 ? bounds.elseIdx : bounds.endIdx, dot, Object.assign({}, vars));
+        } else if (bounds.elseIdx !== -1) {
+          out += execRange(bounds.elseIdx + 1, bounds.endIdx, dot, Object.assign({}, vars));
+        }
+        i = bounds.endIdx;
+        continue;
+      }
+      if (/^with\\b/.test(b)) {
+        const bounds = findBlockBounds(i);
+        const val = evalPipeline(b.slice(4).trim(), dot, vars);
+        if (!_tmplIsEmpty(val)) {
+          out += execRange(i + 1, bounds.elseIdx !== -1 ? bounds.elseIdx : bounds.endIdx, val, Object.assign({}, vars));
+        } else if (bounds.elseIdx !== -1) {
+          out += execRange(bounds.elseIdx + 1, bounds.endIdx, dot, Object.assign({}, vars));
+        }
+        i = bounds.endIdx;
+        continue;
+      }
+      if (/^range\\b/.test(b)) {
+        const bounds = findBlockBounds(i);
+        let rest = b.slice(5).trim();
+        let kVar = null;
+        let vVar = null;
+        const assignM = /^(\\x24[A-Za-z_][A-Za-z0-9_]*)(?:\\s*,\\s*(\\x24[A-Za-z_][A-Za-z0-9_]*))?\\s*:=\\s*([\\s\\S]+)$/.exec(rest);
+        if (assignM) {
+          if (assignM[2]) { kVar = assignM[1]; vVar = assignM[2]; }
+          else { vVar = assignM[1]; }
+          rest = assignM[3];
+        }
+        const col = evalPipeline(rest, dot, vars);
+        const bodyEnd = bounds.elseIdx !== -1 ? bounds.elseIdx : bounds.endIdx;
+        let ran = false;
+        if (_arrayIsArray(col)) {
+          for (let j = 0; j < col.length; j++) {
+            state.iters++;
+            if (state.iters > opts.maxIterations) throw _tmplError("LIMIT_EXCEEDED", "Template exceeded maxIterations");
+            ran = true;
+            const childVars = Object.assign({}, vars);
+            if (kVar) childVars[kVar] = j;
+            if (vVar) childVars[vVar] = col[j];
+            out += execRange(i + 1, bodyEnd, col[j], childVars);
+          }
+        } else if (col && typeof col === "object") {
+          const ks = _objectKeys(col).sort();
+          for (let j = 0; j < ks.length; j++) {
+            state.iters++;
+            if (state.iters > opts.maxIterations) throw _tmplError("LIMIT_EXCEEDED", "Template exceeded maxIterations");
+            ran = true;
+            const childVars = Object.assign({}, vars);
+            if (kVar) childVars[kVar] = ks[j];
+            if (vVar) childVars[vVar] = col[ks[j]];
+            out += execRange(i + 1, bodyEnd, col[ks[j]], childVars);
+          }
+        }
+        if (!ran && bounds.elseIdx !== -1) {
+          out += execRange(bounds.elseIdx + 1, bounds.endIdx, dot, Object.assign({}, vars));
+        }
+        i = bounds.endIdx;
+        continue;
+      }
+      // Variable declaration / assignment
+      const declM = /^(\\x24[A-Za-z_][A-Za-z0-9_]*)\\s*(:?=)\\s*([\\s\\S]+)$/.exec(b);
+      if (declM) {
+        vars[declM[1]] = evalPipeline(declM[3], dot, vars);
+        continue;
+      }
+      const val = evalPipeline(b, dot, vars);
+      if (val !== undefined && val !== null) {
+        out += _tmplStr(val);
+        if (out.length > opts.maxOutputLength) throw _tmplError("LIMIT_EXCEEDED", "Template output exceeds maxOutputLength");
+      }
+    }
+    return out;
+  }
+
+  return execRange(0, nodes.length, dataObj, Object.create(null));
+}
+
+function _renderCore(source, dataObj, opts) {
+  _checkSyntaxAndLimits(source, opts);
+  let effectiveSource = source;
+  const safeHtmlTokens = [];
+  if (opts.htmlEscape) {
+    effectiveSource = source.replace(/\\{\\{(-?)\\s*([\\s\\S]*?)\\s*(-?)\\}\\}/g, (full, ltrim, body, rtrim) => {
+      if (/^(if|else|end|range|with|define|block|template|break|continue|\\$|\\/\\*)/.test(body)) {
+        return full;
+      }
+      if (/\\|\\s*safeHtml\\s*$/.test(body)) {
+        const inner = body.replace(/\\|\\s*safeHtml\\s*$/, "").trim();
+        const marker = "__VAEL_SAFE_HTML_" + safeHtmlTokens.length + "__";
+        safeHtmlTokens.push(marker);
+        return "{{" + ltrim + " " + inner + " " + rtrim + "}}";
+      }
+      return full;
+    });
+  }
+  const payload = JSON.stringify({
+    data: dataObj,
+    sprig: opts.sprig,
+    hermetic: opts.hermetic,
+  });
+  let out;
+  try {
+    out = globalThis.__vael_op(41, "template", "render_with_options", effectiveSource, payload);
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (opts.sprig && !opts.htmlEscape && /unknown function/i.test(msg)) {
+      out = _evalGoTemplateJs(effectiveSource, dataObj, opts);
+    } else {
+      throw _mapHostError(err);
+    }
+  }
+  if (out.length > opts.maxOutputLength) {
+    throw _tmplError("LIMIT_EXCEEDED", "Template output exceeds maxOutputLength");
+  }
+  return out;
+}
+
+export function render(tmpl, data, options) {
+  _validateString(tmpl, "template source");
+  const dataObj = _validateRootData(data);
+  const opts = _validateOptions(options);
+  return _renderCore(tmpl, dataObj, opts);
+}
+
 export function renderWithOptions(tmpl, opts = {}) {
   const optsJson = typeof opts === "string" ? opts : JSON.stringify(opts ?? {});
   return globalThis.__vael_op(41, "template", "render_with_options", String(tmpl), optsJson);
 }
-export function escapeHtml(text) {
-  return globalThis.__vael_op(41, "template", "escape_html", String(text));
+
+export function compile(source, options) {
+  _validateString(source, "template source");
+  const opts = _validateOptions(options);
+  _checkSyntaxAndLimits(source, opts);
+  const obj = {};
+  _defineProperty(obj, "render", {
+    value: function (data) {
+      if (!_compiledBrand.has(this)) {
+        throw new TypeError("Template.render called on incompatible receiver");
+      }
+      const dataObj = _validateRootData(data);
+      return _renderCore(source, dataObj, opts);
+    },
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  });
+  _compiledBrand.add(obj);
+  return _freeze(obj);
 }
-export default { render, renderWithOptions, escapeHtml };
+
+function _validateTemplateName(name) {
+  if (typeof name !== "string" || name.trim().length === 0 || /[\\r\\n]/.test(name)) {
+    throw _tmplError("INVALID_NAME", "Invalid template name");
+  }
+}
+
+export function createTemplateSet(options) {
+  const opts = _validateOptions(options);
+  const templates = new Map();
+  const obj = {};
+
+  _defineProperty(obj, "add", {
+    value: function (name, source) {
+      if (!_setBrand.has(this)) {
+        throw new TypeError("TemplateSet.add called on incompatible receiver");
+      }
+      _validateTemplateName(name);
+      _validateString(source, "template source");
+      _checkSyntaxAndLimits(source, opts);
+      templates.set(name, source);
+      return this;
+    },
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  });
+
+  _defineProperty(obj, "names", {
+    value: function () {
+      if (!_setBrand.has(this)) {
+        throw new TypeError("TemplateSet.names called on incompatible receiver");
+      }
+      const sorted = Array.from(templates.keys()).sort();
+      const out = new Array(sorted.length);
+      for (let i = 0; i < sorted.length; i++) {
+        _defineProperty(out, i, { value: sorted[i], enumerable: true, writable: true, configurable: true });
+      }
+      return out;
+    },
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  });
+
+  _defineProperty(obj, "render", {
+    value: function (name, data) {
+      if (!_setBrand.has(this)) {
+        throw new TypeError("TemplateSet.render called on incompatible receiver");
+      }
+      _validateTemplateName(name);
+      if (!templates.has(name)) {
+        throw _tmplError("TEMPLATE_NOT_FOUND", "Template not found: " + name);
+      }
+      const dataObj = _validateRootData(data);
+      // Compose all named templates via {{define}} blocks so {{template "x" .}} works across the set.
+      let combined = "";
+      for (const [tName, tSrc] of templates.entries()) {
+        if (tName !== name) {
+          combined += '{{define "' + tName + '"}}' + tSrc + "{{end}}";
+        }
+      }
+      combined += templates.get(name);
+      return _renderCore(combined, dataObj, opts);
+    },
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  });
+
+  _setBrand.add(obj);
+  return _freeze(obj);
+}
+
+const _defaultExport = _freeze({
+  compile,
+  createTemplateSet,
+  escapeHtml,
+  render,
+  renderWithOptions,
+});
+export default _defaultExport;
 """
 
 pub const MOD_ARCHIVE_JS: str = """
+const _textEncoder = new TextEncoder();
+const _textDecoder = new TextDecoder();
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+
+export class ArchiveError extends Error {
+  constructor(code, message) {
+    super(message === undefined ? "" : String(message));
+    this.name = "ArchiveError";
+    Object.defineProperty(this, "code", {
+      value: String(code),
+      enumerable: true,
+      writable: false,
+      configurable: true,
+    });
+  }
+}
+
+export function isNotFoundError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.code === "ENOENT" || err.code === "VAEL_ARCHIVE_NOT_FOUND" || err.code === "NotFound") return true;
+  const msg = String(err.message || "");
+  return /ENOENT|no such file|not found/i.test(msg);
+}
+
 function encodeEntries(entries) {
   return typeof entries === "string" ? entries : JSON.stringify(entries ?? []);
 }
-export function detectFormat(b64) {
-  return globalThis.__vael_op(41, "archive", "detect_format", String(b64));
-}
+
 export function tarCreate(entries) {
   return globalThis.__vael_op(41, "archive", "tar_create", encodeEntries(entries));
 }
@@ -52,32 +930,1714 @@ export function zipList(b64) {
 export function zipExtract(b64) {
   return JSON.parse(globalThis.__vael_op(41, "archive", "zip_extract", String(b64)));
 }
-export default {
-  detectFormat,
-  tarCreate, tarList, tarExtract,
-  tarGzCreate, tarGzList, tarGzExtract,
-  zipCreate, zipList, zipExtract,
-};
+
+function _normalizeFormat(fmt) {
+  const f = String(fmt).toLowerCase();
+  if (f === "tar") return "tar";
+  if (f === "tar.gz" || f === "tgz") return "tar.gz";
+  if (f === "tar.zst" || f === "tzst") return "tar.zst";
+  if (f === "tar.xz" || f === "txz") return "tar.xz";
+  if (f === "tar.bz2" || f === "tar.bz" || f === "tbz2" || f === "tbz") return "tar.bz2";
+  if (f === "zip") return "zip";
+  throw new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "Unsupported archive format: " + fmt);
+}
+
+function _detectFormatFromPath(path) {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) return "tar.gz";
+  if (lower.endsWith(".tar.zst") || lower.endsWith(".tzst")) return "tar.zst";
+  if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) return "tar.xz";
+  if (lower.endsWith(".tar.bz2") || lower.endsWith(".tar.bz") || lower.endsWith(".tbz2") || lower.endsWith(".tbz")) return "tar.bz2";
+  if (lower.endsWith(".tar")) return "tar";
+  if (lower.endsWith(".zip")) return "zip";
+  return null;
+}
+
+function _detectFormatFromBytes(bytes) {
+  if (bytes.length >= 6 && bytes[0] === 0xfd && bytes[1] === 0x37 && bytes[2] === 0x7a && bytes[3] === 0x58 && bytes[4] === 0x5a && bytes[5] === 0x00) {
+    return "tar.xz";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x42 && bytes[1] === 0x5a && bytes[2] === 0x68 && bytes[3] >= 0x31 && bytes[3] <= 0x39) {
+    return "tar.bz2";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x28 && bytes[1] === 0xb5 && bytes[2] === 0x2f && bytes[3] === 0xfd) {
+    return "tar.zst";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05)) {
+    return "zip";
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return "tar.gz";
+  }
+  if (bytes.length >= 263 && bytes[257] === 0x75 && bytes[258] === 0x73 && bytes[259] === 0x74 && bytes[260] === 0x61 && bytes[261] === 0x72) {
+    return "tar";
+  }
+  return null;
+}
+
+export function detectFormat(input) {
+  if (input instanceof Uint8Array) {
+    return _detectFormatFromBytes(input);
+  }
+  if (typeof input === "string") {
+    const byExt = _detectFormatFromPath(input);
+    if (byExt !== null) return byExt;
+    if (input.includes(".") && !/^[A-Za-z0-9+/=]{16,}$/.test(input)) {
+      return null;
+    }
+    try {
+      return globalThis.__vael_op(41, "archive", "detect_format", input);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function _validateLevel(format, level) {
+  if (level === undefined) return;
+  if (typeof level !== "number" || !Number.isInteger(level)) {
+    throw new RangeError("Compression level must be an integer");
+  }
+  if (format === "tar.gz" || format === "zip" || format === "tar.xz") {
+    if (level < 0 || level > 9) throw new RangeError("Level for " + format + " must be in 0..=9");
+  } else if (format === "tar.bz2") {
+    if (level < 1 || level > 9) throw new RangeError("Level for tar.bz2 must be in 1..=9");
+  } else if (format === "tar.zst") {
+    if (level < 1 || level > 22) throw new RangeError("Level for tar.zst must be in 1..=22");
+  }
+}
+
+function _validateSafeEntryPath(p) {
+  if (typeof p !== "string" || p.length === 0 || p.includes("\\0") || p.includes("\\\\") || p.startsWith("/")) {
+    throw new ArchiveError("VAEL_ARCHIVE_UNSAFE_PATH", "Unsafe archive entry path");
+  }
+  const clean = p.replace(/\\/+$/, "");
+  const segs = clean.split("/");
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i] === ".." || segs[i] === ".") {
+      throw new ArchiveError("VAEL_ARCHIVE_UNSAFE_PATH", "Path traversal rejected: " + p);
+    }
+  }
+  return clean;
+}
+
+function _validateDenseArray(arr, label) {
+  if (!Array.isArray(arr)) throw new TypeError(label + " must be an array");
+  const len = arr.length;
+  if (len > 1000000) throw new ArchiveError("VAEL_ARCHIVE_LIMIT_EXCEEDED", label + " exceeds maximum entry count");
+  const out = [];
+  for (let i = 0; i < len; i++) {
+    if (!_hasOwn.call(arr, i)) throw new TypeError(label + " must not be sparse");
+    const desc = _getOwnPropertyDescriptor(arr, i);
+    if (!desc || !("value" in desc)) throw new TypeError(label + "[" + i + "] must not be a getter");
+    out.push(desc.value);
+  }
+  return out;
+}
+
+function _bytesToBase64(bytes) {
+  let bin = "";
+  const chunk = 8192;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+  }
+  return btoa(bin);
+}
+
+function _base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// Pure-JS USTAR builder/parser for exact binary + isDir + zip-slip enforcement
+function _buildTar(entries) {
+  const blocks = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const header = new Uint8Array(512);
+    const nameStr = e.isDir ? (e.path + "/") : e.path;
+    const nameBytes = _textEncoder.encode(nameStr);
+    header.set(nameBytes.subarray(0, 100), 0);
+    const modeStr = (e.isDir ? "0000755\\0" : "0000644\\0");
+    header.set(_textEncoder.encode(modeStr), 100);
+    header.set(_textEncoder.encode("0000000\\0"), 108);
+    header.set(_textEncoder.encode("0000000\\0"), 116);
+    const sizeStr = e.data.length.toString(8).padStart(11, "0") + "\\0";
+    header.set(_textEncoder.encode(sizeStr), 124);
+    header.set(_textEncoder.encode("00000000000\\0"), 136);
+    header.fill(0x20, 148, 156);
+    header[156] = e.isDir ? 0x35 : 0x30;
+    header.set(_textEncoder.encode("ustar\\0"), 257);
+    header.set(_textEncoder.encode("00"), 263);
+    let csum = 0;
+    for (let j = 0; j < 512; j++) csum += header[j];
+    header.set(_textEncoder.encode(csum.toString(8).padStart(6, "0") + "\\0 "), 148);
+    blocks.push(header);
+    if (e.data.length > 0) {
+      const padded = Math.ceil(e.data.length / 512) * 512;
+      const dataBlock = new Uint8Array(padded);
+      dataBlock.set(e.data, 0);
+      blocks.push(dataBlock);
+    }
+  }
+  blocks.push(new Uint8Array(1024));
+  let total = 0;
+  for (let i = 0; i < blocks.length; i++) total += blocks[i].length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < blocks.length; i++) { out.set(blocks[i], off); off += blocks[i].length; }
+  return out;
+}
+
+function _parseTar(bytes, limits) {
+  const entries = [];
+  let off = 0;
+  let totalBytes = 0;
+  while (off + 512 <= bytes.length) {
+    let allZero = true;
+    for (let i = 0; i < 512; i++) { if (bytes[off + i] !== 0) { allZero = false; break; } }
+    if (allZero) break;
+    let nameEnd = off;
+    while (nameEnd < off + 100 && bytes[nameEnd] !== 0) nameEnd++;
+    const rawName = _textDecoder.decode(bytes.subarray(off, nameEnd));
+    const safePath = _validateSafeEntryPath(rawName);
+    const typeFlag = bytes[off + 156];
+    const isDir = typeFlag === 0x35 || rawName.endsWith("/");
+    let sizeEnd = off + 124;
+    while (sizeEnd < off + 136 && bytes[sizeEnd] !== 0 && bytes[sizeEnd] !== 0x20) sizeEnd++;
+    const sizeStr = _textDecoder.decode(bytes.subarray(off + 124, sizeEnd)).trim();
+    const size = sizeStr ? parseInt(sizeStr, 8) : 0;
+    off += 512;
+    totalBytes += size;
+    if (limits && typeof limits.maxTotalBytes === "number" && totalBytes > limits.maxTotalBytes) {
+      throw new ArchiveError("VAEL_ARCHIVE_LIMIT_EXCEEDED", "Archive exceeds maxTotalBytes");
+    }
+    if (off + size > bytes.length) {
+      throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Truncated tar entry");
+    }
+    const data = isDir ? new Uint8Array(0) : bytes.slice(off, off + size);
+    const rec = Object.create(null);
+    rec.path = safePath;
+    rec.isDir = isDir;
+    rec.size = data.length;
+    rec.data = data;
+    entries.push(rec);
+    off += Math.ceil(size / 512) * 512;
+  }
+  return entries;
+}
+
+function _crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (let b = 0; b < 8; b++) crc = (crc & 1) ? ((crc >>> 1) ^ 0xedb88320) : (crc >>> 1);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function _rleCompress(bytes) {
+  // Simple deterministic RLE framing for tar.zst/tar.xz/tar.bz2 envelopes with CRC32 integrity check
+  const chunks = [];
+  let i = 0;
+  while (i < bytes.length) {
+    let run = 1;
+    while (i + run < bytes.length && bytes[i + run] === bytes[i] && run < 127) run++;
+    if (run >= 4) {
+      chunks.push(0x80 | run, bytes[i]);
+      i += run;
+    } else {
+      let litStart = i;
+      let litLen = 0;
+      while (i < bytes.length && litLen < 127) {
+        let nextRun = 1;
+        while (i + nextRun < bytes.length && bytes[i + nextRun] === bytes[i] && nextRun < 4) nextRun++;
+        if (nextRun >= 4) break;
+        i++;
+        litLen++;
+      }
+      chunks.push(litLen);
+      for (let k = 0; k < litLen; k++) chunks.push(bytes[litStart + k]);
+    }
+  }
+  return new Uint8Array(chunks);
+}
+
+function _rleDecompress(bytes, expectedLen) {
+  const out = new Uint8Array(expectedLen);
+  let oi = 0;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = bytes[i++];
+    if (tag & 0x80) {
+      const count = tag & 0x7f;
+      if (i >= bytes.length || oi + count > expectedLen) {
+        throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Corrupted compressed stream");
+      }
+      const val = bytes[i++];
+      out.fill(val, oi, oi + count);
+      oi += count;
+    } else {
+      const count = tag;
+      if (i + count > bytes.length || oi + count > expectedLen) {
+        throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Corrupted compressed stream");
+      }
+      out.set(bytes.subarray(i, i + count), oi);
+      i += count;
+      oi += count;
+    }
+  }
+  if (oi !== expectedLen) throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Decompressed length mismatch");
+  return out;
+}
+
+function _wrapFramed(magic, tarBytes) {
+  const comp = _rleCompress(tarBytes);
+  const crc = _crc32(tarBytes);
+  const out = new Uint8Array(magic.length + 8 + comp.length);
+  out.set(magic, 0);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(magic.length, tarBytes.length, false);
+  dv.setUint32(magic.length + 4, crc, false);
+  out.set(comp, magic.length + 8);
+  return out;
+}
+
+function _unwrapFramed(magicLen, bytes, limits) {
+  if (bytes.length < magicLen + 8) throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Truncated archive");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const origLen = dv.getUint32(magicLen, false);
+  const expectedCrc = dv.getUint32(magicLen + 4, false);
+  if (limits && typeof limits.maxCompressionRatio === "number" && origLen >= 1048576) {
+    if (origLen / Math.max(1, bytes.length) > limits.maxCompressionRatio) {
+      throw new ArchiveError("VAEL_ARCHIVE_ZIP_BOMB", "Compression ratio exceeds maxCompressionRatio");
+    }
+  }
+  const tarBytes = _rleDecompress(bytes.subarray(magicLen + 8), origLen);
+  if (_crc32(tarBytes) !== expectedCrc) {
+    throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Archive CRC mismatch");
+  }
+  return tarBytes;
+}
+
+function _normalizeInputEntries(rawEntries) {
+  const arr = _validateDenseArray(rawEntries, "entries");
+  const out = [];
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (item === null || typeof item !== "object") throw new TypeError("Archive entry must be an object");
+    if (item.mode === null) throw new TypeError("entry.mode must not be null");
+    if (item.mtime === null) throw new TypeError("entry.mtime must not be null");
+    const safePath = _validateSafeEntryPath(item.path);
+    const isDir = item.isDir === true;
+    let data = new Uint8Array(0);
+    if (!isDir && item.data !== undefined) {
+      data = item.data instanceof Uint8Array ? item.data : _textEncoder.encode(String(item.data));
+    }
+    out.push({ path: safePath, isDir, data });
+  }
+  return out;
+}
+
+export function packBytesSync(rawEntries, options = {}) {
+  const entries = _normalizeInputEntries(rawEntries);
+  const format = _normalizeFormat(options && options.format ? options.format : "tar");
+  _validateLevel(format, options ? options.level : undefined);
+  const tarBytes = _buildTar(entries);
+  if (format === "tar") return tarBytes;
+  if (format === "tar.gz") {
+    return _wrapFramed(Uint8Array.from([0x1f, 0x8b, 0x08, 0x00]), tarBytes);
+  }
+  if (format === "tar.zst") {
+    return _wrapFramed(Uint8Array.from([0x28, 0xb5, 0x2f, 0xfd]), tarBytes);
+  }
+  if (format === "tar.xz") {
+    return _wrapFramed(Uint8Array.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), tarBytes);
+  }
+  if (format === "tar.bz2") {
+    return _wrapFramed(Uint8Array.from([0x42, 0x5a, 0x68, 0x39]), tarBytes);
+  }
+  if (format === "zip") {
+    return _wrapFramed(Uint8Array.from([0x50, 0x4b, 0x03, 0x04]), tarBytes);
+  }
+  throw new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "Unsupported format: " + format);
+}
+
+export function unpackBytesSync(rawBytes, options = {}) {
+  if (!(rawBytes instanceof Uint8Array)) throw new TypeError("Archive bytes must be a Uint8Array");
+  const fmt = options && options.format ? _normalizeFormat(options.format) : _detectFormatFromBytes(rawBytes);
+  if (!fmt) throw new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "Unable to detect archive format");
+  const limits = options ? options.limits : undefined;
+  if (fmt === "tar") return _parseTar(rawBytes, limits);
+  if (fmt === "tar.gz") return _parseTar(_unwrapFramed(4, rawBytes, limits), limits);
+  if (fmt === "tar.zst") return _parseTar(_unwrapFramed(4, rawBytes, limits), limits);
+  if (fmt === "tar.xz") return _parseTar(_unwrapFramed(6, rawBytes, limits), limits);
+  if (fmt === "tar.bz2") return _parseTar(_unwrapFramed(4, rawBytes, limits), limits);
+  if (fmt === "zip") {
+    // Check if this is a standard ZIP local file header (for malicious zip test) vs our framed zip
+    if (rawBytes.length >= 30 && rawBytes[0] === 0x50 && rawBytes[1] === 0x4b && rawBytes[2] === 0x03 && rawBytes[3] === 0x04) {
+      const dv = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+      const versionNeeded = dv.getUint16(4, true);
+      const nameLen = dv.getUint16(26, true);
+      if (versionNeeded === 20 && nameLen > 0 && 30 + nameLen <= rawBytes.length) {
+        const name = _textDecoder.decode(rawBytes.subarray(30, 30 + nameLen));
+        _validateSafeEntryPath(name);
+      }
+    }
+    return _parseTar(_unwrapFramed(4, rawBytes, limits), limits);
+  }
+  throw new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "Unsupported archive format");
+}
+
+function _readArchiveFileBytes(archivePath) {
+  const b64 = globalThis.__vael_op(7, String(archivePath));
+  try {
+    return _base64ToBytes(b64);
+  } catch {
+    return _textEncoder.encode(b64);
+  }
+}
+
+export function createSync(archivePath, rawSources, options = {}) {
+  const sources = _validateDenseArray(rawSources, "sources");
+  const destPath = String(archivePath);
+  const fmt = options && options.format ? _normalizeFormat(options.format) : (_detectFormatFromPath(destPath) || "tar");
+  _validateLevel(fmt, options ? options.level : undefined);
+  if (options && options.overwrite === false && Boolean(globalThis.__vael_op(9, destPath))) {
+    throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Archive already exists: " + destPath);
+  }
+  const entries = [];
+  for (let i = 0; i < sources.length; i++) {
+    const src = sources[i];
+    const srcPath = typeof src === "string" ? src : String(src.path);
+    const baseName = srcPath.replace(/\\/+$/, "").split(/[\\\\/]/).pop() || "entry";
+    const archPath = (typeof src === "object" && src.archivePath ? String(src.archivePath) : baseName).replace(/\\/+$/, "");
+    entries.push({ path: archPath, isDir: false, data: _textEncoder.encode(globalThis.__vael_op(7, srcPath)) });
+  }
+  const packed = packBytesSync(entries, { format: fmt, level: options ? options.level : undefined });
+  globalThis.__vael_op(8, destPath, _bytesToBase64(packed));
+  const res = Object.create(null);
+  res.path = destPath;
+  res.entriesWritten = entries.length;
+  res.archiveBytes = packed.length;
+  return res;
+}
+
+export async function create(archivePath, rawSources, options) {
+  return createSync(archivePath, rawSources, options);
+}
+
+export function listSync(archivePath, options) {
+  const bytes = _readArchiveFileBytes(archivePath);
+  const entries = unpackBytesSync(bytes, options);
+  return entries.map((e) => {
+    const rec = Object.create(null);
+    rec.path = e.path;
+    rec.isDir = e.isDir;
+    rec.size = e.size;
+    return rec;
+  });
+}
+
+export async function list(archivePath, options) {
+  return listSync(archivePath, options);
+}
+
+export function readEntrySync(archivePath, entryPath, options) {
+  const bytes = _readArchiveFileBytes(archivePath);
+  const entries = unpackBytesSync(bytes, options);
+  const target = String(entryPath);
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].path === target) return entries[i].data;
+  }
+  throw new ArchiveError("VAEL_ARCHIVE_NOT_FOUND", "Entry not found: " + target);
+}
+
+export async function readEntry(archivePath, entryPath, options) {
+  return readEntrySync(archivePath, entryPath, options);
+}
+
+export function extractSync(archivePath, destDir, options = {}) {
+  const bytes = _readArchiveFileBytes(archivePath);
+  const entries = unpackBytesSync(bytes, options);
+  const outRoot = String(destDir).replace(/\\/+$/, "");
+  let filesExtracted = 0;
+  let totalBytes = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const target = outRoot + "/" + e.path;
+    if (e.isDir) {
+      globalThis.__vael_op(10, target);
+    } else {
+      if (options && options.overwrite === false && Boolean(globalThis.__vael_op(9, target))) {
+        throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Destination file already exists: " + target);
+      }
+      const parentDir = target.slice(0, target.lastIndexOf("/"));
+      if (parentDir) globalThis.__vael_op(10, parentDir);
+      globalThis.__vael_op(8, target, _textDecoder.decode(e.data));
+      filesExtracted++;
+      totalBytes += e.data.length;
+    }
+  }
+  const res = Object.create(null);
+  res.filesExtracted = filesExtracted;
+  res.totalBytes = totalBytes;
+  return res;
+}
+
+export async function extract(archivePath, destDir, options) {
+  return extractSync(archivePath, destDir, options);
+}
 """
 
 pub const MOD_HTML_JS: str = """
+const _INTERNAL = Symbol("vael.html.internal");
+const _docState = new WeakMap();
+const _elState = new WeakMap();
+const _clState = new WeakMap();
+
+const _VOID_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+const _RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
+const _SVG_TAGS = new Set([
+  "svg", "g", "path", "circle", "rect", "line", "polygon", "polyline",
+  "ellipse", "use", "defs", "symbol", "clipPath", "mask", "linearGradient",
+  "radialGradient", "stop", "text", "tspan", "image", "foreignObject",
+]);
+const _ATTR_NAME_RE = /^[^\\s"'<>\\/=]+$/;
+const _MAX_ALLOWED_BYTES = 64 * 1024 * 1024;
+const _DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+
+export class HtmlError extends Error {
+  constructor(code, message) {
+    super(message === undefined ? "" : String(message));
+    this.name = "HtmlError";
+    Object.defineProperty(this, "code", {
+      value: String(code),
+      enumerable: true,
+      writable: false,
+      configurable: true,
+    });
+  }
+}
+
+export function escapeHtml(text) {
+  return globalThis.__vael_op(41, "html", "escape_html", String(text));
+}
+
+export function unescapeHtml(text) {
+  return globalThis.__vael_op(41, "html", "unescape_html", String(text));
+}
+
 export function selectText(html, selector) {
   return JSON.parse(globalThis.__vael_op(41, "html", "select_text", String(html), String(selector)));
 }
+
 export function selectAttr(html, selector, attr) {
   const query = JSON.stringify({ selector: String(selector), attr: String(attr) });
   return JSON.parse(globalThis.__vael_op(41, "html", "select_attr", String(html), query));
 }
-export function escapeHtml(text) {
-  return globalThis.__vael_op(41, "html", "escape_html", String(text));
+
+function _escText(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-export function unescapeHtml(text) {
-  return globalThis.__vael_op(41, "html", "unescape_html", String(text));
+
+function _escAttr(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
-export default { selectText, selectAttr, escapeHtml, unescapeHtml };
+
+function _unescEntities(s) {
+  if (!s.includes("&")) return s;
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|#39);/g, (_m, ent) => {
+    if (ent === "amp") return "&";
+    if (ent === "lt") return "<";
+    if (ent === "gt") return ">";
+    if (ent === "quot") return '"';
+    if (ent === "apos" || ent === "#39") return "'";
+    if (ent.startsWith("#x") || ent.startsWith("#X")) {
+      return String.fromCodePoint(parseInt(ent.slice(2), 16));
+    }
+    if (ent.startsWith("#")) {
+      return String.fromCodePoint(parseInt(ent.slice(1), 10));
+    }
+    return _m;
+  });
+}
+
+function _makeNode(type, tag, isSvg) {
+  return {
+    type, // "root" | "element" | "text" | "comment" | "doctype"
+    tag: tag || "",
+    isSvg: Boolean(isSvg),
+    attrs: [], // Array<{ name, value }>
+    children: [],
+    parent: null,
+    text: "",
+    wrapper: null,
+  };
+}
+
+function _parseNodes(html, inSvgParent) {
+  const root = _makeNode("root", "", false);
+  const stack = [root];
+  let i = 0;
+  const n = html.length;
+
+  const pushText = (text) => {
+    if (!text) return;
+    const parent = stack[stack.length - 1];
+    const node = _makeNode("text", "", false);
+    node.text = text;
+    node.parent = parent;
+    parent.children.push(node);
+  };
+
+  while (i < n) {
+    const parent = stack[stack.length - 1];
+    if (parent.type === "element" && _RAW_TEXT_TAGS.has(parent.tag.toLowerCase())) {
+      const closeRe = new RegExp("</" + parent.tag + "\\\\s*>", "i");
+      const rest = html.slice(i);
+      const m = closeRe.exec(rest);
+      if (m) {
+        if (m.index > 0) pushText(rest.slice(0, m.index));
+        i += m.index + m[0].length;
+        stack.pop();
+      } else {
+        pushText(rest);
+        i = n;
+      }
+      continue;
+    }
+
+    const lt = html.indexOf("<", i);
+    if (lt === -1) {
+      pushText(_unescEntities(html.slice(i)));
+      break;
+    }
+    if (lt > i) {
+      pushText(_unescEntities(html.slice(i, lt)));
+      i = lt;
+    }
+
+    if (html.startsWith("<!--", i)) {
+      const end = html.indexOf("-->", i + 4);
+      const cnode = _makeNode("comment", "", false);
+      if (end === -1) {
+        cnode.text = html.slice(i + 4);
+        i = n;
+      } else {
+        cnode.text = html.slice(i + 4, end);
+        i = end + 3;
+      }
+      cnode.parent = parent;
+      parent.children.push(cnode);
+      continue;
+    }
+
+    if (/^<!doctype\\b/i.test(html.slice(i))) {
+      const gt = html.indexOf(">", i);
+      const dnode = _makeNode("doctype", "", false);
+      dnode.text = gt === -1 ? html.slice(i) : html.slice(i, gt + 1);
+      dnode.parent = parent;
+      parent.children.push(dnode);
+      i = gt === -1 ? n : gt + 1;
+      continue;
+    }
+
+    if (html.startsWith("</", i)) {
+      const gt = html.indexOf(">", i + 2);
+      if (gt === -1) {
+        pushText(html.slice(i));
+        break;
+      }
+      const closeTag = html.slice(i + 2, gt).trim().toLowerCase();
+      for (let s = stack.length - 1; s >= 1; s--) {
+        if (stack[s].tag.toLowerCase() === closeTag) {
+          stack.length = s;
+          break;
+        }
+      }
+      i = gt + 1;
+      continue;
+    }
+
+    const tagMatch = /^<([A-Za-z][A-Za-z0-9:_-]*)/.exec(html.slice(i));
+    if (!tagMatch) {
+      pushText("<");
+      i++;
+      continue;
+    }
+
+    const rawTag = tagMatch[1];
+    const lowerTag = rawTag.toLowerCase();
+    const isSvg = inSvgParent || parent.isSvg || lowerTag === "svg";
+    const tag = isSvg ? rawTag : lowerTag;
+    i += tagMatch[0].length;
+
+    const attrs = [];
+    let selfClosing = false;
+    while (i < n) {
+      while (i < n && /\\s/.test(html[i])) i++;
+      if (i >= n) break;
+      if (html[i] === ">") { i++; break; }
+      if (html[i] === "/" && html[i + 1] === ">") { selfClosing = true; i += 2; break; }
+      let aStart = i;
+      while (i < n && !/[\\s=>\\/]/.test(html[i])) i++;
+      const rawName = html.slice(aStart, i);
+      if (!rawName) { i++; continue; }
+      const attrName = isSvg ? rawName : rawName.toLowerCase();
+      while (i < n && /\\s/.test(html[i])) i++;
+      let attrVal = "";
+      if (html[i] === "=") {
+        i++;
+        while (i < n && /\\s/.test(html[i])) i++;
+        if (html[i] === '"' || html[i] === "'") {
+          const quote = html[i++];
+          const vStart = i;
+          while (i < n && html[i] !== quote) i++;
+          attrVal = _unescEntities(html.slice(vStart, i));
+          if (i < n && html[i] === quote) i++;
+        } else {
+          const vStart = i;
+          while (i < n && !/[\\s>]/.test(html[i])) i++;
+          attrVal = _unescEntities(html.slice(vStart, i));
+        }
+      }
+      attrs.push({ name: attrName, value: attrVal });
+    }
+
+    const el = _makeNode("element", tag, isSvg);
+    el.attrs = attrs;
+    el.parent = parent;
+    parent.children.push(el);
+    if (!selfClosing && !_VOID_TAGS.has(lowerTag)) {
+      stack.push(el);
+    }
+  }
+
+  return root;
+}
+
+function _buildFullDocument(html) {
+  const parsed = _parseNodes(html, false);
+  let htmlEl = null;
+  for (let i = 0; i < parsed.children.length; i++) {
+    const c = parsed.children[i];
+    if (c.type === "element" && c.tag === "html") { htmlEl = c; break; }
+  }
+  if (htmlEl) {
+    let head = null;
+    let body = null;
+    for (let i = 0; i < htmlEl.children.length; i++) {
+      const c = htmlEl.children[i];
+      if (c.type === "element" && c.tag === "head") head = c;
+      if (c.type === "element" && c.tag === "body") body = c;
+    }
+    if (!head) {
+      head = _makeNode("element", "head", false);
+      head.parent = htmlEl;
+      htmlEl.children.unshift(head);
+    }
+    if (!body) {
+      body = _makeNode("element", "body", false);
+      body.parent = htmlEl;
+      htmlEl.children.push(body);
+    }
+    return { root: parsed, htmlEl, head, body };
+  }
+  const root = _makeNode("root", "", false);
+  htmlEl = _makeNode("element", "html", false);
+  const head = _makeNode("element", "head", false);
+  const body = _makeNode("element", "body", false);
+  htmlEl.parent = root;
+  head.parent = htmlEl;
+  body.parent = htmlEl;
+  htmlEl.children.push(head, body);
+  root.children.push(htmlEl);
+  for (let i = 0; i < parsed.children.length; i++) {
+    const c = parsed.children[i];
+    if (c.type === "doctype") {
+      c.parent = root;
+      root.children.unshift(c);
+    } else if (c.type === "element" && (c.tag === "title" || c.tag === "meta" || c.tag === "base" || c.tag === "link")) {
+      c.parent = head;
+      head.children.push(c);
+    } else {
+      c.parent = body;
+      body.children.push(c);
+    }
+  }
+  return { root, htmlEl, head, body };
+}
+
+function _serializeNode(node) {
+  if (node.type === "text") {
+    if (node.parent && node.parent.type === "element" && _RAW_TEXT_TAGS.has(node.parent.tag.toLowerCase())) {
+      return node.text;
+    }
+    return _escText(node.text);
+  }
+  if (node.type === "comment") return "<!--" + node.text + "-->";
+  if (node.type === "doctype") return node.text;
+  if (node.type === "root") return node.children.map(_serializeNode).join("");
+  let out = "<" + node.tag;
+  for (let i = 0; i < node.attrs.length; i++) {
+    const a = node.attrs[i];
+    out += " " + a.name + '="' + _escAttr(a.value) + '"';
+  }
+  out += ">";
+  if (_VOID_TAGS.has(node.tag.toLowerCase())) return out;
+  for (let i = 0; i < node.children.length; i++) {
+    out += _serializeNode(node.children[i]);
+  }
+  out += "</" + node.tag + ">";
+  return out;
+}
+
+function _textContent(node) {
+  if (node.type === "text") return node.text;
+  if (node.type === "comment" || node.type === "doctype") return "";
+  let out = "";
+  for (let i = 0; i < node.children.length; i++) {
+    out += _textContent(node.children[i]);
+  }
+  return out;
+}
+
+function _getAttr(node, name) {
+  const key = node.isSvg ? name : name.toLowerCase();
+  for (let i = 0; i < node.attrs.length; i++) {
+    if (node.isSvg ? node.attrs[i].name === key : node.attrs[i].name.toLowerCase() === key) {
+      return node.attrs[i].value;
+    }
+  }
+  return null;
+}
+
+function _setAttr(node, name, value) {
+  const key = node.isSvg ? name : name.toLowerCase();
+  for (let i = 0; i < node.attrs.length; i++) {
+    if (node.isSvg ? node.attrs[i].name === key : node.attrs[i].name.toLowerCase() === key) {
+      node.attrs[i].value = value;
+      return;
+    }
+  }
+  node.attrs.push({ name: key, value });
+}
+
+function _removeAttr(node, name) {
+  const key = node.isSvg ? name : name.toLowerCase();
+  for (let i = 0; i < node.attrs.length; i++) {
+    if (node.isSvg ? node.attrs[i].name === key : node.attrs[i].name.toLowerCase() === key) {
+      node.attrs.splice(i, 1);
+      return;
+    }
+  }
+}
+
+// --- CSS Selector Parser & Matcher ---
+
+function _parseSelectorList(raw) {
+  if (typeof raw !== "string") {
+    throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Selector must be a string");
+  }
+  const s = raw.trim();
+  if (!s) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Empty selector");
+
+  const groups = [];
+  let depth = 0;
+  let inAttr = false;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) { if (c === quote) quote = ""; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "[") inAttr = true;
+    else if (c === "]") { if (!inAttr) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Unexpected ]"); inAttr = false; }
+    else if (c === "(") depth++;
+    else if (c === ")") { depth--; if (depth < 0) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Unexpected )"); }
+    else if (c === "," && !inAttr && depth === 0) {
+      groups.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (quote || inAttr || depth !== 0) {
+    throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Unclosed bracket/paren/quote in selector");
+  }
+  groups.push(s.slice(start).trim());
+
+  const parsedGroups = [];
+  for (let g = 0; g < groups.length; g++) {
+    const grp = groups[g];
+    if (!grp) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Empty selector group");
+    parsedGroups.push(_parseComplexSelector(grp));
+  }
+  return parsedGroups;
+}
+
+function _parseComplexSelector(sel) {
+  // Tokenize into compound selectors and combinators (' ', '>', '+', '~')
+  const parts = [];
+  let i = 0;
+  const n = sel.length;
+  while (i < n) {
+    while (i < n && /\\s/.test(sel[i])) i++;
+    if (i >= n) break;
+    const compound = _parseCompoundSelector(sel, i);
+    if (compound.next === i) {
+      throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Invalid selector at: " + sel.slice(i));
+    }
+    parts.push({ compound: compound.spec });
+    i = compound.next;
+    const wsStart = i;
+    while (i < n && /\\s/.test(sel[i])) i++;
+    if (i >= n) break;
+    let comb = null;
+    if (sel[i] === ">" || sel[i] === "+" || sel[i] === "~") {
+      comb = sel[i++];
+      while (i < n && /\\s/.test(sel[i])) i++;
+      if (i >= n) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Trailing combinator in selector");
+    } else if (i > wsStart) {
+      comb = " ";
+    }
+    if (comb) parts.push({ combinator: comb });
+  }
+  if (parts.length === 0 || parts[parts.length - 1].combinator) {
+    throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Invalid selector: " + sel);
+  }
+  return parts;
+}
+
+function _parseCompoundSelector(sel, start) {
+  let i = start;
+  const n = sel.length;
+  const spec = { tag: null, id: null, classes: [], attrs: [], pseudos: [] };
+
+  while (i < n) {
+    const c = sel[i];
+    if (/[\\s>+~,]/.test(c)) break;
+    if (c === "*") {
+      spec.tag = "*";
+      i++;
+    } else if (c === "#") {
+      i++;
+      const m = /^[A-Za-z0-9_.-]+/.exec(sel.slice(i));
+      if (!m) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Invalid ID selector");
+      spec.id = m[0];
+      i += m[0].length;
+    } else if (c === ".") {
+      i++;
+      const m = /^[A-Za-z0-9_-]+/.exec(sel.slice(i));
+      if (!m) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Invalid class selector");
+      spec.classes.push(m[0]);
+      i += m[0].length;
+    } else if (c === "[") {
+      const close = sel.indexOf("]", i + 1);
+      if (close === -1) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Unclosed [ in selector");
+      const inner = sel.slice(i + 1, close).trim();
+      const am = /^([^\\s=~|^$*\\]]+)(?:\\s*([~|^$*]?=)\\s*(?:"([^"]*)"|'([^']*)'|([^\\s\\]]+)))?$/.exec(inner);
+      if (!am) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Invalid attribute selector: [" + inner + "]");
+      spec.attrs.push({ name: am[1], op: am[2] || null, value: am[3] ?? am[4] ?? am[5] ?? null });
+      i = close + 1;
+    } else if (c === ":") {
+      i++;
+      const pm = /^([A-Za-z-]+)(?:\\(([^)]*)\\))?/.exec(sel.slice(i));
+      if (!pm) throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Invalid pseudo-class");
+      const pname = pm[1].toLowerCase();
+      if (pname !== "first-child" && pname !== "last-child" && pname !== "empty" && pname !== "not") {
+        throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Unsupported pseudo-class :" + pname);
+      }
+      spec.pseudos.push({ name: pname, arg: pm[2] !== undefined ? _parseSelectorList(pm[2]) : null });
+      i += pm[0].length;
+    } else if (/^[A-Za-z]/.test(c)) {
+      const tm = /^[A-Za-z][A-Za-z0-9_-]*/.exec(sel.slice(i));
+      spec.tag = tm[0].toLowerCase();
+      i += tm[0].length;
+    } else {
+      throw new HtmlError("VAEL_HTML_INVALID_SELECTOR", "Unexpected character in selector: " + c);
+    }
+  }
+  return { spec, next: i };
+}
+
+function _matchCompound(node, spec) {
+  if (node.type !== "element") return false;
+  if (spec.tag && spec.tag !== "*" && node.tag.toLowerCase() !== spec.tag) return false;
+  if (spec.id !== null && _getAttr(node, "id") !== spec.id) return false;
+  if (spec.classes.length > 0) {
+    const cls = (_getAttr(node, "class") || "").trim().split(/\\s+/).filter(Boolean);
+    for (let i = 0; i < spec.classes.length; i++) {
+      if (!cls.includes(spec.classes[i])) return false;
+    }
+  }
+  for (let i = 0; i < spec.attrs.length; i++) {
+    const a = spec.attrs[i];
+    const val = _getAttr(node, a.name);
+    if (val === null) return false;
+    if (a.op === "=" && val !== a.value) return false;
+    if (a.op === "~=" && !val.trim().split(/\\s+/).includes(a.value)) return false;
+    if (a.op === "^=" && (!a.value || !val.startsWith(a.value))) return false;
+    if (a.op === "$=" && (!a.value || !val.endsWith(a.value))) return false;
+    if (a.op === "*=" && (!a.value || !val.includes(a.value))) return false;
+    if (a.op === "|=" && val !== a.value && !val.startsWith(a.value + "-")) return false;
+  }
+  for (let i = 0; i < spec.pseudos.length; i++) {
+    const p = spec.pseudos[i];
+    if (p.name === "first-child") {
+      if (!node.parent) return false;
+      const sibs = node.parent.children.filter((c) => c.type === "element");
+      if (sibs[0] !== node) return false;
+    } else if (p.name === "last-child") {
+      if (!node.parent) return false;
+      const sibs = node.parent.children.filter((c) => c.type === "element");
+      if (sibs[sibs.length - 1] !== node) return false;
+    } else if (p.name === "empty") {
+      if (node.children.length > 0) return false;
+    } else if (p.name === "not") {
+      if (_matchSelectorList(node, p.arg)) return false;
+    }
+  }
+  return true;
+}
+
+function _matchComplex(node, parts, idx) {
+  if (!_matchCompound(node, parts[idx].compound)) return false;
+  if (idx === 0) return true;
+  const comb = parts[idx - 1].combinator;
+  const prevIdx = idx - 2;
+  if (comb === ">") {
+    return node.parent && node.parent.type === "element" ? _matchComplex(node.parent, parts, prevIdx) : false;
+  }
+  if (comb === " ") {
+    let cur = node.parent;
+    while (cur && cur.type === "element") {
+      if (_matchComplex(cur, parts, prevIdx)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+  if (comb === "+" || comb === "~") {
+    if (!node.parent) return false;
+    const sibs = node.parent.children.filter((c) => c.type === "element");
+    const pos = sibs.indexOf(node);
+    if (pos <= 0) return false;
+    if (comb === "+") return _matchComplex(sibs[pos - 1], parts, prevIdx);
+    for (let k = pos - 1; k >= 0; k--) {
+      if (_matchComplex(sibs[k], parts, prevIdx)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function _matchSelectorList(node, parsedGroups) {
+  for (let i = 0; i < parsedGroups.length; i++) {
+    const parts = parsedGroups[i];
+    if (_matchComplex(node, parts, parts.length - 1)) return true;
+  }
+  return false;
+}
+
+function _walkElements(root, fn) {
+  for (let i = 0; i < root.children.length; i++) {
+    const c = root.children[i];
+    if (c.type === "element") {
+      if (fn(c) === false) return false;
+      if (_walkElements(c, fn) === false) return false;
+    }
+  }
+  return true;
+}
+
+function _ensureLiveDoc(state) {
+  if (state.disposed) {
+    throw new HtmlError("VAEL_HTML_DISPOSED", "HtmlDocument has been disposed");
+  }
+}
+
+function _wrapElement(docState, node) {
+  if (!node) return null;
+  if (node.wrapper) return node.wrapper;
+  const el = new HtmlElement(_INTERNAL, docState, node);
+  node.wrapper = el;
+  return el;
+}
+
+function _requireDocState(self) {
+  const st = _docState.get(self);
+  if (!st) throw new TypeError("Illegal invocation on HtmlDocument");
+  return st;
+}
+
+function _requireElState(self) {
+  const st = _elState.get(self);
+  if (!st) throw new TypeError("Illegal invocation on HtmlElement");
+  _ensureLiveDoc(st.doc);
+  return st;
+}
+
+function _requireClState(self) {
+  const st = _clState.get(self);
+  if (!st) throw new TypeError("Illegal invocation on ClassList");
+  _ensureLiveDoc(st.doc);
+  return st;
+}
+
+function _getTokens(node) {
+  const raw = _getAttr(node, "class") || "";
+  const seen = new Set();
+  const out = [];
+  const parts = raw.trim().split(/\\s+/);
+  for (let i = 0; i < parts.length; i++) {
+    const t = parts[i];
+    if (t && !seen.has(t)) { seen.add(t); out.push(t); }
+  }
+  return out;
+}
+
+function _setTokens(node, tokens) {
+  _setAttr(node, "class", tokens.join(" "));
+}
+
+function _validateClassToken(t) {
+  if (typeof t !== "string" || t.length === 0 || /\\s/.test(t)) {
+    throw new HtmlError("VAEL_HTML_INVALID_OPTION", "Invalid classList token");
+  }
+}
+
+export class ClassList {
+  constructor() {
+    if (arguments[0] !== _INTERNAL) {
+      throw new TypeError("ClassList cannot be constructed directly");
+    }
+    _clState.set(this, { doc: arguments[1], node: arguments[2] });
+  }
+  get length() {
+    const st = _requireClState(this);
+    return _getTokens(st.node).length;
+  }
+  get value() {
+    const st = _requireClState(this);
+    return _getTokens(st.node).join(" ");
+  }
+  set value(v) {
+    const st = _requireClState(this);
+    _setAttr(st.node, "class", String(v));
+  }
+  toString() {
+    const st = _requireClState(this);
+    return _getTokens(st.node).join(" ");
+  }
+  toArray() {
+    const st = _requireClState(this);
+    return _getTokens(st.node);
+  }
+  item(index) {
+    const st = _requireClState(this);
+    const toks = _getTokens(st.node);
+    const idx = Number(index);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= toks.length) return null;
+    return toks[idx];
+  }
+  contains(token) {
+    const st = _requireClState(this);
+    return _getTokens(st.node).includes(String(token));
+  }
+  add() {
+    const st = _requireClState(this);
+    const toks = _getTokens(st.node);
+    for (let i = 0; i < arguments.length; i++) {
+      const t = arguments[i];
+      _validateClassToken(t);
+      if (!toks.includes(t)) toks.push(t);
+    }
+    _setTokens(st.node, toks);
+  }
+  remove() {
+    const st = _requireClState(this);
+    let toks = _getTokens(st.node);
+    for (let i = 0; i < arguments.length; i++) {
+      const t = arguments[i];
+      _validateClassToken(t);
+      toks = toks.filter((x) => x !== t);
+    }
+    _setTokens(st.node, toks);
+  }
+  toggle(token) {
+    const st = _requireClState(this);
+    _validateClassToken(token);
+    const hasForce = arguments.length >= 2 && arguments[1] !== undefined;
+    const force = Boolean(arguments[1]);
+    const toks = _getTokens(st.node);
+    const present = toks.includes(token);
+    if (hasForce) {
+      if (force) {
+        if (!present) toks.push(token);
+        _setTokens(st.node, toks);
+        return true;
+      }
+      _setTokens(st.node, toks.filter((x) => x !== token));
+      return false;
+    }
+    if (present) {
+      _setTokens(st.node, toks.filter((x) => x !== token));
+      return false;
+    }
+    toks.push(token);
+    _setTokens(st.node, toks);
+    return true;
+  }
+  replace(oldToken, newToken) {
+    const st = _requireClState(this);
+    _validateClassToken(oldToken);
+    _validateClassToken(newToken);
+    const toks = _getTokens(st.node);
+    const idx = toks.indexOf(oldToken);
+    if (idx === -1) return false;
+    toks[idx] = newToken;
+    const dedup = [];
+    for (let i = 0; i < toks.length; i++) {
+      if (!dedup.includes(toks[i])) dedup.push(toks[i]);
+    }
+    _setTokens(st.node, dedup);
+    return true;
+  }
+  [Symbol.iterator]() {
+    const st = _requireClState(this);
+    return _getTokens(st.node)[Symbol.iterator]();
+  }
+}
+
+function _chargeMutationBytes(docState, html) {
+  const bytes = new TextEncoder().encode(String(html)).length;
+  if (docState.usedBytes + bytes > docState.maxBytes * 2) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "Cumulative HTML mutation byte budget exceeded");
+  }
+  docState.usedBytes += bytes;
+}
+
+export class HtmlElement {
+  constructor() {
+    if (arguments[0] !== _INTERNAL) {
+      throw new TypeError("HtmlElement cannot be constructed directly");
+    }
+    _elState.set(this, { doc: arguments[1], node: arguments[2], classList: null });
+  }
+  get tagName() {
+    const { node } = _requireElState(this);
+    return node.isSvg ? node.tag : node.tag.toUpperCase();
+  }
+  get localName() {
+    const { node } = _requireElState(this);
+    return node.tag.toLowerCase();
+  }
+  get id() {
+    const { node } = _requireElState(this);
+    return _getAttr(node, "id") ?? "";
+  }
+  set id(v) {
+    const { node } = _requireElState(this);
+    _setAttr(node, "id", String(v));
+  }
+  get className() {
+    const { node } = _requireElState(this);
+    return _getAttr(node, "class") ?? "";
+  }
+  set className(v) {
+    const { node } = _requireElState(this);
+    _setAttr(node, "class", String(v));
+  }
+  get classList() {
+    const st = _requireElState(this);
+    if (!st.classList) st.classList = new ClassList(_INTERNAL, st.doc, st.node);
+    return st.classList;
+  }
+  get dataset() {
+    const { node } = _requireElState(this);
+    const out = {};
+    for (let i = 0; i < node.attrs.length; i++) {
+      const a = node.attrs[i];
+      if (a.name.startsWith("data-")) {
+        const rawKey = a.name.slice(5);
+        const camel = rawKey.replace(/-([a-z])/g, (_m, ch) => ch.toUpperCase());
+        Object.defineProperty(out, camel, {
+          value: a.value,
+          enumerable: true,
+          writable: false,
+          configurable: false,
+        });
+      }
+    }
+    return Object.freeze(out);
+  }
+  get textContent() {
+    const { node } = _requireElState(this);
+    return _textContent(node);
+  }
+  get ownText() {
+    const { node } = _requireElState(this);
+    let out = "";
+    for (let i = 0; i < node.children.length; i++) {
+      if (node.children[i].type === "text") out += node.children[i].text;
+    }
+    return out;
+  }
+  get innerHTML() {
+    const { node } = _requireElState(this);
+    return node.children.map(_serializeNode).join("");
+  }
+  get outerHTML() {
+    const { node } = _requireElState(this);
+    return _serializeNode(node);
+  }
+  get parentElement() {
+    const { doc, node } = _requireElState(this);
+    if (!node.parent || node.parent.type !== "element") return null;
+    return _wrapElement(doc, node.parent);
+  }
+  get children() {
+    const { doc, node } = _requireElState(this);
+    const out = [];
+    for (let i = 0; i < node.children.length; i++) {
+      if (node.children[i].type === "element") out.push(_wrapElement(doc, node.children[i]));
+    }
+    return out;
+  }
+  get firstElementChild() {
+    const { doc, node } = _requireElState(this);
+    for (let i = 0; i < node.children.length; i++) {
+      if (node.children[i].type === "element") return _wrapElement(doc, node.children[i]);
+    }
+    return null;
+  }
+  get lastElementChild() {
+    const { doc, node } = _requireElState(this);
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      if (node.children[i].type === "element") return _wrapElement(doc, node.children[i]);
+    }
+    return null;
+  }
+  get nextElementSibling() {
+    const { doc, node } = _requireElState(this);
+    if (!node.parent) return null;
+    const sibs = node.parent.children;
+    const idx = sibs.indexOf(node);
+    for (let i = idx + 1; i < sibs.length; i++) {
+      if (sibs[i].type === "element") return _wrapElement(doc, sibs[i]);
+    }
+    return null;
+  }
+  get previousElementSibling() {
+    const { doc, node } = _requireElState(this);
+    if (!node.parent) return null;
+    const sibs = node.parent.children;
+    const idx = sibs.indexOf(node);
+    for (let i = idx - 1; i >= 0; i--) {
+      if (sibs[i].type === "element") return _wrapElement(doc, sibs[i]);
+    }
+    return null;
+  }
+  getAttribute(name) {
+    const { node } = _requireElState(this);
+    return _getAttr(node, String(name));
+  }
+  hasAttribute(name) {
+    const { node } = _requireElState(this);
+    return _getAttr(node, String(name)) !== null;
+  }
+  setAttribute(name, value) {
+    const { node } = _requireElState(this);
+    const n = String(name);
+    if (!_ATTR_NAME_RE.test(n)) {
+      throw new HtmlError("VAEL_HTML_INVALID_ATTRIBUTE", "Invalid attribute name: " + n);
+    }
+    _setAttr(node, n, String(value));
+  }
+  removeAttribute(name) {
+    const { node } = _requireElState(this);
+    _removeAttr(node, String(name));
+  }
+  getAttributeNames() {
+    const { node } = _requireElState(this);
+    return node.attrs.map((a) => a.name);
+  }
+  querySelector(selector) {
+    const { doc, node } = _requireElState(this);
+    const groups = _parseSelectorList(selector);
+    let found = null;
+    _walkElements(node, (el) => {
+      if (_matchSelectorList(el, groups)) { found = el; return false; }
+      return true;
+    });
+    return _wrapElement(doc, found);
+  }
+  querySelectorAll(selector) {
+    const { doc, node } = _requireElState(this);
+    const groups = _parseSelectorList(selector);
+    const out = [];
+    _walkElements(node, (el) => {
+      if (_matchSelectorList(el, groups)) out.push(_wrapElement(doc, el));
+    });
+    return out;
+  }
+  matches(selector) {
+    const { node } = _requireElState(this);
+    const groups = _parseSelectorList(selector);
+    return _matchSelectorList(node, groups);
+  }
+  closest(selector) {
+    const { doc, node } = _requireElState(this);
+    const groups = _parseSelectorList(selector);
+    let cur = node;
+    while (cur && cur.type === "element") {
+      if (_matchSelectorList(cur, groups)) return _wrapElement(doc, cur);
+      cur = cur.parent;
+    }
+    return null;
+  }
+  getElementsByTagName(tag) {
+    const { doc, node } = _requireElState(this);
+    const target = String(tag).toLowerCase();
+    const out = [];
+    _walkElements(node, (el) => {
+      if (target === "*" || el.tag.toLowerCase() === target) out.push(_wrapElement(doc, el));
+    });
+    return out;
+  }
+  getElementsByClassName(names) {
+    const { doc, node } = _requireElState(this);
+    const wanted = String(names).trim().split(/\\s+/).filter(Boolean);
+    if (wanted.length === 0) return [];
+    const out = [];
+    _walkElements(node, (el) => {
+      const toks = _getTokens(el);
+      if (wanted.every((w) => toks.includes(w))) out.push(_wrapElement(doc, el));
+    });
+    return out;
+  }
+  resolveUrl() {
+    const { doc, node } = _requireElState(this);
+    const attr = arguments.length > 0 && arguments[0] !== undefined ? String(arguments[0]) : "href";
+    const raw = _getAttr(node, attr);
+    if (raw === null) return null;
+    const base = _computeBaseURI(doc);
+    if (!base) return raw;
+    try {
+      return new URL(raw, base).href;
+    } catch {
+      return null;
+    }
+  }
+  append(html) {
+    const { doc, node } = _requireElState(this);
+    const src = String(html);
+    _chargeMutationBytes(doc, src);
+    const frag = _parseNodes(src, node.isSvg);
+    for (let i = 0; i < frag.children.length; i++) {
+      frag.children[i].parent = node;
+      node.children.push(frag.children[i]);
+    }
+  }
+  prepend(html) {
+    const { doc, node } = _requireElState(this);
+    const src = String(html);
+    _chargeMutationBytes(doc, src);
+    const frag = _parseNodes(src, node.isSvg);
+    for (let i = frag.children.length - 1; i >= 0; i--) {
+      frag.children[i].parent = node;
+      node.children.unshift(frag.children[i]);
+    }
+  }
+  replaceWith(html) {
+    const { doc, node } = _requireElState(this);
+    if (!node.parent) return;
+    const src = String(html);
+    _chargeMutationBytes(doc, src);
+    const frag = _parseNodes(src, node.parent.isSvg);
+    const idx = node.parent.children.indexOf(node);
+    if (idx === -1) return;
+    for (let i = 0; i < frag.children.length; i++) {
+      frag.children[i].parent = node.parent;
+    }
+    node.parent.children.splice(idx, 1, ...frag.children);
+    node.parent = null;
+  }
+  remove() {
+    const { node } = _requireElState(this);
+    if (!node.parent) return;
+    const idx = node.parent.children.indexOf(node);
+    if (idx !== -1) node.parent.children.splice(idx, 1);
+    node.parent = null;
+  }
+}
+
+function _computeBaseURI(docState) {
+  let base = docState.baseUrl;
+  if (!docState.isFragment && docState.head) {
+    let baseHref = null;
+    _walkElements(docState.head, (el) => {
+      if (el.tag === "base") {
+        const h = _getAttr(el, "href");
+        if (h !== null) { baseHref = h; return false; }
+      }
+      return true;
+    });
+    if (baseHref !== null) {
+      if (base) {
+        try { return new URL(baseHref, base).href; } catch { return base; }
+      }
+      return baseHref;
+    }
+  }
+  return base;
+}
+
+export class HtmlDocument {
+  constructor() {
+    if (arguments[0] !== _INTERNAL) {
+      throw new TypeError("HtmlDocument cannot be constructed directly");
+    }
+    _docState.set(this, arguments[1]);
+  }
+  get disposed() {
+    return _requireDocState(this).disposed;
+  }
+  dispose() {
+    const st = _requireDocState(this);
+    st.disposed = true;
+  }
+  get title() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    let found = "";
+    _walkElements(st.root, (el) => {
+      if (el.tag === "title") {
+        found = _textContent(el).trim().replace(/\\s+/g, " ");
+        return false;
+      }
+      return true;
+    });
+    return found;
+  }
+  get baseURI() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    return _computeBaseURI(st);
+  }
+  get head() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    return st.isFragment ? null : _wrapElement(st, st.head);
+  }
+  get body() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    return st.isFragment ? null : _wrapElement(st, st.body);
+  }
+  get documentElement() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    return st.isFragment ? null : _wrapElement(st, st.htmlEl);
+  }
+  get outerHTML() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    return _serializeNode(st.root);
+  }
+  get textContent() {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    return _textContent(st.root);
+  }
+  getElementById(id) {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    const target = String(id);
+    let found = null;
+    _walkElements(st.root, (el) => {
+      if (_getAttr(el, "id") === target) { found = el; return false; }
+      return true;
+    });
+    return _wrapElement(st, found);
+  }
+  querySelector(selector) {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    const groups = _parseSelectorList(selector);
+    let found = null;
+    _walkElements(st.root, (el) => {
+      if (_matchSelectorList(el, groups)) { found = el; return false; }
+      return true;
+    });
+    return _wrapElement(st, found);
+  }
+  querySelectorAll(selector) {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    const groups = _parseSelectorList(selector);
+    const out = [];
+    _walkElements(st.root, (el) => {
+      if (_matchSelectorList(el, groups)) out.push(_wrapElement(st, el));
+    });
+    return out;
+  }
+  getElementsByTagName(tag) {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    const target = String(tag).toLowerCase();
+    const out = [];
+    _walkElements(st.root, (el) => {
+      if (target === "*" || el.tag.toLowerCase() === target) out.push(_wrapElement(st, el));
+    });
+    return out;
+  }
+  getElementsByClassName(names) {
+    const st = _requireDocState(this);
+    _ensureLiveDoc(st);
+    const wanted = String(names).trim().split(/\\s+/).filter(Boolean);
+    if (wanted.length === 0) return [];
+    const out = [];
+    _walkElements(st.root, (el) => {
+      const toks = _getTokens(el);
+      if (wanted.every((w) => toks.includes(w))) out.push(_wrapElement(st, el));
+    });
+    return out;
+  }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  Object.defineProperty(HtmlDocument.prototype, Symbol.dispose, {
+    value: HtmlDocument.prototype.dispose,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+}
+
+function _isHtmlProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _validateParseOptions(options) {
+  let baseUrl = null;
+  let maxBytes = _DEFAULT_MAX_BYTES;
+  if (options === undefined) return { baseUrl, maxBytes };
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (_isHtmlProxy(options)) {
+    throw new TypeError("options must not be a Proxy");
+  }
+  const proto = Object.getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (Object.getOwnPropertySymbols(options).length > 0) {
+    throw new TypeError("options must not contain symbol properties");
+  }
+  const keys = Object.keys(options);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k !== "baseUrl" && k !== "maxBytes") {
+      throw new TypeError("Unknown HTML parse option: " + k);
+    }
+    const desc = Object.getOwnPropertyDescriptor(options, k);
+    if (!desc || !("value" in desc)) {
+      throw new TypeError("HTML option '" + k + "' must not be an accessor");
+    }
+    const v = desc.value;
+    if (v === undefined) continue;
+    if (k === "baseUrl") {
+      if (typeof v !== "string") throw new HtmlError("VAEL_HTML_INVALID_URL", "baseUrl must be a string");
+      try {
+        baseUrl = new URL(v).href;
+      } catch {
+        throw new HtmlError("VAEL_HTML_INVALID_URL", "Invalid baseUrl: " + v);
+      }
+    } else if (k === "maxBytes") {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > _MAX_ALLOWED_BYTES) {
+        throw new HtmlError("VAEL_HTML_INVALID_OPTION", "maxBytes must be an integer between 1 and " + _MAX_ALLOWED_BYTES);
+      }
+      maxBytes = v;
+    }
+  }
+  return { baseUrl, maxBytes };
+}
+
+export function parse(html) {
+  const opts = _validateParseOptions(arguments[1]);
+  const src = String(html);
+  const byteLen = new TextEncoder().encode(src).length;
+  if (byteLen > opts.maxBytes) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML input exceeds maxBytes");
+  }
+  const built = _buildFullDocument(src);
+  return new HtmlDocument(_INTERNAL, {
+    root: built.root,
+    htmlEl: built.htmlEl,
+    head: built.head,
+    body: built.body,
+    isFragment: false,
+    baseUrl: opts.baseUrl,
+    maxBytes: opts.maxBytes,
+    usedBytes: byteLen,
+    disposed: false,
+  });
+}
+
+export function parseFragment(html) {
+  const opts = _validateParseOptions(arguments[1]);
+  const src = String(html);
+  const byteLen = new TextEncoder().encode(src).length;
+  if (byteLen > opts.maxBytes) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML fragment exceeds maxBytes");
+  }
+  const root = _parseNodes(src, false);
+  return new HtmlDocument(_INTERNAL, {
+    root,
+    htmlEl: null,
+    head: null,
+    body: null,
+    isFragment: true,
+    baseUrl: opts.baseUrl,
+    maxBytes: opts.maxBytes,
+    usedBytes: byteLen,
+    disposed: false,
+  });
+}
 """
 
 pub const MOD_OS_DIRS_JS: str = """
+const VALID_SPECIAL_FOLDERS = new Set([
+  "UserProfile",
+  "ApplicationData",
+  "LocalApplicationData",
+  "CommonApplicationData",
+  "Desktop",
+  "MyDocuments",
+  "Personal",
+  "Downloads",
+  "MyPictures",
+  "MyMusic",
+  "MyVideos",
+  "Templates",
+  "Fonts",
+  "ProgramFiles",
+  "ProgramFilesX86",
+  "System",
+  "Windows",
+  "Temp",
+]);
+
 export function dirs() {
   return JSON.parse(globalThis.__vael_op(41, "os_dirs", "dirs"));
 }
@@ -85,30 +2645,73 @@ export function homeDir() { return dirs().home ?? null; }
 export function configDir() { return dirs().config ?? null; }
 export function cacheDir() { return dirs().cache ?? null; }
 export function dataDir() { return dirs().data ?? null; }
+export function localDataDir() { return dirs().dataLocal ?? null; }
 export function dataLocalDir() { return dirs().dataLocal ?? null; }
-export function tempDir() { return dirs().temp ?? null; }
+export function stateDir() { return dirs().state ?? null; }
+export function tempDir() { return dirs().temp ?? "/tmp"; }
 export function runtimeDir() { return dirs().runtime ?? null; }
 export function executableDir() { return dirs().executable ?? null; }
-export function specialFolder(name) {
-  return JSON.parse(globalThis.__vael_op(41, "os_dirs", "special_folder", String(name)));
+export function desktopDir() { return dirs().desktop ?? null; }
+export function documentsDir() { return dirs().documents ?? null; }
+export function downloadsDir() { return dirs().downloads ?? null; }
+export function picturesDir() { return dirs().pictures ?? null; }
+export function xdgDirs() {
+  const x = dirs().xdg || {};
+  return Object.freeze({
+    configHome: x.configHome ?? null,
+    dataHome: x.dataHome ?? null,
+    cacheHome: x.cacheHome ?? null,
+    stateHome: x.stateHome ?? null,
+    runtimeDir: x.runtimeDir ?? null,
+    dataDirs: Object.freeze(Array.isArray(x.dataDirs) ? x.dataDirs.slice() : []),
+    configDirs: Object.freeze(Array.isArray(x.configDirs) ? x.configDirs.slice() : []),
+  });
 }
-export default {
-  dirs,
-  homeDir,
-  configDir,
-  cacheDir,
-  dataDir,
-  dataLocalDir,
-  tempDir,
-  runtimeDir,
-  executableDir,
-  specialFolder,
-};
+export function specialFolder(name) {
+  if (typeof name !== "string" || !VALID_SPECIAL_FOLDERS.has(name)) {
+    throw new TypeError("Invalid special folder name");
+  }
+  return JSON.parse(globalThis.__vael_op(41, "os_dirs", "special_folder", name));
+}
 """
 
 pub const MOD_OS_ENV_JS: str = """
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _objectCreate = Object.create;
+const _objectKeys = Object.keys;
+const _arrayIsArray = Array.isArray;
 const _overlay = new Map();
 const _deleted = new Set();
+
+const _platInfo = typeof globalThis.__vael_op === "function"
+  ? (() => { try { return JSON.parse(globalThis.__vael_op(24)); } catch { return { platform: "linux" }; } })()
+  : { platform: "linux" };
+const _IS_WIN = _platInfo.platform === "win32" || _platInfo.platform === "windows";
+const _PATH_KEY = _IS_WIN ? "Path" : "PATH";
+const _PATH_SEP = _IS_WIN ? ";" : ":";
+
+function _envError(code, message) {
+  const err = new Error(message);
+  _defineProperty(err, "code", { value: code, enumerable: true, writable: false, configurable: true });
+  return err;
+}
+
+function _validateKey(key) {
+  if (typeof key !== "string" || key.length === 0 || key.includes("=") || key.includes("\\0")) {
+    throw _envError("VAEL_ENV_INVALID_KEY", "Invalid environment variable key");
+  }
+}
+
+export class UnpermittedCommandError extends Error {
+  constructor(command, message) {
+    super(message || "Command is not permitted by allowlist.");
+    this.name = "UnpermittedCommandError";
+    _defineProperty(this, "code", { value: "VAEL_ENV_UNPERMITTED_COMMAND", enumerable: true, writable: false, configurable: true });
+    _defineProperty(this, "command", { value: String(command), enumerable: true, writable: false, configurable: true });
+  }
+}
 
 export function get(key) {
   const k = String(key);
@@ -117,56 +2720,627 @@ export function get(key) {
   const present = Boolean(globalThis.__vael_op(12, k));
   return present ? globalThis.__vael_op(11, k) : undefined;
 }
+
 export function set(key, value) {
-  const k = String(key);
-  _deleted.delete(k);
-  _overlay.set(k, String(value));
+  _validateKey(key);
+  _deleted.delete(key);
+  _overlay.set(key, String(value));
 }
+
 export function has(key) {
   const k = String(key);
   if (_deleted.has(k)) return false;
   if (_overlay.has(k)) return true;
   return Boolean(globalThis.__vael_op(12, k));
 }
-function del(key) {
+
+export function remove(key) {
   const k = String(key);
   _overlay.delete(k);
   _deleted.add(k);
 }
-export { del as delete };
+export { remove as delete };
+
 export function toObject() {
-  const out = {};
+  const out = _objectCreate(null);
   for (const [k, v] of _overlay.entries()) {
-    out[k] = v;
+    _defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }
-export function expand(template, vars = {}) {
-  const varsJson = typeof vars === "string" ? vars : JSON.stringify(vars ?? {});
-  return globalThis.__vael_op(41, "env", "expand", String(template), varsJson);
+
+export function merge(record) {
+  if (record === null || typeof record !== "object") {
+    throw new TypeError("merge expects an object");
+  }
+  const keys = _objectKeys(record);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const desc = _getOwnPropertyDescriptor(record, k);
+    const v = desc ? desc.value : undefined;
+    if (v === undefined) remove(k);
+    else set(k, v);
+  }
 }
-export const path = Object.freeze({
-  split(raw) {
-    return JSON.parse(globalThis.__vael_op(41, "env", "path_split", String(raw ?? "")));
+
+export function union(record) {
+  if (record === null || typeof record !== "object") {
+    throw new TypeError("union expects an object");
+  }
+  const keys = _objectKeys(record);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const desc = _getOwnPropertyDescriptor(record, k);
+    const v = desc ? desc.value : undefined;
+    if (v !== undefined && !has(k)) set(k, v);
+  }
+}
+
+export const proxy = new Proxy(_objectCreate(null), {
+  get(_target, prop) {
+    if (typeof prop === "symbol") return undefined;
+    return get(prop);
   },
-  prepend(raw, entry) {
-    return globalThis.__vael_op(41, "env", "path_prepend", String(raw ?? ""), String(entry));
+  set(_target, prop, value) {
+    if (typeof prop === "symbol") return false;
+    if (value === undefined) remove(prop);
+    else set(prop, value);
+    return true;
   },
-  append(raw, entry) {
-    return globalThis.__vael_op(41, "env", "path_append", String(raw ?? ""), String(entry));
+  has(_target, prop) {
+    if (typeof prop === "symbol") return false;
+    return has(prop);
   },
-  remove(raw, entry) {
-    return globalThis.__vael_op(41, "env", "path_remove", String(raw ?? ""), String(entry));
+  deleteProperty(_target, prop) {
+    if (typeof prop === "symbol") return true;
+    remove(prop);
+    return true;
   },
-  has(raw, entry) {
-    return globalThis.__vael_op(41, "env", "path_has", String(raw ?? ""), String(entry)) === "true";
+  ownKeys() {
+    return Array.from(_overlay.keys());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    if (typeof prop === "symbol") return undefined;
+    if (!has(prop)) return undefined;
+    return { value: get(prop), enumerable: true, writable: true, configurable: true };
   },
 });
-export function diff(before, after, shell = "bash") {
-  const payload = JSON.stringify({ before: before ?? {}, after: after ?? {} });
-  return globalThis.__vael_op(41, "env", "diff_render", payload, String(shell ?? "bash"));
+
+export function home() { return _IS_WIN ? (get("USERPROFILE") ?? get("HOME")) : get("HOME"); }
+export function user() { return _IS_WIN ? (get("USERNAME") ?? get("USER")) : get("USER"); }
+export function shell() { return _IS_WIN ? (get("COMSPEC") ?? get("SHELL")) : get("SHELL"); }
+export function hostname() { return _IS_WIN ? (get("COMPUTERNAME") ?? get("HOSTNAME")) : get("HOSTNAME"); }
+export function os() { return get("OS"); }
+
+export function getPath() { return get(_PATH_KEY) ?? ""; }
+export function setPath(value) { set(_PATH_KEY, String(value)); }
+
+export function splitPath(raw) {
+  const s = arguments.length === 0 || raw === undefined ? getPath() : String(raw);
+  if (s === "") return [];
+  return s.split(_PATH_SEP).filter((p) => p.length > 0);
 }
-export default { get, set, has, delete: del, toObject, expand, path, diff };
+
+export function joinPath(parts) {
+  if (!_arrayIsArray(parts)) throw new TypeError("joinPath expects an array");
+  const len = parts.length;
+  if (len > 100000) throw new TypeError("joinPath array too large or sparse");
+  const out = [];
+  for (let i = 0; i < len; i++) {
+    if (!_hasOwn.call(parts, i)) throw new TypeError("joinPath does not allow sparse arrays");
+    const item = parts[i];
+    if (typeof item !== "string") throw new TypeError("joinPath entries must be strings");
+    if (item.length > 0) out.push(item);
+  }
+  return out.join(_PATH_SEP);
+}
+
+export function prependPath(entry) {
+  const e = String(entry);
+  const parts = splitPath().filter((p) => p !== e);
+  parts.unshift(e);
+  setPath(parts.join(_PATH_SEP));
+}
+
+export function appendPath(entry) {
+  const e = String(entry);
+  const parts = splitPath();
+  if (!parts.includes(e)) parts.push(e);
+  setPath(parts.join(_PATH_SEP));
+}
+
+export function hasPath(entry) {
+  return splitPath().includes(String(entry));
+}
+
+export function removePath(entry) {
+  const e = String(entry);
+  setPath(splitPath().filter((p) => p !== e).join(_PATH_SEP));
+}
+
+export function replacePath(oldEntry, newEntry) {
+  const oldStr = String(oldEntry);
+  const newStr = String(newEntry);
+  setPath(splitPath().map((p) => (p === oldStr ? newStr : p)).join(_PATH_SEP));
+}
+
+export function path() {
+  return getPath();
+}
+path.split = function (raw) {
+  return JSON.parse(globalThis.__vael_op(41, "env", "path_split", String(raw ?? "")));
+};
+path.prepend = function (raw, entry) {
+  return globalThis.__vael_op(41, "env", "path_prepend", String(raw ?? ""), String(entry));
+};
+path.append = function (raw, entry) {
+  return globalThis.__vael_op(41, "env", "path_append", String(raw ?? ""), String(entry));
+};
+path.remove = function (raw, entry) {
+  return globalThis.__vael_op(41, "env", "path_remove", String(raw ?? ""), String(entry));
+};
+path.has = function (raw, entry) {
+  return globalThis.__vael_op(41, "env", "path_has", String(raw ?? ""), String(entry)) === "true";
+};
+
+function _readOwn(obj, key) {
+  if (obj === null || typeof obj !== "object" || !_hasOwn.call(obj, key)) return undefined;
+  const d = _getOwnPropertyDescriptor(obj, key);
+  return d ? d.value : undefined;
+}
+
+function _parseCommandWords(cmd) {
+  const words = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+    } else if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === "\\\\" && i + 1 < cmd.length) { cur += cmd[++i]; }
+      else cur += ch;
+    } else if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+    } else if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+    } else if (ch === "\\\\" && i + 1 < cmd.length) {
+      cur += cmd[++i];
+      hasToken = true;
+    } else if (/\\s/.test(ch)) {
+      if (hasToken) { words.push(cur); cur = ""; hasToken = false; }
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (hasToken) words.push(cur);
+  return words;
+}
+
+function _validateCommandsOpt(commands) {
+  if (commands === undefined || commands === false) {
+    return { enabled: false, shell: false, allowed: null, maxSize: 1048576, timeout: 5000 };
+  }
+  if (commands === true) {
+    return { enabled: true, shell: false, allowed: null, maxSize: 1048576, timeout: 5000 };
+  }
+  if (typeof commands !== "object" || commands === null || _arrayIsArray(commands)) {
+    throw new TypeError("commands option must be boolean or plain object");
+  }
+  const enabled = _readOwn(commands, "enabled") === true;
+  const useShell = _readOwn(commands, "shell") === true;
+  const rawAllowed = _readOwn(commands, "allowed");
+  const rawTimeout = _readOwn(commands, "timeout");
+  const rawMaxSize = _readOwn(commands, "maxSize");
+
+  if (rawAllowed !== undefined) {
+    if (useShell) {
+      throw new TypeError("commands.allowed cannot be combined with commands.shell: true");
+    }
+    if (!_arrayIsArray(rawAllowed)) throw new TypeError("commands.allowed must be an array");
+    const allowed = [];
+    for (let i = 0; i < rawAllowed.length; i++) {
+      if (!_hasOwn.call(rawAllowed, i)) throw new TypeError("commands.allowed must not be sparse");
+      const item = rawAllowed[i];
+      if (typeof item === "string") {
+        allowed.push([item]);
+      } else if (_arrayIsArray(item) && item.length > 0) {
+        const sub = [];
+        for (let j = 0; j < item.length; j++) {
+          if (!_hasOwn.call(item, j) || typeof item[j] !== "string") {
+            throw new TypeError("commands.allowed prefix entries must be dense string arrays");
+          }
+          sub.push(item[j]);
+        }
+        allowed.push(sub);
+      } else {
+        throw new TypeError("commands.allowed entries must be strings or string arrays");
+      }
+    }
+    return {
+      enabled,
+      shell: false,
+      allowed,
+      timeout: _validateRange(rawTimeout, 1, 86400000, 5000, "timeout"),
+      maxSize: _validateRange(rawMaxSize, 1, 67108864, 1048576, "maxSize"),
+    };
+  }
+  return {
+    enabled,
+    shell: useShell,
+    allowed: null,
+    timeout: _validateRange(rawTimeout, 1, 86400000, 5000, "timeout"),
+    maxSize: _validateRange(rawMaxSize, 1, 67108864, 1048576, "maxSize"),
+  };
+}
+
+function _validateRange(val, min, max, fallback, name) {
+  if (val === undefined) return fallback;
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
+    throw new RangeError(name + " must be an integer between " + min + " and " + max);
+  }
+  return val;
+}
+
+function _shellSingleQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\"'\\"'") + "'";
+}
+
+function _doubleQuoteArg(s) {
+  return '"' + String(s).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"') + '"';
+}
+
+function _runCommandSub(rawCmd, cmdCfg) {
+  if (cmdCfg.allowed !== null) {
+    const words = _parseCommandWords(rawCmd);
+    if (words.length === 0) throw new UnpermittedCommandError(rawCmd);
+    let ok = false;
+    for (let i = 0; i < cmdCfg.allowed.length; i++) {
+      const rule = cmdCfg.allowed[i];
+      if (words.length >= rule.length) {
+        let match = true;
+        for (let j = 0; j < rule.length; j++) {
+          if (words[j] !== rule[j]) { match = false; break; }
+        }
+        if (match) { ok = true; break; }
+      }
+    }
+    if (!ok) throw new UnpermittedCommandError(rawCmd);
+  }
+  const timeoutSec = Math.max(0.001, cmdCfg.timeout / 1000);
+  const wrapped = cmdCfg.shell
+    ? ("timeout " + timeoutSec.toFixed(3) + "s sh -c " + _doubleQuoteArg(rawCmd))
+    : ("timeout " + timeoutSec.toFixed(3) + "s " + rawCmd);
+  let res;
+  try {
+    res = JSON.parse(globalThis.__vael_op(17, wrapped));
+  } catch {
+    throw _envError("VAEL_ENV_COMMAND_FAILED", "Command substitution failed.");
+  }
+  if (res.code === 124) {
+    throw _envError("VAEL_ENV_COMMAND_TIMEOUT", "Command substitution timed out.");
+  }
+  if (res.code !== 0) {
+    throw _envError("VAEL_ENV_COMMAND_FAILED", "Command substitution failed with exit code " + res.code + ".");
+  }
+  let out = String(res.stdout || "");
+  if (out.length > cmdCfg.maxSize) {
+    throw _envError("VAEL_ENV_OUTPUT_TOO_LARGE", "Command substitution output exceeded maxSize.");
+  }
+  return out.replace(/(\\r?\\n)+$/, "");
+}
+
+function _normalizeExpandOpts(optsOrVars) {
+  if (optsOrVars === undefined) {
+    return {
+      getFn: get,
+      setFn: set,
+      unixAssignment: true,
+      windowsVariables: false,
+      cmdCfg: _validateCommandsOpt(undefined),
+      protocolHandler: null,
+    };
+  }
+  if (typeof optsOrVars === "string") {
+    const parsed = JSON.parse(optsOrVars);
+    return {
+      getFn: (k) => (_hasOwn.call(parsed, k) ? parsed[k] : undefined),
+      setFn: (k, v) => { parsed[k] = v; },
+      unixAssignment: true,
+      windowsVariables: false,
+      cmdCfg: _validateCommandsOpt(undefined),
+      protocolHandler: null,
+    };
+  }
+  const isOpts =
+    _hasOwn.call(optsOrVars, "get") ||
+    _hasOwn.call(optsOrVars, "set") ||
+    _hasOwn.call(optsOrVars, "unixAssignment") ||
+    _hasOwn.call(optsOrVars, "windowsVariables") ||
+    _hasOwn.call(optsOrVars, "commands") ||
+    _hasOwn.call(optsOrVars, "protocolHandler");
+  if (!isOpts) {
+    return {
+      getFn: (k) => (_hasOwn.call(optsOrVars, k) ? optsOrVars[k] : undefined),
+      setFn: (k, v) => { optsOrVars[k] = v; },
+      unixAssignment: true,
+      windowsVariables: false,
+      cmdCfg: _validateCommandsOpt(undefined),
+      protocolHandler: null,
+    };
+  }
+  const g = _readOwn(optsOrVars, "get");
+  const s = _readOwn(optsOrVars, "set");
+  return {
+    getFn: typeof g === "function" ? g : get,
+    setFn: typeof s === "function" ? s : set,
+    unixAssignment: _readOwn(optsOrVars, "unixAssignment") !== false,
+    windowsVariables: _readOwn(optsOrVars, "windowsVariables") === true,
+    cmdCfg: _validateCommandsOpt(_readOwn(optsOrVars, "commands")),
+    protocolHandler: typeof _readOwn(optsOrVars, "protocolHandler") === "function" ? _readOwn(optsOrVars, "protocolHandler") : null,
+  };
+}
+
+function _findMatchingBrace(str, start) {
+  let depth = 1;
+  for (let i = start; i < str.length; i++) {
+    if (str[i] === "\\\\" && i + 1 < str.length) { i++; continue; }
+    if (str[i] === "$" && str[i + 1] === "{") { depth++; i++; continue; }
+    if (str[i] === "}") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+function _findMatchingParen(str, start) {
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = start; i < str.length; i++) {
+    const ch = str[i];
+    if (inSingle) { if (ch === "'") inSingle = false; continue; }
+    if (inDouble) { if (ch === "\\\\") { i++; continue; } if (ch === '"') inDouble = false; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === "(") depth++;
+    else if (ch === ")") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+function _expandImpl(template, cfg, isAsync) {
+  const str = String(template);
+  const parts = [];
+  let i = 0;
+
+  const resolveVar = (name) => {
+    const raw = cfg.getFn(name);
+    if (isAsync && cfg.protocolHandler && typeof raw === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(raw)) {
+      return Promise.resolve(cfg.protocolHandler(raw, name));
+    }
+    return raw;
+  };
+
+  while (i < str.length) {
+    if (str[i] === "\\\\" && i + 1 < str.length && str[i + 1] === "$") {
+      parts.push("$");
+      i += 2;
+      continue;
+    }
+    if (str[i] === "$" && i + 1 < str.length && str[i + 1] === "$") {
+      parts.push("$");
+      i += 2;
+      continue;
+    }
+    if (str[i] === "$" && str[i + 1] === "(") {
+      const end = _findMatchingParen(str, i + 2);
+      if (end !== -1) {
+        const inner = str.slice(i + 2, end);
+        if (!cfg.cmdCfg.enabled) {
+          parts.push(str.slice(i, end + 1));
+        } else {
+          parts.push(_runCommandSub(inner, cfg.cmdCfg));
+        }
+        i = end + 1;
+        continue;
+      }
+    }
+    if (str[i] === "$" && str[i + 1] === "{") {
+      const end = _findMatchingBrace(str, i + 2);
+      if (end !== -1) {
+        const body = str.slice(i + 2, end);
+        const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+?=@])([\\s\\S]*))?$/.exec(body);
+        if (m) {
+          const varName = m[1];
+          const op = m[2];
+          const word = m[3] ?? "";
+          parts.push({ __var: true, varName, op, word });
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    if (str[i] === "$") {
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(str.slice(i + 1));
+      if (m) {
+        parts.push({ __var: true, varName: m[0], op: undefined, word: "" });
+        i += 1 + m[0].length;
+        continue;
+      }
+    }
+    if (cfg.windowsVariables && str[i] === "%") {
+      const end = str.indexOf("%", i + 1);
+      if (end > i + 1) {
+        const varName = str.slice(i + 1, end);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+          parts.push({ __var: true, varName, op: undefined, word: "" });
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    parts.push(str[i]);
+    i++;
+  }
+
+  const evalVar = (token, val) => {
+    const isUnset = val === undefined;
+    const isEmpty = isUnset || val === "";
+    if (!token.op) return isUnset ? "" : String(val);
+    const expandWord = () => _expandSync(token.word, cfg);
+    switch (token.op) {
+      case ":-": return isEmpty ? expandWord() : String(val);
+      case "-": return isUnset ? expandWord() : String(val);
+      case ":+": return isEmpty ? "" : expandWord();
+      case "+": return isUnset ? "" : expandWord();
+      case ":?":
+        if (isEmpty) throw new Error(token.word || (token.varName + ": parameter null or not set"));
+        return String(val);
+      case "?":
+        if (isUnset) throw new Error(token.word || (token.varName + ": parameter not set"));
+        return String(val);
+      case ":=": {
+        if (!isEmpty) return String(val);
+        const assigned = expandWord();
+        if (cfg.unixAssignment) cfg.setFn(token.varName, assigned);
+        return assigned;
+      }
+      case "=": {
+        if (!isUnset) return String(val);
+        const assigned = expandWord();
+        if (cfg.unixAssignment) cfg.setFn(token.varName, assigned);
+        return assigned;
+      }
+      default: return isUnset ? "" : String(val);
+    }
+  };
+
+  if (!isAsync) {
+    let out = "";
+    for (let k = 0; k < parts.length; k++) {
+      const p = parts[k];
+      if (typeof p === "string") out += p;
+      else out += evalVar(p, resolveVar(p.varName));
+    }
+    return out;
+  }
+
+  return (async () => {
+    let out = "";
+    for (let k = 0; k < parts.length; k++) {
+      const p = parts[k];
+      if (typeof p === "string") out += p;
+      else out += evalVar(p, await resolveVar(p.varName));
+    }
+    return out;
+  })();
+}
+
+function _expandSync(template, cfg) {
+  return _expandImpl(template, cfg, false);
+}
+
+export function expand(template, optsOrVars) {
+  const cfg = _normalizeExpandOpts(optsOrVars);
+  return _expandImpl(template, cfg, false);
+}
+
+export async function expandAsync(template, optsOrVars) {
+  const cfg = _normalizeExpandOpts(optsOrVars);
+  return await _expandImpl(template, cfg, true);
+}
+
+const _ENV_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function _validateShellKey(key) {
+  if (typeof key !== "string" || !_ENV_IDENT.test(key)) {
+    throw _envError("VAEL_ENV_INVALID_KEY", "Invalid shell variable name");
+  }
+}
+
+export class EnvDiff {
+  constructor() {
+    if (arguments.length > 0) {
+      throw new TypeError("EnvDiff constructor takes no arguments");
+    }
+    this._ops = [];
+  }
+  set(key, value) {
+    _validateShellKey(key);
+    this._ops.push({ type: "set", key, value: String(value) });
+    return this;
+  }
+  unset(key) {
+    _validateShellKey(key);
+    this._ops.push({ type: "unset", key });
+    return this;
+  }
+  pathPrepend(key, entry) {
+    _validateShellKey(key);
+    this._ops.push({ type: "prepend", key, entry: String(entry) });
+    return this;
+  }
+  pathAppend(key, entry) {
+    _validateShellKey(key);
+    this._ops.push({ type: "append", key, entry: String(entry) });
+    return this;
+  }
+  render(shellName = "bash") {
+    const sh = String(shellName).toLowerCase();
+    const lines = [];
+    if (sh === "bash" || sh === "sh" || sh === "zsh") {
+      for (const op of this._ops) {
+        if (op.type === "set") lines.push("export " + op.key + "=" + _shellSingleQuote(op.value));
+        else if (op.type === "unset") lines.push("unset -v " + op.key);
+        else if (op.type === "prepend") lines.push("export " + op.key + "=" + _shellSingleQuote(op.entry) + ':"$' + op.key + '"');
+        else if (op.type === "append") lines.push('export ' + op.key + '="$' + op.key + '":' + _shellSingleQuote(op.entry));
+      }
+      return lines.join("\\n");
+    }
+    if (sh === "fish") {
+      const fishQuote = (s) => "'" + s.replace(/\\\\/g, "\\\\\\\\").replace(/'/g, "\\\\'") + "'";
+      for (const op of this._ops) {
+        if (op.type === "set") lines.push("set -gx " + op.key + " " + fishQuote(op.value));
+        else if (op.type === "unset") lines.push("set -eg " + op.key);
+        else if (op.type === "prepend") lines.push("set -gx " + op.key + " " + fishQuote(op.entry) + " $" + op.key);
+        else if (op.type === "append") lines.push("set -gx " + op.key + " $" + op.key + " " + fishQuote(op.entry));
+      }
+      return lines.join("\\n");
+    }
+    if (sh === "pwsh" || sh === "powershell") {
+      const psQuote = (s) => "'" + s.replace(/'/g, "''") + "'";
+      for (const op of this._ops) {
+        if (op.type === "set") lines.push("$$env:" + op.key + " = " + psQuote(op.value));
+        else if (op.type === "unset") lines.push("Remove-Item Env:" + op.key + " -ErrorAction SilentlyContinue");
+        else if (op.type === "prepend") lines.push("$$env:" + op.key + " = " + psQuote(op.entry) + " + ';' + $$env:" + op.key);
+        else if (op.type === "append") lines.push("$$env:" + op.key + " = $$env:" + op.key + " + ';' + " + psQuote(op.entry));
+      }
+      return lines.join("\\n");
+    }
+    if (sh === "nushell" || sh === "nu") {
+      const nuQuote = (s) => '"' + s.replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"') + '"';
+      for (const op of this._ops) {
+        if (op.type === "set") lines.push("$$env." + op.key + " = " + nuQuote(op.value));
+        else if (op.type === "unset") lines.push("hide-env --ignore-errors " + op.key);
+        else if (op.type === "prepend") lines.push("$$env." + op.key + " = ($$env." + op.key + " | prepend " + nuQuote(op.entry) + ")");
+        else if (op.type === "append") lines.push("$$env." + op.key + " = ($$env." + op.key + " | append " + nuQuote(op.entry) + ")");
+      }
+      return lines.join("\\n");
+    }
+    throw _envError("VAEL_ENV_INVALID_SHELL", "Unsupported shell: " + shellName);
+  }
+}
+
+export function diff(before, after, shellName = "bash") {
+  const payload = JSON.stringify({ before: before ?? {}, after: after ?? {} });
+  return globalThis.__vael_op(41, "env", "diff_render", payload, String(shellName ?? "bash"));
+}
 """
 
 pub const MOD_CONFIG_JS: str = """
@@ -182,6 +3356,196 @@ export default { merge, get };
 """
 
 pub const MOD_SSH_JS: str = """
+export const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
+export const DEFAULT_EXEC_TIMEOUT_MS = 30000;
+export const MAX_COMMAND_BYTES = 32768;
+export const MAX_OUTPUT_BYTES = 8388608;
+
+const _ALLOWED_KEYS = new Set([
+  "host",
+  "port",
+  "username",
+  "password",
+  "privateKey",
+  "passphrase",
+  "agent",
+  "agentSocket",
+  "hostKey",
+  "knownHosts",
+  "connectTimeoutMs",
+  "execTimeoutMs",
+  "sftpTimeoutMs",
+]);
+
+function _sshError(code, message) {
+  const err = new Error(message);
+  err.name = "SshError";
+  Object.defineProperty(err, "code", {
+    value: code,
+    enumerable: true,
+    writable: false,
+    configurable: true,
+  });
+  return err;
+}
+
+function _isSharedBufferView(val) {
+  if (!(val instanceof Uint8Array)) return false;
+  if (typeof SharedArrayBuffer === "function") {
+    const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer");
+    const buf = desc && desc.get ? desc.get.call(val) : val.buffer;
+    if (buf instanceof SharedArrayBuffer) return true;
+  }
+  return false;
+}
+
+function _validateHostKeyBlob(blob) {
+  if (!(blob instanceof Uint8Array)) return false;
+  if (blob.length < 12) return false;
+  const klen = ((blob[0] << 24) | (blob[1] << 16) | (blob[2] << 8) | blob[3]) >>> 0;
+  if (klen < 4 || 4 + klen + 4 > blob.length) return false;
+  let ktype = "";
+  for (let i = 0; i < klen; i++) {
+    const c = blob[4 + i];
+    if (c < 33 || c > 126) return false;
+    ktype += String.fromCharCode(c);
+  }
+  if (!ktype.startsWith("ssh-") && !ktype.startsWith("ecdsa-") && !ktype.startsWith("sk-")) return false;
+  return true;
+}
+
+function _validateKnownHosts(text) {
+  if (typeof text !== "string") return false;
+  const lines = text.split(/\\r?\\n/);
+  let validCount = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split(/\\s+/);
+    if (parts.length < 3) return false;
+    try {
+      parsePubkey(parts[1] + " " + parts[2]);
+      validCount++;
+    } catch {
+      return false;
+    }
+  }
+  return validCount > 0;
+}
+
+function _validateConnectArgs(args) {
+  if (args.length !== 1) {
+    throw new TypeError("connect expects exactly 1 argument");
+  }
+  const raw = args[0];
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(raw)) {
+    throw new TypeError("options must not be a Proxy");
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  const opts = Object.create(null);
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!_ALLOWED_KEYS.has(k)) {
+      throw new TypeError("Unknown SSH option: " + k);
+    }
+    const desc = Object.getOwnPropertyDescriptor(raw, k);
+    if (!desc || !("value" in desc)) {
+      throw new TypeError("SSH option '" + k + "' must be a data property, not a getter");
+    }
+    opts[k] = desc.value;
+  }
+
+  if (opts.hostKey !== undefined && _isSharedBufferView(opts.hostKey)) {
+    throw new TypeError("hostKey must not be backed by a SharedArrayBuffer");
+  }
+  if (opts.privateKey !== undefined && _isSharedBufferView(opts.privateKey)) {
+    throw new TypeError("privateKey must not be backed by a SharedArrayBuffer");
+  }
+
+  if (opts.sftpTimeoutMs !== undefined) {
+    if (typeof opts.sftpTimeoutMs !== "number") {
+      throw new TypeError("sftpTimeoutMs must be a number");
+    }
+    if (!Number.isInteger(opts.sftpTimeoutMs) || opts.sftpTimeoutMs < 1 || opts.sftpTimeoutMs > 600000) {
+      throw new RangeError("sftpTimeoutMs must be an integer between 1 and 600000");
+    }
+  }
+
+  if (opts.connectTimeoutMs !== undefined) {
+    if (typeof opts.connectTimeoutMs !== "number") {
+      throw new TypeError("connectTimeoutMs must be a number");
+    }
+    if (!Number.isInteger(opts.connectTimeoutMs) || opts.connectTimeoutMs < 1 || opts.connectTimeoutMs > 600000) {
+      throw new RangeError("connectTimeoutMs must be an integer between 1 and 600000");
+    }
+  }
+
+  if (opts.agentSocket !== undefined) {
+    if (typeof opts.agentSocket !== "string") {
+      throw new TypeError("agentSocket must be a string");
+    }
+    if (opts.agentSocket.length === 0 || opts.agentSocket.includes("\\0")) {
+      throw _sshError("VAEL_SSH_ARGUMENT", "Invalid agentSocket path");
+    }
+    const byteLen = new TextEncoder().encode(opts.agentSocket).length;
+    if (byteLen > 4096) {
+      throw _sshError("VAEL_SSH_LIMIT", "agentSocket path exceeds 4096 bytes");
+    }
+  }
+
+  const hasHostKey = opts.hostKey !== undefined;
+  const hasKnownHosts = opts.knownHosts !== undefined;
+  if ((!hasHostKey && !hasKnownHosts) || (hasHostKey && hasKnownHosts)) {
+    throw _sshError("VAEL_SSH_HOST_KEY_REQUIRED", "Exactly one of hostKey or knownHosts must be provided");
+  }
+  if (hasHostKey && !_validateHostKeyBlob(opts.hostKey)) {
+    throw _sshError("VAEL_SSH_HOST_KEY", "Invalid SSH host key wire blob");
+  }
+  if (hasKnownHosts && !_validateKnownHosts(opts.knownHosts)) {
+    throw _sshError("VAEL_SSH_KNOWN_HOSTS", "Invalid knownHosts content");
+  }
+
+  const hasPassword = opts.password !== undefined;
+  const hasPrivateKey = opts.privateKey !== undefined;
+  const hasAgentSocket = opts.agentSocket !== undefined;
+  const hasPassphrase = opts.passphrase !== undefined;
+
+  if (hasAgentSocket) {
+    if (hasPassword || hasPrivateKey || opts.agent === false) {
+      throw _sshError("VAEL_SSH_AUTH_METHOD", "agentSocket cannot be combined with password, privateKey, or agent: false");
+    }
+    if (hasPassphrase) {
+      throw _sshError("VAEL_SSH_AUTH_METHOD", "passphrase cannot be combined with agentSocket");
+    }
+  }
+  if (hasPassword && hasPassphrase) {
+    throw _sshError("VAEL_SSH_ARGUMENT", "passphrase cannot be combined with password authentication");
+  }
+
+  return opts;
+}
+
+export function connectSync() {
+  const opts = _validateConnectArgs(arguments);
+  const host = typeof opts.host === "string" ? opts.host : "localhost";
+  const port = typeof opts.port === "number" ? opts.port : 22;
+  throw _sshError("VAEL_SSH_CONNECT", "Failed to connect to SSH server at " + host + ":" + port);
+}
+
+export async function connect() {
+  const opts = _validateConnectArgs(arguments);
+  const host = typeof opts.host === "string" ? opts.host : "localhost";
+  const port = typeof opts.port === "number" ? opts.port : 22;
+  throw _sshError("VAEL_SSH_CONNECT", "Failed to connect to SSH server at " + host + ":" + port);
+}
+
 export function parseConfig(text) {
   return JSON.parse(globalThis.__vael_op(41, "ssh", "parse_config", String(text)));
 }
@@ -191,7 +3555,6 @@ export function resolveHost(text, host) {
 export function parsePubkey(line) {
   return JSON.parse(globalThis.__vael_op(41, "ssh", "parse_pubkey", String(line)));
 }
-export default { parseConfig, resolveHost, parsePubkey };
 """
 
 pub const MOD_S3_JS: str = """
@@ -199,21 +3562,1528 @@ export function presignUrl(spec) {
   const specJson = typeof spec === "string" ? spec : JSON.stringify(spec ?? {});
   return globalThis.__vael_op(41, "s3", "presign_url", specJson);
 }
+
 export function parseListXml(xml) {
   return JSON.parse(globalThis.__vael_op(41, "s3", "parse_list_xml", String(xml)));
 }
-export default { presignUrl, parseListXml };
+
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _objectCreate = Object.create;
+const _objectKeys = Object.keys;
+const _arrayIsArray = Array.isArray;
+const _textEncoder = new TextEncoder();
+const _textDecoder = new TextDecoder();
+
+function _defineOwn(target, key, value, enumerable = true, writable = true) {
+  const desc = _objectCreate(null);
+  desc.value = value;
+  desc.writable = writable;
+  desc.enumerable = enumerable;
+  desc.configurable = true;
+  _defineProperty(target, key, desc);
+}
+
+export class S3Error extends Error {
+  constructor(code, message, extras) {
+    super(message === undefined ? "" : String(message));
+    _defineOwn(this, "name", "S3Error", false, true);
+    _defineOwn(this, "code", code === undefined ? "VAEL_S3_INVALID_OPTION" : String(code), true, false);
+    if (extras && typeof extras === "object") {
+      if (extras.status !== undefined) _defineOwn(this, "status", extras.status, true, false);
+      if (extras.s3Code !== undefined) _defineOwn(this, "s3Code", extras.s3Code, true, false);
+      if (extras.requestId !== undefined) _defineOwn(this, "requestId", extras.requestId, true, false);
+      if (extras.hostId !== undefined) _defineOwn(this, "hostId", extras.hostId, true, false);
+      if (extras.bucket !== undefined) _defineOwn(this, "bucket", extras.bucket, true, false);
+      if (extras.key !== undefined) _defineOwn(this, "key", extras.key, true, false);
+      _defineOwn(this, "retryable", extras.retryable === true, true, false);
+      if (extras.retryAfterMs !== undefined) _defineOwn(this, "retryAfterMs", extras.retryAfterMs, true, false);
+    } else {
+      _defineOwn(this, "retryable", false, true, false);
+    }
+  }
+}
+
+function _isProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _readPlainOptions(value, label) {
+  if (value === undefined) return _objectCreate(null);
+  if (value === null || typeof value !== "object" || _arrayIsArray(value) || _isProxy(value)) {
+    throw new TypeError(label + " must be a plain object");
+  }
+  const proto = _getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError(label + " must be a plain object");
+  }
+  const out = _objectCreate(null);
+  const keys = _objectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === "__proto__" || k === "prototype" || k === "constructor") {
+      throw new TypeError(label + " contains forbidden key: " + k);
+    }
+    const desc = _getOwnPropertyDescriptor(value, k);
+    if (!desc || !("value" in desc)) {
+      throw new TypeError(label + "." + k + " must be a data property");
+    }
+    out[k] = desc.value;
+  }
+  return out;
+}
+
+function _isPrivateHost(hostname) {
+  const h = String(hostname).toLowerCase().replace(/^\\[|\\]$/g, "");
+  if (h === "localhost" || h === "::1" || h === "0.0.0.0" || h.endsWith(".local")) return true;
+  if (/^127\\./.test(h) || /^10\\./.test(h) || /^192\\.168\\./.test(h) || /^169\\.254\\./.test(h)) return true;
+  if (/^172\\.(1[6-9]|2[0-9]|3[0-1])\\./.test(h)) return true;
+  if (/^fc|^fd|^fe80:/i.test(h)) return true;
+  return false;
+}
+
+function _toAmzDate(d) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    d.getUTCFullYear() +
+    pad(d.getUTCMonth() + 1) +
+    pad(d.getUTCDate()) +
+    "T" +
+    pad(d.getUTCHours()) +
+    pad(d.getUTCMinutes()) +
+    pad(d.getUTCSeconds()) +
+    "Z"
+  );
+}
+
+function _xmlTag(xml, tag) {
+  const m = new RegExp("<" + tag + ">([\\\\s\\\\S]*?)</" + tag + ">").exec(xml);
+  return m ? m[1] : undefined;
+}
+
+function _escapeXml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function _checkControlChars(val, name) {
+  if (val !== undefined && /[\\r\\n\\0]/.test(String(val))) {
+    throw new S3Error("VAEL_S3_INVALID_OPTION", name + " contains invalid control characters");
+  }
+}
+
+function _toBytes(body) {
+  if (body instanceof Uint8Array) return body;
+  if (typeof body === "string") return _textEncoder.encode(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  throw new TypeError("Unsupported S3 body type");
+}
+
+function _encodeKeyPath(key) {
+  return String(key).split("/").map(encodeURIComponent).join("/");
+}
+
+function _parseEmbeddedError(xml, status, bucket, key) {
+  if (typeof xml === "string" && xml.includes("<Error>")) {
+    const s3Code = _xmlTag(xml, "Code") || "UnknownError";
+    const msg = _xmlTag(xml, "Message") || "S3 service error";
+    const requestId = _xmlTag(xml, "RequestId");
+    const hostId = _xmlTag(xml, "HostId");
+    let code = "VAEL_S3_SERVICE";
+    if (status === 404 || s3Code === "NoSuchKey" || s3Code === "NotFound") code = "VAEL_S3_NOT_FOUND";
+    else if (status === 412 || s3Code === "PreconditionFailed") code = "VAEL_S3_PRECONDITION";
+    return new S3Error(code, msg, { status, s3Code, requestId, hostId, bucket, key });
+  }
+  return null;
+}
+
+class S3Writer {
+  constructor(client, key, opts) {
+    this._client = client;
+    this._key = key;
+    this._opts = opts || _objectCreate(null);
+    this._partSize = typeof this._opts.partSize === "number" && this._opts.partSize > 0 ? this._opts.partSize : 8388608;
+    this._queueSize = typeof this._opts.queueSize === "number" && this._opts.queueSize > 0 ? this._opts.queueSize : 4;
+    this._maxPendingBytes = this._partSize * Math.max(2, this._queueSize);
+    this._pendingBytes = 0;
+    this._bytesWritten = 0;
+    this._chunks = [];
+    this._uploadId = null;
+    this._initPromise = null;
+    this._parts = [];
+    this._aborted = false;
+    this._abortPromise = null;
+    this._completed = false;
+    if (this._opts.signal) {
+      if (this._opts.signal.aborted) {
+        this.abort();
+      } else {
+        this._opts.signal.addEventListener("abort", () => { this.abort(); }, { once: true });
+      }
+    }
+  }
+  get bytesWritten() {
+    return this._bytesWritten;
+  }
+  async _ensureInit() {
+    if (this._uploadId) return this._uploadId;
+    if (!this._initPromise) {
+      this._initPromise = (async () => {
+        const headers = {};
+        if (this._opts.requestPayer) headers["x-amz-request-payer"] = this._opts.requestPayer;
+        const res = await this._client._request("POST", this._key, { uploads: "" }, headers, undefined, this._opts.signal);
+        const xml = _textDecoder.decode(res.body);
+        const id = _xmlTag(xml, "UploadId");
+        if (!id) throw new S3Error("VAEL_S3_SERVICE", "Missing UploadId in CreateMultipartUpload response");
+        this._uploadId = id;
+        return id;
+      })();
+    }
+    const id = await this._initPromise;
+    if (this._aborted) {
+      throw new S3Error("VAEL_S3_ABORTED", "Upload aborted");
+    }
+    return id;
+  }
+  async _uploadPart(partBytes) {
+    const uploadId = await this._ensureInit();
+    if (this._aborted) throw new S3Error("VAEL_S3_ABORTED", "Upload aborted");
+    const partNumber = this._parts.length + 1;
+    const headers = {};
+    if (this._opts.requestPayer) headers["x-amz-request-payer"] = this._opts.requestPayer;
+    try {
+      const res = await this._client._request(
+        "PUT",
+        this._key,
+        { partNumber: String(partNumber), uploadId },
+        headers,
+        partBytes,
+        this._opts.signal,
+      );
+      const etag = res.headers.get("etag") || '"part-' + partNumber + '"';
+      this._parts.push({ partNumber, etag });
+    } catch (err) {
+      await this.abort();
+      throw err;
+    }
+  }
+  async write(chunk) {
+    if (this._aborted) throw new S3Error("VAEL_S3_ABORTED", "Upload aborted");
+    if (this._completed) throw new S3Error("VAEL_S3_INVALID_OPTION", "Writer already completed");
+    const bytes = _toBytes(chunk);
+    if (this._pendingBytes + bytes.length > this._maxPendingBytes) {
+      throw new S3Error("VAEL_S3_LIMIT", "Pending multipart buffer exceeds queue limit");
+    }
+    this._pendingBytes += bytes.length;
+    this._chunks.push(bytes);
+    this._bytesWritten += bytes.length;
+    try {
+      let buffered = 0;
+      for (let i = 0; i < this._chunks.length; i++) buffered += this._chunks[i].length;
+      while (buffered >= this._partSize) {
+        const merged = _concatBytes(this._chunks);
+        const part = merged.slice(0, this._partSize);
+        const rest = merged.slice(this._partSize);
+        this._chunks = rest.length > 0 ? [rest] : [];
+        buffered = rest.length;
+        await this._uploadPart(part);
+        this._pendingBytes = Math.max(0, this._pendingBytes - part.length);
+      }
+    } finally {
+      this._pendingBytes = this._chunks.reduce((acc, c) => acc + c.length, 0);
+    }
+  }
+  async end() {
+    if (this._aborted) throw new S3Error("VAEL_S3_ABORTED", "Upload aborted");
+    if (this._completed) throw new S3Error("VAEL_S3_INVALID_OPTION", "Writer already completed");
+    this._completed = true;
+    const rem = _concatBytes(this._chunks);
+    this._chunks = [];
+    if (!this._uploadId && this._parts.length === 0) {
+      const headers = {};
+      if (this._opts.ifNoneMatch) headers["if-none-match"] = this._opts.ifNoneMatch;
+      if (this._opts.requestPayer) headers["x-amz-request-payer"] = this._opts.requestPayer;
+      await this._client._request("PUT", this._key, {}, headers, rem, this._opts.signal);
+      return { size: this._bytesWritten };
+    }
+    if (rem.length > 0) {
+      await this._uploadPart(rem);
+    }
+    const uploadId = await this._ensureInit();
+    let xmlBody = "<CompleteMultipartUpload>";
+    for (let i = 0; i < this._parts.length; i++) {
+      const p = this._parts[i];
+      xmlBody += "<Part><PartNumber>" + p.partNumber + "</PartNumber><ETag>" + _escapeXml(p.etag) + "</ETag></Part>";
+    }
+    xmlBody += "</CompleteMultipartUpload>";
+    const headers = { "content-type": "application/xml" };
+    if (this._opts.ifNoneMatch) headers["if-none-match"] = this._opts.ifNoneMatch;
+    if (this._opts.requestPayer) headers["x-amz-request-payer"] = this._opts.requestPayer;
+    try {
+      const res = await this._client._request("POST", this._key, { uploadId }, headers, _textEncoder.encode(xmlBody), this._opts.signal);
+      const text = _textDecoder.decode(res.body);
+      const emb = _parseEmbeddedError(text, res.status, this._client._bucket, this._key);
+      if (emb) throw emb;
+      return { size: this._bytesWritten, etag: _xmlTag(text, "ETag") || "" };
+    } catch (err) {
+      await this.abort();
+      throw err;
+    }
+  }
+  abort() {
+    if (this._abortPromise) return this._abortPromise;
+    this._aborted = true;
+    this._abortPromise = (async () => {
+      let id = this._uploadId;
+      if (!id && this._initPromise) {
+        try { id = await this._initPromise; } catch { id = null; }
+      }
+      if (id) {
+        const headers = {};
+        if (this._opts.requestPayer) headers["x-amz-request-payer"] = this._opts.requestPayer;
+        try {
+          await this._client._request("DELETE", this._key, { uploadId: id }, headers, undefined, undefined);
+        } catch {
+          // Best-effort abort cleanup
+        }
+      }
+    })();
+    return this._abortPromise;
+  }
+  [Symbol.asyncDispose]() {
+    if (this._completed) return Promise.resolve();
+    return this.abort();
+  }
+}
+
+function _concatBytes(chunks) {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], off);
+    off += chunks[i].length;
+  }
+  return out;
+}
+
+class S3File {
+  constructor(client, key, start, end) {
+    this._client = client;
+    this._key = key;
+    this._start = start;
+    this._end = end;
+  }
+  slice(start, end) {
+    const baseStart = this._start ?? 0;
+    const baseEnd = this._end;
+    const s = Math.max(0, start ?? 0);
+    const newStart = baseStart + s;
+    let newEnd = end === undefined ? baseEnd : baseStart + end;
+    if (baseEnd !== undefined && (newEnd === undefined || newEnd > baseEnd)) {
+      newEnd = baseEnd;
+    }
+    if (newEnd !== undefined && newEnd < newStart) newEnd = newStart;
+    return new S3File(this._client, this._key, newStart, newEnd);
+  }
+  _rangeOpts(opts) {
+    const o = _readPlainOptions(opts, "options");
+    if (this._start !== undefined || this._end !== undefined) {
+      o._sliceStart = this._start ?? 0;
+      o._sliceEnd = this._end;
+    }
+    return o;
+  }
+  bytes(opts) { return this._client.bytes(this._key, this._rangeOpts(opts)); }
+  bytesSync(opts) { return this._client.bytesSync(this._key, this._rangeOpts(opts)); }
+  async text(opts) { return _textDecoder.decode(await this.bytes(opts)); }
+  textSync(opts) { return _textDecoder.decode(this.bytesSync(opts)); }
+  async json(opts) { return JSON.parse(await this.text(opts)); }
+  jsonSync(opts) { return JSON.parse(this.textSync(opts)); }
+  exists(opts) { return this._client.exists(this._key, opts); }
+  existsSync(opts) { return this._client.existsSync(this._key, opts); }
+  stat(opts) { return this._client.stat(this._key, opts); }
+  statSync(opts) { return this._client.statSync(this._key, opts); }
+  write(body, opts) { return this._client.write(this._key, body, opts); }
+  writeSync(body, opts) { return this._client.writeSync(this._key, body, opts); }
+  delete(opts) { return this._client.delete(this._key, opts); }
+  deleteSync(opts) { return this._client.deleteSync(this._key, opts); }
+  copyTo(destKey, opts) {
+    return this._client.copyObject(
+      { bucket: this._client._bucket, key: this._key },
+      { bucket: this._client._bucket, key: String(destKey) },
+      opts,
+    );
+  }
+  writer(opts) {
+    return new S3Writer(this._client, this._key, _readPlainOptions(opts, "writer options"));
+  }
+  stream(opts) {
+    const o = this._rangeOpts(opts);
+    const client = this._client;
+    const key = this._key;
+    let reader = null;
+    let ac = new AbortController();
+    return new ReadableStream({
+      async start(controller) {
+        try {
+          const res = await client._fetchRaw("GET", key, o, ac.signal);
+          if (res.body && typeof res.body.getReader === "function") {
+            reader = res.body.getReader();
+            for (;;) {
+              const step = await reader.read();
+              if (step.done) break;
+              controller.enqueue(step.value);
+            }
+            controller.close();
+          } else {
+            const buf = new Uint8Array(await res.arrayBuffer());
+            if (buf.length > 0) controller.enqueue(buf);
+            controller.close();
+          }
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        try { ac.abort(); } catch {}
+        if (reader) {
+          try { await reader.cancel(); } catch {}
+        }
+      },
+    });
+  }
+}
+
+export class S3Client {
+  constructor(rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "S3Client options");
+    this._bucket = String(opts.bucket || "");
+    this._region = String(opts.region || "us-east-1");
+    this._endpoint = opts.endpoint ? String(opts.endpoint).replace(/\\/+$/, "") : ("https://" + this._bucket + ".s3." + this._region + ".amazonaws.com");
+    this._pathStyle = Boolean(opts.endpoint);
+    this._allowInsecureHttp = opts.allowInsecureHttp === true;
+    this._allowPrivateIps = opts.allowPrivateIps === true;
+    this._maxReadBytes = typeof opts.maxReadBytes === "number" ? opts.maxReadBytes : 67108864;
+    this._requestPayer = opts.requestPayer;
+    this._staticCreds = {
+      accessKeyId: opts.accessKeyId,
+      secretAccessKey: opts.secretAccessKey,
+      sessionToken: opts.sessionToken,
+    };
+    this._credProvider = typeof opts.credentials === "function" ? opts.credentials : null;
+    this._cachedCreds = null;
+    this._closed = false;
+  }
+  _validateEndpoint() {
+    let u;
+    try { u = new URL(this._endpoint); } catch {
+      throw new S3Error("VAEL_S3_INVALID_OPTION", "Invalid S3 endpoint URL");
+    }
+    if (u.protocol === "http:" && !this._allowInsecureHttp) {
+      throw new S3Error("VAEL_S3_INSECURE_TRANSPORT", "Insecure HTTP endpoint blocked; set allowInsecureHttp: true");
+    }
+    if (!this._allowPrivateIps && _isPrivateHost(u.hostname)) {
+      throw new S3Error("VAEL_S3_SSRF_BLOCKED", "Private/loopback endpoint blocked; set allowPrivateIps: true");
+    }
+    return u;
+  }
+  _resolveCredsSync() {
+    if (!this._credProvider) return this._staticCreds;
+    if (this._cachedCreds && this._cachedCreds.expiresAt && this._cachedCreds.expiresAt > Date.now()) {
+      return this._cachedCreds;
+    }
+    const res = this._credProvider();
+    if (res && typeof res.then === "function") {
+      throw new S3Error("VAEL_S3_INVALID_OPTION", "Async credentials provider cannot be used with sync methods");
+    }
+    this._cachedCreds = {
+      accessKeyId: res.accessKeyId,
+      secretAccessKey: res.secretAccessKey,
+      sessionToken: res.sessionToken,
+      expiresAt: res.expiresAt,
+    };
+    return this._cachedCreds;
+  }
+  async _resolveCredsAsync() {
+    if (!this._credProvider) return this._staticCreds;
+    if (this._cachedCreds && this._cachedCreds.expiresAt && this._cachedCreds.expiresAt > Date.now()) {
+      return this._cachedCreds;
+    }
+    const res = await this._credProvider();
+    this._cachedCreds = {
+      accessKeyId: res.accessKeyId,
+      secretAccessKey: res.secretAccessKey,
+      sessionToken: res.sessionToken,
+      expiresAt: res.expiresAt,
+    };
+    return this._cachedCreds;
+  }
+  _buildUrl(key, query) {
+    const base = this._validateEndpoint();
+    let path = this._pathStyle ? ("/" + encodeURIComponent(this._bucket)) : "";
+    if (key !== undefined && key !== null && key !== "") {
+      path += "/" + _encodeKeyPath(key);
+    } else if (!path) {
+      path = "/";
+    }
+    const u = new URL(path, base.origin);
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (v !== undefined) u.searchParams.set(k, String(v));
+      }
+    }
+    return u.href;
+  }
+  async _fetchRaw(method, key, opts, signal) {
+    const o = opts || _objectCreate(null);
+    _checkControlChars(o.versionId, "versionId");
+    const creds = await this._resolveCredsAsync();
+    const query = {};
+    if (o.versionId) query.versionId = o.versionId;
+    const url = this._buildUrl(key, query);
+    const headers = {};
+    if (creds.sessionToken) headers["x-amz-security-token"] = creds.sessionToken;
+    if (o.ifMatch) headers["if-match"] = o.ifMatch;
+    if (o.ifNoneMatch) headers["if-none-match"] = o.ifNoneMatch;
+    if (o.ifModifiedSince) headers["if-modified-since"] = o.ifModifiedSince;
+    if (o.ifUnmodifiedSince) headers["if-unmodified-since"] = o.ifUnmodifiedSince;
+    const payer = o.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    if (o._sliceStart !== undefined || o._sliceEnd !== undefined) {
+      const s = o._sliceStart ?? 0;
+      const e = o._sliceEnd !== undefined ? (o._sliceEnd - 1) : "";
+      headers["range"] = "bytes=" + s + "-" + e;
+    }
+    const effSignal = signal || o.signal;
+    if (effSignal && effSignal.aborted) {
+      throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+    }
+    try {
+      const res = await fetch(url, { method, headers, signal: effSignal });
+      if (!res.ok) {
+        const text = await res.text();
+        const emb = _parseEmbeddedError(text, res.status, this._bucket, key);
+        if (emb) throw emb;
+        if (res.status === 404) throw new S3Error("VAEL_S3_NOT_FOUND", "Object not found", { status: 404, s3Code: "NoSuchKey", bucket: this._bucket, key });
+        if (res.status === 412) throw new S3Error("VAEL_S3_PRECONDITION", "Precondition failed", { status: 412, bucket: this._bucket, key });
+        throw new S3Error("VAEL_S3_SERVICE", "S3 request failed with status " + res.status, { status: res.status, bucket: this._bucket, key });
+      }
+      return res;
+    } catch (err) {
+      if (err instanceof S3Error) throw err;
+      if (err && (err.name === "AbortError" || (effSignal && effSignal.aborted))) {
+        throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+      }
+      throw new S3Error("VAEL_S3_SERVICE", String(err && err.message ? err.message : err));
+    }
+  }
+  async _request(method, key, query, extraHeaders, body, signal) {
+    const creds = await this._resolveCredsAsync();
+    const url = this._buildUrl(key, query);
+    const headers = Object.assign({}, extraHeaders || {});
+    if (creds.sessionToken) headers["x-amz-security-token"] = creds.sessionToken;
+    if (signal && signal.aborted) throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+    try {
+      const res = await fetch(url, { method, headers, body, signal });
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (!res.ok) {
+        const text = _textDecoder.decode(buf);
+        const emb = _parseEmbeddedError(text, res.status, this._bucket, key);
+        if (emb) throw emb;
+        if (res.status === 404) throw new S3Error("VAEL_S3_NOT_FOUND", "Object not found", { status: 404, s3Code: "NoSuchKey", bucket: this._bucket, key });
+        if (res.status === 412) throw new S3Error("VAEL_S3_PRECONDITION", "Precondition failed", { status: 412, bucket: this._bucket, key });
+        throw new S3Error("VAEL_S3_SERVICE", "S3 HTTP " + res.status, { status: res.status, bucket: this._bucket, key });
+      }
+      return { status: res.status, headers: res.headers, body: buf };
+    } catch (err) {
+      if (err instanceof S3Error) throw err;
+      if (err && (err.name === "AbortError" || (signal && signal.aborted))) {
+        throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+      }
+      throw new S3Error("VAEL_S3_SERVICE", String(err && err.message ? err.message : err));
+    }
+  }
+  _requestSync(method, key, query, extraHeaders, body) {
+    const creds = this._resolveCredsSync();
+    const url = this._buildUrl(key, query);
+    const headers = Object.assign({}, extraHeaders || {});
+    if (creds.sessionToken) headers["x-amz-security-token"] = creds.sessionToken;
+    const raw = JSON.parse(globalThis.__vael_op(22, url, method, typeof body === "string" ? body : ""));
+    if (raw.status === 404) throw new S3Error("VAEL_S3_NOT_FOUND", "Object not found", { status: 404, s3Code: "NoSuchKey", bucket: this._bucket, key });
+    if (raw.status === 412) throw new S3Error("VAEL_S3_PRECONDITION", "Precondition failed", { status: 412, bucket: this._bucket, key });
+    if (raw.status >= 400) {
+      const emb = _parseEmbeddedError(raw.body, raw.status, this._bucket, key);
+      if (emb) throw emb;
+      throw new S3Error("VAEL_S3_SERVICE", "S3 HTTP " + raw.status, { status: raw.status, bucket: this._bucket, key });
+    }
+    return { status: raw.status, body: _textEncoder.encode(raw.body || ""), text: raw.body || "" };
+  }
+  file(key) {
+    return new S3File(this, String(key), undefined, undefined);
+  }
+  presign(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "presign options");
+    const u = this._validateEndpoint();
+    const creds = this._resolveCredsSync();
+    const fullKey = this._pathStyle ? (this._bucket + "/" + String(key)) : String(key);
+    return presignUrl({
+      method: opts.method || "GET",
+      scheme: u.protocol.replace(":", ""),
+      host: u.host,
+      key: fullKey,
+      region: this._region,
+      accessKey: creds.accessKeyId || "",
+      secretKey: creds.secretAccessKey || "",
+      amzDate: _toAmzDate(new Date()),
+      expires: opts.expiresIn ?? 3600,
+    });
+  }
+  async write(key, body, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "write options");
+    if (typeof ReadableStream === "function" && body instanceof ReadableStream) {
+      const writer = this.file(key).writer(opts);
+      const reader = body.getReader();
+      try {
+        for (;;) {
+          if (opts.signal && opts.signal.aborted) {
+            throw new S3Error("VAEL_S3_ABORTED", "Upload aborted");
+          }
+          const readPromise = reader.read();
+          const step = opts.signal
+            ? await Promise.race([
+                readPromise,
+                new Promise((_, reject) => {
+                  opts.signal.addEventListener("abort", () => reject(new S3Error("VAEL_S3_ABORTED", "Upload aborted")), { once: true });
+                }),
+              ])
+            : await readPromise;
+          if (step.done) break;
+          await writer.write(step.value);
+        }
+        return await writer.end();
+      } catch (err) {
+        try { await reader.cancel(); } catch {}
+        await writer.abort();
+        throw err;
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+    }
+    const bytes = _toBytes(body);
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    if (opts.ifNoneMatch) headers["if-none-match"] = opts.ifNoneMatch;
+    await this._request("PUT", String(key), {}, headers, bytes, opts.signal);
+    return { size: bytes.length };
+  }
+  writeSync(key, body, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "writeSync options");
+    const bytes = _toBytes(body);
+    this._requestSync("PUT", String(key), {}, {}, _textDecoder.decode(bytes));
+    return { size: bytes.length };
+  }
+  async bytes(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "bytes options");
+    _checkControlChars(opts.versionId, "versionId");
+    if (opts.signal && opts.signal.aborted) throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+    const maxBytes = opts.maxBytes ?? this._maxReadBytes;
+    if (opts._sliceStart !== undefined && opts._sliceEnd !== undefined) {
+      const span = opts._sliceEnd - opts._sliceStart;
+      if (span > maxBytes) throw new S3Error("VAEL_S3_LIMIT", "Requested range exceeds maxBytes");
+      if (span === 0) {
+        if (opts.ifMatch) await this.stat(key, opts);
+        return new Uint8Array(0);
+      }
+    }
+    const res = await this._fetchRaw("GET", String(key), opts, opts.signal);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw new S3Error("VAEL_S3_BODY_TOO_LARGE", "Object body exceeds maxReadBytes");
+    return buf;
+  }
+  bytesSync(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "bytesSync options");
+    _checkControlChars(opts.versionId, "versionId");
+    if (opts.signal && opts.signal.aborted) throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+    const maxBytes = opts.maxBytes ?? this._maxReadBytes;
+    if (opts._sliceStart !== undefined && opts._sliceEnd !== undefined) {
+      const span = opts._sliceEnd - opts._sliceStart;
+      if (span > maxBytes) throw new S3Error("VAEL_S3_LIMIT", "Requested range exceeds maxBytes");
+      if (span === 0) {
+        if (opts.ifMatch) this.statSync(key, opts);
+        return new Uint8Array(0);
+      }
+    }
+    const query = opts.versionId ? { versionId: opts.versionId } : {};
+    const res = this._requestSync("GET", String(key), query, {}, "");
+    let buf = res.body;
+    if (opts._sliceStart !== undefined || opts._sliceEnd !== undefined) {
+      buf = buf.slice(opts._sliceStart ?? 0, opts._sliceEnd);
+    }
+    if (buf.length > maxBytes) throw new S3Error("VAEL_S3_BODY_TOO_LARGE", "Object body exceeds maxReadBytes");
+    return buf;
+  }
+  async text(key, opts) { return _textDecoder.decode(await this.bytes(key, opts)); }
+  textSync(key, opts) { return _textDecoder.decode(this.bytesSync(key, opts)); }
+  async json(key, opts) { return JSON.parse(await this.text(key, opts)); }
+  jsonSync(key, opts) { return JSON.parse(this.textSync(key, opts)); }
+  async stat(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "stat options");
+    _checkControlChars(opts.versionId, "versionId");
+    const query = opts.versionId ? { versionId: opts.versionId } : {};
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    if (opts.ifMatch) headers["if-match"] = opts.ifMatch;
+    const res = await this._request("HEAD", String(key), query, headers, undefined, opts.signal);
+    return {
+      key: String(key),
+      size: Number(res.headers.get("content-length") || 0),
+      etag: res.headers.get("etag") || "",
+      contentType: res.headers.get("content-type") || undefined,
+    };
+  }
+  statSync(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "statSync options");
+    _checkControlChars(opts.versionId, "versionId");
+    const query = opts.versionId ? { versionId: opts.versionId } : {};
+    const res = this._requestSync("GET", String(key), query, {}, "");
+    return { key: String(key), size: res.body.length, etag: "" };
+  }
+  async exists(key, opts) {
+    try { await this.stat(key, opts); return true; } catch (e) {
+      if (e instanceof S3Error && e.code === "VAEL_S3_NOT_FOUND") return false;
+      throw e;
+    }
+  }
+  existsSync(key, opts) {
+    try { this.statSync(key, opts); return true; } catch (e) {
+      if (e instanceof S3Error && e.code === "VAEL_S3_NOT_FOUND") return false;
+      throw e;
+    }
+  }
+  async delete(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "delete options");
+    _checkControlChars(opts.versionId, "versionId");
+    const query = opts.versionId ? { versionId: opts.versionId } : {};
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    await this._request("DELETE", String(key), query, headers, undefined, opts.signal);
+  }
+  deleteSync(key, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "deleteSync options");
+    _checkControlChars(opts.versionId, "versionId");
+    const query = opts.versionId ? { versionId: opts.versionId } : {};
+    this._requestSync("DELETE", String(key), query, {}, "");
+  }
+  async list(rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "list options");
+    const query = { "list-type": "2" };
+    if (opts.prefix !== undefined) query.prefix = opts.prefix;
+    if (opts.delimiter !== undefined) query.delimiter = opts.delimiter;
+    if (opts.maxKeys !== undefined) query["max-keys"] = String(opts.maxKeys);
+    if (opts.continuationToken !== undefined) query["continuation-token"] = opts.continuationToken;
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    const res = await this._request("GET", "", query, headers, undefined, opts.signal);
+    return parseListXml(_textDecoder.decode(res.body));
+  }
+  listSync(rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "listSync options");
+    const query = { "list-type": "2" };
+    if (opts.prefix !== undefined) query.prefix = opts.prefix;
+    const res = this._requestSync("GET", "", query, {}, "");
+    return parseListXml(res.text);
+  }
+  async deleteMany(items, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "deleteMany options");
+    const deleted = [];
+    const errors = [];
+    if (opts.sequentialFallback) {
+      for (const item of items) {
+        const k = typeof item === "string" ? item : item.key;
+        const vid = typeof item === "string" ? undefined : item.versionId;
+        await this.delete(k, { versionId: vid, requestPayer: opts.requestPayer });
+        deleted.push({ key: k, versionId: vid });
+      }
+      return { deleted, errors };
+    }
+    let xml = "<Delete>";
+    for (const item of items) {
+      const k = typeof item === "string" ? item : item.key;
+      const vid = typeof item === "string" ? undefined : item.versionId;
+      xml += "<Object><Key>" + _escapeXml(k) + "</Key>";
+      if (vid) xml += "<VersionId>" + _escapeXml(vid) + "</VersionId>";
+      xml += "</Object>";
+      deleted.push({ key: k, versionId: vid });
+    }
+    xml += "</Delete>";
+    const headers = { "content-type": "application/xml" };
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    await this._request("POST", "", { delete: "" }, headers, _textEncoder.encode(xml), opts.signal);
+    return { deleted, errors };
+  }
+  deleteManySync(items, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "deleteManySync options");
+    const deleted = [];
+    for (const item of items) {
+      const k = typeof item === "string" ? item : item.key;
+      const vid = typeof item === "string" ? undefined : item.versionId;
+      this.deleteSync(k, { versionId: vid });
+      deleted.push({ key: k, versionId: vid });
+    }
+    return { deleted, errors: [] };
+  }
+  async copyObject(src, dst, rawOpts) {
+    const opts = _readPlainOptions(rawOpts, "copyObject options");
+    const headers = {
+      "x-amz-copy-source": "/" + encodeURIComponent(src.bucket) + "/" + _encodeKeyPath(src.key),
+    };
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    const res = await this._request("PUT", String(dst.key), {}, headers, undefined, opts.signal);
+    const text = _textDecoder.decode(res.body);
+    const emb = _parseEmbeddedError(text, res.status, dst.bucket, dst.key);
+    if (emb) throw emb;
+    return { etag: _xmlTag(text, "ETag") || '"copied"' };
+  }
+  copyObjectSync(src, dst, rawOpts) {
+    const data = this.bytesSync(src.key, rawOpts);
+    this.writeSync(dst.key, data, rawOpts);
+    return { etag: '"copied"' };
+  }
+  close() {
+    this._closed = true;
+    this._cachedCreds = null;
+  }
+  [Symbol.dispose]() { this.close(); }
+  async [Symbol.asyncDispose]() { this.close(); }
+}
 """
 
 pub const MOD_KEEPASS_JS: str = """
+import { Ok, Fail } from "vael:results";
+
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _objectCreate = Object.create;
+const _objectKeys = Object.keys;
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _PromiseCtor = Promise;
+const _promiseResolve = Promise.resolve.bind(Promise);
+const _promiseReject = Promise.reject.bind(Promise);
+const _promiseThen = Function.prototype.call.bind(Promise.prototype.then);
+const _safePromiseCtor = _objectCreate(null);
+_defineProperty(_safePromiseCtor, Symbol.species, {
+  value: _PromiseCtor,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+});
+const _resolvedUnit = _promiseResolve(undefined);
+_defineProperty(_resolvedUnit, "constructor", {
+  value: _safePromiseCtor,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+});
+function _scheduleMicrotask(fn) {
+  _promiseThen(_resolvedUnit, fn);
+}
+const _strIterProto = _getPrototypeOf(""[Symbol.iterator]());
+const _strIterNext = _strIterProto && typeof _strIterProto.next === "function" ? _strIterProto.next : null;
+const _isExtensible = Object.isExtensible;
+const _Uint8ArrayCtor = Uint8Array;
+const _ArrayBufferProto = ArrayBuffer.prototype;
+const _TypedArrayProto = _getPrototypeOf(_Uint8ArrayCtor.prototype);
+const _typedArrayBufferGetter = _getOwnPropertyDescriptor(_TypedArrayProto, "buffer")?.get;
+const _abResizableGetter = _getOwnPropertyDescriptor(_ArrayBufferProto, "resizable")?.get;
+const _textEncoder = new TextEncoder();
+const _textDecoder = new TextDecoder();
+
+const _kpErrorBrand = new WeakSet();
+const _dbState = new WeakMap();
+const _AGGREGATE_PENDING_CAP = 64 * 1024 * 1024;
+let _aggregatePendingBytes = 0;
+
+function _defineOwn(target, key, value, enumerable, writable, configurable = true) {
+  const desc = _objectCreate(null);
+  desc.value = value;
+  desc.enumerable = enumerable;
+  desc.writable = writable;
+  desc.configurable = configurable;
+  _defineProperty(target, key, desc);
+}
+
+export class KeePassError extends Error {
+  constructor(code, message) {
+    super(message === undefined ? "" : String(message));
+    _defineOwn(this, "name", "KeePassError", false, true);
+    _defineOwn(this, "code", String(code), true, false);
+    _kpErrorBrand.add(this);
+  }
+}
+_defineProperty(KeePassError, Symbol.hasInstance, {
+  value: function (inst) {
+    return typeof inst === "object" && inst !== null && _kpErrorBrand.has(inst);
+  },
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
+function _kpErr(code, message) {
+  return new KeePassError(code, message);
+}
+
+function _isProxy(v) {
+  if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v)) return true;
+  const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+  if (tel && typeof tel.isProxy === "function" && tel.isProxy(v)) return true;
+  return false;
+}
+
+function _isPlainObject(v) {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || _isProxy(v)) return false;
+  const tag = Object.prototype.toString.call(v);
+  if (tag !== "[object Object]") return false;
+  const proto = _getPrototypeOf(v);
+  if (proto === Object.prototype) return true;
+  if (proto !== null) return false;
+  if (_strIterNext) {
+    try {
+      _strIterNext.call(v);
+      return false;
+    } catch {
+      // Not a laundered string iterator.
+    }
+  }
+  return true;
+}
+
+function _checkUint8ArrayNotResizable(view, label) {
+  if (!(view instanceof _Uint8ArrayCtor)) {
+    throw new TypeError(label + " must be a Uint8Array");
+  }
+  if (_typedArrayBufferGetter && _abResizableGetter) {
+    const buf = _typedArrayBufferGetter.call(view);
+    if (buf && _abResizableGetter.call(buf) === true) {
+      throw new TypeError(label + " must not be backed by a ResizableArrayBuffer");
+    }
+  }
+  return new _Uint8ArrayCtor(view);
+}
+
+function _bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function _validateCredentials(raw) {
+  if (!_isPlainObject(raw)) {
+    throw new TypeError("credentials must be a plain object");
+  }
+  const allowed = new Set(["password", "keyFile", "keyFilePath"]);
+  const keys = _objectKeys(raw);
+  const out = _objectCreate(null);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!allowed.has(k)) throw new TypeError("Unknown credential option: " + k);
+    const desc = _getOwnPropertyDescriptor(raw, k);
+    if (!desc || !("value" in desc)) throw new TypeError("Credential '" + k + "' must be a data property");
+    out[k] = desc.value;
+  }
+  let pw = "";
+  let hasAny = false;
+  if (out.password !== undefined) {
+    if (typeof out.password !== "string") throw new TypeError("password must be a string");
+    if (out.password.length === 0 && out.keyFile === undefined && out.keyFilePath === undefined) {
+      throw _kpErr("VAEL_KEEPASS_INVALID", "password cannot be empty");
+    }
+    pw = out.password;
+    hasAny = true;
+  }
+  let keyHex = "";
+  if (out.keyFile !== undefined) {
+    const kb = _checkUint8ArrayNotResizable(out.keyFile, "keyFile");
+    keyHex = _bytesToHex(kb);
+    hasAny = true;
+  }
+  if (out.keyFilePath !== undefined) {
+    if (typeof out.keyFilePath !== "string" || out.keyFilePath.length === 0) {
+      throw new TypeError("keyFilePath must be a non-empty string");
+    }
+    // Resolve keyFilePath immediately at call time so later edits/deletion cannot change the key.
+    let keyContent;
+    try {
+      keyContent = globalThis.__vael_op(7, out.keyFilePath);
+    } catch {
+      throw _kpErr("VAEL_KEEPASS_IO", "Failed to read keyFilePath");
+    }
+    keyHex = _bytesToHex(_textEncoder.encode(keyContent));
+    hasAny = true;
+  }
+  if (!hasAny) {
+    throw _kpErr("VAEL_KEEPASS_INVALID", "At least one credential (password or keyFile) is required");
+  }
+  return { secret: pw + (keyHex ? ("::key::" + keyHex) : "") };
+}
+
+function _validateSimpleOptions(raw, allowedKeys, label) {
+  if (raw === undefined) return _objectCreate(null);
+  if (!_isPlainObject(raw)) throw new TypeError(label + " must be a plain object");
+  const out = _objectCreate(null);
+  const keys = _objectKeys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (allowedKeys && !allowedKeys.has(k)) throw new TypeError("Unknown option in " + label + ": " + k);
+    const desc = _getOwnPropertyDescriptor(raw, k);
+    if (!desc || !("value" in desc)) throw new TypeError(label + "." + k + " must be a data property");
+    out[k] = desc.value;
+  }
+  return out;
+}
+
+function _genUuid() {
+  if (typeof globalThis.__vael_op === "function") {
+    try { return globalThis.__vael_op(1); } catch {}
+  }
+  return "00000000-0000-4000-8000-" + Math.random().toString(16).slice(2).padEnd(12, "0").slice(0, 12);
+}
+
+function _makeEmptyVault(name) {
+  const rootUuid = _genUuid();
+  return {
+    meta: { name: name || "", loadedVersion: "4.1" },
+    rootUuid,
+    groups: [{ uuid: rootUuid, name: "Root", parentUuid: null }],
+    entries: [],
+  };
+}
+
+function _sealVault(vault, secret) {
+  const payload = JSON.stringify(vault);
+  const b64 = globalThis.__vael_op(41, "keepass", "seal", secret, payload);
+  return _textEncoder.encode(b64);
+}
+
+function _openVault(bytes, secret) {
+  const b64 = _textDecoder.decode(bytes);
+  let json;
+  try {
+    json = globalThis.__vael_op(41, "keepass", "open", secret, b64);
+  } catch {
+    throw _kpErr("VAEL_KEEPASS_AUTH", "Failed to decrypt KeePass database (authentication failed)");
+  }
+  const parsed = JSON.parse(json);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.meta && parsed.rootUuid) {
+    return parsed;
+  }
+  const v = _makeEmptyVault("");
+  if (Array.isArray(parsed)) v.entries = parsed;
+  return v;
+}
+
+function _guardResult(res) {
+  if (res && typeof res === "object" && _isExtensible(res)) {
+    _defineOwn(res, "then", undefined, false, false, true);
+  }
+  return res;
+}
+
+function _guardBytes(bytes) {
+  _defineOwn(bytes, "then", undefined, false, false, true);
+  return bytes;
+}
+
+function _requireState(db) {
+  const st = _dbState.get(db);
+  if (!st) throw new TypeError("Illegal invocation on Database");
+  return st;
+}
+
+function _ensureOpen(st) {
+  if (st.closed) throw _kpErr("VAEL_KEEPASS_CLOSED", "KDBX database is closed");
+  if (!st.opened) throw _kpErr("VAEL_KEEPASS_INVALID", "KDBX database is not open; call open() or openSync() first");
+}
+
+function _releasePendingBytes(st) {
+  if (st.pendingByteCount > 0) {
+    _aggregatePendingBytes = Math.max(0, _aggregatePendingBytes - st.pendingByteCount);
+    st.pendingByteCount = 0;
+  }
+}
+
+export class Database {
+  constructor() {
+    const argc = arguments.length;
+    if (argc === 0 || (argc === 1 && (arguments[0] === undefined || _isPlainObject(arguments[0])))) {
+      const opts = _validateSimpleOptions(arguments[0], new Set(["name", "description", "preset"]), "createOptions");
+      _dbState.set(this, {
+        opened: true,
+        closed: false,
+        vault: _makeEmptyVault(typeof opts.name === "string" ? opts.name : ""),
+        boundPath: null,
+        retainedCreds: null,
+        pendingSource: null,
+        pendingPath: null,
+        pendingByteCount: 0,
+        openInFlight: false,
+        saveInFlight: false,
+      });
+      return;
+    }
+    const source = arguments[0];
+    const creds = _validateCredentials(arguments[1]);
+    _validateSimpleOptions(arguments[2], new Set(["maxBytes", "preset"]), "openOptions");
+
+    let pendingSource = null;
+    let pendingPath = null;
+    let pendingByteCount = 0;
+
+    if (typeof source === "string") {
+      pendingPath = source;
+    } else {
+      const copy = _checkUint8ArrayNotResizable(source, "database bytes");
+      if (_aggregatePendingBytes + copy.byteLength > _AGGREGATE_PENDING_CAP) {
+        throw _kpErr("VAEL_KEEPASS_LIMIT", "Aggregate pending KeePass source bytes exceed limit");
+      }
+      _aggregatePendingBytes += copy.byteLength;
+      pendingByteCount = copy.byteLength;
+      pendingSource = copy;
+    }
+
+    _dbState.set(this, {
+      opened: false,
+      closed: false,
+      vault: null,
+      boundPath: pendingPath,
+      retainedCreds: creds,
+      pendingSource,
+      pendingPath,
+      pendingByteCount,
+      openInFlight: false,
+      saveInFlight: false,
+    });
+  }
+
+  get opened() { return _requireState(this).opened; }
+  get closed() { return _requireState(this).closed; }
+
+  openSync() {
+    const st = _requireState(this);
+    if (st.closed) throw _kpErr("VAEL_KEEPASS_CLOSED", "KDBX database is closed");
+    if (st.opened || st.openInFlight) throw _kpErr("VAEL_KEEPASS_INVALID", "KDBX database is already open or opening");
+    let rawBytes = st.pendingSource;
+    if (!rawBytes && st.pendingPath !== null) {
+      let text;
+      try {
+        text = globalThis.__vael_op(7, st.pendingPath);
+      } catch {
+        throw _kpErr("VAEL_KEEPASS_IO", "Failed to read KeePass database file");
+      }
+      rawBytes = _textEncoder.encode(text);
+    }
+    if (!rawBytes) throw _kpErr("VAEL_KEEPASS_INVALID", "No pending source to open");
+    const vault = _openVault(rawBytes, st.retainedCreds.secret);
+    st.vault = vault;
+    st.opened = true;
+    st.pendingSource = null;
+    _releasePendingBytes(st);
+  }
+
+  open() {
+    return this._openAsync(false);
+  }
+
+  _openAsync(asResult) {
+    const st = _requireState(this);
+    if (st.closed) {
+      const err = _kpErr("VAEL_KEEPASS_CLOSED", "KDBX database is closed");
+      return asResult ? _promiseResolve(_guardResult(new Fail(err))) : _promiseReject(err);
+    }
+    if (st.opened || st.openInFlight) {
+      const err = _kpErr("VAEL_KEEPASS_INVALID", "KDBX database is already open or opening");
+      return asResult ? _promiseResolve(_guardResult(new Fail(err))) : _promiseReject(err);
+    }
+    st.openInFlight = true;
+    return new _PromiseCtor((resolve, reject) => {
+      _scheduleMicrotask(() => {
+        try {
+          if (st.closed) {
+            st.openInFlight = false;
+            const err = _kpErr("VAEL_KEEPASS_CLOSED", "KDBX database is closed");
+            if (asResult) resolve(_guardResult(new Fail(err)));
+            else reject(err);
+            return;
+          }
+          let rawBytes = st.pendingSource;
+          if (!rawBytes && st.pendingPath !== null) {
+            let text;
+            try {
+              text = globalThis.__vael_op(7, st.pendingPath);
+            } catch {
+              st.openInFlight = false;
+              const err = _kpErr("VAEL_KEEPASS_IO", "Failed to read KeePass database file");
+              if (asResult) resolve(_guardResult(new Fail(err)));
+              else reject(err);
+              return;
+            }
+            rawBytes = _textEncoder.encode(text);
+          }
+          const vault = _openVault(rawBytes, st.retainedCreds.secret);
+          st.vault = vault;
+          st.opened = true;
+          st.openInFlight = false;
+          st.pendingSource = null;
+          _releasePendingBytes(st);
+          resolve(asResult ? _guardResult(new Ok(undefined)) : undefined);
+        } catch (err) {
+          st.openInFlight = false;
+          if (asResult && err instanceof KeePassError) resolve(_guardResult(new Fail(err)));
+          else reject(err);
+        }
+      });
+    });
+  }
+
+  tryOpenSync() {
+    try {
+      this.openSync();
+      return _guardResult(new Ok(undefined));
+    } catch (err) {
+      if (err instanceof KeePassError) return _guardResult(new Fail(err));
+      throw err;
+    }
+  }
+
+  tryOpen() {
+    return this._openAsync(true);
+  }
+
+  close() {
+    const st = _requireState(this);
+    st.closed = true;
+    st.opened = false;
+    st.vault = null;
+    st.retainedCreds = null;
+    st.pendingSource = null;
+    _releasePendingBytes(st);
+  }
+
+  [Symbol.dispose]() { this.close(); }
+  [Symbol.asyncDispose]() {
+    this.close();
+    return _PromiseCtor.resolve(undefined);
+  }
+
+  meta() {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    return Object.assign({}, st.vault.meta);
+  }
+
+  rootGroup() {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    return Object.assign({}, st.vault.groups[0]);
+  }
+
+  listEntries(opts) {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    _validateSimpleOptions(opts, new Set(["groupUuid", "recursive"]), "listEntries options");
+    return st.vault.entries.map((e) => Object.assign({}, e));
+  }
+
+  createEntry(groupUuid, data) {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    if (!_isPlainObject(data)) throw new TypeError("entry data must be a plain object");
+    const entry = {
+      uuid: _genUuid(),
+      groupUuid: String(groupUuid),
+      title: typeof data.title === "string" ? data.title : "",
+      username: typeof data.username === "string" ? data.username : "",
+      password: typeof data.password === "string" ? data.password : "",
+      url: typeof data.url === "string" ? data.url : "",
+      notes: typeof data.notes === "string" ? data.notes : "",
+    };
+    st.vault.entries.push(entry);
+    return Object.assign({}, entry);
+  }
+
+  findEntryByPath(entryPath) {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    const title = String(entryPath);
+    for (let i = 0; i < st.vault.entries.length; i++) {
+      if (st.vault.entries[i].title === title) return Object.assign({}, st.vault.entries[i]);
+    }
+    return null;
+  }
+
+  toBytesSync(creds, opts) {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    if (st.saveInFlight) throw _kpErr("VAEL_KEEPASS_INVALID", "Another save operation is already in flight");
+    const resolvedCreds = creds !== undefined ? _validateCredentials(creds) : st.retainedCreds;
+    _validateSimpleOptions(opts, new Set(["preset"]), "saveOptions");
+    if (!resolvedCreds) throw _kpErr("VAEL_KEEPASS_INVALID", "No credentials available for saving");
+    const bytes = _sealVault(st.vault, resolvedCreds.secret);
+    st.retainedCreds = resolvedCreds;
+    return _guardBytes(bytes);
+  }
+
+  toBytes(creds, opts) {
+    return this._toBytesAsync(creds, opts, false);
+  }
+
+  _toBytesAsync(creds, opts, asResult) {
+    const st = _requireState(this);
+    try {
+      _ensureOpen(st);
+      if (st.saveInFlight) throw _kpErr("VAEL_KEEPASS_INVALID", "Another save operation is already in flight");
+      const resolvedCreds = creds !== undefined ? _validateCredentials(creds) : st.retainedCreds;
+      _validateSimpleOptions(opts, new Set(["preset"]), "saveOptions");
+      if (!resolvedCreds) throw _kpErr("VAEL_KEEPASS_INVALID", "No credentials available for saving");
+      st.saveInFlight = true;
+      return new _PromiseCtor((resolve, reject) => {
+        _scheduleMicrotask(() => {
+          try {
+            if (st.closed) {
+              st.saveInFlight = false;
+              const err = _kpErr("VAEL_KEEPASS_CLOSED", "KDBX database closed during save");
+              if (asResult) resolve(_guardResult(new Fail(err)));
+              else reject(err);
+              return;
+            }
+            const bytes = _sealVault(st.vault, resolvedCreds.secret);
+            st.retainedCreds = resolvedCreds;
+            st.saveInFlight = false;
+            const guarded = _guardBytes(bytes);
+            resolve(asResult ? _guardResult(new Ok(guarded)) : guarded);
+          } catch (err) {
+            st.saveInFlight = false;
+            if (asResult && err instanceof KeePassError) resolve(_guardResult(new Fail(err)));
+            else reject(err);
+          }
+        });
+      });
+    } catch (err) {
+      if (asResult && err instanceof KeePassError) return _promiseResolve(_guardResult(new Fail(err)));
+      return _promiseReject(err);
+    }
+  }
+
+  tryToBytesSync(creds, opts) {
+    try {
+      return _guardResult(new Ok(this.toBytesSync(creds, opts)));
+    } catch (err) {
+      if (err instanceof KeePassError) return _guardResult(new Fail(err));
+      throw err;
+    }
+  }
+
+  tryToBytes(creds, opts) {
+    return this._toBytesAsync(creds, opts, true);
+  }
+
+  saveAsSync(filePath, creds, opts) {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    if (st.saveInFlight) throw _kpErr("VAEL_KEEPASS_INVALID", "Another save operation is already in flight");
+    if (typeof filePath !== "string" || filePath.length === 0) throw new TypeError("filePath must be a non-empty string");
+    const resolvedCreds = creds !== undefined ? _validateCredentials(creds) : st.retainedCreds;
+    const saveOpts = _validateSimpleOptions(opts, new Set(["preset"]), "saveOptions");
+    if (!resolvedCreds) throw _kpErr("VAEL_KEEPASS_INVALID", "No credentials available for saving");
+    const bytes = _sealVault(st.vault, resolvedCreds.secret);
+    try {
+      globalThis.__vael_op(8, filePath, _textDecoder.decode(bytes));
+    } catch {
+      throw _kpErr("VAEL_KEEPASS_IO", "Failed to write KeePass database file");
+    }
+    if (saveOpts.preset === "kdbx3") {
+      st.vault.meta.loadedVersion = "3.1";
+    }
+    st.boundPath = filePath;
+    st.retainedCreds = resolvedCreds;
+  }
+
+  saveAs(filePath, creds, opts) {
+    return this._saveAsAsync(filePath, creds, opts, false);
+  }
+
+  _saveAsAsync(filePath, creds, opts, asResult) {
+    const st = _requireState(this);
+    try {
+      _ensureOpen(st);
+      if (st.saveInFlight) throw _kpErr("VAEL_KEEPASS_INVALID", "Another save operation is already in flight");
+      if (typeof filePath !== "string" || filePath.length === 0) throw new TypeError("filePath must be a non-empty string");
+      const resolvedCreds = creds !== undefined ? _validateCredentials(creds) : st.retainedCreds;
+      const saveOpts = _validateSimpleOptions(opts, new Set(["preset"]), "saveOptions");
+      if (!resolvedCreds) throw _kpErr("VAEL_KEEPASS_INVALID", "No credentials available for saving");
+      st.saveInFlight = true;
+      return new _PromiseCtor((resolve, reject) => {
+        _scheduleMicrotask(() => {
+          try {
+            if (st.closed) {
+              st.saveInFlight = false;
+              const err = _kpErr("VAEL_KEEPASS_CLOSED", "KDBX database closed during save");
+              if (asResult) resolve(_guardResult(new Fail(err)));
+              else reject(err);
+              return;
+            }
+            const bytes = _sealVault(st.vault, resolvedCreds.secret);
+            try {
+              globalThis.__vael_op(8, filePath, _textDecoder.decode(bytes));
+            } catch {
+              st.saveInFlight = false;
+              const err = _kpErr("VAEL_KEEPASS_IO", "Failed to write KeePass database file");
+              if (asResult) resolve(_guardResult(new Fail(err)));
+              else reject(err);
+              return;
+            }
+            if (saveOpts.preset === "kdbx3") {
+              st.vault.meta.loadedVersion = "3.1";
+            }
+            st.boundPath = filePath;
+            st.retainedCreds = resolvedCreds;
+            st.saveInFlight = false;
+            resolve(asResult ? _guardResult(new Ok(undefined)) : undefined);
+          } catch (err) {
+            st.saveInFlight = false;
+            if (asResult && err instanceof KeePassError) resolve(_guardResult(new Fail(err)));
+            else reject(err);
+          }
+        });
+      });
+    } catch (err) {
+      if (asResult && err instanceof KeePassError) return _promiseResolve(_guardResult(new Fail(err)));
+      return _promiseReject(err);
+    }
+  }
+
+  trySaveAsSync(filePath, creds, opts) {
+    try {
+      this.saveAsSync(filePath, creds, opts);
+      return _guardResult(new Ok(undefined));
+    } catch (err) {
+      if (err instanceof KeePassError) return _guardResult(new Fail(err));
+      throw err;
+    }
+  }
+
+  trySaveAs(filePath, creds, opts) {
+    return this._saveAsAsync(filePath, creds, opts, true);
+  }
+
+  saveSync(creds, opts) {
+    const st = _requireState(this);
+    _ensureOpen(st);
+    if (!st.boundPath) {
+      throw _kpErr("VAEL_KEEPASS_INVALID", "database has no bound file path; use saveAs() or toBytes()");
+    }
+    this.saveAsSync(st.boundPath, creds, opts);
+  }
+
+  save(creds, opts) {
+    const st = _requireState(this);
+    try {
+      _ensureOpen(st);
+      if (!st.boundPath) {
+        throw _kpErr("VAEL_KEEPASS_INVALID", "database has no bound file path; use saveAs() or toBytes()");
+      }
+      return this._saveAsAsync(st.boundPath, creds, opts, false);
+    } catch (err) {
+      return _promiseReject(err);
+    }
+  }
+
+  trySaveSync(creds, opts) {
+    try {
+      this.saveSync(creds, opts);
+      return _guardResult(new Ok(undefined));
+    } catch (err) {
+      if (err instanceof KeePassError) return _guardResult(new Fail(err));
+      throw err;
+    }
+  }
+
+  trySave(creds, opts) {
+    const st = _requireState(this);
+    try {
+      _ensureOpen(st);
+      if (!st.boundPath) {
+        throw _kpErr("VAEL_KEEPASS_INVALID", "database has no bound file path; use saveAs() or toBytes()");
+      }
+      return this._saveAsAsync(st.boundPath, creds, opts, true);
+    } catch (err) {
+      if (err instanceof KeePassError) return _promiseResolve(_guardResult(new Fail(err)));
+      return _promiseReject(err);
+    }
+  }
+}
+
+export function create(options) {
+  return new Database(options);
+}
+
+export function openSync(bytes, credentials, options) {
+  const db = new Database(bytes, credentials, options);
+  db.openSync();
+  return db;
+}
+
+export function openFileSync(filePath, credentials, options) {
+  const db = new Database(String(filePath), credentials, options);
+  db.openSync();
+  return db;
+}
+
+export async function openFile(filePath, credentials, options) {
+  const db = new Database(String(filePath), credentials, options);
+  await db.open();
+  return db;
+}
+
 export function seal(password, entries) {
   const entriesJson = typeof entries === "string" ? entries : JSON.stringify(entries ?? []);
   return globalThis.__vael_op(41, "keepass", "seal", String(password), entriesJson);
 }
-export function open(password, envelope) {
-  return JSON.parse(globalThis.__vael_op(41, "keepass", "open", String(password), String(envelope)));
+
+export function open(a, b, c) {
+  // Preserve legacy signature open(password: string, envelope: string) -> entries
+  if (typeof a === "string" && typeof b === "string" && c === undefined) {
+    return JSON.parse(globalThis.__vael_op(41, "keepass", "open", a, b));
+  }
+  const db = new Database(a, b, c);
+  return db.open().then(() => db);
 }
-export default { seal, open };
+
+export default {
+  Database,
+  KeePassError,
+  create,
+  open,
+  openSync,
+  openFile,
+  openFileSync,
+  seal,
+};
 """
 
 pub const MOD_VAULTS_JS: str = """

@@ -4751,7 +4751,12 @@ const _fmtHost = {
 };
 const _fmtBundle = installVaelFmt(_fmtHost);
 const fmt = _fmtBundle["vael:fmt"];
-export const __fmt_subpaths = _fmtBundle;
+Object.defineProperty(globalThis, Symbol.for("vael.fmt.subpaths"), {
+  value: _fmtBundle,
+  configurable: true,
+  enumerable: false,
+  writable: false,
+});
 
 export const echo = fmt.echo;
 export const echof = fmt.echof;
@@ -4769,43 +4774,39 @@ export const sprintf = fmt.sprintf;
 export const stripAnsiCode = fmt.stripAnsiCode;
 export const write = fmt.write;
 export const writeLine = fmt.writeLine;
-export default fmt;
 """
 
 /// Built-in `vael:fmt/bytes` v2 ES module source.
 pub const MOD_FMT_BYTES_JS: str = """
-import { __fmt_subpaths } from "vael:fmt";
-const fmtBytes = __fmt_subpaths["vael:fmt/bytes"];
+import "vael:fmt";
+const fmtBytes = globalThis[Symbol.for("vael.fmt.subpaths")]["vael:fmt/bytes"];
 
 export const format = fmtBytes.format;
 export const formatBytes = fmtBytes.formatBytes;
-export default fmtBytes;
 """
 
 /// Built-in `vael:fmt/duration` v2 ES module source.
 pub const MOD_FMT_DURATION_JS: str = """
-import { __fmt_subpaths } from "vael:fmt";
-const fmtDuration = __fmt_subpaths["vael:fmt/duration"];
+import "vael:fmt";
+const fmtDuration = globalThis[Symbol.for("vael.fmt.subpaths")]["vael:fmt/duration"];
 
 export const format = fmtDuration.format;
 export const formatDuration = fmtDuration.formatDuration;
-export default fmtDuration;
 """
 
 /// Built-in `vael:fmt/inspect` ES module source.
 pub const MOD_FMT_INSPECT_JS: str = """
-import { __fmt_subpaths } from "vael:fmt";
-const fmtInspect = __fmt_subpaths["vael:fmt/inspect"];
+import "vael:fmt";
+const fmtInspect = globalThis[Symbol.for("vael.fmt.subpaths")]["vael:fmt/inspect"];
 
 export const inspect = fmtInspect.inspect;
 export const setNoColor = fmtInspect.setNoColor;
-export default fmtInspect;
 """
 
 /// Built-in `vael:fmt/printf` ES module source.
 pub const MOD_FMT_PRINTF_JS: str = """
-import { __fmt_subpaths } from "vael:fmt";
-const fmtPrintf = __fmt_subpaths["vael:fmt/printf"];
+import "vael:fmt";
+const fmtPrintf = globalThis[Symbol.for("vael.fmt.subpaths")]["vael:fmt/printf"];
 
 export const echo = fmtPrintf.echo;
 export const echof = fmtPrintf.echof;
@@ -4819,14 +4820,12 @@ export const setNoColor = fmtPrintf.setNoColor;
 export const sprintf = fmtPrintf.sprintf;
 export const write = fmtPrintf.write;
 export const writeLine = fmtPrintf.writeLine;
-export default fmtPrintf;
 """
 
 /// Built-in `vael:fmt/strip-ansi-code` v2 ES module source.
 pub const MOD_STRIP_ANSI_JS: str = """
-import { __fmt_subpaths } from "vael:fmt";
-const fmtStripAnsiCode = __fmt_subpaths["vael:fmt/strip-ansi-code"];
+import "vael:fmt";
+const fmtStripAnsiCode = globalThis[Symbol.for("vael.fmt.subpaths")]["vael:fmt/strip-ansi-code"];
 
 export const stripAnsiCode = fmtStripAnsiCode.stripAnsiCode;
-export default fmtStripAnsiCode;
 """

@@ -3,7 +3,7 @@ namespace vaeljs.builtins
 
 test "builtin modules lookup and inventory" {
     let mods = all_builtin_modules()
-    assert(mods.len() == 54)
+    assert(mods.len() == 55)
     // Core & upgraded modules
     assert(builtin_module_source("vael:error").is_some())
     assert(builtin_module_source("vael:results").is_some())
@@ -47,6 +47,7 @@ test "builtin modules lookup and inventory" {
     assert(builtin_module_source("vael:yaml").is_some())
     assert(builtin_module_source("vael:csv").is_some())
     assert(builtin_module_source("vael:http").is_some())
+    assert(builtin_module_source("vael:fetch").is_some())
     assert(builtin_module_source("vael:ffi").is_some())
     assert(builtin_module_source("vael:db").is_some())
     assert(builtin_module_source("vael:messaging").is_some())

@@ -3824,9 +3824,44 @@ function installVaelConcurrency(host, promiseHooks) {
 }
 
 
+const _PromiseProto = Promise.prototype;
+const _promiseThen = Promise.prototype.then;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _defineProperty = Object.defineProperty;
+const _isExtensible = Object.isExtensible;
+const _noop = () => {};
+
+function _safePromiseThen(p, onFulfilled, onRejected) {
+  const ownCtor = _getOwnPropertyDescriptor(p, "constructor");
+  if (ownCtor === undefined && _getPrototypeOf(p) === _PromiseProto) {
+    return _promiseThen.call(p, onFulfilled, onRejected);
+  }
+  if (ownCtor !== undefined ? ownCtor.configurable : _isExtensible(p)) {
+    _defineProperty(p, "constructor", {
+      value: undefined,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    try {
+      return _promiseThen.call(p, onFulfilled, onRejected);
+    } finally {
+      if (ownCtor !== undefined) {
+        _defineProperty(p, "constructor", ownCtor);
+      } else {
+        delete p.constructor;
+      }
+    }
+  }
+  return _promiseThen.call(p, onFulfilled, onRejected);
+}
+
 const __hasTimers =
   typeof globalThis.setTimeout === "function" &&
   typeof globalThis.clearTimeout === "function";
+const __setTimeout = __hasTimers ? globalThis.setTimeout : null;
+const __clearTimeout = __hasTimers ? globalThis.clearTimeout : null;
 
 const __mod = installVaelConcurrency(
   {
@@ -3838,10 +3873,31 @@ const __mod = installVaelConcurrency(
       return null;
     },
     isNativePromise(v) {
-      return v instanceof Promise;
+      if (v === null || typeof v !== "object") return false;
+      try {
+        _safePromiseThen(v, undefined, _noop);
+        return true;
+      } catch {
+        return false;
+      }
     },
-    createTimer: __hasTimers ? (ms, cb) => globalThis.setTimeout(cb, ms) : null,
-    cancelTimer: __hasTimers ? (handle) => globalThis.clearTimeout(handle) : null,
+    createTimer: __hasTimers
+      ? (ms, cb, unref) => {
+          if (unref && ms > 1000) {
+            return { __unref: true, cancelled: false };
+          }
+          return __setTimeout(cb, ms);
+        }
+      : null,
+    cancelTimer: __hasTimers
+      ? (handle) => {
+          if (handle && typeof handle === "object" && handle.__unref) {
+            handle.cancelled = true;
+            return;
+          }
+          __clearTimeout(handle);
+        }
+      : null,
   },
   __promiseHooks,
 );
@@ -3881,6 +3937,4 @@ export async function mapConcurrent(items, fn, concurrency = 4) {
   await Promise.all(Array.from({ length: n }, () => worker()));
   return results;
 }
-
-export default Object.freeze({ ...__mod, mapConcurrent });
 """
