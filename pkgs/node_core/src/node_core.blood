@@ -56,44 +56,347 @@ export default { sep, delimiter, join, normalize, dirname, basename, extname, is
 """
 
 pub const MOD_NODE_EVENTS_JS: str = """
+export const captureRejectionSymbol = Symbol.for("nodejs.rejection");
+export let defaultMaxListeners = 10;
+
+function _makeAbortError(signal) {
+  if (signal && signal.reason !== undefined) return signal.reason;
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
 export class EventEmitter {
-  constructor() { this._events = new Map(); }
+  constructor() {
+    this._events = new Map();
+    this._maxListeners = undefined;
+  }
+
+  setMaxListeners(n) {
+    if (typeof n !== "number" || Number.isNaN(n) || n < 0) {
+      throw new RangeError("The value of n is out of range. It must be a non-negative number.");
+    }
+    this._maxListeners = n;
+    return this;
+  }
+
+  getMaxListeners() {
+    return this._maxListeners === undefined ? EventEmitter.defaultMaxListeners : this._maxListeners;
+  }
+
   on(event, fn) {
     let list = this._events.get(event);
-    if (!list) { list = []; this._events.set(event, list); }
+    if (!list) {
+      list = [];
+      this._events.set(event, list);
+    }
     list.push(fn);
     return this;
   }
-  addListener(event, fn) { return this.on(event, fn); }
+
+  addListener(event, fn) {
+    return this.on(event, fn);
+  }
+
+  prependListener(event, fn) {
+    let list = this._events.get(event);
+    if (!list) {
+      list = [];
+      this._events.set(event, list);
+    }
+    list.unshift(fn);
+    return this;
+  }
+
   once(event, fn) {
-    const wrapped = (...args) => { this.off(event, wrapped); fn(...args); };
+    const wrapped = (...args) => {
+      this.off(event, wrapped);
+      fn.apply(this, args);
+    };
+    wrapped.listener = fn;
     return this.on(event, wrapped);
   }
+
+  prependOnceListener(event, fn) {
+    const wrapped = (...args) => {
+      this.off(event, wrapped);
+      fn.apply(this, args);
+    };
+    wrapped.listener = fn;
+    return this.prependListener(event, wrapped);
+  }
+
   off(event, fn) {
     const list = this._events.get(event);
     if (!list) return this;
-    const next = list.filter((f) => f !== fn);
-    if (next.length === 0) this._events.delete(event);
-    else this._events.set(event, next);
+    let idx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i] === fn || list[i].listener === fn) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx !== -1) {
+      list.splice(idx, 1);
+      if (list.length === 0) this._events.delete(event);
+    }
     return this;
   }
-  removeListener(event, fn) { return this.off(event, fn); }
+
+  removeListener(event, fn) {
+    return this.off(event, fn);
+  }
+
   removeAllListeners(event) {
     if (event === undefined) this._events.clear();
     else this._events.delete(event);
     return this;
   }
+
   emit(event, ...args) {
     const list = this._events.get(event);
     if (!list || list.length === 0) return false;
-    for (const fn of list.slice()) fn(...args);
+    for (const fn of list.slice()) fn.apply(this, args);
     return true;
   }
+
   listenerCount(event) {
     const list = this._events.get(event);
     return list ? list.length : 0;
   }
+
+  listeners(event) {
+    const list = this._events.get(event);
+    return list ? list.map((f) => f.listener || f) : [];
+  }
+
+  rawListeners(event) {
+    const list = this._events.get(event);
+    return list ? list.slice() : [];
+  }
+
+  eventNames() {
+    return Array.from(this._events.keys());
+  }
 }
+
+export function once(emitter, name, options = {}) {
+  return new Promise((resolve, reject) => {
+    const signal = options && options.signal;
+    if (signal && signal.aborted) {
+      reject(_makeAbortError(signal));
+      return;
+    }
+
+    const isEventTarget = typeof emitter.addEventListener === "function" && typeof emitter.once !== "function";
+
+    const cleanup = () => {
+      if (isEventTarget) {
+        emitter.removeEventListener(name, onEvent);
+      } else {
+        if (typeof emitter.off === "function") emitter.off(name, onEvent);
+        if (name !== "error" && typeof emitter.off === "function") emitter.off("error", onError);
+      }
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onEvent = (...args) => {
+      cleanup();
+      resolve(args);
+    };
+
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(_makeAbortError(signal));
+    };
+
+    if (isEventTarget) {
+      emitter.addEventListener(name, onEvent, { once: true });
+    } else {
+      emitter.once(name, onEvent);
+      if (name !== "error" && typeof emitter.once === "function") {
+        emitter.once("error", onError);
+      }
+    }
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+export function on(emitter, name, options = {}) {
+  const signal = options && options.signal;
+  const queue = [];
+  const waiters = [];
+  let done = false;
+  let pendingError = null;
+  const isEventTarget = typeof emitter.addEventListener === "function" && typeof emitter.on !== "function";
+
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    if (isEventTarget) {
+      emitter.removeEventListener(name, onEvent);
+    } else {
+      if (typeof emitter.off === "function") emitter.off(name, onEvent);
+      if (name !== "error" && typeof emitter.off === "function") emitter.off("error", onError);
+    }
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  };
+
+  const fail = (err) => {
+    cleanup();
+    if (waiters.length > 0) {
+      while (waiters.length > 0) waiters.shift().reject(err);
+    } else if (pendingError === null) {
+      pendingError = err;
+    }
+  };
+
+  const onEvent = (...args) => {
+    if (done) return;
+    if (waiters.length > 0) {
+      waiters.shift().resolve({ value: args, done: false });
+    } else {
+      queue.push(args);
+    }
+  };
+
+  const onError = (err) => {
+    fail(err);
+  };
+
+  const onAbort = () => {
+    fail(_makeAbortError(signal));
+  };
+
+  if (signal && signal.aborted) {
+    done = true;
+    pendingError = _makeAbortError(signal);
+  } else {
+    if (isEventTarget) {
+      emitter.addEventListener(name, onEvent);
+    } else {
+      emitter.on(name, onEvent);
+      if (name !== "error" && typeof emitter.on === "function") {
+        emitter.on("error", onError);
+      }
+    }
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
+  return {
+    next() {
+      if (queue.length > 0) {
+        return Promise.resolve({ value: queue.shift(), done: false });
+      }
+      if (pendingError !== null) {
+        const err = pendingError;
+        pendingError = null;
+        return Promise.reject(err);
+      }
+      if (done) {
+        return Promise.resolve({ value: undefined, done: true });
+      }
+      return new Promise((resolve, reject) => {
+        waiters.push({ resolve, reject });
+      });
+    },
+    return() {
+      cleanup();
+      while (waiters.length > 0) {
+        waiters.shift().resolve({ value: undefined, done: true });
+      }
+      return Promise.resolve({ value: undefined, done: true });
+    },
+    throw(err) {
+      cleanup();
+      return Promise.reject(err);
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+}
+
+export function getEventListeners(emitter, eventName) {
+  if (emitter && typeof emitter.listeners === "function") {
+    return emitter.listeners(eventName);
+  }
+  return [];
+}
+
+export function setMaxListeners(n = defaultMaxListeners, ...eventTargets) {
+  if (typeof n !== "number" || Number.isNaN(n) || n < 0) {
+    throw new RangeError("The value of n is out of range. It must be a non-negative number.");
+  }
+  if (eventTargets.length === 0) {
+    defaultMaxListeners = n;
+    EventEmitter.defaultMaxListeners = n;
+    return;
+  }
+  for (const target of eventTargets) {
+    if (target && typeof target.setMaxListeners === "function") {
+      target.setMaxListeners(n);
+    }
+  }
+}
+
+export function addAbortListener(signal, listener) {
+  if (!signal || typeof signal !== "object") {
+    throw new TypeError("The signal argument must be an AbortSignal");
+  }
+  if (typeof listener !== "function") {
+    throw new TypeError("The listener argument must be a function");
+  }
+  if (signal.aborted) {
+    let disposed = false;
+    Promise.resolve().then(() => {
+      if (!disposed) listener();
+    });
+    return { [Symbol.dispose]() { disposed = true; } };
+  }
+  if (typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", listener, { once: true });
+    return {
+      [Symbol.dispose]() {
+        signal.removeEventListener("abort", listener);
+      },
+    };
+  }
+  if (typeof signal.once === "function") {
+    signal.once("abort", listener);
+    return {
+      [Symbol.dispose]() {
+        if (typeof signal.off === "function") signal.off("abort", listener);
+      },
+    };
+  }
+  return { [Symbol.dispose]() {} };
+}
+
+EventEmitter.captureRejectionSymbol = captureRejectionSymbol;
+EventEmitter.defaultMaxListeners = defaultMaxListeners;
+EventEmitter.once = once;
+EventEmitter.on = on;
+EventEmitter.getEventListeners = getEventListeners;
+EventEmitter.setMaxListeners = setMaxListeners;
+EventEmitter.addAbortListener = addAbortListener;
+EventEmitter.EventEmitter = EventEmitter;
+
 export default EventEmitter;
 """
 
@@ -130,33 +433,569 @@ export default Object.assign(ok, { AssertionError, ok, strictEqual, notStrictEqu
 """
 
 pub const MOD_NODE_UTIL_JS: str = """
+const _ESC = String.fromCharCode(27);
+const _BEL = String.fromCharCode(7);
+const _VT_RE = new RegExp(
+  _ESC + "\\\\[[0-9;?]*[ -/]*[@-~]|" +
+  _ESC + "\\\\][^" + _BEL + _ESC + "]*(?:" + _BEL + "|" + _ESC + "\\\\\\\\)|" +
+  _ESC + "[@-Z\\\\\\\\-_]",
+  "g"
+);
+
 export function format(fmt, ...args) {
   if (typeof fmt !== "string") return [fmt, ...args].map(String).join(" ");
   let i = 0;
-  let out = fmt.replace(new RegExp("%[sdj%]", "g"), (m) => {
+  let out = fmt.replace(new RegExp("%[sdjifoO%]", "g"), (m) => {
     if (m === "%%") return "%";
     if (i >= args.length) return m;
     const v = args[i++];
     if (m === "%s") return String(v);
     if (m === "%d") return String(Number(v));
+    if (m === "%i") return String(parseInt(v, 10));
+    if (m === "%f") return String(parseFloat(v));
     if (m === "%j") { try { return JSON.stringify(v); } catch { return "[Circular]"; } }
+    if (m === "%o" || m === "%O") return inspect(v);
     return m;
   });
   while (i < args.length) out += " " + String(args[i++]);
   return out;
 }
+
 export function inspect(value) {
   if (typeof value === "string") return JSON.stringify(value);
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
+
+export class MIMEParams {
+  constructor() {
+    this._map = new Map();
+  }
+  get(name) {
+    const v = this._map.get(String(name).toLowerCase());
+    return v === undefined ? null : v;
+  }
+  set(name, value) {
+    this._map.set(String(name).toLowerCase(), String(value));
+  }
+  has(name) {
+    return this._map.has(String(name).toLowerCase());
+  }
+  delete(name) {
+    this._map.delete(String(name).toLowerCase());
+  }
+  entries() {
+    return this._map.entries();
+  }
+  keys() {
+    return this._map.keys();
+  }
+  values() {
+    return this._map.values();
+  }
+  [Symbol.iterator]() {
+    return this._map.entries();
+  }
+  toString() {
+    const parts = [];
+    for (const [k, v] of this._map.entries()) {
+      const needsQuote = v.length === 0 || new RegExp('[\\\\s;"\\\\\\\\]').test(v);
+      const formatted = needsQuote
+        ? '"' + v.replace(new RegExp('(["\\\\\\\\])', "g"), (_m, ch) => "\\\\" + ch) + '"'
+        : v;
+      parts.push(k + "=" + formatted);
+    }
+    return parts.join(";");
+  }
+}
+
+export class MIMEType {
+  constructor(input) {
+    const s = String(input).trim();
+    const semi = s.indexOf(";");
+    const essenceStr = (semi === -1 ? s : s.slice(0, semi)).trim();
+    const slash = essenceStr.indexOf("/");
+    if (slash <= 0 || slash === essenceStr.length - 1 || essenceStr.indexOf("/", slash + 1) !== -1) {
+      throw new TypeError("Invalid MIME type: " + input);
+    }
+    this._type = essenceStr.slice(0, slash).trim().toLowerCase();
+    this._subtype = essenceStr.slice(slash + 1).trim().toLowerCase();
+    if (!this._type || !this._subtype) {
+      throw new TypeError("Invalid MIME type: " + input);
+    }
+    this._params = new MIMEParams();
+    if (semi !== -1) {
+      const rest = s.slice(semi + 1);
+      for (const part of rest.split(";")) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const eq = trimmed.indexOf("=");
+        if (eq <= 0) continue;
+        const k = trimmed.slice(0, eq).trim().toLowerCase();
+        let v = trimmed.slice(eq + 1).trim();
+        if (v.length >= 2 && v[0] === '"' && v[v.length - 1] === '"') {
+          v = v.slice(1, -1).replace(new RegExp("\\\\\\\\(.)", "g"), (_m, ch) => ch);
+        }
+        if (k) this._params.set(k, v);
+      }
+    }
+  }
+  get type() { return this._type; }
+  set type(v) {
+    const s = String(v).trim().toLowerCase();
+    if (!s) throw new TypeError("Invalid MIME type");
+    this._type = s;
+  }
+  get subtype() { return this._subtype; }
+  set subtype(v) {
+    const s = String(v).trim().toLowerCase();
+    if (!s) throw new TypeError("Invalid MIME subtype");
+    this._subtype = s;
+  }
+  get essence() { return this._type + "/" + this._subtype; }
+  get params() { return this._params; }
+  toString() {
+    const p = this._params.toString();
+    return p ? this.essence + ";" + p : this.essence;
+  }
+  toJSON() { return this.toString(); }
+}
+
+export const TextEncoder = globalThis.TextEncoder;
+export const TextDecoder = globalThis.TextDecoder;
+
+export function promisify(fn) {
+  if (typeof fn !== "function") {
+    throw new TypeError("The original argument must be of type Function");
+  }
+  if (fn[promisify.custom]) return fn[promisify.custom];
+  return function(...args) {
+    return new Promise((resolve, reject) => {
+      fn.call(this, ...args, (err, ...values) => {
+        if (err) reject(err);
+        else resolve(values.length <= 1 ? values[0] : values);
+      });
+    });
+  };
+}
+promisify.custom = Symbol.for("nodejs.util.promisify.custom");
+
+export function callbackify(fn) {
+  if (typeof fn !== "function") {
+    throw new TypeError("The original argument must be of type Function");
+  }
+  return function(...args) {
+    const cb = args.pop();
+    if (typeof cb !== "function") {
+      throw new TypeError("The last argument must be of type Function");
+    }
+    Promise.resolve()
+      .then(() => fn.apply(this, args))
+      .then(
+        (res) => cb(null, res),
+        (err) => cb(err === null || err === undefined ? new Error("Promise rejected") : err)
+      );
+  };
+}
+
+export function inherits(ctor, superCtor) {
+  if (typeof ctor !== "function" || typeof superCtor !== "function") {
+    throw new TypeError("The constructor arguments must be functions");
+  }
+  ctor.super_ = superCtor;
+  Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+}
+
+export function deprecate(fn, msg, code) {
+  let warned = false;
+  return function(...args) {
+    if (!warned) {
+      warned = true;
+      const prefix = code ? "[" + code + "] " : "";
+      if (globalThis.console && typeof globalThis.console.warn === "function") {
+        globalThis.console.warn(prefix + "DeprecationWarning: " + msg);
+      }
+    }
+    return fn.apply(this, args);
+  };
+}
+
+export function stripVTControlCharacters(str) {
+  if (typeof str !== "string") {
+    throw new TypeError("The str argument must be of type string");
+  }
+  return str.replace(_VT_RE, "");
+}
+
+export function parseArgs(config = {}) {
+  const args = config.args !== undefined
+    ? config.args
+    : (globalThis.process && Array.isArray(globalThis.process.argv) ? globalThis.process.argv.slice(2) : []);
+  const options = config.options || {};
+  const strict = config.strict !== undefined ? Boolean(config.strict) : true;
+  const allowPositionals = config.allowPositionals !== undefined ? Boolean(config.allowPositionals) : !strict;
+  const allowNegative = Boolean(config.allowNegative);
+  const returnTokens = Boolean(config.tokens);
+
+  const shortMap = new Map();
+  for (const [longName, spec] of Object.entries(options)) {
+    if (spec && typeof spec.short === "string" && spec.short.length === 1) {
+      shortMap.set(spec.short, longName);
+    }
+  }
+
+  const values = Object.create(null);
+  const positionals = [];
+  const tokenList = [];
+
+  const setOpt = (name, val, multiple) => {
+    if (multiple) {
+      if (!Array.isArray(values[name])) values[name] = [];
+      values[name].push(val);
+    } else {
+      values[name] = val;
+    }
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = String(args[i]);
+    if (arg === "--") {
+      if (returnTokens) tokenList.push({ kind: "option-terminator", index: i });
+      for (let k = i + 1; k < args.length; k++) {
+        if (!allowPositionals && strict) {
+          throw new TypeError("Unexpected argument '" + args[k] + "'");
+        }
+        positionals.push(String(args[k]));
+        if (returnTokens) tokenList.push({ kind: "positional", index: k, value: String(args[k]) });
+      }
+      break;
+    }
+
+    if (arg.startsWith("--") && arg.length > 2) {
+      const body = arg.slice(2);
+      const eqIdx = body.indexOf("=");
+      const rawName = eqIdx === -1 ? body : body.slice(0, eqIdx);
+      const inlineVal = eqIdx === -1 ? undefined : body.slice(eqIdx + 1);
+
+      if (allowNegative && rawName.startsWith("no-")) {
+        const posName = rawName.slice(3);
+        const posSpec = Object.prototype.hasOwnProperty.call(options, posName) ? options[posName] : undefined;
+        if (posSpec && posSpec.type === "boolean") {
+          if (inlineVal !== undefined && strict) {
+            throw new TypeError("Option '--" + rawName + "' does not take an argument");
+          }
+          setOpt(posName, false, Boolean(posSpec.multiple));
+          if (returnTokens) tokenList.push({ kind: "option", name: posName, rawName: "--" + rawName, index: i, value: undefined, inlineValue: undefined });
+          continue;
+        }
+      }
+
+      const spec = Object.prototype.hasOwnProperty.call(options, rawName) ? options[rawName] : undefined;
+      if (!spec) {
+        if (strict) throw new TypeError("Unknown option '--" + rawName + "'");
+        setOpt(rawName, inlineVal !== undefined ? inlineVal : true, false);
+        if (returnTokens) tokenList.push({ kind: "option", name: rawName, rawName: "--" + rawName, index: i, value: inlineVal, inlineValue: inlineVal !== undefined });
+        continue;
+      }
+
+      if (spec.type === "boolean") {
+        if (inlineVal !== undefined && strict) {
+          throw new TypeError("Option '--" + rawName + "' does not take an argument");
+        }
+        setOpt(rawName, true, Boolean(spec.multiple));
+        if (returnTokens) tokenList.push({ kind: "option", name: rawName, rawName: "--" + rawName, index: i, value: undefined, inlineValue: undefined });
+      } else if (spec.type === "string") {
+        let val = inlineVal;
+        if (val === undefined) {
+          if (i + 1 >= args.length) {
+            if (strict) throw new TypeError("Option '--" + rawName + "' argument missing");
+            val = undefined;
+          } else {
+            val = String(args[++i]);
+          }
+        }
+        setOpt(rawName, val, Boolean(spec.multiple));
+        if (returnTokens) tokenList.push({ kind: "option", name: rawName, rawName: "--" + rawName, index: i, value: val, inlineValue: inlineVal !== undefined });
+      }
+      continue;
+    }
+
+    if (arg.startsWith("-") && arg.length > 1) {
+      const chars = arg.slice(1);
+      for (let j = 0; j < chars.length; j++) {
+        const ch = chars[j];
+        const longName = shortMap.get(ch);
+        if (!longName) {
+          if (strict) throw new TypeError("Unknown option '-" + ch + "'");
+          setOpt(ch, true, false);
+          if (returnTokens) tokenList.push({ kind: "option", name: ch, rawName: "-" + ch, index: i, value: undefined, inlineValue: undefined });
+          continue;
+        }
+        const spec = options[longName];
+        if (spec.type === "boolean") {
+          setOpt(longName, true, Boolean(spec.multiple));
+          if (returnTokens) tokenList.push({ kind: "option", name: longName, rawName: "-" + ch, index: i, value: undefined, inlineValue: undefined });
+        } else if (spec.type === "string") {
+          let val;
+          let isInline = false;
+          if (j + 1 < chars.length) {
+            val = chars.slice(j + 1);
+            isInline = true;
+            j = chars.length;
+          } else if (i + 1 < args.length) {
+            val = String(args[++i]);
+          } else if (strict) {
+            throw new TypeError("Option '-" + ch + "' argument missing");
+          }
+          setOpt(longName, val, Boolean(spec.multiple));
+          if (returnTokens) tokenList.push({ kind: "option", name: longName, rawName: "-" + ch, index: i, value: val, inlineValue: isInline });
+        }
+      }
+      continue;
+    }
+
+    if (!allowPositionals && strict) {
+      throw new TypeError("Unexpected argument '" + arg + "'");
+    }
+    positionals.push(arg);
+    if (returnTokens) tokenList.push({ kind: "positional", index: i, value: arg });
+  }
+
+  for (const [name, spec] of Object.entries(options)) {
+    if (spec && spec.default !== undefined && values[name] === undefined) {
+      values[name] = spec.default;
+    }
+  }
+
+  return returnTokens ? { values, positionals, tokens: tokenList } : { values, positionals };
+}
+
+const _STYLES = {
+  reset: [0, 0],
+  bold: [1, 22],
+  dim: [2, 22],
+  italic: [3, 23],
+  underline: [4, 24],
+  blink: [5, 25],
+  inverse: [7, 27],
+  hidden: [8, 28],
+  strikethrough: [9, 29],
+  black: [30, 39],
+  red: [31, 39],
+  green: [32, 39],
+  yellow: [33, 39],
+  blue: [34, 39],
+  magenta: [35, 39],
+  cyan: [36, 39],
+  white: [37, 39],
+  gray: [90, 39],
+  grey: [90, 39],
+  redBright: [91, 39],
+  greenBright: [92, 39],
+  yellowBright: [93, 39],
+  blueBright: [94, 39],
+  magentaBright: [95, 39],
+  cyanBright: [96, 39],
+  whiteBright: [97, 39],
+  bgBlack: [40, 49],
+  bgRed: [41, 49],
+  bgGreen: [42, 49],
+  bgYellow: [43, 49],
+  bgBlue: [44, 49],
+  bgMagenta: [45, 49],
+  bgCyan: [46, 49],
+  bgWhite: [47, 49],
+};
+
+export function styleText(format, text) {
+  let out = String(text);
+  const formats = Array.isArray(format) ? format : [format];
+  for (let i = formats.length - 1; i >= 0; i--) {
+    const f = formats[i];
+    const codes = _STYLES[f];
+    if (!codes) throw new TypeError("Invalid style format: " + f);
+    out = _ESC + "[" + codes[0] + "m" + out + _ESC + "[" + codes[1] + "m";
+  }
+  return out;
+}
+
+function _deepStrictEqual(a, b, seen) {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
+    return false;
+  }
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+
+  let seenForA = seen.get(a);
+  if (seenForA && seenForA.has(b)) return true;
+  if (!seenForA) {
+    seenForA = new Set();
+    seen.set(a, seenForA);
+  }
+  seenForA.add(b);
+
+  if (a instanceof Date) {
+    return b instanceof Date && Object.is(a.getTime(), b.getTime());
+  }
+  if (a instanceof RegExp) {
+    return b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  }
+  const tagA = Object.prototype.toString.call(a);
+  if (tagA === "[object Number]") {
+    if (Object.prototype.toString.call(b) !== tagA || !Object.is(Number.prototype.valueOf.call(a), Number.prototype.valueOf.call(b))) return false;
+  } else if (tagA === "[object Boolean]") {
+    if (Object.prototype.toString.call(b) !== tagA || !Object.is(Boolean.prototype.valueOf.call(a), Boolean.prototype.valueOf.call(b))) return false;
+  } else if (tagA === "[object String]") {
+    if (Object.prototype.toString.call(b) !== tagA || !Object.is(String.prototype.valueOf.call(a), String.prototype.valueOf.call(b))) return false;
+  } else if (tagA === "[object Symbol]") {
+    if (Object.prototype.toString.call(b) !== tagA || !Object.is(Symbol.prototype.valueOf.call(a), Symbol.prototype.valueOf.call(b))) return false;
+  } else if (tagA === "[object BigInt]") {
+    if (Object.prototype.toString.call(b) !== tagA || !Object.is(BigInt.prototype.valueOf.call(a), BigInt.prototype.valueOf.call(b))) return false;
+  }
+  if (a instanceof ArrayBuffer) {
+    if (!(b instanceof ArrayBuffer) || a.byteLength !== b.byteLength) return false;
+    const ua = new Uint8Array(a);
+    const ub = new Uint8Array(b);
+    for (let i = 0; i < ua.length; i++) {
+      if (ua[i] !== ub[i]) return false;
+    }
+    return true;
+  }
+  if (ArrayBuffer.isView(a)) {
+    if (!ArrayBuffer.isView(b) || a.byteLength !== b.byteLength) return false;
+    const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < ua.length; i++) {
+      if (ua[i] !== ub[i]) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!_deepStrictEqual(a[i], b[i], seen)) return false;
+    }
+    return true;
+  }
+  if (a instanceof Map) {
+    if (!(b instanceof Map) || a.size !== b.size) return false;
+    const bEntries = Array.from(b.entries());
+    const used = new Array(bEntries.length).fill(false);
+    for (const [ka, va] of a.entries()) {
+      let matched = false;
+      for (let i = 0; i < bEntries.length; i++) {
+        if (used[i]) continue;
+        if (_deepStrictEqual(ka, bEntries[i][0], seen) && _deepStrictEqual(va, bEntries[i][1], seen)) {
+          used[i] = true;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
+  if (a instanceof Set) {
+    if (!(b instanceof Set) || a.size !== b.size) return false;
+    const bVals = Array.from(b.values());
+    const used = new Array(bVals.length).fill(false);
+    for (const va of a.values()) {
+      let matched = false;
+      for (let i = 0; i < bVals.length; i++) {
+        if (used[i]) continue;
+        if (_deepStrictEqual(va, bVals[i], seen)) {
+          used[i] = true;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
+
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!_deepStrictEqual(a[k], b[k], seen)) return false;
+  }
+  const symsA = Object.getOwnPropertySymbols(a).filter((s) => Object.prototype.propertyIsEnumerable.call(a, s));
+  const symsB = Object.getOwnPropertySymbols(b).filter((s) => Object.prototype.propertyIsEnumerable.call(b, s));
+  if (symsA.length !== symsB.length) return false;
+  for (const s of symsA) {
+    if (!Object.prototype.propertyIsEnumerable.call(b, s)) return false;
+    if (!_deepStrictEqual(a[s], b[s], seen)) return false;
+  }
+  return true;
+}
+
+export function isDeepStrictEqual(a, b) {
+  return _deepStrictEqual(a, b, new WeakMap());
+}
+
+const _toString = Object.prototype.toString;
 export const types = {
   isDate: (v) => v instanceof Date,
   isRegExp: (v) => v instanceof RegExp,
   isPromise: (v) => v instanceof Promise,
   isUint8Array: (v) => v instanceof Uint8Array,
   isArrayBuffer: (v) => v instanceof ArrayBuffer,
+  isMap: (v) => v instanceof Map,
+  isSet: (v) => v instanceof Set,
+  isWeakMap: (v) => v instanceof WeakMap,
+  isWeakSet: (v) => v instanceof WeakSet,
+  isTypedArray: (v) => ArrayBuffer.isView(v) && !(v instanceof DataView),
+  isArrayBufferView: (v) => ArrayBuffer.isView(v),
+  isDataView: (v) => v instanceof DataView,
+  isNativeError: (v) => v instanceof Error,
+  isAsyncFunction: (v) => typeof v === "function" && _toString.call(v) === "[object AsyncFunction]",
+  isGeneratorFunction: (v) => typeof v === "function" && _toString.call(v) === "[object GeneratorFunction]",
+  isGeneratorObject: (v) => v !== null && typeof v === "object" && _toString.call(v) === "[object Generator]",
+  isBooleanObject: (v) => v !== null && typeof v === "object" && _toString.call(v) === "[object Boolean]",
+  isNumberObject: (v) => v !== null && typeof v === "object" && _toString.call(v) === "[object Number]",
+  isStringObject: (v) => v !== null && typeof v === "object" && _toString.call(v) === "[object String]",
+  isSymbolObject: (v) => v !== null && typeof v === "object" && _toString.call(v) === "[object Symbol]",
+  isBigIntObject: (v) => v !== null && typeof v === "object" && _toString.call(v) === "[object BigInt]",
+  isBoxedPrimitive: (v) =>
+    v !== null && typeof v === "object" && (
+      _toString.call(v) === "[object Boolean]" ||
+      _toString.call(v) === "[object Number]" ||
+      _toString.call(v) === "[object String]" ||
+      _toString.call(v) === "[object Symbol]" ||
+      _toString.call(v) === "[object BigInt]"
+    ),
+  isSharedArrayBuffer: (v) => typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer,
+  isAnyArrayBuffer: (v) => v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer),
+  isFloat32Array: (v) => v instanceof Float32Array,
+  isFloat64Array: (v) => v instanceof Float64Array,
+  isInt8Array: (v) => v instanceof Int8Array,
+  isInt16Array: (v) => v instanceof Int16Array,
+  isInt32Array: (v) => v instanceof Int32Array,
+  isUint16Array: (v) => v instanceof Uint16Array,
+  isUint32Array: (v) => v instanceof Uint32Array,
+  isUint8ClampedArray: (v) => v instanceof Uint8ClampedArray,
+  isBigInt64Array: (v) => typeof BigInt64Array !== "undefined" && v instanceof BigInt64Array,
+  isBigUint64Array: (v) => typeof BigUint64Array !== "undefined" && v instanceof BigUint64Array,
 };
-export default { format, inspect, types };
+
+export default {
+  format,
+  inspect,
+  MIMEParams,
+  MIMEType,
+  TextEncoder,
+  TextDecoder,
+  promisify,
+  callbackify,
+  inherits,
+  deprecate,
+  stripVTControlCharacters,
+  parseArgs,
+  styleText,
+  isDeepStrictEqual,
+  types,
+};
 """
 
 pub const MOD_NODE_QUERYSTRING_JS: str = """
@@ -250,6 +1089,9 @@ pub fn all_node_modules() -> Vec<NodeModule> {
     mods.push(NodeModule { specifier: "node:repl", source: MOD_NODE_REPL_JS })
     mods.push(NodeModule { specifier: "node:ffi", source: MOD_NODE_FFI_JS })
     mods.push(NodeModule { specifier: "node:worker_threads", source: MOD_NODE_WORKER_THREADS_JS })
+    mods.push(NodeModule { specifier: "node:inspector", source: MOD_NODE_INSPECTOR_JS })
+    mods.push(NodeModule { specifier: "node:inspector/promises", source: MOD_NODE_INSPECTOR_PROMISES_JS })
+    mods.push(NodeModule { specifier: "node:quic", source: MOD_NODE_QUIC_JS })
     mods
 }
 
@@ -308,6 +1150,14 @@ pub fn node_module_source(specifier: str) -> Option<str> {
         "node:repl" => .Some(MOD_NODE_REPL_JS),
         "node:ffi" => .Some(MOD_NODE_FFI_JS),
         "node:worker_threads" => .Some(MOD_NODE_WORKER_THREADS_JS),
+        "node:inspector" => .Some(MOD_NODE_INSPECTOR_JS),
+        "node:inspector/promises" => .Some(MOD_NODE_INSPECTOR_PROMISES_JS),
+        "node:quic" => .Some(MOD_NODE_QUIC_JS),
         _ => .None,
     }
+}
+
+/// Returns `true` if `specifier` is a supported built-in `node:*` module.
+pub fn is_supported_node_module(specifier: str) -> bool {
+    node_module_source(specifier).is_some()
 }

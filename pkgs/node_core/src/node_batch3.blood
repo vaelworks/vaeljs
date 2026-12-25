@@ -131,6 +131,8 @@ export default { ADDRCONFIG, V4MAPPED, lookup, promises };
 """
 
 pub const MOD_NODE_NET_JS: str = """
+import { EventEmitter } from "node:events";
+
 export function isIPv4(input) {
   if (typeof input !== "string") return false;
   const parts = input.split(".");
@@ -146,6 +148,7 @@ export function isIPv4(input) {
   }
   return true;
 }
+
 export function isIPv6(input) {
   if (typeof input !== "string" || !input.includes(":")) return false;
   const parts = input.split("::");
@@ -163,12 +166,235 @@ export function isIPv6(input) {
   }
   return true;
 }
+
 export function isIP(input) {
   if (isIPv4(input)) return 4;
   if (isIPv6(input)) return 6;
   return 0;
 }
-export default { isIP, isIPv4, isIPv6 };
+
+function _ipv4ToBigInt(ip) {
+  const parts = ip.split(".").map(Number);
+  return (BigInt(parts[0]) << 24n) | (BigInt(parts[1]) << 16n) | (BigInt(parts[2]) << 8n) | BigInt(parts[3]);
+}
+
+function _ipv6ToBigInt(ip) {
+  const halves = ip.split("::");
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  const groups = [...left, ...new Array(Math.max(0, missing)).fill("0"), ...right];
+  let out = 0n;
+  for (let i = 0; i < 8; i++) {
+    out = (out << 16n) | BigInt(parseInt(groups[i] || "0", 16));
+  }
+  return out;
+}
+
+function _parseIp(addr, familyHint) {
+  if (addr instanceof SocketAddress) {
+    return _parseIp(addr.address, addr.family);
+  }
+  const s = String(addr);
+  const fam = familyHint ? String(familyHint).toLowerCase() : (isIPv4(s) ? "ipv4" : (isIPv6(s) ? "ipv6" : ""));
+  if (fam === "ipv4" && isIPv4(s)) return { family: "ipv4", bits: 32n, value: _ipv4ToBigInt(s) };
+  if (fam === "ipv6" && isIPv6(s)) return { family: "ipv6", bits: 128n, value: _ipv6ToBigInt(s) };
+  throw new TypeError("Invalid IP address: " + s);
+}
+
+export class SocketAddress {
+  constructor(options = {}) {
+    const family = options.family ? String(options.family).toLowerCase() : "ipv4";
+    if (family !== "ipv4" && family !== "ipv6") {
+      throw new TypeError("Invalid family: " + family);
+    }
+    this.family = family;
+    this.address = options.address !== undefined ? String(options.address) : (family === "ipv6" ? "::" : "127.0.0.1");
+    this.port = options.port !== undefined ? Number(options.port) : 0;
+    this.flowlabel = options.flowlabel !== undefined ? Number(options.flowlabel) : 0;
+  }
+}
+
+export class BlockList {
+  constructor() {
+    this._rules = [];
+  }
+
+  addAddress(address, type = "ipv4") {
+    const parsed = _parseIp(address, type);
+    const label = address instanceof SocketAddress ? address.address : String(address);
+    this._rules.push({
+      kind: "address",
+      family: parsed.family,
+      value: parsed.value,
+      desc: "Address: " + (parsed.family === "ipv6" ? "IPv6" : "IPv4") + " " + label,
+    });
+  }
+
+  addRange(start, end, type = "ipv4") {
+    const s = _parseIp(start, type);
+    const e = _parseIp(end, type);
+    if (s.family !== e.family) throw new TypeError("Start and end addresses must have the same family");
+    if (s.value > e.value) throw new RangeError("Start address must not be greater than end address");
+    const sLabel = start instanceof SocketAddress ? start.address : String(start);
+    const eLabel = end instanceof SocketAddress ? end.address : String(end);
+    this._rules.push({
+      kind: "range",
+      family: s.family,
+      start: s.value,
+      end: e.value,
+      desc: "Range: " + (s.family === "ipv6" ? "IPv6" : "IPv4") + " " + sLabel + "-" + eLabel,
+    });
+  }
+
+  addSubnet(net, prefix, type = "ipv4") {
+    const parsed = _parseIp(net, type);
+    const p = Number(prefix);
+    const maxPrefix = parsed.family === "ipv6" ? 128 : 32;
+    if (!Number.isInteger(p) || p < 0 || p > maxPrefix) {
+      throw new RangeError("Invalid prefix length: " + prefix);
+    }
+    const shift = BigInt(maxPrefix - p);
+    const mask = p === 0 ? 0n : (((1n << BigInt(maxPrefix)) - 1n) ^ ((1n << shift) - 1n));
+    const network = parsed.value & mask;
+    const label = net instanceof SocketAddress ? net.address : String(net);
+    this._rules.push({
+      kind: "subnet",
+      family: parsed.family,
+      network,
+      mask,
+      desc: "Subnet: " + (parsed.family === "ipv6" ? "IPv6" : "IPv4") + " " + label + "/" + p,
+    });
+  }
+
+  check(address, type) {
+    const parsed = _parseIp(address, type);
+    for (const rule of this._rules) {
+      if (rule.family !== parsed.family) continue;
+      if (rule.kind === "address" && parsed.value === rule.value) return true;
+      if (rule.kind === "range" && parsed.value >= rule.start && parsed.value <= rule.end) return true;
+      if (rule.kind === "subnet" && (parsed.value & rule.mask) === rule.network) return true;
+    }
+    return false;
+  }
+
+  get rules() {
+    return this._rules.map((r) => r.desc);
+  }
+}
+
+export class Socket extends EventEmitter {
+  constructor(_opts = {}) {
+    super();
+    this.readyState = "closed";
+    this.destroyed = false;
+    this._encoding = null;
+    this._timeout = 0;
+    this._address = { address: "127.0.0.1", family: "IPv4", port: 0 };
+  }
+  connect(portOrOpts, host, cb) {
+    if (typeof host === "function") { cb = host; host = "127.0.0.1"; }
+    if (portOrOpts && typeof portOrOpts === "object") {
+      this._address = { address: portOrOpts.host || "127.0.0.1", family: "IPv4", port: Number(portOrOpts.port || 0) };
+    } else {
+      this._address = { address: host || "127.0.0.1", family: "IPv4", port: Number(portOrOpts || 0) };
+    }
+    this.readyState = "open";
+    if (typeof cb === "function") this.once("connect", cb);
+    Promise.resolve().then(() => {
+      if (!this.destroyed) this.emit("connect");
+    });
+    return this;
+  }
+  write(data, encoding, cb) {
+    if (typeof encoding === "function") cb = encoding;
+    if (this.destroyed) return false;
+    if (typeof cb === "function") Promise.resolve().then(() => cb(null));
+    return true;
+  }
+  end(data, encoding, cb) {
+    if (typeof data === "function") { cb = data; data = undefined; }
+    else if (typeof encoding === "function") { cb = encoding; encoding = undefined; }
+    if (data !== undefined) this.write(data, encoding);
+    this.readyState = "closed";
+    this.emit("end");
+    if (typeof cb === "function") Promise.resolve().then(() => cb());
+    return this;
+  }
+  destroy(err) {
+    if (!this.destroyed) {
+      this.destroyed = true;
+      this.readyState = "closed";
+      if (err) this.emit("error", err);
+      this.emit("close", Boolean(err));
+    }
+    return this;
+  }
+  setEncoding(enc) { this._encoding = enc || null; return this; }
+  setTimeout(ms, cb) { this._timeout = Number(ms || 0); if (typeof cb === "function") this.once("timeout", cb); return this; }
+  setNoDelay(_enable = true) { return this; }
+  setKeepAlive(_enable = false, _delay = 0) { return this; }
+  address() { return Object.assign({}, this._address); }
+}
+
+export class Server extends EventEmitter {
+  constructor(opts, connectionListener) {
+    super();
+    if (typeof opts === "function") { connectionListener = opts; opts = {}; }
+    this.listening = false;
+    this.maxConnections = undefined;
+    this._connections = 0;
+    this._address = null;
+    if (typeof connectionListener === "function") this.on("connection", connectionListener);
+  }
+  listen(portOrOpts, host, cb) {
+    if (typeof portOrOpts === "function") { cb = portOrOpts; portOrOpts = 0; }
+    else if (typeof host === "function") { cb = host; host = "127.0.0.1"; }
+    const port = portOrOpts && typeof portOrOpts === "object" ? Number(portOrOpts.port || 0) : Number(portOrOpts || 0);
+    const addr = portOrOpts && typeof portOrOpts === "object" ? (portOrOpts.host || "127.0.0.1") : (host || "127.0.0.1");
+    this._address = { address: addr, family: isIPv6(addr) ? "IPv6" : "IPv4", port };
+    this.listening = true;
+    if (typeof cb === "function") this.once("listening", cb);
+    Promise.resolve().then(() => this.emit("listening"));
+    return this;
+  }
+  close(cb) {
+    this.listening = false;
+    this._address = null;
+    if (typeof cb === "function") this.once("close", cb);
+    Promise.resolve().then(() => this.emit("close"));
+    return this;
+  }
+  address() { return this._address ? Object.assign({}, this._address) : null; }
+  getConnections(cb) {
+    if (typeof cb === "function") Promise.resolve().then(() => cb(null, this._connections));
+    return this;
+  }
+}
+
+export function createServer(opts, listener) {
+  return new Server(opts, listener);
+}
+
+export function createConnection(opts, listener) {
+  const sock = new Socket();
+  return sock.connect(opts, undefined, listener);
+}
+
+export const connect = createConnection;
+
+export default {
+  isIP,
+  isIPv4,
+  isIPv6,
+  SocketAddress,
+  BlockList,
+  Socket,
+  Server,
+  createServer,
+  createConnection,
+  connect,
+};
 """
 
 pub const MOD_NODE_TLS_JS: str = """

@@ -3,7 +3,14 @@ namespace vaeljs.node_core
 
 test "node_core module inventory and sys->util alias" {
     let mods = all_node_modules()
-    assert(mods.len() == 53)
+    assert(mods.len() == 56)
+    assert(node_module_source("node:inspector").is_some())
+    assert(node_module_source("node:inspector/promises").is_some())
+    assert(node_module_source("node:quic").is_some())
+    assert(is_supported_node_module("node:inspector"))
+    assert(is_supported_node_module("node:inspector/promises"))
+    assert(is_supported_node_module("node:quic"))
+    assert(!is_supported_node_module("node:nonexistent"))
     assert(node_module_source("node:async_hooks").is_some())
     assert(node_module_source("node:stream/web").is_some())
     assert(node_module_source("node:stream/consumers").is_some())
@@ -29,4 +36,134 @@ test "node_core module inventory and sys->util alias" {
     assert(node_module_source("node:events").is_some())
     assert(node_module_source("node:sys") == node_module_source("node:util"))
     assert(node_module_source("node:nonexistent").is_none())
+}
+
+test "node_core inspector and quic exports" {
+    let insp = node_module_source("node:inspector") ?? ""
+    assert(insp.contains("export class Session extends EventEmitter"))
+    assert(insp.contains("Runtime.evaluate"))
+    assert(insp.contains("Debugger.setBreakpointByUrl"))
+    assert(insp.contains("Profiler.stop"))
+    assert(insp.contains("HeapProfiler.takeHeapSnapshot"))
+    assert(insp.contains("export function open("))
+    assert(insp.contains("export function waitForDebugger("))
+
+    let insp_p = node_module_source("node:inspector/promises") ?? ""
+    assert(insp_p.contains("export class Session extends BaseSession"))
+    assert(insp_p.contains("new Promise"))
+
+    let quic = node_module_source("node:quic") ?? ""
+    assert(quic.contains("export class QuicError"))
+    assert(quic.contains("export class QuicStream"))
+    assert(quic.contains("export class QuicSession"))
+    assert(quic.contains("export class QuicEndpoint"))
+    assert(quic.contains("export function listEndpoints("))
+}
+
+test "node_core events util buffer crypto fs exports" {
+    let events = node_module_source("node:events") ?? ""
+    assert(events.contains("captureRejectionSymbol"))
+    assert(events.contains("export function once("))
+    assert(events.contains("export function on("))
+    assert(events.contains("export function getEventListeners("))
+    assert(events.contains("export function setMaxListeners("))
+    assert(events.contains("export function addAbortListener("))
+
+    let util = node_module_source("node:util") ?? ""
+    assert(util.contains("export class MIMEParams"))
+    assert(util.contains("export class MIMEType"))
+    assert(util.contains("export function promisify("))
+    assert(util.contains("export function callbackify("))
+    assert(util.contains("export function stripVTControlCharacters("))
+    assert(util.contains("export function parseArgs("))
+    assert(util.contains("export function styleText("))
+    assert(util.contains("export function isDeepStrictEqual("))
+    assert(util.contains("isBoxedPrimitive"))
+
+    let util_types = node_module_source("node:util/types") ?? ""
+    assert(util_types.contains("isBoxedPrimitive"))
+    assert(util_types.contains("isBigUint64Array"))
+
+    let buf = node_module_source("node:buffer") ?? ""
+    assert(buf.contains("static copyBytesFrom("))
+    assert(buf.contains("export function transcode("))
+    assert(buf.contains("export function isUtf8("))
+    assert(buf.contains("export function isAscii("))
+    assert(buf.contains("export const kMaxLength"))
+
+    let fs_mod = node_module_source("node:fs") ?? ""
+    assert(fs_mod.contains("export class Stats"))
+    assert(fs_mod.contains("export class Dirent"))
+    assert(fs_mod.contains("export function openSync("))
+    assert(fs_mod.contains("export function globSync("))
+    assert(fs_mod.contains("export function glob("))
+
+    let fs_p = node_module_source("node:fs/promises") ?? ""
+    assert(fs_p.contains("open"))
+    assert(fs_p.contains("glob"))
+    assert(fs_p.contains("constants"))
+
+    let crypto = node_module_source("node:crypto") ?? ""
+    assert(crypto.contains("export function createHmac("))
+    assert(crypto.contains("export function pbkdf2Sync("))
+    assert(crypto.contains("export function scryptSync("))
+    assert(crypto.contains("export function timingSafeEqual("))
+    assert(crypto.contains("export class KeyObject"))
+    assert(crypto.contains("export function generateKeySync("))
+}
+
+test "node_core perf_hooks child_process sqlite stream module net worker_threads exports" {
+    let perf = node_module_source("node:perf_hooks") ?? ""
+    assert(perf.contains("export class PerformanceEntry"))
+    assert(perf.contains("export class PerformanceObserver"))
+    assert(perf.contains("export function monitorEventLoopDelay("))
+
+    let cp = node_module_source("node:child_process") ?? ""
+    assert(cp.contains("export class ChildProcess"))
+    assert(cp.contains("export function spawn("))
+    assert(cp.contains("export function exec("))
+    assert(cp.contains("export function execFile("))
+
+    let sqlite = node_module_source("node:sqlite") ?? ""
+    assert(sqlite.contains("export class StatementSync"))
+    assert(sqlite.contains("export class DatabaseSync"))
+    assert(sqlite.contains("export const Database = DatabaseSync"))
+    assert(sqlite.contains("export class Session"))
+    assert(sqlite.contains("export class SQLTagStore"))
+    assert(sqlite.contains("export async function backup("))
+
+    let stream = node_module_source("node:stream") ?? ""
+    assert(stream.contains("export class Duplex"))
+    assert(stream.contains("export class Transform"))
+    assert(stream.contains("export function addAbortSignal("))
+    assert(stream.contains("export function compose("))
+    assert(stream.contains("export function pipeline("))
+
+    let stream_web = node_module_source("node:stream/web") ?? ""
+    assert(stream_web.contains("export class ReadableStreamBYOBRequest"))
+    assert(stream_web.contains("export class ReadableByteStreamController"))
+    assert(stream_web.contains("export class ByteLengthQueuingStrategy"))
+    assert(stream_web.contains("export class CountQueuingStrategy"))
+
+    let mod = node_module_source("node:module") ?? ""
+    assert(mod.contains("\"inspector\""))
+    assert(mod.contains("\"inspector/promises\""))
+    assert(mod.contains("\"quic\""))
+    assert(mod.contains("export class Module"))
+    assert(mod.contains("export function createRequire("))
+    assert(mod.contains("export function findPackageJSON("))
+
+    let net = node_module_source("node:net") ?? ""
+    assert(net.contains("export class SocketAddress"))
+    assert(net.contains("export class BlockList"))
+    assert(net.contains("export class Socket"))
+    assert(net.contains("export class Server"))
+    assert(net.contains("export function createServer("))
+
+    let wt = node_module_source("node:worker_threads") ?? ""
+    assert(wt.contains("export class BroadcastChannel"))
+    assert(wt.contains("export function receiveMessageOnPort("))
+    assert(wt.contains("export const SHARE_ENV"))
+    assert(wt.contains("export function getEnvironmentData("))
+    assert(wt.contains("globalThis.__vael_op(7,"))
 }
