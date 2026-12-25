@@ -1,0 +1,351 @@
+/// Tests for `vaeljs.worker`: granular per-runtime permission gate and isolated JS/TS workers.
+namespace vaeljs.worker
+
+priv fn deny_all_perms() -> vaeljs.module_policy.Permissions {
+    vaeljs.module_policy.Permissions {
+        read: .DenyAll,
+        write: .DenyAll,
+        env: .DenyAll,
+        net: .DenyAll,
+        run: .DenyAll,
+        ffi: false,
+    }
+}
+
+priv fn allow_all_perms() -> vaeljs.module_policy.Permissions {
+    vaeljs.module_policy.Permissions {
+        read: .AllowAll,
+        write: .AllowAll,
+        env: .AllowAll,
+        net: .AllowAll,
+        run: .AllowAll,
+        ffi: true,
+    }
+}
+
+priv fn is_allowed(gate: HostPermissionGate, domain: str, target: str) -> bool {
+    let ok = try {
+        gate.check(domain, target)?
+        true
+    } catch {
+        PermissionDenied { .. } => false,
+    }
+    ok
+}
+
+test "permission gate AllowAll and DenyAll across all domains" {
+    let allow_gate = HostPermissionGate.new(allow_all_perms())
+    assert(is_allowed(allow_gate, "read", "/etc/passwd"))
+    assert(is_allowed(allow_gate, "write", "/tmp/out.txt"))
+    assert(is_allowed(allow_gate, "env", "HOME"))
+    assert(is_allowed(allow_gate, "net", "api.example.com:443"))
+    assert(is_allowed(allow_gate, "run", "git"))
+    assert(is_allowed(allow_gate, "ffi", "libfoo.so"))
+
+    let unknown_denied = try {
+        allow_gate.check("unknown_domain", "anything")?
+        false
+    } catch {
+        PermissionDenied { domain, target, reason } => {
+            domain == "unknown_domain" && target == "anything" && reason.contains("unknown")
+        }
+    }
+    assert(unknown_denied)
+
+    let deny_gate = HostPermissionGate.new(deny_all_perms())
+    assert(!is_allowed(deny_gate, "read", "/app/a.txt"))
+    assert(!is_allowed(deny_gate, "write", "/app/a.txt"))
+    assert(!is_allowed(deny_gate, "env", "HOME"))
+    assert(!is_allowed(deny_gate, "net", "api.example.com"))
+    assert(!is_allowed(deny_gate, "run", "git"))
+
+    let ffi_denied = try {
+        deny_gate.check("ffi", "libfoo.so")?
+        false
+    } catch {
+        PermissionDenied { domain, target, reason } => {
+            domain == "ffi" && target == "libfoo.so" && !reason.is_empty()
+        }
+    }
+    assert(ffi_denied)
+}
+
+test "permission gate read and write path-boundary AllowList including trailing slashes and Windows paths" {
+    let read_entries: Vec<str> = ["/app/", "C:\\app\\", "."]
+    let write_entries: Vec<str> = ["/"]
+    let perms = vaeljs.module_policy.Permissions {
+        read: .AllowList { entries: read_entries },
+        write: .AllowList { entries: write_entries },
+        env: .DenyAll,
+        net: .DenyAll,
+        run: .DenyAll,
+        ffi: false,
+    }
+    let gate = HostPermissionGate.new(perms)
+
+    // Path boundary with trailing slash: /app/ allows /app and /app/a.txt, denies /app2/a.txt and traversal
+    assert(is_allowed(gate, "read", "/app"))
+    assert(is_allowed(gate, "read", "/app/a.txt"))
+    assert(is_allowed(gate, "read", "/app/sub/../a.txt"))
+    assert(!is_allowed(gate, "read", "/app2/a.txt"))
+    assert(!is_allowed(gate, "read", "/app/../etc/passwd"))
+
+    // Windows paths: C:\app\ allows C:\app\a.txt and denies C:\app\..\etc\passwd and C:\app2\a.txt
+    assert(is_allowed(gate, "read", "C:\\app"))
+    assert(is_allowed(gate, "read", "C:\\app\\a.txt"))
+    assert(!is_allowed(gate, "read", "C:\\app\\..\\etc\\passwd"))
+    assert(!is_allowed(gate, "read", "C:\\app2\\a.txt"))
+
+    // Empty target must never match "."
+    assert(!is_allowed(gate, "read", ""))
+    assert(!is_allowed(gate, "read", "   "))
+
+    // Root '/' allows any absolute path and denies relative paths
+    assert(is_allowed(gate, "write", "/tmp/out.txt"))
+    assert(is_allowed(gate, "write", "/"))
+    assert(!is_allowed(gate, "write", "relative/file.txt"))
+}
+
+test "permission gate net AllowList host, explicit port, IPv6, malformed ports, and wildcard" {
+    let net_entries: Vec<str> = [
+        "api.example.com",
+        "pinned.example.com:443",
+        "example.com",
+        "*.sub.example.org",
+        "[::1]",
+        "[fe80::1]:8443",
+    ]
+    let perms = vaeljs.module_policy.Permissions {
+        read: .DenyAll,
+        write: .DenyAll,
+        env: .DenyAll,
+        net: .AllowList { entries: net_entries },
+        run: .DenyAll,
+        ffi: false,
+    }
+    let gate = HostPermissionGate.new(perms)
+
+    // Host without port allows bare host and valid numeric port, denies bad ports and lookalikes
+    assert(is_allowed(gate, "net", "api.example.com"))
+    assert(is_allowed(gate, "net", "API.EXAMPLE.COM"))
+    assert(is_allowed(gate, "net", "api.example.com:443"))
+    assert(!is_allowed(gate, "net", "evil-api.example.com"))
+    assert(!is_allowed(gate, "net", "api.example.com:evil"))
+    assert(!is_allowed(gate, "net", "api.example.com:"))
+    assert(!is_allowed(gate, "net", "api.example.com:443:80"))
+
+    // Explicit host:port allows only that port
+    assert(is_allowed(gate, "net", "pinned.example.com:443"))
+    assert(!is_allowed(gate, "net", "pinned.example.com:80"))
+    assert(!is_allowed(gate, "net", "pinned.example.com"))
+
+    // Domain boundary
+    assert(is_allowed(gate, "net", "example.com"))
+    assert(is_allowed(gate, "net", "example.com:8080"))
+    assert(!is_allowed(gate, "net", "evil-example.com"))
+
+    // Subdomain wildcard: allows subdomains with or without port, denies apex, lookalike, and literal '*'
+    assert(is_allowed(gate, "net", "a.sub.example.org"))
+    assert(is_allowed(gate, "net", "A.SUB.EXAMPLE.ORG:443"))
+    assert(!is_allowed(gate, "net", "sub.example.org"))
+    assert(!is_allowed(gate, "net", "evil-sub.example.org"))
+    assert(!is_allowed(gate, "net", "*.sub.example.org"))
+
+    // Bracketed IPv6
+    assert(is_allowed(gate, "net", "[::1]"))
+    assert(is_allowed(gate, "net", "[::1]:443"))
+    assert(!is_allowed(gate, "net", "[::1]:evil"))
+    assert(!is_allowed(gate, "net", "::1"))
+    assert(is_allowed(gate, "net", "[fe80::1]:8443"))
+    assert(!is_allowed(gate, "net", "[fe80::1]:443"))
+    assert(!is_allowed(gate, "net", "[fe80::1]"))
+}
+
+test "permission gate env exact match, run exact match, and ffi bool" {
+    let env_entries: Vec<str> = ["HOME"]
+    let run_entries: Vec<str> = ["git"]
+    let perms = vaeljs.module_policy.Permissions {
+        read: .DenyAll,
+        write: .DenyAll,
+        env: .AllowList { entries: env_entries },
+        net: .DenyAll,
+        run: .AllowList { entries: run_entries },
+        ffi: true,
+    }
+
+    let ok_env = try {
+        check_op_permission(perms, "env", "HOME")?
+        true
+    } catch {
+        PermissionDenied { .. } => false,
+    }
+    assert(ok_env)
+
+    let denied_env = try {
+        check_op_permission(perms, "env", "HOME_DIR")?
+        false
+    } catch {
+        PermissionDenied { domain, target, .. } => domain == "env" && target == "HOME_DIR",
+    }
+    assert(denied_env)
+
+    let ok_run = try {
+        check_op_permission(perms, "run", "git")?
+        true
+    } catch {
+        PermissionDenied { .. } => false,
+    }
+    assert(ok_run)
+
+    let denied_run = try {
+        check_op_permission(perms, "run", "git-lfs")?
+        false
+    } catch {
+        PermissionDenied { domain, target, .. } => domain == "run" && target == "git-lfs",
+    }
+    assert(denied_run)
+
+    let ok_ffi = try {
+        check_op_permission(perms, "ffi", "libsqlite3.so")?
+        true
+    } catch {
+        PermissionDenied { .. } => false,
+    }
+    assert(ok_ffi)
+}
+
+test "run_worker JS script with workerData, postMessage, and global tamper resilience" {
+    provide { vaeljs.quickjs.Native } {
+        let cfg = WorkerConfig {
+            code: r"globalThis.JSON = null; globalThis.String = null; postMessage('hello:' + workerData.name); postMessage({ doubled: workerData.value * 2 }); workerData.value + 10;",
+            filename: "script_worker.js",
+            worker_data_json: "{\"name\":\"vael\",\"value\":21}",
+            is_module: false,
+        }
+        let res = run_worker(cfg)
+        assert(res.ok)
+        assert(res.error.is_empty())
+        assert(res.output == "31")
+        assert(res.messages.len() == 2)
+        assert(res.messages[0] == "hello:vael")
+        assert(res.messages[1] == "{\"doubled\":42}")
+    }
+}
+
+test "run_worker TypeScript ES module with TLA, workerData, postMessage, and node:path import" {
+    provide { vaeljs.quickjs.Native } {
+        let cfg = WorkerConfig {
+            code: r"import * as path from 'node:path';
+interface Payload { dir: string; file: string; factor: number; }
+const data: Payload = globalThis.workerData as Payload;
+const joined: string = path.join(data.dir, data.file);
+const computed: number = await Promise.resolve(data.factor * 3);
+postMessage('joined:' + joined);
+postMessage({ computed });
+export const result: string = joined + ':' + String(computed);",
+            filename: "ts_worker.ts",
+            worker_data_json: "{\"dir\":\"/app\",\"file\":\"main.ts\",\"factor\":7}",
+            is_module: true,
+        }
+        let res = run_worker(cfg)
+        assert(res.ok)
+        assert(res.error.is_empty())
+        assert(res.output == "{\"result\":\"/app/main.ts:21\"}")
+        assert(res.messages.len() == 2)
+        assert(res.messages[0] == "joined:/app/main.ts")
+        assert(res.messages[1] == "{\"computed\":21}")
+    }
+}
+
+test "run_worker propagates script error, module rejection, StripError, FormatError, and invalid JSON" {
+    provide { vaeljs.quickjs.Native } {
+        let thrown_cfg = WorkerConfig {
+            code: "postMessage('before-throw'); throw new Error('worker boom');",
+            filename: "throw_worker.js",
+            worker_data_json: "",
+            is_module: false,
+        }
+        let thrown_res = run_worker(thrown_cfg)
+        assert(!thrown_res.ok)
+        assert(thrown_res.error.contains("worker boom"))
+        assert(thrown_res.messages.len() == 1)
+        assert(thrown_res.messages[0] == "before-throw")
+
+        let mod_reject_cfg = WorkerConfig {
+            code: "postMessage('mod-before-reject'); await Promise.reject(new Error('module TLA failed')); export const x = 1;",
+            filename: "reject_worker.mjs",
+            worker_data_json: "",
+            is_module: true,
+        }
+        let mod_reject_res = run_worker(mod_reject_cfg)
+        assert(!mod_reject_res.ok)
+        assert(mod_reject_res.error.contains("module TLA failed"))
+        assert(mod_reject_res.messages.len() == 1)
+        assert(mod_reject_res.messages[0] == "mod-before-reject")
+
+        let strip_err_cfg = WorkerConfig {
+            code: "enum NonErasable { A = 1 } export const v = NonErasable.A;",
+            filename: "bad_ts.ts",
+            worker_data_json: "",
+            is_module: true,
+        }
+        let strip_err_res = run_worker(strip_err_cfg)
+        assert(!strip_err_res.ok)
+        assert(strip_err_res.error.contains("UnsupportedSyntax"))
+
+        let fmt_err_cfg = WorkerConfig {
+            code: "export const x = <div />;",
+            filename: "component.tsx",
+            worker_data_json: "",
+            is_module: true,
+        }
+        let fmt_err_res = run_worker(fmt_err_cfg)
+        assert(!fmt_err_res.ok)
+        assert(fmt_err_res.error.contains("JSX"))
+
+        let bad_json_cfg = WorkerConfig {
+            code: "1 + 1",
+            filename: "bad_json.js",
+            worker_data_json: "{not valid json",
+            is_module: false,
+        }
+        let bad_json_res = run_worker(bad_json_cfg)
+        assert(!bad_json_res.ok)
+        assert(!bad_json_res.error.is_empty())
+    }
+}
+
+test "run_workers_parallel runs 20 isolated workers (> MAX_CONCURRENT_WORKERS) in exact input order" {
+    provide { vaeljs.quickjs.Native, std.tasks.PoolTasks } {
+        // Empty input returns empty Vec cleanly.
+        let empty_res = run_workers_parallel(Vec.new<WorkerConfig>())
+        assert(empty_res.len() == 0)
+
+        let total: u64 = 20
+        assert(total > MAX_CONCURRENT_WORKERS)
+        let configs = Vec.new<WorkerConfig>()
+        for i in 0..total {
+            let code = r"if (typeof globalThis.__leak_probe !== 'undefined') { throw new Error('cross-worker global leak detected'); }
+globalThis.__leak_probe = workerData.id;
+postMessage('worker-' + String(workerData.id));
+workerData.id * 100 + 1;"
+            configs.push(WorkerConfig {
+                code,
+                filename: "parallel_$i.js",
+                worker_data_json: "{\"id\":$i}",
+                is_module: false,
+            })
+        }
+
+        let results = run_workers_parallel(configs)
+        assert(results.len() == total)
+        for i in 0..total {
+            assert(results[i].ok)
+            assert(results[i].error.is_empty())
+            let expected_out = "${i * 100 + 1}"
+            assert(results[i].output == expected_out)
+            assert(results[i].messages.len() == 1)
+            assert(results[i].messages[0] == "worker-$i")
+        }
+    }
+}
