@@ -23,6 +23,63 @@ priv fn encode_str_map_json(m: Map<str, str>) -> str {
     out.to_str() ?? "{}"
 }
 
+priv fn parse_headers_map_json(headers_json: str) -> Map<str, str> fails { vaeljs.server.Error } {
+    let headers = Map.new<str, str>()
+    if headers_json.is_empty() {
+        return headers
+    }
+    let val = std.json.Value.parse(headers_json) catch {
+        e => fail vaeljs.server.Error.MalformedHeader { detail: "invalid headers JSON: ${std.text.show(e)}" },
+    }
+    match val {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = val.get(k) catch { NotFound { .. } => std.json.Value.Null }
+                let .Some(s) = v.as_str() else {
+                    fail vaeljs.server.Error.MalformedHeader { detail: "header '$k' value must be a string" }
+                }
+                headers.insert(k.clone(), s)
+            }
+        }
+        _ => fail vaeljs.server.Error.MalformedHeader { detail: "headers JSON must be an object" },
+    }
+    headers
+}
+
+priv fn parse_http_status_u16(raw: f64) -> Option<u16> {
+    if raw == raw && raw >= 100.0 && raw <= 599.0 {
+        let u = raw.to_u16()
+        if u.to_f64() == raw {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+priv fn parse_tcp_port_u16(raw: f64) -> Option<u16> {
+    if raw == raw && raw >= 0.0 && raw <= 65535.0 {
+        let u = raw.to_u16()
+        if u.to_f64() == raw {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+priv fn template_requests_non_hermetic(opts_json: str) -> bool {
+    let val = std.json.Value.parse(opts_json) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let h = val.get("hermetic") catch {
+        NotFound { .. } => return false,
+    }
+    match h.as_bool() {
+        .Some(is_hermetic) => !is_hermetic,
+        .None => false,
+    }
+}
+
 priv const PERM_READ: u64 = 1u64
 priv const PERM_WRITE: u64 = 2u64
 priv const PERM_ENV: u64 = 4u64
@@ -564,6 +621,175 @@ pub fn vael_core_host_op_cb(perm_mask: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let r = info.new_string(json)?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 41 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let module = a1.as_str()?
+                    let op = a2.as_str()?
+                    let arg1 = if info.argc() >= 4u32 {
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        a3.as_str()?
+                    } else {
+                        ""
+                    }
+                    let arg2 = if info.argc() >= 5u32 {
+                        let a4 = info.arg(4u32)?
+                        defer a4.close()
+                        a4.as_str()?
+                    } else {
+                        ""
+                    }
+                    if module == "os_dirs" && (perm_mask & PERM_ENV) == 0u64 {
+                        info.set_error("VAEL_PERMISSION_DENIED: env access denied")
+                        return -1i32
+                    }
+                    if module == "template" && op == "render_with_options" && (perm_mask & PERM_ENV) == 0u64 {
+                        if template_requests_non_hermetic(arg2) {
+                            info.set_error("VAEL_PERMISSION_DENIED: env access denied")
+                            return -1i32
+                        }
+                    }
+                    let req = vaeljs.ecosystem.EcosystemRequest { module, op, arg1, arg2 }
+                    let out = vaeljs.ecosystem.dispatch_ecosystem_op(req) catch {
+                        e => { info.set_error(e.message); return -1i32 }
+                    }
+                    let r = info.new_string(out)?
+                    defer r.close()
+                    info.set_return(r)
+                } else if op_id == 42 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let sub = a1.as_str()?
+                    if sub == "parse_http" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let raw = a2.as_str()?
+                        let parsed = vaeljs.server.parse_http_request(raw) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let json = "{\"method\":${vaeljs.swc.js_string_literal(parsed.method)},\"path\":${vaeljs.swc.js_string_literal(parsed.path)},\"headers\":${encode_str_map_json(parsed.headers)},\"body\":${vaeljs.swc.js_string_literal(parsed.body)}}"
+                        let r = info.new_string(json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "format_http" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let .Some(status) = parse_http_status_u16(a2.as_f64()?) else {
+                            info.set_error("invalid HTTP status code")
+                            return -1i32
+                        }
+                        let headers_json = if info.argc() >= 4u32 {
+                            let a3 = info.arg(3u32)?
+                            defer a3.close()
+                            a3.as_str()?
+                        } else {
+                            ""
+                        }
+                        let body = if info.argc() >= 5u32 {
+                            let a4 = info.arg(4u32)?
+                            defer a4.close()
+                            a4.as_str()?
+                        } else {
+                            ""
+                        }
+                        let headers = parse_headers_map_json(headers_json) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
+                        let wire = vaeljs.server.format_http_response(resp)
+                        let r = info.new_string(wire)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "serve_once" {
+                        if (perm_mask & PERM_NET) == 0u64 { info.set_error("VAEL_PERMISSION_DENIED: net access denied"); return -1i32 }
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        let host = a2.as_str()?
+                        let .Some(port) = parse_tcp_port_u16(a3.as_f64()?) else {
+                            info.set_error("invalid TCP port")
+                            return -1i32
+                        }
+                        let resp_status = if info.argc() >= 5u32 {
+                            let a4 = info.arg(4u32)?
+                            defer a4.close()
+                            let .Some(st) = parse_http_status_u16(a4.as_f64()?) else {
+                                info.set_error("invalid HTTP status code")
+                                return -1i32
+                            }
+                            st
+                        } else {
+                            200u16
+                        }
+                        let resp_body = if info.argc() >= 6u32 {
+                            let a5 = info.arg(5u32)?
+                            defer a5.close()
+                            a5.as_str()?
+                        } else {
+                            ""
+                        }
+                        let srv = vaeljs.server.TcpServer.bind(host, port) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        defer vaeljs.server.TcpServer.close(move srv)
+                        let bound_port = srv.local_port()
+                        let captured = Vec.new<str>()
+                        srv.accept_and_handle_http(|req| {
+                            let req_json = "{\"port\":${bound_port},\"method\":${vaeljs.swc.js_string_literal(req.method)},\"path\":${vaeljs.swc.js_string_literal(req.path)},\"headers\":${encode_str_map_json(req.headers)},\"body\":${vaeljs.swc.js_string_literal(req.body)}}"
+                            captured.push(req_json)
+                            vaeljs.server.HttpResponse {
+                                status: resp_status,
+                                headers: Map.new<str, str>(),
+                                body: resp_body.clone(),
+                            }
+                        }) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let out_json = if captured.len() > 0u64 { captured[0].clone() } else { "{}" }
+                        let r = info.new_string(out_json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else {
+                        info.set_error("unknown server sub-op")
+                        return -1i32
+                    }
+                } else if op_id == 43 {
+                    if (perm_mask & PERM_FFI) == 0u64 { info.set_error("ERR_ACCESS_DENIED: --allow-ffi required"); return -1i32 }
+                    provide { vaeljs.napi.Native } {
+                        let a1 = info.arg(1u32)?
+                        defer a1.close()
+                        let arg1 = a1.as_str()?
+                        if arg1 == "abi_version" {
+                            let r = info.new_number(vaeljs.napi.abi_version().to_f64())?
+                            defer r.close()
+                            info.set_return(r)
+                        } else {
+                            let expr = if info.argc() >= 3u32 {
+                                let a2 = info.arg(2u32)?
+                                defer a2.close()
+                                a2.as_str()?
+                            } else {
+                                "JSON.stringify(Object.keys(globalThis.__addon || {}))"
+                            }
+                            let env = vaeljs.napi.NapiEnv.new() catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                            defer env.close()
+                            env.load_addon(arg1, "__addon") catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                            let out = env.eval(expr, "<napi>") catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                            let r = info.new_string(out)?
+                            defer r.close()
+                            info.set_return(r)
+                        }
+                    }
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

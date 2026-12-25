@@ -3,7 +3,7 @@ namespace vaeljs.builtins
 
 test "builtin modules lookup and inventory" {
     let mods = all_builtin_modules()
-    assert(mods.len() == 44)
+    assert(mods.len() == 54)
     // Core & upgraded modules
     assert(builtin_module_source("vael:error").is_some())
     assert(builtin_module_source("vael:results").is_some())
@@ -51,6 +51,17 @@ test "builtin modules lookup and inventory" {
     assert(builtin_module_source("vael:db").is_some())
     assert(builtin_module_source("vael:messaging").is_some())
     assert(builtin_module_source("vael:compress").is_some())
+    // Ecosystem host-backed modules
+    assert(builtin_module_source("vael:template").is_some())
+    assert(builtin_module_source("vael:archive").is_some())
+    assert(builtin_module_source("vael:html").is_some())
+    assert(builtin_module_source("vael:os/dirs").is_some())
+    assert(builtin_module_source("vael:os/env").is_some())
+    assert(builtin_module_source("vael:config").is_some())
+    assert(builtin_module_source("vael:ssh").is_some())
+    assert(builtin_module_source("vael:s3").is_some())
+    assert(builtin_module_source("vael:keepass").is_some())
+    assert(builtin_module_source("vael:vaults").is_some())
     assert(builtin_module_source("vael:unknown").is_none())
     // Bootstrap markers
     assert(BOOTSTRAP_CONSOLE_JS.contains("__vael_write"))

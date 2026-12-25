@@ -1,0 +1,232 @@
+/// Engine-neutral ES module wrappers for `vaeljs.ecosystem` (`vael:template`,
+/// `vael:archive`, `vael:html`, `vael:os/dirs`, `vael:os/env`, `vael:config`,
+/// `vael:ssh`, `vael:s3`, `vael:keepass`, `vael:vaults`), backed by host op `41`.
+namespace vaeljs.builtins
+
+pub const MOD_TEMPLATE_JS: str = """
+export function render(tmpl, data = {}) {
+  const dataJson = typeof data === "string" ? data : JSON.stringify(data ?? {});
+  return globalThis.__vael_op(41, "template", "render", String(tmpl), dataJson);
+}
+export function renderWithOptions(tmpl, opts = {}) {
+  const optsJson = typeof opts === "string" ? opts : JSON.stringify(opts ?? {});
+  return globalThis.__vael_op(41, "template", "render_with_options", String(tmpl), optsJson);
+}
+export function escapeHtml(text) {
+  return globalThis.__vael_op(41, "template", "escape_html", String(text));
+}
+export default { render, renderWithOptions, escapeHtml };
+"""
+
+pub const MOD_ARCHIVE_JS: str = """
+function encodeEntries(entries) {
+  return typeof entries === "string" ? entries : JSON.stringify(entries ?? []);
+}
+export function detectFormat(b64) {
+  return globalThis.__vael_op(41, "archive", "detect_format", String(b64));
+}
+export function tarCreate(entries) {
+  return globalThis.__vael_op(41, "archive", "tar_create", encodeEntries(entries));
+}
+export function tarList(b64) {
+  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_list", String(b64)));
+}
+export function tarExtract(b64) {
+  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_extract", String(b64)));
+}
+export function tarGzCreate(entries) {
+  return globalThis.__vael_op(41, "archive", "tar_gz_create", encodeEntries(entries));
+}
+export function tarGzList(b64) {
+  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_gz_list", String(b64)));
+}
+export function tarGzExtract(b64) {
+  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_gz_extract", String(b64)));
+}
+export function zipCreate(entries) {
+  return globalThis.__vael_op(41, "archive", "zip_create", encodeEntries(entries));
+}
+export function zipList(b64) {
+  return JSON.parse(globalThis.__vael_op(41, "archive", "zip_list", String(b64)));
+}
+export function zipExtract(b64) {
+  return JSON.parse(globalThis.__vael_op(41, "archive", "zip_extract", String(b64)));
+}
+export default {
+  detectFormat,
+  tarCreate, tarList, tarExtract,
+  tarGzCreate, tarGzList, tarGzExtract,
+  zipCreate, zipList, zipExtract,
+};
+"""
+
+pub const MOD_HTML_JS: str = """
+export function selectText(html, selector) {
+  return JSON.parse(globalThis.__vael_op(41, "html", "select_text", String(html), String(selector)));
+}
+export function selectAttr(html, selector, attr) {
+  const query = JSON.stringify({ selector: String(selector), attr: String(attr) });
+  return JSON.parse(globalThis.__vael_op(41, "html", "select_attr", String(html), query));
+}
+export function escapeHtml(text) {
+  return globalThis.__vael_op(41, "html", "escape_html", String(text));
+}
+export function unescapeHtml(text) {
+  return globalThis.__vael_op(41, "html", "unescape_html", String(text));
+}
+export default { selectText, selectAttr, escapeHtml, unescapeHtml };
+"""
+
+pub const MOD_OS_DIRS_JS: str = """
+export function dirs() {
+  return JSON.parse(globalThis.__vael_op(41, "os_dirs", "dirs"));
+}
+export function homeDir() { return dirs().home ?? null; }
+export function configDir() { return dirs().config ?? null; }
+export function cacheDir() { return dirs().cache ?? null; }
+export function dataDir() { return dirs().data ?? null; }
+export function dataLocalDir() { return dirs().dataLocal ?? null; }
+export function tempDir() { return dirs().temp ?? null; }
+export function runtimeDir() { return dirs().runtime ?? null; }
+export function executableDir() { return dirs().executable ?? null; }
+export function specialFolder(name) {
+  return JSON.parse(globalThis.__vael_op(41, "os_dirs", "special_folder", String(name)));
+}
+export default {
+  dirs,
+  homeDir,
+  configDir,
+  cacheDir,
+  dataDir,
+  dataLocalDir,
+  tempDir,
+  runtimeDir,
+  executableDir,
+  specialFolder,
+};
+"""
+
+pub const MOD_OS_ENV_JS: str = """
+const _overlay = new Map();
+const _deleted = new Set();
+
+export function get(key) {
+  const k = String(key);
+  if (_deleted.has(k)) return undefined;
+  if (_overlay.has(k)) return _overlay.get(k);
+  const present = Boolean(globalThis.__vael_op(12, k));
+  return present ? globalThis.__vael_op(11, k) : undefined;
+}
+export function set(key, value) {
+  const k = String(key);
+  _deleted.delete(k);
+  _overlay.set(k, String(value));
+}
+export function has(key) {
+  const k = String(key);
+  if (_deleted.has(k)) return false;
+  if (_overlay.has(k)) return true;
+  return Boolean(globalThis.__vael_op(12, k));
+}
+function del(key) {
+  const k = String(key);
+  _overlay.delete(k);
+  _deleted.add(k);
+}
+export { del as delete };
+export function toObject() {
+  const out = {};
+  for (const [k, v] of _overlay.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+export function expand(template, vars = {}) {
+  const varsJson = typeof vars === "string" ? vars : JSON.stringify(vars ?? {});
+  return globalThis.__vael_op(41, "env", "expand", String(template), varsJson);
+}
+export const path = Object.freeze({
+  split(raw) {
+    return JSON.parse(globalThis.__vael_op(41, "env", "path_split", String(raw ?? "")));
+  },
+  prepend(raw, entry) {
+    return globalThis.__vael_op(41, "env", "path_prepend", String(raw ?? ""), String(entry));
+  },
+  append(raw, entry) {
+    return globalThis.__vael_op(41, "env", "path_append", String(raw ?? ""), String(entry));
+  },
+  remove(raw, entry) {
+    return globalThis.__vael_op(41, "env", "path_remove", String(raw ?? ""), String(entry));
+  },
+  has(raw, entry) {
+    return globalThis.__vael_op(41, "env", "path_has", String(raw ?? ""), String(entry)) === "true";
+  },
+});
+export function diff(before, after, shell = "bash") {
+  const payload = JSON.stringify({ before: before ?? {}, after: after ?? {} });
+  return globalThis.__vael_op(41, "env", "diff_render", payload, String(shell ?? "bash"));
+}
+export default { get, set, has, delete: del, toObject, expand, path, diff };
+"""
+
+pub const MOD_CONFIG_JS: str = """
+export function merge(layers) {
+  const layersJson = typeof layers === "string" ? layers : JSON.stringify(layers ?? []);
+  return JSON.parse(globalThis.__vael_op(41, "config", "merge", layersJson));
+}
+export function get(config, dotPath) {
+  const cfgJson = typeof config === "string" ? config : JSON.stringify(config ?? {});
+  return JSON.parse(globalThis.__vael_op(41, "config", "get", cfgJson, String(dotPath)));
+}
+export default { merge, get };
+"""
+
+pub const MOD_SSH_JS: str = """
+export function parseConfig(text) {
+  return JSON.parse(globalThis.__vael_op(41, "ssh", "parse_config", String(text)));
+}
+export function resolveHost(text, host) {
+  return JSON.parse(globalThis.__vael_op(41, "ssh", "resolve_host", String(text), String(host)));
+}
+export function parsePubkey(line) {
+  return JSON.parse(globalThis.__vael_op(41, "ssh", "parse_pubkey", String(line)));
+}
+export default { parseConfig, resolveHost, parsePubkey };
+"""
+
+pub const MOD_S3_JS: str = """
+export function presignUrl(spec) {
+  const specJson = typeof spec === "string" ? spec : JSON.stringify(spec ?? {});
+  return globalThis.__vael_op(41, "s3", "presign_url", specJson);
+}
+export function parseListXml(xml) {
+  return JSON.parse(globalThis.__vael_op(41, "s3", "parse_list_xml", String(xml)));
+}
+export default { presignUrl, parseListXml };
+"""
+
+pub const MOD_KEEPASS_JS: str = """
+export function seal(password, entries) {
+  const entriesJson = typeof entries === "string" ? entries : JSON.stringify(entries ?? []);
+  return globalThis.__vael_op(41, "keepass", "seal", String(password), entriesJson);
+}
+export function open(password, envelope) {
+  return JSON.parse(globalThis.__vael_op(41, "keepass", "open", String(password), String(envelope)));
+}
+export default { seal, open };
+"""
+
+pub const MOD_VAULTS_JS: str = """
+export function seal(passphrase, secrets) {
+  const secretsJson = typeof secrets === "string" ? secrets : JSON.stringify(secrets ?? {});
+  return globalThis.__vael_op(41, "vaults", "seal", String(passphrase), secretsJson);
+}
+export function open(passphrase, envelope) {
+  if (envelope === undefined || envelope === null) {
+    throw new TypeError("vault envelope is required");
+  }
+  const envStr = typeof envelope === "string" ? envelope : JSON.stringify(envelope);
+  return JSON.parse(globalThis.__vael_op(41, "vaults", "open", String(passphrase), envStr));
+}
+export default { seal, open };
+"""

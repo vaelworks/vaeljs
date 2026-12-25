@@ -22,6 +22,9 @@ Package {
         Dep { name: "vaeljs.dbapi" }
         Dep { name: "vaeljs.messaging" }
         Dep { name: "vaeljs.npm" }
+        Dep { name: "vaeljs.ecosystem", caps: [.Env, .Random] }
+        Dep { name: "vaeljs.server", caps: [.Net, .Scheduler] }
+        Dep { name: "vaeljs.napi", allow_ffi: true }
         Dep { name: "vaeljs.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "neotales.exec", caps: [.Process] }

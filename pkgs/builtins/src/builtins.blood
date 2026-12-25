@@ -88,6 +88,16 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:db", source: MOD_DB_JS })
     mods.push(BuiltinModule { specifier: "vael:messaging", source: MOD_MESSAGING_JS })
     mods.push(BuiltinModule { specifier: "vael:compress", source: MOD_COMPRESS_JS })
+    mods.push(BuiltinModule { specifier: "vael:template", source: MOD_TEMPLATE_JS })
+    mods.push(BuiltinModule { specifier: "vael:archive", source: MOD_ARCHIVE_JS })
+    mods.push(BuiltinModule { specifier: "vael:html", source: MOD_HTML_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/dirs", source: MOD_OS_DIRS_JS })
+    mods.push(BuiltinModule { specifier: "vael:os/env", source: MOD_OS_ENV_JS })
+    mods.push(BuiltinModule { specifier: "vael:config", source: MOD_CONFIG_JS })
+    mods.push(BuiltinModule { specifier: "vael:ssh", source: MOD_SSH_JS })
+    mods.push(BuiltinModule { specifier: "vael:s3", source: MOD_S3_JS })
+    mods.push(BuiltinModule { specifier: "vael:keepass", source: MOD_KEEPASS_JS })
+    mods.push(BuiltinModule { specifier: "vael:vaults", source: MOD_VAULTS_JS })
     mods
 }
 
@@ -138,6 +148,16 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:db" => .Some(MOD_DB_JS),
         "vael:messaging" => .Some(MOD_MESSAGING_JS),
         "vael:compress" => .Some(MOD_COMPRESS_JS),
+        "vael:template" => .Some(MOD_TEMPLATE_JS),
+        "vael:archive" => .Some(MOD_ARCHIVE_JS),
+        "vael:html" => .Some(MOD_HTML_JS),
+        "vael:os/dirs" => .Some(MOD_OS_DIRS_JS),
+        "vael:os/env" => .Some(MOD_OS_ENV_JS),
+        "vael:config" => .Some(MOD_CONFIG_JS),
+        "vael:ssh" => .Some(MOD_SSH_JS),
+        "vael:s3" => .Some(MOD_S3_JS),
+        "vael:keepass" => .Some(MOD_KEEPASS_JS),
+        "vael:vaults" => .Some(MOD_VAULTS_JS),
         _ => .None,
     }
 }
