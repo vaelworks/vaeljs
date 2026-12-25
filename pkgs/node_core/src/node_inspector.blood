@@ -218,8 +218,202 @@ export default { open, close, url, waitForDebugger, console, Session };
 
 pub const MOD_NODE_QUIC_JS: str = """
 import { EventEmitter } from "node:events";
+import process from "node:process";
+
+const _emit = Function.prototype.call.bind(EventEmitter.prototype.emit);
+const _listenerCount = Function.prototype.call.bind(EventEmitter.prototype.listenerCount);
+const _hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const _arrPush = Function.prototype.call.bind(Array.prototype.push);
+const _arrIndexOf = Function.prototype.call.bind(Array.prototype.indexOf);
+const _arrSplice = Function.prototype.call.bind(Array.prototype.splice);
+const _mapGet = Function.prototype.call.bind(Map.prototype.get);
+const _mapSet = Function.prototype.call.bind(Map.prototype.set);
+const _mapHas = Function.prototype.call.bind(Map.prototype.has);
+const _mapDelete = Function.prototype.call.bind(Map.prototype.delete);
+const _setAdd = Function.prototype.call.bind(Set.prototype.add);
+const _setDelete = Function.prototype.call.bind(Set.prototype.delete);
+
+function _safeEmit(obj, event, arg) {
+  try {
+    if (event === "error") {
+      let n = 0;
+      try { n = _listenerCount(obj, event); } catch { n = 0; }
+      if (n === 0) return;
+    }
+    _emit(obj, event, arg);
+  } catch {}
+}
+
+function _own(obj, key) {
+  if (obj === null || obj === undefined) return undefined;
+  if (typeof obj !== "object" && typeof obj !== "function") return undefined;
+  return _hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function _quicErr(code, msg, errorCode) {
+  const err = new Error(msg);
+  err.code = code;
+  if (errorCode !== undefined) err.errorCode = errorCode;
+  return err;
+}
+
+function _toBytes(data) {
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  if (data instanceof Uint8Array) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+  if (data instanceof SharedArrayBuffer) return new Uint8Array(new Uint8Array(data));
+  return new TextEncoder().encode(String(data));
+}
+
+// ---- minimal PEM/DER name extraction for CA trust simulation ----
+
+function _b64decode(text) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const clean = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (alphabet.indexOf(ch) !== -1) clean.push(ch);
+  }
+  const out = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = alphabet.indexOf(clean[i]);
+    const b = alphabet.indexOf(clean[i + 1]);
+    const c = i + 2 < clean.length ? alphabet.indexOf(clean[i + 2]) : 0;
+    const d = i + 3 < clean.length ? alphabet.indexOf(clean[i + 3]) : 0;
+    if (b === -1) break;
+    out.push(((a << 2) | (b >> 4)) & 0xff);
+    if (i + 2 < clean.length) out.push((((b & 15) << 4) | (c >> 2)) & 0xff);
+    if (i + 3 < clean.length) out.push((((c & 3) << 6) | d) & 0xff);
+  }
+  return new Uint8Array(out);
+}
+
+function _toDer(value) {
+  if (typeof value === "string") {
+    const begin = value.indexOf("-----BEGIN");
+    if (begin === -1) return null;
+    const bodyStart = value.indexOf("\\n", begin);
+    const end = value.indexOf("-----END", begin);
+    if (bodyStart === -1 || end === -1) return null;
+    return _b64decode(value.slice(bodyStart + 1, end));
+  }
+  let bytes = null;
+  if (ArrayBuffer.isView(value)) bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
+  if (!bytes) return null;
+  let first = -1;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = bytes[i];
+    if (b === 32 || b === 9 || b === 10 || b === 13) continue;
+    first = b;
+    break;
+  }
+  if (first === 45) {
+    return _toDer(new TextDecoder().decode(bytes));
+  }
+  return bytes;
+}
+
+function _readTLV(bytes, off) {
+  const tag = bytes[off];
+  let p = off + 1;
+  let len = bytes[p++];
+  if ((len & 0x80) !== 0) {
+    const n = len & 0x7f;
+    len = 0;
+    for (let i = 0; i < n; i++) len = (len << 8) | bytes[p++];
+  }
+  return { tag: tag, len: len, content: p, end: p + len };
+}
+
+function _bytesKey(bytes) {
+  let out = "";
+  for (let off = 0; off < bytes.byteLength; off += 4096) {
+    const end = Math.min(bytes.byteLength, off + 4096);
+    out += String.fromCharCode.apply(null, bytes.subarray(off, end));
+  }
+  return out;
+}
+
+function _certNames(der) {
+  try {
+    if (!der || der.byteLength < 4) return null;
+    const top = _readTLV(der, 0);
+    const tbs = _readTLV(der, top.content);
+    let p = tbs.content;
+    let f = _readTLV(der, p);
+    if (f.tag === 0xa0) p = f.end;
+    f = _readTLV(der, p); p = f.end;
+    f = _readTLV(der, p); p = f.end;
+    const issuerStart = p;
+    f = _readTLV(der, p);
+    const issuerEnd = f.end;
+    p = f.end;
+    f = _readTLV(der, p); p = f.end;
+    const subjectStart = p;
+    f = _readTLV(der, p);
+    const subjectEnd = f.end;
+    return [_bytesKey(der.subarray(issuerStart, issuerEnd)), _bytesKey(der.subarray(subjectStart, subjectEnd))];
+  } catch {
+    return null;
+  }
+}
+
+function _caTrusted(serverCerts, caList) {
+  const cas = Array.isArray(caList) ? caList : [caList];
+  const leaves = [];
+  const certArr = Array.isArray(serverCerts) ? serverCerts : [serverCerts];
+  for (const c of certArr) {
+    const der = _toDer(c);
+    if (der) leaves.push(der);
+  }
+  for (const ca of cas) {
+    const caDer = _toDer(ca);
+    if (!caDer) continue;
+    const caNames = _certNames(caDer);
+    const caKey = _bytesKey(caDer);
+    for (const leaf of leaves) {
+      if (_bytesKey(leaf) === caKey) return true;
+      const leafNames = _certNames(leaf);
+      if (leafNames && caNames && leafNames[0] === caNames[1]) return true;
+    }
+  }
+  return false;
+}
+
+// ---- registries ----
 
 const _endpoints = new Set();
+const _registry = new Map();
+let _nextPort = 61000;
+
+function _allocPort() {
+  const p = _nextPort++;
+  if (_nextPort > 64000) _nextPort = 61000;
+  return p;
+}
+
+function _addrKey(host, port) {
+  return String(host).toLowerCase() + ":" + Number(port);
+}
+
+function _parseAddress(addr) {
+  if (typeof addr !== "string") return null;
+  let s = addr.trim();
+  if (s.startsWith("[")) {
+    const closeIdx = s.indexOf("]");
+    if (closeIdx !== -1) {
+      const host = s.slice(1, closeIdx);
+      const rest = s.slice(closeIdx + 1);
+      if (rest.startsWith(":")) return { host: host, port: Number(rest.slice(1)) };
+      return { host: host, port: 0 };
+    }
+  }
+  const idx = s.lastIndexOf(":");
+  if (idx === -1) return null;
+  return { host: s.slice(0, idx), port: Number(s.slice(idx + 1)) };
+}
 
 export const constants = Object.freeze({
   cc: Object.freeze({ RENO: "reno", CUBIC: "cubic", BBR: "bbr" }),
@@ -235,106 +429,596 @@ export class QuicError extends Error {
   }
 }
 
+const MAX_OPEN_STREAMS = 8;
+
 export class QuicStream extends EventEmitter {
   constructor(opts = {}) {
     super();
-    this.id = opts.id || 0;
-    this.direction = opts.direction || "bidi";
+    this.id = _own(opts, "id") !== undefined ? _own(opts, "id") : 0;
+    this.direction = _own(opts, "direction") || "bidi";
     this.closed = false;
+    this.destroyed = false;
+    this.readable = true;
+    this.writable = true;
+    this._peer = null;
+    this._session = null;
+    this._queue = [];
+    this._waiters = [];
+    this._finReceived = false;
+    this._finSent = false;
+    this._resetErr = null;
+    this._stoppedErr = null;
+    this._endEmitted = false;
+    this._counted = false;
+    this._retired = false;
   }
 
-  write(chunk) {
-    if (this.closed) throw new QuicError("Stream is closed", "ERR_QUIC_STREAM_CLOSED");
-    this.emit("data", chunk);
+  _link(peer, session) {
+    this._peer = peer;
+    this._session = session;
+    this._counted = true;
+    if (session) {
+      _arrPush(session._streams, this);
+      session._openCount += 1;
+      session._streamsOpened += 1;
+    }
+  }
+
+  _maybeRetire() {
+    if (this._retired || !this._counted) return;
+    const localDone = this._finSent || this._destroyed || this._resetErr !== null || !this.writable;
+    const peerDone = this._finReceived || this._destroyed || this._resetErr !== null || !this.readable;
+    if (localDone && peerDone && this._queue.length === 0) {
+      this._retired = true;
+      this._counted = false;
+      if (this._session) {
+        this._session._openCount -= 1;
+        const idx = _arrIndexOf(this._session._streams, this);
+        if (idx !== -1) _arrSplice(this._session._streams, idx, 1);
+      }
+    }
+  }
+
+  _checkReadableEnd() {
+    if (this._finReceived && this._queue.length === 0) {
+      this.readable = false;
+      if (!this._endEmitted) {
+        this._endEmitted = true;
+        _safeEmit(this, "end", undefined);
+      }
+    }
+    this._maybeRetire();
+  }
+
+  _receive(bytes) {
+    if (this._resetErr || this._finReceived || this.destroyed) return;
+    if (this._session) {
+      this._session._bytesReceived += bytes.byteLength;
+      if (this._session._endpoint) this._session._endpoint._bytesReceived += bytes.byteLength;
+    }
+    _safeEmit(this, "data", bytes);
+    if (this._waiters.length > 0) {
+      const w = this._waiters.shift();
+      w.resolve(bytes);
+      this._maybeRetire();
+      return;
+    }
+    _arrPush(this._queue, bytes);
+    this._maybeRetire();
+  }
+
+  _receiveFin() {
+    if (this._finReceived) return;
+    this._finReceived = true;
+    if (this._waiters.length > 0 && this._queue.length === 0) {
+      const w = this._waiters.shift();
+      w.resolve(null);
+    }
+    this._checkReadableEnd();
+  }
+
+  _receiveReset(code) {
+    if (this._resetErr) return;
+    const err = _quicErr("ERR_QUIC_STREAM_RESET", "Stream reset by peer", Number(code) || 0);
+    err.name = "QuicError";
+    this._resetErr = err;
+    this._queue.length = 0;
+    this.readable = false;
+    this.writable = false;
+    this.destroyed = true;
+    this.closed = true;
+    const waiters = this._waiters.splice(0);
+    for (const w of waiters) w.reject(err);
+    _safeEmit(this, "error", err);
+    _safeEmit(this, "close", undefined);
+    this._maybeRetire();
+  }
+
+  _receiveStop(code) {
+    if (this._stoppedErr || this._resetErr) return;
+    const err = _quicErr("ERR_QUIC_STOPPED", "Stream stopped by peer", Number(code) || 0);
+    err.name = "QuicError";
+    this._stoppedErr = err;
+    this.writable = false;
+    _safeEmit(this, "error", err);
+    this._maybeRetire();
+  }
+
+  _settleOnPeerClose() {
+    const waiters = this._waiters.splice(0);
+    for (const w of waiters) w.resolve(null);
+    this._queue.length = 0;
+    this.readable = false;
+    this.writable = false;
+    this._maybeRetire();
+  }
+
+  async write(data) {
+    if (this._stoppedErr) throw this._stoppedErr;
+    if (this._resetErr) throw this._resetErr;
+    if (this.destroyed || this._finSent || !this.writable) {
+      throw _quicErr("ERR_QUIC_STREAM_CLOSED", "Stream is closed");
+    }
+    const bytes = _toBytes(data);
+    if (this._session) {
+      this._session._bytesSent += bytes.byteLength;
+      if (this._session._endpoint) this._session._endpoint._bytesSent += bytes.byteLength;
+    }
+    if (this._peer) {
+      this._peer._receive(bytes);
+    } else {
+      _safeEmit(this, "data", bytes);
+    }
     return true;
   }
 
-  end(chunk) {
-    if (chunk !== undefined) this.write(chunk);
-    this.closed = true;
-    this.emit("end");
-    this.emit("close");
+  end(data) {
+    if (data !== undefined && this.writable && !this._finSent && !this._stoppedErr && !this._resetErr) {
+      const bytes = _toBytes(data);
+      if (this._session) this._session._bytesSent += bytes.byteLength;
+      if (this._peer) this._peer._receive(bytes);
+    }
+    if (!this._finSent) {
+      this._finSent = true;
+      this.writable = false;
+      if (this._peer) this._peer._receiveFin();
+    }
+    this._maybeRetire();
     return this;
   }
 
   close() {
     if (!this.closed) {
       this.closed = true;
-      this.emit("close");
+      this.destroyed = true;
+      this.readable = false;
+      this.writable = false;
+      const waiters = this._waiters.splice(0);
+      for (const w of waiters) w.resolve(null);
+      this._queue.length = 0;
+      _safeEmit(this, "close", undefined);
+      this._maybeRetire();
     }
+    return this;
+  }
+
+  reset(code = 0) {
+    if (this.destroyed) return this;
+    this.destroyed = true;
+    this.closed = true;
+    this.readable = false;
+    this.writable = false;
+    const waiters = this._waiters.splice(0);
+    for (const w of waiters) w.resolve(null);
+    if (this._peer) this._peer._receiveReset(code);
+    _safeEmit(this, "close", undefined);
+    this._maybeRetire();
+    return this;
+  }
+
+  destroy(err) {
+    if (this.destroyed) return this;
+    this.destroyed = true;
+    this.closed = true;
+    this.readable = false;
+    this.writable = false;
+    const waiters = this._waiters.splice(0);
+    for (const w of waiters) w.resolve(null);
+    this._queue.length = 0;
+    if (err) _safeEmit(this, "error", err);
+    if (this._peer && !this._peer._resetErr && !this._peer.destroyed) {
+      this._peer._receiveReset(err && typeof err.errorCode === "number" ? err.errorCode : 0);
+    }
+    _safeEmit(this, "close", undefined);
+    this._maybeRetire();
+    return this;
+  }
+
+  stopSending(code = 0) {
+    if (this._peer) this._peer._receiveStop(code);
+    return this;
+  }
+
+  read() {
+    if (this._resetErr) {
+      if (this._queue.length > 0) {
+        const v = this._queue.shift();
+        this._checkReadableEnd();
+        return Promise.resolve(v);
+      }
+      return Promise.resolve(null);
+    }
+    if (this.destroyed) return Promise.resolve(null);
+    if (this._queue.length > 0) {
+      const v = this._queue.shift();
+      this._checkReadableEnd();
+      return Promise.resolve(v);
+    }
+    if (this._finReceived) {
+      this._maybeRetire();
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve, reject) => {
+      _arrPush(this._waiters, { resolve: resolve, reject: reject });
+    });
+  }
+
+  [Symbol.asyncIterator]() {
+    const self = this;
+    return {
+      next() {
+        return self.read().then((v) => (v === null ? { value: undefined, done: true } : { value: v, done: false }));
+      },
+      return() {
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      [Symbol.asyncIterator]() { return this; },
+    };
   }
 }
 
 export class QuicSession extends EventEmitter {
   constructor(opts = {}) {
     super();
-    this.address = opts.address || "127.0.0.1";
-    this.port = opts.port || 0;
+    this.address = _own(opts, "address") || "127.0.0.1";
+    this.port = _own(opts, "port") || 0;
+    this.protocol = _own(opts, "protocol") !== undefined ? _own(opts, "protocol") : null;
+    this.hostname = _own(opts, "hostname") !== undefined ? _own(opts, "hostname") : null;
     this.closed = false;
+    this.destroyed = false;
+    this._peerSession = null;
+    this._endpoint = null;
+    this._streams = [];
+    this._openCount = 0;
+    this._streamsOpened = 0;
     this._nextStreamId = 0;
-  }
-
-  openStream(opts = {}) {
-    const stream = new QuicStream({
-      id: this._nextStreamId++,
-      direction: opts.direction || "bidi",
+    this._bytesSent = 0;
+    this._bytesReceived = 0;
+    this._openedSettled = false;
+    this._closePromise = null;
+    this.opened = new Promise((resolve, reject) => {
+      this._resolveOpened = resolve;
+      this._rejectOpened = reject;
     });
-    this.emit("stream", stream);
-    return stream;
+    this.opened.catch(() => {});
   }
 
-  close() {
-    if (!this.closed) {
-      this.closed = true;
-      this.emit("close");
+  ref() { return this; }
+  unref() { return this; }
+
+  _settleOpenedOk() {
+    if (this._openedSettled) return;
+    this._openedSettled = true;
+    this._resolveOpened(undefined);
+  }
+
+  _failHandshake(err) {
+    if (this._openedSettled) return;
+    this._openedSettled = true;
+    this.closed = true;
+    this.destroyed = true;
+    this._rejectOpened(err);
+    _safeEmit(this, "error", err);
+    _safeEmit(this, "close", undefined);
+  }
+
+  _createStream(direction, opts) {
+    if (this.closed || this.destroyed) {
+      throw _quicErr("ERR_QUIC_SESSION_CLOSED", "Session is closed");
     }
+    if (!this._peerSession) {
+      throw _quicErr("ERR_QUIC_NOT_CONNECTED", "Session is not connected");
+    }
+    if (direction === "bidi" && this._openCount >= MAX_OPEN_STREAMS) {
+      throw _quicErr("ERR_QUIC_STREAM_LIMIT", "Stream limit reached");
+    }
+    const id = this._nextStreamId++;
+    const local = new QuicStream({ id: id, direction: direction });
+    const remote = new QuicStream({ id: id, direction: direction });
+    local._link(remote, this);
+    remote._link(local, this._peerSession);
+    if (direction === "uni") {
+      local.readable = false;
+      remote.writable = false;
+    }
+    _safeEmit(this._peerSession, "stream", remote);
+    const body = _own(opts, "body");
+    if (body !== undefined) {
+      try {
+        const written = local.write(body);
+        if (written && typeof written.catch === "function") written.catch(() => {});
+      } catch {}
+      local.end();
+    }
+    return local;
+  }
+
+  async createBidirectionalStream(opts = {}) {
+    return this._createStream("bidi", opts || {});
+  }
+
+  async createUnidirectionalStream(opts = {}) {
+    return this._createStream("uni", opts || {});
+  }
+
+  async openStream(opts = {}) {
+    const o = opts || {};
+    const direction = _own(o, "direction") === "uni" ? "uni" : "bidi";
+    return this._createStream(direction, o);
+  }
+
+  async sendDatagram(data) {
+    if (this.closed || this.destroyed) {
+      throw _quicErr("ERR_QUIC_SESSION_CLOSED", "Session is closed");
+    }
+    const bytes = _toBytes(data);
+    if (bytes.byteLength > 65507) {
+      const err = new Error("QUIC datagram exceeds maximum datagram size");
+      err.code = "EMSGSIZE";
+      throw err;
+    }
+    this._bytesSent += bytes.byteLength;
+    if (this._endpoint) this._endpoint._bytesSent += bytes.byteLength;
+    if (this._peerSession) {
+      this._peerSession._bytesReceived += bytes.byteLength;
+      _safeEmit(this._peerSession, "datagram", bytes);
+    }
+    return undefined;
+  }
+
+  async refreshStats() {
+    return {
+      bytesSent: BigInt(this._bytesSent),
+      bytesReceived: BigInt(this._bytesReceived),
+      openStreams: BigInt(this._openCount),
+      streamsOpened: BigInt(this._streamsOpened),
+      packetsSent: BigInt(this._bytesSent > 0 ? 1 : 0),
+      packetsReceived: BigInt(this._bytesReceived > 0 ? 1 : 0),
+    };
+  }
+
+  sendHeaders() { throw _quicErr("ERR_NOT_IMPLEMENTED", "HTTP/3 headers are not implemented for QUIC"); }
+  sendInformationalHeaders() { throw _quicErr("ERR_NOT_IMPLEMENTED", "HTTP/3 headers are not implemented for QUIC"); }
+  sendTrailers() { throw _quicErr("ERR_NOT_IMPLEMENTED", "HTTP/3 trailers are not implemented for QUIC"); }
+
+  _remoteClose() {
+    if (this.closed && this.destroyed) return;
+    this.closed = true;
+    this.destroyed = true;
+    for (const stream of this._streams.slice()) stream._settleOnPeerClose();
+    _safeEmit(this, "close", undefined);
+    if (this._peerSession) this._peerSession._remoteClose();
+  }
+
+  close(code, reason) {
+    if (this._closePromise) return this._closePromise;
+    this.closed = true;
+    this.destroyed = true;
+    for (const stream of this._streams.slice()) stream._settleOnPeerClose();
+    _safeEmit(this, "close", undefined);
+    if (this._peerSession) this._peerSession._remoteClose();
+    this._closePromise = Promise.resolve(undefined);
+    return this._closePromise;
+  }
+
+  destroy(err) {
+    if (this.destroyed && this.closed) return this;
+    this.closed = true;
+    this.destroyed = true;
+    if (err) _safeEmit(this, "error", err);
+    for (const stream of this._streams.slice()) stream._settleOnPeerClose();
+    _safeEmit(this, "close", undefined);
+    if (this._peerSession) this._peerSession._remoteClose();
+    return this;
   }
 }
 
 export class QuicEndpoint extends EventEmitter {
   constructor(opts = {}) {
     super();
-    this.address = opts.address || "127.0.0.1";
-    this.port = opts.port || 0;
+    this.address = null;
     this.closed = false;
-    _endpoints.add(this);
+    this.destroyed = false;
+    this._ctorOpts = opts || {};
+    this._handler = null;
+    this._listenOpts = null;
+    this._isListening = false;
+    this._sessions = [];
+    this._serverSessionTotal = 0;
+    this._packetsSent = 0;
+    this._packetsReceived = 0;
+    this._bytesSent = 0;
+    this._bytesReceived = 0;
+    _setAdd(_endpoints, this);
   }
 
-  listen(opts = {}) {
-    this.emit("listening", opts);
+  ref() { return this; }
+  unref() { return this; }
+
+  async listen(handler, opts) {
+    if (handler !== null && typeof handler === "object") {
+      return this._startListening(null, handler);
+    }
+    return this._startListening(handler, opts || {});
+  }
+
+  async _startListening(handler, opts) {
+    let h = handler;
+    let o = opts;
+    if (h !== null && typeof h === "object") {
+      o = h;
+      h = null;
+    }
+    if (typeof h === "function") this._handler = h;
+    const options = o || {};
+    this._listenOpts = options;
+    const addrRaw = _own(options, "address");
+    const parsed = typeof addrRaw === "string" ? _parseAddress(addrRaw) : null;
+    const host = parsed && parsed.host ? parsed.host : "127.0.0.1";
+    let port = parsed && parsed.port ? parsed.port : 0;
+    if (!port) port = _allocPort();
+    this.address = host + ":" + port;
+    _mapSet(_registry, _addrKey(host, port), this);
+    this._isListening = true;
+    _safeEmit(this, "listening", this.address);
     return this;
   }
 
-  connect(opts = {}) {
-    const session = new QuicSession(opts);
-    this.emit("session", session);
-    return session;
+  async refreshStats() {
+    let active = 0;
+    for (const s of this._sessions) {
+      if (!s.closed) active += 1;
+    }
+    return {
+      packetsSent: BigInt(this._packetsSent),
+      packetsReceived: BigInt(this._packetsReceived),
+      bytesSent: BigInt(this._bytesSent),
+      bytesReceived: BigInt(this._bytesReceived),
+      serverSessions: BigInt(this._serverSessionTotal),
+      activeSessions: BigInt(active),
+      clientSessions: BigInt(this._sessions.length - active),
+    };
+  }
+
+  async connect(address, opts = {}) {
+    const callOpts = opts || {};
+    const delegate = _own(callOpts, "endpoint");
+    const ep = delegate instanceof QuicEndpoint ? delegate : this;
+    if (_own(callOpts, "qlog") === true || _own(callOpts, "enableEarlyData") === true || _own(ep._ctorOpts, "qlog") === true) {
+      throw _quicErr("ERR_NOT_IMPLEMENTED", "QUIC option is not implemented");
+    }
+    const merged = Object.create(null);
+    for (const k of Object.keys(ep._ctorOpts)) merged[k] = ep._ctorOpts[k];
+    for (const k of Object.keys(callOpts)) {
+      if (callOpts[k] !== undefined) merged[k] = callOpts[k];
+    }
+    if (ep.address === null) {
+      ep.address = "127.0.0.1:" + _allocPort();
+    }
+    return _doConnect(ep, address, merged);
   }
 
   close() {
-    if (!this.closed) {
-      this.closed = true;
-      _endpoints.delete(this);
-      this.emit("close");
+    if (this.destroyed) return Promise.resolve(undefined);
+    this.closed = true;
+    this.destroyed = true;
+    if (this.address) {
+      const parsed = _parseAddress(this.address);
+      if (parsed && _mapGet(_registry, _addrKey(parsed.host, parsed.port)) === this) {
+        _mapDelete(_registry, _addrKey(parsed.host, parsed.port));
+      }
     }
+    _setDelete(_endpoints, this);
+    const sessions = this._sessions.slice();
+    for (const s of sessions) {
+      s._settleOpenedOk();
+      s._remoteClose();
+    }
+    _safeEmit(this, "close", undefined);
+    return Promise.resolve(undefined);
   }
 
   destroy() {
     this.close();
   }
+
+  [Symbol.asyncDispose]() {
+    return this.close();
+  }
 }
 
-export function listen(opts = {}) {
-  const ep = new QuicEndpoint(opts);
-  ep.listen(opts);
+function _doConnect(clientEp, address, merged) {
+  const parsed = _parseAddress(address);
+  const serverEp = parsed ? _mapGet(_registry, _addrKey(parsed.host, parsed.port)) : null;
+  const clientSession = new QuicSession({});
+  clientSession._endpoint = clientEp;
+  _arrPush(clientEp._sessions, clientSession);
+  clientEp._packetsSent += 1;
+  if (!serverEp || serverEp.destroyed || !serverEp._isListening) {
+    clientSession._failHandshake(_quicErr("ECONNREFUSED", "Connection refused"));
+    return clientSession;
+  }
+  const serverAlpn = _own(serverEp._listenOpts || {}, "alpn");
+  const clientAlpn = _own(merged, "alpn");
+  if (serverAlpn !== undefined && clientAlpn !== undefined && String(serverAlpn) !== String(clientAlpn)) {
+    const err = _quicErr("ERR_QUIC_ALPN_MISMATCH", "ALPN protocol mismatch");
+    clientSession._failHandshake(err);
+    return clientSession;
+  }
+  const rejectUnauthorized = _own(merged, "rejectUnauthorized");
+  if (rejectUnauthorized !== false) {
+    const ca = _own(merged, "ca");
+    const serverCerts = _own(serverEp._listenOpts || {}, "certs");
+    const hasServerCerts = Array.isArray(serverCerts)
+      ? serverCerts.some((c) => c !== undefined && c !== null && c !== "")
+      : (serverCerts !== undefined && serverCerts !== null && serverCerts !== "");
+    if (ca !== undefined && ca !== null) {
+      if (!_caTrusted(serverCerts, ca)) {
+        const err = _quicErr("ERR_QUIC_TLS_FAILURE", "TLS certificate verification failed");
+        clientSession._failHandshake(err);
+        return clientSession;
+      }
+    } else if (hasServerCerts) {
+      // No trust anchor supplied and this in-process transport has no
+      // system/WebPKI store, so the server's (self-signed) certs cannot
+      // be verified: fail closed instead of skipping verification.
+      const err = _quicErr("ERR_QUIC_TLS_FAILURE", "TLS certificate verification failed");
+      clientSession._failHandshake(err);
+      return clientSession;
+    }
+  }
+  const serverSession = new QuicSession({});
+  serverSession._endpoint = serverEp;
+  clientSession._peerSession = serverSession;
+  serverSession._peerSession = clientSession;
+  const protocol = clientAlpn !== undefined ? String(clientAlpn) : (serverAlpn !== undefined ? String(serverAlpn) : null);
+  const hostname = _own(merged, "servername") || (parsed ? parsed.host : null);
+  clientSession.protocol = protocol;
+  serverSession.protocol = protocol;
+  clientSession.hostname = hostname;
+  serverSession.hostname = hostname;
+  _arrPush(serverEp._sessions, serverSession);
+  serverEp._serverSessionTotal += 1;
+  serverEp._packetsSent += 1;
+  serverEp._packetsReceived += 1;
+  clientSession._settleOpenedOk();
+  serverSession._settleOpenedOk();
+  if (typeof serverEp._handler === "function") {
+    try { serverEp._handler(serverSession); } catch {}
+  }
+  _safeEmit(serverEp, "session", serverSession);
+  return clientSession;
+}
+
+export async function listen(handler, opts = {}) {
+  const ep = new QuicEndpoint();
+  await ep._startListening(handler, opts || {});
   return ep;
 }
 
-export function connect(opts = {}) {
-  const ep = new QuicEndpoint(opts);
-  const session = ep.connect(opts);
-  session.on("close", () => ep.close());
-  return session;
+export async function connect(address, opts = {}) {
+  const ep = new QuicEndpoint();
+  return await ep.connect(address, opts || {});
 }
 
 export function listEndpoints() {
@@ -351,4 +1035,37 @@ export default {
   connect,
   listEndpoints,
 };
+
+const _quicNamespace = {
+  constants: constants,
+  QuicError: QuicError,
+  QuicStream: QuicStream,
+  QuicSession: QuicSession,
+  QuicEndpoint: QuicEndpoint,
+  listen: listen,
+  connect: connect,
+  listEndpoints: listEndpoints,
+};
+_quicNamespace.default = _quicNamespace;
+
+function _patchQuicBuiltinModule(proc) {
+  try {
+    if (!proc || (typeof proc !== "object" && typeof proc !== "function")) return;
+    const orig = proc.getBuiltinModule;
+    if (typeof orig === "function" && orig._vaelQuicFallback === true) return;
+    const wrapped = function (id) {
+      let value;
+      try { value = typeof orig === "function" ? orig.call(proc, id) : undefined; } catch { value = undefined; }
+      if (value !== undefined && value !== null) return value;
+      if (id === "node:quic") return _quicNamespace;
+      return value;
+    };
+    wrapped._vaelQuicFallback = true;
+    proc.getBuiltinModule = wrapped;
+  } catch {}
+}
+
+_patchQuicBuiltinModule(process);
+try { _patchQuicBuiltinModule(globalThis.process); } catch {}
+
 """
