@@ -20,6 +20,46 @@ pub extern service Native {
         mut err_buf: [u8],
         mut err_len: std.ffi.CSize,
     ) -> i32 = "vael_os_dns_lookup"
+
+    priv fn mkdtemp(
+        prefix: [u8],
+        mut out_path: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_mkdtemp"
+
+    priv fn chmod(
+        path: [u8],
+        mode: u32,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_chmod"
+
+    priv fn user_json(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_user_json"
+
+    priv fn sysinfo_json(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_sysinfo_json"
+
+    priv fn release_json(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_release_json"
+
+    priv fn proc_json(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_proc_json"
+
+    priv fn network_interfaces_json(
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_network_interfaces_json"
 }
 
 /// Result of a DNS hostname lookup (`family` is `4` for IPv4 or `6` for IPv6).
@@ -222,4 +262,212 @@ pub fn rename_path(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
 /// Copies the file contents from `src` to `dst`.
 pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
     let _ = std.sys.Fs.copy_file(src, dst) catch { e => fail io_failed("copy_file", e) }
+}
+
+priv fn validate_path_input(s: str, label: str, max_len: u64) fails { Error } {
+    if s.is_empty() || s.len() > max_len {
+        fail Error.InvalidInput { detail: "$label must be 1..=$max_len bytes" }
+    }
+    for i in 0..s.len() {
+        if s.byte(i) == 0x00u8 {
+            fail Error.InvalidInput { detail: "$label must not contain NUL bytes" }
+        }
+    }
+}
+
+priv fn str_to_bytes_buf(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Creates a unique temporary directory with the given `prefix` and returns its full path
+/// (with a 6-character random suffix appended).
+///
+/// - **Input constraints:** `prefix` must be `1..=4000` bytes and must not contain NUL bytes.
+/// - **Errors:** fails with `Error.InvalidInput` if `prefix` violates input constraints, or
+///   `Error.IoFailed` if the OS fails to create the directory (e.g. missing parent directory or
+///   permission denied).
+/// - **Platform notes:** uses POSIX `mkdtemp(3)` on Unix and `CreateDirectoryA` with
+///   `SystemFunction036` (`RtlGenRandom`, falling back to xorshift64) on Windows.
+pub fn mkdtemp(prefix: str) -> str needs { Native } fails { Error } {
+    validate_path_input(prefix, "mkdtemp prefix", 4000)?
+    let prefix_bytes = str_to_bytes_buf(prefix)
+    let out_buf = std.bytes.Bytes.zeroed(4096)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.mkdtemp(
+        prefix_bytes.view_of(),
+        mut out_buf.slice_mut(0, 4096),
+        mut out_len,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail Error.IoFailed {
+            detail: bytes_to_str(err_buf.view_of(), err_len.to_u64(), "mkdtemp failed"),
+        }
+    }
+    bytes_to_str(out_buf.view_of(), out_len.to_u64(), "")
+}
+
+/// Changes the permissions of the file or directory at `path` to `mode`.
+///
+/// - **Input constraints:** `path` must be `1..=4000` bytes and must not contain NUL bytes.
+/// - **Errors:** fails with `Error.InvalidInput` if `path` violates input constraints, or
+///   `Error.IoFailed` if the OS call fails (e.g. missing target or permission denied).
+/// - **Platform notes:** on Unix, passes `mode` directly to `chmod(2)`. On Windows, maps the
+///   owner-write bit (`mode & 0x80` / octal `0200`) to `_S_IREAD | _S_IWRITE` when set or
+///   `_S_IREAD` when cleared via `_chmod`.
+pub fn chmod_path(path: str, mode: u32) needs { Native } fails { Error } {
+    validate_path_input(path, "chmod path", 4000)?
+    let path_bytes = str_to_bytes_buf(path)
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.chmod(
+        path_bytes.view_of(),
+        mode,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail Error.IoFailed {
+            detail: bytes_to_str(err_buf.view_of(), err_len.to_u64(), "chmod failed"),
+        }
+    }
+}
+
+/// Returns JSON metadata for the current OS user:
+/// `{"uid":<int>,"gid":<int>,"username":"...","homedir":"...","shell":"..."}`.
+///
+/// - **Fallback:** returns `"{}"` if the native call fails or the payload exceeds 1 MiB across
+///   bounded buffer-growth retries.
+/// - **Platform notes:** on Windows, `uid` and `gid` are `-1`, `homedir` is read from
+///   `USERPROFILE`, and `shell` is read from `COMSPEC`.
+pub fn os_user_json() -> str needs { Native } {
+    let cap: u64 = 1024
+    for _ in 0..3 {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = Native.user_json(mut buf.slice_mut(0, cap), mut out_len)
+        if rc == 0i32 {
+            return bytes_to_str(buf.view_of(), out_len.to_u64(), "{}")
+        }
+        let needed = out_len.to_u64()
+        if rc != -2i32 || needed <= cap || needed > 1048576 {
+            return "{}"
+        }
+        let next_cap = needed + 64
+        cap = if next_cap > 1048576 { 1048576 } else { next_cap }
+    }
+    "{}"
+}
+
+/// Returns JSON system summary:
+/// `{"totalmem":<u64>,"freemem":<u64>,"uptime":<u64>,"loadavg":[<f64>,<f64>,<f64>],"cpus":<u32>,"hostname":"...","platform":"...","arch":"...","release":"..."}`.
+///
+/// - **Fallback:** returns `"{}"` if the native call fails or the payload exceeds 1 MiB across
+///   bounded buffer-growth retries.
+/// - **Platform notes:** on Windows, `loadavg` is always `[0,0,0]`, `platform` is `"win32"`,
+///   and `uptime` is derived from `GetTickCount64()`.
+pub fn os_sysinfo_json() -> str needs { Native } {
+    let cap: u64 = 1024
+    for _ in 0..3 {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = Native.sysinfo_json(mut buf.slice_mut(0, cap), mut out_len)
+        if rc == 0i32 {
+            return bytes_to_str(buf.view_of(), out_len.to_u64(), "{}")
+        }
+        let needed = out_len.to_u64()
+        if rc != -2i32 || needed <= cap || needed > 1048576 {
+            return "{}"
+        }
+        let next_cap = needed + 64
+        cap = if next_cap > 1048576 { 1048576 } else { next_cap }
+    }
+    "{}"
+}
+
+/// Returns JSON OS release metadata:
+/// `{"sysname":"...","release":"...","version":"...","machine":"...","id":"...","name":"...","prettyName":"...","versionId":"..."}`.
+///
+/// - **Fallback:** returns `"{}"` if the native call fails or the payload exceeds 1 MiB across
+///   bounded buffer-growth retries.
+/// - **Platform notes:** reads `/etc/os-release` (or `/usr/lib/os-release`) plus `uname(2)` on
+///   Linux, `sysctlbyname` (`kern.osproductversion` / `kern.osversion`) plus `uname(2)` on macOS,
+///   and `RtlGetVersion` on Windows.
+pub fn os_release_json() -> str needs { Native } {
+    let cap: u64 = 1024
+    for _ in 0..3 {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = Native.release_json(mut buf.slice_mut(0, cap), mut out_len)
+        if rc == 0i32 {
+            return bytes_to_str(buf.view_of(), out_len.to_u64(), "{}")
+        }
+        let needed = out_len.to_u64()
+        if rc != -2i32 || needed <= cap || needed > 1048576 {
+            return "{}"
+        }
+        let next_cap = needed + 64
+        cap = if next_cap > 1048576 { 1048576 } else { next_cap }
+    }
+    "{}"
+}
+
+/// Returns JSON process metadata:
+/// `{"pid":<int>,"ppid":<int>,"cwd":"...","exe":"..."}`.
+///
+/// - **Fallback:** returns `"{}"` if the native call fails or the payload exceeds 1 MiB across
+///   bounded buffer-growth retries.
+/// - **Platform notes:** on Windows, `ppid` is `0`. `exe` is resolved via `/proc/self/exe` on
+///   Linux, `_NSGetExecutablePath` on macOS, and `GetModuleFileNameA` on Windows (or `""` if
+///   unavailable or truncated).
+pub fn os_proc_json() -> str needs { Native } {
+    let cap: u64 = 4096
+    for _ in 0..3 {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = Native.proc_json(mut buf.slice_mut(0, cap), mut out_len)
+        if rc == 0i32 {
+            return bytes_to_str(buf.view_of(), out_len.to_u64(), "{}")
+        }
+        let needed = out_len.to_u64()
+        if rc != -2i32 || needed <= cap || needed > 1048576 {
+            return "{}"
+        }
+        let next_cap = needed + 64
+        cap = if next_cap > 1048576 { 1048576 } else { next_cap }
+    }
+    "{}"
+}
+
+/// Returns JSON map of network interfaces keyed by interface name:
+/// `{"<iface>":[{"address":"...","netmask":"...","family":"IPv4"|"IPv6","mac":"xx:xx:xx:xx:xx:xx","internal":<bool>,"cidr":"<addr>/<prefix>"}], ...}`.
+///
+/// - **Fallback:** returns `"{}"` if the native call fails or the payload exceeds 1 MiB across
+///   bounded buffer-growth retries.
+/// - **Platform notes:** enumerates IPv4/IPv6 addresses via `getifaddrs(3)` on Unix; on Windows,
+///   returns a loopback-only map (`"lo"` with `127.0.0.1/8` and `::1/128`).
+pub fn network_interfaces_json() -> str needs { Native } {
+    let cap: u64 = 4096
+    for _ in 0..3 {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = Native.network_interfaces_json(mut buf.slice_mut(0, cap), mut out_len)
+        if rc == 0i32 {
+            return bytes_to_str(buf.view_of(), out_len.to_u64(), "{}")
+        }
+        let needed = out_len.to_u64()
+        if rc != -2i32 || needed <= cap || needed > 1048576 {
+            return "{}"
+        }
+        let next_cap = needed + 64
+        cap = if next_cap > 1048576 { 1048576 } else { next_cap }
+    }
+    "{}"
 }

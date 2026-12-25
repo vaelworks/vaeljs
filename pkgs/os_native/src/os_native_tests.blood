@@ -288,3 +288,478 @@ test "stat_json follows symlinks and readdir_json escapes special characters via
     push_json_escaped(mut esc, raw.to_str() ?? "")
     assert((esc.to_str() ?? "") == "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\"")
 }
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_json_object(s: str) -> bool {
+    s.len() >= 2 && s.byte(0) == '{' && s.byte(s.len() - 1) == '}'
+}
+
+priv fn json_skip_ws(s: str, mut pos: u64) {
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pos = pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn json_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn json_parse_string(s: str, mut pos: u64) -> Option<str> {
+    if pos >= s.len() || s.byte(pos) != '"' {
+        return .None
+    }
+    pos = pos + 1
+    let raw = std.bytes.Bytes.new()
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == '"' {
+            pos = pos + 1
+            return .Some(raw.to_str() ?? "")
+        }
+        if b < 0x20u8 {
+            return .None
+        }
+        if b == '\\' {
+            pos = pos + 1
+            if pos >= s.len() {
+                return .None
+            }
+            let esc = s.byte(pos)
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+               esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                raw.push_byte('\\')
+                raw.push_byte(esc)
+                pos = pos + 1
+            } else if esc == 'u' {
+                if pos + 4 >= s.len() {
+                    return .None
+                }
+                raw.push_byte('\\')
+                raw.push_byte('u')
+                for k in 1..5 {
+                    let h = s.byte(pos + k)
+                    if !json_is_hex(h) {
+                        return .None
+                    }
+                    raw.push_byte(h)
+                }
+                pos = pos + 5
+            } else {
+                return .None
+            }
+        } else {
+            raw.push_byte(b)
+            pos = pos + 1
+        }
+    }
+    .None
+}
+
+priv fn json_parse_number(s: str, mut pos: u64) -> bool {
+    if pos < s.len() && s.byte(pos) == '-' {
+        pos = pos + 1
+    }
+    if pos >= s.len() {
+        return false
+    }
+    let first = s.byte(pos)
+    if first == '0' {
+        pos = pos + 1
+    } else if first >= '1' && first <= '9' {
+        pos = pos + 1
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            pos = pos + 1
+        }
+    } else {
+        return false
+    }
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos = pos + 1
+        if pos >= s.len() || s.byte(pos) < '0' || s.byte(pos) > '9' {
+            return false
+        }
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            pos = pos + 1
+        }
+    }
+    if pos < s.len() && (s.byte(pos) == 'e' || s.byte(pos) == 'E') {
+        pos = pos + 1
+        if pos < s.len() && (s.byte(pos) == '+' || s.byte(pos) == '-') {
+            pos = pos + 1
+        }
+        if pos >= s.len() || s.byte(pos) < '0' || s.byte(pos) > '9' {
+            return false
+        }
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            pos = pos + 1
+        }
+    }
+    true
+}
+
+priv fn json_parse_literal(s: str, mut pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    pos = pos + lit.len()
+    true
+}
+
+priv fn json_parse_array(s: str, mut pos: u64, depth: u32) -> bool {
+    if pos >= s.len() || s.byte(pos) != '[' {
+        return false
+    }
+    pos = pos + 1
+    json_skip_ws(s, mut pos)
+    if pos < s.len() && s.byte(pos) == ']' {
+        pos = pos + 1
+        return true
+    }
+    while pos < s.len() {
+        if !json_parse_value(s, mut pos, depth + 1u32) {
+            return false
+        }
+        json_skip_ws(s, mut pos)
+        if pos >= s.len() {
+            return false
+        }
+        if s.byte(pos) == ',' {
+            pos = pos + 1
+            json_skip_ws(s, mut pos)
+        } else if s.byte(pos) == ']' {
+            pos = pos + 1
+            return true
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn json_parse_object(s: str, mut pos: u64, depth: u32) -> bool {
+    if pos >= s.len() || s.byte(pos) != '{' {
+        return false
+    }
+    pos = pos + 1
+    json_skip_ws(s, mut pos)
+    if pos < s.len() && s.byte(pos) == '}' {
+        pos = pos + 1
+        return true
+    }
+    let keys = Vec.new<str>()
+    while pos < s.len() {
+        let key = match json_parse_string(s, mut pos) {
+            .Some(k) => k,
+            .None => return false,
+        }
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                return false
+            }
+        }
+        keys.push(key)
+        json_skip_ws(s, mut pos)
+        if pos >= s.len() || s.byte(pos) != ':' {
+            return false
+        }
+        pos = pos + 1
+        json_skip_ws(s, mut pos)
+        if !json_parse_value(s, mut pos, depth + 1u32) {
+            return false
+        }
+        json_skip_ws(s, mut pos)
+        if pos >= s.len() {
+            return false
+        }
+        if s.byte(pos) == ',' {
+            pos = pos + 1
+            json_skip_ws(s, mut pos)
+        } else if s.byte(pos) == '}' {
+            pos = pos + 1
+            return true
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn json_parse_value(s: str, mut pos: u64, depth: u32) -> bool {
+    if depth > 64u32 {
+        return false
+    }
+    json_skip_ws(s, mut pos)
+    if pos >= s.len() {
+        return false
+    }
+    let b = s.byte(pos)
+    if b == '{' {
+        json_parse_object(s, mut pos, depth)
+    } else if b == '[' {
+        json_parse_array(s, mut pos, depth)
+    } else if b == '"' {
+        json_parse_string(s, mut pos).is_some()
+    } else if b == 't' {
+        json_parse_literal(s, mut pos, "true")
+    } else if b == 'f' {
+        json_parse_literal(s, mut pos, "false")
+    } else if b == 'n' {
+        json_parse_literal(s, mut pos, "null")
+    } else if b == '-' || (b >= '0' && b <= '9') {
+        json_parse_number(s, mut pos)
+    } else {
+        false
+    }
+}
+
+priv fn is_valid_json(s: str) -> bool {
+    let pos: u64 = 0
+    if !json_parse_value(s, mut pos, 0u32) {
+        return false
+    }
+    json_skip_ws(s, mut pos)
+    pos == s.len()
+}
+
+test "mkdtemp creates unique temp dirs, chmod_path updates permissions, and errors are validated" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = tmpdir()
+        let sep = if base.len() > 0 && (base.byte(base.len() - 1) == '/' || base.byte(base.len() - 1) == '\\') {
+            ""
+        } else {
+            "/"
+        }
+        let prefix = "$base${sep}vaeljs-os-native-v19-"
+        let dir1 = mkdtemp(prefix)?
+        defer remove_path(dir1, true)?
+        let dir2 = mkdtemp(prefix)?
+        defer remove_path(dir2, true)?
+
+        assert(str_starts_with(dir1, prefix))
+        assert(dir1.len() == prefix.len() + 6)
+        assert(str_starts_with(dir2, prefix))
+        assert(dir2.len() == prefix.len() + 6)
+        assert(dir1 != dir2)
+
+        let dir1_stat = stat_json(dir1)?
+        assert(is_valid_json(dir1_stat))
+        assert(str_contains(dir1_stat, "\"isFile\":false"))
+        assert(str_contains(dir1_stat, "\"isDirectory\":true"))
+
+        let file_path = "$dir1/sample.txt"
+        std.sys.Fs.write(file_path, str_bytes("chmod-test"))?
+        chmod_path(file_path, 0x180u32)?
+        chmod_path(file_path, 0x1a4u32)?
+        chmod_path(dir1, 0x1c0u32)?
+        chmod_path(dir1, 0x1edu32)?
+
+        // InvalidInput cases for mkdtemp
+        let empty_mkdtemp = try {
+            let _ = mkdtemp("")?
+            false
+        } catch {
+            e => match e { .InvalidInput { .. } => true, _ => false },
+        }
+        assert(empty_mkdtemp)
+
+        let nul_buf = std.bytes.Bytes.new()
+        nul_buf.push_str("/tmp/vael")
+        nul_buf.push_byte(0x00u8)
+        nul_buf.push_str("bad")
+        let nul_str = nul_buf.to_str() ?? ""
+        let nul_mkdtemp = try {
+            let _ = mkdtemp(nul_str)?
+            false
+        } catch {
+            e => match e { .InvalidInput { .. } => true, _ => false },
+        }
+        assert(nul_mkdtemp)
+
+        let long_buf = std.bytes.Bytes.with_capacity(4001)
+        for _ in 0..4001 {
+            long_buf.push_byte('a')
+        }
+        let long_str = long_buf.to_str() ?? ""
+        let long_mkdtemp = try {
+            let _ = mkdtemp(long_str)?
+            false
+        } catch {
+            e => match e { .InvalidInput { .. } => true, _ => false },
+        }
+        assert(long_mkdtemp)
+
+        // IoFailed case for mkdtemp (missing parent directory)
+        let missing_parent = try {
+            let _ = mkdtemp("/nonexistent_vaeljs_v19_parent/sub-")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(missing_parent)
+
+        // InvalidInput cases for chmod_path
+        let empty_chmod = try {
+            chmod_path("", 0x1a4u32)?
+            false
+        } catch {
+            e => match e { .InvalidInput { .. } => true, _ => false },
+        }
+        assert(empty_chmod)
+
+        let nul_chmod = try {
+            chmod_path(nul_str, 0x1a4u32)?
+            false
+        } catch {
+            e => match e { .InvalidInput { .. } => true, _ => false },
+        }
+        assert(nul_chmod)
+
+        let long_chmod = try {
+            chmod_path(long_str, 0x1a4u32)?
+            false
+        } catch {
+            e => match e { .InvalidInput { .. } => true, _ => false },
+        }
+        assert(long_chmod)
+
+        // IoFailed case for chmod_path (missing target)
+        let missing_chmod = try {
+            chmod_path("/nonexistent_vaeljs_v19_file", 0x1a4u32)?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(missing_chmod)
+    }
+}
+
+test "os_user_json returns valid user metadata JSON" {
+    assert(!is_valid_json("{\"a\":1,\"a\":2}"))
+    assert(!is_valid_json("{\"a\":1,}"))
+    assert(!is_valid_json("{\"a\":1,5}"))
+    provide { Native } {
+        let j = os_user_json()
+        assert(is_json_object(j))
+        assert(is_valid_json(j))
+        assert(j != "{}")
+        assert(str_contains(j, "\"uid\":"))
+        assert(str_contains(j, "\"gid\":"))
+        assert(str_contains(j, "\"username\":\""))
+        assert(str_contains(j, "\"homedir\":\""))
+        assert(str_contains(j, "\"shell\":\""))
+    }
+}
+
+test "os_sysinfo_json returns valid system summary JSON" {
+    provide { Native } {
+        let j = os_sysinfo_json()
+        assert(is_json_object(j))
+        assert(is_valid_json(j))
+        assert(j != "{}")
+        assert(str_contains(j, "\"totalmem\":"))
+        assert(str_contains(j, "\"freemem\":"))
+        assert(str_contains(j, "\"uptime\":"))
+        assert(str_contains(j, "\"loadavg\":["))
+        assert(str_contains(j, "\"cpus\":"))
+        assert(str_contains(j, "\"hostname\":\""))
+        assert(str_contains(j, "\"platform\":\""))
+        assert(str_contains(j, "\"arch\":\""))
+        assert(str_contains(j, "\"release\":\""))
+        assert(
+            str_contains(j, "\"platform\":\"linux\"") ||
+            str_contains(j, "\"platform\":\"darwin\"") ||
+            str_contains(j, "\"platform\":\"win32\"")
+        )
+    }
+}
+
+test "os_release_json returns valid OS release metadata JSON" {
+    provide { Native } {
+        let j = os_release_json()
+        assert(is_json_object(j))
+        assert(is_valid_json(j))
+        assert(j != "{}")
+        assert(str_contains(j, "\"sysname\":\""))
+        assert(str_contains(j, "\"release\":\""))
+        assert(str_contains(j, "\"version\":\""))
+        assert(str_contains(j, "\"machine\":\""))
+        assert(str_contains(j, "\"id\":\""))
+        assert(str_contains(j, "\"name\":\""))
+        assert(str_contains(j, "\"prettyName\":\""))
+        assert(str_contains(j, "\"versionId\":\""))
+    }
+}
+
+test "os_proc_json returns valid process metadata JSON" {
+    provide { Native } {
+        let j = os_proc_json()
+        assert(is_json_object(j))
+        assert(is_valid_json(j))
+        assert(j != "{}")
+        assert(str_contains(j, "\"pid\":"))
+        assert(!str_contains(j, "\"pid\":0,"))
+        assert(str_contains(j, "\"ppid\":"))
+        assert(str_contains(j, "\"cwd\":\""))
+        assert(str_contains(j, "\"exe\":\""))
+    }
+}
+
+test "network_interfaces_json returns grouped interface map with loopback" {
+    provide { Native } {
+        let j = network_interfaces_json()
+        assert(is_json_object(j))
+        assert(is_valid_json(j))
+        assert(j != "{}")
+        assert(str_contains(j, "\"address\":\""))
+        assert(str_contains(j, "\"netmask\":\""))
+        assert(str_contains(j, "\"family\":\"IPv4\"") || str_contains(j, "\"family\":\"IPv6\""))
+        assert(str_contains(j, "\"mac\":\""))
+        assert(str_contains(j, "\"internal\":true"))
+        assert(str_contains(j, "\"cidr\":\""))
+        assert(str_contains(j, "127.0.0.1") || str_contains(j, "::1"))
+    }
+}

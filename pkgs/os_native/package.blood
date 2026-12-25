@@ -2,6 +2,7 @@
 Package {
     name: "vaeljs.os_native"
     caps: []
+    test_caps: [.Fs, .Env]
     deps: []
     ffi: Ffi {
         symbols: [
@@ -18,7 +19,7 @@ Package {
             libs: []
         }
         windows: Link {
-            libs: ["ws2_32"]
+            libs: ["ws2_32", "advapi32"]
         }
     }
 }
