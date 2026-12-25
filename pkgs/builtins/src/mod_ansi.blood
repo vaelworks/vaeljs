@@ -1,0 +1,2614 @@
+/// Full-parity `vael:ansi` built-in ES module ported from `vaeljs-builtins`.
+namespace vaeljs.builtins
+
+/// Built-in `vael:ansi` v2 ES module source.
+pub const MOD_ANSI_JS: str = """
+// Shared ANSI scanner, display-width, grapheme-cluster, SGR-state, and OSC 8
+// helpers used by both `vael:ansi` and `vael:fmt`.
+//
+// `createAnsiCommon` takes bootstrap-captured string intrinsics so neither
+// factory re-reads mutable prototype methods. Both installers include this one
+// file, so `stripAnsi` and `stripAnsiCode` cannot drift apart.
+function createAnsiCommon(charCodeAt, codePointAt, strSlice) {
+    "use strict";
+
+    function newScanState() {
+        return { oscFrom: -1, dcsFrom: -1 };
+    }
+
+    // CAN (0x18) and SUB (0x1a) abort any control sequence in progress.
+    function isCancelCode(code) {
+        return code === 0x18 || code === 0x1a;
+    }
+
+    // Positive return: a genuine terminator was found and the value is the
+    // complete sequence length. Negative return: the sequence was aborted by
+    // CAN/SUB or a new ESC; the absolute value is the bytes to consume, and the
+    // sequence MUST NOT update OSC/DCS state. Zero: cut off at EOF.
+    function scanOsc(str, idx, from, scanState) {
+        const len = str.length;
+        if (scanState !== undefined && scanState.oscFrom !== -1 && idx >= scanState.oscFrom) {
+            return 0;
+        }
+        let j = from;
+        while (j < len) {
+            const c = charCodeAt(str, j);
+            if (c === 0x07 || c === 0x9c) return j + 1 - idx;
+            if (isCancelCode(c)) return -(j + 1 - idx);
+            if (c === 0x1b) {
+                if (j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
+                return -(j - idx);
+            }
+            j++;
+        }
+        if (scanState !== undefined && scanState.oscFrom === -1) scanState.oscFrom = idx;
+        return 0;
+    }
+
+    function scanDcs(str, idx, from, scanState) {
+        const len = str.length;
+        if (scanState !== undefined && scanState.dcsFrom !== -1 && idx >= scanState.dcsFrom) {
+            return 0;
+        }
+        let j = from;
+        while (j < len) {
+            const c = charCodeAt(str, j);
+            if (c === 0x9c) return j + 1 - idx;
+            if (isCancelCode(c)) return -(j + 1 - idx);
+            if (c === 0x1b) {
+                if (j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
+                return -(j - idx);
+            }
+            j++;
+        }
+        if (scanState !== undefined && scanState.dcsFrom === -1) scanState.dcsFrom = idx;
+        return 0;
+    }
+
+    // Skips embedded C0/DEL controls inside a CSI sequence, terminates it on
+    // CAN/SUB, and yields to a new ESC sequence without consuming its ESC.
+    function scanCsi(str, idx, from) {
+        const len = str.length;
+        let j = from;
+        for (;;) {
+            if (j >= len) return 0;
+            const c = charCodeAt(str, j);
+            if (isCancelCode(c)) return j + 1 - idx;
+            if (c === 0x1b) return j - idx;
+            if (c < 0x20 || c === 0x7f) {
+                j++;
+                continue;
+            }
+            if (c >= 0x30 && c <= 0x3f) {
+                j++;
+                continue;
+            }
+            break;
+        }
+        for (;;) {
+            if (j >= len) return 0;
+            const c = charCodeAt(str, j);
+            if (isCancelCode(c)) return j + 1 - idx;
+            if (c === 0x1b) return j - idx;
+            if (c < 0x20 || c === 0x7f) {
+                j++;
+                continue;
+            }
+            if (c >= 0x20 && c <= 0x2f) {
+                j++;
+                continue;
+            }
+            break;
+        }
+        const c = charCodeAt(str, j);
+        if (isCancelCode(c)) return j + 1 - idx;
+        if (c === 0x1b) return j - idx;
+        if (c < 0x20 || c === 0x7f) {
+            // A trailing C0 inside a parameter/intermediate run is ignored;
+            // find the real final byte after it.
+            let k = j;
+            while (k < len) {
+                const kc = charCodeAt(str, k);
+                if (isCancelCode(kc)) return k + 1 - idx;
+                if (kc === 0x1b) return k - idx;
+                if (kc < 0x20 || kc === 0x7f) {
+                    k++;
+                    continue;
+                }
+                if (kc >= 0x40 && kc <= 0x7e) return k + 1 - idx;
+                return 0;
+            }
+            return 0;
+        }
+        if (c >= 0x40 && c <= 0x7e) return j + 1 - idx;
+        return 0;
+    }
+
+    function matchAnsiAt(str, idx, scanState) {
+        const len = str.length;
+        const first = charCodeAt(str, idx);
+        // 8-bit C1 forms: CSI (9B), OSC (9D), and DCS/SOS/PM/APC (90/98/9E/9F).
+        // The scan starts at idx + 1: the introducer itself is one byte.
+        if (first === 0x9b) return scanCsi(str, idx, idx + 1);
+        if (first === 0x9d) return scanOsc(str, idx, idx + 1, scanState);
+        if (first === 0x90 || first === 0x98 || first === 0x9e || first === 0x9f) {
+            return scanDcs(str, idx, idx + 1, scanState);
+        }
+        if (first !== 0x1b || idx + 1 >= len) return 0;
+
+        const next = charCodeAt(str, idx + 1);
+        if (next === 0x5b) return scanCsi(str, idx, idx + 2);
+        if (next === 0x5d) return scanOsc(str, idx, idx + 2, scanState);
+        if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+            return scanDcs(str, idx, idx + 2, scanState);
+        }
+        if (isCancelCode(next)) return 2;
+        if (next >= 0x20 && next <= 0x2f) {
+            let j = idx + 2;
+            while (j < len) {
+                const c = charCodeAt(str, j);
+                if (c >= 0x20 && c <= 0x2f) {
+                    j++;
+                    continue;
+                }
+                if (c < 0x20 || c === 0x7f) {
+                    if (isCancelCode(c)) return j + 1 - idx;
+                    if (c === 0x1b) return j - idx;
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            if (j < len && charCodeAt(str, j) >= 0x30 && charCodeAt(str, j) <= 0x7e) {
+                return j + 1 - idx;
+            }
+            return 0;
+        }
+        if (next >= 0x30 && next <= 0x7e) {
+            return 2;
+        }
+        return 0;
+    }
+
+    /** Bytes to drop for an unterminated escape introducer at `idx`. */
+    function unterminatedDropLength(str, idx, first) {
+        if (first === 0x1b && idx + 1 < str.length) {
+            const next = charCodeAt(str, idx + 1);
+            if (
+                next === 0x5b ||
+                next === 0x5d ||
+                next === 0x50 ||
+                next === 0x58 ||
+                next === 0x5e ||
+                next === 0x5f ||
+                (next >= 0x20 && next <= 0x2f)
+            ) {
+                return 2;
+            }
+        }
+        return 1;
+    }
+
+    function isAnsiOpenerCode(code) {
+        return code === 0x1b || code === 0x90 || code === 0x98 || code === 0x9b ||
+            code === 0x9d || code === 0x9e || code === 0x9f;
+    }
+
+    function isPreservedC0(code) {
+        return code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x7f;
+    }
+
+    /**
+     * Remove complete ANSI escape/control sequences, unterminated escape
+     * introducers, bare ESC, bare C1 controls (`0x80..0x9F`), and other C0
+     * controls except the preserved text controls TAB (`\\x09`), LF (`\\x0A`),
+     * CR (`\\x0D`), BS (`\\x08`), and DEL (`\\x7F`). Payload text after a dropped
+     * unterminated introducer is kept as literal text.
+     */
+    function strip(input) {
+        let out = "";
+        let last = 0;
+        const scanState = newScanState();
+        for (let i = 0; i < input.length; ) {
+            const c = charCodeAt(input, i);
+            if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+                const matched = isAnsiOpenerCode(c) ? matchAnsiAt(input, i, scanState) : 0;
+                if (matched !== 0) {
+                    if (i > last) out += strSlice(input, last, i);
+                    i += matched > 0 ? matched : -matched;
+                    last = i;
+                    continue;
+                }
+                if (i > last) out += strSlice(input, last, i);
+                i += c === 0x1b ? unterminatedDropLength(input, i, c) : 1;
+                last = i;
+                continue;
+            }
+            if (c < 0x20 && !isPreservedC0(c)) {
+                if (i > last) out += strSlice(input, last, i);
+                i += 1;
+                last = i;
+                continue;
+            }
+            i++;
+        }
+        if (last === 0) return input;
+        if (last < input.length) out += strSlice(input, last, input.length);
+        return out;
+    }
+
+    function isZeroWidthCodePoint(cp) {
+        return (
+            cp === 0x061c ||
+            (cp >= 0x0300 && cp <= 0x036f) ||
+            (cp >= 0x1ab0 && cp <= 0x1aff) ||
+            (cp >= 0x1dc0 && cp <= 0x1dff) ||
+            (cp >= 0x200b && cp <= 0x200f) ||
+            (cp >= 0x202a && cp <= 0x202e) ||
+            (cp >= 0x2060 && cp <= 0x206f) ||
+            (cp >= 0x20d0 && cp <= 0x20ff) ||
+            (cp >= 0xfe00 && cp <= 0xfe0f) ||
+            (cp >= 0xfe20 && cp <= 0xfe2f) ||
+            cp === 0xfeff ||
+            (cp >= 0xe0100 && cp <= 0xe01ef)
+        );
+    }
+
+    function isFormatControl(cp) {
+        return (
+            cp === 0x061c ||
+            (cp >= 0x200b && cp <= 0x200f) ||
+            (cp >= 0x202a && cp <= 0x202e) ||
+            (cp >= 0x2060 && cp <= 0x206f) ||
+            cp === 0xfeff
+        );
+    }
+
+    function isWideCodePoint(cp) {
+        return (
+            (cp >= 0x1100 && cp <= 0x115f) ||
+            cp === 0x2329 ||
+            cp === 0x232a ||
+            (cp >= 0x2e80 && cp <= 0x303e) ||
+            (cp >= 0x3040 && cp <= 0xa4cf) ||
+            (cp >= 0xac00 && cp <= 0xd7a3) ||
+            (cp >= 0xf900 && cp <= 0xfaff) ||
+            (cp >= 0xfe10 && cp <= 0xfe19) ||
+            (cp >= 0xfe30 && cp <= 0xfe6f) ||
+            (cp >= 0xff00 && cp <= 0xff60) ||
+            (cp >= 0xffe0 && cp <= 0xffe6) ||
+            (cp >= 0x1f000 && cp <= 0x1f02f) ||
+            (cp >= 0x1f0a0 && cp <= 0x1f0ff) ||
+            (cp >= 0x1f300 && cp <= 0x1faff) ||
+            (cp >= 0x20000 && cp <= 0x3fffd)
+        );
+    }
+
+    function codePointWidth(cp) {
+        if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return 0;
+        if (isZeroWidthCodePoint(cp)) return 0;
+        if (isWideCodePoint(cp)) return 2;
+        return 1;
+    }
+
+    function isRegionalIndicator(cp) {
+        return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+    }
+
+    function isSkinTone(cp) {
+        return cp >= 0x1f3fb && cp <= 0x1f3ff;
+    }
+
+    function isKeycapBase(cp) {
+        return cp === 0x23 || cp === 0x2a || (cp >= 0x30 && cp <= 0x39);
+    }
+
+    function cpLength(cp) {
+        return cp > 0xffff ? 2 : 1;
+    }
+
+    function isControlBoundaryCodePoint(cp) {
+        return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f);
+    }
+
+    /**
+     * Return `{ end, width }` for the grapheme cluster starting at `index`.
+     * Handles combining marks, VS16, ZWJ sequences, skin-tone modifiers,
+     * regional-indicator flags, and keycap sequences without allocating.
+     * Cluster scanning stops at C0/C1 control boundaries so an extender or ZWJ
+     * sequence can never swallow a paragraph break or ANSI introducer.
+     */
+    function nextCluster(str, index) {
+        const len = str.length;
+        const cp = codePointAt(str, index);
+        if (isControlBoundaryCodePoint(cp)) {
+            return { end: index + cpLength(cp), width: 0 };
+        }
+        let width = codePointWidth(cp);
+        let end = index + cpLength(cp);
+        let keycap = false;
+        let vs16 = false;
+
+        if (isRegionalIndicator(cp) && end < len) {
+            const next = codePointAt(str, end);
+            if (isRegionalIndicator(next)) {
+                end += cpLength(next);
+                width = 2;
+            }
+        }
+
+        while (end < len) {
+            const next = codePointAt(str, end);
+            if (isControlBoundaryCodePoint(next)) break;
+            const nextLen = cpLength(next);
+            if (next === 0xfe0f) {
+                vs16 = true;
+                end += nextLen;
+                continue;
+            }
+            if (next === 0x20e3) {
+                keycap = true;
+                end += nextLen;
+                continue;
+            }
+            if (isSkinTone(next)) {
+                end += nextLen;
+                width = 2;
+                continue;
+            }
+            if (next === 0x200d) {
+                end += nextLen;
+                if (end < len) {
+                    const after = codePointAt(str, end);
+                    if (isControlBoundaryCodePoint(after)) break;
+                    end += cpLength(after);
+                    width = 2;
+                }
+                continue;
+            }
+            if (isZeroWidthCodePoint(next)) {
+                end += nextLen;
+                continue;
+            }
+            break;
+        }
+
+        if (keycap || (vs16 && isKeycapBase(cp))) {
+            width = 2;
+        } else if (vs16 && width === 0) {
+            width = 2;
+        }
+        return { end, width };
+    }
+
+    function isSgrSequence(seq) {
+        if (seq.length < 2 || charCodeAt(seq, seq.length - 1) !== 0x6d) return false;
+        if (charCodeAt(seq, 0) === 0x9b) return true;
+        return seq.length >= 3 &&
+            charCodeAt(seq, 0) === 0x1b &&
+            charCodeAt(seq, 1) === 0x5b;
+    }
+
+    // In-place SGR parameter scanner state. Reused instead of allocating
+    // per-separator group arrays so parsing never touches Array.prototype
+    // numeric setters and stays O(1) extra space.
+    const sgrScratch = {
+        count: 0,
+        p0: 0,
+        p1: 0,
+        p2: 0,
+        p3: 0,
+        p4: 0,
+        p5: 0,
+        digitMask: 0,
+    };
+
+    // Scans one top-level semicolon-delimited group starting at `pos` into the
+    // scalar scratch fields and returns the next index (past the separator or
+    // at `innerEnd`). Digits are capped so huge parameters never become
+    // scientific-notation numbers; callers validate exact ranges. `digitMask`
+    // marks which components actually contained digits so empty components are
+    // never silently treated as 0 in extended-color parameters.
+    function readSgrGroup(seq, pos, innerEnd) {
+        let count = 0;
+        let p0 = 0;
+        let p1 = 0;
+        let p2 = 0;
+        let p3 = 0;
+        let p4 = 0;
+        let p5 = 0;
+        let digitMask = 0;
+        let value = 0;
+        let inNumber = false;
+        let i = pos;
+        let sawSemicolon = false;
+        while (i < innerEnd) {
+            const code = charCodeAt(seq, i);
+            if (code < 0x20 || code === 0x7f) {
+                i++;
+                continue;
+            }
+            if (code >= 0x30 && code <= 0x39) {
+                if (value <= 1000000) {
+                    value = value * 10 + (code - 48);
+                    if (value > 1000000) value = 1000001;
+                }
+                inNumber = true;
+                i++;
+                continue;
+            }
+            if (code === 0x3a || code === 0x3b) {
+                const token = inNumber ? value : 0;
+                if (inNumber && count < 6) digitMask |= 1 << count;
+                if (count === 0) p0 = token;
+                else if (count === 1) p1 = token;
+                else if (count === 2) p2 = token;
+                else if (count === 3) p3 = token;
+                else if (count === 4) p4 = token;
+                else if (count === 5) p5 = token;
+                count++;
+                value = 0;
+                inNumber = false;
+                if (code === 0x3b) {
+                    i++;
+                    sawSemicolon = true;
+                    break;
+                }
+                i++;
+                continue;
+            }
+            i++;
+        }
+        if (!sawSemicolon) {
+            const token = inNumber ? value : 0;
+            if (inNumber && count < 6) digitMask |= 1 << count;
+            if (count === 0) p0 = token;
+            else if (count === 1) p1 = token;
+            else if (count === 2) p2 = token;
+            else if (count === 3) p3 = token;
+            else if (count === 4) p4 = token;
+            else if (count === 5) p5 = token;
+            count++;
+            i = innerEnd;
+        }
+        sgrScratch.count = count;
+        sgrScratch.p0 = p0;
+        sgrScratch.p1 = p1;
+        sgrScratch.p2 = p2;
+        sgrScratch.p3 = p3;
+        sgrScratch.p4 = p4;
+        sgrScratch.p5 = p5;
+        sgrScratch.digitMask = digitMask;
+        return i;
+    }
+
+    // Canonical fixed-slot SGR state: at most 12 bounded scalar slots, so
+    // repeated SGR input cannot grow the replay state or cause O(N^2) output.
+    function newSgrState() {
+        return {
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: null,
+            blink: false,
+            inverse: false,
+            hidden: false,
+            strike: false,
+            overline: false,
+            fg: null,
+            bg: null,
+            underlineColor: null,
+            unknownActive: false,
+        };
+    }
+
+    function resetSgrState(state) {
+        state.bold = false;
+        state.dim = false;
+        state.italic = false;
+        state.underline = null;
+        state.blink = false;
+        state.inverse = false;
+        state.hidden = false;
+        state.strike = false;
+        state.overline = false;
+        state.fg = null;
+        state.bg = null;
+        state.underlineColor = null;
+        state.unknownActive = false;
+    }
+
+    function hasActiveSgr(state) {
+        return (
+            state.bold ||
+            state.dim ||
+            state.italic ||
+            state.underline !== null ||
+            state.blink ||
+            state.inverse ||
+            state.hidden ||
+            state.strike ||
+            state.overline ||
+            state.fg !== null ||
+            state.bg !== null ||
+            state.underlineColor !== null ||
+            state.unknownActive
+        );
+    }
+
+    function updateSgrState(state, seq) {
+        if (!isSgrSequence(seq)) return;
+        let start;
+        if (seq.length >= 3 && charCodeAt(seq, 0) === 0x1b && charCodeAt(seq, 1) === 0x5b) {
+            start = 2;
+        } else if (seq.length >= 2 && charCodeAt(seq, 0) === 0x9b) {
+            start = 1;
+        } else {
+            return;
+        }
+        const innerEnd = seq.length - 1;
+        // Validate the whole payload first: a single unsupported byte makes
+        // the sequence unrecognized without applying any earlier parameters.
+        for (let k = start; k < innerEnd; k++) {
+            const code = charCodeAt(seq, k);
+            if (code < 0x20 || code === 0x7f) continue;
+            if (code >= 0x30 && code <= 0x39) continue;
+            if (code === 0x3a || code === 0x3b) continue;
+            state.unknownActive = true;
+            return;
+        }
+
+        let pos = start;
+        for (;;) {
+            const next = readSgrGroup(seq, pos, innerEnd);
+            const count = sgrScratch.count;
+            const c = sgrScratch.p0;
+            const s1 = sgrScratch.p1;
+            const s2 = sgrScratch.p2;
+            const s3 = sgrScratch.p3;
+            const s4 = sgrScratch.p4;
+            const s5 = sgrScratch.p5;
+            const digits = sgrScratch.digitMask;
+            const hasSubs = count > 1;
+            let endedSemicolon =
+                next > pos && charCodeAt(seq, next - 1) === 0x3b;
+            let nextPos = next;
+            let stop = false;
+
+            if (c === 0) {
+                resetSgrState(state);
+                if (hasSubs) state.unknownActive = true;
+            } else if (c === 38 || c === 48 || c === 58) {
+                let value = null;
+                if (hasSubs) {
+                    if (count === 3 && s1 === 5) {
+                        if ((digits & 0b111) === 0b111 && s2 <= 255) {
+                            value = c + ";5;" + s2;
+                        } else {
+                            state.unknownActive = true;
+                        }
+                    } else if (s1 === 2 && (count === 5 || count === 6)) {
+                        let r;
+                        let g;
+                        let b;
+                        let colorSpaceOk = true;
+                        let digitsOk;
+                        if (count === 5) {
+                            r = s2;
+                            g = s3;
+                            b = s4;
+                            digitsOk = (digits & 0b11111) === 0b11111;
+                        } else {
+                            // The colon RGB form's color-space slot may be
+                            // omitted (defaulting to the implementation's
+                            // default space), but R/G/B must be present.
+                            colorSpaceOk = s2 <= 255;
+                            r = s3;
+                            g = s4;
+                            b = s5;
+                            digitsOk = (digits & 0b111011) === 0b111011;
+                        }
+                        if (
+                            digitsOk &&
+                            colorSpaceOk &&
+                            r <= 255 &&
+                            g <= 255 &&
+                            b <= 255
+                        ) {
+                            value = c + ";2;" + r + ";" + g + ";" + b;
+                        } else {
+                            state.unknownActive = true;
+                        }
+                    } else {
+                        state.unknownActive = true;
+                    }
+                } else if (!endedSemicolon) {
+                    state.unknownActive = true;
+                } else {
+                    const modeStart = next;
+                    const afterMode = readSgrGroup(seq, modeStart, innerEnd);
+                    const modeCount = sgrScratch.count;
+                    const mode = sgrScratch.p0;
+                    const modeDigits = sgrScratch.digitMask;
+                    const modeEnded =
+                        afterMode > modeStart &&
+                        charCodeAt(seq, afterMode - 1) === 0x3b;
+                    if (modeCount !== 1 || (modeDigits & 0b1) === 0) {
+                        state.unknownActive = true;
+                        stop = true;
+                        nextPos = innerEnd;
+                    } else if (mode === 5) {
+                        if (!modeEnded) {
+                            state.unknownActive = true;
+                            endedSemicolon = false;
+                            nextPos = afterMode;
+                        } else {
+                            const afterIndex = readSgrGroup(seq, afterMode, innerEnd);
+                            const indexCount = sgrScratch.count;
+                            const index = sgrScratch.p0;
+                            const indexDigits = sgrScratch.digitMask;
+                            const indexEnded =
+                                afterIndex > afterMode &&
+                                charCodeAt(seq, afterIndex - 1) === 0x3b;
+                            if (
+                                indexCount !== 1 ||
+                                (indexDigits & 0b1) === 0
+                            ) {
+                                state.unknownActive = true;
+                                stop = true;
+                                nextPos = innerEnd;
+                            } else {
+                                if (index <= 255) value = c + ";5;" + index;
+                                else state.unknownActive = true;
+                                nextPos = afterIndex;
+                                endedSemicolon = indexEnded;
+                            }
+                        }
+                    } else if (mode === 2) {
+                        if (!modeEnded) {
+                            state.unknownActive = true;
+                            endedSemicolon = false;
+                            nextPos = afterMode;
+                        } else {
+                            const afterR = readSgrGroup(seq, afterMode, innerEnd);
+                            const rCount = sgrScratch.count;
+                            const r = sgrScratch.p0;
+                            const rDigits = sgrScratch.digitMask;
+                            const rEnded =
+                                afterR > afterMode &&
+                                charCodeAt(seq, afterR - 1) === 0x3b;
+                            if (rCount !== 1 || !rEnded || (rDigits & 0b1) === 0) {
+                                state.unknownActive = true;
+                                stop = true;
+                                nextPos = innerEnd;
+                            } else {
+                                const afterG = readSgrGroup(seq, afterR, innerEnd);
+                                const gCount = sgrScratch.count;
+                                const g = sgrScratch.p0;
+                                const gDigits = sgrScratch.digitMask;
+                                const gEnded =
+                                    afterG > afterR &&
+                                    charCodeAt(seq, afterG - 1) === 0x3b;
+                                if (
+                                    gCount !== 1 ||
+                                    !gEnded ||
+                                    (gDigits & 0b1) === 0
+                                ) {
+                                    state.unknownActive = true;
+                                    stop = true;
+                                    nextPos = innerEnd;
+                                } else {
+                                    const afterB = readSgrGroup(seq, afterG, innerEnd);
+                                    const bCount = sgrScratch.count;
+                                    const b = sgrScratch.p0;
+                                    const bDigits = sgrScratch.digitMask;
+                                    const bEnded =
+                                        afterB > afterG &&
+                                        charCodeAt(seq, afterB - 1) === 0x3b;
+                                    if (bCount !== 1 || (bDigits & 0b1) === 0) {
+                                        state.unknownActive = true;
+                                        stop = true;
+                                        nextPos = innerEnd;
+                                    } else {
+                                        if (r <= 255 && g <= 255 && b <= 255) {
+                                            value = c + ";2;" + r + ";" + g + ";" + b;
+                                        } else {
+                                            state.unknownActive = true;
+                                        }
+                                        nextPos = afterB;
+                                        endedSemicolon = bEnded;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        state.unknownActive = true;
+                        stop = true;
+                        nextPos = innerEnd;
+                    }
+                }
+                if (value !== null) {
+                    if (c === 38) state.fg = value;
+                    else if (c === 48) state.bg = value;
+                    else state.underlineColor = value;
+                }
+            } else if (c === 4) {
+                if (!hasSubs) {
+                    state.underline = "4";
+                } else if (count === 2 && s1 <= 5) {
+                    state.underline = s1 === 0 ? null : "4:" + s1;
+                } else {
+                    state.unknownActive = true;
+                }
+            } else if (hasSubs) {
+                // Any other colon-subparameter form is conservatively
+                // unrecognized so clipping/wrapping still emits a reset.
+                state.unknownActive = true;
+            } else if (c === 1) {
+                state.bold = true;
+            } else if (c === 2) {
+                state.dim = true;
+            } else if (c === 3) {
+                state.italic = true;
+            } else if (c === 5) {
+                state.blink = true;
+            } else if (c === 7) {
+                state.inverse = true;
+            } else if (c === 8) {
+                state.hidden = true;
+            } else if (c === 9) {
+                state.strike = true;
+            } else if (c === 53) {
+                state.overline = true;
+            } else if (c === 22) {
+                state.bold = false;
+                state.dim = false;
+            } else if (c === 23) {
+                state.italic = false;
+            } else if (c === 24) {
+                state.underline = null;
+            } else if (c === 25) {
+                state.blink = false;
+            } else if (c === 27) {
+                state.inverse = false;
+            } else if (c === 28) {
+                state.hidden = false;
+            } else if (c === 29) {
+                state.strike = false;
+            } else if (c === 55) {
+                state.overline = false;
+            } else if (c === 39) {
+                state.fg = null;
+            } else if (c === 49) {
+                state.bg = null;
+            } else if (c === 59) {
+                state.underlineColor = null;
+            } else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97)) {
+                state.fg = "" + c;
+            } else if ((c >= 40 && c <= 47) || (c >= 100 && c <= 107)) {
+                state.bg = "" + c;
+            } else {
+                state.unknownActive = true;
+            }
+
+            if (stop) break;
+            pos = nextPos;
+            if (!endedSemicolon) break;
+        }
+    }
+
+    function sgrStateString(state) {
+        let out = "";
+        if (state.bold) out += "\\x1b[1m";
+        if (state.dim) out += "\\x1b[2m";
+        if (state.italic) out += "\\x1b[3m";
+        if (state.underline !== null) out += "\\x1b[" + state.underline + "m";
+        if (state.blink) out += "\\x1b[5m";
+        if (state.inverse) out += "\\x1b[7m";
+        if (state.hidden) out += "\\x1b[8m";
+        if (state.strike) out += "\\x1b[9m";
+        if (state.overline) out += "\\x1b[53m";
+        if (state.fg !== null) out += "\\x1b[" + state.fg + "m";
+        if (state.bg !== null) out += "\\x1b[" + state.bg + "m";
+        if (state.underlineColor !== null) out += "\\x1b[" + state.underlineColor + "m";
+        return out;
+    }
+
+    /** Return the URI of an OSC 8 hyperlink sequence, or `undefined` if not OSC 8. */
+    function osc8Info(seq) {
+        let bodyStart = -1;
+        if (
+            seq.length >= 4 &&
+            charCodeAt(seq, 0) === 0x1b &&
+            charCodeAt(seq, 1) === 0x5d &&
+            charCodeAt(seq, 2) === 0x38 &&
+            charCodeAt(seq, 3) === 0x3b
+        ) {
+            bodyStart = 4;
+        } else if (
+            seq.length >= 3 &&
+            charCodeAt(seq, 0) === 0x9d &&
+            charCodeAt(seq, 1) === 0x38 &&
+            charCodeAt(seq, 2) === 0x3b
+        ) {
+            bodyStart = 3;
+        } else {
+            return undefined;
+        }
+        let bodyEnd = seq.length;
+        if (bodyEnd > bodyStart && charCodeAt(seq, bodyEnd - 1) === 0x07) {
+            bodyEnd -= 1;
+        } else if (bodyEnd > bodyStart && charCodeAt(seq, bodyEnd - 1) === 0x9c) {
+            bodyEnd -= 1;
+        } else if (
+            bodyEnd - 2 >= bodyStart &&
+            charCodeAt(seq, bodyEnd - 2) === 0x1b &&
+            charCodeAt(seq, bodyEnd - 1) === 0x5c
+        ) {
+            bodyEnd -= 2;
+        } else {
+            // No genuine BEL/ST terminator: an aborted OSC sequence must never
+            // open or close hyperlink state.
+            return undefined;
+        }
+        const body = strSlice(seq, bodyStart, bodyEnd);
+        let semi = -1;
+        for (let i = 0; i < body.length; i++) {
+            if (charCodeAt(body, i) === 0x3b) {
+                semi = i;
+                break;
+            }
+        }
+        if (semi === -1) return undefined;
+        return { uri: strSlice(body, semi + 1) };
+    }
+
+    // An OSC 8 opener longer than this is closed at the first break instead of
+    // replaying a multi-kilobyte sequence on every wrapped line.
+    const MAX_REPLAY_OSC8_BYTES = 2048;
+
+    function newOsc8State() {
+        return { open: false, opener: null };
+    }
+
+    function updateOsc8State(state, seq) {
+        const info = osc8Info(seq);
+        if (info === undefined) return;
+        if (info.uri.length > 0) {
+            state.open = true;
+            state.opener = seq.length <= MAX_REPLAY_OSC8_BYTES ? seq : null;
+        } else {
+            state.open = false;
+            state.opener = null;
+        }
+    }
+
+    return {
+        newScanState,
+        matchAnsiAt,
+        unterminatedDropLength,
+        isAnsiOpenerCode,
+        strip,
+        isZeroWidthCodePoint,
+        isFormatControl,
+        codePointWidth,
+        nextCluster,
+        isSgrSequence,
+        newSgrState,
+        updateSgrState,
+        hasActiveSgr,
+        sgrStateString,
+        newOsc8State,
+        updateOsc8State,
+        osc8Info,
+    };
+}
+
+function installVaelAnsi(host) {
+    "use strict";
+
+    const hostObject = host !== null && typeof host === "object" ? host : null;
+    const hostIntrinsics =
+        hostObject !== null &&
+        hostObject.intrinsics !== null &&
+        typeof hostObject.intrinsics === "object"
+            ? hostObject.intrinsics
+            : null;
+    function bindCall(fn) {
+        return Function.prototype.call.bind(fn);
+    }
+    // The fallback is a thunk: it must never touch a mutable prototype unless
+    // the bootstrap-captured intrinsic bag is actually missing the entry.
+    function pick(name, fallback) {
+        if (hostIntrinsics !== null) {
+            const value = hostIntrinsics[name];
+            if (value !== undefined) return value;
+        }
+        return fallback();
+    }
+    const NativeTypeError = pick("NativeTypeError", () => TypeError);
+    const NativeRangeError = pick("NativeRangeError", () => RangeError);
+    const freeze = pick("freeze", () => Object.freeze);
+    const create = pick("create", () => Object.create);
+    const getPrototypeOf = pick("getPrototypeOf", () => Object.getPrototypeOf);
+    const getOwnPropertyDescriptor = pick("getOwnPropertyDescriptor", () => Object.getOwnPropertyDescriptor);
+    const objectPrototype = pick("objectPrototype", () => Object.prototype);
+    const ownKeys = pick("ownKeys", () => Reflect.ownKeys);
+    const hasOwn = pick("hasOwn", () => bindCall(Object.prototype.hasOwnProperty));
+    const isArray = pick("isArray", () => Array.isArray);
+    const isInteger = pick("isInteger", () => Number.isInteger);
+    const fnCall = pick("fnCall", () => bindCall(Function.prototype.call));
+    const charCodeAt = pick("charCodeAt", () => bindCall(String.prototype.charCodeAt));
+    const codePointAt = pick("codePointAt", () => bindCall(String.prototype.codePointAt));
+    const strSlice = pick("strSlice", () => bindCall(String.prototype.slice));
+    const strIndexOf = pick("strIndexOf", () => bindCall(String.prototype.indexOf));
+    const strIncludes = pick("strIncludes", () => bindCall(String.prototype.includes));
+    const strRepeat = pick("strRepeat", () => bindCall(String.prototype.repeat));
+    const strToLowerCase = pick("strToLowerCase", () => bindCall(String.prototype.toLowerCase));
+    // Null-prototype integer-indexed lists avoid Array.prototype numeric
+    // setters while keeping indexed reads and captured join calls generic.
+    function newList() {
+        const list = create(null);
+        list.length = 0;
+        return list;
+    }
+    function listPush(list, value) {
+        const index = list.length;
+        list[index] = value;
+        list.length = index + 1;
+    }
+
+    const common = createAnsiCommon(charCodeAt, codePointAt, strSlice);
+    const newAnsiScanState = common.newScanState;
+    const matchAnsiAt = common.matchAnsiAt;
+    const unterminatedDropLength = common.unterminatedDropLength;
+    const isAnsiOpenerCode = common.isAnsiOpenerCode;
+    const commonStrip = common.strip;
+    const codePointWidth = common.codePointWidth;
+    const nextCluster = common.nextCluster;
+    const isSgrSequence = common.isSgrSequence;
+    const newSgrState = common.newSgrState;
+    const updateSgrState = common.updateSgrState;
+    const hasActiveSgr = common.hasActiveSgr;
+    const sgrStateString = common.sgrStateString;
+    const newOsc8State = common.newOsc8State;
+    const updateOsc8State = common.updateOsc8State;
+
+    if (host !== undefined && host !== null && typeof host !== "object") {
+        throw new NativeTypeError("vael:ansi host must be an object when provided");
+    }
+    const rawGetEnv = host == null ? undefined : host.getEnv;
+    if (rawGetEnv !== undefined && typeof rawGetEnv !== "function") {
+        throw new NativeTypeError("vael:ansi host.getEnv must be a function");
+    }
+    const rawIsStdoutTty = host == null ? undefined : host.isStdoutTty;
+    if (rawIsStdoutTty !== undefined && typeof rawIsStdoutTty !== "function") {
+        throw new NativeTypeError("vael:ansi host.isStdoutTty must be a function");
+    }
+
+    const getEnv = rawGetEnv === undefined ? () => undefined : rawGetEnv;
+    const isStdoutTty = rawIsStdoutTty === undefined ? () => false : rawIsStdoutTty;
+
+    const ESC = "\\x1b";
+    const CSI = "\\x1b[";
+    const OSC = "\\x1b]";
+    const ST = "\\x1b\\\\";
+    const BEL = "\\x07";
+    const RESET = "\\x1b[0m";
+
+    const ColorLevel = freeze(
+        assignNull({
+            NONE: 0,
+            BASIC: 1,
+            ANSI256: 2,
+            TRUECOLOR: 3,
+        }),
+    );
+
+    const CursorShape = freeze(
+        assignNull({
+            DEFAULT: 0,
+            BLOCK_BLINK: 1,
+            BLOCK: 2,
+            UNDERLINE_BLINK: 3,
+            UNDERLINE: 4,
+            BAR_BLINK: 5,
+            BAR: 6,
+        }),
+    );
+
+    function assignNull(source) {
+        const target = create(null);
+        const keys = ownKeys(source);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            target[key] = source[key];
+        }
+        return target;
+    }
+
+    function readEnv(name) {
+        const value = getEnv(name);
+        return typeof value === "string" ? value : undefined;
+    }
+
+    let colorLevelOverride = undefined;
+    let detectedColorLevel = undefined;
+
+    function setColorLevel(level) {
+        if (level === undefined) {
+            colorLevelOverride = undefined;
+            detectedColorLevel = undefined;
+            return;
+        }
+        if (typeof level !== "number") {
+            throw new NativeTypeError("level must be a number or undefined");
+        }
+        if (!isInteger(level) || level < 0 || level > 3) {
+            throw new NativeRangeError("level must be an integer between 0 and 3");
+        }
+        colorLevelOverride = level;
+        detectedColorLevel = undefined;
+    }
+
+    function computeColorLevel() {
+        const forceColor = readEnv("FORCE_COLOR");
+        if (forceColor !== undefined && forceColor !== "") {
+            const lower = strToLowerCase(forceColor);
+            if (forceColor === "0" || lower === "false") return ColorLevel.NONE;
+            if (forceColor === "1") return ColorLevel.BASIC;
+            if (forceColor === "2") return ColorLevel.ANSI256;
+            if (forceColor === "3") return ColorLevel.TRUECOLOR;
+            return ColorLevel.BASIC;
+        }
+
+        const clicolorForce = readEnv("CLICOLOR_FORCE");
+        if (clicolorForce !== undefined && clicolorForce !== "" && clicolorForce !== "0") {
+            return ColorLevel.BASIC;
+        }
+
+        const noColor = readEnv("NO_COLOR");
+        if (noColor !== undefined && noColor !== "") {
+            return ColorLevel.NONE;
+        }
+
+        const clicolor = readEnv("CLICOLOR");
+        if (clicolor === "0") {
+            return ColorLevel.NONE;
+        }
+
+        const term = readEnv("TERM");
+        if (term !== undefined && strToLowerCase(term) === "dumb") {
+            return ColorLevel.NONE;
+        }
+
+        const ansicon = readEnv("ANSICON");
+        if (ansicon !== undefined && ansicon !== "") {
+            return ColorLevel.BASIC;
+        }
+        const conEmu = readEnv("ConEmuANSI");
+        if (conEmu !== undefined && strToLowerCase(conEmu) === "on") {
+            return ColorLevel.BASIC;
+        }
+
+        if (!isStdoutTty()) {
+            return ColorLevel.NONE;
+        }
+
+        const colorterm = readEnv("COLORTERM");
+        if (colorterm !== undefined) {
+            const lower = strToLowerCase(colorterm);
+            if (lower === "truecolor" || lower === "24bit") {
+                return ColorLevel.TRUECOLOR;
+            }
+        }
+
+        const wtSession = readEnv("WT_SESSION");
+        if (wtSession !== undefined && wtSession !== "") {
+            return ColorLevel.TRUECOLOR;
+        }
+
+        if (term !== undefined && strIncludes(strToLowerCase(term), "256color")) {
+            return ColorLevel.ANSI256;
+        }
+
+        return ColorLevel.BASIC;
+    }
+
+    function detectColorLevel() {
+        if (colorLevelOverride !== undefined) return colorLevelOverride;
+        if (detectedColorLevel === undefined) {
+            detectedColorLevel = computeColorLevel();
+        }
+        return detectedColorLevel;
+    }
+
+    function isColorEnabled() {
+        return detectColorLevel() > ColorLevel.NONE;
+    }
+
+    function assertString(value, name) {
+        if (typeof value !== "string") {
+            throw new NativeTypeError(name + " must be a string");
+        }
+    }
+
+    function assertByte(value, name) {
+        if (typeof value !== "number") {
+            throw new NativeTypeError(name + " must be a number");
+        }
+        if (!isInteger(value) || value < 0 || value > 255) {
+            throw new NativeRangeError(name + " must be an integer between 0 and 255");
+        }
+    }
+
+    function assertNonNegInt(value, name) {
+        if (typeof value !== "number") {
+            throw new NativeTypeError(name + " must be a number");
+        }
+        if (!isInteger(value) || value < 0) {
+            throw new NativeRangeError(name + " must be a non-negative integer");
+        }
+    }
+
+    function assertPosInt(value, name) {
+        if (typeof value !== "number") {
+            throw new NativeTypeError(name + " must be a number");
+        }
+        if (!isInteger(value) || value < 1) {
+            throw new NativeRangeError(name + " must be a positive integer");
+        }
+    }
+
+    function assertInt(value, name) {
+        if (typeof value !== "number") {
+            throw new NativeTypeError(name + " must be a number");
+        }
+        if (!isInteger(value)) {
+            throw new NativeRangeError(name + " must be an integer");
+        }
+    }
+
+    function replaceAllLiteral(str, search, replacement) {
+        let idx = strIndexOf(str, search);
+        if (idx === -1) return str;
+        const searchLen = search.length;
+        let out = "";
+        let last = 0;
+        while (idx !== -1) {
+            out += strSlice(str, last, idx) + replacement;
+            last = idx + searchLen;
+            idx = strIndexOf(str, search, last);
+        }
+        out += strSlice(str, last, str.length);
+        return out;
+    }
+
+    function applySgr(open, close, text) {
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return open + replaceAllLiteral(text, close, close + open) + close;
+    }
+
+    function makeSgr(openCode, closeCode) {
+        const open = CSI + openCode + "m";
+        const close = CSI + closeCode + "m";
+        return function sgrStyle(text) {
+            return applySgr(open, close, text);
+        };
+    }
+
+    const bold = makeSgr(1, 22);
+    const dim = makeSgr(2, 22);
+    const italic = makeSgr(3, 23);
+    const underline = makeSgr(4, 24);
+    const blink = makeSgr(5, 25);
+    const inverse = makeSgr(7, 27);
+    const hidden = makeSgr(8, 28);
+    const strikethrough = makeSgr(9, 29);
+    const overline = makeSgr(53, 55);
+    const reset = makeSgr(0, 0);
+
+    const black = makeSgr(30, 39);
+    const red = makeSgr(31, 39);
+    const green = makeSgr(32, 39);
+    const yellow = makeSgr(33, 39);
+    const blue = makeSgr(34, 39);
+    const magenta = makeSgr(35, 39);
+    const cyan = makeSgr(36, 39);
+    const white = makeSgr(37, 39);
+    const gray = makeSgr(90, 39);
+    const brightBlack = makeSgr(90, 39);
+    const brightRed = makeSgr(91, 39);
+    const brightGreen = makeSgr(92, 39);
+    const brightYellow = makeSgr(93, 39);
+    const brightBlue = makeSgr(94, 39);
+    const brightMagenta = makeSgr(95, 39);
+    const brightCyan = makeSgr(96, 39);
+    const brightWhite = makeSgr(97, 39);
+
+    const bgBlack = makeSgr(40, 49);
+    const bgRed = makeSgr(41, 49);
+    const bgGreen = makeSgr(42, 49);
+    const bgYellow = makeSgr(43, 49);
+    const bgBlue = makeSgr(44, 49);
+    const bgMagenta = makeSgr(45, 49);
+    const bgCyan = makeSgr(46, 49);
+    const bgWhite = makeSgr(47, 49);
+    const bgBrightBlack = makeSgr(100, 49);
+    const bgBrightRed = makeSgr(101, 49);
+    const bgBrightGreen = makeSgr(102, 49);
+    const bgBrightYellow = makeSgr(103, 49);
+    const bgBrightBlue = makeSgr(104, 49);
+    const bgBrightMagenta = makeSgr(105, 49);
+    const bgBrightCyan = makeSgr(106, 49);
+    const bgBrightWhite = makeSgr(107, 49);
+
+    function rgb256(code, text) {
+        assertByte(code, "code");
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return applySgr(CSI + "38;5;" + code + "m", CSI + "39m", text);
+    }
+
+    function bgRgb256(code, text) {
+        assertByte(code, "code");
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return applySgr(CSI + "48;5;" + code + "m", CSI + "49m", text);
+    }
+
+    function rgb24(r, g, b, text) {
+        assertByte(r, "r");
+        assertByte(g, "g");
+        assertByte(b, "b");
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return applySgr(CSI + "38;2;" + r + ";" + g + ";" + b + "m", CSI + "39m", text);
+    }
+
+    function bgRgb24(r, g, b, text) {
+        assertByte(r, "r");
+        assertByte(g, "g");
+        assertByte(b, "b");
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return applySgr(CSI + "48;2;" + r + ";" + g + ";" + b + "m", CSI + "49m", text);
+    }
+
+    function hexDigit(code) {
+        if (code >= 48 && code <= 57) return code - 48;
+        if (code >= 65 && code <= 70) return code - 55;
+        if (code >= 97 && code <= 102) return code - 87;
+        return -1;
+    }
+
+    function parseHex(color) {
+        assertString(color, "color");
+        const raw = color.length > 0 && charCodeAt(color, 0) === 35 ? strSlice(color, 1) : color;
+        if (raw.length === 3) {
+            const d0 = hexDigit(charCodeAt(raw, 0));
+            const d1 = hexDigit(charCodeAt(raw, 1));
+            const d2 = hexDigit(charCodeAt(raw, 2));
+            if (d0 === -1 || d1 === -1 || d2 === -1) {
+                throw new NativeRangeError("invalid hex color");
+            }
+            return [(d0 << 4) | d0, (d1 << 4) | d1, (d2 << 4) | d2];
+        }
+        if (raw.length === 6) {
+            const d0 = hexDigit(charCodeAt(raw, 0));
+            const d1 = hexDigit(charCodeAt(raw, 1));
+            const d2 = hexDigit(charCodeAt(raw, 2));
+            const d3 = hexDigit(charCodeAt(raw, 3));
+            const d4 = hexDigit(charCodeAt(raw, 4));
+            const d5 = hexDigit(charCodeAt(raw, 5));
+            if (d0 === -1 || d1 === -1 || d2 === -1 || d3 === -1 || d4 === -1 || d5 === -1) {
+                throw new NativeRangeError("invalid hex color");
+            }
+            return [(d0 << 4) | d1, (d2 << 4) | d3, (d4 << 4) | d5];
+        }
+        throw new NativeRangeError("invalid hex color");
+    }
+
+    function hex(color, text) {
+        const rgb = parseHex(color);
+        return rgb24(rgb[0], rgb[1], rgb[2], text);
+    }
+
+    function bgHex(color, text) {
+        const rgb = parseHex(color);
+        return bgRgb24(rgb[0], rgb[1], rgb[2], text);
+    }
+
+    const FG_NAMED = assignNull({
+        black: 30,
+        red: 31,
+        green: 32,
+        yellow: 33,
+        blue: 34,
+        magenta: 35,
+        cyan: 36,
+        white: 37,
+        gray: 90,
+        brightBlack: 90,
+        brightRed: 91,
+        brightGreen: 92,
+        brightYellow: 93,
+        brightBlue: 94,
+        brightMagenta: 95,
+        brightCyan: 96,
+        brightWhite: 97,
+    });
+
+    const BG_NAMED = assignNull({
+        black: 40,
+        red: 41,
+        green: 42,
+        yellow: 43,
+        blue: 44,
+        magenta: 45,
+        cyan: 46,
+        white: 47,
+        gray: 100,
+        brightBlack: 100,
+        brightRed: 101,
+        brightGreen: 102,
+        brightYellow: 103,
+        brightBlue: 104,
+        brightMagenta: 105,
+        brightCyan: 106,
+        brightWhite: 107,
+    });
+
+    const STYLE_ALLOWED_KEYS = assignNull({
+        bold: true,
+        dim: true,
+        italic: true,
+        underline: true,
+        blink: true,
+        inverse: true,
+        hidden: true,
+        strikethrough: true,
+        overline: true,
+        fg: true,
+        bg: true,
+    });
+
+    const STYLE_MODIFIERS = [
+        ["bold", bold],
+        ["dim", dim],
+        ["italic", italic],
+        ["underline", underline],
+        ["blink", blink],
+        ["inverse", inverse],
+        ["hidden", hidden],
+        ["strikethrough", strikethrough],
+        ["overline", overline],
+    ];
+
+    function assertPlainOptions(options, name) {
+        if (options === null || typeof options !== "object" || isArray(options)) {
+            throw new NativeTypeError(name + " must be a plain object");
+        }
+        const proto = getPrototypeOf(options);
+        if (proto !== null && proto !== objectPrototype) {
+            throw new NativeTypeError(name + " must be a plain object");
+        }
+    }
+
+    // Existing `ansi.test.js` TOCTOU tests require one own getter invocation to
+    // supply the value, so a present own accessor is called once with the
+    // receiver as `this`; a setter-only or non-callable accessor is treated as
+    // absent (undefined). Option descriptors are snapshotted by `style` before
+    // any getter runs so reentrant mutation cannot change later reads.
+    function descriptorValue(descriptor, receiver) {
+        if (descriptor === undefined) return undefined;
+        if (hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) {
+            const getter = hasOwn(descriptor, "get") ? descriptor.get : undefined;
+            if (typeof getter !== "function") return undefined;
+            return fnCall(getter, receiver);
+        }
+        return hasOwn(descriptor, "value") ? descriptor.value : undefined;
+    }
+
+    function readOption(options, key) {
+        return descriptorValue(getOwnPropertyDescriptor(options, key), options);
+    }
+
+    function resolveColorSpec(spec, isBg) {
+        const label = isBg ? "bg" : "fg";
+        if (typeof spec === "string") {
+            if (spec.length > 0 && charCodeAt(spec, 0) === 35) {
+                const rgb = parseHex(spec);
+                const open = CSI + (isBg ? "48" : "38") + ";2;" + rgb[0] + ";" + rgb[1] + ";" + rgb[2] + "m";
+                const close = CSI + (isBg ? "49" : "39") + "m";
+                return [open, close];
+            }
+            const table = isBg ? BG_NAMED : FG_NAMED;
+            if (hasOwn(table, spec)) {
+                return [CSI + table[spec] + "m", CSI + (isBg ? "49" : "39") + "m"];
+            }
+            throw new NativeRangeError("unknown " + label + " color: " + spec);
+        }
+        if (typeof spec === "number") {
+            assertByte(spec, label);
+            return [CSI + (isBg ? "48" : "38") + ";5;" + spec + "m", CSI + (isBg ? "49" : "39") + "m"];
+        }
+        if (isArray(spec)) {
+            if (spec.length !== 3) {
+                throw new NativeRangeError(label + " RGB tuple must have 3 elements");
+            }
+            const d0 = getOwnPropertyDescriptor(spec, 0);
+            const d1 = getOwnPropertyDescriptor(spec, 1);
+            const d2 = getOwnPropertyDescriptor(spec, 2);
+            if (d0 === undefined || d1 === undefined || d2 === undefined) {
+                throw new NativeTypeError(label + " RGB tuple elements must be own properties");
+            }
+            const r = descriptorValue(d0, spec);
+            const g = descriptorValue(d1, spec);
+            const b = descriptorValue(d2, spec);
+            assertByte(r, label + "[0]");
+            assertByte(g, label + "[1]");
+            assertByte(b, label + "[2]");
+            return [
+                CSI + (isBg ? "48" : "38") + ";2;" + r + ";" + g + ";" + b + "m",
+                CSI + (isBg ? "49" : "39") + "m",
+            ];
+        }
+        throw new NativeTypeError(label + " must be a color name, hex string, 0..255 number, or [r, g, b] tuple");
+    }
+
+    function style(text, options) {
+        assertString(text, "text");
+        if (options === undefined) return text;
+        assertPlainOptions(options, "options");
+
+        const keys = ownKeys(options);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (typeof key !== "string" || !hasOwn(STYLE_ALLOWED_KEYS, key)) {
+                throw new NativeTypeError("unknown style option");
+            }
+        }
+
+        // Snapshot every option descriptor before invoking any own getter so a
+        // reentrant getter cannot change the fields later reads observe.
+        const modifierDescriptors = newList();
+        for (let i = 0; i < STYLE_MODIFIERS.length; i++) {
+            listPush(
+                modifierDescriptors,
+                getOwnPropertyDescriptor(options, STYLE_MODIFIERS[i][0]),
+            );
+        }
+        const fgDescriptor = getOwnPropertyDescriptor(options, "fg");
+        const bgDescriptor = getOwnPropertyDescriptor(options, "bg");
+
+        const activeModifiers = newList();
+        for (let i = 0; i < STYLE_MODIFIERS.length; i++) {
+            const entry = STYLE_MODIFIERS[i];
+            const name = entry[0];
+            const value = descriptorValue(modifierDescriptors[i], options);
+            if (value !== undefined) {
+                if (typeof value !== "boolean") {
+                    throw new NativeTypeError(name + " option must be a boolean");
+                }
+                if (value) {
+                    listPush(activeModifiers, entry[1]);
+                }
+            }
+        }
+
+        let fgPair = null;
+        const fg = descriptorValue(fgDescriptor, options);
+        if (fg !== undefined) {
+            fgPair = resolveColorSpec(fg, false);
+        }
+        let bgPair = null;
+        const bg = descriptorValue(bgDescriptor, options);
+        if (bg !== undefined) {
+            bgPair = resolveColorSpec(bg, true);
+        }
+
+        if (text.length === 0) return "";
+
+        let result = text;
+        if (fgPair !== null) {
+            result = applySgr(fgPair[0], fgPair[1], result);
+        }
+        if (bgPair !== null) {
+            result = applySgr(bgPair[0], bgPair[1], result);
+        }
+        for (let i = activeModifiers.length - 1; i >= 0; i--) {
+            result = activeModifiers[i](result);
+        }
+        return result;
+    }
+
+    function fg(color, text) {
+        const pair = resolveColorSpec(color, false);
+        return applySgr(pair[0], pair[1], text);
+    }
+
+    function bg(color, text) {
+        const pair = resolveColorSpec(color, true);
+        return applySgr(pair[0], pair[1], text);
+    }
+
+    function rgb(spec, text) {
+        if (spec === null || typeof spec !== "object" || isArray(spec)) {
+            throw new NativeTypeError("rgb spec must be an object with r, g, b");
+        }
+        const r = spec.r;
+        const g = spec.g;
+        const b = spec.b;
+        assertByte(r, "r");
+        assertByte(g, "g");
+        assertByte(b, "b");
+        assertString(text, "text");
+        if (text.length === 0) return "";
+        return applySgr(CSI + "38;2;" + r + ";" + g + ";" + b + "m", CSI + "39m", text);
+    }
+
+    function cursorUp(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "A";
+    }
+
+    function cursorDown(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "B";
+    }
+
+    function cursorForward(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "C";
+    }
+
+    function cursorBack(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "D";
+    }
+
+    function cursorNextLine(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "E";
+    }
+
+    function cursorPrevLine(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "F";
+    }
+
+    function cursorHorizontalAbsolute(col) {
+        const c = col === undefined ? 1 : col;
+        assertPosInt(c, "col");
+        return CSI + c + "G";
+    }
+
+    function cursorTo(col, row) {
+        assertPosInt(col, "col");
+        if (row === undefined) {
+            return CSI + col + "G";
+        }
+        assertPosInt(row, "row");
+        return CSI + row + ";" + col + "H";
+    }
+
+    function cursorMove(dx, dy) {
+        assertInt(dx, "dx");
+        const y = dy === undefined ? 0 : dy;
+        assertInt(y, "dy");
+        let out = "";
+        if (dx > 0) out += CSI + dx + "C";
+        else if (dx < 0) out += CSI + (-dx) + "D";
+        if (y > 0) out += CSI + y + "B";
+        else if (y < 0) out += CSI + (-y) + "A";
+        return out;
+    }
+
+    function cursorHome() {
+        return CSI + "H";
+    }
+
+    function cursorSave() {
+        return ESC + "7";
+    }
+
+    function cursorRestore() {
+        return ESC + "8";
+    }
+
+    function cursorHide() {
+        return CSI + "?25l";
+    }
+
+    function cursorShow() {
+        return CSI + "?25h";
+    }
+
+    function cursorShape(shape) {
+        const value = shape === undefined ? CursorShape.DEFAULT : shape;
+        assertInt(value, "shape");
+        if (value < 0 || value > 6) {
+            throw new NativeRangeError("shape must be between 0 and 6");
+        }
+        return CSI + value + " q";
+    }
+
+    function eraseScreen() {
+        return CSI + "2J";
+    }
+
+    function eraseScreenToEnd() {
+        return CSI + "0J";
+    }
+
+    function eraseScreenToStart() {
+        return CSI + "1J";
+    }
+
+    function eraseScrollback() {
+        return CSI + "3J";
+    }
+
+    function clearScreen() {
+        return CSI + "2J" + CSI + "3J" + CSI + "H";
+    }
+
+    function eraseLine() {
+        return CSI + "2K";
+    }
+
+    function eraseLineToEnd() {
+        return CSI + "0K";
+    }
+
+    function eraseLineToStart() {
+        return CSI + "1K";
+    }
+
+    function eraseLines(count) {
+        assertNonNegInt(count, "count");
+        if (count === 0) return "";
+        let out = "";
+        for (let i = 0; i < count; i++) {
+            if (i > 0) out += CSI + "1A";
+            out += CSI + "2K";
+        }
+        return out + CSI + "G";
+    }
+
+    function scrollUp(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "S";
+    }
+
+    function scrollDown(n) {
+        const count = n === undefined ? 1 : n;
+        assertNonNegInt(count, "n");
+        return count === 0 ? "" : CSI + count + "T";
+    }
+
+    function enterAltScreen() {
+        return CSI + "?1049h";
+    }
+
+    function exitAltScreen() {
+        return CSI + "?1049l";
+    }
+
+    function enableLineWrap() {
+        return CSI + "?7h";
+    }
+
+    function disableLineWrap() {
+        return CSI + "?7l";
+    }
+
+    function sanitizeOscText(str) {
+        const stripped = stripAnsi(str);
+        let out = "";
+        let start = 0;
+        for (let i = 0; i < stripped.length; ) {
+            const codePoint = codePointAt(stripped, i);
+            const width = codePoint > 0xffff ? 2 : 1;
+            const code = charCodeAt(stripped, i);
+            if (
+                code <= 0x1f ||
+                (code >= 0x7f && code <= 0x9f) ||
+                common.isFormatControl(codePoint)
+            ) {
+                if (i > start) out += strSlice(stripped, start, i);
+                start = i + width;
+            }
+            i += width;
+        }
+        if (start === 0) return stripped;
+        if (start < stripped.length) out += strSlice(stripped, start, stripped.length);
+        return out;
+    }
+
+    function sanitizeOscParamValue(str) {
+        const clean = sanitizeOscText(str);
+        let out = "";
+        let start = 0;
+        for (let i = 0; i < clean.length; i++) {
+            const code = charCodeAt(clean, i);
+            if (code === 0x3b || code === 0x3a) {
+                if (i > start) out += strSlice(clean, start, i);
+                start = i + 1;
+            }
+        }
+        if (start === 0) return clean;
+        if (start < clean.length) out += strSlice(clean, start, clean.length);
+        return out;
+    }
+
+    function setTitle(title) {
+        assertString(title, "title");
+        return OSC + "0;" + sanitizeOscText(title) + BEL;
+    }
+
+    function hyperlink(text, url, id, options) {
+        assertString(text, "text");
+        assertString(url, "url");
+        let rawLabel = false;
+        if (options !== undefined) {
+            assertPlainOptions(options, "options");
+            const raw = readOption(options, "rawLabel");
+            if (raw !== undefined) {
+                if (typeof raw !== "boolean") {
+                    throw new NativeTypeError("options.rawLabel must be a boolean");
+                }
+                rawLabel = raw;
+            }
+        }
+        let params = "";
+        if (id !== undefined) {
+            assertString(id, "id");
+            const cleanId = sanitizeOscParamValue(id);
+            if (cleanId.length > 0) {
+                params = "id=" + cleanId;
+            }
+        }
+        const cleanUrl = sanitizeOscText(url);
+        const label = rawLabel ? text : sanitizeOscText(text);
+        return OSC + "8;" + params + ";" + cleanUrl + ST + label + OSC + "8;;" + ST;
+    }
+
+    function syncOutputStart() {
+        return CSI + "?2026h";
+    }
+
+    function syncOutputEnd() {
+        return CSI + "?2026l";
+    }
+
+    function syncOutput(content) {
+        assertString(content, "content");
+        return CSI + "?2026h" + content + CSI + "?2026l";
+    }
+
+    function beep() {
+        return BEL;
+    }
+
+    function stripAnsi(input) {
+        assertString(input, "input");
+        return commonStrip(input);
+    }
+
+    // A positive match can still be an incomplete CSI/intermediate sequence
+    // when the scanner yields to a following ESC without a final byte.
+    function isYieldedAnsiMatch(input, i, matched, c) {
+        const end = i + matched;
+        if (end >= input.length) return false;
+        const last = charCodeAt(input, end - 1);
+        if (last === 0x18 || last === 0x1a) return false;
+        if (c === 0x9b || (c === 0x1b && charCodeAt(input, i + 1) === 0x5b)) {
+            if (c === 0x1b && matched === 2) return true;
+            return last < 0x40 || last > 0x7e;
+        }
+        if (
+            c === 0x1b &&
+            charCodeAt(input, i + 1) >= 0x20 &&
+            charCodeAt(input, i + 1) <= 0x2f
+        ) {
+            return last < 0x30 || last > 0x7e;
+        }
+        return false;
+    }
+
+    // Removes aborted control-string prefixes (negative-length scanOsc/scanDcs
+    // results) and unmatched/incomplete escape introducers in a single O(N)
+    // forward pass. Complete sequences stay in the retained chunks; dropping
+    // an aborted prefix can therefore never splice a preceding unmatched ESC
+    // into a newly formed control sequence. Returns the original string
+    // unchanged when nothing was dropped so callers keep a true fast path.
+    function dropAbortedControlStrings(input) {
+        const scanState = newAnsiScanState();
+        let out = "";
+        let chunkStart = 0;
+        let changed = false;
+        for (let i = 0; i < input.length; ) {
+            const c = charCodeAt(input, i);
+            if (!isAnsiOpenerCode(c)) {
+                i++;
+                continue;
+            }
+            const matched = matchAnsiAt(input, i, scanState);
+            if (matched > 0 && !isYieldedAnsiMatch(input, i, matched, c)) {
+                i += matched;
+                continue;
+            }
+            if (i > chunkStart) out += strSlice(input, chunkStart, i);
+            changed = true;
+            if (matched < 0) {
+                i += -matched;
+            } else {
+                // Bare/unmatched ESC, incomplete introducer, or a CSI cut off
+                // by a following ESC: drop only the introducer and keep any
+                // following bytes as literal text.
+                i += unterminatedDropLength(input, i, c);
+            }
+            chunkStart = i;
+        }
+        if (!changed) return input;
+        if (chunkStart < input.length) out += strSlice(input, chunkStart, input.length);
+        return out;
+    }
+
+    function visibleWidth(input) {
+        assertString(input, "input");
+        const plain = stripAnsi(input);
+        let width = 0;
+        for (let i = 0; i < plain.length; ) {
+            const cluster = nextCluster(plain, i);
+            width += cluster.width;
+            i = cluster.end;
+        }
+        return width;
+    }
+
+    const OSC8_CLOSE = OSC + "8;;" + ST;
+    const MAX_WRAP_OUTPUT_CHARS = 4 * 1024 * 1024;
+
+    function sliceByVisibleWidth(str, maxWidth) {
+        let out = "";
+        let width = 0;
+        let sawSgr = false;
+        const active = newSgrState();
+        const scanState = newAnsiScanState();
+        const pendingScanState = newAnsiScanState();
+        let pendingAnsi = "";
+        const osc8 = newOsc8State();
+        for (let i = 0; i < str.length; ) {
+            const c = charCodeAt(str, i);
+            if (isAnsiOpenerCode(c)) {
+                const matched = matchAnsiAt(str, i, scanState);
+                if (matched !== 0) {
+                    if (matched < 0) {
+                        // Drop an aborted control-string prefix so a later
+                        // terminator can never complete it in the output.
+                        i += -matched;
+                        continue;
+                    }
+                    const seqLen = matched;
+                    const seq = strSlice(str, i, i + seqLen);
+                    pendingAnsi += seq;
+                    i += seqLen;
+                    continue;
+                }
+                i += unterminatedDropLength(str, i, c);
+                continue;
+            }
+            const cluster = nextCluster(str, i);
+            if (maxWidth === 0 || width + cluster.width > maxWidth) {
+                break;
+            }
+            if (pendingAnsi.length > 0) {
+                out += pendingAnsi;
+                for (let p = 0; p < pendingAnsi.length; ) {
+                    const pc = charCodeAt(pendingAnsi, p);
+                    if (isAnsiOpenerCode(pc)) {
+                        const pm = matchAnsiAt(pendingAnsi, p, pendingScanState);
+                        if (pm > 0) {
+                            const pseq = strSlice(pendingAnsi, p, p + pm);
+                            if (isSgrSequence(pseq)) {
+                                sawSgr = true;
+                                updateSgrState(active, pseq);
+                            }
+                            updateOsc8State(osc8, pseq);
+                            p += pm;
+                            continue;
+                        }
+                        p += unterminatedDropLength(pendingAnsi, p, pc);
+                        continue;
+                    }
+                    p++;
+                }
+                pendingAnsi = "";
+            }
+            out += strSlice(str, i, cluster.end);
+            width += cluster.width;
+            i = cluster.end;
+        }
+        return {
+            text: out,
+            activeCount: hasActiveSgr(active) ? 1 : 0,
+            sawSgr,
+            osc8Open: osc8.open,
+        };
+    }
+
+    function truncate(input, maxWidth, options) {
+        assertString(input, "input");
+        assertNonNegInt(maxWidth, "maxWidth");
+
+        let ellipsis = "…";
+        if (options !== undefined) {
+            assertPlainOptions(options, "options");
+            const rawEllipsis = readOption(options, "ellipsis");
+            if (rawEllipsis !== undefined) {
+                assertString(rawEllipsis, "options.ellipsis");
+                ellipsis = rawEllipsis;
+            }
+        }
+
+        if (visibleWidth(input) <= maxWidth) {
+            return dropAbortedControlStrings(input);
+        }
+
+        const ellipsisWidth = visibleWidth(ellipsis);
+        if (maxWidth <= ellipsisWidth) {
+            // Degenerate slot: clip the input instead of discarding it for an
+            // ellipsis that cannot fit.
+            const sliced = sliceByVisibleWidth(input, maxWidth);
+            let result = sliced.text;
+            if (sliced.osc8Open) result += OSC8_CLOSE;
+            if (sliced.activeCount > 0) result += RESET;
+            return result;
+        }
+
+        const targetWidth = maxWidth - ellipsisWidth;
+        const prefix = sliceByVisibleWidth(input, targetWidth);
+        let result = prefix.text;
+        if (prefix.osc8Open) result += OSC8_CLOSE;
+        result += ellipsis;
+        if (prefix.activeCount > 0) {
+            result += RESET;
+        }
+        return result;
+    }
+
+    const WRAP_OUTPUT_CHUNK_CHARS = 64 * 1024;
+
+    function wrap(input, maxWidth, options) {
+        assertString(input, "input");
+        assertPosInt(maxWidth, "maxWidth");
+
+        let hard = true;
+        if (options !== undefined) {
+            assertPlainOptions(options, "options");
+            const rawHard = readOption(options, "hard");
+            if (rawHard !== undefined) {
+                if (typeof rawHard !== "boolean") {
+                    throw new NativeTypeError("options.hard must be a boolean");
+                }
+                hard = rawHard;
+            }
+        }
+
+        // Reject inputs that can never fit the output budget before parsing
+        // tokens or control strings.
+        if (input.length > MAX_WRAP_OUTPUT_CHARS) {
+            throw new NativeRangeError("wrapped output exceeds the maximum length");
+        }
+
+        const activeSgr = newSgrState();
+        const activeOsc8 = newOsc8State();
+        let totalChars = 0;
+        let lineCount = 0;
+        let output = "";
+        let outputChunk = "";
+        let curLine = "";
+        let curWidth = 0;
+
+        function reserveChars(count) {
+            if (count <= 0) return;
+            if (totalChars > MAX_WRAP_OUTPUT_CHARS - count) {
+                throw new NativeRangeError("wrapped output exceeds the maximum length");
+            }
+            totalChars += count;
+        }
+
+        function reopenText() {
+            return (
+                sgrStateString(activeSgr) +
+                (activeOsc8.opener !== null ? activeOsc8.opener : "")
+            );
+        }
+
+        function appendLine(piece) {
+            if (piece.length === 0) return;
+            reserveChars(piece.length);
+            curLine += piece;
+        }
+
+        function sealLine() {
+            if (lineCount > 0) {
+                reserveChars(1);
+                outputChunk += "\\n";
+            }
+            outputChunk += curLine;
+            if (outputChunk.length >= WRAP_OUTPUT_CHUNK_CHARS) {
+                output += outputChunk;
+                outputChunk = "";
+            }
+            lineCount++;
+            curWidth = 0;
+        }
+
+        function endLine() {
+            if (activeOsc8.open) {
+                appendLine(OSC8_CLOSE);
+                // An opener too long to replay is closed once at the break
+                // and not carried onto later lines.
+                if (activeOsc8.opener === null) activeOsc8.open = false;
+            }
+            if (hasActiveSgr(activeSgr)) appendLine(RESET);
+            sealLine();
+            curLine = "";
+            curWidth = 0;
+        }
+
+        function closeLine() {
+            endLine();
+            appendLine(reopenText());
+        }
+
+        // Streaming paragraph processor: only the current whitespace run and
+        // the current word's pieces are retained, so separator-heavy
+        // paragraphs need O(1) working set beyond the chunked output string.
+        let mode = 0; // 0 idle, 1 space run, 2 word
+        let paragraphStarted = false;
+        let paragraphTokenCount = 0;
+        let pendingSpace = false;
+        let spaceRaw = "";
+        let spaceWidth = 0;
+        let spaceAnsi = newList();
+        let wordKinds = newList();
+        let wordValues = newList();
+        let wordWidths = newList();
+        let wordPieceCount = 0;
+        let wordWidth = 0;
+
+        function ensureParagraph() {
+            if (!paragraphStarted) {
+                appendLine(reopenText());
+                paragraphStarted = true;
+            }
+        }
+
+        function addWordPiece(kind, pieceValue, pieceWidth) {
+            const index = wordPieceCount;
+            wordKinds[index] = kind;
+            wordValues[index] = pieceValue;
+            wordWidths[index] = pieceWidth;
+            wordPieceCount = index + 1;
+            wordWidth += pieceWidth;
+        }
+
+        function startWord(pieceValue, pieceWidth) {
+            wordPieceCount = 0;
+            wordWidth = 0;
+            addWordPiece(0, pieceValue, pieceWidth);
+        }
+
+        function applySpaceAnsi() {
+            for (let a = 0; a < spaceAnsi.length; a++) {
+                updateSgrState(activeSgr, spaceAnsi[a]);
+                updateOsc8State(activeOsc8, spaceAnsi[a]);
+            }
+        }
+
+        function processSpaceRun(raw, runWidth, hasNext, nextWordWidth) {
+            if (curWidth === 0) {
+                if (runWidth <= maxWidth) {
+                    appendLine(raw);
+                    curWidth += runWidth;
+                    applySpaceAnsi();
+                } else {
+                    for (let a = 0; a < spaceAnsi.length; a++) {
+                        appendLine(spaceAnsi[a]);
+                        updateSgrState(activeSgr, spaceAnsi[a]);
+                        updateOsc8State(activeOsc8, spaceAnsi[a]);
+                    }
+                }
+            } else if (
+                hasNext &&
+                curWidth + runWidth + nextWordWidth <= maxWidth
+            ) {
+                appendLine(raw);
+                curWidth += runWidth;
+                applySpaceAnsi();
+            } else if (!hasNext) {
+                if (curWidth + runWidth <= maxWidth) {
+                    appendLine(raw);
+                    curWidth += runWidth;
+                    applySpaceAnsi();
+                } else {
+                    for (let a = 0; a < spaceAnsi.length; a++) {
+                        appendLine(spaceAnsi[a]);
+                        updateSgrState(activeSgr, spaceAnsi[a]);
+                        updateOsc8State(activeOsc8, spaceAnsi[a]);
+                    }
+                }
+            } else {
+                endLine();
+                applySpaceAnsi();
+                appendLine(reopenText());
+            }
+        }
+
+        function processWordRun() {
+            if (curWidth > 0 && curWidth + wordWidth > maxWidth) {
+                closeLine();
+            }
+            if (!hard || wordWidth <= maxWidth) {
+                for (let w = 0; w < wordPieceCount; w++) {
+                    const value = wordValues[w];
+                    appendLine(value);
+                    curWidth += wordWidths[w];
+                    if (wordKinds[w] === 1) {
+                        updateSgrState(activeSgr, value);
+                        updateOsc8State(activeOsc8, value);
+                    }
+                }
+                return;
+            }
+            for (let w = 0; w < wordPieceCount; w++) {
+                const value = wordValues[w];
+                if (wordKinds[w] === 1) {
+                    appendLine(value);
+                    updateSgrState(activeSgr, value);
+                    updateOsc8State(activeOsc8, value);
+                    continue;
+                }
+                const text = value;
+                let offset = 0;
+                while (offset < text.length) {
+                    const cluster = nextCluster(text, offset);
+                    if (curWidth > 0 && curWidth + cluster.width > maxWidth) {
+                        closeLine();
+                    }
+                    appendLine(strSlice(text, offset, cluster.end));
+                    curWidth += cluster.width;
+                    offset = cluster.end;
+                }
+            }
+        }
+
+        function finishWord() {
+            if (pendingSpace) {
+                processSpaceRun(spaceRaw, spaceWidth, true, wordWidth);
+                pendingSpace = false;
+                spaceRaw = "";
+                spaceWidth = 0;
+                spaceAnsi = newList();
+            }
+            processWordRun();
+            wordKinds = newList();
+            wordValues = newList();
+            wordWidths = newList();
+            wordPieceCount = 0;
+            wordWidth = 0;
+            mode = 0;
+        }
+
+        function startSpaceRun(pieceValue, pieceWidth) {
+            spaceRaw = pieceValue;
+            spaceWidth = pieceWidth;
+            spaceAnsi = newList();
+            mode = 1;
+        }
+
+        function finishTrailingSpace() {
+            processSpaceRun(spaceRaw, spaceWidth, false, 0);
+            spaceRaw = "";
+            spaceWidth = 0;
+            spaceAnsi = newList();
+            mode = 0;
+        }
+
+        function feedAnsi(value) {
+            paragraphTokenCount++;
+            ensureParagraph();
+            if (mode === 0) {
+                appendLine(value);
+                updateSgrState(activeSgr, value);
+                updateOsc8State(activeOsc8, value);
+            } else if (mode === 1) {
+                spaceRaw += value;
+                listPush(spaceAnsi, value);
+            } else {
+                addWordPiece(1, value, 0);
+            }
+        }
+
+        function feedSpace(value, width) {
+            paragraphTokenCount++;
+            ensureParagraph();
+            if (mode === 2) {
+                finishWord();
+                startSpaceRun(value, width);
+            } else if (mode === 1) {
+                spaceRaw += value;
+                spaceWidth += width;
+            } else {
+                startSpaceRun(value, width);
+            }
+        }
+
+        function feedText(value, width) {
+            paragraphTokenCount++;
+            ensureParagraph();
+            if (mode === 2) {
+                addWordPiece(0, value, width);
+            } else if (mode === 1) {
+                pendingSpace = true;
+                mode = 2;
+                startWord(value, width);
+            } else {
+                pendingSpace = false;
+                mode = 2;
+                startWord(value, width);
+            }
+        }
+
+        function flushParagraph() {
+            ensureParagraph();
+            if (mode === 2) {
+                finishWord();
+            } else if (mode === 1) {
+                finishTrailingSpace();
+            }
+            endLine();
+            paragraphStarted = false;
+            paragraphTokenCount = 0;
+            pendingSpace = false;
+            mode = 0;
+            wordKinds = newList();
+            wordValues = newList();
+            wordWidths = newList();
+            wordPieceCount = 0;
+            wordWidth = 0;
+            spaceRaw = "";
+            spaceWidth = 0;
+            spaceAnsi = newList();
+        }
+
+        const scanState = newAnsiScanState();
+        const length = input.length;
+        let i = 0;
+        while (i < length) {
+            const c = charCodeAt(input, i);
+            if (isAnsiOpenerCode(c)) {
+                const matched = matchAnsiAt(input, i, scanState);
+                if (matched !== 0) {
+                    if (matched < 0) {
+                        // Drop aborted control-string prefixes entirely.
+                        i += -matched;
+                        continue;
+                    }
+                    const seqLen = matched;
+                    feedAnsi(strSlice(input, i, i + seqLen));
+                    i += seqLen;
+                    continue;
+                }
+                i += unterminatedDropLength(input, i, c);
+                continue;
+            }
+            if (c === 0x0a) {
+                if (
+                    paragraphTokenCount === 0 &&
+                    !hasActiveSgr(activeSgr) &&
+                    !activeOsc8.open &&
+                    curLine.length === 0
+                ) {
+                    let run = 0;
+                    while (i < length && charCodeAt(input, i) === 0x0a) {
+                        i++;
+                        run++;
+                    }
+                    const newlines = lineCount === 0 ? run - 1 : run;
+                    lineCount += run;
+                    if (newlines > 0) {
+                        reserveChars(newlines);
+                        let remainingNewlines = newlines;
+                        while (remainingNewlines > 0) {
+                            const take =
+                                remainingNewlines > WRAP_OUTPUT_CHUNK_CHARS
+                                    ? WRAP_OUTPUT_CHUNK_CHARS
+                                    : remainingNewlines;
+                            outputChunk += strRepeat("\\n", take);
+                            remainingNewlines -= take;
+                            if (outputChunk.length >= WRAP_OUTPUT_CHUNK_CHARS) {
+                                output += outputChunk;
+                                outputChunk = "";
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i++;
+                flushParagraph();
+                continue;
+            }
+            if (c === 0x20 || c === 0x09) {
+                const start = i;
+                let width = 0;
+                while (i < length) {
+                    const sc = charCodeAt(input, i);
+                    if (sc !== 0x20 && sc !== 0x09) break;
+                    width += codePointWidth(sc);
+                    i++;
+                }
+                feedSpace(strSlice(input, start, i), width);
+                continue;
+            }
+            const start = i;
+            let width = 0;
+            while (i < length) {
+                const tc = charCodeAt(input, i);
+                if (tc === 0x0a || tc === 0x20 || tc === 0x09 || isAnsiOpenerCode(tc)) break;
+                const cluster = nextCluster(input, i);
+                width += cluster.width;
+                i = cluster.end;
+            }
+            if (i === start) {
+                // Unterminated introducer byte not handled above (defensive).
+                i++;
+                continue;
+            }
+            feedText(strSlice(input, start, i), width);
+        }
+        flushParagraph();
+        output += outputChunk;
+        return output;
+    }
+
+    const mod = create(null);
+    mod.BEL = BEL;
+    mod.CSI = CSI;
+    mod.ColorLevel = ColorLevel;
+    mod.CursorShape = CursorShape;
+    mod.ESC = ESC;
+    mod.OSC = OSC;
+    mod.RESET = RESET;
+    mod.ST = ST;
+    mod.beep = freeze(beep);
+    mod.bgBlack = freeze(bgBlack);
+    mod.bgBlue = freeze(bgBlue);
+    mod.bgBrightBlack = freeze(bgBrightBlack);
+    mod.bgBrightBlue = freeze(bgBrightBlue);
+    mod.bgBrightCyan = freeze(bgBrightCyan);
+    mod.bgBrightGreen = freeze(bgBrightGreen);
+    mod.bgBrightMagenta = freeze(bgBrightMagenta);
+    mod.bgBrightRed = freeze(bgBrightRed);
+    mod.bgBrightWhite = freeze(bgBrightWhite);
+    mod.bgBrightYellow = freeze(bgBrightYellow);
+    mod.bgCyan = freeze(bgCyan);
+    mod.bgGreen = freeze(bgGreen);
+    mod.bgHex = freeze(bgHex);
+    mod.bgMagenta = freeze(bgMagenta);
+    mod.bgRed = freeze(bgRed);
+    mod.bgRgb24 = freeze(bgRgb24);
+    mod.bgRgb256 = freeze(bgRgb256);
+    mod.bgWhite = freeze(bgWhite);
+    mod.bgYellow = freeze(bgYellow);
+    mod.black = freeze(black);
+    mod.blink = freeze(blink);
+    mod.blue = freeze(blue);
+    mod.bold = freeze(bold);
+    mod.brightBlack = freeze(brightBlack);
+    mod.brightBlue = freeze(brightBlue);
+    mod.brightCyan = freeze(brightCyan);
+    mod.brightGreen = freeze(brightGreen);
+    mod.brightMagenta = freeze(brightMagenta);
+    mod.brightRed = freeze(brightRed);
+    mod.brightWhite = freeze(brightWhite);
+    mod.brightYellow = freeze(brightYellow);
+    mod.clearScreen = freeze(clearScreen);
+    mod.cursorBack = freeze(cursorBack);
+    mod.cursorDown = freeze(cursorDown);
+    mod.cursorForward = freeze(cursorForward);
+    mod.cursorHide = freeze(cursorHide);
+    mod.cursorHome = freeze(cursorHome);
+    mod.cursorHorizontalAbsolute = freeze(cursorHorizontalAbsolute);
+    mod.cursorMove = freeze(cursorMove);
+    mod.cursorNextLine = freeze(cursorNextLine);
+    mod.cursorPrevLine = freeze(cursorPrevLine);
+    mod.cursorRestore = freeze(cursorRestore);
+    mod.cursorSave = freeze(cursorSave);
+    mod.cursorShape = freeze(cursorShape);
+    mod.cursorShow = freeze(cursorShow);
+    mod.cursorTo = freeze(cursorTo);
+    mod.cursorUp = freeze(cursorUp);
+    mod.cyan = freeze(cyan);
+    mod.detectColorLevel = freeze(detectColorLevel);
+    mod.setColorLevel = freeze(setColorLevel);
+    mod.dim = freeze(dim);
+    mod.disableLineWrap = freeze(disableLineWrap);
+    mod.enableLineWrap = freeze(enableLineWrap);
+    mod.enterAltScreen = freeze(enterAltScreen);
+    mod.eraseLine = freeze(eraseLine);
+    mod.eraseLineToEnd = freeze(eraseLineToEnd);
+    mod.eraseLineToStart = freeze(eraseLineToStart);
+    mod.eraseLines = freeze(eraseLines);
+    mod.eraseScreen = freeze(eraseScreen);
+    mod.eraseScreenToEnd = freeze(eraseScreenToEnd);
+    mod.eraseScreenToStart = freeze(eraseScreenToStart);
+    mod.eraseScrollback = freeze(eraseScrollback);
+    mod.exitAltScreen = freeze(exitAltScreen);
+    mod.gray = freeze(gray);
+    mod.green = freeze(green);
+    mod.hex = freeze(hex);
+    mod.hidden = freeze(hidden);
+    mod.hyperlink = freeze(hyperlink);
+    mod.inverse = freeze(inverse);
+    mod.isColorEnabled = freeze(isColorEnabled);
+    mod.italic = freeze(italic);
+    mod.magenta = freeze(magenta);
+    mod.overline = freeze(overline);
+    mod.red = freeze(red);
+    mod.reset = freeze(reset);
+    mod.rgb24 = freeze(rgb24);
+    mod.rgb256 = freeze(rgb256);
+    mod.scrollDown = freeze(scrollDown);
+    mod.scrollUp = freeze(scrollUp);
+    mod.setTitle = freeze(setTitle);
+    mod.strikethrough = freeze(strikethrough);
+    mod.fg = freeze(fg);
+    mod.bg = freeze(bg);
+    mod.rgb = freeze(rgb);
+    mod.stripAnsi = freeze(stripAnsi);
+    mod.style = freeze(style);
+    mod.syncOutput = freeze(syncOutput);
+    mod.syncOutputEnd = freeze(syncOutputEnd);
+    mod.syncOutputStart = freeze(syncOutputStart);
+    mod.truncate = freeze(truncate);
+    mod.underline = freeze(underline);
+    mod.visibleWidth = freeze(visibleWidth);
+    mod.white = freeze(white);
+    mod.wrap = freeze(wrap);
+    mod.yellow = freeze(yellow);
+
+    return freeze(mod);
+}
+
+const _ansiHost = {
+  getEnv(name) {
+    if (typeof globalThis.__vael_op !== "function") return undefined;
+    const key = String(name);
+    return Boolean(globalThis.__vael_op(12, key)) ? globalThis.__vael_op(11, key) : undefined;
+  },
+  isStdoutTty() {
+    return false;
+  },
+};
+const ansi = installVaelAnsi(_ansiHost);
+
+export const BEL = ansi.BEL;
+export const CSI = ansi.CSI;
+export const ColorLevel = ansi.ColorLevel;
+export const CursorShape = ansi.CursorShape;
+export const ESC = ansi.ESC;
+export const OSC = ansi.OSC;
+export const RESET = ansi.RESET;
+export const ST = ansi.ST;
+export const beep = ansi.beep;
+export const bg = ansi.bg;
+export const bgBlack = ansi.bgBlack;
+export const bgBlue = ansi.bgBlue;
+export const bgBrightBlack = ansi.bgBrightBlack;
+export const bgBrightBlue = ansi.bgBrightBlue;
+export const bgBrightCyan = ansi.bgBrightCyan;
+export const bgBrightGreen = ansi.bgBrightGreen;
+export const bgBrightMagenta = ansi.bgBrightMagenta;
+export const bgBrightRed = ansi.bgBrightRed;
+export const bgBrightWhite = ansi.bgBrightWhite;
+export const bgBrightYellow = ansi.bgBrightYellow;
+export const bgCyan = ansi.bgCyan;
+export const bgGreen = ansi.bgGreen;
+export const bgHex = ansi.bgHex;
+export const bgMagenta = ansi.bgMagenta;
+export const bgRed = ansi.bgRed;
+export const bgRgb24 = ansi.bgRgb24;
+export const bgRgb256 = ansi.bgRgb256;
+export const bgWhite = ansi.bgWhite;
+export const bgYellow = ansi.bgYellow;
+export const black = ansi.black;
+export const blink = ansi.blink;
+export const blue = ansi.blue;
+export const bold = ansi.bold;
+export const brightBlack = ansi.brightBlack;
+export const brightBlue = ansi.brightBlue;
+export const brightCyan = ansi.brightCyan;
+export const brightGreen = ansi.brightGreen;
+export const brightMagenta = ansi.brightMagenta;
+export const brightRed = ansi.brightRed;
+export const brightWhite = ansi.brightWhite;
+export const brightYellow = ansi.brightYellow;
+export const clearScreen = ansi.clearScreen;
+export const cursorBack = ansi.cursorBack;
+export const cursorDown = ansi.cursorDown;
+export const cursorForward = ansi.cursorForward;
+export const cursorHide = ansi.cursorHide;
+export const cursorHome = ansi.cursorHome;
+export const cursorHorizontalAbsolute = ansi.cursorHorizontalAbsolute;
+export const cursorMove = ansi.cursorMove;
+export const cursorNextLine = ansi.cursorNextLine;
+export const cursorPrevLine = ansi.cursorPrevLine;
+export const cursorRestore = ansi.cursorRestore;
+export const cursorSave = ansi.cursorSave;
+export const cursorShape = ansi.cursorShape;
+export const cursorShow = ansi.cursorShow;
+export const cursorTo = ansi.cursorTo;
+export const cursorUp = ansi.cursorUp;
+export const cyan = ansi.cyan;
+export const detectColorLevel = ansi.detectColorLevel;
+export const dim = ansi.dim;
+export const disableLineWrap = ansi.disableLineWrap;
+export const enableLineWrap = ansi.enableLineWrap;
+export const enterAltScreen = ansi.enterAltScreen;
+export const eraseLine = ansi.eraseLine;
+export const eraseLineToEnd = ansi.eraseLineToEnd;
+export const eraseLineToStart = ansi.eraseLineToStart;
+export const eraseLines = ansi.eraseLines;
+export const eraseScreen = ansi.eraseScreen;
+export const eraseScreenToEnd = ansi.eraseScreenToEnd;
+export const eraseScreenToStart = ansi.eraseScreenToStart;
+export const eraseScrollback = ansi.eraseScrollback;
+export const exitAltScreen = ansi.exitAltScreen;
+export const fg = ansi.fg;
+export const gray = ansi.gray;
+export const green = ansi.green;
+export const hex = ansi.hex;
+export const hidden = ansi.hidden;
+export const hyperlink = ansi.hyperlink;
+export const inverse = ansi.inverse;
+export const isColorEnabled = ansi.isColorEnabled;
+export const italic = ansi.italic;
+export const magenta = ansi.magenta;
+export const overline = ansi.overline;
+export const red = ansi.red;
+export const reset = ansi.reset;
+export const rgb = ansi.rgb;
+export const rgb24 = ansi.rgb24;
+export const rgb256 = ansi.rgb256;
+export const scrollDown = ansi.scrollDown;
+export const scrollUp = ansi.scrollUp;
+export const setColorLevel = ansi.setColorLevel;
+export const setTitle = ansi.setTitle;
+export const strikethrough = ansi.strikethrough;
+export const stripAnsi = ansi.stripAnsi;
+export const style = ansi.style;
+export const syncOutput = ansi.syncOutput;
+export const syncOutputEnd = ansi.syncOutputEnd;
+export const syncOutputStart = ansi.syncOutputStart;
+export const truncate = ansi.truncate;
+export const underline = ansi.underline;
+export const visibleWidth = ansi.visibleWidth;
+export const white = ansi.white;
+export const wrap = ansi.wrap;
+export const yellow = ansi.yellow;
+export default ansi;
+"""
