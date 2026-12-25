@@ -1,0 +1,13 @@
+/// `vaeljs.worker`: per-runtime permission gate and isolated QuickJS-NG JS/TS worker execution
+/// with bounded parallel execution via `std.tasks`.
+Package {
+    name: "vaeljs.worker"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "vaeljs.module_policy" }
+        Dep { name: "vaeljs.quickjs", allow_ffi: true }
+        Dep { name: "vaeljs.builtins" }
+        Dep { name: "vaeljs.node_core" }
+        Dep { name: "vaeljs.swc" }
+    ]
+}

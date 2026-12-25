@@ -1,0 +1,229 @@
+/// Isolated QuickJS-NG JavaScript/TypeScript worker execution and bounded parallel runner.
+namespace vaeljs.worker
+
+/// Maximum number of isolated JS workers executed concurrently by `run_workers_parallel`.
+pub const MAX_CONCURRENT_WORKERS: u64 = 16
+
+/// Configuration for a single isolated JavaScript/TypeScript worker execution.
+@derive(Eq, Show)
+pub struct WorkerConfig {
+    pub code: str,
+    pub filename: str,
+    pub worker_data_json: str,
+    pub is_module: bool,
+}
+
+/// Outcome of executing an isolated worker via `run_worker` or `run_workers_parallel`.
+@derive(Eq, Show)
+pub struct WorkerResult {
+    pub ok: bool,
+    pub output: str,
+    pub messages: Vec<str>,
+    pub error: str,
+}
+
+priv const BOOTSTRAP_WORKER_POSTMESSAGE_JS: str = r"(function() {
+  const __msgs = [];
+  const __stringify = JSON.stringify;
+  const __toString = String;
+  globalThis.postMessage = function postMessage(msg) {
+    if (typeof msg === 'string') {
+      __msgs.push(msg);
+    } else {
+      const encoded = __stringify(msg);
+      __msgs.push(encoded === undefined ? 'undefined' : encoded);
+    }
+  };
+  Object.defineProperty(globalThis, '__vael_worker_msg_count', {
+    value: () => __toString(__msgs.length),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  Object.defineProperty(globalThis, '__vael_worker_msg_at', {
+    value: (idx) => __toString(__msgs[idx]),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+})();"
+
+priv const MAX_U64_DIV_10: u64 = 1_844_674_407_370_955_161u64
+priv const MAX_U64_MOD_10: u64 = 5u64
+priv const MAX_U64: u64 = 18_446_744_073_709_551_615u64
+
+priv fn fail_result(msg: str) -> WorkerResult {
+    WorkerResult {
+        ok: false,
+        output: "",
+        messages: Vec.new<str>(),
+        error: msg.clone(),
+    }
+}
+
+priv fn parse_u64_decimal(s: str) -> u64 {
+    let trimmed = s.trim()
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            let digit = (b - '0').to_u64()
+            if acc > MAX_U64_DIV_10 || (acc == MAX_U64_DIV_10 && digit > MAX_U64_MOD_10) {
+                return MAX_U64
+            }
+            acc = acc * 10 + digit
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn collect_messages(
+    ctx: vaeljs.quickjs.Context,
+) -> Vec<str> needs { vaeljs.quickjs.Native } fails { vaeljs.quickjs.Error } {
+    let messages = Vec.new<str>()
+    let count_val = ctx.eval(
+        "globalThis.__vael_worker_msg_count()",
+        "<worker:msg_count>",
+    )?
+    let count = parse_u64_decimal(count_val.text)
+    for i in 0..count {
+        let item = ctx.eval(
+            "globalThis.__vael_worker_msg_at($i)",
+            "<worker:msg_at>",
+        )?
+        messages.push(item.text)
+    }
+    messages
+}
+
+priv fn collect_messages_best_effort(
+    ctx: vaeljs.quickjs.Context,
+) -> Vec<str> needs { vaeljs.quickjs.Native } {
+    collect_messages(ctx) catch {
+        vaeljs.quickjs.Error.InvalidArgument { .. }
+        | vaeljs.quickjs.Error.OutOfMemory { .. }
+        | vaeljs.quickjs.Error.Exception { .. }
+        | vaeljs.quickjs.Error.PendingPromise { .. }
+        | vaeljs.quickjs.Error.BufferTooSmall { .. } => Vec.new<str>(),
+    }
+}
+
+/// Executes a single isolated QuickJS-NG worker with its own fresh `Runtime` and `Context`,
+/// `console` & web globals, `globalThis.workerData`, `globalThis.postMessage`, all `vael:*`
+/// and `node:*` built-in modules, and automatic erasable TypeScript stripping for `.ts`/`.mts`/`.vts`.
+pub fn run_worker(cfg: WorkerConfig) -> WorkerResult needs { vaeljs.quickjs.Native } {
+    let fmt = vaeljs.module_policy.module_format(cfg.filename) catch {
+        vaeljs.module_policy.FormatError { reason } => return fail_result(reason),
+    }
+    let source = if fmt == .TypeScript {
+        vaeljs.swc.strip_typescript(cfg.filename, cfg.code) catch {
+            vaeljs.swc.StripError { message } => return fail_result(message),
+        }
+    } else {
+        cfg.code.clone()
+    }
+
+    let rt = vaeljs.quickjs.Runtime.new() catch {
+        e => return fail_result(std.text.show(e)),
+    }
+    defer rt.close()
+
+    let ctx = rt.new_context() catch {
+        e => return fail_result(std.text.show(e)),
+    }
+    defer ctx.close()
+
+    let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>") catch {
+        e => return fail_result(std.text.show(e)),
+    }
+    let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>") catch {
+        e => return fail_result(std.text.show(e)),
+    }
+    let _ = ctx.eval(BOOTSTRAP_WORKER_POSTMESSAGE_JS, "<bootstrap:postMessage>") catch {
+        e => return fail_result(std.text.show(e)),
+    }
+
+    if cfg.worker_data_json.is_empty() {
+        let _ = ctx.eval("globalThis.workerData = undefined;", "<bootstrap:workerData>") catch {
+            e => return fail_result(std.text.show(e)),
+        }
+    } else {
+        ctx.set_global_json("workerData", cfg.worker_data_json) catch {
+            e => return fail_result(std.text.show(e)),
+        }
+    }
+
+    let builtin_mods = vaeljs.builtins.all_builtin_modules()
+    for m in builtin_mods {
+        rt.register_module(m.specifier, m.source) catch {
+            e => return fail_result(std.text.show(e)),
+        }
+    }
+    let node_mods = vaeljs.node_core.all_node_modules()
+    for nm in node_mods {
+        rt.register_module(nm.specifier, nm.source) catch {
+            e => return fail_result(std.text.show(e)),
+        }
+    }
+
+    if cfg.is_module {
+        let out = ctx.eval_module(source, cfg.filename) catch {
+            e => {
+                let msgs = collect_messages_best_effort(ctx)
+                return WorkerResult {
+                    ok: false,
+                    output: "",
+                    messages: msgs,
+                    error: std.text.show(e),
+                }
+            }
+        }
+        let msgs = collect_messages(ctx) catch {
+            e => return fail_result(std.text.show(e)),
+        }
+        WorkerResult {
+            ok: true,
+            output: out,
+            messages: msgs,
+            error: "",
+        }
+    } else {
+        let val = ctx.eval(source, cfg.filename) catch {
+            e => {
+                let msgs = collect_messages_best_effort(ctx)
+                return WorkerResult {
+                    ok: false,
+                    output: "",
+                    messages: msgs,
+                    error: std.text.show(e),
+                }
+            }
+        }
+        let msgs = collect_messages(ctx) catch {
+            e => return fail_result(std.text.show(e)),
+        }
+        WorkerResult {
+            ok: true,
+            output: val.text,
+            messages: msgs,
+            error: "",
+        }
+    }
+}
+
+/// Runs multiple isolated JS/TS workers concurrently across `std.tasks` threads
+/// (bounded by `MAX_CONCURRENT_WORKERS`), returning results in exact input order.
+pub fn run_workers_parallel(
+    configs: Vec<WorkerConfig>,
+) -> Vec<WorkerResult> needs { vaeljs.quickjs.Native, std.tasks.Tasks } {
+    let n = configs.len()
+    if n == 0 {
+        return Vec.new<WorkerResult>()
+    }
+    let limit = if n < MAX_CONCURRENT_WORKERS { n } else { MAX_CONCURRENT_WORKERS }
+    std.tasks.for_n_bounded(n, limit, |idx| {
+        run_worker(configs[idx])
+    })
+}

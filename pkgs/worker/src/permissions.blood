@@ -1,0 +1,277 @@
+/// Granular per-runtime permission gate evaluating `vaeljs.module_policy.Permissions`
+/// across `read`, `write`, `env`, `net`, `run`, and `ffi` domains.
+namespace vaeljs.worker
+
+/// Error raised when a runtime operation is denied by `HostPermissionGate` or `check_op_permission`.
+@derive(Eq, Show)
+pub struct PermissionDenied {
+    pub domain: str,
+    pub target: str,
+    pub reason: str,
+}
+
+/// Per-runtime host permission gate wrapping a `vaeljs.module_policy.Permissions` policy.
+@derive(Eq, Show)
+pub struct HostPermissionGate {
+    pub permissions: vaeljs.module_policy.Permissions,
+}
+
+/// Creates a new `HostPermissionGate` enforcing `permissions`.
+pub fn HostPermissionGate.new(permissions: vaeljs.module_policy.Permissions) -> HostPermissionGate {
+    HostPermissionGate {
+        permissions: permissions.clone(),
+    }
+}
+
+/// Checks whether `gate` allows an operation in `domain` against `target`.
+pub fn HostPermissionGate.check(
+    gate: HostPermissionGate,
+    domain: str,
+    target: str,
+) fails { PermissionDenied } {
+    check_op_permission(gate.permissions, domain, target)?
+}
+
+priv fn replace_backslashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Path-boundary prefix matcher normalizing Windows `\` separators before `std.path.normalize`:
+/// `/app` allows `/app` and `/app/a.txt` and denies `/app2/a.txt`;
+/// `/` allows any absolute path; empty entries or targets are denied.
+priv fn path_entry_matches(entry: str, target: str) -> bool {
+    let entry_trimmed = entry.trim()
+    let target_trimmed = target.trim()
+    if entry_trimmed.is_empty() || target_trimmed.is_empty() {
+        return false
+    }
+    let p = std.path.normalize(replace_backslashes(entry_trimmed))
+    let t = std.path.normalize(replace_backslashes(target_trimmed))
+    if p == "/" {
+        return t.starts_with("/")
+    }
+    if t == p {
+        return true
+    }
+    if t.starts_with(p) && t.len() > p.len() {
+        return t.byte(p.len()) == '/'
+    }
+    false
+}
+
+priv fn copy_slice(s: str, start: u64, end: u64) -> str {
+    let slice = s[start..end]
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    out.push_str(slice)
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits a normalized lowercase host or `host:port` (including bracketed IPv6 `[::1]` and
+/// `[::1]:443`) into `(host, optional_port)`. Rejects malformed brackets or non-numeric ports,
+/// and leaves bare unbracketed multi-colon IPv6 literals (such as `::1`) without port-stripping.
+priv fn split_host_and_port(s: str) -> Option<(str, Option<str>)> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("[") {
+        let close_idx = s.find("]") catch {
+            NotFound { .. } => return .None,
+        }
+        if close_idx <= 1 {
+            return .None
+        }
+        let host = copy_slice(s, 0, close_idx + 1)
+        if close_idx + 1 == s.len() {
+            return .Some((host, .None))
+        }
+        if s.byte(close_idx + 1) != ':' {
+            return .None
+        }
+        let port = copy_slice(s, close_idx + 2, s.len())
+        if !is_ascii_digits(port) {
+            return .None
+        }
+        return .Some((host, .Some(port)))
+    }
+    let colon_idx = s.find(":") catch {
+        NotFound { .. } => return .Some((s.clone(), .None)),
+    }
+    let rest = copy_slice(s, colon_idx + 1, s.len())
+    if rest.contains(":") {
+        // Bare multi-colon value (e.g. unbracketed IPv6 `::1` or malformed `host:443:80`):
+        // never strip a port.
+        return .Some((s.clone(), .None))
+    }
+    if colon_idx == 0 || !is_ascii_digits(rest) {
+        return .None
+    }
+    let host = copy_slice(s, 0, colon_idx)
+    .Some((host, .Some(rest)))
+}
+
+/// Case-insensitive network host matcher supporting:
+/// - exact host (`api.example.com` matches `api.example.com` and `api.example.com:443`,
+///   denies `evil-api.example.com` and `api.example.com:evil`)
+/// - exact host:port (`api.example.com:443` matches only `api.example.com:443`)
+/// - bracketed IPv6 (`[::1]` and `[::1]:443`)
+/// - subdomain wildcard `*.example.com` (matches `a.example.com` and `a.example.com:443`,
+///   denies `example.com`, `evil-example.com`, and literal `*.example.com`).
+priv fn net_entry_matches(entry: str, target: str) -> bool {
+    let p = vaeljs.module_policy.to_ascii_lower(entry.trim())
+    let t = vaeljs.module_policy.to_ascii_lower(target.trim())
+    if p.is_empty() || t.is_empty() || t.contains("*") {
+        return false
+    }
+    let .Some((p_host, p_port)) = split_host_and_port(p) else {
+        return false
+    }
+    let .Some((t_host, t_port)) = split_host_and_port(t) else {
+        return false
+    }
+    if p_port is .Some(pp) {
+        let .Some(tp) = t_port else {
+            return false
+        }
+        if pp != tp {
+            return false
+        }
+    }
+    if p_host.starts_with("*.") {
+        let suffix = p_host[1..p_host.len()] // includes leading '.'
+        return t_host.ends_with(suffix) && t_host.len() > suffix.len()
+    }
+    p_host == t_host
+}
+
+priv fn check_path_rule(
+    rule: vaeljs.module_policy.PermissionRule,
+    domain: str,
+    target: str,
+) fails { PermissionDenied } {
+    match rule {
+        .AllowAll => return,
+        .DenyAll => fail PermissionDenied {
+            domain: domain.clone(),
+            target: target.clone(),
+            reason: "$domain access is denied by policy",
+        },
+        .AllowList { entries } => {
+            for entry in entries {
+                if path_entry_matches(entry, target) {
+                    return
+                }
+            }
+            fail PermissionDenied {
+                domain: domain.clone(),
+                target: target.clone(),
+                reason: "$domain access to '$target' is not in allow-list",
+            }
+        }
+    }
+}
+
+priv fn check_exact_rule(
+    rule: vaeljs.module_policy.PermissionRule,
+    domain: str,
+    target: str,
+) fails { PermissionDenied } {
+    match rule {
+        .AllowAll => return,
+        .DenyAll => fail PermissionDenied {
+            domain: domain.clone(),
+            target: target.clone(),
+            reason: "$domain access is denied by policy",
+        },
+        .AllowList { entries } => {
+            for entry in entries {
+                if entry == target {
+                    return
+                }
+            }
+            fail PermissionDenied {
+                domain: domain.clone(),
+                target: target.clone(),
+                reason: "$domain access to '$target' is not in allow-list",
+            }
+        }
+    }
+}
+
+priv fn check_net_rule(
+    rule: vaeljs.module_policy.PermissionRule,
+    target: str,
+) fails { PermissionDenied } {
+    match rule {
+        .AllowAll => return,
+        .DenyAll => fail PermissionDenied {
+            domain: "net",
+            target: target.clone(),
+            reason: "net access is denied by policy",
+        },
+        .AllowList { entries } => {
+            for entry in entries {
+                if net_entry_matches(entry, target) {
+                    return
+                }
+            }
+            fail PermissionDenied {
+                domain: "net",
+                target: target.clone(),
+                reason: "net access to '$target' is not in allow-list",
+            }
+        }
+    }
+}
+
+/// Evaluates `perms` for an operation in `domain` (`read`, `write`, `env`, `net`, `run`, `ffi`)
+/// against `target`, failing with `PermissionDenied` when disallowed or when `domain` is unknown.
+pub fn check_op_permission(
+    perms: vaeljs.module_policy.Permissions,
+    domain: str,
+    target: str,
+) fails { PermissionDenied } {
+    match domain {
+        "read" => check_path_rule(perms.read, "read", target)?,
+        "write" => check_path_rule(perms.write, "write", target)?,
+        "env" => check_exact_rule(perms.env, "env", target)?,
+        "net" => check_net_rule(perms.net, target)?,
+        "run" => check_exact_rule(perms.run, "run", target)?,
+        "ffi" => {
+            if !perms.ffi {
+                fail PermissionDenied {
+                    domain: "ffi",
+                    target: target.clone(),
+                    reason: "ffi access is denied by policy",
+                }
+            }
+        }
+        _ => fail PermissionDenied {
+            domain: domain.clone(),
+            target: target.clone(),
+            reason: "unknown permission domain '$domain'",
+        },
+    }
+}

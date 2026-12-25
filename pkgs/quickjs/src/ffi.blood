@@ -18,7 +18,7 @@ priv const QJS_KIND_FUNCTION: u32 = 6u32
 priv const QJS_KIND_SYMBOL: u32 = 7u32
 priv const QJS_KIND_BIGINT: u32 = 8u32
 
-pub extern service Native {
+pub shareable extern service Native {
     priv fn version(
         mut out_buf: [u8],
         mut out_len: std.ffi.CSize,
