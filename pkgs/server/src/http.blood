@@ -1,0 +1,382 @@
+/// Strict HTTP/1.1 request parser and response formatter.
+namespace vaeljs.server
+
+/// Maximum allowed HTTP header section size in bytes (64 KiB, including `\r\n\r\n`).
+pub const MAX_HEADER_BYTES: u64 = 65536u64
+
+/// Maximum allowed HTTP request body size in bytes (16 MiB).
+pub const MAX_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Parsed HTTP/1.1 request.
+///
+/// Header names are normalized to lowercase ASCII for case-insensitive lookup.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Map<str, str>,
+    pub body: str,
+}
+
+/// HTTP/1.1 response formatted by `format_http_response`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Map<str, str>,
+    pub body: str,
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+        b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+        b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn trim_ows(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t') {
+        start = start + 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '\t') {
+        end = end - 1u64
+    }
+    let slice: view str = s[start..end]
+    slice.to_owned()
+}
+
+priv fn validate_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_tchar(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_request_target(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_header_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x7fu8 || (b < 0x20u8 && b != '\t') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_u64(s: str) -> u64 fails { Error } {
+    if s.is_empty() {
+        fail Error.InvalidContentLength { value: s.clone() }
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            fail Error.InvalidContentLength { value: s.clone() }
+        }
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail Error.InvalidContentLength { value: s.clone() },
+    }
+}
+
+priv fn split_crlf_strict(head: str) -> Vec<str> fails { Error } {
+    let lines: Vec<str> = []
+    let start = 0u64
+    let n = head.len()
+    let i = 0u64
+    while i < n {
+        let b = head.byte(i)
+        if b == '\r' {
+            if i + 1u64 >= n || head.byte(i + 1u64) != '\n' {
+                if lines.is_empty() {
+                    fail Error.MalformedRequestLine { detail: "bare CR in HTTP request line" }
+                }
+                fail Error.MalformedHeader { detail: "bare CR in HTTP header" }
+            }
+            let line: view str = head[start..i]
+            lines.push(line.to_owned())
+            i = i + 2u64
+            start = i
+        } else if b == '\n' {
+            if lines.is_empty() {
+                fail Error.MalformedRequestLine { detail: "bare LF in HTTP request line" }
+            }
+            fail Error.MalformedHeader { detail: "bare LF in HTTP header" }
+        } else {
+            i = i + 1u64
+        }
+    }
+    let tail: view str = head[start..n]
+    lines.push(tail.to_owned())
+    lines
+}
+
+priv struct ParsedHead {
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+    content_length: Option<u64>,
+}
+
+/// Validates and parses the HTTP/1.1 request line and headers (everything
+/// before `\r\n\r\n`), rejecting `Transfer-Encoding` and validating
+/// `Content-Length` against `MAX_BODY_BYTES`.
+priv fn parse_head(head: str) -> ParsedHead fails { Error } {
+    let lines = split_crlf_strict(head)?
+    if lines.is_empty() {
+        fail Error.MalformedRequestLine { detail: "empty request" }
+    }
+
+    let req_line: view str = lines[0]
+    let sp1 = req_line.find(" ") catch {
+        NotFound => fail Error.MalformedRequestLine { detail: "missing space after method" },
+    }
+    let sp2 = req_line.find_from(" ", sp1 + 1u64) catch {
+        NotFound => fail Error.MalformedRequestLine { detail: "missing HTTP version" },
+    }
+    let has_extra_sp = try {
+        let _ = req_line.find_from(" ", sp2 + 1u64)?
+        true
+    } catch {
+        NotFound => false,
+    }
+    if has_extra_sp {
+        fail Error.MalformedRequestLine { detail: "unexpected extra space in request line" }
+    }
+
+    let method: view str = req_line[0..sp1]
+    let path: view str = req_line[(sp1 + 1u64)..sp2]
+    let version: view str = req_line[(sp2 + 1u64)..req_line.len()]
+
+    if !validate_token(method) {
+        fail Error.MalformedRequestLine { detail: "invalid HTTP method" }
+    }
+    if !validate_request_target(path) {
+        fail Error.MalformedRequestLine { detail: "invalid request target" }
+    }
+    if version != "HTTP/1.1" {
+        fail Error.MalformedRequestLine { detail: "unsupported or malformed HTTP version" }
+    }
+
+    let headers = Map.new<str, str>()
+    let content_length: Option<u64> = .None
+    let idx = 1u64
+    while idx < lines.len() {
+        let line: view str = lines[idx]
+        let colon = line.find(":") catch {
+            NotFound => fail Error.MalformedHeader { detail: "header line missing ':'" },
+        }
+        let raw_name: view str = line[0..colon]
+        if !validate_token(raw_name) {
+            fail Error.MalformedHeader { detail: "invalid header name" }
+        }
+        let name = to_ascii_lower(raw_name)
+        let raw_val: view str = line[(colon + 1u64)..line.len()]
+        let val = trim_ows(raw_val)
+        if !validate_header_value(val) {
+            fail Error.MalformedHeader { detail: "invalid control byte in header value" }
+        }
+        if name == "transfer-encoding" {
+            fail Error.MalformedHeader { detail: "Transfer-Encoding is not supported" }
+        }
+        if name == "content-length" {
+            let parsed = parse_strict_u64(val)?
+            if parsed > MAX_BODY_BYTES {
+                fail Error.BodyTooLarge { size: parsed, max: MAX_BODY_BYTES }
+            }
+            match content_length {
+                .Some(prev) => {
+                    if prev != parsed {
+                        fail Error.InvalidContentLength { value: val }
+                    }
+                },
+                .None => {
+                    content_length = .Some(parsed)
+                },
+            }
+        }
+        headers.insert(move name, move val)
+        idx = idx + 1u64
+    }
+
+    ParsedHead {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        headers: move headers,
+        content_length: content_length,
+    }
+}
+
+/// Parses a raw HTTP/1.1 request string into a structured `HttpRequest`.
+///
+/// Enforces:
+/// - `\r\n\r\n` header terminator and `MAX_HEADER_BYTES` (64 KiB) header limit.
+/// - Strict `METHOD SP REQUEST-TARGET SP HTTP/1.1` request line.
+/// - Strict `Name: Value` headers with lowercase-normalized names and OWS trimming.
+/// - Rejects `Transfer-Encoding`.
+/// - Validated `Content-Length` (if present) and `MAX_BODY_BYTES` (16 MiB) body limit.
+pub fn parse_http_request(raw: str) -> HttpRequest fails { Error } {
+    let hdr_end = raw.find("\r\n\r\n") catch {
+        NotFound => {
+            if raw.len() > MAX_HEADER_BYTES {
+                fail Error.HeadersTooLarge { size: raw.len(), max: MAX_HEADER_BYTES }
+            }
+            fail Error.MalformedRequestLine { detail: "missing CRLF header terminator" }
+        },
+    }
+    let header_section_len = hdr_end + 4u64
+    if header_section_len > MAX_HEADER_BYTES {
+        fail Error.HeadersTooLarge { size: header_section_len, max: MAX_HEADER_BYTES }
+    }
+
+    let head: view str = raw[0..hdr_end]
+    let parsed = parse_head(head)?
+
+    let body_start = header_section_len
+    let avail_body_len = raw.len() - body_start
+    let body = match parsed.content_length {
+        .Some(expected) => {
+            if avail_body_len < expected {
+                fail Error.IncompleteBody { expected: expected, actual: avail_body_len }
+            }
+            let body_end = body_start + expected
+            if !raw.is_char_boundary(body_end) {
+                fail Error.MalformedHeader { detail: "Content-Length does not land on a UTF-8 boundary" }
+            }
+            let body_slice: view str = raw[body_start..body_end]
+            body_slice.to_owned()
+        },
+        .None => {
+            if avail_body_len > MAX_BODY_BYTES {
+                fail Error.BodyTooLarge { size: avail_body_len, max: MAX_BODY_BYTES }
+            }
+            let body_slice: view str = raw[body_start..raw.len()]
+            body_slice.to_owned()
+        },
+    }
+
+    HttpRequest {
+        method: move parsed.method,
+        path: move parsed.path,
+        headers: move parsed.headers,
+        body: move body,
+    }
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        201u16 => "Created",
+        204u16 => "No Content",
+        301u16 => "Moved Permanently",
+        302u16 => "Found",
+        304u16 => "Not Modified",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        413u16 => "Payload Too Large",
+        500u16 => "Internal Server Error",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+priv fn push_sanitized_header_value(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 0x7fu8 && (b >= 0x20u8 || b == '\t') {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Formats an `HttpResponse` into a valid HTTP/1.1 wire response.
+///
+/// Always emits accurate `Content-Length` and `Connection: close` headers,
+/// followed by all other headers sorted deterministically by name, `\r\n`,
+/// and `resp.body`.
+///
+/// Defense-in-depth sanitization:
+/// - Skips any header whose name is not a valid HTTP token or whose lowercased
+///   name is `content-length`, `connection`, or `transfer-encoding`.
+/// - Strips `\r`, `\n`, NUL, and other ASCII control bytes (`< 0x20` other
+///   than `\t`, and `0x7F`) from header values before emitting.
+pub fn format_http_response(resp: HttpResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(resp.status))
+    out.push_str("\r\n")
+
+    out.push_str("Content-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\n")
+    out.push_str("Connection: close\r\n")
+
+    let keys: Vec<str> = []
+    for k in resp.headers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    for k in keys {
+        if !validate_token(k) {
+            continue
+        }
+        let lower = to_ascii_lower(k)
+        if lower != "content-length" && lower != "connection" && lower != "transfer-encoding" {
+            match resp.headers.get_view(k) {
+                .Some(v) => {
+                    out.push_str(k)
+                    out.push_str(": ")
+                    push_sanitized_header_value(mut out, v)
+                    out.push_str("\r\n")
+                },
+                .None => {},
+            }
+        }
+    }
+
+    out.push_str("\r\n")
+    out.push_str(resp.body)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

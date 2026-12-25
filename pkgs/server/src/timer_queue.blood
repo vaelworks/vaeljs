@@ -1,0 +1,183 @@
+/// Deterministic, DoS-bounded ordered timer queue for VaelJS.
+namespace vaeljs.server
+
+/// Maximum number of active timers permitted simultaneously (DoS cap).
+pub const MAX_ACTIVE_TIMERS: u64 = 4096u64
+
+/// Event emitted when a scheduled timeout or interval becomes due.
+@derive(Eq, Show)
+pub struct TimerEvent {
+    pub id: u64,
+    pub fire_at_ms: u64,
+    pub payload: str,
+    pub is_interval: bool,
+}
+
+priv struct TimerEntry {
+    id: u64,
+    fire_at_ms: u64,
+    interval_ms: u64,
+    payload: str,
+    is_interval: bool,
+}
+
+/// Ordered timer queue supporting one-shot timeouts, repeating intervals,
+/// cancellation, and strict `(fire_at_ms ASC, id ASC)` delivery ordering.
+pub struct TimerQueue {
+    next_id: u64,
+    entries: Vec<TimerEntry>,
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615u64
+    if a > max_u64 - b {
+        max_u64
+    } else {
+        a + b
+    }
+}
+
+/// Creates an empty `TimerQueue`.
+pub fn TimerQueue.new() -> TimerQueue {
+    TimerQueue {
+        next_id: 1u64,
+        entries: [],
+    }
+}
+
+/// Returns the number of currently active (scheduled, uncancelled) timers.
+pub fn TimerQueue.len(q: TimerQueue) -> u64 {
+    q.entries.len()
+}
+
+/// Schedules a one-shot timeout firing at `now_ms + delay_ms` (saturating).
+///
+/// Fails with `Error.TimerLimitExceeded` when `MAX_ACTIVE_TIMERS` (4096) are
+/// already active.
+pub fn TimerQueue.schedule_timeout(
+    mut q: TimerQueue,
+    now_ms: u64,
+    delay_ms: u64,
+    payload: str,
+) -> u64 fails { Error } {
+    if q.entries.len() >= MAX_ACTIVE_TIMERS {
+        fail Error.TimerLimitExceeded { max: MAX_ACTIVE_TIMERS }
+    }
+    let id = q.next_id
+    q.next_id = q.next_id + 1u64
+    let fire_at = saturating_add_u64(now_ms, delay_ms)
+    q.entries.push(TimerEntry {
+        id: id,
+        fire_at_ms: fire_at,
+        interval_ms: 0u64,
+        payload: payload.clone(),
+        is_interval: false,
+    })
+    id
+}
+
+/// Schedules a repeating interval firing every `max(interval_ms, 1)` ms,
+/// starting at `now_ms + max(interval_ms, 1)` (saturating).
+///
+/// Zero intervals are clamped to `1` ms to prevent runaway polling loops.
+/// Fails with `Error.TimerLimitExceeded` when `MAX_ACTIVE_TIMERS` (4096) are
+/// already active.
+pub fn TimerQueue.schedule_interval(
+    mut q: TimerQueue,
+    now_ms: u64,
+    interval_ms: u64,
+    payload: str,
+) -> u64 fails { Error } {
+    if q.entries.len() >= MAX_ACTIVE_TIMERS {
+        fail Error.TimerLimitExceeded { max: MAX_ACTIVE_TIMERS }
+    }
+    let step = if interval_ms == 0u64 { 1u64 } else { interval_ms }
+    let id = q.next_id
+    q.next_id = q.next_id + 1u64
+    let fire_at = saturating_add_u64(now_ms, step)
+    q.entries.push(TimerEntry {
+        id: id,
+        fire_at_ms: fire_at,
+        interval_ms: step,
+        payload: payload.clone(),
+        is_interval: true,
+    })
+    id
+}
+
+/// Cancels the active timer with `id`, freeing its slot.
+///
+/// Returns `true` if the timer existed and was removed, or `false` if unknown
+/// or already cancelled/fired.
+pub fn TimerQueue.cancel(mut q: TimerQueue, id: u64) -> bool {
+    let before = q.entries.len()
+    q.entries.retain(|e| e.id != id)
+    q.entries.len() < before
+}
+
+/// Polls all timers with `fire_at_ms <= now_ms`, returning them strictly
+/// ordered by `(fire_at_ms ASC, id ASC)`.
+///
+/// One-shot timeouts are removed after firing. Repeating intervals fire once
+/// per `poll_due` call and are rescheduled to `fire_at_ms + interval_ms` (or
+/// `now_ms + interval_ms` if `now_ms` jumped past the next tick).
+pub fn TimerQueue.poll_due(mut q: TimerQueue, now_ms: u64) -> Vec<TimerEvent> {
+    let due: Vec<TimerEntry> = []
+    let pending: Vec<TimerEntry> = []
+    for entry in q.entries {
+        let copy = TimerEntry {
+            id: entry.id,
+            fire_at_ms: entry.fire_at_ms,
+            interval_ms: entry.interval_ms,
+            payload: entry.payload.clone(),
+            is_interval: entry.is_interval,
+        }
+        if entry.fire_at_ms <= now_ms {
+            due.push(move copy)
+        } else {
+            pending.push(move copy)
+        }
+    }
+
+    due.sort_by(|a, b| {
+        if a.fire_at_ms < b.fire_at_ms {
+            std.Ordering.Less
+        } else if a.fire_at_ms > b.fire_at_ms {
+            std.Ordering.Greater
+        } else if a.id < b.id {
+            std.Ordering.Less
+        } else if a.id > b.id {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let events: Vec<TimerEvent> = []
+    for entry in move due {
+        events.push(TimerEvent {
+            id: entry.id,
+            fire_at_ms: entry.fire_at_ms,
+            payload: entry.payload.clone(),
+            is_interval: entry.is_interval,
+        })
+        if entry.is_interval {
+            let next_tick = saturating_add_u64(entry.fire_at_ms, entry.interval_ms)
+            let next_fire = if next_tick > now_ms {
+                next_tick
+            } else {
+                saturating_add_u64(now_ms, entry.interval_ms)
+            }
+            pending.push(TimerEntry {
+                id: entry.id,
+                fire_at_ms: next_fire,
+                interval_ms: entry.interval_ms,
+                payload: move entry.payload,
+                is_interval: true,
+            })
+        }
+    }
+
+    q.entries = move pending
+    events
+}

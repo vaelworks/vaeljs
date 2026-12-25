@@ -1,0 +1,782 @@
+/// Unit and live loopback TCP integration tests for `vaeljs.server`.
+namespace vaeljs.server
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Parser Tests
+// ---------------------------------------------------------------------------
+
+test "parse_http_request parses GET with query string and normalizes header names" {
+    let raw = "GET /api/items?limit=10&page=2 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Custom-Token:   abc-123\t \r\nAccept: application/json\r\n\r\n"
+    let req = parse_http_request(raw)?
+    assert(req.method == "GET")
+    assert(req.path == "/api/items?limit=10&page=2")
+    assert(req.body == "")
+    assert(req.headers.get("host")? == "127.0.0.1:8080")
+    assert(req.headers.get("x-custom-token")? == "abc-123")
+    assert(req.headers.get("accept")? == "application/json")
+}
+
+test "parse_http_request parses POST with Content-Length and exact body slicing" {
+    let raw = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello worldEXTRA"
+    let req = parse_http_request(raw)?
+    assert(req.method == "POST")
+    assert(req.path == "/echo")
+    assert(req.headers.get("content-type")? == "text/plain")
+    assert(req.headers.get("content-length")? == "11")
+    assert(req.body == "hello world")
+}
+
+test "parse_http_request rejects malformed request lines, bad versions, and missing CRLF" {
+    let cases: Vec<str> = [
+        "GET / HTTP/1.1\r\nHost: x\r\n",
+        "GET / HTTP/1.0\r\nHost: x\r\n\r\n",
+        "GET / HTTP/2.0\r\nHost: x\r\n\r\n",
+        " / HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET  HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET / extra HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET / HTTP/1.1\nHost: x\r\n\r\n",
+        "GET\t/ HTTP/1.1\r\nHost: x\r\n\r\n",
+    ]
+    for raw in cases {
+        let ok = try {
+            let _ = parse_http_request(raw)?
+            true
+        } catch {
+            Error.MalformedRequestLine { .. } => false,
+            _ => ?,
+        }
+        assert(!ok)
+    }
+}
+
+test "parse_http_request rejects malformed headers" {
+    let bad_headers: Vec<str> = [
+        "GET / HTTP/1.1\r\nNoColonHeader\r\n\r\n",
+        "GET / HTTP/1.1\r\n: empty-name\r\n\r\n",
+        "GET / HTTP/1.1\r\nBad Name: val\r\n\r\n",
+    ]
+    for raw in bad_headers {
+        let ok = try {
+            let _ = parse_http_request(raw)?
+            true
+        } catch {
+            Error.MalformedHeader { .. } => false,
+            _ => ?,
+        }
+        assert(!ok)
+    }
+}
+
+test "parse_http_request rejects invalid Content-Length and incomplete bodies" {
+    let bad_cl: Vec<str> = [
+        "POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n123456",
+    ]
+    for raw in bad_cl {
+        let ok = try {
+            let _ = parse_http_request(raw)?
+            true
+        } catch {
+            Error.InvalidContentLength { .. } => false,
+            _ => ?,
+        }
+        assert(!ok)
+    }
+
+    let incomplete = try {
+        let _ = parse_http_request("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort")?
+        true
+    } catch {
+        Error.IncompleteBody { expected: 10u64, actual: 5u64 } => false,
+        _ => ?,
+    }
+    assert(!incomplete)
+}
+
+test "parse_http_request rejects oversized headers (> 64 KiB) and oversized bodies (> 16 MiB)" {
+    let big_hdr = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 128u64)
+    big_hdr.push_str("GET / HTTP/1.1\r\nX-Pad: ")
+    for _ in 0..MAX_HEADER_BYTES {
+        big_hdr.push_byte('a')
+    }
+    big_hdr.push_str("\r\n\r\n")
+    let big_hdr_str = std.bytes.Bytes.into_str_lossy(move big_hdr)
+    let hdr_ok = try {
+        let _ = parse_http_request(big_hdr_str)?
+        true
+    } catch {
+        Error.HeadersTooLarge { .. } => false,
+        _ => ?,
+    }
+    assert(!hdr_ok)
+
+    let over_body_cl = "POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n"
+    let body_ok = try {
+        let _ = parse_http_request(over_body_cl)?
+        true
+    } catch {
+        Error.BodyTooLarge { .. } => false,
+        _ => ?,
+    }
+    assert(!body_ok)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Response Formatter Tests
+// ---------------------------------------------------------------------------
+
+test "format_http_response formats 200 OK, 404 Not Found, custom headers, and deduplicates Content-Length/Connection" {
+    let headers = Map.new<str, str>()
+    headers.insert("X-Trace", "t-1")
+    headers.insert("Content-Type", "text/plain")
+    headers.insert("Content-Length", "999")
+    headers.insert("Connection", "keep-alive")
+    let resp = HttpResponse {
+        status: 200u16,
+        headers: move headers,
+        body: "Hello from VaelJS!",
+    }
+    let wire = format_http_response(resp)
+    let expected = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\nContent-Type: text/plain\r\nX-Trace: t-1\r\n\r\nHello from VaelJS!"
+    assert(wire == expected)
+
+    let not_found = format_http_response(HttpResponse {
+        status: 404u16,
+        headers: Map.new<str, str>(),
+        body: "missing",
+    })
+    assert(not_found == "HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing")
+}
+
+// ---------------------------------------------------------------------------
+// TimerQueue Tests
+// ---------------------------------------------------------------------------
+
+test "TimerQueue orders events by (fire_at_ms ASC, id ASC) and fires timeouts once" {
+    let q = TimerQueue.new()
+    let id1 = q.schedule_timeout(100u64, 50u64, "t150-first")?
+    let id2 = q.schedule_timeout(100u64, 20u64, "t120")?
+    let id3 = q.schedule_timeout(100u64, 50u64, "t150-second")?
+    assert(q.len() == 3u64)
+
+    let none_due = q.poll_due(119u64)
+    assert(none_due.is_empty())
+    assert(q.len() == 3u64)
+
+    let due1 = q.poll_due(150u64)
+    assert(due1.len() == 3u64)
+    assert(due1[0] == TimerEvent { id: id2, fire_at_ms: 120u64, payload: "t120", is_interval: false })
+    assert(due1[1] == TimerEvent { id: id1, fire_at_ms: 150u64, payload: "t150-first", is_interval: false })
+    assert(due1[2] == TimerEvent { id: id3, fire_at_ms: 150u64, payload: "t150-second", is_interval: false })
+    assert(q.len() == 0u64)
+
+    // Already fired timeouts never fire again.
+    assert(q.poll_due(1000u64).is_empty())
+}
+
+test "TimerQueue repeats intervals and respects cancellation" {
+    let q = TimerQueue.new()
+    let iv = q.schedule_interval(0u64, 25u64, "tick")?
+    assert(q.len() == 1u64)
+
+    let t1 = q.poll_due(25u64)
+    assert(t1.len() == 1u64)
+    assert(t1[0] == TimerEvent { id: iv, fire_at_ms: 25u64, payload: "tick", is_interval: true })
+    assert(q.len() == 1u64)
+
+    let t2 = q.poll_due(50u64)
+    assert(t2.len() == 1u64)
+    assert(t2[0] == TimerEvent { id: iv, fire_at_ms: 50u64, payload: "tick", is_interval: true })
+
+    assert(q.cancel(iv))
+    assert(!q.cancel(iv))
+    assert(!q.cancel(99999u64))
+    assert(q.len() == 0u64)
+    assert(q.poll_due(500u64).is_empty())
+}
+
+test "TimerQueue enforces 4096 active timer DoS cap and reclaims slots on cancel/fire" {
+    let q = TimerQueue.new()
+    let first_id = 0u64
+    for i in 0..MAX_ACTIVE_TIMERS {
+        let id = q.schedule_timeout(0u64, 1000u64 + i, "t")?
+        if i == 0u64 {
+            first_id = id
+        }
+    }
+    assert(q.len() == MAX_ACTIVE_TIMERS)
+
+    let capped = try {
+        let _ = q.schedule_timeout(0u64, 10u64, "overflow")?
+        true
+    } catch {
+        Error.TimerLimitExceeded { max: 4096u64 } => false,
+        _ => ?,
+    }
+    assert(!capped)
+
+    // Cancelling one frees a slot.
+    assert(q.cancel(first_id))
+    assert(q.len() == MAX_ACTIVE_TIMERS - 1u64)
+    let replacement = q.schedule_timeout(0u64, 10u64, "ok")?
+    assert(replacement > 0u64)
+    assert(q.len() == MAX_ACTIVE_TIMERS)
+
+    // Firing that timeout also frees a slot.
+    let fired = q.poll_due(10u64)
+    assert(fired.len() == 1u64)
+    assert(fired[0].id == replacement)
+    assert(q.len() == MAX_ACTIVE_TIMERS - 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Live Loopback TCP/HTTP Integration Tests
+// ---------------------------------------------------------------------------
+
+priv fn send_raw_http_and_read_all(port: u16, raw_req: str) -> str needs { std.sys.Net } fails { Error } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_bytes = std.bytes.Bytes.with_capacity(raw_req.len())
+    req_bytes.push_str(raw_req)
+    std.sys.Net.send(fd, req_bytes.view_of()) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    std.sys.Net.shutdown_write(fd) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+
+    let resp_bytes = std.bytes.Bytes.with_capacity(256u64)
+    while (std.sys.Net.recv_upto(fd, mut resp_bytes, 4096u64) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }) > 0u64 {}
+    resp_bytes.to_str() catch {
+        std.Malformed { .. } => fail Error.MalformedRequestLine { detail: "non-UTF-8 response" },
+    }
+}
+
+test "TcpServer live loopback GET /hello round-trip over 127.0.0.1:0" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+        assert(port > 0u16)
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(port, "GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+            }
+
+            let server_res = try server.accept_and_handle_http(|req| {
+                if req.method == "GET" && req.path == "/hello" {
+                    let h = Map.new<str, str>()
+                    h.insert("Content-Type", "text/plain")
+                    HttpResponse {
+                        status: 200u16,
+                        headers: move h,
+                        body: "Hello from VaelJS!",
+                    }
+                } else {
+                    HttpResponse {
+                        status: 404u16,
+                        headers: Map.new<str, str>(),
+                        body: "Not Found",
+                    }
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(raw_resp.contains("Content-Length: 18\r\n"))
+        assert(raw_resp.contains("Connection: close\r\n"))
+        assert(raw_resp.ends_with("\r\n\r\nHello from VaelJS!"))
+    }
+}
+
+test "TcpServer live loopback POST /echo round-trip over 127.0.0.1:0" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(
+                    port,
+                    "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 13\r\n\r\nping-vaeljs!!",
+                )?
+            }
+
+            let server_res = try server.accept_and_handle_http(|req| {
+                let h = Map.new<str, str>()
+                h.insert("X-Echo-Method", req.method.clone())
+                h.insert("X-Echo-Path", req.path.clone())
+                HttpResponse {
+                    status: 200u16,
+                    headers: move h,
+                    body: req.body.clone(),
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(raw_resp.contains("Content-Length: 13\r\n"))
+        assert(raw_resp.contains("X-Echo-Method: POST\r\n"))
+        assert(raw_resp.contains("X-Echo-Path: /echo\r\n"))
+        assert(raw_resp.ends_with("\r\n\r\nping-vaeljs!!"))
+    }
+}
+
+test "TcpServer live loopback responds 400 Bad Request on malformed HTTP" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(port, "BROKEN\r\n\r\n")?
+            }
+
+            let server_res = try server.accept_and_handle_http(|_req| {
+                HttpResponse {
+                    status: 200u16,
+                    headers: Map.new<str, str>(),
+                    body: "unexpected",
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            let is_malformed = match server_res {
+                .Err(Error.MalformedRequestLine { .. }) => true,
+                _ => false,
+            }
+            assert(is_malformed)
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    }
+}
+
+test "TcpServer.bind accepts localhost and rejects invalid host" {
+    provide { std.sys.Net.Live } {
+        let server = TcpServer.bind("localhost", 0u16)?
+        let port = server.local_port()
+        TcpServer.close(move server)
+        assert(port > 0u16)
+
+        let bad_host = try {
+            let s = TcpServer.bind("not a valid host", 0u16)?
+            TcpServer.close(move s)
+            true
+        } catch {
+            Error.InvalidHost { .. } => false,
+            _ => ?,
+        }
+        assert(!bad_host)
+    }
+}
+
+test "TimerQueue clamps zero interval to 1ms and advances cleanly across large time jumps" {
+    let q = TimerQueue.new()
+    let id = q.schedule_interval(10u64, 0u64, "min-tick")?
+    assert(q.poll_due(10u64).is_empty())
+
+    let e1 = q.poll_due(11u64)
+    assert(e1.len() == 1u64)
+    assert(e1[0] == TimerEvent { id: id, fire_at_ms: 11u64, payload: "min-tick", is_interval: true })
+
+    // Jump far ahead: fires once and reschedules past now_ms (100 + 1 = 101).
+    let e2 = q.poll_due(100u64)
+    assert(e2.len() == 1u64)
+    assert(e2[0].fire_at_ms == 12u64)
+    assert(q.poll_due(100u64).is_empty())
+    let e3 = q.poll_due(101u64)
+    assert(e3.len() == 1u64)
+    assert(e3[0].fire_at_ms == 101u64)
+}
+
+test "format_http_response strips CRLF/CTL bytes, invalid header names, and Transfer-Encoding" {
+    let headers = Map.new<str, str>()
+    headers.insert("X-Safe", "ok\r\nSet-Cookie: evil=1\n\x00\x7f\tkeep")
+    headers.insert("Bad Name", "should-drop")
+    headers.insert("X-Inject\r\nEvil", "should-drop")
+    headers.insert("", "should-drop")
+    headers.insert("Transfer-Encoding", "chunked")
+    headers.insert("transfer-encoding", "gzip")
+    let resp = HttpResponse {
+        status: 200u16,
+        headers: move headers,
+        body: "hi",
+    }
+    let wire = format_http_response(resp)
+    let expected = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nX-Safe: okSet-Cookie: evil=1\tkeep\r\n\r\nhi"
+    assert(wire == expected)
+}
+
+test "parse_http_request rejects Transfer-Encoding, bare CR/LF in headers, non-ASCII targets, and mid-UTF-8 Content-Length" {
+    let te_ok = try {
+        let _ = parse_http_request("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")?
+        true
+    } catch {
+        Error.MalformedHeader { detail: "Transfer-Encoding is not supported" } => false,
+        _ => ?,
+    }
+    assert(!te_ok)
+
+    let bare_cr_hdr = try {
+        let _ = parse_http_request("GET / HTTP/1.1\r\nHost: x\rX-Foo: bar\r\n\r\n")?
+        true
+    } catch {
+        Error.MalformedHeader { .. } => false,
+        _ => ?,
+    }
+    assert(!bare_cr_hdr)
+
+    let bare_lf_hdr = try {
+        let _ = parse_http_request("GET / HTTP/1.1\r\nHost: x\nX-Foo: bar\r\n\r\n")?
+        true
+    } catch {
+        Error.MalformedHeader { .. } => false,
+        _ => ?,
+    }
+    assert(!bare_lf_hdr)
+
+    let non_ascii_target = try {
+        let _ = parse_http_request("GET /café HTTP/1.1\r\nHost: x\r\n\r\n")?
+        true
+    } catch {
+        Error.MalformedRequestLine { .. } => false,
+        _ => ?,
+    }
+    assert(!non_ascii_target)
+
+    let mid_utf8 = try {
+        let _ = parse_http_request("POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\né")?
+        true
+    } catch {
+        Error.MalformedHeader { detail: "Content-Length does not land on a UTF-8 boundary" } => false,
+        _ => ?,
+    }
+    assert(!mid_utf8)
+}
+
+test "parse_http_request enforces exact 65536/65537 MAX_HEADER_BYTES boundary" {
+    let prefix = "GET / HTTP/1.1\r\nX-Pad: "
+    let suffix = "\r\n\r\n"
+    let overhead = prefix.len() + suffix.len()
+
+    // Exact MAX_HEADER_BYTES (65536) succeeds.
+    let exact_pad = MAX_HEADER_BYTES - overhead
+    let exact_buf = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES)
+    exact_buf.push_str(prefix)
+    for _ in 0..exact_pad {
+        exact_buf.push_byte('a')
+    }
+    exact_buf.push_str(suffix)
+    assert(exact_buf.len() == MAX_HEADER_BYTES)
+    let exact_req = parse_http_request(std.bytes.Bytes.into_str_lossy(move exact_buf))?
+    assert(exact_req.method == "GET")
+    assert(exact_req.path == "/")
+
+    // MAX_HEADER_BYTES + 1 (65537) fails with HeadersTooLarge.
+    let over_pad = exact_pad + 1u64
+    let over_buf = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 1u64)
+    over_buf.push_str(prefix)
+    for _ in 0..over_pad {
+        over_buf.push_byte('a')
+    }
+    over_buf.push_str(suffix)
+    assert(over_buf.len() == MAX_HEADER_BYTES + 1u64)
+    let over_ok = try {
+        let _ = parse_http_request(std.bytes.Bytes.into_str_lossy(move over_buf))?
+        true
+    } catch {
+        Error.HeadersTooLarge { size: 65537u64, max: 65536u64 } => false,
+        _ => ?,
+    }
+    assert(!over_ok)
+}
+
+test "TimerQueue saturates at u64::MAX and enforces 4096 cap on schedule_interval" {
+    let max_u64: u64 = 18446744073709551615u64
+    let q = TimerQueue.new()
+    let id1 = q.schedule_timeout(max_u64 - 5u64, 100u64, "sat-to")?
+    let id2 = q.schedule_interval(max_u64 - 2u64, 50u64, "sat-iv")?
+
+    assert(q.poll_due(max_u64 - 1u64).is_empty())
+    let fired = q.poll_due(max_u64)
+    assert(fired.len() == 2u64)
+    assert(fired[0] == TimerEvent { id: id1, fire_at_ms: max_u64, payload: "sat-to", is_interval: false })
+    assert(fired[1] == TimerEvent { id: id2, fire_at_ms: max_u64, payload: "sat-iv", is_interval: true })
+    assert(q.len() == 1u64)
+
+    let q2 = TimerQueue.new()
+    for i in 0..MAX_ACTIVE_TIMERS {
+        let _ = q2.schedule_interval(0u64, 10u64 + i, "iv")?
+    }
+    assert(q2.len() == MAX_ACTIVE_TIMERS)
+    let iv_capped = try {
+        let _ = q2.schedule_interval(0u64, 10u64, "overflow")?
+        true
+    } catch {
+        Error.TimerLimitExceeded { max: 4096u64 } => false,
+        _ => ?,
+    }
+    assert(!iv_capped)
+}
+
+priv fn send_chunks_and_read_all(port: u16, chunks: Vec<str>) -> str needs { std.sys.Net } fails { Error } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    for chunk in chunks {
+        let req_bytes = std.bytes.Bytes.with_capacity(chunk.len())
+        req_bytes.push_str(chunk)
+        let _ = try {
+            std.sys.Net.send(fd, req_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let resp_bytes = std.bytes.Bytes.with_capacity(256u64)
+    while (std.sys.Net.recv_upto(fd, mut resp_bytes, 4096u64) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }) > 0u64 {}
+    resp_bytes.to_str() catch {
+        std.Malformed { .. } => fail Error.MalformedRequestLine { detail: "non-UTF-8 response" },
+    }
+}
+
+test "TcpServer live loopback handles fragmented headers and body across multiple sends" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                let chunks: Vec<str> = [
+                    "POST /frag ",
+                    "HTTP/1.1\r\nHo",
+                    "st: 127.0.0.1\r\nContent-Length: 10\r",
+                    "\n\r",
+                    "\nabcd",
+                    "ef",
+                    "ghij",
+                ]
+                send_chunks_and_read_all(port, chunks)?
+            }
+
+            let server_res = try server.accept_and_handle_http(|req| {
+                HttpResponse {
+                    status: 200u16,
+                    headers: Map.new<str, str>(),
+                    body: req.body.clone(),
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(raw_resp.ends_with("\r\n\r\nabcdefghij"))
+    }
+}
+
+test "TcpServer live loopback responds 413 Payload Too Large on oversized headers" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                let big_hdr = std.bytes.Bytes.with_capacity(MAX_HEADER_BYTES + 64u64)
+                big_hdr.push_str("GET / HTTP/1.1\r\nX-Pad: ")
+                for _ in 0..MAX_HEADER_BYTES {
+                    big_hdr.push_byte('z')
+                }
+                big_hdr.push_str("\r\n\r\n")
+                let chunks: Vec<str> = [std.bytes.Bytes.into_str_lossy(move big_hdr)]
+                send_chunks_and_read_all(port, chunks)?
+            }
+
+            let server_res = try server.accept_and_handle_http(|_req| {
+                HttpResponse {
+                    status: 200u16,
+                    headers: Map.new<str, str>(),
+                    body: "unexpected",
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            let is_too_large = match server_res {
+                .Err(Error.HeadersTooLarge { .. }) => true,
+                _ => false,
+            }
+            assert(is_too_large)
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"))
+        assert(raw_resp.ends_with("\r\n\r\nPayload Too Large"))
+    }
+}
+
+test "TcpServer live loopback responds 413 Payload Too Large on oversized Content-Length" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(
+                    port,
+                    "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 16777217\r\n\r\n",
+                )?
+            }
+
+            let server_res = try server.accept_and_handle_http(|_req| {
+                HttpResponse {
+                    status: 200u16,
+                    headers: Map.new<str, str>(),
+                    body: "unexpected",
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            let is_too_large = match server_res {
+                .Err(Error.BodyTooLarge { size: 16777217u64, max: 16777216u64 }) => true,
+                _ => false,
+            }
+            assert(is_too_large)
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"))
+        assert(raw_resp.ends_with("\r\n\r\nPayload Too Large"))
+    }
+}
+
+test "TcpServer live loopback returns IncompleteBody on short body before EOF" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(
+                    port,
+                    "POST /short HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\nonly5",
+                )?
+            }
+
+            let server_res = try server.accept_and_handle_http(|_req| {
+                HttpResponse {
+                    status: 200u16,
+                    headers: Map.new<str, str>(),
+                    body: "unexpected",
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            let is_incomplete = match server_res {
+                .Err(Error.IncompleteBody { expected: 20u64, actual: 5u64 }) => true,
+                _ => false,
+            }
+            assert(is_incomplete)
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    }
+}
+
+test "TcpServer live loopback rejects Transfer-Encoding with 400 Bad Request" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(
+                    port,
+                    "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                )?
+            }
+
+            let server_res = try server.accept_and_handle_http(|_req| {
+                HttpResponse {
+                    status: 200u16,
+                    headers: Map.new<str, str>(),
+                    body: "unexpected",
+                }
+            })
+
+            let res = std.tasks.Task.join(move client_task)
+            let is_te_rejected = match server_res {
+                .Err(Error.MalformedHeader { detail: "Transfer-Encoding is not supported" }) => true,
+                _ => false,
+            }
+            assert(is_te_rejected)
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    }
+}

@@ -1,0 +1,232 @@
+/// Live TCP HTTP/1.1 server backed by `std.sys.Net`.
+namespace vaeljs.server
+
+/// Read chunk size used when streaming an HTTP request from a TCP socket.
+priv const RECV_CHUNK_BYTES: u64 = 8192u64
+
+/// Linear handle to a bound TCP listener socket.
+///
+/// Must be closed via `TcpServer.close(move s)`.
+pub linear struct TcpServer {
+    listener: std.os.Fd,
+    port: u16,
+}
+
+priv fn io_error_detail(e: std.sys.IoError) -> str {
+    std.sys.IoKind.message(e.kind)
+}
+
+priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { Error } {
+    if to_ascii_lower(host) == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    std.sys.SocketAddr.parse_ip(host, port) catch {
+        std.Malformed { .. } => fail Error.InvalidHost { host: host.clone() },
+    }
+}
+
+/// Finds the byte offset of `\r\n\r\n` in `buf` starting at `start`, or `.None`
+/// if not yet present.
+priv fn find_header_end_from(buf: std.bytes.Bytes, start: u64) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    let limit = n - 3u64
+    let i = start
+    while i < limit {
+        if buf.byte(i) == '\r' &&
+            buf.byte(i + 1u64) == '\n' &&
+            buf.byte(i + 2u64) == '\r' &&
+            buf.byte(i + 3u64) == '\n' {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn send_error_response(conn: std.os.Fd, status: u16, body: str) -> bool needs { std.sys.Net } {
+    let resp = HttpResponse {
+        status: status,
+        headers: Map.new<str, str>(),
+        body: body.clone(),
+    }
+    let wire = format_http_response(resp)
+    let wire_bytes = std.bytes.Bytes.with_capacity(wire.len())
+    wire_bytes.push_str(wire)
+    try {
+        std.sys.Net.send(conn, wire_bytes.view_of())?
+        std.sys.Net.shutdown_write(conn)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn error_http_status(err: Error) -> u16 {
+    match err {
+        Error.HeadersTooLarge { .. } | Error.BodyTooLarge { .. } => 413u16,
+        _ => 400u16,
+    }
+}
+
+priv fn error_http_body(err: Error) -> str {
+    if error_http_status(err) == 413u16 {
+        "Payload Too Large"
+    } else {
+        "Bad Request"
+    }
+}
+
+/// Binds a real TCP listener on `host:port`.
+///
+/// Passing `port == 0` lets the OS pick an ephemeral port, readable via
+/// `TcpServer.local_port`. Accepts `"localhost"` (mapped to `127.0.0.1`) or
+/// any valid IPv4/IPv6 literal.
+pub fn TcpServer.bind(host: str, port: u16) -> TcpServer needs { std.sys.Net } fails { Error } {
+    let addr = parse_bind_addr(host, port)?
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128i32,
+    }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Network { detail: io_error_detail(e) }
+        },
+    }
+    TcpServer {
+        listener: move listener,
+        port: actual_port,
+    }
+}
+
+/// Returns the actual bound TCP port of this server.
+pub fn TcpServer.local_port(s: TcpServer) -> u16 {
+    s.port
+}
+
+/// Accepts one TCP connection, reads and parses an HTTP/1.1 request, invokes
+/// `handler`, writes the formatted HTTP/1.1 response, and closes the connection.
+///
+/// Enforces `MAX_HEADER_BYTES` (64 KiB) while reading headers and
+/// `MAX_BODY_BYTES` (16 MiB) while reading the body. On malformed or oversized
+/// requests, writes a `400 Bad Request` or `413 Payload Too Large` response
+/// before returning the typed `Error`.
+pub fn TcpServer.accept_and_handle_http(
+    s: TcpServer,
+    handler: |HttpRequest| -> HttpResponse,
+) needs { std.sys.Net } fails { Error } {
+    let conn = std.sys.Net.accept(s.listener) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let header_end: Option<u64> = .None
+
+    while header_end.is_none() {
+        let prev_len = buf.len()
+        let max_read = MAX_HEADER_BYTES + 1u64 - prev_len
+        let want = if max_read < RECV_CHUNK_BYTES { max_read } else { RECV_CHUNK_BYTES }
+        let n = std.sys.Net.recv_upto(conn, mut buf, want) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        let search_start = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+        header_end = find_header_end_from(buf, search_start)
+        match header_end {
+            .Some(end_idx) => {
+                if end_idx + 4u64 > MAX_HEADER_BYTES {
+                    let _ = send_error_response(conn, 413u16, "Payload Too Large")
+                    fail Error.HeadersTooLarge { size: end_idx + 4u64, max: MAX_HEADER_BYTES }
+                }
+            },
+            .None => {
+                if buf.len() > MAX_HEADER_BYTES {
+                    let _ = send_error_response(conn, 413u16, "Payload Too Large")
+                    fail Error.HeadersTooLarge { size: buf.len(), max: MAX_HEADER_BYTES }
+                }
+                if n == 0u64 {
+                    let _ = send_error_response(conn, 400u16, "Bad Request")
+                    fail Error.MalformedRequestLine { detail: "EOF before end of headers" }
+                }
+            },
+        }
+    }
+
+    let hdr_end = match header_end {
+        .Some(v) => v,
+        .None => fail Error.MalformedRequestLine { detail: "missing header terminator" },
+    }
+    let head_str = buf.to_str_range(0u64, hdr_end) catch {
+        std.Malformed { .. } => {
+            let _ = send_error_response(conn, 400u16, "Bad Request")
+            fail Error.MalformedRequestLine { detail: "non-UTF-8 HTTP headers" }
+        },
+    }
+    let parsed_head = parse_head(head_str) catch {
+        err => {
+            let _ = send_error_response(conn, error_http_status(err), error_http_body(err))
+            fail err
+        },
+    }
+
+    let body_start = hdr_end + 4u64
+    let body = match parsed_head.content_length {
+        .Some(content_len) => {
+            let total_needed = body_start + content_len
+            while buf.len() < total_needed {
+                let remaining = total_needed - buf.len()
+                let want = if remaining < RECV_CHUNK_BYTES { remaining } else { RECV_CHUNK_BYTES }
+                let n = std.sys.Net.recv_upto(conn, mut buf, want) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                if n == 0u64 {
+                    let actual = buf.len() - body_start
+                    let _ = send_error_response(conn, 400u16, "Incomplete Body")
+                    fail Error.IncompleteBody { expected: content_len, actual: actual }
+                }
+            }
+            if content_len == 0u64 {
+                ""
+            } else {
+                buf.to_str_range(body_start, total_needed) catch {
+                    std.Malformed { .. } => {
+                        let _ = send_error_response(conn, 400u16, "Bad Request")
+                        fail Error.MalformedRequestLine { detail: "non-UTF-8 HTTP body" }
+                    },
+                }
+            }
+        },
+        .None => "",
+    }
+
+    let req = HttpRequest {
+        method: move parsed_head.method,
+        path: move parsed_head.path,
+        headers: move parsed_head.headers,
+        body: move body,
+    }
+
+    let resp = handler(req)
+    let wire = format_http_response(resp)
+    let wire_bytes = std.bytes.Bytes.with_capacity(wire.len())
+    wire_bytes.push_str(wire)
+    std.sys.Net.send(conn, wire_bytes.view_of()) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    std.sys.Net.shutdown_write(conn) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+}
+
+/// Closes the TCP listener socket and consumes the `TcpServer` handle.
+pub fn TcpServer.close(move s: TcpServer) needs { std.sys.Net } {
+    let TcpServer { listener, port: _ } = move s
+    std.sys.Net.close_quiet(move listener)
+}
