@@ -1,0 +1,199 @@
+/// `vaeljs.napi`: Real C11 Node-API (N-API v1) runtime backed by QuickJS-NG.
+namespace vaeljs.napi
+
+/// Node-API ABI version supported by this host runtime.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Native C ABI service wrapping `napi_shim.c`.
+pub extern service Native {
+    priv fn abi_version() -> u32 = "vael_napi_abi_version"
+    priv fn env_new() -> u64 = "vael_napi_env_new"
+    priv fn env_free(env_ptr: u64) = "vael_napi_env_free"
+    priv fn env_drain(env_ptr: u64) -> i32 = "vael_napi_env_drain"
+    priv fn env_gc(env_ptr: u64) = "vael_napi_env_gc"
+
+    priv fn load_addon(
+        env_ptr: u64,
+        path: [u8],
+        global_name: [u8],
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_napi_load_addon"
+
+    priv fn env_eval(
+        env_ptr: u64,
+        code: [u8],
+        filename: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_napi_env_eval"
+}
+
+/// Error raised by `vaeljs.napi` operations.
+@derive(Eq, Show)
+pub enum NapiError {
+    /// Failed to allocate or initialize the QuickJS-NG N-API runtime.
+    InitFailed,
+    /// Attempted to use a `NapiEnv` after `close()` was called.
+    RuntimeClosed,
+    /// Empty or malformed addon path.
+    InvalidPath { detail: str },
+    /// `dlopen` / `LoadLibrary` failed to load the native `.node` shared library.
+    LoadFailed { detail: str },
+    /// Addon library exported neither `napi_register_module_v1` nor `napi_module_register`.
+    MissingEntrypoint { detail: str },
+    /// Addon requested an N-API ABI version newer than `ABI_VERSION`.
+    UnsupportedVersion { detail: str },
+    /// Addon initializer threw a JavaScript exception during module load.
+    InitThrew { detail: str },
+    /// JavaScript evaluation threw an uncaught exception or rejected promise.
+    EvalFailed { detail: str },
+}
+
+/// Live N-API host environment backed by a dedicated QuickJS-NG `JSRuntime` and `JSContext`.
+///
+/// Linear handle: must be released deterministically via `NapiEnv.close`.
+pub linear struct NapiEnv {
+    priv ptr: u64,
+}
+
+priv fn bytes_to_str(buf: [u8], len: u64) -> str {
+    let n = if len < buf.len() { len } else { buf.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0..n])
+    out.to_str() ?? ""
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Returns the Node-API ABI version exported by the C runtime (`1`).
+pub fn abi_version() -> u32 needs { Native } {
+    Native.abi_version()
+}
+
+/// Creates a new isolated N-API runtime environment.
+pub fn NapiEnv.new() -> NapiEnv needs { Native } fails { NapiError } {
+    let ptr = Native.env_new()
+    if ptr == 0u64 {
+        fail NapiError.InitFailed
+    }
+    NapiEnv { ptr }
+}
+
+/// Returns the Node-API ABI version reported by this environment.
+pub fn NapiEnv.abi_version() -> u32 needs { Native } {
+    Native.abi_version()
+}
+
+/// Loads a compiled native `.node` addon into `env` and binds its `exports` object
+/// to `globalThis[export_global]` (when `export_global` is non-empty).
+pub fn NapiEnv.load_addon(
+    env: NapiEnv,
+    path: str,
+    export_global: str,
+) needs { Native } fails { NapiError } {
+    if env.ptr == 0u64 {
+        fail NapiError.RuntimeClosed
+    }
+    if path.is_empty() {
+        fail NapiError.InvalidPath { detail: "addon path must not be empty" }
+    }
+    let pbytes = str_to_bytes(path)
+    let gbytes = str_to_bytes(export_global)
+    let err_buf = std.bytes.Bytes.zeroed(1024)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.load_addon(
+        env.ptr,
+        pbytes.view_of(),
+        gbytes.view_of(),
+        mut err_buf.slice_mut(0, 1024),
+        mut err_len,
+    )
+    if rc == 0i32 {
+        return
+    }
+    let detail = bytes_to_str(err_buf.view_of(), err_len.to_u64())
+    if rc == -2i32 {
+        fail NapiError.MissingEntrypoint { detail }
+    }
+    if rc == -3i32 {
+        fail NapiError.UnsupportedVersion { detail }
+    }
+    if rc == -4i32 {
+        fail NapiError.InitThrew { detail }
+    }
+    fail NapiError.LoadFailed { detail }
+}
+
+/// Top-level convenience helper that loads a native `.node` addon into `env`
+/// and binds its exports to `globalThis[export_global]`.
+pub fn load_addon(
+    env: NapiEnv,
+    path: str,
+    export_global: str,
+) needs { Native } fails { NapiError } {
+    env.load_addon(path, export_global)?
+}
+
+/// Evaluates JavaScript `code` in `env`, drains async work / TSFNs / microtasks
+/// (awaiting the returned Promise if any), and returns the stringified result.
+pub fn NapiEnv.eval(
+    env: NapiEnv,
+    code: str,
+    filename: str,
+) -> str needs { Native } fails { NapiError } {
+    if env.ptr == 0u64 {
+        fail NapiError.RuntimeClosed
+    }
+    let cbytes = str_to_bytes(code)
+    let fbytes = str_to_bytes(filename)
+    let out_buf = std.bytes.Bytes.zeroed(16_384)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(2048)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.env_eval(
+        env.ptr,
+        cbytes.view_of(),
+        fbytes.view_of(),
+        mut out_buf.slice_mut(0, 16_384),
+        mut out_len,
+        mut err_buf.slice_mut(0, 2048),
+        mut err_len,
+    )
+    if rc != 0i32 {
+        fail NapiError.EvalFailed { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+    bytes_to_str(out_buf.view_of(), out_len.to_u64())
+}
+
+/// Pumps pending async work, thread-safe function queues, and QuickJS microtasks until settled.
+pub fn NapiEnv.drain(env: NapiEnv) needs { Native } fails { NapiError } {
+    if env.ptr == 0u64 {
+        fail NapiError.RuntimeClosed
+    }
+    let _ = Native.env_drain(env.ptr)
+}
+
+/// Runs a full QuickJS-NG garbage collection cycle on `env`.
+pub fn NapiEnv.gc(env: NapiEnv) needs { Native } fails { NapiError } {
+    if env.ptr == 0u64 {
+        fail NapiError.RuntimeClosed
+    }
+    Native.env_gc(env.ptr)
+}
+
+/// Tears down `env`, running GC finalizers, LIFO env cleanup hooks, and instance data finalizer.
+pub fn NapiEnv.close(move env: NapiEnv) needs { Native } {
+    let NapiEnv { ptr } = move env
+    if ptr != 0u64 {
+        Native.env_free(ptr)
+    }
+}

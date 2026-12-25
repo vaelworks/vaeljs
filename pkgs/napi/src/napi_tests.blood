@@ -1,0 +1,357 @@
+namespace vaeljs.napi
+
+priv fn compile_fixture_so(src_path: str, out_path: str) needs { std.sys.Env, std.sys.Process } fails { NapiError } {
+    let cc = std.sys.Env.var_non_empty("CC") ?? "cc"
+    let cmd = std.sys.command(cc)
+    cmd.args = [
+        "-shared",
+        "-fPIC",
+        "-std=c11",
+        "-O2",
+        "-o",
+        out_path.clone(),
+        src_path.clone(),
+        "-lpthread",
+    ]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail NapiError.LoadFailed { detail: "compile $src_path failed (io)" },
+        std.sys.Nonzero { .. } => fail NapiError.LoadFailed { detail: "compile $src_path failed (cc exited nonzero)" },
+    }
+}
+
+test "napi abi version is 1" {
+    provide { Native } {
+        assert(abi_version() == 1u32)
+        assert(NapiEnv.abi_version() == 1u32)
+    }
+}
+
+test "napi direct addon full conformance and teardown hooks" {
+    provide { Native } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("vaeljs-napi-direct-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let so_path = dir.join("direct.node")?
+        compile_fixture_so("pkgs/napi/tests/fixtures/direct.c", so_path)?
+
+        let env = NapiEnv.new()?
+        let run_res = try {
+            load_addon(env, so_path, "mod")?
+            // Loading the same addon path a second time returns the cached exports object.
+            load_addon(env, so_path, "mod2")?
+
+            let script = """
+            (async () => {
+                function eq(a, b, label) {
+                    if (a !== b) throw new Error(label + ": expected " + String(b) + ", got " + String(a));
+                }
+                eq(mod, mod2, "cached addon identity");
+
+                // sync_values: handle scopes, escapable scope, UTF-8 + UTF-16 surrogate pairs
+                const s = mod.sync(40);
+                eq(s.number, 42, "sync.number");
+                eq(s.array[0], "native café", "sync.array[0]");
+                eq(s.array[1], "☃🙂", "sync.array[1]");
+
+                // Class + wrap + unwrap
+                globalThis.keepCounter = new mod.Counter();
+                eq(keepCounter.inc(), 42, "Counter.inc");
+
+                // External buffer zero-copy aliasing + Buffer.isBuffer
+                globalThis.keepBuffer = mod.buffer();
+                eq(Buffer.isBuffer(keepBuffer), true, "Buffer.isBuffer");
+                eq(keepBuffer[0], 7, "buf[0]");
+                eq(keepBuffer[1], 8, "buf[1]");
+                eq(keepBuffer[2], 9, "buf[2]");
+                keepBuffer[1] = 19;
+                eq(mod.byte(), 19, "aliased byte mutation");
+
+                // Exceptions & catchCallback
+                let threw = false;
+                try {
+                    mod.fail();
+                } catch (e) {
+                    threw = true;
+                    eq(e.code, "fixture", "fail.code");
+                    eq(e.message, "native throw", "fail.message");
+                }
+                eq(threw, true, "fail must throw");
+                eq(mod.catchCallback(() => mod.fail()).message, "native throw", "catchCallback");
+
+                // Promises: resolve & reject
+                eq(await mod.resolve(), "native café", "resolve");
+                eq(await mod.reject().catch((e) => e), "native café", "reject");
+
+                // Async work on real worker thread
+                eq(await mod.work(), 73, "async work");
+
+                // TSFN saturation (queue_full 15, would_deadlock 21, abort drain)
+                mod.saturate();
+                eq(await new Promise(mod.threadsafe), 99, "threadsafe");
+                eq(mod.counts()[4] > 0, true, "aborted count > 0");
+
+                // cbInfo & lastError
+                eq(mod.cbInfo(1, 2, 3), 6, "cbInfo");
+                eq(mod.lastError(), 6, "lastError");
+
+                // NMOD-01: strict number getters reject non-numbers without calling valueOf
+                let valueOfCalls = 0;
+                const coercible = { valueOf() { valueOfCalls++; return 7; } };
+                eq(mod.probeInt32("123"), 600000, "probeInt32 string");
+                eq(mod.probeInt32(coercible), 600000, "probeInt32 coercible");
+                eq(mod.probeInt32(true), 600000, "probeInt32 bool");
+                eq(mod.probeUint32("123"), 600999, "probeUint32 string");
+                eq(mod.probeUint32(coercible), 600999, "probeUint32 coercible");
+                eq(valueOfCalls, 0, "valueOfCalls must remain 0");
+
+                // NMOD-03: ordinary call reports NULL new target
+                eq(mod.probeNewTarget(), 0, "probeNewTarget ordinary");
+
+                // NMOD-11: non-string symbol description / error code -> status 3
+                eq(mod.probeSymbol(123), 30, "probeSymbol number");
+                eq(mod.probeSymbol({}), 30, "probeSymbol object");
+                eq(mod.probeSymbol("desc"), 1, "probeSymbol string");
+                eq(mod.probeErrorCode(123, "msg"), 30, "probeErrorCode number");
+                eq(mod.probeErrorCode("E_X", "msg"), 1, "probeErrorCode string");
+
+                // NMOD-10: array lengths above i32::MAX up to u32::MAX
+                eq(mod.probeArrayLen(3).length, 3, "probeArrayLen 3");
+                eq(mod.probeArrayLen(2150000000).length, 2150000000, "probeArrayLen 2150000000");
+
+                // NMOD-08 churn: dropped functions and externals
+                for (let i = 0; i < 200; i++) {
+                    eq(mod.makeFn()(), 19, "makeFn churn");
+                    mod.makeExternal();
+                }
+                return "ALL_OK";
+            })()
+            """
+            let res = env.eval(script, "direct_test.js")?
+            let _ = env.eval("delete globalThis.keepCounter; delete globalThis.keepBuffer;", "drop_refs.js")?
+            env.gc()?
+            let counts = env.eval("const c = mod.counts(); String(c[1] >= 1 && c[2] >= 1)", "gc_counts.js")?
+            assert(counts == "true")
+            res
+        }
+        // Open env2 and load direct.node BEFORE closing env1 so the shared library's
+        // static counters stay mapped across env1.close() (otherwise dlclose unloads it).
+        let env2 = NapiEnv.new() catch { e => {
+            env.close()
+            fail e
+        } }
+        let load2_res = try {
+            load_addon(env2, so_path, "mod")?
+        }
+        // Close env1 unconditionally: triggers LIFO env cleanup hooks (cleanups++)
+        // and instance data finalizer (instances++).
+        env.close()
+        let post_res = try {
+            match load2_res {
+                .Ok(_) => {}
+                .Err(e) => fail e,
+            }
+            env2.eval("const c = mod.counts(); String(c[0] >= 1 && c[3] >= 1)", "post_close.js")?
+        }
+        env2.close()
+        let out = match run_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        assert(out == "ALL_OK")
+        let post_ok = match post_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        assert(post_ok == "true")
+        }
+    }
+}
+
+test "napi weak references revive and clear on gc plus null external buffer" {
+    provide { Native } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("vaeljs-napi-refs-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let so_path = dir.join("refs.node")?
+        compile_fixture_so("pkgs/napi/tests/fixtures/refs.c", so_path)?
+
+        let env = NapiEnv.new()?
+        let run_res = try {
+            load_addon(env, so_path, "refs")?
+
+            // 1. Weak ref (initial_refcount = 0) while object is strongly held in JS:
+            //    getRef returns the object, incRef (0 -> 1) revives it to strong!
+            let r1 = env.eval("""
+            (() => {
+                globalThis.held = { tag: 42 };
+                refs.makeRef(globalThis.held, 0);
+                if (refs.getRef() !== globalThis.held) return "weak_get_mismatch";
+                if (refs.incRef() !== 1) return "revive_failed";
+                delete globalThis.held;
+                return "ok1";
+            })()
+            """, "refs_1.js")?
+            assert(r1 == "ok1")
+
+            // 2. Object survives GC while refcount == 1.
+            env.gc()?
+            let r2 = env.eval("""
+            (() => {
+                const v = refs.getRef();
+                if (!v || v.tag !== 42) return "strong_lost";
+                if (refs.decRef() !== 0) return "unref_failed";
+                return "ok2";
+            })()
+            """, "refs_2.js")?
+            assert(r2 == "ok2")
+
+            // 3. After unref -> 0 and GC, weak ref is cleared: getRef returns undefined (NULL)
+            //    and incRef fails with negative status (-napi_generic_failure == -9).
+            env.gc()?
+            let r3 = env.eval("""
+            (() => {
+                if (refs.getRef() !== undefined) return "weak_not_cleared";
+                if (refs.incRef() !== -9) return "revive_dead_succeeded";
+                refs.delRef();
+                return "ok3";
+            })()
+            """, "refs_3.js")?
+            assert(r3 == "ok3")
+
+            // 4. Prototype-chain isolation: child = Object.create(proto) both hold weak refs;
+            //    when child is GC'd while proto stays alive, child's weak ref clears and proto's stays live.
+            let _ = env.eval("""
+            (() => {
+                globalThis.protoObj = { role: "proto" };
+                globalThis.childObj = Object.create(globalThis.protoObj);
+                refs.makeRef(globalThis.protoObj, 0);
+                refs.makeRef2(globalThis.childObj, 0);
+                delete globalThis.childObj;
+            })()
+            """, "refs_proto_setup.js")?
+            env.gc()?
+            let r4 = env.eval("""
+            (() => {
+                if (refs.getRef() !== globalThis.protoObj) return "proto_ref_lost";
+                if (refs.getRef2() !== undefined) return "child_ref_not_cleared";
+                refs.delRef();
+                refs.delRef2();
+                delete globalThis.protoObj;
+                return "ok4";
+            })()
+            """, "refs_proto_check.js")?
+            assert(r4 == "ok4")
+
+            // 5. Zero-length external buffer with data == NULL still runs its finalizer with NULL!
+            let _ = env.eval("globalThis.nb = refs.makeNullExtBuf(); delete globalThis.nb;", "null_buf.js")?
+            env.gc()?
+            env.eval("String(refs.nullBufCount() >= 1)", "null_buf_check.js")?
+        }
+        env.close()
+        let out = match run_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        assert(out == "true")
+        }
+    }
+}
+
+test "napi constructor addon registers via napi_module_register" {
+    provide { Native } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("vaeljs-napi-ctor-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let so_path = dir.join("constructor.node")?
+        compile_fixture_so("pkgs/napi/tests/fixtures/constructor.c", so_path)?
+
+        let env = NapiEnv.new()?
+        let run_res = try {
+            load_addon(env, so_path, "ctor")?
+            env.eval("String(ctor.constructorValue)", "ctor_test.js")?
+        }
+        env.close()
+        let out = match run_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        assert(out == "17")
+        }
+    }
+}
+
+test "napi throws addon propagates init exception" {
+    provide { Native } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("vaeljs-napi-throws-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let so_path = dir.join("throws.node")?
+        compile_fixture_so("pkgs/napi/tests/fixtures/throws.c", so_path)?
+
+        let env = NapiEnv.new()?
+        let res = try {
+            load_addon(env, so_path, "throwsMod")?
+        }
+        env.close()
+        match res {
+            .Ok(_) => assert(false),
+            .Err(NapiError.InitThrew { detail }) => {
+                assert(detail.contains("initializer threw"))
+            }
+            .Err(_) => assert(false),
+        }
+        }
+    }
+}
+
+test "napi invalid addon rejected for missing entrypoint" {
+    provide { Native } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("vaeljs-napi-invalid-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let so_path = dir.join("invalid.node")?
+        compile_fixture_so("pkgs/napi/tests/fixtures/invalid.c", so_path)?
+
+        let env = NapiEnv.new()?
+        let res = try {
+            load_addon(env, so_path, "invalidMod")?
+        }
+        env.close()
+        match res {
+            .Ok(_) => assert(false),
+            .Err(NapiError.MissingEntrypoint { .. }) => {}
+            .Err(_) => assert(false),
+        }
+        }
+    }
+}
+
+test "napi too_new addon rejected for unsupported abi version" {
+    provide { Native } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("vaeljs-napi-toonew-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        let so_path = dir.join("too_new.node")?
+        compile_fixture_so("pkgs/napi/tests/fixtures/too_new.c", so_path)?
+
+        let env = NapiEnv.new()?
+        let res = try {
+            load_addon(env, so_path, "tooNewMod")?
+        }
+        env.close()
+        match res {
+            .Ok(_) => assert(false),
+            .Err(NapiError.UnsupportedVersion { detail }) => {
+                assert(detail.contains("9"))
+            }
+            .Err(_) => assert(false),
+        }
+        }
+    }
+}
