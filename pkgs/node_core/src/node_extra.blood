@@ -1437,8 +1437,15 @@ _objDefineProperty(_OwnedFile.prototype, Symbol.toStringTag, { value: "File", wr
 
 export const Blob = _OwnedBlob;
 try { _objDefineProperty(globalThis, "Blob", { value: _OwnedBlob, writable: true, enumerable: false, configurable: true }); } catch {}
-export const File = _OwnedFile;
-try { _objDefineProperty(globalThis, "File", { value: _OwnedFile, writable: true, enumerable: false, configurable: true }); } catch {}
+// Node parity: node:buffer's File is the realm's native File constructor
+// (identical to globalThis.File). Only fall back to the owned shim when
+// the host provides no File global; overwriting a non-configurable
+// native global with defineProperty would silently diverge instead.
+const _NativeFileCtor = typeof globalThis.File === "function" ? globalThis.File : null;
+export const File = _NativeFileCtor !== null ? _NativeFileCtor : _OwnedFile;
+if (_NativeFileCtor === null) {
+  try { _objDefineProperty(globalThis, "File", { value: _OwnedFile, writable: true, enumerable: false, configurable: true }); } catch {}
+}
 
 function _ensureToStringTag(Ctor, tag) {
   try {
@@ -1994,7 +2001,7 @@ function _urlMakeNative(input, base) {
   if (inputStr.length > _URL_MAX_LEN) throw _urlInvalidErr("Invalid URL");
   let b = base;
   if (b !== null && typeof b === "object" && typeof b.href === "string") b = b.href;
-  else if (b instanceof URL) b = b.href;
+  else if (b !== null && (typeof b === "object" || typeof b === "function") && _urlState.has(b)) b = b.href;
   try {
     return new _NativeURL(inputStr, b);
   } catch (e) {
@@ -5539,6 +5546,9 @@ const _capturedQueueMicrotask = globalThis.queueMicrotask;
 const _capturedThen = Promise.prototype.then;
 const _PromiseThenFs = Promise.prototype.then;
 const _PromiseCtorFs = Promise;
+const _ArrayIsArrayFs = Array.isArray;
+const _SetValuesFs = Function.prototype.call.bind(Set.prototype.values);
+const _SetIterNextFs = Function.prototype.call.bind(Object.getPrototypeOf(new Set().values()).next);
 const _fsCleanCtor = (() => {
   const c = Object.create(null);
   try {
@@ -6058,7 +6068,6 @@ export function readFileSync(path, opts) {
   } catch (e) {
     throw _mapIoErr(e, p);
   }
-  if (opts === undefined) return text;
   if (enc === undefined || enc === "buffer") return Buffer.from(text, "latin1");
   if (enc === "utf8" || enc === "utf-8") return text;
   return Buffer.from(text, "latin1").toString(enc);
@@ -7134,7 +7143,11 @@ export class ReadStream extends _MiniEmitter {
     this._encoding = encodingOpt || null;
     this._destroyedEarly = false;
     const self = this;
-    Promise.resolve().then(() => {
+    // Schedule the open job on the captured clean queue (never the
+    // mutable global Promise.resolve/then machinery), replaying the
+    // creation-time ALS snapshot around it like _scheduleCb does.
+    const openSnap = _alsSnapshotFs();
+    _fsQueueMicrotask(() => _alsRunFs(openSnap, () => {
       if (self._destroyedEarly) { self.pending = false; return; }
       let fd;
       try {
@@ -7171,7 +7184,7 @@ export class ReadStream extends _MiniEmitter {
         self.emit("error", e);
       }
       self.destroy();
-    });
+    }));
   }
   setEncoding(enc) { this._encoding = enc; return this; }
   pause() { return this; }
@@ -7227,7 +7240,8 @@ export class WriteStream extends _MiniEmitter {
     this._endCb = null;
     this._startPos = start !== undefined && start !== null ? Number(start) : null;
     const self = this;
-    Promise.resolve().then(() => {
+    const openSnapW = _alsSnapshotFs();
+    _fsQueueMicrotask(() => _alsRunFs(openSnapW, () => {
       if (self._destroyedEarly) { self.pending = false; return; }
       let fd;
       try {
@@ -7267,7 +7281,7 @@ export class WriteStream extends _MiniEmitter {
         }
       }
       if (self._ended && !self.destroyed) self._finishWrite(self._endCb);
-    });
+    }));
   }
   setEncoding(enc) { this._encoding = enc; return this; }
   write(chunk, encoding, cb) {
@@ -7852,38 +7866,97 @@ export function glob(pattern, opts = {}, cb) {
   })();
 }
 
+function _alsBridgeFs() {
+  try {
+    const bridge = globalThis[Symbol.for("vael.als.contextBridge")];
+    return bridge && typeof bridge === "object" ? bridge : null;
+  } catch {}
+  return null;
+}
+
 function _alsSnapshotFs() {
-  const snap = [];
+  // The node:async_hooks implementation keeps the live context in a
+  // linked-list head exposed through the vael.als.contextBridge (its
+  // per-instance _store fields are not the source of truth, and the
+  // legacy vael.als.enabledStores registry may be absent entirely), so
+  // snapshot the bridge head alongside any legacy registry triples.
+  const snap = { triples: [], bridge: null, hasBridge: false, head: null };
+  try {
+    const bridge = _alsBridgeFs();
+    if (bridge) {
+      snap.bridge = bridge;
+      snap.hasBridge = true;
+      snap.head = bridge._store;
+    }
+  } catch {}
   try {
     const reg = globalThis[Symbol.for("vael.als.enabledStores")];
-    if (reg && typeof reg[Symbol.iterator] === "function") {
-      for (const als of reg) snap.push([als, als._store, als._enabled]);
+    if (reg) {
+      try {
+        const regIter = _SetValuesFs(reg);
+        let regStep;
+        while (!(regStep = _SetIterNextFs(regIter)).done) {
+          try { snap.triples.push([regStep.value, regStep.value._store, regStep.value._enabled]); } catch {}
+        }
+      } catch {}
     }
   } catch {}
   return snap;
 }
 
 function _alsInstallFs(snap) {
-  const saved = [];
-  if (!snap || snap.length === 0) return saved;
-  for (const entry of snap) saved.push([entry[0], entry[0]._store, entry[0]._enabled]);
-  for (const entry of snap) {
-    entry[0]._store = entry[1];
-    entry[0]._enabled = entry[2];
+  const saved = { triples: [], bridge: null, hasBridge: false, prevHead: null };
+  if (!snap) return saved;
+  const triples = _ArrayIsArrayFs(snap) ? snap : (snap.triples || []);
+  try {
+    if (!_ArrayIsArrayFs(snap) && snap.hasBridge && snap.bridge) {
+      saved.bridge = snap.bridge;
+      saved.hasBridge = true;
+      saved.prevHead = snap.bridge._store;
+      snap.bridge._store = snap.head;
+    }
+  } catch {}
+  for (let i = 0; i < triples.length; i++) {
+    const entry = triples[i];
+    try { saved.triples.push([entry[0], entry[0]._store, entry[0]._enabled]); } catch {}
+  }
+  for (let i = 0; i < triples.length; i++) {
+    const entry = triples[i];
+    try {
+      entry[0]._store = entry[1];
+      entry[0]._enabled = entry[2];
+    } catch {}
   }
   return saved;
 }
 
 function _alsRestoreFs(saved) {
   if (!saved) return;
-  for (const entry of saved) {
-    entry[0]._store = entry[1];
-    entry[0]._enabled = entry[2];
+  if (_ArrayIsArrayFs(saved)) {
+    for (let i = 0; i < saved.length; i++) {
+      const entry = saved[i];
+      try {
+        entry[0]._store = entry[1];
+        entry[0]._enabled = entry[2];
+      } catch {}
+    }
+    return;
   }
+  const triples = saved.triples || [];
+  for (let i = 0; i < triples.length; i++) {
+    const entry = triples[i];
+    try {
+      entry[0]._store = entry[1];
+      entry[0]._enabled = entry[2];
+    } catch {}
+  }
+  try {
+    if (saved.hasBridge && saved.bridge) saved.bridge._store = saved.prevHead;
+  } catch {}
 }
 
 function _alsRunFs(snap, fn) {
-  if (!snap || snap.length === 0) return fn();
+  if (!snap) return fn();
   const saved = _alsInstallFs(snap);
   try {
     return fn();
@@ -7894,9 +7967,9 @@ function _alsRunFs(snap, fn) {
 
 function _scheduleCb(task) {
   const snap = _alsSnapshotFs();
-  const qm = typeof globalThis.queueMicrotask === "function" ? globalThis.queueMicrotask : _capturedQueueMicrotask;
-  if (typeof qm === "function") qm(() => _alsRunFs(snap, task));
-  else _PromiseThenFs.call(new Promise((resolve) => resolve()), task);
+  // Captured clean-promise queue: never consults the mutable
+  // global queueMicrotask / Promise.prototype.then / species.
+  _fsQueueMicrotask(() => _alsRunFs(snap, task));
 }
 
 function _asyncCb(fn, cb) {

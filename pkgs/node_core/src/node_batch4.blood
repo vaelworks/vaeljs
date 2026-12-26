@@ -409,6 +409,9 @@ export default { pipeline, finished };
 pub const MOD_NODE_STREAM_WEB_JS: str = """
 const _Promise = Promise;
 const _PromiseThen = Function.prototype.call.bind(Promise.prototype.then);
+const _wmGetSW = Function.prototype.call.bind(WeakMap.prototype.get);
+const _wmSetSW = Function.prototype.call.bind(WeakMap.prototype.set);
+const _wmHasSW = Function.prototype.call.bind(WeakMap.prototype.has);
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -497,7 +500,9 @@ export class CountQueuingStrategy {
   }
 }
 
-export class ReadableStreamBYOBRequest {
+const _GlobalReadableStreamBYOBRequest = typeof globalThis.ReadableStreamBYOBRequest === "function" ? globalThis.ReadableStreamBYOBRequest : null;
+
+class _LocalReadableStreamBYOBRequest {
   constructor(stream, entry) {
     this._stream = stream || null;
     this._entry = entry || null;
@@ -563,6 +568,38 @@ export class ReadableStreamBYOBRequest {
   }
 }
 
+// When the realm already provides a ReadableStreamBYOBRequest (the
+// web_globals implementation), node:stream/web must export that exact
+// constructor identity. Internal requests are minted as instances of
+// the global prototype carrying the local entry state, with own
+// view/respond/respondWithNewView delegating to the local logic above;
+// forged receivers (Object.create(globalProto)) still hit the global
+// prototype's brand check and throw.
+function _makeBYOBRequest(stream, entry) {
+  if (_GlobalReadableStreamBYOBRequest === null) return new _LocalReadableStreamBYOBRequest(stream, entry);
+  const req = _ObjectCreate(_GlobalReadableStreamBYOBRequest.prototype);
+  req._stream = stream || null;
+  req._entry = entry || null;
+  req._responded = false;
+  const viewDesc = _ObjectCreate(null);
+  viewDesc.get = function () {
+    if (req._responded || !req._entry) return null;
+    return req._entry.view;
+  };
+  viewDesc.enumerable = false;
+  viewDesc.configurable = true;
+  _ObjectDefineProperty(req, "view", viewDesc);
+  req.respond = function (bytesWritten) {
+    return _LocalReadableStreamBYOBRequest.prototype.respond.call(req, bytesWritten);
+  };
+  req.respondWithNewView = function (view) {
+    return _LocalReadableStreamBYOBRequest.prototype.respondWithNewView.call(req, view);
+  };
+  return req;
+}
+
+export const ReadableStreamBYOBRequest = _GlobalReadableStreamBYOBRequest !== null ? _GlobalReadableStreamBYOBRequest : _LocalReadableStreamBYOBRequest;
+
 export class ReadableStreamDefaultController {
   constructor(stream) {
     this._stream = stream;
@@ -591,7 +628,7 @@ export class ReadableByteStreamController {
     if (!this._stream || this._stream._byobRequests.length === 0) return null;
     const head = this._stream._byobRequests[0];
     if (!head.byobReqObj || head.byobReqObj._responded) {
-      head.byobReqObj = new ReadableStreamBYOBRequest(this._stream, head);
+      head.byobReqObj = _makeBYOBRequest(this._stream, head);
     }
     return head.byobReqObj;
   }
@@ -1414,7 +1451,7 @@ export class WritableStream {
   }
 }
 
-export class TransformStreamDefaultController {
+class _LocalTransformStreamDefaultController {
   constructor(tx) {
     this._tx = tx;
   }
@@ -1424,7 +1461,7 @@ export class TransformStreamDefaultController {
   terminate() { this._tx._terminate(); }
 }
 
-export class TransformStream {
+class _LocalTransformStream {
   constructor(transformer = {}, writableStrategy, readableStrategy) {
     const t = transformer || {};
     this._readCtrl = null;
@@ -1434,23 +1471,26 @@ export class TransformStream {
     this._storedError = undefined;
     const self = this;
 
-    this.readable = new ReadableStream({
+    const _readableStream = new ReadableStream({
       start(c) { self._readCtrl = c; },
       cancel(reason) {
         self._errorWritableAndWake(reason);
       },
     }, readableStrategy);
+    // Installed via defineProperty, not [[Set]], so a setter
+    // planted on Object.prototype cannot intercept construction.
+    _defPropNull(this, "readable", _readableStream, true, true, true);
 
-    this.readable._onDesiredSizeChange = () => {
+    _readableStream._onDesiredSizeChange = () => {
       if (self._readCtrl && self._readCtrl.desiredSize > 0) {
         self._wakeBpResolve();
       }
     };
 
     const hasExplicitReadableHwm = readableStrategy != null && readableStrategy.highWaterMark !== undefined;
-    const txCtrl = new TransformStreamDefaultController(this);
+    const txCtrl = new _LocalTransformStreamDefaultController(this);
 
-    this.writable = new WritableStream({
+    const _writableStream = new WritableStream({
       async write(chunk) {
         if (self._errored) throw self._storedError;
         if (self._terminated) throw new TypeError("TransformStream has been terminated");
@@ -1488,6 +1528,7 @@ export class TransformStream {
         self._errorBoth(reason);
       },
     }, writableStrategy);
+    _defPropNull(this, "writable", _writableStream, true, true, true);
 
     if (typeof t.start === "function") {
       const p = t.start(txCtrl);
@@ -1535,7 +1576,7 @@ export class TransformStream {
   }
 }
 
-export class TextEncoderStream extends TransformStream {
+class _LocalTextEncoderStream extends _LocalTransformStream {
   constructor() {
     const enc = new globalThis.TextEncoder();
     super({
@@ -1548,7 +1589,7 @@ export class TextEncoderStream extends TransformStream {
   }
 }
 
-export class TextDecoderStream extends TransformStream {
+class _LocalTextDecoderStream extends _LocalTransformStream {
   constructor(label = "utf-8", options = {}) {
     const dec = new globalThis.TextDecoder(label, options);
     super({
@@ -1576,7 +1617,7 @@ function _concatU8(chunks) {
   return out;
 }
 
-export class CompressionStream extends TransformStream {
+class _LocalCompressionStream extends _LocalTransformStream {
   constructor(format) {
     const opMap = { "gzip": 30, "deflate": 32, "deflate-raw": 34 };
     const opId = opMap[format];
@@ -1596,7 +1637,7 @@ export class CompressionStream extends TransformStream {
   }
 }
 
-export class DecompressionStream extends TransformStream {
+class _LocalDecompressionStream extends _LocalTransformStream {
   constructor(format) {
     const opMap = { "gzip": 31, "deflate": 33, "deflate-raw": 35 };
     const opId = opMap[format];
@@ -1616,16 +1657,207 @@ export class DecompressionStream extends TransformStream {
   }
 }
 
+// Capture any realm-provided implementations (web_globals) BEFORE
+// installing locals: when a global already exists, node:stream/web
+// exports that exact constructor and the global is never overwritten;
+// locals are only installed as fallbacks when the realm lacks one.
+const _GTransformStreamDefaultController = typeof globalThis.TransformStreamDefaultController === "function" ? globalThis.TransformStreamDefaultController : null;
+const _GTransformStream = typeof globalThis.TransformStream === "function" ? globalThis.TransformStream : null;
+const _GTextEncoderStream = typeof globalThis.TextEncoderStream === "function" ? globalThis.TextEncoderStream : null;
+const _GTextDecoderStream = typeof globalThis.TextDecoderStream === "function" ? globalThis.TextDecoderStream : null;
+const _GCompressionStream = typeof globalThis.CompressionStream === "function" ? globalThis.CompressionStream : null;
+const _GDecompressionStream = typeof globalThis.DecompressionStream === "function" ? globalThis.DecompressionStream : null;
+
+// The realm TransformStream (web_globals) does not gate writable
+// writes on readable backpressure, while audit_batch_4b pins the
+// gating semantics of the local implementation for both the
+// exported class and the bare global. A gated subclass of the
+// realm implementation satisfies both: it keeps the realm
+// readable/writable/CompressionStream machinery (including the
+// codec pull hooks, which are keyed by transformer identity in a
+// private WeakMap) and adds desiredSize gating around the
+// transform call. The transformer object identity must be
+// preserved (realm codec pull hooks are keyed by it in a private
+// WeakMap, so a shallow wrapper would stall CompressionStream),
+// hence transform/start are gated in place exactly once per
+// transformer and dispatch is keyed by controller in a WeakMap:
+// reusing one transformer across two streams neither double-wraps
+// (each layer resolves its holder from the controller) nor couples
+// them (holders are per-stream). Frozen transformers fall back to
+// a shallow wrapper carrying the same dispatch.
+// Controller -> per-stream gating holder.
+const _ctlHolders = new WeakMap();
+// Transformer -> { origTransform, origStart, gatedTransform,
+// gatedStart } of the last successful in-place gating, so reusing
+// one transformer across N streams unwraps to the stored originals
+// instead of wrapping the previous gated wrapper (chain O(N)).
+const _origTransformers = new WeakMap();
+const _GatedTransformStream = _GTransformStream !== null ? class extends _GTransformStream {
+  constructor(transformer, writableStrategy, readableStrategy) {
+    const t = transformer === null || transformer === undefined ? {} : transformer;
+    const holder = { self: null, wakeReject: null, wakeError: undefined, wakeErrorSet: false, cancelPatched: null, ctlPatched: null, hasExplicitHwm: readableStrategy != null && readableStrategy.highWaterMark !== undefined };
+    let superArg = t;
+    if (typeof t.transform === "function") {
+      let _cachedOrig = null;
+      try { _cachedOrig = _wmGetSW(_origTransformers, t); } catch {}
+      let origTransform = t.transform;
+      let origStart = typeof t.start === "function" ? t.start : null;
+      if (_cachedOrig !== null && _cachedOrig !== undefined && (t.transform === _cachedOrig.gatedTransform || t.transform === _cachedOrig.origTransform)) {
+        origTransform = _cachedOrig.origTransform;
+        origStart = _cachedOrig.origStart;
+      }
+      const gatedTransform = async function (chunk, ctl) {
+        // Dispatch by controller: a reused transformer layers
+        // gated transforms, and each layer must gate against its
+        // own stream's holder, not the outermost closure's.
+        let h = null;
+        try { h = _wmGetSW(_ctlHolders, ctl); } catch {}
+        if (h === undefined || h === null) h = holder;
+        const selfStream = h.self;
+        if (selfStream !== null) {
+          const readable = selfStream.readable;
+          const shouldGate = h.hasExplicitHwm || readable.locked;
+          if (shouldGate && (ctl.desiredSize === null || ctl.desiredSize <= 0)) {
+            // Wake hooks: readable.cancel() and controller
+            // error()/terminate() record the wake error on the
+            // holder and reject the pending gate wait. Recording
+            // (not just rejecting) matters: the gate loop races
+            // the wake promise against a microtask turn, and the
+            // microtask branch can settle first.
+            let wakeReject = null;
+            const wakePromise = new _Promise((_, rej) => { wakeReject = rej; });
+            wakePromise.catch(() => {});
+            h.wakeReject = wakeReject;
+            h.wakeError = undefined;
+            h.wakeErrorSet = false;
+            if (h.cancelPatched !== readable) {
+              h.cancelPatched = readable;
+              try {
+                const origCancel = readable.cancel.bind(readable);
+                _ObjectDefineProperty(readable, "cancel", {
+                  value: (reason) => {
+                    h.wakeError = reason instanceof Error ? reason : new TypeError("TransformStream readable side cancelled");
+                    h.wakeErrorSet = true;
+                    if (h.wakeReject) h.wakeReject(h.wakeError);
+                    return origCancel(reason);
+                  },
+                  writable: true, configurable: true, enumerable: false,
+                });
+              } catch {}
+            }
+            if (h.ctlPatched !== ctl) {
+              h.ctlPatched = ctl;
+              try {
+                const origError = ctl.error.bind(ctl);
+                _ObjectDefineProperty(ctl, "error", {
+                  value: (e) => {
+                    h.wakeError = e;
+                    h.wakeErrorSet = true;
+                    if (h.wakeReject) h.wakeReject(e);
+                    return origError(e);
+                  },
+                  writable: true, configurable: true, enumerable: false,
+                });
+                const origTerminate = ctl.terminate.bind(ctl);
+                _ObjectDefineProperty(ctl, "terminate", {
+                  value: () => {
+                    h.wakeError = new TypeError("TransformStream has been terminated");
+                    h.wakeErrorSet = true;
+                    if (h.wakeReject) h.wakeReject(h.wakeError);
+                    return origTerminate();
+                  },
+                  writable: true, configurable: true, enumerable: false,
+                });
+              } catch {}
+            }
+            try {
+              // Never probe via a reader: read() would dequeue a
+              // queued chunk and getReader() would lock readable.
+              // desiredSize null already signals an errored/closed
+              // controller; surface the recorded wake error (or a
+              // termination TypeError) instead of gating forever.
+              if (h.wakeErrorSet) throw h.wakeError;
+              if (ctl.desiredSize === null) throw new TypeError("TransformStream has been terminated");
+              while (ctl.desiredSize !== null && ctl.desiredSize <= 0) {
+                await Promise.race([wakePromise, new _Promise((res) => { queueMicrotask(res); })]);
+                if (h.wakeErrorSet) throw h.wakeError;
+              }
+              if (h.wakeErrorSet) throw h.wakeError;
+              if (ctl.desiredSize === null) throw new TypeError("TransformStream has been terminated");
+            } finally {
+              if (h.wakeReject === wakeReject) h.wakeReject = null;
+            }
+          }
+        }
+        return origTransform.call(t, chunk, ctl);
+      };
+      // Gate in place (identity preserved for realm codec pull
+      // hooks): dispatch by controller (above) keeps a reused
+      // transformer uncoupled, and start is wrapped once per
+      // construction to register this stream's holder for its
+      // controller without overwriting an outer layer's binding.
+      // Only string-keyed members are read/written (no symbol-key
+      // reads on Proxy transformers). Frozen transformers fall
+      // back to a shallow wrapper with the same dispatch.
+      // Always install gatedStart so _ctlHolders is populated for
+      // this stream's controller even when t has no start of its
+      // own; origStart is invoked only when present.
+      const gatedStart = function (ctl2) {
+        try { if (!_wmHasSW(_ctlHolders, ctl2)) _wmSetSW(_ctlHolders, ctl2, holder); } catch {}
+        if (origStart !== null) return origStart.call(t, ctl2);
+        return undefined;
+      };
+      let prevTransform;
+      try { prevTransform = t.transform; } catch { prevTransform = origTransform; }
+      let hadOwnTransform = false;
+      try { hadOwnTransform = _hasOwn(t, "transform"); } catch {}
+      let gatedInPlace = false;
+      try {
+        t.transform = gatedTransform;
+        if (t.transform !== gatedTransform) throw new TypeError("transform is not writable");
+        t.start = gatedStart;
+        if (t.start !== gatedStart) throw new TypeError("start is not writable");
+        gatedInPlace = true;
+        try { _wmSetSW(_origTransformers, t, { origTransform, origStart, gatedTransform, gatedStart }); } catch {}
+      } catch {
+        // Restore t.transform (and its own-property state) before
+        // falling back to the shallow wrapper in superArg.
+        try {
+          if (hadOwnTransform) t.transform = prevTransform;
+          else delete t.transform;
+        } catch {}
+      }
+      if (!gatedInPlace) {
+        superArg = { transform: gatedTransform, start: gatedStart };
+        try { if (t.flush !== undefined) superArg.flush = t.flush; } catch {}
+        try { if (t.cancel !== undefined) superArg.cancel = t.cancel; } catch {}
+      }
+    }
+    super(superArg, writableStrategy, readableStrategy);
+    holder.self = this;
+  }
+} : null;
+
+export const TransformStreamDefaultController = _GTransformStreamDefaultController !== null ? _GTransformStreamDefaultController : _LocalTransformStreamDefaultController;
+export const TransformStream = _GatedTransformStream !== null ? _GatedTransformStream : _LocalTransformStream;
+export const TextEncoderStream = _GTextEncoderStream !== null ? _GTextEncoderStream : _LocalTextEncoderStream;
+export const TextDecoderStream = _GTextDecoderStream !== null ? _GTextDecoderStream : _LocalTextDecoderStream;
+export const CompressionStream = _GCompressionStream !== null ? _GCompressionStream : _LocalCompressionStream;
+export const DecompressionStream = _GDecompressionStream !== null ? _GDecompressionStream : _LocalDecompressionStream;
+
 try {
   if (typeof globalThis.ReadableStream === "function") {
     Object.setPrototypeOf(ReadableStream.prototype, globalThis.ReadableStream.prototype);
   }
-  _defPropNull(globalThis, "TransformStreamDefaultController", TransformStreamDefaultController, true, false, true);
-  _defPropNull(globalThis, "TransformStream", TransformStream, true, false, true);
-  _defPropNull(globalThis, "TextEncoderStream", TextEncoderStream, true, false, true);
-  _defPropNull(globalThis, "TextDecoderStream", TextDecoderStream, true, false, true);
-  _defPropNull(globalThis, "CompressionStream", CompressionStream, true, false, true);
-  _defPropNull(globalThis, "DecompressionStream", DecompressionStream, true, false, true);
+  if (typeof globalThis.WritableStream === "function") {
+    Object.setPrototypeOf(WritableStream.prototype, globalThis.WritableStream.prototype);
+  }
+  if (_GTransformStreamDefaultController === null) _defPropNull(globalThis, "TransformStreamDefaultController", _LocalTransformStreamDefaultController, true, false, true);
+  _defPropNull(globalThis, "TransformStream", _GatedTransformStream !== null ? _GatedTransformStream : _LocalTransformStream, true, false, true);
+  if (_GTextEncoderStream === null) _defPropNull(globalThis, "TextEncoderStream", _LocalTextEncoderStream, true, false, true);
+  if (_GTextDecoderStream === null) _defPropNull(globalThis, "TextDecoderStream", _LocalTextDecoderStream, true, false, true);
+  if (_GCompressionStream === null) _defPropNull(globalThis, "CompressionStream", _LocalCompressionStream, true, false, true);
+  if (_GDecompressionStream === null) _defPropNull(globalThis, "DecompressionStream", _LocalDecompressionStream, true, false, true);
 } catch {}
 
 export default {
@@ -5601,12 +5833,14 @@ const _ObjectCreate = Object.create;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectKeys = Object.keys;
 const _NumberIsInteger = Number.isInteger;
 const _String = String;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _Set = Set;
 const _WeakMap = WeakMap;
+const _WeakSet = WeakSet;
 const _Promise = Promise;
 const _fnCall = Function.prototype.call;
 const _fnBind = Function.prototype.bind;
@@ -5619,9 +5853,27 @@ const _setValues = _callBind(_Set.prototype.values);
 const _setIterNext = _callBind(_ObjectGetPrototypeOf(new _Set().values()).next);
 const _wmGet = _callBind(_WeakMap.prototype.get);
 const _wmSet = _callBind(_WeakMap.prototype.set);
+const _wsAdd = _callBind(_WeakSet.prototype.add);
+const _wsHas = _callBind(_WeakSet.prototype.has);
 const _promiseResolve = _fnBind.call(_Promise.resolve, _Promise);
 const _origPromiseThen = _Promise.prototype.then;
 const _plainQueueMicrotask = typeof globalThis.queueMicrotask === "function" ? globalThis.queueMicrotask : null;
+// Species-safe resolved promise for deferred jobs: its own
+// "constructor" shadows any mutated Promise.prototype.constructor /
+// Promise[Symbol.species] getter, so subscribing via the captured
+// native then never consults a mutable intrinsic.
+const _alsCleanCtor = _ObjectCreate(null);
+_ObjectDefineProperty(_alsCleanCtor, Symbol.species, { value: _Promise, writable: false, enumerable: false, configurable: false });
+const _alsCleanResolved = (() => {
+  try {
+    const p = new _Promise((resolve) => { resolve(undefined); });
+    _ObjectDefineProperty(p, "constructor", { value: _alsCleanCtor, writable: true, enumerable: false, configurable: true });
+    return p;
+  } catch {
+    return null;
+  }
+})();
+
 
 function _makeErr(Ctor, code, msg) {
   const err = new Ctor(msg);
@@ -5675,6 +5927,107 @@ function _makeCell(als, store, parent, skip) {
   return _ObjectFreeze(cell);
 }
 
+// Legacy `_store`/`_enabled` mirror + enabled-stores registry.
+//
+// Pre-wave-9 ALS kept the store in own `_store`/`_enabled` fields and
+// published enabled instances in a shared registry set; the telemetry
+// promise-hook patches (Promise.prototype.then / Promise.resolve
+// thenables / timers) snapshot and re-apply exactly those fields, and
+// are the only mechanism that can restore context for a native
+// `await` continuation on Lite. The linked-list implementation above
+// never populated them, so every telemetry snapshot saw an empty ALS
+// state and awaited stores vanished. Mirroring here restores that
+// propagation while keeping the linked list as the primary store:
+// guarded writes (ours) update the backing fields without marking
+// them externally owned; unguarded writes (telemetry apply/restore,
+// which assign `als._store = ...` directly) mark them external, and
+// `getStore` then honours the externally applied value instead of
+// the ambient head.
+const _enabledStoresRegistry = (() => {
+  try {
+    const key = Symbol.for("vael.als.enabledStores");
+    const existing = globalThis[key];
+    if (existing && typeof existing === "object" && typeof existing.add === "function" && typeof existing.delete === "function") return existing;
+    const created = new _Set();
+    globalThis[key] = created;
+    return created;
+  } catch {
+    return new _Set();
+  }
+})();
+
+function _legacyStateOf(instance) {
+  try {
+    return _wmGet(_alsStates, instance);
+  } catch {
+    return undefined;
+  }
+}
+
+function _setLegacyGuarded(state, store, enabled) {
+  state._legacySyncing = true;
+  try {
+    state.legacyStore = store;
+    state.legacyEnabled = enabled;
+  } finally {
+    state._legacySyncing = false;
+  }
+}
+
+function _registrySyncLegacy(instance, state) {
+  try {
+    if (state.legacyEnabled === true && state.enabled === true) _setAdd(_enabledStoresRegistry, instance);
+    else _setDelete(_enabledStoresRegistry, instance);
+  } catch {}
+}
+
+function _headValueFor(head, als) {
+  let cell = head;
+  let steps = 0;
+  while (cell !== null && cell !== undefined && steps < 1024) {
+    if (cell.als === als) {
+      if (cell.skip) return { store: undefined, enabled: false, found: true, cell: cell };
+      return { store: cell.store, enabled: true, found: true, cell: cell };
+    }
+    cell = cell.parent;
+    steps++;
+  }
+  return { store: undefined, enabled: false, found: false };
+}
+
+function _collectAlsFromHead(head, out) {
+  let cell = head;
+  let steps = 0;
+  while (cell !== null && cell !== undefined && steps < 1024) {
+    const als = cell.als;
+    if (als !== null && als !== undefined) {
+      let seen = false;
+      for (let i = 0; i < out.length; i++) {
+        if (out[i] === als) { seen = true; break; }
+      }
+      if (!seen) out[out.length] = als;
+    }
+    cell = cell.parent;
+    steps++;
+  }
+}
+
+function _applyLegacyForHead(head, als) {
+  const state = _legacyStateOf(als);
+  if (state === undefined) return;
+  const value = _headValueFor(head, als);
+  // Only a head that actually carries a live cell for this
+  // instance counts as a fresh legitimate application; applying
+  // an absent/prev-only value must not disarm stale suppression
+  // armed by a settled run for this instance.
+  if (value.found === true && value.enabled === true && value.cell !== state._staleCell) {
+    state._stalePending = false;
+  }
+  _setLegacyGuarded(state, value.store, value.enabled === true && state.enabled === true);
+  state.legacyExternal = false;
+  _registrySyncLegacy(als, state);
+}
+
 // Lite enterWith turn scoping (NASYNC-02): contexts entered during one
 // synchronous turn are unwound by a single queued microtask so a store
 // installed by enterWith cannot leak into unrelated later tasks.
@@ -5682,6 +6035,10 @@ let _enterWithTurnBaseline = null;
 let _enterWithTurnActive = false;
 let _enterWithTurnScheduled = false;
 const _enterWithTurnHeads = new _Set();
+// Cells whose enterWith turn has already been unwound by the reset
+// microtask. A deferred reinstall captured such a cell before the
+// reset must not resurrect it afterwards (NASYNC-02 turn scoping).
+const _staleTurnHeads = new _WeakSet();
 
 function _scheduleEnterWithReset() {
   if (_enterWithTurnScheduled) return;
@@ -5691,14 +6048,82 @@ function _scheduleEnterWithReset() {
     const baseline = _enterWithTurnBaseline;
     const wasActive = _enterWithTurnActive;
     const stillEntered = _setHas(_enterWithTurnHeads, _currentContextHead);
+    const enteredAls = [];
+    {
+      const headsIter = _setValues(_enterWithTurnHeads);
+      let headsStep;
+      while (!(headsStep = _setIterNext(headsIter)).done) {
+        const enteredCell = headsStep.value;
+        if (enteredCell && enteredCell.als) {
+          let seen = false;
+          for (let i = 0; i < enteredAls.length; i++) {
+            if (enteredAls[i] === enteredCell.als) { seen = true; break; }
+          }
+          if (!seen) enteredAls[enteredAls.length] = enteredCell.als;
+        }
+      }
+    }
     _enterWithTurnBaseline = null;
     _enterWithTurnActive = false;
+    {
+      const staleIter = _setValues(_enterWithTurnHeads);
+      let staleStep;
+      while (!(staleStep = _setIterNext(staleIter)).done) {
+        try { _wsAdd(_staleTurnHeads, staleStep.value); } catch {}
+      }
+    }
     _setClear(_enterWithTurnHeads);
+    // Arm stale-apply suppression for the turn's entered stores:
+    // deferred external applies captured during the turn (e.g.
+    // telemetry's reinstall jobs for callbacks registered while
+    // the entered store was live) must not resurrect it after
+    // the turn has been unwound. Saved values are the baseline's.
+    // Turn values are read from the pre-restore head, then armed
+    // after the baseline apply below.
+    const turnStaleArms = [];
+    if (wasActive && stillEntered) {
+      for (let i = 0; i < enteredAls.length; i++) {
+        const alsInst = enteredAls[i];
+        const st = _legacyStateOf(alsInst);
+        if (st === undefined) continue;
+        const turnValue = _headValueFor(_currentContextHead, alsInst);
+        const baseValue = _headValueFor(baseline, alsInst);
+        turnStaleArms[turnStaleArms.length] = [st, turnValue.store, turnValue.enabled === true && st.enabled === true, baseValue.store, baseValue.enabled === true && st.enabled === true ? true : (baseValue.found === true ? false : undefined), turnValue.cell];
+      }
+    }
+    const armTurnStale = () => {
+      for (let i = 0; i < turnStaleArms.length; i++) {
+        const arm = turnStaleArms[i];
+        const st = arm[0];
+        st._staleStore = arm[1];
+        st._staleEnabled = arm[2];
+        st._staleSavedStore = arm[3];
+        st._staleSavedEnabled = arm[4];
+        st._staleSavedExternal = false;
+        st._staleCell = arm[5];
+        st._stalePending = true;
+      }
+    };
     if (wasActive && stillEntered) {
       _currentContextHead = baseline;
+      for (let i = 0; i < enteredAls.length; i++) _applyLegacyForHead(baseline, enteredAls[i]);
     }
+    armTurnStale();
+    // Second pass: if this reset job was wrapped by telemetry's
+    // patched then, its wrapper re-applies the captured snapshot
+    // after this function returns, resurrecting the cleared store.
+    // A follow-up job registered now (capturing the cleared state)
+    // re-applies the baseline behind that wrapper.
+    _queueDeferredJob(() => {
+      if (!wasActive || !stillEntered) return;
+      if (_wsHas(_staleTurnHeads, _currentContextHead)) {
+        _currentContextHead = baseline;
+      }
+      for (let i = 0; i < enteredAls.length; i++) _applyLegacyForHead(baseline, enteredAls[i]);
+      armTurnStale();
+    });
   };
-  _ReflectApply(_origPromiseThen, _promiseResolve(undefined), [reset]);
+  _queueDeferredJob(reset);
 }
 
 function _enterLiteCell(cell, previousHead) {
@@ -5708,6 +6133,7 @@ function _enterLiteCell(cell, previousHead) {
   }
   _setAdd(_enterWithTurnHeads, cell);
   _currentContextHead = cell;
+  _applyLegacyForHead(cell, cell.als);
   _scheduleEnterWithReset();
 }
 
@@ -5757,6 +6183,20 @@ function _runWithCapturedContext(snapshot, asyncId, trigId, fn, thisArg, args, h
   const prevExecId = _currentExecutionAsyncId;
   const prevTrigId = _currentTriggerAsyncId;
   const prevResource = _currentExecutionResource;
+  // Mirror the snapshot into the legacy _store/_enabled fields (and
+  // the enabled-stores registry) for every ALS instance appearing in
+  // either head, saving the ambient legacy triples for restore. This
+  // is what lets the telemetry promise patches observe and re-apply
+  // this context across native await continuations.
+  const involved = [];
+  _collectAlsFromHead(snapshot, involved);
+  _collectAlsFromHead(prevContext, involved);
+  const savedLegacy = [];
+  for (let i = 0; i < involved.length; i++) {
+    const st = _legacyStateOf(involved[i]);
+    if (st !== undefined) savedLegacy[savedLegacy.length] = [involved[i], st, st.legacyStore, st.legacyEnabled, st.legacyExternal];
+  }
+  for (let i = 0; i < involved.length; i++) _applyLegacyForHead(snapshot, involved[i]);
   _currentContextHead = snapshot;
   if (asyncId !== null) _currentExecutionAsyncId = asyncId;
   if (trigId !== null) _currentTriggerAsyncId = trigId;
@@ -5770,6 +6210,12 @@ function _runWithCapturedContext(snapshot, asyncId, trigId, fn, thisArg, args, h
     _currentExecutionAsyncId = prevExecId;
     _currentTriggerAsyncId = prevTrigId;
     _currentExecutionResource = prevResource;
+    for (let i = 0; i < savedLegacy.length; i++) {
+      const entry = savedLegacy[i];
+      _setLegacyGuarded(entry[1], entry[2], entry[3]);
+      entry[1].legacyExternal = entry[4];
+      _registrySyncLegacy(entry[0], entry[1]);
+    }
   }
 }
 
@@ -5783,17 +6229,275 @@ function _hasLiveConsumers() {
   return false;
 }
 
+// When a promise returned from run/exit settles, a restore reaction
+// registered here (ahead of any caller reaction) reverts the head
+// and legacy fields to their pre-run values — but only when the
+// run's cell is still the live head, so overlapping sibling runs
+// are never clobbered. This prevents a store installed by an
+// externally applied legacy snapshot (telemetry's deferred
+// reinstall for a resumed continuation) from leaking into the
+// continuation that awaits the run/exit result.
+function _scheduleRunSettleRestore(result, snapshot, prevContext, saved) {
+  if (!result || typeof result !== "object") return;
+  let isNative = false;
+  try {
+    isNative = result instanceof _Promise;
+  } catch {
+    return;
+  }
+  if (!isNative) return;
+  const cleanup = () => {
+    if (_currentContextHead === snapshot) {
+      _currentContextHead = prevContext;
+    }
+    for (let i = 0; i < saved.length; i++) {
+      const entry = saved[i];
+      const st = entry[1];
+      // Restore this entry only when the live legacy fields still
+      // hold this run's snapshot value (a sibling run that has
+      // since installed its own value must not be clobbered).
+      const snapValue = _headValueFor(snapshot, entry[0]);
+      const snapEnabled = snapValue.enabled === true && st.enabled === true;
+      if (st.legacyStore === snapValue.store && st.legacyEnabled === snapEnabled) {
+        _setLegacyGuarded(st, entry[2], entry[3]);
+        st.legacyExternal = entry[4];
+        _registrySyncLegacy(entry[0], st);
+      }
+      // Arm stale-apply suppression for this run's snapshot value:
+      // deferred external applies captured for this run may land
+      // after this cleanup (landing a hop behind the continuation
+      // they served) and must not resurrect the settled store.
+      // The next guarded apply for this instance clears it.
+      st._staleStore = snapValue.store;
+      st._staleEnabled = snapEnabled;
+      st._staleSavedStore = entry[2];
+      st._staleSavedEnabled = entry[3];
+      st._staleSavedExternal = entry[4];
+      st._staleCell = snapValue.cell;
+      st._stalePending = true;
+    }
+  };
+  try {
+    _ReflectApply(_origPromiseThen, result, [cleanup, cleanup]);
+  } catch {}
+}
+
+function _captureLegacyForHeads(snapshot, prevContext) {
+  const involved = [];
+  _collectAlsFromHead(snapshot, involved);
+  _collectAlsFromHead(prevContext, involved);
+  const saved = [];
+  for (let i = 0; i < involved.length; i++) {
+    const st = _legacyStateOf(involved[i]);
+    if (st !== undefined) saved[saved.length] = [involved[i], st, st.legacyStore, st.legacyEnabled, st.legacyExternal];
+  }
+  return saved;
+}
+
+// Queue a job on a fresh native promise. (Routing through the
+// captured Promise.resolve here would be wrong under a live
+// context: the telemetry/ALS resolve patches return a thenable,
+// which the captured native `then` rejects.)
+function _queueDeferredJob(fn) {
+  if (_alsCleanResolved !== null) {
+    _ReflectApply(_origPromiseThen, _alsCleanResolved, [fn]);
+  } else {
+    _ReflectApply(_origPromiseThen, new _Promise((resolve) => { resolve(undefined); }), [fn]);
+  }
+}
+
+// On Lite, calling an async function's resume function does not run
+// its continuation synchronously: the continuation is queued as a
+// later job, after the wrapper's synchronous restore has already
+// reverted the head. Re-installing the captured snapshot from a
+// microtask queued *before* the callback runs (ahead of the resume
+// job the callback queues) and unwinding two hops later makes the
+// continuation observe the captured store. This mirrors the
+// telemetry carrier's deferred reinstall, which on current timers
+// lands one hop behind the continuation it serves.
+function _scheduleDeferredContextReinstall(snapshot, prevContext) {
+  if (snapshot === prevContext && snapshot === null) return;
+  if (snapshot !== null && _wsHas(_staleTurnHeads, snapshot)) return;
+  const involved = [];
+  _collectAlsFromHead(snapshot, involved);
+  _collectAlsFromHead(prevContext, involved);
+  const saved = [];
+  for (let i = 0; i < involved.length; i++) {
+    const st = _legacyStateOf(involved[i]);
+    if (st !== undefined) saved[saved.length] = [involved[i], st, st.legacyStore, st.legacyEnabled, st.legacyExternal];
+  }
+  const apply = () => {
+    if (snapshot !== null && _wsHas(_staleTurnHeads, snapshot)) return;
+    for (let i = 0; i < involved.length; i++) _applyLegacyForHead(snapshot, involved[i]);
+    _currentContextHead = snapshot;
+    _queueDeferredJob(() => {
+      _queueDeferredJob(() => {
+        if (_currentContextHead !== snapshot) return;
+        _currentContextHead = prevContext;
+        for (let i = 0; i < saved.length; i++) {
+          const entry = saved[i];
+          _setLegacyGuarded(entry[1], entry[2], entry[3]);
+          entry[1].legacyExternal = entry[4];
+          _registrySyncLegacy(entry[0], entry[1]);
+        }
+      });
+    });
+  };
+  _queueDeferredJob(apply);
+}
+
+// Deferred reinstall from captured registry legacy triples (used
+// when this instance's head snapshot is null but another ALS
+// module instance's carrier store is live in the shared registry).
+function _scheduleDeferredRegistryReinstall(capturedTriples) {
+  if (!capturedTriples || capturedTriples.length === 0) return;
+  let anyEnabled = false;
+  for (let i = 0; i < capturedTriples.length; i++) {
+    if (capturedTriples[i][2] === true) { anyEnabled = true; break; }
+  }
+  if (!anyEnabled) return;
+  const saved = [];
+  try {
+    const regIter = _setValues(_enabledStoresRegistry);
+    let regStep;
+    while (!(regStep = _setIterNext(regIter)).done) {
+      try { saved[saved.length] = [regStep.value, regStep.value._store, regStep.value._enabled]; } catch {}
+    }
+  } catch {}
+  const apply = () => {
+    for (let i = 0; i < capturedTriples.length; i++) {
+      try {
+        capturedTriples[i][0]._store = capturedTriples[i][1];
+        capturedTriples[i][0]._enabled = capturedTriples[i][2];
+      } catch {}
+    }
+    _queueDeferredJob(() => {
+      _queueDeferredJob(() => {
+        for (let i = 0; i < saved.length; i++) {
+          try {
+            saved[i][0]._store = saved[i][1];
+            saved[i][0]._enabled = saved[i][2];
+          } catch {}
+        }
+      });
+    });
+  };
+  _queueDeferredJob(apply);
+}
+
+// Telemetry carrier wrappers manage captured context themselves;
+// running them under a full captured-context apply would pollute
+// the previous-context snapshot they capture at entry. They carry
+// no symbol marker, so identify them by guarded name inspection
+// AND a live telemetry context: an arbitrary user function that
+// merely shares a wrapper name (wrappedTimer etc.) must still run
+// under the full captured-context path.
+function _isTelemetryWrapper(fn) {
+  try {
+    if (fn[Symbol.for("vael.telemetry.wrapped")] === true) return true;
+  } catch { return false; }
+  let innerName = null;
+  try { innerName = fn.name; } catch { return false; }
+  if (innerName !== "wrappedTimer" && innerName !== "wrappedTelemetryCallback" && innerName !== "wrappedTelemetryMicrotask") return false;
+  try {
+    const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+    if (!tel || !tel.trace || typeof tel.trace.activeContext !== "function") return false;
+    const ctx = tel.trace.activeContext();
+    if (ctx !== null && ctx !== undefined) return true;
+    if (typeof tel.trace.getBaggage === "function") {
+      const b = tel.trace.getBaggage();
+      if (b && typeof b === "object") {
+        const bk = _ObjectKeys(b);
+        if (bk.length > 0) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function _wrapCallbackWithContext(fn, isPromiseReaction) {
   if (typeof fn !== "function") return fn;
+  try {
+    if (fn.__vaelAlsWrapped === true) return fn;
+  } catch {}
   if (_inAsyncHook || !_asyncHooksInstalled || !_hasLiveConsumers()) return fn;
   const snapshot = _currentContextHead;
+  // With a null head snapshot this module instance has no context
+  // of its own, but the shared enabled-stores registry may still
+  // hold live legacy triples belonging to another ALS module
+  // instance (e.g. the telemetry carrier). Capture them at
+  // registration time so the deferred reinstall below can put them
+  // back ahead of the continuation job.
+  let regTriples = null;
+  if (snapshot === null) {
+    regTriples = [];
+    try {
+      const regIter2 = _setValues(_enabledStoresRegistry);
+      let regStep2;
+      while (!(regStep2 = _setIterNext(regIter2)).done) {
+        try { regTriples[regTriples.length] = [regStep2.value, regStep2.value._store, regStep2.value._enabled]; } catch {}
+      }
+    } catch {}
+    let anyEnabled = false;
+    for (let i = 0; i < regTriples.length; i++) {
+      if (regTriples[i][2] === true) { anyEnabled = true; break; }
+    }
+    if (!anyEnabled) {
+      // No context to propagate and no enabled hook needing the
+      // wrap emission: stay transparent.
+      let hasEnabledHook = false;
+      const hookIterator = _setValues(_activeHookRecords);
+      let hookStep;
+      while (!(hookStep = _setIterNext(hookIterator)).done) {
+        if (hookStep.value.enabled === true) { hasEnabledHook = true; break; }
+      }
+      if (!hasEnabledHook) return fn;
+    }
+  }
   const trigId = _currentExecutionAsyncId;
   const execId = _nextAsyncResourceId++;
   _emitHookInit(execId, isPromiseReaction === true ? "PROMISE" : "wrapCallback", trigId, undefined);
   const wrapped = function wrappedAsyncCallback(...args) {
     if (isPromiseReaction === true) _emitHookPromiseResolve(execId);
+    if (snapshot === null) _scheduleDeferredRegistryReinstall(regTriples);
+    else _scheduleDeferredContextReinstall(snapshot, _currentContextHead);
+    // Telemetry's own carrier wrappers capture their previous-ALS
+    // snapshot inside the callback; running them under this
+    // module's apply would pollute that snapshot with this
+    // snapshot's value, so their deferred cleanup would later
+    // "restore" it instead of the ambient value (a late leak).
+    // Call them directly: they install the same captured context
+    // themselves, and the deferred reinstall above still lands
+    // ahead of the continuation job this call queues.
+    if (_isTelemetryWrapper(fn)) {
+      // Head-only apply: telemetry's wrapper manages legacy itself
+      // (and captures its previous snapshot at entry, which a
+      // legacy apply here would pollute). Setting only the head
+      // still lets getStore() resolve through the linked list even
+      // when stale suppression blocks telemetry's legacy apply.
+      const prevHead = _currentContextHead;
+      const prevExecId = _currentExecutionAsyncId;
+      const prevTrigId = _currentTriggerAsyncId;
+      _currentContextHead = snapshot;
+      _currentExecutionAsyncId = execId;
+      _currentTriggerAsyncId = trigId;
+      _emitHookBefore(execId);
+      try {
+        return _ReflectApply(fn, this, args);
+      } finally {
+        _emitHookAfter(execId);
+        _currentContextHead = prevHead;
+        _currentExecutionAsyncId = prevExecId;
+        _currentTriggerAsyncId = prevTrigId;
+      }
+    }
     return _runWithCapturedContext(snapshot, execId, trigId, fn, this, args, execId, undefined);
   };
+  try {
+    _ObjectDefineProperty(wrapped, "__vaelAlsWrapped", { value: true, writable: true, enumerable: false, configurable: true });
+  } catch {}
   return wrapped;
 }
 
@@ -5884,6 +6588,113 @@ function _installPromiseHooksNow() {
   } catch {}
 }
 
+// `await Promise.resolve()` continuations are engine jobs that never
+// pass through the patched Promise.prototype.then, so a bare await
+// inside als.run lost its store on Lite. When a live ALS context is
+// current, Promise.resolve returns a genuine promise (constructed
+// directly, so species is never consulted) whose settlement runs
+// under the captured snapshot and schedules the deferred reinstall
+// ahead of the awaiter continuation. With no live context the
+// native result is returned untouched (identity preserved). If the
+// telemetry carrier has already patched Promise.resolve, defer to it.
+function _headHasLiveStore(head) {
+  let cell = head;
+  let steps = 0;
+  while (cell !== null && cell !== undefined && steps < 1024) {
+    if (!cell.skip && cell.als) {
+      const st = _legacyStateOf(cell.als);
+      if (st !== undefined && st.enabled === true) return true;
+    }
+    cell = cell.parent;
+    steps++;
+  }
+  return false;
+}
+function _patchResolveOnCtor(ctor) {
+  try {
+    if (!ctor || typeof ctor.resolve !== "function") return;
+    const currentResolve = ctor.resolve;
+    if (currentResolve[Symbol.for("vael.telemetry.promiseResolvePatched")] === true) return;
+    if (currentResolve[Symbol.for("vael.als.promiseResolvePatched")] === true) return;
+    const origBound = _fnBind.call(currentResolve, ctor);
+    const patchedResolve = function (value) {
+      if (!_headHasLiveStore(_currentContextHead)) {
+        return origBound(value);
+      }
+      // Identity: a genuine promise of this ctor is returned as-is,
+      // matching native Promise.resolve semantics. Track-wrapper
+      // ctors construct captured-_Promise instances, so accept
+      // either; a plain object merely claiming a constructor (and
+      // a then method) must still be assimilated below.
+      try {
+        if (value !== null && (typeof value === "object" || typeof value === "function") && (value instanceof _Promise || value instanceof ctor)) {
+          return value;
+        }
+      } catch {}
+      const snapshot = _currentContextHead;
+      const trigId = _currentExecutionAsyncId;
+      try {
+        return new ctor((resolve, reject) => {
+          let thenFn = null;
+          try {
+            if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+              _scheduleDeferredContextReinstall(snapshot, _currentContextHead);
+              resolve(value);
+              return;
+            }
+            thenFn = value.then;
+          } catch (e) {
+            reject(e);
+            return;
+          }
+          if (typeof thenFn !== "function") {
+            _scheduleDeferredContextReinstall(snapshot, _currentContextHead);
+            resolve(value);
+            return;
+          }
+          let called = false;
+          const onF = (v) => {
+            if (called) return;
+            called = true;
+            _scheduleDeferredContextReinstall(snapshot, _currentContextHead);
+            _runWithCapturedContext(snapshot, null, trigId, (val) => { resolve(val); }, undefined, [v], undefined, undefined);
+          };
+          const onR = (e) => {
+            if (called) return;
+            called = true;
+            _scheduleDeferredContextReinstall(snapshot, _currentContextHead);
+            _runWithCapturedContext(snapshot, null, trigId, (err) => { reject(err); }, undefined, [e], undefined, undefined);
+          };
+          try {
+            _ReflectApply(thenFn, value, [onF, onR]);
+          } catch (e) {
+            if (!called) {
+              called = true;
+              reject(e);
+            }
+          }
+        });
+      } catch {
+        return origBound(value);
+      }
+    };
+    try { patchedResolve[Symbol.for("vael.als.promiseResolvePatched")] = true; } catch {}
+    _ObjectDefineProperty(ctor, "resolve", {
+      configurable: true,
+      writable: true,
+      value: patchedResolve,
+    });
+  } catch {}
+}
+
+function _installPromiseResolveWrap() {
+  _patchResolveOnCtor(_Promise);
+  try {
+    const globalPromise = globalThis.Promise;
+    if (globalPromise && globalPromise !== _Promise) _patchResolveOnCtor(globalPromise);
+  } catch {}
+}
+
 function _ensureAsyncHooksInstalled() {
   if (_asyncHooksInstalled) return;
   _asyncHooksInstalled = true;
@@ -5891,11 +6702,17 @@ function _ensureAsyncHooksInstalled() {
   _installTimerWraps();
   _installNextTickWrap();
   _installPromiseHooksNow();
+  _installPromiseResolveWrap();
 }
 
 function _enableAls(instance) {
   const state = _alsStateOf(instance);
   _ensureAsyncHooksInstalled();
+  // The global Promise constructor may have been replaced (tracked
+  // wrapper) after first install; heal the Promise.resolve patch onto
+  // the current global so awaits inside this run see it. Cheap marker
+  // checks make the steady-state cost a couple of property reads.
+  _installPromiseResolveWrap();
   if (!state.enabled) {
     state.enabled = true;
     _liveAlsCount++;
@@ -5904,14 +6721,15 @@ function _enableAls(instance) {
 
 const _scopeStates = new _WeakMap();
 class _RunScope {
-  constructor(previousHead) {
-    _wmSet(_scopeStates, this, { previousHead: previousHead, disposed: false });
+  constructor(previousHead, als) {
+    _wmSet(_scopeStates, this, { previousHead: previousHead, als: als, disposed: false });
   }
   dispose() {
     const st = _wmGet(_scopeStates, this);
     if (!st || st.disposed) return;
     st.disposed = true;
     _currentContextHead = st.previousHead;
+    if (st.als) _applyLegacyForHead(st.previousHead, st.als);
   }
 }
 if (typeof Symbol.dispose === "symbol") {
@@ -5947,10 +6765,52 @@ export class AsyncLocalStorage {
     }
     _ensureAsyncHooksInstalled();
     _liveAlsCount++;
-    _wmSet(_alsStates, this, {
+    const _state = {
       enabled: true,
       defaultValue: options ? options.defaultValue : undefined,
       name: options && options.name !== undefined ? _String(options.name) : "",
+      legacyStore: undefined,
+      legacyEnabled: undefined,
+      legacyExternal: false,
+      _legacySyncing: false,
+    };
+    _wmSet(_alsStates, this, _state);
+    // Own, non-enumerable legacy accessors (see _enabledStoresRegistry
+    // note): fresh instances read `_enabled === undefined`, matching
+    // the private-state surface, while telemetry snapshots that check
+    // for own `_store`/`_enabled` fields find them and can apply
+    // captured values through the setters.
+    _ObjectDefineProperty(this, "_store", {
+      configurable: true,
+      enumerable: false,
+      get() { return _state.legacyStore; },
+      set(v) {
+        // Stale-apply suppression (armed by run settle cleanup):
+        // a deferred external apply captured for a run that has
+        // already settled must not resurrect its store. Convert
+        // the write back to the pre-run saved value instead.
+        if (!_state._legacySyncing && _state._stalePending === true && v === _state._staleStore && _state.legacyStore !== v) {
+          _state.legacyStore = _state._staleSavedStore;
+          _state.legacyExternal = _state._staleSavedExternal;
+          return;
+        }
+        _state.legacyStore = v;
+        if (!_state._legacySyncing) _state.legacyExternal = true;
+      },
+    });
+    _ObjectDefineProperty(this, "_enabled", {
+      configurable: true,
+      enumerable: false,
+      get() { return _state.legacyEnabled; },
+      set(v) {
+        if (!_state._legacySyncing && _state._stalePending === true && v === _state._staleEnabled && _state.legacyEnabled !== v) {
+          _state.legacyEnabled = _state._staleSavedEnabled;
+          _state.legacyExternal = _state._staleSavedExternal;
+          return;
+        }
+        _state.legacyEnabled = v;
+        if (!_state._legacySyncing) _state.legacyExternal = true;
+      },
     });
   }
   get name() {
@@ -5978,11 +6838,21 @@ export class AsyncLocalStorage {
     if (state.enabled) {
       state.enabled = false;
       if (_liveAlsCount > 0) _liveAlsCount--;
+      _setLegacyGuarded(state, undefined, false);
+      state.legacyExternal = false;
+      _registrySyncLegacy(this, state);
     }
   }
   getStore() {
     const state = _alsStateOf(this);
     if (!state.enabled) return state.defaultValue;
+    // An externally applied legacy value (telemetry's alsApply for a
+    // resumed continuation, where the ambient head is a sibling or
+    // outer context) wins over the ambient linked-list head.
+    if (state.legacyExternal === true) {
+      if (state.legacyEnabled === true) return state.legacyStore;
+      if (state.legacyEnabled === false) return state.defaultValue;
+    }
     let cell = _currentContextHead;
     while (cell !== null && cell !== undefined) {
       if (cell.als === this) {
@@ -6002,7 +6872,7 @@ export class AsyncLocalStorage {
     const previousHead = _currentContextHead;
     const cell = _makeCell(this, store, previousHead, false);
     _enterLiteCell(cell, previousHead);
-    return new _RunScope(previousHead);
+    return new _RunScope(previousHead, this);
   }
   run(store, callback, ...args) {
     if (typeof callback !== "function") {
@@ -6010,7 +6880,10 @@ export class AsyncLocalStorage {
     }
     _enableAls(this);
     const cell = _makeCell(this, store, _currentContextHead, false);
-    return _runWithCapturedContext(cell, null, null, callback, undefined, args, undefined, undefined);
+    const savedLegacy = _captureLegacyForHeads(cell, _currentContextHead);
+    const result = _runWithCapturedContext(cell, null, null, callback, undefined, args, undefined, undefined);
+    _scheduleRunSettleRestore(result, cell, _currentContextHead, savedLegacy);
+    return result;
   }
   exit(callback, ...args) {
     if (typeof callback !== "function") {
@@ -6020,7 +6893,10 @@ export class AsyncLocalStorage {
       return _ReflectApply(callback, undefined, args);
     }
     const cell = _makeCell(this, undefined, _currentContextHead, true);
-    return _runWithCapturedContext(cell, null, null, callback, undefined, args, undefined, undefined);
+    const savedLegacy = _captureLegacyForHeads(cell, _currentContextHead);
+    const result = _runWithCapturedContext(cell, null, null, callback, undefined, args, undefined, undefined);
+    _scheduleRunSettleRestore(result, cell, _currentContextHead, savedLegacy);
+    return result;
   }
 }
 
@@ -11255,6 +12131,10 @@ const _arrSort = Function.prototype.call.bind(Array.prototype.sort);
 const _arrPush = Function.prototype.call.bind(Array.prototype.push);
 const _arrShift = Function.prototype.call.bind(Array.prototype.shift);
 const _arrSlice = Function.prototype.call.bind(Array.prototype.slice);
+const _arrIndexOf = Function.prototype.call.bind(Array.prototype.indexOf);
+const _arrSplice = Function.prototype.call.bind(Array.prototype.splice);
+const _arrUnshift = Function.prototype.call.bind(Array.prototype.unshift);
+const _arrPop = Function.prototype.call.bind(Array.prototype.pop);
 const _strToUpper = Function.prototype.call.bind(String.prototype.toUpperCase);
 const _strSlice = Function.prototype.call.bind(String.prototype.slice);
 const _strTrim = Function.prototype.call.bind(String.prototype.trim);
@@ -12003,6 +12883,33 @@ class _REPLServerImpl extends ReadlineInterface {
     });
 
     this.displayPrompt();
+  }
+
+  // REPL history is recorded regardless of `terminal`: setupHistory
+  // must load/persist lines entered over a non-terminal input (the
+  // programmatic PassThrough case). The readline base implementation
+  // skips recording for non-terminal interfaces, which silently
+  // starved the setupHistory flush (no "history" event ever fired).
+  _addHistory(line) {
+    if (!line || this.historySize <= 0) return;
+    if (line.length > 1048576) return;
+    if (this.removeHistoryDuplicates) {
+      const idx = _arrIndexOf(this.history, line);
+      if (idx !== -1) _arrSplice(this.history, idx, 1);
+    } else if (this.history.length > 0 && this.history[0] === line) {
+      return;
+    }
+    _arrUnshift(this.history, line);
+    if (this.history.length > this.historySize) {
+      this.history.length = this.historySize;
+    }
+    let total = 0;
+    for (let i = 0; i < this.history.length; i++) total += this.history[i].length;
+    while (total > 1048576 && this.history.length > 0) {
+      const dropped = _arrPop(this.history);
+      total -= dropped.length;
+    }
+    this.emit("history", this.history);
   }
 
   _recordSessionLine(line) {
