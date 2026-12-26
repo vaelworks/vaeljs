@@ -36,12 +36,36 @@ const _driverById = new Map();
 let _driverSeq = 0;
 let _driverRunning = false;
 const _driverCanSleep = typeof globalThis.__vael_op === "function";
-const _driverQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+const _PromiseCtor = Promise;
+const _PromiseResolve = Promise.resolve;
+const _PromiseThen = Promise.prototype.then;
+const _driverCleanCtor = Object.create(null);
+Object.defineProperty(_driverCleanCtor, Symbol.species, {
+  __proto__: null,
+  value: _PromiseCtor,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+const _driverResolved = _PromiseResolve.call(_PromiseCtor, undefined);
+Object.defineProperty(_driverResolved, "constructor", {
+  __proto__: null,
+  value: _driverCleanCtor,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
+function _driverEnqueueMicrotask(fn) {
+  _PromiseThen.call(_driverResolved, fn);
+}
 
 function _driverSchedule(fn, delayMs) {
   const id = ++_driverSeq;
   const entry = { id: id, deadline: Date.now() + Math.max(0, delayMs), fn: fn, cancelled: false };
-  _driverQueue.push(entry);
+  Object.defineProperty(_driverQueue, _driverQueue.length, {
+    value: entry, writable: true, enumerable: true, configurable: true,
+  });
   _driverById.set(id, entry);
   _scheduleDriver();
   return id;
@@ -58,8 +82,7 @@ function _driverCancel(id) {
 function _scheduleDriver() {
   if (_driverRunning) return;
   _driverRunning = true;
-  if (_driverQueueMicrotask) _driverQueueMicrotask(_driverStep);
-  else Promise.resolve().then(_driverStep);
+  _driverEnqueueMicrotask(_driverStep);
 }
 
 function _driverStep() {
@@ -73,10 +96,18 @@ function _driverStep() {
     if (hasCancelled) {
       const kept = [];
       for (let i = 0; i < _driverQueue.length; i++) {
-        if (!_driverQueue[i].cancelled) kept.push(_driverQueue[i]);
+        if (!_driverQueue[i].cancelled) {
+          Object.defineProperty(kept, kept.length, {
+            value: _driverQueue[i], writable: true, enumerable: true, configurable: true,
+          });
+        }
       }
       _driverQueue.length = 0;
-      for (let i = 0; i < kept.length; i++) _driverQueue.push(kept[i]);
+      for (let i = 0; i < kept.length; i++) {
+        Object.defineProperty(_driverQueue, i, {
+          value: kept[i], writable: true, enumerable: true, configurable: true,
+        });
+      }
     }
   }
   const now = Date.now();
@@ -128,7 +159,7 @@ function _emitOverflowWarning(delay) {
   w.name = "TimeoutOverflowWarning";
   const proc = _timersProc();
   if (proc && typeof proc.emitWarning === "function") proc.emitWarning(w);
-  else if (proc && typeof proc.emit === "function") Promise.resolve().then(() => proc.emit("warning", w));
+  else if (proc && typeof proc.emit === "function") _driverEnqueueMicrotask(() => proc.emit("warning", w));
 }
 
 function _coerceDelay(ms) {
@@ -541,17 +572,37 @@ export const promises = {
   },
 };
 
-// Node globals are the very same functions as the node:timers exports.
-// Installing them on load (only reachable when the module itself was
-// imported, i.e. not blocked) restores that identity even when the host
-// bootstrap previously patched the globals for its own instrumentation.
+function _clearAllTimersForWorkerExit() {
+  for (let i = 0; i < _driverQueue.length; i++) {
+    _driverQueue[i].cancelled = true;
+  }
+  _driverQueue.length = 0;
+  _driverById.clear();
+  _coercedIds.clear();
+  _activeCount = 0;
+}
+
+try {
+  Object.defineProperty(globalThis, Symbol.for("__vael_wt_clear_node_timers__"), {
+    __proto__: null,
+    value: _clearAllTimersForWorkerExit,
+    configurable: true,
+    writable: true,
+    enumerable: false,
+  });
+} catch {}
+
+// Web timer globals (setTimeout/clearTimeout/setInterval/clearInterval)
+// are unified with node:timers exports on load. Node-only globals
+// (setImmediate/clearImmediate) must stay absent unless --node-globals
+// already installed them, in which case we unify their identity too.
 try {
   globalThis.setTimeout = setTimeout;
   globalThis.clearTimeout = clearTimeout;
   globalThis.setInterval = setInterval;
   globalThis.clearInterval = clearInterval;
-  globalThis.setImmediate = setImmediate;
-  globalThis.clearImmediate = clearImmediate;
+  if (typeof globalThis.setImmediate === "function") globalThis.setImmediate = setImmediate;
+  if (typeof globalThis.clearImmediate === "function") globalThis.clearImmediate = clearImmediate;
 } catch {}
 try { globalThis.__vaelActiveTimerCount = function () { return _activeCount; }; } catch {}
 try {
@@ -2065,10 +2116,7 @@ export class ChildProcess extends EventEmitter {
     const st = _state(this);
     st.unrefed = true;
     _activeChildren.delete(this);
-    if (st.pollTimer !== null) {
-      try { _hostClearTimeout(st.pollTimer); } catch {}
-      st.pollTimer = null;
-    }
+    _stopSharedPollIfIdle();
     return this;
   }
 }
@@ -2090,75 +2138,45 @@ function _requestKill(child, st) {
   if (st.dir && !st.closed) _schedulePoll(child);
 }
 
-const _qmt = typeof queueMicrotask === "function" ? queueMicrotask : null;
 const _activeChildren = new Set();
-let _watchdogRunning = false;
+let _sharedPollTimer = null;
 
-function _queueStep(fn) {
-  if (_qmt) _qmt(fn);
-  else Promise.resolve().then(fn);
+function _stopSharedPollIfIdle() {
+  if (_activeChildren.size === 0 && _sharedPollTimer !== null) {
+    try { _timersClearTimeout(_sharedPollTimer); } catch {}
+    _sharedPollTimer = null;
+  }
 }
 
-function _armWheelPoll(child) {
-  const st = _state(child);
-  if (st.pollTimer !== null || st.closed || st.unrefed || !st.dir) return;
-  st.pollTimer = _hostSetTimeout(() => {
-    st.pollTimer = null;
-    _pollTick(child);
-    if (!st.closed && !st.unrefed) _armWheelPoll(child);
+function _armSharedPoll() {
+  if (_sharedPollTimer !== null || _activeChildren.size === 0) return;
+  _sharedPollTimer = _timersSetTimeout(() => {
+    _sharedPollTimer = null;
+    const list = [];
+    _activeChildren.forEach((c) => {
+      _ObjectDefineProperty(list, list.length, {
+        value: c, writable: true, enumerable: true, configurable: true,
+      });
+    });
+    for (let i = 0; i < list.length; i++) {
+      const child = list[i];
+      const st = _state(child);
+      if (st.closed || st.unrefed) {
+        _activeChildren.delete(child);
+        continue;
+      }
+      _pollTick(child);
+      if (st.closed || st.unrefed) _activeChildren.delete(child);
+    }
+    if (_activeChildren.size > 0) _armSharedPoll();
   }, 5);
 }
 
 function _schedulePoll(child) {
   const st = _state(child);
-  if (st.closed || !st.dir) return;
+  if (st.closed || st.unrefed || !st.dir) return;
   _activeChildren.add(child);
-  _armWheelPoll(child);
-  _ensureWatchdog();
-}
-
-function _ensureWatchdog() {
-  if (_watchdogRunning) return;
-  _watchdogRunning = true;
-  _queueStep(_watchdogStep);
-}
-
-// Stall watchdog: polls normally ride the host timer wheel, but wheel
-// dispatch can be wedged by prototype poisons (iterator/species) in the
-// host bootstrap. This microtask loop sleeps briefly between checks and
-// ticks any child whose wheel poll has stalled, so child completion is
-// still observed. With a healthy wheel it never intervenes.
-function _watchdogStep() {
-  _watchdogRunning = false;
-  const list = [];
-  _activeChildren.forEach((c) => { list.push(c); });
-  let anyActive = false;
-  for (let i = 0; i < list.length; i++) {
-    const child = list[i];
-    const st = _state(child);
-    if (st.closed || st.unrefed) {
-      _activeChildren.delete(child);
-      continue;
-    }
-    anyActive = true;
-    if (Date.now() - (st._lastPollAt || 0) > 100) {
-          _pollTick(child);
-      if (!st.closed && !st.unrefed) _armWheelPoll(child);
-    }
-  }
-  if (!anyActive) return;
-  _watchdogRunning = true;
-  // Low-frequency activation check: the host timer wheel progresses
-  // via promise-tick yields, so a high-cadence microtask sleep loop
-  // would starve it. Sleeping 100ms per check bounds added latency
-  // for healthy wheel timers while still observing stalls (wedged
-  // wheel dispatch) within ~100ms.
-  if (typeof globalThis.__vael_op === "function") {
-    try { globalThis.__vael_op(16, 100); } catch {}
-    _queueStep(_watchdogStep);
-  } else {
-    _hostSetTimeout(_watchdogStep, 100);
-  }
+  _armSharedPoll();
 }
 
 function _readPidFile(st) {
@@ -2257,16 +2275,13 @@ function _finishChild(child, st, rawCode) {
   child.exitCode = code;
   child.signalCode = signal;
   st.closed = true;
-  if (st.pollTimer !== null) {
-    try { _hostClearTimeout(st.pollTimer); } catch {}
-    st.pollTimer = null;
-  }
   if (st.timeoutTimer !== null) {
     try { _timersClearTimeout(st.timeoutTimer); } catch {}
     st.timeoutTimer = null;
   }
   _unregisterChild(st);
   _activeChildren.delete(child);
+  _stopSharedPollIfIdle();
   try { child.emit("exit", code, signal); } catch {}
   try { child.emit("close", code, signal); } catch {}
   if (st.dir) {
@@ -3044,9 +3059,23 @@ const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _TAG_STORE_TOKEN = Symbol("SQLTagStore.internal");
 const _MAX_BLOB_BUDGET = 32 * 1024 * 1024;
+const _MAX_CALLBACK_VALUE_BYTES = 10 * 1024 * 1024;
 const _MAX_TAG_STORE_CAP = 256;
 const _I64_MIN = -9223372036854775808n;
 const _I64_MAX = 9223372036854775807n;
+
+function _checkCallbackValueSize(val) {
+  if (typeof val === "string") {
+    if (val.length > _MAX_CALLBACK_VALUE_BYTES) {
+      throw _err(RangeError, "SQLite callback value exceeds size limit", "ERR_OUT_OF_RANGE");
+    }
+  } else {
+    const bytes = _bytesOf(val);
+    if (bytes !== null && bytes.byteLength > _MAX_CALLBACK_VALUE_BYTES) {
+      throw _err(RangeError, "SQLite callback value exceeds size limit", "ERR_OUT_OF_RANGE");
+    }
+  }
+}
 
 export const constants = Object.freeze({
   SQLITE_OK: 0,
@@ -3143,7 +3172,11 @@ function _sqlLiteral(val, blobBudget) {
       for (let i = 0; i < bytes.length; i++) {
         if (bytes[i] !== 0) { allZero = false; break; }
       }
-      if (allZero) return "zeroblob(" + bytes.length + ")";
+      if (allZero) {
+        const zb = "zeroblob(" + bytes.length + ")";
+        blobBudget.expandedExtra += Math.max(0, (bytes.byteLength * 2 + 3) - zb.length);
+        return zb;
+      }
     }
     let hex = "";
     for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
@@ -3183,14 +3216,14 @@ function _isNamedBag(params) {
   return p !== null && typeof p === "object" && !_ArrayIsArray(p) && !(p instanceof ArrayBuffer) && !_ArrayBufferIsView(p) && !(p instanceof Date);
 }
 
-function _bindSql(sql, params, allowBare, allowUnknown) {
+function _bindSql(sql, params, allowBare, allowUnknown, meta) {
   if (!params || params.length === 0) return sql;
   const isNamed = _isNamedBag(params);
   const named = isNamed ? params[0] : null;
   const dollar = String.fromCharCode(36);
   const isIdentStart = (ch) => (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_";
   const isIdentCont = (ch) => isIdentStart(ch) || (ch >= "0" && ch <= "9");
-  const blobBudget = { total: 0 };
+  const blobBudget = { total: 0, expandedExtra: 0 };
   const usedNamedKeys = new Set();
 
   let out = "";
@@ -3281,6 +3314,7 @@ function _bindSql(sql, params, allowBare, allowUnknown) {
       _sqlLiteral(params[posIdx++], blobBudget);
     }
   }
+  if (meta) meta.expandedExtra = blobBudget.expandedExtra;
   return out;
 }
 
@@ -3488,9 +3522,13 @@ export class StatementSync {
         const argListStr = udfMatch[2].trim();
         const posRef = { i: 0 };
         const useBig = Boolean(entry.opts && entry.opts.useBigIntArguments);
-        const callArgs = argListStr.length === 0
-          ? []
-          : argListStr.split(",").map((a) => this._parseArgExpr(a, params, posRef, useBig));
+        const callArgs = [];
+        if (argListStr.length > 0) {
+          const parts = argListStr.split(",");
+          for (let i = 0; i < parts.length; i++) {
+            callArgs[i] = this._parseArgExpr(parts[i], params, posRef, useBig);
+          }
+        }
         if (db._inCallback) {
           throw _err(Error, "Cannot re-enter SQLite database from callback", "ERR_INVALID_STATE");
         }
@@ -3501,6 +3539,7 @@ export class StatementSync {
         } finally {
           db._inCallback = false;
         }
+        _checkCallbackValueSize(res);
         if (udfMatch[3] === "+") res = res + Number(udfMatch[4]);
         else if (udfMatch[3] === "-") res = res - Number(udfMatch[4]);
         if (typeof res === "bigint" && !this._readBigInts) {
@@ -3534,12 +3573,17 @@ export class StatementSync {
         for (let i = 0; i < srcRows.length; i++) {
           const v = srcRows[i][argCol];
           acc = agg.step(acc, v);
+          _checkCallbackValueSize(acc);
           winVals.push(v);
           if (winVals.length > preceding + 1) {
             const old = winVals.shift();
-            if (typeof agg.inverse === "function") acc = agg.inverse(acc, old);
+            if (typeof agg.inverse === "function") {
+              acc = agg.inverse(acc, old);
+              _checkCallbackValueSize(acc);
+            }
           }
           const finalVal = typeof agg.result === "function" ? agg.result(acc) : acc;
+          _checkCallbackValueSize(finalVal);
           const row = {};
           row[alias] = finalVal;
           outRows.push(this._convertRow(row));
@@ -3569,8 +3613,10 @@ export class StatementSync {
         let acc = typeof agg.start === "function" ? agg.start() : agg.start;
         for (let i = 0; i < srcRows.length; i++) {
           acc = agg.step(acc, srcRows[i][argCol]);
+          _checkCallbackValueSize(acc);
         }
         const finalVal = typeof agg.result === "function" ? agg.result(acc) : acc;
+        _checkCallbackValueSize(finalVal);
         const row = {};
         row[alias] = finalVal;
         return [this._convertRow(row)];
@@ -3592,13 +3638,16 @@ export class StatementSync {
       this._stats.vmStep++;
       return userRes;
     }
-    const bound = _bindSql(this._firstSQL, params, this._allowBareNamedParameters, this._allowUnknownNamedParameters);
-    this._expandedSQL = bound.length > 16 * 1024 * 1024 ? null : bound;
+    const meta = { expandedExtra: 0 };
+    const bound = _bindSql(this._firstSQL, params, this._allowBareNamedParameters, this._allowUnknownNamedParameters, meta);
+    this._expandedSQL = (bound.length + meta.expandedExtra) > 16 * 1024 * 1024 ? null : bound;
     this._stats.run++;
     this._stats.vmStep++;
     try {
       const rows = this._db.query(bound);
-      return rows.map((r) => this._convertRow(r));
+      const out = [];
+      for (let i = 0; i < rows.length; i++) out[i] = this._convertRow(rows[i]);
+      return out;
     } catch (e) {
       if (e && e.code) throw e;
       throw _sqliteErr(e && e.message ? e.message : String(e));
@@ -3613,8 +3662,9 @@ export class StatementSync {
   run(...params) {
     this._ensureOpen();
     _checkSandboxAuth(this._db, this._firstSQL);
-    const bound = _bindSql(this._firstSQL, params, this._allowBareNamedParameters, this._allowUnknownNamedParameters);
-    this._expandedSQL = bound.length > 16 * 1024 * 1024 ? null : bound;
+    const meta = { expandedExtra: 0 };
+    const bound = _bindSql(this._firstSQL, params, this._allowBareNamedParameters, this._allowUnknownNamedParameters, meta);
+    this._expandedSQL = (bound.length + meta.expandedExtra) > 16 * 1024 * 1024 ? null : bound;
     this._stats.run++;
     this._stats.vmStep++;
     try {
@@ -6433,7 +6483,7 @@ export class Module {
     this.id = String(id);
     this.filename = String(id);
     this.loaded = false;
-    this.exports = {};
+    Object.defineProperty(this, "exports", { value: {}, writable: true, enumerable: true, configurable: true });
     this.parent = parent;
     this.children = [];
     this.paths = [];
