@@ -3530,6 +3530,7 @@ export class Socket extends EventEmitter {
     this._recvBufSize = 65536;
     this._sendBufSize = 65536;
     this._reusePort = isObj ? Boolean(typeOrOpts.reusePort) : false;
+    this._reuseAddr = isObj && Object.prototype.hasOwnProperty.call(typeOrOpts, "reuseAddr") ? Boolean(typeOrOpts.reuseAddr) : this._reusePort;
     this._receiveBlockList = isObj && typeOrOpts.receiveBlockList ? typeOrOpts.receiveBlockList : null;
     this._sendBlockList = isObj && typeOrOpts.sendBlockList ? typeOrOpts.sendBlockList : null;
     this._pollTimer = null;
@@ -3561,7 +3562,7 @@ export class Socket extends EventEmitter {
     return this.type === "udp6" ? 65527 : 65507;
   }
   _bindNative(host, port) {
-    const raw = _vaelOp(47, "bind", host, port);
+    const raw = _vaelOp(47, "bind", host, port, Boolean(this._reusePort), Boolean(this._reuseAddr));
     const parsed = _JSONParse(raw);
     this._handle = parsed.id;
     this._bound = true;
@@ -14334,6 +14335,11 @@ const _ObjDefineProp = Object.defineProperty;
 const _MapGet = Function.prototype.call.bind(Map.prototype.get);
 const _MapSet = Function.prototype.call.bind(Map.prototype.set);
 const _MapHas = Function.prototype.call.bind(Map.prototype.has);
+const _MapDelete = Function.prototype.call.bind(Map.prototype.delete);
+const _MapForEach = Function.prototype.call.bind(Map.prototype.forEach);
+const _FnApply = Function.prototype.call.bind(Function.prototype.apply);
+const _cbBySlot = new Map();
+const _activeNativeRanges = new Map();
 const _WeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
 const _WeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
 const _WeakMapHas = Function.prototype.call.bind(WeakMap.prototype.has);
@@ -14459,9 +14465,70 @@ function _libGetSymbol(lib, name) {
   return ptr;
 }
 
+function _freeLibCallbacks(st) {
+  if (!st || !st.callbacks) return;
+  const entries = [];
+  _MapForEach(st.callbacks, (entry) => { entries[entries.length] = entry; });
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    entry.active = false;
+    _MapDelete(st.callbacks, entry.ptr);
+    _MapDelete(_cbBySlot, entry.slotId);
+    try { _ffiVaelOp(23, "__cb:free", String(entry.slotId)); } catch {}
+  }
+}
+
+function _ffiCallbackDispatch(slotId, argsJson) {
+  const entry = _MapGet(_cbBySlot, Number(slotId));
+  if (!entry || !entry.active || entry.libState.closed) return 0;
+  const rawArgs = _JSONParse(argsJson);
+  const jsArgs = [];
+  for (let i = 0; i < entry.normArgs.length; i++) {
+    const v = rawArgs ? rawArgs[i] : undefined;
+    const ty = entry.normArgs[i];
+    let converted;
+    if (ty === "int64" || ty === "uint64" || ty === "pointer") {
+      converted = typeof v === "bigint" ? v : BigInt(typeof v === "string" ? v : (v === null || v === undefined ? "0" : String(v)));
+    } else if (ty === "bool") {
+      converted = typeof v === "string" ? (v === "true" || v === "1") : Boolean(v);
+    } else if (ty === "int8") {
+      converted = (Number(v || 0) << 24) >> 24;
+    } else if (ty === "uint8") {
+      converted = Number(v || 0) & 0xff;
+    } else if (ty === "int16") {
+      converted = (Number(v || 0) << 16) >> 16;
+    } else if (ty === "uint16") {
+      converted = Number(v || 0) & 0xffff;
+    } else if (ty === "int32") {
+      converted = Number(v || 0) | 0;
+    } else if (ty === "uint32") {
+      converted = Number(v || 0) >>> 0;
+    } else if (ty === "string") {
+      converted = v === null || v === undefined ? "" : String(v);
+    } else if (ty === "float32" || ty === "float64") {
+      converted = Number(v || 0);
+    } else {
+      converted = Number(v || 0);
+    }
+    jsArgs[jsArgs.length] = converted;
+  }
+  const res = _FnApply(entry.fn, undefined, jsArgs);
+  const retType = entry.retType;
+  if (retType === "void") return 0;
+  if (retType === "bool") return res ? 1 : 0;
+  if (retType === "int64" || retType === "uint64" || retType === "pointer") {
+    if (typeof res === "bigint") return String(res);
+    if (typeof res === "number") return Number.isFinite(res) ? String(BigInt(Math.trunc(res))) : "0";
+    try { return String(BigInt(res || 0)); } catch { return "0"; }
+  }
+  if (retType === "float32" || retType === "float64") return typeof res === "bigint" ? Number(res) : Number(res || 0);
+  return typeof res === "bigint" ? Number(res) : Number(res || 0);
+}
+
 function _libClose(lib) {
   const st = _stateOf(lib);
   st.closed = true;
+  _freeLibCallbacks(st);
 }
 
 function _specOwn(spec, key) {
@@ -14518,6 +14585,7 @@ export function DynamicLibrary(path = null) {
     symbolsObj: Object.create(null),
     symPtrs: new Map(),
     ptrToName: new Map(),
+    callbacks: new Map(),
   };
   _WeakMapSet(_libState, this, st);
   _ObjDefineProp(this, "symbols", {
@@ -14595,7 +14663,7 @@ Object.defineProperties(DynamicLibrary.prototype, {
               const rng = _findTrackedRange(val);
               if (rng) {
                 _syncRangeToNative(rng, 0, rng.byteLength);
-                touchedRanges[touchedRanges.length] = rng;
+                touchedRanges[touchedRanges.length] = { rng, off: 0, len: rng.byteLength };
               }
               hostArgsCsv += "pointer";
               argsJson += String(val);
@@ -14603,11 +14671,28 @@ Object.defineProperties(DynamicLibrary.prototype, {
               hostArgsCsv += "pointer";
               argsJson += "0";
             } else if (val instanceof ArrayBuffer) {
-              hostArgsCsv += "string";
-              argsJson += _JSONStringify(_bytesToCString(val, 0, val.byteLength));
+              if (val.byteLength === 0) {
+                hostArgsCsv += "pointer";
+                argsJson += "0";
+              } else {
+                const rng = _ensureAbRange(val);
+                _syncRangeToNative(rng, 0, rng.byteLength);
+                touchedRanges[touchedRanges.length] = { rng, off: 0, len: rng.byteLength };
+                hostArgsCsv += "pointer";
+                argsJson += String(rng.ptr);
+              }
             } else if (ArrayBuffer.isView(val)) {
-              hostArgsCsv += "string";
-              argsJson += _JSONStringify(_bytesToCString(val.buffer, val.byteOffset, val.byteLength));
+              const parts = _getViewParts(val);
+              if (parts.byteLength === 0) {
+                hostArgsCsv += "pointer";
+                argsJson += "0";
+              } else {
+                const rng = _ensureAbRange(parts.ab);
+                _syncRangeToNative(rng, parts.byteOffset, parts.byteLength);
+                touchedRanges[touchedRanges.length] = { rng, off: parts.byteOffset, len: parts.byteLength };
+                hostArgsCsv += "pointer";
+                argsJson += String(rng.ptr + BigInt(parts.byteOffset));
+              }
             } else {
               throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid pointer FFI argument");
             }
@@ -14653,9 +14738,25 @@ Object.defineProperties(DynamicLibrary.prototype, {
           }
         }
         argsJson += "]";
-        const raw = globalThis.__vael_op(23, libPath, name, hostRet, hostArgsCsv, argsJson);
+        let raw;
         for (let i = 0; i < touchedRanges.length; i++) {
-          _syncRangeFromNative(touchedRanges[i], 0, touchedRanges[i].byteLength);
+          const _rng = touchedRanges[i].rng;
+          const _cnt = _MapHas(_activeNativeRanges, _rng) ? (_MapGet(_activeNativeRanges, _rng) || 0) : 0;
+          _MapSet(_activeNativeRanges, _rng, _cnt + 1);
+        }
+        try {
+          raw = globalThis.__vael_op(23, libPath, name, hostRet, hostArgsCsv, argsJson, _ffiCallbackDispatch);
+        } finally {
+          for (let i = 0; i < touchedRanges.length; i++) {
+            const t = touchedRanges[i];
+            try {
+              _syncRangeFromNative(t.rng, t.off, t.len);
+            } finally {
+              const _cnt = _MapHas(_activeNativeRanges, t.rng) ? ((_MapGet(_activeNativeRanges, t.rng) || 0) - 1) : 0;
+              if (_cnt <= 0) _MapDelete(_activeNativeRanges, t.rng);
+              else _MapSet(_activeNativeRanges, t.rng, _cnt);
+            }
+          }
         }
         if (retType === "void") return undefined;
         if (retType === "int64" || retType === "uint64" || retType === "pointer") {
@@ -14698,25 +14799,74 @@ Object.defineProperties(DynamicLibrary.prototype, {
     enumerable: false,
     configurable: true,
     writable: true,
-    value: function registerCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); },
+    value: function registerCallback(spec, fn) {
+      const st = _stateOf(this);
+      const validated = _validateSpec(spec);
+      const normArgs = validated[0];
+      const retType = validated[1];
+      if (typeof fn !== "function") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Callback must be a function");
+      const hostArgTypes = [];
+      for (let i = 0; i < normArgs.length; i++) hostArgTypes[hostArgTypes.length] = _toHostType(normArgs[i]);
+      const hostArgsCsv = _joinCsv(hostArgTypes);
+      const hostRet = _toHostType(retType);
+      const raw = _ffiVaelOp(23, "__cb:alloc", hostRet, hostArgsCsv);
+      let parsed;
+      let slotId;
+      let cbPtr;
+      try {
+        parsed = _JSONParse(raw);
+        slotId = Number(parsed.slot);
+        cbPtr = BigInt(parsed.ptr);
+      } catch (err) {
+        if (parsed && parsed.slot !== undefined) {
+          try { _ffiVaelOp(23, "__cb:free", String(parsed.slot)); } catch {}
+        }
+        throw err;
+      }
+      const entry = { slotId, ptr: cbPtr, fn, normArgs, retType, refed: false, active: true, libState: st };
+      _MapSet(_cbBySlot, slotId, entry);
+      _MapSet(st.callbacks, cbPtr, entry);
+      return cbPtr;
+    },
   },
   unregisterCallback: {
     enumerable: false,
     configurable: true,
     writable: true,
-    value: function unregisterCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); },
+    value: function unregisterCallback(ptr) {
+      const st = _stateOf(this);
+      if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Callback pointer must be a bigint");
+      const entry = _MapGet(st.callbacks, ptr);
+      if (!entry) throw _ffiErr(RangeError, "ERR_INVALID_ARG_VALUE", "Callback not found");
+      entry.active = false;
+      _MapDelete(st.callbacks, ptr);
+      _MapDelete(_cbBySlot, entry.slotId);
+      try { _ffiVaelOp(23, "__cb:free", String(entry.slotId)); } catch {}
+    },
   },
   refCallback: {
     enumerable: false,
     configurable: true,
     writable: true,
-    value: function refCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); },
+    value: function refCallback(ptr) {
+      const st = _stateOf(this);
+      if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Callback pointer must be a bigint");
+      const entry = _MapGet(st.callbacks, ptr);
+      if (!entry) throw _ffiErr(RangeError, "ERR_INVALID_ARG_VALUE", "Callback not found");
+      entry.refed = true;
+    },
   },
   unrefCallback: {
     enumerable: false,
     configurable: true,
     writable: true,
-    value: function unrefCallback() { throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "FFI callbacks require native host op"); },
+    value: function unrefCallback(ptr) {
+      const st = _stateOf(this);
+      if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Callback pointer must be a bigint");
+      const entry = _MapGet(st.callbacks, ptr);
+      if (!entry) throw _ffiErr(RangeError, "ERR_INVALID_ARG_VALUE", "Callback not found");
+      entry.refed = false;
+    },
   },
   close: {
     enumerable: false,
@@ -14734,7 +14884,10 @@ _ObjDefineProp(DynamicLibrary.prototype, Symbol.dispose, {
   writable: true,
   value: function () {
     const st = _WeakMapGet(_libState, this);
-    if (st && !st.closed) st.closed = true;
+    if (st && !st.closed) {
+      st.closed = true;
+      _freeLibCallbacks(st);
+    }
   },
 });
 
@@ -14768,7 +14921,10 @@ export function dlopen(path, spec = {}) {
   _ObjDefineProp(out, Symbol.dispose, {
     value: () => {
       const st = _WeakMapGet(_libState, lib);
-      if (st && !st.closed) st.closed = true;
+      if (st && !st.closed) {
+        st.closed = true;
+        _freeLibCallbacks(st);
+      }
     },
     enumerable: false,
     configurable: true,
@@ -14997,7 +15153,7 @@ function _readPrim(subOp, size, ptr, off, asBigInt) {
   const r = _findTrackedRange(ptr) || _findTrackedRange(eff);
   if (r) {
     const start = _checkTrackedBounds(r, eff, size);
-    _syncRangeToNative(r, start, size);
+    if (!_MapHas(_activeNativeRanges, r)) _syncRangeToNative(r, start, size);
   }
   const raw = _ptrOp(subOp, String(ptr), String(o), "");
   const parsed = _JSONParse(raw);
