@@ -616,6 +616,10 @@ function installVaelTelemetry(host, promiseHooks) {
     const stringReplace = P.stringReplace || Function.prototype.call.bind(String.prototype.replace);
     const stringPadEnd = P.stringPadEnd || Function.prototype.call.bind(String.prototype.padEnd);
     const stringFromCharCode = P.stringFromCharCode || String.fromCharCode;
+    // Captured `Symbol.for` for the node ALS context bridge key (never
+    // an uncaptured late `Symbol.for` read at call time).
+    const symbolForCaptured = P.symbolFor || Symbol.for;
+    const alsContextBridgeKey = symbolForCaptured("vael.als.contextBridge");
     const dateToIsoString = P.dateToIsoString || Function.prototype.call.bind(Date.prototype.toISOString);
     const DateCtor = P.Date || Date;
     const nativeStringify = P.jsonStringify || JSON.stringify;
@@ -1200,6 +1204,31 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         return out;
     }
+    // The bridge head cell (if any) that currently backs this
+    // instance's legacy fields, or null. Snapshot entries carry it as
+    // a fourth element so finished-call tracking can key on the exact
+    // per-invocation cell identity instead of the store value.
+    function alsBridgeHeadCellFor(als, store, enabled) {
+        try {
+            const bridge = globalThis[alsContextBridgeKey];
+            if (!bridge) return null;
+            let cell = bridge._store;
+            let guard = 0;
+            while (cell !== null && cell !== undefined && guard < 4096) {
+                guard += 1;
+                if (cell.als === als) {
+                    if (enabled === true) {
+                        return (!cell.skip && cell.store === store) ? cell : null;
+                    }
+                    return cell.skip === true ? cell : null;
+                }
+                cell = cell.parent;
+            }
+        } catch {
+            // Best effort: legacy-only propagation still applies.
+        }
+        return null;
+    }
     function alsSnapshot() {
         const out = [];
         const seen = [];
@@ -1209,7 +1238,10 @@ function installVaelTelemetry(host, promiseHooks) {
             }
             arrayPush(seen, als);
             try {
-                arrayPush(out, [als, als._store, als._enabled]);
+                const entryStore = als._store;
+                const entryEnabled = als._enabled;
+                arrayPush(out, [als, entryStore, entryEnabled,
+                    alsBridgeHeadCellFor(als, entryStore, entryEnabled)]);
             } catch {
                 // Skip an unreadable entry.
             }
@@ -1243,6 +1275,7 @@ function installVaelTelemetry(host, promiseHooks) {
             try {
                 als._store = snapshot[i][1];
                 als._enabled = snapshot[i][2];
+                alsPopFinishedHeadCell(als, snapshot[i][1]);
                 rememberAls(als);
                 if (snapshot[i][2] === true) {
                     const reg = alsRegistryObject();
@@ -1271,6 +1304,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
                 als._store = prevStore;
                 als._enabled = prevEnabled;
+                alsPopFinishedHeadCell(als, prevStore);
                 rememberAls(als);
                 if (prevEnabled === true) {
                     const reg = alsRegistryObject();
@@ -1301,6 +1335,73 @@ function installVaelTelemetry(host, promiseHooks) {
     // are never wrapped.
     const wrappedAlsPrototypes = new makeWeakSet();
     const alsRebindTokens = new makeWeakMap();
+    // Finished-call tracking keyed by per-invocation cell identity:
+    // each run/exit allocates a unique cell on the context bridge, so
+    // a WeakSet of finished cells never collides for overlapping
+    // same-store sibling calls (the first sibling to settle marks only
+    // its own cell), needs no clearing for non-Promise returns (a new
+    // call gets a fresh cell), retains nothing strongly (the GC
+    // reclaims cells with their calls), and has no entry cap to flush.
+    // When no bridge cell backs a call, the caller's per-invocation
+    // token object takes the cell's place in this set.
+    const alsFinishedCells = new makeWeakSet();
+    function alsMarkCallCellFinished(cell) {
+        if (!cell || (typeof cell !== "object" && typeof cell !== "function")) return;
+        try {
+            weakAdd(alsFinishedCells, cell);
+        } catch {
+            // Best effort: legacy-only propagation still applies.
+        }
+    }
+    function alsIsCallCellFinished(cell) {
+        if (!cell || (typeof cell !== "object" && typeof cell !== "function")) return false;
+        try {
+            return weakHas(alsFinishedCells, cell) === true;
+        } catch {
+            return false;
+        }
+    }
+    // The linked-list head (node ALS primary store, exposed through
+    // the context bridge) can be re-set to a finished run's cell by a
+    // deferred reinstall landing after the rebind applied the
+    // caller's snapshot: legacy fields then read cleared while
+    // `getStore()` falls through to the head and resurrects the
+    // finished store. When an apply/restore writes a state for an
+    // instance whose bridge head top is exactly a finished call's
+    // cell and the written store differs from the cell's store, pop
+    // the cell (head := its parent). A live outer/sibling cell is
+    // never popped: only the exact finished cell identity pops, so
+    // an overlapping sibling's live same-store cell stays put.
+    function alsPopFinishedHeadCell(als, appliedStore) {
+        try {
+            const bridge = globalThis[alsContextBridgeKey];
+            if (!bridge) return;
+            const top = bridge._store;
+            if (!top || top.als !== als || top.skip) return;
+            if (top.store === appliedStore) return;
+            if (!alsIsCallCellFinished(top)) return;
+            bridge._store = top.parent;
+        } catch {
+            // Best effort: legacy-only propagation still applies.
+        }
+    }
+    // Snapshot entries carry their backing bridge cell as element 3
+    // (see alsSnapshot); an entry is dropped only when that exact
+    // cell is finished. Entries without a cell keep the ambient
+    // state rather than guessing by store value.
+    function alsDropFinishedEntries(snapshot) {
+        if (!snapshot || snapshot.length === 0) return snapshot;
+        let dropped = false;
+        for (let i = 0; i < snapshot.length; i += 1) {
+            if (alsIsCallCellFinished(snapshot[i][3])) { dropped = true; break; }
+        }
+        if (!dropped) return snapshot;
+        const out = [];
+        for (let i = 0; i < snapshot.length; i += 1) {
+            if (!alsIsCallCellFinished(snapshot[i][3])) arrayPush(out, snapshot[i]);
+        }
+        return out;
+    }
     const alsRebindApplied = [];
     // A rebind reaction's "previous" snapshot may itself be state an
     // earlier rebind applied for a nested returned promise (e.g. the
@@ -1379,7 +1480,7 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         return out;
     }
-    function rebindAlsReturnedPromise(result, snapshotBefore, callAls, callStore, callEnabled) {
+    function rebindAlsReturnedPromise(result, snapshotBefore, callAls, callStore, callEnabled, callCell) {
         if (!result || typeof result !== "object") return;
         let isNative = false;
         try {
@@ -1425,6 +1526,7 @@ function installVaelTelemetry(host, promiseHooks) {
         };
         const reaction = () => {
             if (token.seq !== mySeq) return;
+            alsMarkCallCellFinished(callCell);
             const rawNow = alsSnapshot();
             const targetSnap = [];
             for (let si = 0; si < snapshotBefore.length; si += 1) {
@@ -1527,31 +1629,80 @@ function installVaelTelemetry(host, promiseHooks) {
                     for (let i = 0; i < snapshot.length; i += 1) {
                         if (snapshot[i][0] === als) found = true;
                     }
-                    if (!found) arrayPush(snapshot, [als, als._store, als._enabled]);
+                    if (!found) {
+                        const ownStore = als._store;
+                        const ownEnabled = als._enabled;
+                        arrayPush(snapshot, [als, ownStore, ownEnabled,
+                            alsBridgeHeadCellFor(als, ownStore, ownEnabled)]);
+                    }
                 }
             } catch {
                 // Best effort: the registry snapshot still applies.
             }
             return snapshot;
         }
+        // The cell a run/exit creates is the bridge head for the
+        // synchronous callback invocation, so observe it there (the
+        // head is already restored by the time origRun/origExit
+        // returns). A fresh per-invocation token stands in when no
+        // bridge cell backs the call; with cell-keyed finished
+        // tracking there is no value state to clear before the call,
+        // and a non-Promise return simply never marks its cell.
+        function alsHeadCellForCall(als, store, isExit) {
+            try {
+                const bridge = globalThis[alsContextBridgeKey];
+                if (!bridge) return null;
+                const top = bridge._store;
+                if (!top || top.als !== als) return null;
+                if (isExit) return top.skip === true ? top : null;
+                return (!top.skip && top.store === store) ? top : null;
+            } catch {
+                return null;
+            }
+        }
         const wrappedRun = function (...args) {
             ensureTelemetryAuxPatches();
             const snapshotBefore = snapshotBeforeCall(this);
-            const result = reflectApply(origRun, this, args);
-            rebindAlsReturnedPromise(result, snapshotBefore, this, args[0], true);
+            let callCell = null;
+            let callArgs = args;
+            const callback = args.length > 1 ? args[1] : undefined;
+            if (typeof callback === "function") {
+                const self = this;
+                const callStore = args[0];
+                callArgs = arraySlice(args, 0);
+                callArgs[1] = function (...innerArgs) {
+                    callCell = alsHeadCellForCall(self, callStore, false);
+                    return reflectApply(callback, this, innerArgs);
+                };
+            }
+            const result = reflectApply(origRun, this, callArgs);
+            rebindAlsReturnedPromise(result, snapshotBefore, this, args[0], true,
+                callCell || { __vaelAlsCallToken: true });
             return result;
         };
         const wrappedExit = function (...args) {
             ensureTelemetryAuxPatches();
             const snapshotBefore = snapshotBeforeCall(this);
+            let callCell = null;
+            let callArgs = args;
+            const callback = args.length > 0 ? args[0] : undefined;
+            if (typeof callback === "function") {
+                const self = this;
+                callArgs = arraySlice(args, 0);
+                callArgs[0] = function (...innerArgs) {
+                    callCell = alsHeadCellForCall(self, undefined, true);
+                    return reflectApply(callback, this, innerArgs);
+                };
+            }
             alsExitDepth += 1;
             let result;
             try {
-                result = reflectApply(origExit, this, args);
+                result = reflectApply(origExit, this, callArgs);
             } finally {
                 alsExitDepth -= 1;
             }
-            rebindAlsReturnedPromise(result, snapshotBefore, this, undefined, false);
+            rebindAlsReturnedPromise(result, snapshotBefore, this, undefined, false,
+                callCell || { __vaelAlsCallToken: true });
             return result;
         };
         try {
@@ -1647,13 +1798,17 @@ function installVaelTelemetry(host, promiseHooks) {
             if (gate && gate.skip) return;
             const ambientPrev = unwrapSettledCtx(prev);
             const ambientPrevAls = resolveRebindPrev(prevAls);
-            if (capturedAls && capturedAls.length > 0) {
+            // A reinstall landing after its run/exit call settled (and
+            // was rebound) must not resurrect the finished store; drop
+            // finished entries so the sibling/ambient state stands.
+            const effectiveAls = alsDropFinishedEntries(capturedAls);
+            if (effectiveAls && effectiveAls.length > 0) {
                 if (alsRebindApplied.length > 1024) alsRebindApplied.length = 0;
-                arrayPush(alsRebindApplied, { snapshotBefore: capturedAls, nowAls: ambientPrevAls });
+                arrayPush(alsRebindApplied, { snapshotBefore: effectiveAls, nowAls: ambientPrevAls });
             }
             currentCtx = captured;
-            alsApply(capturedAls);
-            deferredCarrierCleanup(captured, capturedAls, ambientPrev, ambientPrevAls);
+            alsApply(effectiveAls);
+            deferredCarrierCleanup(captured, effectiveAls, ambientPrev, ambientPrevAls);
         };
         if (hops === 2) {
             scheduleBootMicrotask(() => {

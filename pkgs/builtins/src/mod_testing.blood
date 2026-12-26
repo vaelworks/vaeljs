@@ -1544,7 +1544,7 @@ function createVaelTest(host, intrinsics) {
         let isCliRunner = false;
         try {
             const stack = new NativeError().stack;
-            if (typeof stack === "string" && stringIndexOf(stack, "(<test-runner>:") !== -1) {
+            if (typeof stack === "string" && (stringIndexOf(stack, "(<test-runner>:") !== -1 || stringIndexOf(stack, "at <test-runner>:") !== -1)) {
                 isCliRunner = true;
             }
         } catch {
@@ -2413,7 +2413,7 @@ export function run() {
   let __isCliRunner = false;
   try {
     const __stack = new __NativeError().stack;
-    if (typeof __stack === "string" && __stringIndexOf(__stack, "(<test-runner>:") !== -1) __isCliRunner = true;
+    if (typeof __stack === "string" && (__stringIndexOf(__stack, "(<test-runner>:") !== -1 || __stringIndexOf(__stack, "at <test-runner>:") !== -1)) __isCliRunner = true;
   } catch {}
   // CLI/manual gate: see the pkgs/builtins/ boundary constraint above
   // (no JS-exposed JS_SetHostPromiseRejectionTracker in QuickJS-NG here;
