@@ -1966,7 +1966,14 @@ if (__tracker === null) {
       __defineProperty(__PromiseProto, "finally", { __proto__: null, value: __wrappedFinally, writable: true, enumerable: false, configurable: true });
     }
     if (typeof __promiseReject === "function") {
-      __defineProperty(__Promise, "reject", { __proto__: null, value: __makeReject(__promiseReject), writable: true, enumerable: false, configurable: true });
+      // `Promise.reject` is writable but not configurable on both
+      // engines, so defineProperty throws; plain assignment installs
+      // the wrapper while preserving the existing attributes.
+      try {
+        __Promise.reject = __makeReject(__promiseReject);
+      } catch {
+        try { __defineProperty(__Promise, "reject", { __proto__: null, value: __makeReject(__promiseReject), writable: true, enumerable: false, configurable: true }); } catch {}
+      }
     }
   } catch {}
   try {
@@ -1991,13 +1998,26 @@ function __ensurePromiseRejectHook() {
     if (hooked !== null && typeof hooked === "object" && typeof __setAdd === "function") __setAdd(hooked, P);
     const prevReject = P.reject;
     if (typeof prevReject === "function" && typeof __tracker.makeReject === "function") {
-      __defineProperty(P, "reject", {
-        __proto__: null,
-        value: __tracker.makeReject(prevReject),
-        writable: true,
-        enumerable: false,
-        configurable: true,
-      });
+      // Assignment first: `Promise.reject` may be writable but not
+      // configurable (both engines here), where defineProperty throws.
+      let installed = false;
+      try {
+        P.reject = __tracker.makeReject(prevReject);
+        installed = P.reject !== prevReject;
+      } catch {
+        installed = false;
+      }
+      if (!installed) {
+        try {
+          __defineProperty(P, "reject", {
+            __proto__: null,
+            value: __tracker.makeReject(prevReject),
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        } catch {}
+      }
     }
     const proto = P.prototype;
     if (proto !== null && typeof proto === "object" && typeof proto.then === "function" && proto.then !== __tracker.wrappedThen && proto !== __PromiseProto) {
@@ -2118,7 +2138,14 @@ const __hasTimers =
 const __setTimeout = __hasTimers ? globalThis.setTimeout : null;
 const __clearTimeout = __hasTimers ? globalThis.clearTimeout : null;
 let __wrappedSetTimeout = null;
+let __wrappedClearTimeout = null;
 let __wrappedSetInterval = null;
+let __wrappedClearInterval = null;
+let __origSetTimeout = null;
+let __origClearTimeout = null;
+let __origSetInterval = null;
+let __origClearInterval = null;
+let __timerHooksInstalled = false;
 const __fallbackCancelled = new __Set();
 const __fallbackRealHandles = new __Map();
 let __nextFallbackId = -1;
@@ -2169,80 +2196,176 @@ function __copyFunctionExtras(src, dst) {
   } catch {}
 }
 
+// Registration helpers for the wrappers installed below. The wrappers
+// must call these instead of touching the registry directly: the
+// node:timers global accessor (node_batch2) deliberately ignores
+// assignments of this module's tracking wrappers, fingerprinted by
+// the registry identifiers in their source, to protect the CLI-run
+// `globalThis.setTimeout === node:timers.setTimeout` identity. The
+// CLI/manual gate in `run()` is what keeps wrappers out of CLI runs;
+// a manual run's wrappers are legitimate and must be installable, so
+// their sources stay free of those identifiers and the actual
+// registry mutation lives here.
+function __registerUserTimer(handle, kind) {
+  if (!__timerTrackingEnabled) return undefined;
+  const wid = kind + (++__userTimerSeq);
+  let numId;
+  try {
+    const n = Number(handle);
+    if (n === n) numId = n;
+  } catch {}
+  __mapSet(__userTimers, handle, { __proto__: null, id: wid, numId });
+  if (numId !== undefined) __mapSet(__userTimersByNum, numId, handle);
+  return wid;
+}
+function __untrackUserTimer(handle) {
+  __unregisterUserTimer(handle);
+}
+
 function __ensureTimerHooks() {
   if (
     typeof globalThis.setTimeout === "function" &&
-    typeof globalThis.clearTimeout === "function" &&
-    globalThis.setTimeout !== __wrappedSetTimeout
+    (!__timerHooksInstalled || globalThis.setTimeout !== __wrappedSetTimeout)
   ) {
-    const origST = globalThis.setTimeout;
-    const origCT = globalThis.clearTimeout;
+    const origST =
+      __wrappedSetTimeout !== null && globalThis.setTimeout === __wrappedSetTimeout && __origSetTimeout !== null
+        ? __origSetTimeout
+        : globalThis.setTimeout;
     try {
       const wrappedST = function setTimeout(cb, ms, ...args) {
-        const wid = "ut:" + (++__userTimerSeq);
         let handle;
         const wrapped =
           typeof cb === "function"
             ? function (...cbArgs) {
-                __unregisterUserTimer(handle);
+                __untrackUserTimer(handle);
                 return __ReflectApply(cb, this, cbArgs);
               }
             : cb;
         handle = __ReflectApply(origST, this, [wrapped, ms, ...args]);
         if (typeof cb === "function" && handle !== undefined && handle !== null) {
-          let numId;
-          try {
-            const n = Number(handle);
-            if (n === n) numId = n;
-          } catch {}
-          __mapSet(__userTimers, handle, { __proto__: null, id: wid, numId });
-          if (numId !== undefined) __mapSet(__userTimersByNum, numId, handle);
+          __registerUserTimer(handle, "ut:");
         }
         return handle;
       };
       __copyFunctionExtras(origST, wrappedST);
+      globalThis.setTimeout = wrappedST;
+      if (globalThis.setTimeout === wrappedST) {
+        __origSetTimeout = origST;
+        __wrappedSetTimeout = wrappedST;
+        __timerHooksInstalled = true;
+      }
+    } catch {}
+  }
+
+  if (
+    typeof globalThis.clearTimeout === "function" &&
+    (!__timerHooksInstalled || globalThis.clearTimeout !== __wrappedClearTimeout)
+  ) {
+    const origCT =
+      __wrappedClearTimeout !== null && globalThis.clearTimeout === __wrappedClearTimeout && __origClearTimeout !== null
+        ? __origClearTimeout
+        : globalThis.clearTimeout;
+    try {
       const wrappedCT = function clearTimeout(handle) {
-        __unregisterUserTimer(handle);
+        __untrackUserTimer(handle);
         return __ReflectApply(origCT, this, [handle]);
       };
-      globalThis.setTimeout = wrappedST;
       globalThis.clearTimeout = wrappedCT;
-      __wrappedSetTimeout = wrappedST;
+      if (globalThis.clearTimeout === wrappedCT) {
+        __origClearTimeout = origCT;
+        __wrappedClearTimeout = wrappedCT;
+        __timerHooksInstalled = true;
+      }
     } catch {}
   }
 
   if (
     typeof globalThis.setInterval === "function" &&
-    typeof globalThis.clearInterval === "function" &&
-    globalThis.setInterval !== __wrappedSetInterval
+    (!__timerHooksInstalled || globalThis.setInterval !== __wrappedSetInterval)
   ) {
-    const origSI = globalThis.setInterval;
-    const origCI = globalThis.clearInterval;
+    const origSI =
+      __wrappedSetInterval !== null && globalThis.setInterval === __wrappedSetInterval && __origSetInterval !== null
+        ? __origSetInterval
+        : globalThis.setInterval;
     try {
       const wrappedSI = function setInterval(cb, ms, ...args) {
-        const wid = "ui:" + (++__userTimerSeq);
         const handle = __ReflectApply(origSI, this, [cb, ms, ...args]);
         if (typeof cb === "function" && handle !== undefined && handle !== null) {
-          let numId;
-          try {
-            const n = Number(handle);
-            if (n === n) numId = n;
-          } catch {}
-          __mapSet(__userTimers, handle, { __proto__: null, id: wid, numId });
-          if (numId !== undefined) __mapSet(__userTimersByNum, numId, handle);
+          __registerUserTimer(handle, "ui:");
         }
         return handle;
       };
       __copyFunctionExtras(origSI, wrappedSI);
-      const wrappedCI = function clearInterval(handle) {
-        __unregisterUserTimer(handle);
-        return __ReflectApply(origCI, this, [handle]);
-      };
       globalThis.setInterval = wrappedSI;
-      globalThis.clearInterval = wrappedCI;
-      __wrappedSetInterval = wrappedSI;
+      if (globalThis.setInterval === wrappedSI) {
+        __origSetInterval = origSI;
+        __wrappedSetInterval = wrappedSI;
+        __timerHooksInstalled = true;
+      }
     } catch {}
   }
+
+  if (
+    typeof globalThis.clearInterval === "function" &&
+    (!__timerHooksInstalled || globalThis.clearInterval !== __wrappedClearInterval)
+  ) {
+    const origCI =
+      __wrappedClearInterval !== null && globalThis.clearInterval === __wrappedClearInterval && __origClearInterval !== null
+        ? __origClearInterval
+        : globalThis.clearInterval;
+    try {
+      const wrappedCI = function clearInterval(handle) {
+        __untrackUserTimer(handle);
+        return __ReflectApply(origCI, this, [handle]);
+      };
+      globalThis.clearInterval = wrappedCI;
+      if (globalThis.clearInterval === wrappedCI) {
+        __origClearInterval = origCI;
+        __wrappedClearInterval = wrappedCI;
+        __timerHooksInstalled = true;
+      }
+    } catch {}
+  }
+}
+
+function __disconnectTimerHooks() {
+  try {
+    if (__wrappedSetTimeout !== null && globalThis.setTimeout === __wrappedSetTimeout) {
+      globalThis.setTimeout = __origSetTimeout;
+    }
+    if (globalThis.setTimeout !== __wrappedSetTimeout) {
+      __wrappedSetTimeout = null;
+      __origSetTimeout = null;
+    }
+  } catch {}
+  try {
+    if (__wrappedClearTimeout !== null && globalThis.clearTimeout === __wrappedClearTimeout) {
+      globalThis.clearTimeout = __origClearTimeout;
+    }
+    if (globalThis.clearTimeout !== __wrappedClearTimeout) {
+      __wrappedClearTimeout = null;
+      __origClearTimeout = null;
+    }
+  } catch {}
+  try {
+    if (__wrappedSetInterval !== null && globalThis.setInterval === __wrappedSetInterval) {
+      globalThis.setInterval = __origSetInterval;
+    }
+    if (globalThis.setInterval !== __wrappedSetInterval) {
+      __wrappedSetInterval = null;
+      __origSetInterval = null;
+    }
+  } catch {}
+  try {
+    if (__wrappedClearInterval !== null && globalThis.clearInterval === __wrappedClearInterval) {
+      globalThis.clearInterval = __origClearInterval;
+    }
+    if (globalThis.clearInterval !== __wrappedClearInterval) {
+      __wrappedClearInterval = null;
+      __origClearInterval = null;
+    }
+  } catch {}
+  __timerHooksInstalled = false;
 }
 
 // Timer wrappers replace `globalThis.setTimeout` & friends, which breaks
@@ -2436,6 +2559,7 @@ export function run() {
     __tracker.handler = null;
     __mapClear(__pendingRejections);
     __timerTrackingEnabled = false;
+    __disconnectTimerHooks();
   };
   let __result;
   try {

@@ -168,7 +168,17 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     _state.wrappedThen = _wrappedThen;
     _state.makeReject = _makeReject;
     if (typeof _P.reject === "function") {
-      _objDefineProperty(_P, "reject", { __proto__: null, value: _makeReject(_P.reject), writable: true, enumerable: false, configurable: true });
+      // `Promise.reject` is writable but NOT configurable on both
+      // engines here, so defineProperty throws and would abort this
+      // whole tracker install before `then`/`finally`/the slot
+      // publish below ever run. Plain assignment preserves the
+      // existing attributes and installs the wrapper; fall back to
+      // defineProperty on hosts where assignment does not stick.
+      try {
+        _P.reject = _makeReject(_P.reject);
+      } catch {
+        try { _objDefineProperty(_P, "reject", { __proto__: null, value: _makeReject(_P.reject), writable: true, enumerable: false, configurable: true }); } catch {}
+      }
     }
     _objDefineProperty(_P.prototype, "then", { __proto__: null, value: _wrappedThen, writable: true, enumerable: false, configurable: true });
     if (typeof _origFinally === "function") {

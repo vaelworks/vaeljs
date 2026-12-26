@@ -556,6 +556,7 @@ function installVaelTelemetry(host, promiseHooks) {
     const mapSet = P.mapSet || Function.prototype.call.bind(Map.prototype.set);
     const mapHas = P.mapHas || Function.prototype.call.bind(Map.prototype.has);
     const mapForEach = P.mapForEach || Function.prototype.call.bind(Map.prototype.forEach);
+    const mapDelete = P.mapDelete || Function.prototype.call.bind(Map.prototype.delete);
     const mapSize = P.mapSizeGet || P.mapSize
         || Function.prototype.call.bind(getOwnPropertyDescriptor(Map.prototype, "size").get);
     const makeMap = P.Map || Map;
@@ -1129,6 +1130,141 @@ function installVaelTelemetry(host, promiseHooks) {
     // do not increment it (they run at every reaction job by design).
     let carrierInstallSeq = 0;
     const carrierStates = new makeWeakMap();
+    // Span -> carrier state for the same scope. Several store objects
+    // can represent one span (a synchronous span.run/withContext/
+    // withBaggage scope mints a fresh store beside the async scope's
+    // store), and only the async scope registers state; settled
+    // checks keyed by store identity alone miss those derived
+    // stores, so they fall back to their span's state.
+    const carrierSpanStates = new makeWeakMap();
+    // Span-id -> state fallback for derived stores that carry no span
+    // object (withContext scopes hold only a context record, and
+    // Span#context() mints a fresh object per call, so neither store
+    // nor context identity matches the registered async store).
+    // Bounded like the other factory caches, but never dropped
+    // wholesale past the cap (that would evict active scopes): keyed by
+    // traceId + spanId so same-spanId contexts from different traces
+    // never collide, and settled entries are pruned first at the cap.
+    //
+    // Both span fallbacks hold a BUCKET (a small array of states) per
+    // key, not a single state: two concurrent withContext() /
+    // withBaggage() scopes can share one span or one (traceId, spanId),
+    // and a single-slot overwrite would let the first sibling to settle
+    // misclassify the still-active sibling as settled. Registration
+    // appends to the bucket (compacting settled entries away, keeping
+    // at most one settled marker when no active state remains);
+    // resolution returns an active state whenever one exists and only
+    // falls back to a settled state when every state has settled.
+    // `carrierStates` above stays a direct store -> state map and
+    // keeps lookup priority in carrierStateFor.
+    let carrierSpanIdStates = new makeMap();
+    function carrierSpanKey(traceId, spanId) {
+        return traceId + ":" + spanId;
+    }
+    function compactCarrierBucket(entries) {
+        let anyActive = false;
+        let lastSettled = null;
+        for (let i = 0; i < entries.length; i += 1) {
+            const st = entries[i];
+            if (!st) continue;
+            if (!st.settled) anyActive = true;
+            else lastSettled = st;
+        }
+        const out = [];
+        for (let i = 0; i < entries.length; i += 1) {
+            const st = entries[i];
+            if (!st) continue;
+            if (!st.settled) arrayPush(out, st);
+            else if (!anyActive && st === lastSettled) arrayPush(out, st);
+        }
+        return out;
+    }
+    function carrierBucketAdd(existing, state) {
+        const entries = [];
+        let present = false;
+        if (arrayIsArray(existing)) {
+            for (let i = 0; i < existing.length; i += 1) {
+                const st = existing[i];
+                if (!st) continue;
+                if (st === state) present = true;
+                arrayPush(entries, st);
+            }
+        } else if (existing) {
+            // Defensive: a bare single state (legacy shape) seeds the bucket.
+            if (existing === state) present = true;
+            arrayPush(entries, existing);
+        }
+        if (!present) arrayPush(entries, state);
+        return compactCarrierBucket(entries);
+    }
+    function carrierBucketResolve(bucket) {
+        if (!bucket) return null;
+        if (!arrayIsArray(bucket)) return bucket;
+        let lastSettled = null;
+        for (let i = 0; i < bucket.length; i += 1) {
+            const st = bucket[i];
+            if (!st) continue;
+            if (!st.settled) return st;
+            lastSettled = st;
+        }
+        return lastSettled;
+    }
+    function carrierBucketIsSettledOnly(bucket) {
+        if (!bucket) return true;
+        if (!arrayIsArray(bucket)) return bucket.settled === true;
+        if (bucket.length === 0) return true;
+        for (let i = 0; i < bucket.length; i += 1) {
+            const st = bucket[i];
+            if (st && !st.settled) return false;
+        }
+        return true;
+    }
+    function pruneCarrierSpanIdStates() {
+        if (mapSize(carrierSpanIdStates) <= 256) return;
+        const settledKeys = [];
+        mapForEach(carrierSpanIdStates, (bucket, key) => {
+            if (carrierBucketIsSettledOnly(bucket)) arrayPush(settledKeys, key);
+        });
+        // Keep at most 256 settled-only buckets; buckets with any active
+        // (!settled) state are never evicted, so concurrent scopes can
+        // grow the map past 256 while active, but settled-only buckets
+        // are trimmed to at most 256 on both registration and settlement.
+        const excess = settledKeys.length - 256;
+        for (let i = 0; i < excess; i += 1) {
+            mapDelete(carrierSpanIdStates, settledKeys[i]);
+        }
+    }
+    function markCarrierStateSettled(state) {
+        state.settled = true;
+        // Prune on settlement too (as well as on registration), so
+        // settled-only buckets are trimmed to at most 256 as scopes
+        // settle, without waiting for another registration.
+        try {
+            if (mapSize(carrierSpanIdStates) > 256) pruneCarrierSpanIdStates();
+        } catch {
+            // Pruning is best effort; the settled flag already took effect.
+        }
+    }
+    function carrierStateFor(store) {
+        if (!store || (typeof store !== "object" && typeof store !== "function")) return null;
+        try {
+            const byStore = weakMapGet(carrierStates, store) || null;
+            if (byStore) return byStore;
+            const span = store.span;
+            if (span && (typeof span === "object" || typeof span === "function")) {
+                const bySpan = carrierBucketResolve(weakMapGet(carrierSpanStates, span) || null);
+                if (bySpan) return bySpan;
+            }
+            const ctx = store.context;
+            if (ctx && typeof ctx.traceId === "string" && typeof ctx.spanId === "string") {
+                return carrierBucketResolve(
+                    mapGet(carrierSpanIdStates, carrierSpanKey(ctx.traceId, ctx.spanId)) || null);
+            }
+        } catch {
+            // Best effort: untracked stores stay untracked.
+        }
+        return null;
+    }
     const origSetTimeoutForSpin = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
     const carrierAls = typeof host.AsyncLocalStorage === "function"
         ? (() => {
@@ -1759,27 +1895,34 @@ function installVaelTelemetry(host, promiseHooks) {
         let cur = ctx;
         for (let i = 0; i < 16; i += 1) {
             if (!cur || (typeof cur !== "object" && typeof cur !== "function")) break;
-            let st = null;
-            try {
-                st = weakMapGet(carrierStates, cur) || null;
-            } catch {
-                st = null;
-            }
+            const st = carrierStateFor(cur);
             if (!st || !st.settled || st.prev === cur) break;
             cur = st.prev;
         }
         return cur;
     }
+    // Restore the enclosing context at a scope boundary. The ambient
+    // context may be a settled descendant of the ending scope rather
+    // than the scope store itself (e.g. an inner vael:fetch child
+    // span that completed over live TCP and whose late jobs left it
+    // current): unwrapping settled links from both the ambient and
+    // the enclosing context makes them comparable, and equal roots
+    // mean the ambient is finished residue of this scope tree, never
+    // a live sibling (an unsettled sibling stops the unwrap at
+    // itself and compares unequal). Legacy-carrier only in effect:
+    // with a host ALS carrier `currentCtx` is not consulted.
+    function restoreScopeCtx(store, prevCtx) {
+        if (currentCtx === store || currentCtx === prevCtx || currentCtx === undefined) {
+            currentCtx = prevCtx;
+            return;
+        }
+        const ambientRoot = unwrapSettledCtx(currentCtx);
+        const prevRoot = unwrapSettledCtx(prevCtx);
+        if (ambientRoot === prevRoot) currentCtx = prevRoot;
+    }
     function deferredCarrierCleanup(captured, capturedAls, prevCtx, prevAls) {
         scheduleBootMicrotask(() => {
-            let state = null;
-            if (captured && (typeof captured === "object" || typeof captured === "function")) {
-                try {
-                    state = weakMapGet(carrierStates, captured) || null;
-                } catch {
-                    state = null;
-                }
-            }
+            const state = carrierStateFor(captured);
             if (state && !state.settled) return;
             if (currentCtx === captured) currentCtx = unwrapSettledCtx(prevCtx);
             alsRestoreIfCurrent(capturedAls, prevAls);
@@ -1796,6 +1939,20 @@ function installVaelTelemetry(host, promiseHooks) {
     function scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, gate, hops) {
         const apply = () => {
             if (gate && gate.skip) return;
+            // A reinstall landing after its scope settled must not
+            // resurrect the finished scope: hosts may run jobs queued
+            // in one turn after a sibling/caller continuation installed
+            // its context in a later turn (e.g. a vael:fetch child span
+            // whose body completed over live TCP after the caller's
+            // await already resumed with the enclosing span). The
+            // settle reaction already restored the enclosing context;
+            // re-installing the settled store here would leak it into
+            // the caller's next await continuation. This mirrors
+            // deferredCarrierCleanup, which stays out of the way while
+            // a scope is unsettled because its settle handler owns the
+            // restore.
+            const capturedState = carrierStateFor(captured);
+            if (capturedState && capturedState.settled) return;
             const ambientPrev = unwrapSettledCtx(prev);
             const ambientPrevAls = resolveRebindPrev(prevAls);
             // A reinstall landing after its run/exit call settled (and
@@ -1880,6 +2037,18 @@ function installVaelTelemetry(host, promiseHooks) {
         };
         try {
             weakMapSet(carrierStates, value, state);
+            const valueSpan = value.span;
+            if (valueSpan && (typeof valueSpan === "object" || typeof valueSpan === "function")) {
+                weakMapSet(carrierSpanStates, valueSpan,
+                    carrierBucketAdd(weakMapGet(carrierSpanStates, valueSpan) || null, state));
+            }
+            const valueCtx = value.context;
+            if (valueCtx && typeof valueCtx.traceId === "string" && typeof valueCtx.spanId === "string") {
+                pruneCarrierSpanIdStates();
+                const spanKey = carrierSpanKey(valueCtx.traceId, valueCtx.spanId);
+                mapSet(carrierSpanIdStates, spanKey,
+                    carrierBucketAdd(mapGet(carrierSpanIdStates, spanKey) || null, state));
+            }
         } catch {
             // Tracking is best effort; settle restore below still runs.
         }
@@ -1892,7 +2061,7 @@ function installVaelTelemetry(host, promiseHooks) {
         if (carrierUsesHooks) {
             try {
                 withSafeSpecies(() => {
-                    const derived = bootPromiseThen(guardPromise(result), () => { state.settled = true; }, () => { state.settled = true; });
+                    const derived = bootPromiseThen(guardPromise(result), () => { markCarrierStateSettled(state); }, () => { markCarrierStateSettled(state); });
                     if (derived) {
                         try {
                             bootPromiseThen(guardPromise(derived), undefined, () => {});
@@ -1900,13 +2069,13 @@ function installVaelTelemetry(host, promiseHooks) {
                     }
                 });
             } catch {
-                state.settled = true;
+                markCarrierStateSettled(state);
             }
             return result;
         }
         const settle = () => {
             if (state.settled) return;
-            state.settled = true;
+            markCarrierStateSettled(state);
             if (currentCtx === value) currentCtx = state.prev;
             alsRestoreIfCurrent(state.exitAls, state.prevAls);
         };
@@ -1920,7 +2089,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
             });
         } catch {
-            state.settled = true;
+            markCarrierStateSettled(state);
             if (currentCtx === value) currentCtx = state.prev;
             alsRestoreIfCurrent(state.exitAls, state.prevAls);
         }
@@ -1946,7 +2115,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 // context, an unconditional restore would clobber the
                 // sibling's pending continuation.
                 if (store !== undefined) {
-                    if (currentCtx === store || currentCtx === prevCtx || currentCtx === undefined) currentCtx = prevCtx;
+                    restoreScopeCtx(store, prevCtx);
                 } else if (prevCtx !== undefined || prevAls) currentCtx = prevCtx;
                 if (prevAls) alsRestoreIfCurrent(exitAls, prevAls);
             };
@@ -6761,7 +6930,7 @@ function installVaelTelemetry(host, promiseHooks) {
         if (isThenableResult(result)) {
             const exitAls = alsSnapshot();
             const restore = () => {
-                if (currentCtx === store || currentCtx === prevCtx || currentCtx === undefined) currentCtx = prevCtx;
+                restoreScopeCtx(store, prevCtx);
                 alsRestoreIfCurrent(exitAls, prevAls);
             };
             return bootPromiseThen(
