@@ -10,6 +10,12 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
 (() => {
   "use strict";
 
+  const _bootMessagePortSet = typeof WeakSet === "function" ? new WeakSet() : null;
+  const _bootMessagePortHas = _bootMessagePortSet !== null ? Function.prototype.call.bind(WeakSet.prototype.has) : null;
+  const _bootMessagePortAdd = _bootMessagePortSet !== null ? Function.prototype.call.bind(WeakSet.prototype.add) : null;
+  let _bootWebGlobalsMessagePort = null;
+  let BootMessageEvent = typeof globalThis.MessageEvent === "function" ? globalThis.MessageEvent : null;
+
   if (typeof globalThis.queueMicrotask !== "function") {
     globalThis.queueMicrotask = (fn) => {
       if (typeof fn !== "function") {
@@ -3251,6 +3257,28 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       return _httpModPromiseF;
     };
     try { _loadHttpModuleF(); } catch {}
+    let _netConnectFnF = null;
+    let _netModPromiseF = null;
+    const _loadNetModuleF = () => {
+      if (_netConnectFnF) return Promise.resolve(_netConnectFnF);
+      if (!_netModPromiseF) {
+        try {
+          _netModPromiseF = import("node:net").then(
+            (m) => {
+              _netConnectFnF = m && typeof m.connect === "function" ? m.connect : (m && m.default && typeof m.default.connect === "function" ? m.default.connect : null);
+              if (!_netConnectFnF) _netModPromiseF = null;
+              return _netConnectFnF;
+            },
+            () => { _netModPromiseF = null; return null; },
+          );
+        } catch (_err) {
+          _netModPromiseF = null;
+          return Promise.resolve(null);
+        }
+      }
+      return _netModPromiseF;
+    };
+    try { _loadNetModuleF(); } catch {}
     const _isLoopbackFetchHost = (hostname) => {
       let h = String(hostname).toLowerCase();
       if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
@@ -3259,7 +3287,326 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       return /^127\\./.test(h);
     };
     async function _fetchHttpHopF(urlStr, method, pairs, bodyText, hadBody, signal, redirectMode, redirects) {
-      const requestFn = await _loadHttpModuleF();
+      const _netConnectFn = await _loadNetModuleF();
+      let requestFn = null;
+      if (_netConnectFn) {
+        const CRLF_F = String.fromCharCode(13, 10);
+        const _rawHttpRequestF = (urlStr2, options, cb) => {
+          const methodF = options && options.method ? String(options.method) : "GET";
+          let parsedF = null;
+          try { parsedF = new globalThis.URL(urlStr2); } catch (_e) { parsedF = null; }
+          let hostF = parsedF ? String(parsedF.hostname) : "";
+          if (hostF.length >= 2 && hostF[0] === "[" && hostF[hostF.length - 1] === "]") hostF = hostF.slice(1, hostF.length - 1);
+          const portF = parsedF && parsedF.port ? Number(parsedF.port) : 80;
+          const pathF = parsedF ? ((parsedF.pathname || "/") + parsedF.search) : "/";
+          const hostHdrF = parsedF ? String(parsedF.host) : hostF;
+          const reqErrListeners = [];
+          const resListeners = { __proto__: null, data: [], end: [], error: [] };
+          const capturedHeaders = [];
+          const capturedWrites = [];
+          let socketF = null;
+          let socketConnected = false;
+          let flushPending = false;
+          let flushed = false;
+          let destroyedF = false;
+          let cbCalled = false;
+          let resEnded = false;
+          let rbufF = new Uint8Array(0);
+          let modeF = null;
+          let remainingF = 0;
+          let chunkRemainingF = 0;
+          let chunkTrailerF = 0;
+          const emitResF = (ev, arg) => {
+            const ls = resListeners[ev] ? resListeners[ev].slice() : [];
+            for (let i = 0; i < ls.length; i++) { try { ls[i](arg); } catch (_e) {} }
+          };
+          const emitReqErrorF = (err) => {
+            const ls = reqErrListeners.slice();
+            for (let i = 0; i < ls.length; i++) { try { ls[i](err); } catch (_e) {} }
+          };
+          const resShim = {
+            __proto__: null,
+            statusCode: 0,
+            statusMessage: "",
+            headers: {},
+            rawHeaders: [],
+            on(ev, fn) { if (resListeners[ev]) resListeners[ev].push(fn); return this; },
+            resume() { return this; },
+            destroy() { destroyedF = true; try { if (socketF) socketF.destroy(); } catch (_e) {} },
+          };
+          const reqShim = {
+            __proto__: null,
+            on(ev, fn) { if (ev === "error") reqErrListeners.push(fn); return this; },
+            appendHeader(k, v) { capturedHeaders.push([String(k), String(v)]); },
+            setHeader(k, v) {
+              const nameS = String(k);
+              const lkS = nameS.toLowerCase();
+              for (let hi = capturedHeaders.length - 1; hi >= 0; hi--) {
+                if (String(capturedHeaders[hi][0]).toLowerCase() === lkS) capturedHeaders.splice(hi, 1);
+              }
+              capturedHeaders.push([nameS, String(v)]);
+            },
+            write(d) { capturedWrites.push(d); return true; },
+            end() { flushPending = true; doFlushF(); },
+            destroy() { destroyedF = true; try { if (socketF) socketF.destroy(); } catch (_e) {} },
+          };
+          const doFlushF = () => {
+            if (flushed || !flushPending || !socketF || !socketConnected) return;
+            flushed = true;
+            let head = methodF + " " + pathF + " HTTP/1.1" + CRLF_F;
+            let hasHost = false;
+            let hasConn = false;
+            for (let i = 0; i < capturedHeaders.length; i++) {
+              const lk = String(capturedHeaders[i][0]).toLowerCase();
+              if (lk === "host") hasHost = true;
+              if (lk === "connection") hasConn = true;
+            }
+            if (!hasHost) head += "Host: " + hostHdrF + CRLF_F;
+            for (let i = 0; i < capturedHeaders.length; i++) head += capturedHeaders[i][0] + ": " + capturedHeaders[i][1] + CRLF_F;
+            if (!hasConn) head += "Connection: close" + CRLF_F;
+            head += CRLF_F;
+            try {
+              socketF.write(head);
+              for (let i = 0; i < capturedWrites.length; i++) socketF.write(capturedWrites[i]);
+            } catch (_e) {}
+          };
+          const findCrlfF = (arr, start) => {
+            for (let i = start; i + 1 < arr.length; i++) {
+              if (arr[i] === 13 && arr[i + 1] === 10) return i;
+            }
+            return -1;
+          };
+          const bytesToLatin1F = (arr) => {
+            let s = "";
+            for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+            return s;
+          };
+          const emitEndF = () => {
+            if (resEnded) return;
+            resEnded = true;
+            emitResF("end");
+          };
+          const failF = (err) => {
+            if (resEnded || destroyedF) return;
+            resEnded = true;
+            emitReqErrorF(err);
+          };
+          const processBodyF = () => {
+            if (resEnded || destroyedF) return;
+            if (modeF === "none") { emitEndF(); return; }
+            if (modeF === "length") {
+              if (remainingF <= 0) { emitEndF(); return; }
+              if (rbufF.length === 0) return;
+              const take = Math.min(rbufF.length, remainingF);
+              const part = rbufF.slice(0, take);
+              rbufF = rbufF.slice(take);
+              remainingF -= take;
+              emitResF("data", part);
+              if (remainingF <= 0) emitEndF();
+              return;
+            }
+            if (modeF === "eof") {
+              if (rbufF.length === 0) return;
+              const part = rbufF;
+              rbufF = new Uint8Array(0);
+              emitResF("data", part);
+              return;
+            }
+            if (modeF === "chunked") {
+              for (;;) {
+                if (resEnded || destroyedF) return;
+                if (chunkTrailerF === 1) {
+                  if (rbufF.length === 0) return;
+                  if (rbufF[0] === 13) {
+                    if (rbufF.length < 2) return;
+                    if (rbufF[1] === 10) rbufF = rbufF.slice(2);
+                    chunkTrailerF = 0;
+                    continue;
+                  }
+                  if (rbufF[0] === 10) { rbufF = rbufF.slice(1); chunkTrailerF = 0; continue; }
+                  chunkTrailerF = 0;
+                  continue;
+                }
+                if (chunkRemainingF > 0) {
+                  if (rbufF.length === 0) return;
+                  const takeC = Math.min(rbufF.length, chunkRemainingF);
+                  const partC = rbufF.slice(0, takeC);
+                  rbufF = rbufF.slice(takeC);
+                  chunkRemainingF -= takeC;
+                  emitResF("data", partC);
+                  if (resEnded || destroyedF) return;
+                  if (chunkRemainingF === 0) chunkTrailerF = 1;
+                  continue;
+                }
+                const lineEnd = findCrlfF(rbufF, 0);
+                if (lineEnd === -1) {
+                  if (rbufF.length > 4096) {
+                    failF(new Error("HTTP chunk framing too large"));
+                    destroyedF = true;
+                    try { if (socketF) socketF.destroy(); } catch (_e) {}
+                  }
+                  return;
+                }
+                if (lineEnd > 4096) {
+                  failF(new Error("HTTP chunk framing too large"));
+                  destroyedF = true;
+                  try { if (socketF) socketF.destroy(); } catch (_e) {}
+                  return;
+                }
+                const sizeStr = bytesToLatin1F(rbufF.subarray(0, lineEnd)).split(";")[0].trim();
+                const size = parseInt(sizeStr, 16);
+                if (!sizeStr || Number.isNaN(size) || size < 0) { failF(new Error("Invalid chunk size")); return; }
+                const frameStart = lineEnd + 2;
+                if (size === 0) {
+                  const endLine = findCrlfF(rbufF, frameStart);
+                  if (endLine === -1) {
+                    if (rbufF.length - frameStart > 65536) {
+                      failF(new Error("HTTP chunk framing too large"));
+                      destroyedF = true;
+                      try { if (socketF) socketF.destroy(); } catch (_e) {}
+                    }
+                    return;
+                  }
+                  if (endLine - frameStart > 65536) {
+                    failF(new Error("HTTP chunk framing too large"));
+                    destroyedF = true;
+                    try { if (socketF) socketF.destroy(); } catch (_e) {}
+                    return;
+                  }
+                  rbufF = rbufF.slice(endLine + 2);
+                  emitEndF();
+                  return;
+                }
+                chunkRemainingF = size;
+                rbufF = rbufF.slice(frameStart);
+              }
+            }
+          };
+          const parseHeadersF = () => {
+            for (;;) {
+              let blockEnd = -1;
+              let blockLen = -1;
+              for (let i = 0; i + 3 < rbufF.length; i++) {
+                if (rbufF[i] === 13 && rbufF[i + 1] === 10 && rbufF[i + 2] === 13 && rbufF[i + 3] === 10) { blockEnd = i; blockLen = i + 4; break; }
+              }
+              if (blockEnd === -1) {
+                for (let i = 0; i + 1 < rbufF.length; i++) {
+                  if (rbufF[i] === 10 && rbufF[i + 1] === 10) { blockEnd = i; blockLen = i + 2; break; }
+                }
+              }
+              if (blockEnd === -1) {
+                if (rbufF.length > 65536) {
+                  failF(new Error("Response headers too large"));
+                  destroyedF = true;
+                  try { if (socketF) socketF.destroy(); } catch (_e) {}
+                }
+                return false;
+              }
+              if (blockLen > 65536) {
+                failF(new Error("Response headers too large"));
+                destroyedF = true;
+                try { if (socketF) socketF.destroy(); } catch (_e) {}
+                return false;
+              }
+              const block = bytesToLatin1F(rbufF.subarray(0, blockEnd));
+              rbufF = rbufF.slice(blockLen);
+              const rawLines = block.split(String.fromCharCode(10));
+              const lines = [];
+              for (let i = 0; i < rawLines.length; i++) {
+                let ln = rawLines[i];
+                if (ln.length > 0 && ln.charCodeAt(ln.length - 1) === 13) ln = ln.slice(0, ln.length - 1);
+                lines.push(ln);
+              }
+              const statusParts = [];
+              const spRaw = (lines[0] || "").split(" ");
+              for (let i = 0; i < spRaw.length; i++) if (spRaw[i] !== "") statusParts.push(spRaw[i]);
+              const statusCode = Number(statusParts[1] || 0);
+              if (!(statusCode >= 100 && statusCode < 600)) return false;
+              if (statusCode >= 100 && statusCode < 200 && statusCode !== 101) continue;
+              const headersObj = {};
+              const rawHeaders = [];
+              for (let i = 1; i < lines.length; i++) {
+                const ln = lines[i];
+                if (ln === "") continue;
+                const colon = ln.indexOf(":");
+                if (colon <= 0) continue;
+                const name = ln.slice(0, colon).trim();
+                const value = ln.slice(colon + 1).trim();
+                rawHeaders.push(name);
+                rawHeaders.push(value);
+                const lk = name.toLowerCase();
+                if (headersObj[lk] === undefined) headersObj[lk] = value;
+                else if (Array.isArray(headersObj[lk])) headersObj[lk].push(value);
+                else headersObj[lk] = [headersObj[lk], value];
+              }
+              resShim.statusCode = statusCode;
+              resShim.statusMessage = statusParts.slice(2).join(" ");
+              resShim.headers = headersObj;
+              resShim.rawHeaders = rawHeaders;
+              if (methodF === "HEAD" || statusCode === 204 || statusCode === 304) {
+                modeF = "none";
+              } else {
+                const te = String(headersObj["transfer-encoding"] || "").toLowerCase();
+                const clRaw = Array.isArray(headersObj["content-length"]) ? headersObj["content-length"][0] : headersObj["content-length"];
+                if (te.indexOf("chunked") !== -1) modeF = "chunked";
+                else if (clRaw !== undefined) { modeF = "length"; remainingF = parseInt(String(clRaw), 10) || 0; }
+                else modeF = "eof";
+              }
+              cbCalled = true;
+              try { cb(resShim); } catch (cbErr) {
+                const cbError = cbErr instanceof Error ? cbErr : new Error(String(cbErr));
+                try { if (socketF) socketF.destroy(); } catch (_e) {}
+                destroyedF = true;
+                resEnded = true;
+                emitReqErrorF(cbError);
+                return true;
+              }
+              processBodyF();
+              return true;
+            }
+          };
+          const onSocketDataF = (chunk) => {
+            if (resEnded || destroyedF) return;
+            const bytes = chunk instanceof Uint8Array ? chunk : _enc.encode(String(chunk));
+            const nb = new Uint8Array(rbufF.length + bytes.length);
+            nb.set(rbufF, 0);
+            nb.set(bytes, rbufF.length);
+            rbufF = nb;
+            if (!cbCalled) parseHeadersF();
+            else processBodyF();
+          };
+          const onSocketEndF = () => {
+            if (resEnded || destroyedF) return;
+            if (!cbCalled) { failF(new Error("socket hang up")); return; }
+            if (modeF === "eof") { processBodyF(); emitEndF(); }
+            else if (modeF === "none") emitEndF();
+            else {
+              processBodyF();
+              if (resEnded || destroyedF) return;
+              setTimeout(() => { failF(new Error("socket hang up")); }, 30);
+            }
+          };
+          try {
+            socketF = _netConnectFn(portF, hostF, () => { socketConnected = true; doFlushF(); });
+          } catch (_e) {
+            socketF = null;
+          }
+          if (!socketF) {
+            queueMicrotask(() => emitReqErrorF(new TypeError("Network request failed")));
+            return reqShim;
+          }
+          if (typeof socketF.on === "function") {
+            socketF.on("connect", () => { socketConnected = true; doFlushF(); });
+            socketF.on("data", onSocketDataF);
+            socketF.on("end", onSocketEndF);
+            socketF.on("error", (err) => { failF(err instanceof Error ? err : new Error(String(err))); });
+          }
+          return reqShim;
+        };
+        requestFn = _rawHttpRequestF;
+      } else {
+        requestFn = await _loadHttpModuleF();
+      }
       if (!requestFn) throw new TypeError("Network request failed");
       if (signal && signal.aborted === true) throw signal.reason;
       return await new Promise((resolve, reject) => {
@@ -3273,14 +3620,21 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         };
         const makeReplayStream = () => {
           let cursor = 0;
+          let cancelled = false;
           return new globalThis.ReadableStream({
             pull(ctrl) {
-              if (cursor < src.chunks.length) { ctrl.enqueue(src.chunks[cursor]); cursor++; return undefined; }
-              if (src.error) { ctrl.error(src.error); return undefined; }
-              if (src.ended) { ctrl.close(); return undefined; }
-              return new Promise((res) => { src.waiters.push(res); });
+              const pump = () => {
+                if (cancelled) return undefined;
+                if (cursor < src.chunks.length) { ctrl.enqueue(src.chunks[cursor]); cursor++; return undefined; }
+                if (src.error) { ctrl.error(src.error); return undefined; }
+                if (src.ended) { ctrl.close(); return undefined; }
+                return new Promise((res) => { src.waiters.push(res); }).then(pump);
+              };
+              return pump();
             },
             cancel() {
+              cancelled = true;
+              notify();
               try { if (resRef) resRef.destroy(); } catch {}
               try { if (req) req.destroy(); } catch {}
             },
@@ -4251,6 +4605,38 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const MAX_MESSAGE_EVENT_PORTS = 4096;
     const emptyMessagePorts = bootObjectFreeze([]);
     const messageEventState = new makeWeakMap();
+
+    let cachedNodeMessagePort = null;
+
+    function messagePortBrand(value) {
+        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+            return false;
+        }
+        try {
+            if (_bootMessagePortSet !== null && _bootMessagePortHas !== null && _bootMessagePortHas(_bootMessagePortSet, value)) {
+                return true;
+            }
+        } catch (_err) {}
+        try {
+            const globalPortCtor = globalThis.MessagePort;
+            if (
+                cachedNodeMessagePort === null
+                && typeof globalPortCtor === "function"
+                && globalPortCtor !== _bootWebGlobalsMessagePort
+            ) {
+                cachedNodeMessagePort = globalPortCtor;
+            }
+        } catch (_err) {}
+        try {
+            if (cachedNodeMessagePort !== null && value instanceof cachedNodeMessagePort) {
+                return hasOwn.call(value, "_queue")
+                    && Array.isArray(value._queue)
+                    && typeof value._closed === "boolean"
+                    && typeof value._bridgeId === "number";
+            }
+        } catch (_err) {}
+        return false;
+    }
 
     function messageEventStringField(value, name) {
         if (value === undefined) {
@@ -5361,6 +5747,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     defineGlobal("CustomEvent", CustomEvent, false);
     defineGlobal("ErrorEvent", ErrorEvent, false);
     defineGlobal("CloseEvent", CloseEvent, false);
+    BootMessageEvent = MessageEvent;
     defineGlobal("MessageEvent", MessageEvent, false);
     // One-time private sink for `channels.js`: stored exactly once into
     // the holder object that only the (frozen) private web bag and the
@@ -9990,6 +10377,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       constructor(token) {
         if (token !== _kPortConstruct) throw new TypeError("Illegal constructor");
         super();
+        try { if (_bootMessagePortSet !== null && _bootMessagePortAdd !== null) _bootMessagePortAdd(_bootMessagePortSet, this); } catch {}
         this._peer = null;
         this._closed = false;
         this._started = false;
@@ -10019,7 +10407,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const peer = this._peer;
         globalThis.queueMicrotask(() => {
           if (peer._closed) return;
-          const ev = new globalThis.MessageEvent("message", { data: cloned });
+          const ev = new BootMessageEvent("message", { __proto__: null, data: cloned });
           if (peer._started) peer.dispatchEvent(ev);
           else peer._queue.push(ev);
         });
@@ -10041,6 +10429,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         this.port2._peer = this.port1;
       }
     }
+    _bootWebGlobalsMessagePort = MessagePort;
     Object.defineProperty(globalThis, "MessagePort", { value: MessagePort, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(globalThis, "MessageChannel", { value: MessageChannel, writable: true, enumerable: false, configurable: true });
   }
@@ -10072,7 +10461,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
           if (peer === this || peer._closed) continue;
           const cloned = globalThis.structuredClone(data);
           globalThis.queueMicrotask(() => {
-            if (!peer._closed) peer.dispatchEvent(new globalThis.MessageEvent("message", { data: cloned }));
+            if (!peer._closed) peer.dispatchEvent(new BootMessageEvent("message", { __proto__: null, data: cloned }));
           });
         }
       }

@@ -1262,9 +1262,9 @@ function __isMemoryPath(path) {
 }
 function __setupString(conn) {
   const parts = [];
-  for (let i = 0; i < conn.setup.length; i++) __arrPush.call(parts, conn.setup[i]);
+  for (let i = 0; i < conn.setup.length; i++) parts[parts.length] = conn.setup[i];
   if (__isMemoryPath(conn.path)) {
-    for (let i = 0; i < conn.log.length; i++) __arrPush.call(parts, conn.log[i]);
+    for (let i = 0; i < conn.log.length; i++) parts[parts.length] = conn.log[i];
   }
   return __arrJoin.call(parts, __STMT_SEP);
 }
@@ -1426,6 +1426,557 @@ function __annotateStmtError(e, stmt) {
   } catch (ignored) {}
   return e;
 }
+function __isSqlIdentChar(ch) {
+  return (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch === "_" || ch === "$";
+}
+function __miniSqlTokens(sql) {
+  const s = __StringCtor(sql);
+  const toks = [];
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    const ch = s[i];
+    const code = __strCharCodeAt.call(s, i);
+    if (ch === " " || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) { i += 1; continue; }
+    if (ch === "-" && s[i + 1] === "-") { while (i < n && __strCharCodeAt.call(s, i) !== 10) i += 1; continue; }
+    if (ch === "/" && s[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i += 1;
+      if (i < n) i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      let val = "'";
+      while (j < n) {
+        val += s[j];
+        if (s[j] === "'") {
+          if (s[j + 1] === "'") { val += s[j + 1]; j += 2; continue; }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      toks.push({ k: "str", v: val });
+      i = j;
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const closeCh = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      let val = "";
+      while (j < n && s[j] !== closeCh) { val += s[j]; j += 1; }
+      if (j < n) j += 1;
+      toks.push({ k: "ident", v: __StringCtor(val).toUpperCase() });
+      i = j;
+      continue;
+    }
+    if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$") {
+      let j = i;
+      let val = "";
+      while (j < n && __isSqlIdentChar(s[j])) { val += s[j]; j += 1; }
+      if (val.length === 1 && (val === "X" || val === "x") && j < n && s[j] === "'") {
+        let k = j + 1;
+        let lit = "'";
+        while (k < n) {
+          lit += s[k];
+          if (s[k] === "'") {
+            if (s[k + 1] === "'") { lit += s[k + 1]; k += 2; continue; }
+            k += 1;
+            break;
+          }
+          k += 1;
+        }
+        toks.push({ k: "blob", v: lit });
+        i = k;
+        continue;
+      }
+      toks.push({ k: "word", v: __StringCtor(val).toUpperCase() });
+      i = j;
+      continue;
+    }
+    if ((ch >= "0" && ch <= "9") || (ch === "." && s[i + 1] >= "0" && s[i + 1] <= "9")) {
+      let j = i;
+      let val = "";
+      while (j < n) {
+        const c = s[j];
+        if (__isSqlIdentChar(c) || c === ".") { val += c; j += 1; continue; }
+        if ((c === "+" || c === "-") && val.length > 0 && (val[val.length - 1] === "e" || val[val.length - 1] === "E")) { val += c; j += 1; continue; }
+        break;
+      }
+      toks.push({ k: "num", v: val });
+      i = j;
+      continue;
+    }
+    toks.push({ k: "sym", v: ch });
+    i += 1;
+  }
+  return toks;
+}
+function __sqlLiteralRhsOk(toks) {
+  if (toks.length === 1) {
+    const t = toks[0];
+    if (t.k === "str" || t.k === "blob" || t.k === "num") return true;
+    if (t.k === "word" && (t.v === "NULL" || t.v === "TRUE" || t.v === "FALSE")) return true;
+    return false;
+  }
+  if (toks.length === 2 && toks[0].k === "sym" && (toks[0].v === "-" || toks[0].v === "+") && toks[1].k === "num") return true;
+  return false;
+}
+function __updateDeadStoreSig(sql) {
+  if (__firstVerb(sql) !== "UPDATE") return null;
+  const toks = __miniSqlTokens(sql);
+  let p = 0;
+  if (toks.length === 0 || toks[p].k !== "word" || toks[p].v !== "UPDATE") return null;
+  p += 1;
+  const tableParts = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    tableParts.push(tk.v);
+    p += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+    break;
+  }
+  if (tableParts.length === 0) return null;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "SET") return null;
+  p += 1;
+  const setToks = [];
+  let whereToks = null;
+  let depth = 0;
+  while (p < toks.length) {
+    const t = toks[p];
+    if (depth === 0 && t.k === "word" && t.v === "WHERE") { whereToks = []; p += 1; break; }
+    if (depth === 0 && t.k === "word" && t.v === "RETURNING") return null;
+    if (t.k === "sym" && t.v === "(") depth += 1;
+    else if (t.k === "sym" && t.v === ")") depth -= 1;
+    setToks.push(t);
+    p += 1;
+  }
+  if (whereToks !== null) {
+    while (p < toks.length) {
+      const t = toks[p];
+      if (t.k === "word" && t.v === "RETURNING") return null;
+      whereToks.push(t);
+      p += 1;
+    }
+  }
+  const whereList = whereToks === null ? [] : whereToks;
+  let whereNorm = "";
+  const whereRefs = [];
+  for (let wi = 0; wi < whereList.length; wi++) {
+    const t = whereList[wi];
+    if (t.k === "sym" && t.v === "(") return null;
+    if (t.k === "sym" && t.v === ")") return null;
+    if (t.k === "sym" && t.v === ";") return null;
+    if (t.k === "word") {
+      if (t.v === "SELECT" || t.v === "EXISTS" || t.v === "CASE" || t.v === "CAST" || t.v === "ORDER" || t.v === "LIMIT" || t.v === "RETURNING") return null;
+      if (t.v !== "AND" && t.v !== "OR" && t.v !== "NOT" && t.v !== "NULL" && t.v !== "IS" && t.v !== "IN" && t.v !== "LIKE" && t.v !== "GLOB" && t.v !== "REGEXP" && t.v !== "MATCH" && t.v !== "BETWEEN" && t.v !== "TRUE" && t.v !== "FALSE" && t.v !== "COLLATE" && t.v !== "ESCAPE" && t.v !== "DISTINCT") {
+        whereRefs.push(t.v);
+      }
+    }
+    if (t.k === "ident") whereRefs.push(t.v);
+    whereNorm += (wi === 0 ? "" : "|") + t.k + ":" + t.v;
+  }
+  const assigns = [];
+  let curAssign = [];
+  let setDepth = 0;
+  for (let si = 0; si < setToks.length; si++) {
+    const t = setToks[si];
+    if (t.k === "sym" && t.v === "(") setDepth += 1;
+    else if (t.k === "sym" && t.v === ")") setDepth -= 1;
+    if (setDepth === 0 && t.k === "sym" && t.v === ",") { assigns.push(curAssign); curAssign = []; continue; }
+    curAssign.push(t);
+  }
+  assigns.push(curAssign);
+  if (assigns.length === 0) return null;
+  const cols = [];
+  for (let ai = 0; ai < assigns.length; ai++) {
+    const assign = assigns[ai];
+    if (assign.length === 0) return null;
+    let eqIdx = -1;
+    let aDepth = 0;
+    for (let ei = 0; ei < assign.length; ei++) {
+      const t = assign[ei];
+      if (t.k === "sym" && t.v === "(") aDepth += 1;
+      else if (t.k === "sym" && t.v === ")") aDepth -= 1;
+      else if (aDepth === 0 && t.k === "sym" && t.v === "=") { eqIdx = ei; break; }
+    }
+    if (eqIdx <= 0) return null;
+    const lhs = [];
+    for (let li = 0; li < eqIdx; li++) {
+      const t = assign[li];
+      if (t.k !== "word" && t.k !== "ident" && !(t.k === "sym" && t.v === ".")) return null;
+      lhs.push(t);
+    }
+    if (lhs.length === 0 || lhs.length % 2 === 0) return null;
+    let colName = "";
+    for (let li = 0; li < lhs.length; li += 2) {
+      if (lhs[li].k !== "word" && lhs[li].k !== "ident") return null;
+      colName = lhs[li].v;
+      if (li + 1 < lhs.length && !(lhs[li + 1].k === "sym" && lhs[li + 1].v === ".")) return null;
+    }
+    const rhs = assign.slice(eqIdx + 1);
+    if (!__sqlLiteralRhsOk(rhs)) return null;
+    cols.push(colName);
+  }
+  for (let ri = 0; ri < whereRefs.length; ri++) {
+    for (let ci = 0; ci < cols.length; ci++) {
+      if (whereRefs[ri] === cols[ci]) return null;
+    }
+  }
+  let tableCanon = "";
+  for (let ti = 0; ti < tableParts.length; ti++) tableCanon += (ti === 0 ? "" : ".") + tableParts[ti];
+  let colsCanon = "";
+  for (let ci = 0; ci < cols.length; ci++) colsCanon += (ci === 0 ? "" : ",") + cols[ci];
+  return { table: tableCanon, base: tableParts[tableParts.length - 1], cols: colsCanon, where: whereNorm };
+}
+function __stmtMentionsTable(sql, baseUpper) {
+  if (baseUpper === null || baseUpper === undefined || baseUpper.length === 0) return false;
+  const s = __StringCtor(sql);
+  const n = s.length;
+  let out = "";
+  let i = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "'") {
+      out += " ";
+      i += 1;
+      while (i < n) {
+        if (s[i] === "'") {
+          if (s[i + 1] === "'") { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[" || ch === "]") { i += 1; continue; }
+    out += __StringCtor(ch).toUpperCase();
+    i += 1;
+  }
+  let idx = out.indexOf(baseUpper);
+  while (idx !== -1) {
+    const before = idx === 0 ? " " : out[idx - 1];
+    const afterIdx = idx + baseUpper.length;
+    const after = afterIdx >= out.length ? " " : out[afterIdx];
+    const beforeIdent = __isSqlIdentChar(before);
+    const afterIdent = __isSqlIdentChar(after);
+    if (!beforeIdent && !afterIdent) return true;
+    idx = out.indexOf(baseUpper, idx + 1);
+  }
+  return false;
+}
+function __isCreateTriggerStmt(stmt) {
+  if (__firstVerb(stmt) !== "CREATE") return false;
+  const toks = __miniSqlTokens(stmt);
+  if (toks.length >= 2 && toks[0].k === "word" && toks[0].v === "CREATE") {
+    if (toks[1].k === "word" && toks[1].v === "TRIGGER") return true;
+    if (toks[1].k === "word" && (toks[1].v === "TEMP" || toks[1].v === "TEMPORARY") && toks.length >= 3 && toks[2].k === "word" && toks[2].v === "TRIGGER") return true;
+  }
+  return false;
+}
+function __logHasCreateTrigger(conn) {
+  if (typeof conn.__vaelHasTrigger === "boolean") return conn.__vaelHasTrigger;
+  let found = false;
+  for (let i = 0; i < conn.log.length; i++) {
+    if (__isCreateTriggerStmt(conn.log[i])) { found = true; break; }
+  }
+  conn.__vaelHasTrigger = found;
+  return found;
+}
+function __logHasFkRef(conn) {
+  if (typeof conn.__vaelHasFkRef === "boolean") return conn.__vaelHasFkRef;
+  let found = false;
+  for (let i = 0; i < conn.log.length; i++) {
+    const up = __StringCtor(conn.log[i]).toUpperCase();
+    if (up.indexOf("REFERENCES") !== -1 || up.indexOf("FOREIGN KEY") !== -1) { found = true; break; }
+  }
+  conn.__vaelHasFkRef = found;
+  return found;
+}
+function __logHasAutoInc(conn) {
+  if (typeof conn.__vaelHasAutoInc === "boolean") return conn.__vaelHasAutoInc;
+  let found = false;
+  for (let i = 0; i < conn.log.length; i++) {
+    if (__StringCtor(conn.log[i]).toUpperCase().indexOf("AUTOINCREMENT") !== -1) { found = true; break; }
+  }
+  conn.__vaelHasAutoInc = found;
+  return found;
+}
+function __stmtHasRowidFunc(stmt) {
+  const up = __StringCtor(stmt).toUpperCase();
+  return up.indexOf("LAST_INSERT_ROWID") !== -1 || up.indexOf("CHANGES(") !== -1 || up.indexOf("TOTAL_CHANGES(") !== -1;
+}
+function __logHasRowidFunc(conn, extraStmt) {
+  if (conn !== null && conn !== undefined && typeof conn.__vaelHasRowidFunc === "boolean") return conn.__vaelHasRowidFunc;
+  if (extraStmt !== null && extraStmt !== undefined && __stmtHasRowidFunc(extraStmt)) return true;
+  if (conn === null || conn === undefined) return false;
+  let found = false;
+  if (conn.setup !== null && conn.setup !== undefined) {
+    for (let i = 0; i < conn.setup.length && !found; i++) {
+      if (__stmtHasRowidFunc(conn.setup[i])) found = true;
+    }
+  }
+  if (!found && conn.log !== null && conn.log !== undefined) {
+    for (let i = 0; i < conn.log.length; i++) {
+      if (__stmtHasRowidFunc(conn.log[i])) { found = true; break; }
+    }
+  }
+  conn.__vaelHasRowidFunc = found;
+  return found;
+}
+function __compactionTxFloor(tx) {
+  if (tx === null || tx === undefined) return 0;
+  let floor = typeof tx.snapshot === "number" && tx.snapshot > 0 ? tx.snapshot : 0;
+  if (tx.savepoints !== null && tx.savepoints !== undefined) {
+    for (let si = 0; si < tx.savepoints.length; si++) {
+      const sp = tx.savepoints[si];
+      if (sp !== null && sp !== undefined && typeof sp.len === "number" && sp.len > floor) floor = sp.len;
+    }
+  }
+  return floor;
+}
+function __removeLogEntryAt(conn, idx, tx) {
+  const len = conn.log.length;
+  for (let j = idx; j < len - 1; j++) conn.log[j] = conn.log[j + 1];
+  conn.log.length = len - 1;
+  if (tx !== null && tx !== undefined && tx.savepoints !== null && tx.savepoints !== undefined) {
+    for (let si = 0; si < tx.savepoints.length; si++) {
+      if (typeof tx.savepoints[si].len === "number" && tx.savepoints[si].len > idx) tx.savepoints[si].len -= 1;
+    }
+  }
+}
+function __deadUpdateSigMatches(sig, esig) {
+  return esig !== null && sig !== null && esig.table === sig.table && esig.cols === sig.cols && esig.where === sig.where;
+}
+function __compactDeadUpdateForExec(conn, newStmt) {
+  const tx = __connActiveTx(conn);
+  const floor = __compactionTxFloor(tx);
+  if (conn.log.length <= floor) return;
+  const sig = __updateDeadStoreSig(newStmt);
+  if (sig === null) return;
+  if (__logHasCreateTrigger(conn) || __logHasFkRef(conn)) return;
+  for (let idx = conn.log.length - 1; idx >= floor; idx--) {
+    const st = conn.log[idx];
+    if (!__stmtMentionsTable(st, sig.base)) continue;
+    const esig = __updateDeadStoreSig(st);
+    if (__deadUpdateSigMatches(sig, esig)) __removeLogEntryAt(conn, idx, tx);
+    return;
+  }
+}
+function __compactMemoryLogForCommit(conn, tx) {
+  try {
+    if (__logHasCreateTrigger(conn) || __logHasFkRef(conn)) return;
+    const hasRowidFunc = __logHasRowidFunc(conn, null);
+    const startJ = __compactionTxFloor(tx);
+    let removals = 0;
+    let changed = true;
+    while (changed && removals < 10000) {
+      changed = false;
+      let restart = false;
+      for (let j = startJ; j < conn.log.length && !restart; j++) {
+        const sig = __updateDeadStoreSig(conn.log[j]);
+        if (sig === null) {
+          if (hasRowidFunc) continue;
+          if (__logHasAutoInc(conn)) continue;
+          const dsig = __parseSimpleDelete(conn.log[j]);
+          if (dsig !== null) {
+            const midx = __findDeadMetaInsertIdx(conn, dsig, j - 1, 0);
+            if (midx >= 0) {
+              __removeDeadMetaPairAt(conn, midx, dsig, 0, null);
+              changed = true;
+              restart = true;
+              removals += 1;
+            }
+          }
+          continue;
+        }
+        for (let idx = j - 1; idx >= 0; idx--) {
+          const st = conn.log[idx];
+          if (!__stmtMentionsTable(st, sig.base)) continue;
+          const esig = __updateDeadStoreSig(st);
+          if (__deadUpdateSigMatches(sig, esig)) {
+            __removeLogEntryAt(conn, idx, null);
+            changed = true;
+            restart = true;
+            removals += 1;
+          }
+          break;
+        }
+      }
+    }
+  } catch (ignoredCompact) {}
+}
+function __sqlTokensNorm(toks) {
+  let out = "";
+  for (let i = 0; i < toks.length; i++) out += (i === 0 ? "" : "|") + toks[i].k + ":" + toks[i].v;
+  return out;
+}
+function __parseSimpleDelete(sql) {
+  if (__firstVerb(sql) !== "DELETE") return null;
+  const toks = __miniSqlTokens(sql);
+  let p = 0;
+  if (toks.length < 2 || toks[p].v !== "DELETE") return null;
+  p += 1;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "FROM") return null;
+  p += 1;
+  const tableParts = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    tableParts.push(tk.v);
+    p += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+    break;
+  }
+  if (tableParts.length === 0) return null;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "WHERE") return null;
+  p += 1;
+  const eqCols = [];
+  const eqVals = [];
+  for (;;) {
+    let colName = "";
+    let sawCol = false;
+    for (;;) {
+      if (p >= toks.length) return null;
+      const tk = toks[p];
+      if (tk.k !== "word" && tk.k !== "ident") return null;
+      colName = tk.v;
+      sawCol = true;
+      p += 1;
+      if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+      break;
+    }
+    if (!sawCol) return null;
+    if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== "=") return null;
+    p += 1;
+    const valToks = [];
+    if (p < toks.length && toks[p].k === "sym" && (toks[p].v === "-" || toks[p].v === "+")) { valToks.push(toks[p]); p += 1; }
+    if (p >= toks.length) return null;
+    valToks.push(toks[p]);
+    p += 1;
+    if (!__sqlLiteralRhsOk(valToks)) return null;
+    eqCols.push(colName);
+    eqVals.push(__sqlTokensNorm(valToks));
+    if (p >= toks.length) break;
+    if (toks[p].k === "word" && toks[p].v === "AND") { p += 1; continue; }
+    return null;
+  }
+  let tableCanon = "";
+  for (let ti = 0; ti < tableParts.length; ti++) tableCanon += (ti === 0 ? "" : ".") + tableParts[ti];
+  return { table: tableCanon, base: tableParts[tableParts.length - 1], whereNorm: __sqlTokensNorm(toks), eqCols: eqCols, eqVals: eqVals };
+}
+function __parseSimpleInsert(sql) {
+  if (__firstVerb(sql) !== "INSERT") return null;
+  const toks = __miniSqlTokens(sql);
+  let p = 0;
+  if (toks.length < 2 || toks[p].v !== "INSERT") return null;
+  p += 1;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "INTO") return null;
+  p += 1;
+  const tableParts = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    tableParts.push(tk.v);
+    p += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+    break;
+  }
+  if (tableParts.length === 0) return null;
+  if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== "(") return null;
+  p += 1;
+  const cols = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    let colName = tk.v;
+    p += 1;
+    while (p + 1 < toks.length && toks[p].k === "sym" && toks[p].v === "." && (toks[p + 1].k === "word" || toks[p + 1].k === "ident")) { colName = toks[p + 1].v; p += 2; }
+    cols.push(colName);
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ",") { p += 1; continue; }
+    break;
+  }
+  if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== ")") return null;
+  p += 1;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "VALUES") return null;
+  p += 1;
+  if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== "(") return null;
+  p += 1;
+  const vals = [];
+  let curVal = [];
+  let vDepth = 0;
+  let closedValues = false;
+  while (p < toks.length) {
+    const t = toks[p];
+    if (vDepth === 0 && t.k === "sym" && t.v === ",") { vals.push(curVal); curVal = []; p += 1; continue; }
+    if (t.k === "sym" && t.v === "(") vDepth += 1;
+    else if (t.k === "sym" && t.v === ")") {
+      if (vDepth === 0) { vals.push(curVal); curVal = []; p += 1; closedValues = true; break; }
+      vDepth -= 1;
+    }
+    curVal.push(t);
+    p += 1;
+  }
+  if (!closedValues) return null;
+  if (p < toks.length) return null;
+  if (cols.length === 0 || vals.length !== cols.length) return null;
+  const valNorms = [];
+  for (let vi = 0; vi < vals.length; vi++) {
+    if (!__sqlLiteralRhsOk(vals[vi])) return null;
+    valNorms.push(__sqlTokensNorm(vals[vi]));
+  }
+  let tableCanon = "";
+  for (let ti = 0; ti < tableParts.length; ti++) tableCanon += (ti === 0 ? "" : ".") + tableParts[ti];
+  return { table: tableCanon, base: tableParts[tableParts.length - 1], cols: cols, vals: valNorms };
+}
+function __insertMatchesDelete(isig, dsig) {
+  if (isig === null || dsig === null || isig.table !== dsig.table) return false;
+  for (let ei = 0; ei < dsig.eqCols.length; ei++) {
+    let found = false;
+    for (let ci = 0; ci < isig.cols.length; ci++) {
+      if (isig.cols[ci] === dsig.eqCols[ei]) {
+        if (isig.vals[ci] !== dsig.eqVals[ei]) return false;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+function __findDeadMetaInsertIdx(conn, dsig, fromIdx, floor) {
+  for (let idx = fromIdx; idx >= floor; idx--) {
+    const st = conn.log[idx];
+    if (!__stmtMentionsTable(st, dsig.base)) continue;
+    const isig = __parseSimpleInsert(st);
+    if (__insertMatchesDelete(isig, dsig)) return idx;
+    return -1;
+  }
+  return -1;
+}
+function __removeDeadMetaPairAt(conn, insertIdx, dsig, floor, tx) {
+  __removeLogEntryAt(conn, insertIdx, tx);
+  if (insertIdx - 1 >= floor) {
+    const prevSig = __parseSimpleDelete(conn.log[insertIdx - 1]);
+    if (prevSig !== null && prevSig.table === dsig.table && prevSig.whereNorm === dsig.whereNorm) __removeLogEntryAt(conn, insertIdx - 1, tx);
+  }
+}
+function __compactDeadMetaInsert(conn, deleteStmt, floor, tx) {
+  const dsig = __parseSimpleDelete(deleteStmt);
+  if (dsig === null) return;
+  if (__logHasRowidFunc(conn, deleteStmt)) return;
+  if (__logHasCreateTrigger(conn) || __logHasFkRef(conn) || __logHasAutoInc(conn)) return;
+  const idx = __findDeadMetaInsertIdx(conn, dsig, conn.log.length - 1, floor);
+  if (idx < 0) return;
+  __removeDeadMetaPairAt(conn, idx, dsig, floor, tx);
+}
 function __execSql(conn, sql) {
   const statements = __splitStatements(sql);
   let affected = 0;
@@ -1448,12 +1999,38 @@ function __execSql(conn, sql) {
     } catch (e) {
       throw __annotateStmtError(e, stmt);
     }
-    if (__isMemoryPath(conn.path)) __arrPush.call(conn.log, stmt);
+    if (__isMemoryPath(conn.path)) {
+      if (result === 1) {
+        try { __compactDeadUpdateForExec(conn, stmt); } catch (ignoredCompactExec) {}
+        try {
+          if (stmt.length > 0 && (stmt[0] === "D" || stmt[0] === "d")) {
+            const metaTx = __connActiveTx(conn);
+            const metaFloor = __compactionTxFloor(metaTx);
+            if (conn.log.length > metaFloor) __compactDeadMetaInsert(conn, stmt, metaFloor, metaTx);
+          }
+        } catch (ignoredMetaCompact) {}
+      }
+      __arrPush.call(conn.log, stmt);
+      try { if (conn.__vaelHasRowidFunc !== true && __stmtHasRowidFunc(stmt)) conn.__vaelHasRowidFunc = true; } catch (ignoredRowid) {}
+      if (conn.__vaelHasTrigger === false && stmt.length > 0 && (stmt[0] === "C" || stmt[0] === "c" || stmt[0] === "-" || stmt[0] === "/")) {
+        try { if (__isCreateTriggerStmt(stmt)) conn.__vaelHasTrigger = true; } catch (ignoredTrig) {}
+      }
+      try {
+        if (typeof conn.__vaelHasFkRef === "boolean" && conn.__vaelHasFkRef === false) {
+          const upStmt = __StringCtor(stmt).toUpperCase();
+          if (upStmt.indexOf("REFERENCES") !== -1 || upStmt.indexOf("FOREIGN KEY") !== -1) conn.__vaelHasFkRef = true;
+        }
+        if (typeof conn.__vaelHasAutoInc === "boolean" && conn.__vaelHasAutoInc === false) {
+          if (__StringCtor(stmt).toUpperCase().indexOf("AUTOINCREMENT") !== -1) conn.__vaelHasAutoInc = true;
+        }
+      } catch (ignoredFkAuto) {}
+    }
     affected += result;
   }
   return affected;
 }
 function __querySql(conn, sql) {
+  try { if (conn.__vaelHasRowidFunc !== true && __stmtHasRowidFunc(sql)) conn.__vaelHasRowidFunc = true; } catch (ignoredRowid) {}
   if (!__isMemoryPath(conn.path)) __flushConnPending(conn);
   const setup = __setupString(conn);
   let raw;
@@ -2036,6 +2613,9 @@ const __opTxCommit = __wrapOutcome(function (txId) {
         "CommitOutcomeUnknown",
       );
     }
+  }
+  if (connForCommit !== undefined && __isMemoryPath(connForCommit.path)) {
+    __compactMemoryLogForCommit(connForCommit, txForCommit);
   }
   if (connForCommit !== undefined && connForCommit.activeTxId === txId) connForCommit.activeTxId = null;
   __mapDeleteFn.call(__txs, txId);
@@ -11957,13 +12537,18 @@ function installVaelDbMigrate(host) {
         // when two renewals land in the same millisecond; providers
         // reporting changed (not matched) rows must not see a
         // false `rowsAffected === 0`.
-        const names = ledgerNames(dialect, common);
-        const lockTable = qualifiedLedgerTable(
-            dialect,
-            names,
-            migrationLockTableName(common),
-        );
-        const q = (name) => quoteIdent(dialect, name);
+        let renewSql = lock.renewSql;
+        if (renewSql === null || renewSql === undefined) {
+            const names = ledgerNames(dialect, common);
+            const lockTable = qualifiedLedgerTable(
+                dialect,
+                names,
+                migrationLockTableName(common),
+            );
+            const q = (name) => quoteIdent(dialect, name);
+            renewSql = `UPDATE $${lockTable} SET $${q("lock_expires_at")}=$${ledgerPlaceholder(dialect, 0)} WHERE $${q("module")}=$${ledgerPlaceholder(dialect, 1)} AND $${q("lock_owner")}=$${ledgerPlaceholder(dialect, 2)}`;
+            lock.renewSql = renewSql;
+        }
         const rawNextExpiry = migrateDateNow() + lock.leaseMs;
         const nextExpiry =
             rawNextExpiry > lock.lastExpiresAt ? rawNextExpiry : lock.lastExpiresAt + 1;
@@ -11974,7 +12559,7 @@ function installVaelDbMigrate(host) {
         // which could regress a concurrent bump.
         lock.lastExpiresAt = nextExpiry;
         const updated = await exec.execute(
-            `UPDATE $${lockTable} SET $${q("lock_expires_at")}=$${ledgerPlaceholder(dialect, 0)} WHERE $${q("module")}=$${ledgerPlaceholder(dialect, 1)} AND $${q("lock_owner")}=$${ledgerPlaceholder(dialect, 2)}`,
+            renewSql,
             [nextExpiry, common.module, lock.owner],
         );
         if (migrationLockRowsAffected(updated) !== 1) {
@@ -13240,7 +13825,7 @@ function installVaelDbMigrate(host) {
                         // of reporting a false MIGRATION_LOCK_LOST on
                         // changed-rows providers.
                         await pinPromise(renewCustomMigrationLock(migrationLock, exec));
-                        await executePreparedStatements(exec, def.upStatements);
+                        if (def.upStatements.length !== 0) await executePreparedStatements(exec, def.upStatements);
                         // R5 post-step fence: re-verify lease ownership
                         // INSIDE this transaction, immediately before
                         // history/meta are written and before commit.
