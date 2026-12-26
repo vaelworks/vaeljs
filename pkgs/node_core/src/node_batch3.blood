@@ -8,46 +8,53 @@ import { Buffer } from "node:buffer";
 import { Readable } from "node:stream";
 import net from "node:net";
 
-const _strLower = String.prototype.toLowerCase;
-const _strTrim = String.prototype.trim;
-const _strSplit = String.prototype.split;
-const _strIndexOf = String.prototype.indexOf;
-const _strSlice = String.prototype.slice;
-const _strStartsWith = String.prototype.startsWith;
-const _arrJoin = Array.prototype.join;
-const _arrPush = Array.prototype.push;
-const _mathMin = Math.min;
+const _StringProto = String.prototype;
+const _ArrayProto = Array.prototype;
+const _Math = Math;
+const _strLower = _StringProto.toLowerCase;
+const _strTrim = _StringProto.trim;
+const _strSplit = _StringProto.split;
+const _strIndexOf = _StringProto.indexOf;
+const _strSlice = _StringProto.slice;
+const _strStartsWith = _StringProto.startsWith;
+const _arrJoin = _ArrayProto.join;
+const _arrPush = _ArrayProto.push;
+const _mathMin = _Math.min;
 const _objKeys = Object.keys;
-const _strCharCodeAt = String.prototype.charCodeAt;
+const _strCharCodeAt = _StringProto.charCodeAt;
 const _fromCharCode = String.fromCharCode;
 const _numToString = Number.prototype.toString;
 const _u8Set = Uint8Array.prototype.set;
+const _u8Subarray = Uint8Array.prototype.subarray;
 const _Uint8Array = Uint8Array;
 const _setPrototypeOf = Object.setPrototypeOf;
 const _BufProto = Buffer.prototype;
-const _arrConcat = Array.prototype.concat;
+const _arrConcat = _ArrayProto.concat;
 const _decodeURIComponent = globalThis.decodeURIComponent;
 
 function _allocBuf(n) {
   return _setPrototypeOf(new _Uint8Array(n), _BufProto);
 }
+function _bufSubarray(buf, start, end) {
+  return _setPrototypeOf(_u8Subarray.call(buf, start, end), _BufProto);
+}
 
 const _origBufToString = Buffer.prototype.toString;
 if (typeof _origBufToString === "function" && !_origBufToString.__vaelSafe) {
   const _safeBufToString = function toString(encoding, start, end) {
-    if (String.prototype.toLowerCase !== _strLower || Array.prototype.join !== _arrJoin || Math.min !== _mathMin) {
-      const savedLower = String.prototype.toLowerCase;
-      const savedJoin = Array.prototype.join;
-      const savedMin = Math.min;
-      String.prototype.toLowerCase = _strLower;
-      Array.prototype.join = _arrJoin;
-      Math.min = _mathMin;
+    if (_StringProto.toLowerCase !== _strLower || _ArrayProto.join !== _arrJoin || _Math.min !== _mathMin) {
+      const savedLower = _StringProto.toLowerCase;
+      const savedJoin = _ArrayProto.join;
+      const savedMin = _Math.min;
+      _StringProto.toLowerCase = _strLower;
+      _ArrayProto.join = _arrJoin;
+      _Math.min = _mathMin;
       try {
         return _origBufToString.call(this, encoding, start, end);
       } finally {
-        String.prototype.toLowerCase = savedLower;
-        Array.prototype.join = savedJoin;
-        Math.min = savedMin;
+        _StringProto.toLowerCase = savedLower;
+        _ArrayProto.join = savedJoin;
+        _Math.min = savedMin;
       }
     }
     return _origBufToString.call(this, encoding, start, end);
@@ -112,7 +119,7 @@ function _bufToLatin1(buf) {
   let out = "";
   for (let off = 0; off < buf.length; off += 8192) {
     const end = _mathMin(off + 8192, buf.length);
-    out += _fromCharCode.apply(null, buf.subarray(off, end));
+    out += _fromCharCode.apply(null, _u8Subarray.call(buf, off, end));
   }
   return out;
 }
@@ -842,7 +849,7 @@ function _parseChunkedBody(buf, maxTrailerBytes) {
     if (scanned.error) return { error: true, code: "HPE_INVALID_CHUNK_SIZE" };
     if (scanned.end === -1) return { done: false, chunks, consumed: off, trailers: null };
     const lineEnd = scanned.end;
-    const sizeLine = _bufToLatin1(buf.subarray(off, lineEnd));
+    const sizeLine = _bufToLatin1(_bufSubarray(buf, off, lineEnd));
     const size = _validateChunkSizeLine(sizeLine);
     if (size < 0) return { error: true, code: "HPE_INVALID_CHUNK_SIZE" };
     off = lineEnd + 2;
@@ -860,7 +867,7 @@ function _parseChunkedBody(buf, maxTrailerBytes) {
         }
         trailerBytes += (tlEnd - off) + 2;
         if (trailerBytes > limit) return { error: true, code: "HPE_HEADER_OVERFLOW" };
-        const tline = _bufToLatin1(buf.subarray(off, tlEnd));
+        const tline = _bufToLatin1(_bufSubarray(buf, off, tlEnd));
         const colon = _strIndexOf.call(tline, ":");
         if (colon <= 0) return { error: true, code: "HPE_INVALID_HEADER_TOKEN" };
         const tname = _strSlice.call(tline, 0, colon);
@@ -876,7 +883,7 @@ function _parseChunkedBody(buf, maxTrailerBytes) {
       return { done: false, chunks, consumed: off, trailers: null };
     }
     if (buf[off + size] !== 13 || buf[off + size + 1] !== 10) return { error: true, code: "HPE_INVALID_CHUNK_SIZE" };
-    _arrPush.call(chunks, buf.subarray(off, off + size));
+    _arrPush.call(chunks, _bufSubarray(buf, off, off + size));
     off += size + 2;
   }
 }
@@ -1285,7 +1292,7 @@ export class ClientRequest extends OutgoingMessage {
     }
   }
   _attachResponseParser(sock) {
-    let rawBuf = Buffer.alloc(0);
+    let rawBuf = _allocBuf(0);
     let activeRes = null;
     let bodyMode = null;
     let remaining = 0;
@@ -1359,8 +1366,8 @@ export class ClientRequest extends OutgoingMessage {
         if (!activeRes) {
           const headEnd = _findHeaderEnd(rawBuf);
           if (headEnd === -1) return;
-          const headStr = _bufToLatin1(rawBuf.subarray(0, headEnd));
-          rawBuf = rawBuf.subarray(headEnd + 4);
+          const headStr = _bufToLatin1(_bufSubarray(rawBuf, 0, headEnd));
+          rawBuf = _bufSubarray(rawBuf, headEnd + 4);
           const parsed = _parseHeaderBlock(headStr);
           if (parsed.error) { abortResponse(parsed.code || "HPE_INVALID_HEADER_TOKEN"); return; }
           const statusParts = _strSplit.call(parsed.startLine, " ");
@@ -1441,8 +1448,8 @@ export class ClientRequest extends OutgoingMessage {
         if (bodyMode === "length") {
           if (rawBuf.length === 0) return;
           const take = _mathMin(rawBuf.length, remaining);
-          const part = rawBuf.subarray(0, take);
-          rawBuf = rawBuf.subarray(take);
+          const part = _bufSubarray(rawBuf, 0, take);
+          rawBuf = _bufSubarray(rawBuf, take);
           remaining -= take;
           _pushData(activeRes, part);
           if (remaining <= 0) {
@@ -1454,7 +1461,7 @@ export class ClientRequest extends OutgoingMessage {
           const r = _parseChunkedBody(rawBuf, 16384);
           if (r.error) { abortResponse(r.code || "ECONNRESET"); return; }
           if (!r.done) return;
-          rawBuf = rawBuf.subarray(r.consumed);
+          rawBuf = _bufSubarray(rawBuf, r.consumed);
           for (let i = 0; i < r.chunks.length; i++) _pushData(activeRes, r.chunks[i]);
           if (r.trailers) {
             for (let i = 0; i < r.trailers.length; i++) {
@@ -1776,8 +1783,8 @@ export class Server extends net.Server {
           if (headEnd + 4 > _effectiveMaxHeaderSize(this.maxHeaderSize)) { failParse("HPE_HEADER_OVERFLOW", "Header overflow"); return; }
           clearHdrTimer();
           this._idleSockets.delete(sock);
-          const headStr = _bufToLatin1(rawBuf.subarray(0, headEnd));
-          rawBuf = rawBuf.subarray(headEnd + 4);
+          const headStr = _bufToLatin1(_bufSubarray(rawBuf, 0, headEnd));
+          rawBuf = _bufSubarray(rawBuf, headEnd + 4);
           const parsed = _parseHeaderBlock(headStr);
           if (parsed.error) { failParse(parsed.code || "HPE_INVALID_HEADER_TOKEN", "Invalid header token"); return; }
           const parts = _strSplit.call(parsed.startLine, " ");
@@ -1880,8 +1887,8 @@ export class Server extends net.Server {
         if (bodyMode === "length") {
           if (rawBuf.length === 0) return;
           const take = _mathMin(rawBuf.length, remaining);
-          const part = rawBuf.subarray(0, take);
-          rawBuf = rawBuf.subarray(take);
+          const part = _bufSubarray(rawBuf, 0, take);
+          rawBuf = _bufSubarray(rawBuf, take);
           remaining -= take;
           _pushData(activeReq, part);
           if (remaining <= 0) {
@@ -1900,7 +1907,7 @@ export class Server extends net.Server {
             return;
           }
           if (!r.done) return;
-          rawBuf = rawBuf.subarray(r.consumed);
+          rawBuf = _bufSubarray(rawBuf, r.consumed);
           for (let i = 0; i < r.chunks.length; i++) _pushData(activeReq, r.chunks[i]);
           if (r.trailers) {
             for (let ti = 0; ti < r.trailers.length; ti++) {
@@ -3335,7 +3342,7 @@ function _brotliWriteUncompressed(bytes, emitHeader, emitFooter) {
 
 // Pure-JS decoder for RFC 7932 uncompressed Brotli meta-block streams
 // (supports arbitrarily large inputs beyond the 65536-byte host op bridge cap).
-function _brotliTryDecodeUncompressed(bytes) {
+function _brotliTryDecodeUncompressedWithConsumed(bytes) {
   if (bytes.length < 2) return null;
   // WBITS = 16 -> bit 0 == 0
   if ((bytes[0] & 1) !== 0) return null;
@@ -3357,7 +3364,7 @@ function _brotliTryDecodeUncompressed(bytes) {
     if (isLast === 1) {
       const isLastEmpty = readBits(1);
       if (isLastEmpty === 1) {
-        return Buffer.concat(parts);
+        return { out: Buffer.concat(parts), consumed: (bitPos + 7) >>> 3 };
       }
       return null;
     }
@@ -3376,6 +3383,11 @@ function _brotliTryDecodeUncompressed(bytes) {
     parts.push(bytes.subarray(byteOff, byteOff + mlen));
     bitPos = (byteOff + mlen) * 8;
   }
+}
+
+function _brotliTryDecodeUncompressed(bytes) {
+  const res = _brotliTryDecodeUncompressedWithConsumed(bytes);
+  return res !== null ? res.out : null;
 }
 
 function _runDecompressOp(opId, bytes) {
@@ -3448,6 +3460,92 @@ function _gunzipMembers(data) {
   return Buffer.concat(parts);
 }
 
+function _gunzipMembersWithConsumed(data, needConsumed) {
+  try {
+    const out = _gunzipMembers(data);
+    const consumed = needConsumed ? _findConsumed(data, (prefix) => _gunzipMembers(prefix)) : data.length;
+    return { out, consumed };
+  } catch (origErr) {
+    let pos = 0;
+    const parts = [];
+    while (pos + 18 <= data.length && data[pos] === 0x1f && data[pos + 1] === 0x8b && data[pos + 2] === 0x08) {
+      const flg = data[pos + 3];
+      let h = pos + 10;
+      if (flg & 4) {
+        if (h + 2 > data.length) break;
+        const xlen = data[h] | (data[h + 1] << 8);
+        h += 2 + xlen;
+      }
+      if (flg & 8) {
+        while (h < data.length && data[h] !== 0) h++;
+        h++;
+      }
+      if (flg & 16) {
+        while (h < data.length && data[h] !== 0) h++;
+        h++;
+      }
+      if (flg & 2) h += 2;
+      if (h >= data.length) break;
+      let matchedEnd = -1;
+      let piece = null;
+      try {
+        const raw = data.subarray(h);
+        piece = _runDecompressOp(35, raw);
+        const rawConsumed = _findConsumed(raw, (prefix) => _runDecompressOp(35, prefix));
+        const wantCrc = crc32(piece);
+        const wantSize = piece.length >>> 0;
+        for (let d = 0; d >= -1; d--) {
+          const t = h + rawConsumed + d;
+          if (t >= h && t + 8 <= data.length) {
+            const gotCrc = (data[t] | (data[t + 1] << 8) | (data[t + 2] << 16) | (data[t + 3] << 24)) >>> 0;
+            const gotSize = (data[t + 4] | (data[t + 5] << 8) | (data[t + 6] << 16) | (data[t + 7] << 24)) >>> 0;
+            if (gotCrc === wantCrc && gotSize === wantSize) {
+              matchedEnd = t + 8;
+              break;
+            }
+          }
+        }
+      } catch {
+        break;
+      }
+      if (matchedEnd === -1) break;
+      parts.push(Buffer.from(piece));
+      pos = matchedEnd;
+    }
+    if (parts.length > 0) {
+      return { out: Buffer.concat(parts), consumed: pos };
+    }
+    throw origErr;
+  }
+}
+
+function _inflateZlibWithTrailing(bytes, needConsumed) {
+  try {
+    const out = _runDecompressOp(33, bytes);
+    const consumed = needConsumed ? _findConsumed(bytes, (prefix) => _runDecompressOp(33, prefix)) : bytes.length;
+    return { out, consumed };
+  } catch (origErr) {
+    if (bytes.length >= 6 && (bytes[0] & 0x0f) === 8 && (((bytes[0] << 8) | bytes[1]) % 31) === 0 && (bytes[1] & 0x20) === 0) {
+      try {
+        const raw = bytes.subarray(2);
+        const out = _runDecompressOp(35, raw);
+        const rawConsumed = _findConsumed(raw, (prefix) => _runDecompressOp(35, prefix));
+        const expectedAdler = _adler32Update(1, out);
+        for (let d = 0; d >= -1; d--) {
+          const end = 2 + rawConsumed + d + 4;
+          if (end >= 6 && end <= bytes.length) {
+            const got = ((bytes[end - 4] * 16777216) + (bytes[end - 3] << 16) + (bytes[end - 2] << 8) + bytes[end - 1]) >>> 0;
+            if (got === expectedAdler) return { out, consumed: end };
+          }
+        }
+      } catch {
+        /* fall through to origErr */
+      }
+    }
+    throw origErr;
+  }
+}
+
 export function gzipSync(data, options) {
   const opts = _validateZlibOptions(options);
   const bytes = _toBytes(data);
@@ -3458,9 +3556,8 @@ export function gzipSync(data, options) {
 export function gunzipSync(data, options) {
   const opts = _validateZlibOptions(options);
   const bytes = _toBytes(data);
-  const out = _gunzipMembers(bytes);
-  const consumed = opts && opts.info ? _findConsumed(bytes, (prefix) => _gunzipMembers(prefix)) : bytes.length;
-  return _formatSyncOut(out, consumed, opts);
+  const res = _gunzipMembersWithConsumed(bytes, Boolean(opts && opts.info));
+  return _formatSyncOut(res.out, res.consumed, opts);
 }
 
 export function deflateSync(data, options) {
@@ -3505,9 +3602,8 @@ export function inflateSync(data, options) {
     hostBytes = Buffer.concat([new Uint8Array([0x78, 0x01]), bytes.subarray(6)]);
     extra = 4;
   }
-  const out = _runDecompressOp(33, hostBytes);
-  const consumed = opts && opts.info ? _findConsumed(hostBytes, (prefix) => _runDecompressOp(33, prefix)) + extra : bytes.length;
-  return _formatSyncOut(out, consumed, opts);
+  const res = _inflateZlibWithTrailing(hostBytes, Boolean(opts && opts.info));
+  return _formatSyncOut(res.out, res.consumed + extra, opts);
 }
 
 export function deflateRawSync(data, options) {
@@ -3546,12 +3642,10 @@ export function brotliDecompressSync(data, options) {
   const opts = _validateBrotliOptions(options);
   const bytes = _toBytes(data);
   if (bytes.length === 0) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
-  const fast = _brotliTryDecodeUncompressed(bytes);
-  const out = fast !== null ? fast : _runDecompressOp(36, bytes);
-  const consumed = opts && opts.info ? _findConsumed(bytes, (prefix) => {
-    const f = _brotliTryDecodeUncompressed(prefix);
-    return f !== null ? f : _runDecompressOp(36, prefix);
-  }) : bytes.length;
+  const fast = _brotliTryDecodeUncompressedWithConsumed(bytes);
+  if (fast !== null) return _formatSyncOut(fast.out, fast.consumed, opts);
+  const out = _runDecompressOp(36, bytes);
+  const consumed = opts && opts.info ? _findConsumed(bytes, (prefix) => _runDecompressOp(36, prefix)) : bytes.length;
   return _formatSyncOut(out, consumed, opts);
 }
 
@@ -3792,6 +3886,8 @@ export class ZlibHandle {
     this._pending = [];
     this._pendingOff = 0;
     this._pendingLen = 0;
+    this._totalOut = 0;
+    this._lastFailAvailIn = undefined;
     this._carry = new Uint8Array(0);
     this._started = false;
     this._finished = false;
@@ -3841,13 +3937,14 @@ export class ZlibHandle {
     return -3;
   }
   _fail(message, errno, code, availIn, availOut) {
+    this._lastFailAvailIn = availIn;
     if (this._writeState) { this._writeState[0] = availOut; this._writeState[1] = availIn; }
     if (typeof this.onerror === "function") {
       this._inError = true;
       try { this.onerror.call(this, message, errno, code); } finally { this._inError = false; }
       return null;
     }
-    const err = _zerr(message, code);
+    const err = _zerr(message, code, code === "ERR_BUFFER_TOO_LARGE" ? RangeError : Error);
     err.errno = errno;
     throw err;
   }
@@ -3858,8 +3955,13 @@ export class ZlibHandle {
   }
   _appendPending(chunk) {
     if (!chunk || chunk.length === 0) return true;
+    if (this._maxOutputLength !== undefined && this._totalOut + chunk.length > this._maxOutputLength) {
+      this._fail("Cannot create a Buffer larger than " + this._maxOutputLength + " bytes", -4, "ERR_BUFFER_TOO_LARGE", 0, 0);
+      return false;
+    }
+    this._totalOut += chunk.length;
     const copy = new Uint8Array(chunk.length);
-    for (let i = 0; i < chunk.length; i++) copy[i] = chunk[i];
+    copy.set(chunk);
     this._pending[this._pending.length] = copy;
     this._pendingLen += copy.length;
     if (this._pending.length > 4096) {
@@ -3875,7 +3977,7 @@ export class ZlibHandle {
       const avail = chunk.length - this._pendingOff;
       let take = outLength - doneCount;
       if (take > avail) take = avail;
-      for (let i = 0; i < take; i++) outBuf[outOffset + doneCount + i] = chunk[this._pendingOff + i];
+      outBuf.set(chunk.subarray(this._pendingOff, this._pendingOff + take), outOffset + doneCount);
       this._pendingOff += take;
       this._pendingLen -= take;
       doneCount += take;
@@ -4096,6 +4198,7 @@ export class ZlibHandle {
     let served = this._servePending(outBuf, outOffset, outLength, 0);
     let consumed = false;
     let handledError = false;
+    this._lastFailAvailIn = undefined;
     const shouldProcess = this._pendingLen === 0 || inLength === 0 || outLength === 0;
     if (shouldProcess) {
       const ok = this._isCompressEncode() ? this._processCompress(input, flushFlag) : this._processDecompress(input, flushFlag);
@@ -4105,56 +4208,125 @@ export class ZlibHandle {
         served = this._servePending(outBuf, outOffset, outLength, served);
       }
     }
-    const availInAfter = consumed ? 0 : inLength;
+    const availInAfter = consumed ? 0 : (handledError && this._lastFailAvailIn !== undefined ? this._lastFailAvailIn : inLength);
     const availOutAfter = outLength - served;
     if (this._writeState) { this._writeState[0] = availOutAfter; this._writeState[1] = availInAfter; }
     return [availInAfter, availOutAfter];
   }
 }
 
+function _initZlibStream(self, mode, options = {}) {
+  const isBrotli = mode === "brotliCompress" || mode === "brotliDecompress";
+  const isZstd = mode === "zstdCompress" || mode === "zstdDecompress";
+  let opts;
+  if (isBrotli) opts = _validateBrotliOptions(options);
+  else if (isZstd) { _validateZlibOptions(options); opts = _validateZstdOptions(options, mode !== "zstdCompress"); }
+  else opts = _validateZlibOptions(options);
+  const chunkSize = opts && opts.chunkSize !== undefined ? Number(opts.chunkSize) : 16384;
+  const buf = Buffer.allocUnsafe(chunkSize);
+  if (self._evStore === undefined) {
+    const base = new Transform();
+    const keys = Object.keys(base);
+    for (let i = 0; i < keys.length; i++) self[keys[i]] = base[keys[i]];
+  }
+  self._mode = mode;
+  self._isBrotli = isBrotli;
+  self._isCompress = mode === "gzip" || mode === "deflate" || mode === "deflateRaw" || mode === "brotliCompress" || mode === "zstdCompress";
+  self._opts = opts;
+  self._inChunks = [];
+  self._bufferedLen = 0;
+  self._bytesWritten = 0;
+  self._started = false;
+  self._adler = 1;
+  self._closed = false;
+  self._emittedBeforeEnd = false;
+  self._chunkSize = chunkSize;
+  self._buffer = buf;
+  let handleMode = 2;
+  if (mode === "deflate") handleMode = 1;
+  else if (mode === "gzip") handleMode = 3;
+  else if (mode === "gunzip") handleMode = 4;
+  else if (mode === "deflateRaw") handleMode = 5;
+  else if (mode === "inflateRaw") handleMode = 6;
+  else if (mode === "unzip") handleMode = 7;
+  else if (mode === "brotliDecompress") handleMode = 8;
+  else if (mode === "brotliCompress") handleMode = 9;
+  else if (mode === "zstdCompress") handleMode = 10;
+  else if (mode === "zstdDecompress") handleMode = 11;
+  const handle = new ZlibHandle(handleMode);
+  handle._owner = self;
+  handle._maxOutputLength = opts && opts.maxOutputLength !== undefined ? opts.maxOutputLength : 1073741824;
+  handle.onerror = function (message, errno, code) {
+    const err = _zerr(message, code, code === "ERR_BUFFER_TOO_LARGE" ? RangeError : Error);
+    err.errno = errno;
+    if (this._owner) this._owner.emit("error", err);
+  };
+  handle.init(
+    opts && opts.windowBits !== undefined ? opts.windowBits : 15,
+    opts && opts.level !== undefined ? opts.level : -1,
+    opts && opts.memLevel !== undefined ? opts.memLevel : 8,
+    opts && opts.strategy !== undefined ? opts.strategy : 0,
+    new Uint32Array(2),
+    undefined,
+    opts ? opts.dictionary : undefined,
+  );
+  self._handle = handle;
+}
+
 class _ZlibBase extends Transform {
   constructor(mode, options = {}) {
-    const isBrotli = mode === "brotliCompress" || mode === "brotliDecompress";
-    const isZstd = mode === "zstdCompress" || mode === "zstdDecompress";
-    let opts;
-    if (isBrotli) opts = _validateBrotliOptions(options);
-    else if (isZstd) { _validateZlibOptions(options); opts = _validateZstdOptions(options, mode !== "zstdCompress"); }
-    else opts = _validateZlibOptions(options);
     super();
-    this._mode = mode;
-    this._isBrotli = isBrotli;
-    this._isCompress = mode === "gzip" || mode === "deflate" || mode === "deflateRaw" || mode === "brotliCompress" || mode === "zstdCompress";
-    this._opts = opts;
-    this._inChunks = [];
-    this._bufferedLen = 0;
-    this._bytesWritten = 0;
-    this._started = false;
-    this._adler = 1;
-    this._closed = false;
-    this._emittedBeforeEnd = false;
-    this._chunkSize = opts && opts.chunkSize !== undefined ? Number(opts.chunkSize) : 16384;
-    this._buffer = Buffer.alloc(this._chunkSize);
-    let handleMode = 2;
-    if (mode === "deflate") handleMode = 1;
-    else if (mode === "gzip") handleMode = 3;
-    else if (mode === "gunzip") handleMode = 4;
-    else if (mode === "deflateRaw") handleMode = 5;
-    else if (mode === "inflateRaw") handleMode = 6;
-    else if (mode === "unzip") handleMode = 7;
-    else if (mode === "brotliDecompress") handleMode = 8;
-    else if (mode === "brotliCompress") handleMode = 9;
-    else if (mode === "zstdCompress") handleMode = 10;
-    else if (mode === "zstdDecompress") handleMode = 11;
-    this._handle = new ZlibHandle(handleMode);
-    this._handle.init(
-      opts && opts.windowBits !== undefined ? opts.windowBits : 15,
-      opts && opts.level !== undefined ? opts.level : -1,
-      opts && opts.memLevel !== undefined ? opts.memLevel : 8,
-      opts && opts.strategy !== undefined ? opts.strategy : 0,
-      new Uint32Array(2),
-      undefined,
-      opts ? opts.dictionary : undefined,
-    );
+    _initZlibStream(this, mode, options);
+  }
+  _processChunkSync(chunk, flushFlag) {
+    if (this.destroyed || this._closed || !this._handle || this._handle._closed) {
+      throw _zerr("Stream has been destroyed", "ERR_STREAM_DESTROYED");
+    }
+    const bytes = chunk === null || chunk === undefined ? new Uint8Array(0) : _toBytes(chunk);
+    const flag = flushFlag === undefined ? constants.Z_FINISH : flushFlag;
+    const h = this._handle;
+    const savedOnError = h.onerror;
+    h.onerror = null;
+    try {
+      const ok = h._isCompressEncode() ? h._processCompress(bytes, flag) : h._processDecompress(bytes, flag);
+      if (ok === false) {
+        throw _zerr("Zlib processing error", "Z_DATA_ERROR");
+      }
+    } finally {
+      h.onerror = savedOnError;
+    }
+    if (h._pendingLen === 0) return Buffer.alloc(0);
+    const parts = [];
+    for (let i = 0; i < h._pending.length; i++) {
+      const p = h._pending[i];
+      if (i === 0 && h._pendingOff > 0) parts.push(p.subarray(h._pendingOff));
+      else parts.push(p);
+    }
+    h._pending = [];
+    h._pendingOff = 0;
+    h._pendingLen = 0;
+    return Buffer.concat(parts);
+  }
+  _processChunk(chunk, flushFlag, cb) {
+    if (typeof flushFlag === "function") {
+      cb = flushFlag;
+      flushFlag = constants.Z_FINISH;
+    }
+    if (typeof cb === "function") {
+      let err = null;
+      let out = null;
+      try {
+        out = this._processChunkSync(chunk, flushFlag);
+      } catch (e) {
+        err = e;
+      }
+      globalThis.queueMicrotask(() => {
+        if (err) cb(err);
+        else cb(null, out);
+      });
+      return;
+    }
+    return this._processChunkSync(chunk, flushFlag);
   }
   destroy(err) {
     if (this._handle) { try { this._handle.close(); } catch { /* ignore */ } }
@@ -4377,120 +4549,136 @@ class _ZlibBase extends Transform {
       if (typeof cb === "function") globalThis.queueMicrotask(cb);
       return this;
     }
-    try {
-      const data = this._inChunks.length > 0 ? Buffer.concat(this._inChunks) : Buffer.alloc(0);
-      this._inChunks = [];
-      this._bufferedLen = 0;
-      if (this._isCompress) {
-        if (this._mode === "brotliCompress") {
-          const out = _brotliWriteUncompressed(data, !this._started, true);
-          this._started = true;
-          if (out.length > 0) this.push(Buffer.from(out));
-        } else if (this._mode === "deflateRaw") {
-          if (this._started) {
-            const out = _deflateStoredBlocks(data, true);
-            if (out.length > 0) this.push(Buffer.from(out));
-          } else {
-            const out = globalThis.__vael_op(34, _toPlainU8(data));
-            if (out.length > 0) this.push(Buffer.from(out));
-          }
-        } else if (this._mode === "deflate") {
-          if (this._started) {
-            this._adler = _adler32Update(this._adler, data);
-            const blk = _deflateStoredBlocks(data, true);
-            const trailer = new Uint8Array([
-              (this._adler >>> 24) & 0xff,
-              (this._adler >>> 16) & 0xff,
-              (this._adler >>> 8) & 0xff,
-              this._adler & 0xff,
-            ]);
-            this.push(Buffer.concat([blk, trailer]));
-          } else {
-            const out = globalThis.__vael_op(32, _toPlainU8(data));
-            if (out.length > 0) this.push(Buffer.from(out));
-          }
-        } else if (this._mode === "gzip") {
-          if (data.length > 0 || !this._started) {
-            const out = globalThis.__vael_op(30, _toPlainU8(data));
-            if (out.length > 0) this.push(Buffer.from(out));
-          }
-        } else if (this._mode === "zstdCompress") {
-          const out = _zstdCompressRaw(data);
-          if (out.length > 0) this.push(Buffer.from(out));
-        }
-      } else {
-        if (this._brotliUncompStream) {
-          // Consume remaining uncompressed blocks + final empty block
-          let off = 0;
-          while (off + 3 <= data.length && (data[off] & 0x07) === 0x00 && ((data[off + 2] >>> 3) & 1) === 1) {
-            const mlen = (((data[off] >>> 3) | (data[off + 1] << 5) | ((data[off + 2] & 0x07) << 13)) & 0xffff) + 1;
-            if (off + 3 + mlen <= data.length) {
-              this.push(Buffer.from(data.subarray(off + 3, off + 3 + mlen)));
-              off += 3 + mlen;
-            } else {
-              break;
-            }
-          }
-        } else if (this._storedStream) {
-          let off = 0;
-          while (off + 5 <= data.length && (data[off] === 0x00 || data[off] === 0x01)) {
-            const isLast = data[off] === 0x01;
-            const len = data[off + 1] | (data[off + 2] << 8);
-            const nlen = data[off + 3] | (data[off + 4] << 8);
-            if (((len ^ nlen) & 0xffff) !== 0xffff) break;
-            if (off + 5 + len > data.length) break;
-            if (len > 0) this.push(Buffer.from(data.subarray(off + 5, off + 5 + len)));
-            off += 5 + len;
-            if (isLast) break;
-          }
-        } else if (data.length > 0) {
-          let out;
-          if (this._mode === "gunzip") {
-            out = Buffer.from(_gunzipMembers(data));
-          } else if (this._mode === "inflate") {
-            out = Buffer.from(_runDecompressOp(33, data));
-          } else if (this._mode === "inflateRaw") {
-            out = Buffer.from(_runDecompressOp(35, data));
-          } else if (this._mode === "unzip") {
-            if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
-              out = Buffer.from(_gunzipMembers(data));
-            } else {
-              out = Buffer.from(_runDecompressOp(33, data));
-            }
-          } else if (this._mode === "brotliDecompress") {
-            const fast = _brotliTryDecodeUncompressed(data);
-            out = Buffer.from(fast !== null ? fast : _runDecompressOp(36, data));
-          } else if (this._mode === "zstdDecompress") {
-            out = Buffer.from(_zstdParse(data).out);
-          }
-          if (out) {
-            _checkMaxOutput(out, this._opts);
-            if (out.length > 0) this.push(out);
-          }
-        }
+    globalThis.queueMicrotask(() => {
+      if (this.destroyed || this._closed) {
+        if (typeof cb === "function") cb();
+        return;
       }
-      this.emit("finish");
-      this.push(null);
-      if (typeof cb === "function") cb();
-    } catch (err) {
-      this.emit("error", err);
-      if (typeof cb === "function") cb(err);
-    }
+      try {
+        const data = this._inChunks.length > 0 ? Buffer.concat(this._inChunks) : Buffer.alloc(0);
+        this._inChunks = [];
+        this._bufferedLen = 0;
+        if (this._isCompress) {
+          if (this._mode === "brotliCompress") {
+            const out = _brotliWriteUncompressed(data, !this._started, true);
+            this._started = true;
+            if (out.length > 0) this.push(Buffer.from(out));
+          } else if (this._mode === "deflateRaw") {
+            if (this._started) {
+              const out = _deflateStoredBlocks(data, true);
+              if (out.length > 0) this.push(Buffer.from(out));
+            } else {
+              const out = globalThis.__vael_op(34, _toPlainU8(data));
+              if (out.length > 0) this.push(Buffer.from(out));
+            }
+          } else if (this._mode === "deflate") {
+            if (this._started) {
+              this._adler = _adler32Update(this._adler, data);
+              const blk = _deflateStoredBlocks(data, true);
+              const trailer = new Uint8Array([
+                (this._adler >>> 24) & 0xff,
+                (this._adler >>> 16) & 0xff,
+                (this._adler >>> 8) & 0xff,
+                this._adler & 0xff,
+              ]);
+              this.push(Buffer.concat([blk, trailer]));
+            } else {
+              const out = globalThis.__vael_op(32, _toPlainU8(data));
+              if (out.length > 0) this.push(Buffer.from(out));
+            }
+          } else if (this._mode === "gzip") {
+            if (data.length > 0 || !this._started) {
+              const out = globalThis.__vael_op(30, _toPlainU8(data));
+              if (out.length > 0) this.push(Buffer.from(out));
+            }
+          } else if (this._mode === "zstdCompress") {
+            const out = _zstdCompressRaw(data);
+            if (out.length > 0) this.push(Buffer.from(out));
+          }
+        } else {
+          if (this._brotliUncompStream) {
+            let off = 0;
+            while (off + 3 <= data.length && (data[off] & 0x07) === 0x00 && ((data[off + 2] >>> 3) & 1) === 1) {
+              const mlen = (((data[off] >>> 3) | (data[off + 1] << 5) | ((data[off + 2] & 0x07) << 13)) & 0xffff) + 1;
+              if (off + 3 + mlen <= data.length) {
+                this.push(Buffer.from(data.subarray(off + 3, off + 3 + mlen)));
+                off += 3 + mlen;
+              } else {
+                break;
+              }
+            }
+          } else if (this._storedStream) {
+            let off = 0;
+            while (off + 5 <= data.length && (data[off] === 0x00 || data[off] === 0x01)) {
+              const isLast = data[off] === 0x01;
+              const len = data[off + 1] | (data[off + 2] << 8);
+              const nlen = data[off + 3] | (data[off + 4] << 8);
+              if (((len ^ nlen) & 0xffff) !== 0xffff) break;
+              if (off + 5 + len > data.length) break;
+              if (len > 0) this.push(Buffer.from(data.subarray(off + 5, off + 5 + len)));
+              off += 5 + len;
+              if (isLast) break;
+            }
+          } else if (data.length > 0) {
+            let out;
+            if (this._mode === "gunzip") {
+              out = Buffer.from(_gunzipMembersWithConsumed(data).out);
+            } else if (this._mode === "inflate") {
+              out = Buffer.from(_inflateZlibWithTrailing(data).out);
+            } else if (this._mode === "inflateRaw") {
+              out = Buffer.from(_runDecompressOp(35, data));
+            } else if (this._mode === "unzip") {
+              if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
+                out = Buffer.from(_gunzipMembersWithConsumed(data).out);
+              } else {
+                out = Buffer.from(_inflateZlibWithTrailing(data).out);
+              }
+            } else if (this._mode === "brotliDecompress") {
+              const fast = _brotliTryDecodeUncompressed(data);
+              out = Buffer.from(fast !== null ? fast : _runDecompressOp(36, data));
+            } else if (this._mode === "zstdDecompress") {
+              out = Buffer.from(_zstdParse(data).out);
+            }
+            if (out) {
+              _checkMaxOutput(out, this._opts);
+              if (out.length > 0) this.push(out);
+            }
+          }
+        }
+        this.emit("finish");
+        this.push(null);
+        if (typeof cb === "function") cb();
+      } catch (err) {
+        this.emit("error", err);
+        if (typeof cb === "function") cb(err);
+      }
+    });
     return this;
   }
 }
 
-export class Gzip extends _ZlibBase { constructor(opts) { super("gzip", opts); } }
-export class Gunzip extends _ZlibBase { constructor(opts) { super("gunzip", opts); } }
-export class Deflate extends _ZlibBase { constructor(opts) { super("deflate", opts); } }
-export class Inflate extends _ZlibBase { constructor(opts) { super("inflate", opts); } }
-export class DeflateRaw extends _ZlibBase { constructor(opts) { super("deflateRaw", opts); } }
-export class InflateRaw extends _ZlibBase { constructor(opts) { super("inflateRaw", opts); } }
-export class Unzip extends _ZlibBase { constructor(opts) { super("unzip", opts); } }
-export class BrotliCompress extends _ZlibBase { constructor(opts) { super("brotliCompress", opts); } }
-export class BrotliDecompress extends _ZlibBase { constructor(opts) { super("brotliDecompress", opts); } }
-export class ZstdCompress extends _ZlibBase { constructor(opts) { super("zstdCompress", opts); } }
-export class ZstdDecompress extends _ZlibBase { constructor(opts) { super("zstdDecompress", opts); } }
+function _makeLegacyZlibCtor(name, mode) {
+  const fn = function (opts) {
+    if (!(this instanceof fn)) return new fn(opts);
+    _initZlibStream(this, mode, opts);
+  };
+  Object.defineProperty(fn, "name", { value: name, configurable: true });
+  fn.prototype = Object.create(_ZlibBase.prototype);
+  fn.prototype.constructor = fn;
+  return fn;
+}
+
+export const Gzip = _makeLegacyZlibCtor("Gzip", "gzip");
+export const Gunzip = _makeLegacyZlibCtor("Gunzip", "gunzip");
+export const Deflate = _makeLegacyZlibCtor("Deflate", "deflate");
+export const Inflate = _makeLegacyZlibCtor("Inflate", "inflate");
+export const DeflateRaw = _makeLegacyZlibCtor("DeflateRaw", "deflateRaw");
+export const InflateRaw = _makeLegacyZlibCtor("InflateRaw", "inflateRaw");
+export const Unzip = _makeLegacyZlibCtor("Unzip", "unzip");
+export const BrotliCompress = _makeLegacyZlibCtor("BrotliCompress", "brotliCompress");
+export const BrotliDecompress = _makeLegacyZlibCtor("BrotliDecompress", "brotliDecompress");
+export const ZstdCompress = _makeLegacyZlibCtor("ZstdCompress", "zstdCompress");
+export const ZstdDecompress = _makeLegacyZlibCtor("ZstdDecompress", "zstdDecompress");
 
 export function createGzip(opts) { return new Gzip(opts); }
 export function createGunzip(opts) { return new Gunzip(opts); }
@@ -4504,7 +4692,10 @@ export function createBrotliDecompress(opts) { return new BrotliDecompress(opts)
 export function createZstdCompress(opts) { return new ZstdCompress(opts); }
 export function createZstdDecompress(opts) { return new ZstdDecompress(opts); }
 
+export const Z_MIN_CHUNK = constants.Z_MIN_CHUNK;
+
 export default {
+  ...constants,
   constants,
   codes,
   crc32,
@@ -7224,7 +7415,9 @@ const _serverSniContexts = new WeakMap();
 
 class JSStreamSocket extends Duplex {
   constructor(input) {
-    super();
+    super({
+      write: (chunk, encoding, cb) => this._write(chunk, encoding, cb),
+    });
     this._input = input;
     this._handle = {
       _parentWrap: this,
@@ -7251,7 +7444,16 @@ class JSStreamSocket extends Duplex {
       if (typeof cb === "function") cb(_tlsErr("JS stream is not writable", "ERR_TLS_UNSUPPORTED"));
       return;
     }
-    try { this._input.write(chunk, encoding, cb); } catch (err) { if (typeof cb === "function") cb(err); }
+    const done = typeof cb === "function" ? cb : () => {};
+    try {
+      if (typeof this._input._write === "function" && this._input.write === Duplex.prototype.write) {
+        this._input._write(chunk, encoding || "utf8", done);
+      } else {
+        this._input.write(chunk, encoding, done);
+      }
+    } catch (err) {
+      done(err);
+    }
   }
   _final(cb) { if (typeof cb === "function") cb(); }
   destroy(err) {
@@ -7504,13 +7706,13 @@ export class Server extends net.Server {
       tlsSock.end = (data, enc, cb) => { tlsSockActivity = true; return rawSock.end(data, enc, cb); };
       const origDestroy = tlsSock.destroy.bind(tlsSock);
       tlsSock.destroy = (err) => { rawSock.destroy(); return origDestroy(err); };
-      globalThis.queueMicrotask(() => {
+      globalThis.setTimeout(() => {
         try {
           this.emit("secureConnection", tlsSock);
         } catch (err) {
           Promise.reject(err);
         }
-      });
+      }, 0);
     });
   }
   listen(portOrOpts, host, backlog, cb) {

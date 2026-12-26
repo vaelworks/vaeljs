@@ -2901,6 +2901,24 @@ const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+const _ObjectCreate = Object.create;
+const _ObjectDefineProperty = Object.defineProperty;
+function _defData(obj, key, value, writable, enumerable, configurable) {
+  const d = _ObjectCreate(null);
+  d.value = value;
+  d.writable = writable;
+  d.enumerable = enumerable;
+  d.configurable = configurable;
+  _ObjectDefineProperty(obj, key, d);
+}
+function _defAccessor(obj, key, get, set, enumerable, configurable) {
+  const d = _ObjectCreate(null);
+  if (get !== undefined) d.get = get;
+  if (set !== undefined) d.set = set;
+  d.enumerable = enumerable;
+  d.configurable = configurable;
+  _ObjectDefineProperty(obj, key, d);
+}
 const _PropIsEnum = Object.prototype.propertyIsEnumerable;
 const _ToString = Object.prototype.toString;
 const _ArrayIsArray = Array.isArray;
@@ -2925,11 +2943,49 @@ const _strCharCodeAt = String.prototype.charCodeAt;
 const _strIndexOf = String.prototype.indexOf;
 const _strSlice = String.prototype.slice;
 const _strTrim = String.prototype.trim;
+const _StringFromCharCode = String.fromCharCode;
+const _StringValueOf = String.prototype.valueOf;
+const _NumberValueOf = Number.prototype.valueOf;
+const _NumberIsInteger = Number.isInteger;
+const _BooleanValueOf = Boolean.prototype.valueOf;
+const _BigIntValueOf = typeof BigInt !== "undefined" ? BigInt.prototype.valueOf : null;
+const _SymbolValueOf = Symbol.prototype.valueOf;
 const _arrJoin = Array.prototype.join;
 const _arrPush = Array.prototype.push;
 const _arrSort = Array.prototype.sort;
 const _PromiseCtor = Promise;
 const _PromiseThen = Promise.prototype.then;
+const _utilCleanSpeciesCtor = _ObjectCreate(null);
+if (typeof Symbol !== "undefined" && Symbol.species) _utilCleanSpeciesCtor[Symbol.species] = _PromiseCtor;
+const _utilCleanResolved = _PromiseCtor.resolve();
+_defData(_utilCleanResolved, "constructor", _utilCleanSpeciesCtor, false, false, false);
+const _bootProcExit = _procMod && typeof _procMod.exit === "function" ? _procMod.exit : null;
+const _bootProcEmit = _procMod && typeof _procMod.emit === "function" ? _procMod.emit : null;
+const _bootProcListenerCount = _procMod && typeof _procMod.listenerCount === "function" ? _procMod.listenerCount : null;
+const _bootStderr = _procMod && _procMod.stderr ? _procMod.stderr : null;
+const _bootStderrWrite = _bootStderr && typeof _bootStderr.write === "function" ? _bootStderr.write : null;
+function _scheduleMicro(fn) {
+  _PromiseThen.call(_utilCleanResolved, fn);
+}
+function _deliverCallbackUncaught(fn) {
+  _scheduleMicro(() => {
+    try {
+      fn();
+    } catch (err) {
+      try {
+        if (_bootProcListenerCount !== null && _bootProcEmit !== null && _bootProcListenerCount.call(_procMod, "uncaughtException") > 0) {
+          _bootProcEmit.call(_procMod, "uncaughtException", err);
+          return;
+        }
+      } catch {}
+      try {
+        const msg = err && typeof err.stack === "string" ? err.stack : _String(err);
+        if (_bootStderrWrite !== null) _bootStderrWrite.call(_bootStderr, msg + _LF);
+      } catch {}
+      if (_bootProcExit !== null) _bootProcExit.call(_procMod, 1);
+    }
+  });
+}
 const _AbortSignalCtor = typeof AbortSignal !== "undefined" ? AbortSignal : null;
 const _FinalizationRegistry = typeof FinalizationRegistry !== "undefined" ? FinalizationRegistry : null;
 const _HEXU2 = "0123456789ABCDEF";
@@ -3086,42 +3142,127 @@ try {
 // Promises minted by the engine itself (async functions) keep the
 // original constructor and degrade to <pending> in inspect.
 const _promiseStates = new WeakMap();
+function _finishPromiseRecord(record, state, value) {
+  if (!record || record.state !== "pending") return;
+  record.state = state;
+  record.value = value;
+  const listeners = record.listeners;
+  if (listeners !== null) {
+    record.listeners = null;
+    for (let i = 0; i < listeners.length; i++) {
+      const l = listeners[i];
+      const cb = state === "fulfilled" ? l.onFulfilled : l.onRejected;
+      if (typeof cb === "function") _scheduleMicro(() => cb(value));
+    }
+  }
+}
+function _observePromise(value, onFulfilled, onRejected) {
+  let rec = null;
+  try { rec = _promiseStates.get(value); } catch {}
+  if (rec) {
+    if (rec.state === "fulfilled") {
+      _scheduleMicro(() => onFulfilled(rec.value));
+      return;
+    }
+    if (rec.state === "rejected") {
+      _scheduleMicro(() => onRejected(rec.value));
+      return;
+    }
+    if (rec.listeners === null) rec.listeners = [];
+    _arrPush.call(rec.listeners, { onFulfilled, onRejected });
+    return;
+  }
+  if (value instanceof _PromiseCtor) {
+    _PromiseThen.call(value, onFulfilled, onRejected);
+    return;
+  }
+  if (value !== null && (typeof value === "object" || typeof value === "function")) {
+    let thenFn;
+    try { thenFn = value.then; } catch (e) { _scheduleMicro(() => onRejected(e)); return; }
+    if (typeof thenFn === "function") {
+      let called = false;
+      try {
+        thenFn.call(
+          value,
+          (v) => { if (!called) { called = true; _observePromise(v, onFulfilled, onRejected); } },
+          (e) => { if (!called) { called = true; onRejected(e); } },
+        );
+      } catch (e) {
+        if (!called) { called = true; _scheduleMicro(() => onRejected(e)); }
+      }
+      return;
+    }
+  }
+  _scheduleMicro(() => onFulfilled(value));
+}
 function _promiseRecordSettle(record, state, value) {
   if (!record || record.state !== "pending") return;
-  if (state === "rejected") { record.state = "rejected"; record.value = value; return; }
+  if (state === "rejected") { _finishPromiseRecord(record, "rejected", value); return; }
   if (value !== null && (typeof value === "object" || typeof value === "function")) {
+    let nestedRec = null;
+    try { nestedRec = _promiseStates.get(value); } catch {}
+    if (nestedRec) {
+      _observePromise(
+        value,
+        (v) => _promiseRecordSettle(record, "fulfilled", v),
+        (e) => _finishPromiseRecord(record, "rejected", e),
+      );
+      return;
+    }
     let thenFn = null;
-    try { thenFn = value.then; } catch (e) { record.state = "rejected"; record.value = e; return; }
+    try { thenFn = value.then; } catch (e) { _finishPromiseRecord(record, "rejected", e); return; }
     if (typeof thenFn === "function") {
       try {
-        _PromiseCtor.resolve(value).then(
-          (v) => { if (record.state === "pending") { record.state = "fulfilled"; record.value = v; } },
-          (e) => { if (record.state === "pending") { record.state = "rejected"; record.value = e; } },
+        _PromiseThen.call(
+          _PromiseCtor.resolve(value),
+          (v) => _finishPromiseRecord(record, "fulfilled", v),
+          (e) => _finishPromiseRecord(record, "rejected", e),
         );
       } catch {}
       return;
     }
   }
-  record.state = "fulfilled";
-  record.value = value;
+  _finishPromiseRecord(record, "fulfilled", value);
 }
 function _TrackedPromiseCtor(executor) {
   if (!new.target) throw new TypeError("Promise constructor cannot be invoked without 'new'");
-  if (typeof executor !== "function") return new _PromiseCtor(executor);
-  const record = { state: "pending", value: undefined };
-  const promise = new _PromiseCtor((resolve, reject) => {
-    const trackedResolve = (v) => { _promiseRecordSettle(record, "fulfilled", v); resolve(v); };
-    const trackedReject = (e) => { _promiseRecordSettle(record, "rejected", e); reject(e); };
+  if (typeof executor !== "function") {
+    return new.target === _TrackedPromiseCtor
+      ? new _PromiseCtor(executor)
+      : Reflect.construct(_PromiseCtor, [executor], new.target);
+  }
+  const record = { state: "pending", value: undefined, listeners: null };
+  const exec = (resolve, reject) => {
+    let alreadyResolved = false;
+    const trackedResolve = (v) => {
+      if (alreadyResolved) return;
+      alreadyResolved = true;
+      _promiseRecordSettle(record, "fulfilled", v);
+      resolve(v);
+    };
+    const trackedReject = (e) => {
+      if (alreadyResolved) return;
+      alreadyResolved = true;
+      _promiseRecordSettle(record, "rejected", e);
+      reject(e);
+    };
     try {
       executor(trackedResolve, trackedReject);
     } catch (e) {
-      _promiseRecordSettle(record, "rejected", e);
-      reject(e);
+      if (!alreadyResolved) {
+        alreadyResolved = true;
+        _promiseRecordSettle(record, "rejected", e);
+        reject(e);
+      }
     }
-  });
+  };
+  const promise = new.target === _TrackedPromiseCtor
+    ? new _PromiseCtor(exec)
+    : Reflect.construct(_PromiseCtor, [exec], new.target);
   try { _promiseStates.set(promise, record); } catch {}
   return promise;
 }
+let _bootSpeciesGetter = null;
 try {
   const _promiseMarker = Symbol.for("vael.util.promiseTrackerInstalled");
   if (!globalThis.Promise || !globalThis.Promise[_promiseMarker]) {
@@ -3129,16 +3270,29 @@ try {
     Object.setPrototypeOf(_TrackedPromiseCtor, _PromiseCtor);
     try { Object.defineProperty(_TrackedPromiseCtor, "name", { value: "Promise", configurable: true }); } catch {}
     try {
+      if (typeof Symbol !== "undefined" && Symbol.species) {
+        const _speciesDesc = _ObjectGetOwnPropertyDescriptor(_PromiseCtor, Symbol.species);
+        if (_speciesDesc && typeof _speciesDesc.get === "function") _bootSpeciesGetter = _speciesDesc.get;
+        if (_speciesDesc && !_ObjectGetOwnPropertyDescriptor(_TrackedPromiseCtor, Symbol.species)) {
+          Object.defineProperty(_TrackedPromiseCtor, Symbol.species, _speciesDesc);
+        }
+      }
+    } catch {}
+    try {
       Object.defineProperty(_PromiseCtor.prototype, "constructor", { value: _TrackedPromiseCtor, writable: true, configurable: true, enumerable: false });
     } catch {}
-    const _origResolve = _PromiseCtor.resolve;
     _TrackedPromiseCtor.resolve = function (value) {
       if (value !== null && (typeof value === "object" || typeof value === "function")) {
-        let isPromise = false;
-        try { isPromise = value instanceof _PromiseCtor; } catch { isPromise = false; }
-        if (isPromise) return value;
+        let same = false;
+        try { same = value instanceof _PromiseCtor && value.constructor === this; } catch { same = false; }
+        if (same) return value;
       }
-      return _origResolve.call(_TrackedPromiseCtor, value);
+      const C = this;
+      return new C((resolve) => resolve(value));
+    };
+    _TrackedPromiseCtor.reject = function (reason) {
+      const C = this;
+      return new C((_, reject) => reject(reason));
     };
     try { Object.defineProperty(_TrackedPromiseCtor, _promiseMarker, { value: true, enumerable: false }); } catch {}
     globalThis.Promise = _TrackedPromiseCtor;
@@ -3434,6 +3588,15 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
     if (_ArrayIsArray(value)) return "[Array]";
     if (value instanceof Map) return "[Map]";
     if (value instanceof Set) return "[Set]";
+    const proto = _ObjectGetPrototypeOf(value);
+    if (proto !== null && proto !== Object.prototype) {
+      const ctorDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
+      if (ctorDesc && _ObjectHasOwn.call(ctorDesc, "value") && typeof ctorDesc.value === "function") {
+        const nameDesc = _ObjectGetOwnPropertyDescriptor(ctorDesc.value, "name");
+        const rawCtorName = nameDesc && _ObjectHasOwn.call(nameDesc, "value") && typeof nameDesc.value === "string" ? nameDesc.value : "";
+        if (rawCtorName) return "[" + _escapeName(rawCtorName) + "]";
+      }
+    }
     return "[Object]";
   }
 
@@ -3519,11 +3682,11 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
 
   const tag = _ToString.call(value);
   if (tag === "[object Number]" || tag === "[object Boolean]" || tag === "[object String]" || tag === "[object BigInt]" || tag === "[object Symbol]") {
-    const prim = tag === "[object Number]" ? Number.prototype.valueOf.call(value)
-      : tag === "[object Boolean]" ? Boolean.prototype.valueOf.call(value)
-      : tag === "[object String]" ? String.prototype.valueOf.call(value)
-      : tag === "[object BigInt]" ? BigInt.prototype.valueOf.call(value)
-      : Symbol.prototype.valueOf.call(value);
+    const prim = tag === "[object Number]" ? _NumberValueOf.call(value)
+      : tag === "[object Boolean]" ? _BooleanValueOf.call(value)
+      : tag === "[object String]" ? _StringValueOf.call(value)
+      : tag === "[object BigInt]" ? _BigIntValueOf.call(value)
+      : _SymbolValueOf.call(value);
     const typeName = tag.slice(8, -1);
     const inner = _inspectValue(prim, opts, depth + 1, ancestors, refMap, budget);
     const base = "[" + typeName + ": " + inner + "]";
@@ -4064,12 +4227,19 @@ try {
     const _origDecode = _tdProto.decode;
     const _checkedDecode = function (input, options) {
       if (input !== undefined) {
+        const isSab = typeof SharedArrayBuffer !== "undefined"
+          && (input instanceof SharedArrayBuffer || (_ArrayBufferIsView(input) && input.buffer instanceof SharedArrayBuffer));
         const ok = input instanceof ArrayBuffer
-          || (typeof SharedArrayBuffer !== "undefined" && input instanceof SharedArrayBuffer)
+          || isSab
           || _ArrayBufferIsView(input);
         if (!ok) {
           const err = new _TypeError('The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.');
           err.code = "ERR_INVALID_ARG_TYPE";
+          throw err;
+        }
+        if (isSab && input.byteLength > 64 * 1024 * 1024) {
+          const err = new _RangeError("TextDecoder input exceeds 64 MiB byte limit");
+          err.code = "ERR_OUT_OF_RANGE";
           throw err;
         }
       }
@@ -4114,7 +4284,7 @@ export function promisify(fn) {
   }
   Object.setPrototypeOf(promisified, Object.getPrototypeOf(fn));
   _copyFunctionStatics(fn, promisified);
-  Object.defineProperty(promisified, "name", { value: fn.name, configurable: true });
+  _defData(promisified, "name", fn.name, false, false, true);
   return promisified;
 }
 promisify.custom = Symbol.for("nodejs.util.promisify.custom");
@@ -4128,25 +4298,31 @@ export function callbackify(fn) {
     if (typeof cb !== "function") {
       throw _errInvalidArgType("callback", "a function", cb);
     }
-    Promise.resolve()
-      .then(() => fn.apply(this, args))
-      .then(
-        (res) => cb(null, res),
-        (err) => {
-          if (!err) {
-            const wrapped = new _Error("Promise was rejected with falsy value");
-            wrapped.code = "ERR_FALSY_VALUE_REJECTION";
-            wrapped.reason = err;
-            cb(wrapped);
-          } else {
-            cb(err);
-          }
-        }
-      );
+    const deliverFulfilled = (res) => {
+      _deliverCallbackUncaught(() => cb(null, res));
+    };
+    const deliverRejected = (err) => {
+      let reason = err;
+      if (!reason) {
+        const wrapped = new _Error("Promise was rejected with falsy value");
+        wrapped.code = "ERR_FALSY_VALUE_REJECTION";
+        wrapped.reason = err;
+        reason = wrapped;
+      }
+      _deliverCallbackUncaught(() => cb(reason));
+    };
+    let result;
+    try {
+      result = fn.apply(this, args);
+    } catch (e) {
+      deliverRejected(e);
+      return;
+    }
+    _observePromise(result, deliverFulfilled, deliverRejected);
   }
   Object.setPrototypeOf(callbackified, Object.getPrototypeOf(fn));
   _copyFunctionStatics(fn, callbackified);
-  Object.defineProperty(callbackified, "name", { value: (fn.name || "") + "Callbackified", configurable: true });
+  _defData(callbackified, "name", (fn.name || "") + "Callbackified", false, false, true);
   return callbackified;
 }
 
@@ -4462,9 +4638,9 @@ export function parseEnv(content) {
       const c = cc(raw, i);
       if (c === 92 && i + 1 < raw.length) {
         const n = cc(raw, i + 1);
-        if (n === 110) { res += String.fromCharCode(10); i++; continue; }
-        if (n === 114) { res += String.fromCharCode(13); i++; continue; }
-        if (n === 116) { res += String.fromCharCode(9); i++; continue; }
+        if (n === 110) { res += _StringFromCharCode(10); i++; continue; }
+        if (n === 114) { res += _StringFromCharCode(13); i++; continue; }
+        if (n === 116) { res += _StringFromCharCode(9); i++; continue; }
         if (n === 92 || n === 34 || n === 39) { res += _strSlice.call(raw, i + 1, i + 2); i++; continue; }
       }
       res += _strSlice.call(raw, i, i + 1);
@@ -4570,11 +4746,11 @@ export function parseEnv(content) {
       }
     }
     if (quoteStarted && !quoteClosed) continue;
-    processLogical(_arrJoin.call(chunks, String.fromCharCode(10)));
+    processLogical(_arrJoin.call(chunks, _StringFromCharCode(10)));
     hasChunks = false;
     chunks = [];
   }
-  if (hasChunks) processLogical(_arrJoin.call(chunks, String.fromCharCode(10)));
+  if (hasChunks) processLogical(_arrJoin.call(chunks, _StringFromCharCode(10)));
   return out;
 }
 
@@ -4797,14 +4973,18 @@ function _deepStrictEqualIter(a0, b0, skipProto, initialSeen) {
       if (_ToString.call(b) !== tagA) return false;
       let valA;
       let valB;
-      if (tagA === "[object Number]") { valA = Number.prototype.valueOf.call(a); valB = Number.prototype.valueOf.call(b); }
-      else if (tagA === "[object Boolean]") { valA = Boolean.prototype.valueOf.call(a); valB = Boolean.prototype.valueOf.call(b); }
-      else if (tagA === "[object String]") { valA = String.prototype.valueOf.call(a); valB = String.prototype.valueOf.call(b); }
-      else if (tagA === "[object BigInt]") { valA = BigInt.prototype.valueOf.call(a); valB = BigInt.prototype.valueOf.call(b); }
-      else { valA = Symbol.prototype.valueOf.call(a); valB = Symbol.prototype.valueOf.call(b); }
+      if (tagA === "[object Number]") { valA = _NumberValueOf.call(a); valB = _NumberValueOf.call(b); }
+      else if (tagA === "[object Boolean]") { valA = _BooleanValueOf.call(a); valB = _BooleanValueOf.call(b); }
+      else if (tagA === "[object String]") { valA = _StringValueOf.call(a); valB = _StringValueOf.call(b); }
+      else if (tagA === "[object BigInt]") {
+        if (!_BigIntValueOf) return false;
+        valA = _BigIntValueOf.call(a);
+        valB = _BigIntValueOf.call(b);
+      }
+      else { valA = _SymbolValueOf.call(a); valB = _SymbolValueOf.call(b); }
       if (!_ObjectIs(valA, valB)) return false;
-      const boxedKeysA = _ObjectKeys(a).filter((k) => !(tagA === "[object String]" && String(Number(k)) === k));
-      const boxedKeysB = _ObjectKeys(b).filter((k) => !(tagA === "[object String]" && String(Number(k)) === k));
+      const boxedKeysA = _ObjectKeys(a).filter((k) => !(tagA === "[object String]" && _String(_Number(k)) === k));
+      const boxedKeysB = _ObjectKeys(b).filter((k) => !(tagA === "[object String]" && _String(_Number(k)) === k));
       if (boxedKeysA.length !== boxedKeysB.length) return false;
       for (let i = 0; i < boxedKeysA.length; i++) {
         const bk = boxedKeysA[i];
@@ -4840,8 +5020,8 @@ function _deepStrictEqualIter(a0, b0, skipProto, initialSeen) {
       let elemsOk = true;
       for (let i = 0; i < a.length; i++) if (!_ObjectIs(a[i], b[i])) { elemsOk = false; break; }
       if (!elemsOk) return false;
-      const taKeysA = _ObjectKeys(a).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0));
-      const taKeysB = _ObjectKeys(b).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0));
+      const taKeysA = _ObjectKeys(a).filter((k) => !(_String(_Number(k)) === k && _NumberIsInteger(_Number(k)) && _Number(k) >= 0));
+      const taKeysB = _ObjectKeys(b).filter((k) => !(_String(_Number(k)) === k && _NumberIsInteger(_Number(k)) && _Number(k) >= 0));
       if (taKeysA.length !== taKeysB.length) return false;
       for (let i = 0; i < taKeysA.length; i++) {
         const kk = taKeysA[i];
@@ -5202,6 +5382,15 @@ function _deferred() {
   const promise = new _PromiseCtor((res, rej) => { resolveFn = res; rejectFn = rej; });
   return { promise, resolve: resolveFn, reject: rejectFn };
 }
+function _resolveDeferred(d, result) {
+  let rec = null;
+  try { rec = _promiseStates.get(result); } catch {}
+  if (rec) {
+    _observePromise(result, (v) => _resolveDeferred(d, v), (e) => d.reject(e));
+    return;
+  }
+  d.resolve(result);
+}
 function _validateWait(wait) {
   if (wait === undefined) return 0;
   if (typeof wait !== "number" || Number.isNaN(wait)) throw _errInvalidArgType("wait", "a number", wait);
@@ -5273,7 +5462,7 @@ export function debounce(fn, wait, options) {
       for (let i = 0; i < entries.length; i++) entries[i].reject(e);
       return;
     }
-    for (let i = 0; i < entries.length; i++) entries[i].resolve(result);
+    for (let i = 0; i < entries.length; i++) _resolveDeferred(entries[i], result);
   }
   function debounced(...args) {
     if (signal && signal.aborted) return _PromiseCtor.reject(_abortErrFromSignal(signal));
@@ -5294,7 +5483,7 @@ export function debounce(fn, wait, options) {
         d.reject(e);
         return d.promise;
       }
-      d.resolve(result);
+      _resolveDeferred(d, result);
       return d.promise;
     }
     const d = _deferred();
@@ -5333,16 +5522,8 @@ export function debounce(fn, wait, options) {
     }
     return undefined;
   };
-  Object.defineProperty(debounced, "pending", {
-    configurable: true,
-    enumerable: true,
-    get() { return pendingList.length > 0 ? pendingList[pendingList.length - 1].promise : null; },
-  });
-  Object.defineProperty(debounced, "pendingCount", {
-    configurable: true,
-    enumerable: true,
-    get() { return pendingList.length; },
-  });
+  _defAccessor(debounced, "pending", () => (pendingList.length > 0 ? pendingList[pendingList.length - 1].promise : null), undefined, true, true);
+  _defAccessor(debounced, "pendingCount", () => pendingList.length, undefined, true, true);
   if (signal) {
     try { signal.addEventListener("abort", () => { debounced.cancel(); }, { once: true }); } catch {}
   }
@@ -5358,8 +5539,8 @@ export function throttle(fn, limit, interval, options) {
     throw e;
   }
   if (typeof interval !== "number" || Number.isNaN(interval)) throw _errInvalidArgType("interval", "a number", interval);
-  if (!Number.isFinite(interval) || interval <= 0) {
-    const e = new _RangeError('The value of "interval" is out of range. It must be > 0');
+  if (!Number.isFinite(interval) || interval < 0) {
+    const e = new _RangeError('The value of "interval" is out of range. It must be >= 0');
     e.code = "ERR_OUT_OF_RANGE";
     throw e;
   }
@@ -5399,7 +5580,7 @@ export function throttle(fn, limit, interval, options) {
       entry.deferred.reject(e);
       return;
     }
-    entry.deferred.resolve(result);
+    _resolveDeferred(entry.deferred, result);
     const isThenable = result !== null && (typeof result === "object" || typeof result === "function") && typeof result.then === "function";
     if (isThenable) {
       let finished = false;
@@ -5409,7 +5590,7 @@ export function throttle(fn, limit, interval, options) {
         active -= 1;
         drain();
       };
-      try { _PromiseThen.call(_PromiseCtor.resolve(result), onDone, onDone); } catch { onDone(); }
+      try { _observePromise(result, onDone, onDone); } catch { onDone(); }
     } else {
       active -= 1;
     }
@@ -5441,7 +5622,7 @@ export function throttle(fn, limit, interval, options) {
     scheduleDrain();
     return deferred.promise;
   };
-  Object.defineProperty(throttled, "name", { value: "", configurable: true });
+  _defData(throttled, "name", "", false, false, true);
   throttled.cancel = function () {
     if (timer !== null) { clearTimeout(timer); timer = null; }
     const entries = [...queue];
@@ -5454,21 +5635,9 @@ export function throttle(fn, limit, interval, options) {
   throttled.hasImmediateCapacity = function () {
     return queue.length === 0 && hasCapacity(Date.now());
   };
-  Object.defineProperty(throttled, "pending", {
-    configurable: true,
-    enumerable: true,
-    get() { return queue.length > 0 ? queue[queue.length - 1].deferred.promise : null; },
-  });
-  Object.defineProperty(throttled, "pendingCount", {
-    configurable: true,
-    enumerable: true,
-    get() { return queue.length; },
-  });
-  Object.defineProperty(throttled, "activeCount", {
-    configurable: true,
-    enumerable: true,
-    get() { return active; },
-  });
+  _defAccessor(throttled, "pending", () => (queue.length > 0 ? queue[queue.length - 1].deferred.promise : null), undefined, true, true);
+  _defAccessor(throttled, "pendingCount", () => queue.length, undefined, true, true);
+  _defAccessor(throttled, "activeCount", () => active, undefined, true, true);
   if (signal) {
     try { signal.addEventListener("abort", () => { throttled.cancel(); }, { once: true }); } catch {}
   }
@@ -5580,12 +5749,25 @@ export const isArray = _ArrayIsArray;
 function _noop() {}
 export function markPromiseAsHandled(p) {
   if (!(p instanceof _PromiseCtor)) throw _errInvalidArgType("promise", "an instance of Promise", p);
+  let speciesUntampered = false;
   try {
-    const derived = _PromiseThen.call(p, undefined, _noop);
-    if (derived && typeof derived.catch === "function") derived.catch(_noop);
-  } catch {
-    try { p.catch(_noop); } catch {}
+    if (_bootSpeciesGetter !== null && typeof Symbol !== "undefined" && Symbol.species) {
+      const sd = _ObjectGetOwnPropertyDescriptor(_TrackedPromiseCtor, Symbol.species);
+      if (sd && sd.get === _bootSpeciesGetter && !_ObjectHasOwn.call(p, "constructor") && _ObjectGetPrototypeOf(p) === _PromiseCtor.prototype) {
+        speciesUntampered = true;
+      }
+    }
+  } catch {}
+  if (speciesUntampered) {
+    try { _PromiseThen.call(p, undefined, _noop); } catch {}
+    return;
   }
+  let tracked = false;
+  try { tracked = _promiseStates.has(p); } catch {}
+  if (tracked) return;
+  try {
+    _PromiseThen.call(p, undefined, _noop);
+  } catch {}
 }
 let _traceSigIntHandler = null;
 function traceSigInt() {
@@ -5636,9 +5818,9 @@ export function toUSVString(s) {
           continue;
         }
       }
-      out += String.fromCharCode(0xfffd);
+      out += _StringFromCharCode(0xfffd);
     } else if (c >= 0xdc00 && c <= 0xdfff) {
-      out += String.fromCharCode(0xfffd);
+      out += _StringFromCharCode(0xfffd);
     } else {
       out += str[i];
     }
@@ -5821,12 +6003,13 @@ export const types = {
   isArgumentsObject: (v) => {
     if (v === null || typeof v !== "object") return false;
     if (_proxyKind(v) !== 0) return false;
-    if (_ObjectHasOwn.call(v, Symbol.toStringTag)) return false;
-    try { if (_ToString.call(v) !== "[object Arguments]") return false; } catch { return false; }
     if (_ObjectGetPrototypeOf(v) !== Object.prototype) return false;
+    if (_ObjectHasOwn.call(v, Symbol.toStringTag)) return false;
+    if (_ObjectHasOwn.call(Object.prototype, Symbol.toStringTag)) return false;
     const lenDesc = _ObjectGetOwnPropertyDescriptor(v, "length");
     if (!lenDesc || !("value" in lenDesc) || typeof lenDesc.value !== "number" || !Number.isInteger(lenDesc.value) || lenDesc.value < 0) return false;
     if (_ObjectGetOwnPropertyDescriptor(v, "callee") === undefined) return false;
+    try { if (_ToString.call(v) !== "[object Arguments]") return false; } catch { return false; }
     return true;
   },
   isAsyncFunction: (v) => {
@@ -5874,11 +6057,11 @@ export const types = {
     const d = _ObjectGetOwnPropertyDescriptor(v, Symbol.toStringTag);
     return Boolean(d && d.value === "Module" && !d.writable && !d.enumerable && !d.configurable);
   },
-  isBooleanObject: (v) => { if (typeof v !== "object" || v === null) return false; try { Boolean.prototype.valueOf.call(v); return true; } catch { return false; } },
-  isNumberObject: (v) => { if (typeof v !== "object" || v === null) return false; try { Number.prototype.valueOf.call(v); return true; } catch { return false; } },
-  isStringObject: (v) => { if (typeof v !== "object" || v === null) return false; try { String.prototype.valueOf.call(v); return true; } catch { return false; } },
-  isSymbolObject: (v) => { if (typeof v !== "object" || v === null) return false; try { Symbol.prototype.valueOf.call(v); return true; } catch { return false; } },
-  isBigIntObject: (v) => { if (typeof v !== "object" || v === null) return false; try { BigInt.prototype.valueOf.call(v); return true; } catch { return false; } },
+  isBooleanObject: (v) => { if (typeof v !== "object" || v === null) return false; try { _BooleanValueOf.call(v); return true; } catch { return false; } },
+  isNumberObject: (v) => { if (typeof v !== "object" || v === null) return false; try { _NumberValueOf.call(v); return true; } catch { return false; } },
+  isStringObject: (v) => { if (typeof v !== "object" || v === null) return false; try { _StringValueOf.call(v); return true; } catch { return false; } },
+  isSymbolObject: (v) => { if (typeof v !== "object" || v === null) return false; try { _SymbolValueOf.call(v); return true; } catch { return false; } },
+  isBigIntObject: (v) => { if (typeof v !== "object" || v === null || !_BigIntValueOf) return false; try { _BigIntValueOf.call(v); return true; } catch { return false; } },
   isBoxedPrimitive: (v) =>
     types.isBooleanObject(v) || types.isNumberObject(v) || types.isStringObject(v) || types.isSymbolObject(v) || types.isBigIntObject(v),
   isSharedArrayBuffer: (v) => typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer,
@@ -6040,6 +6223,8 @@ const _strSlice = String.prototype.slice;
 const _strCharCodeAt = String.prototype.charCodeAt;
 const _strSplit = String.prototype.split;
 const _StringValueOf = String.prototype.valueOf;
+const _StringFromCharCode = String.fromCharCode;
+const _StringFromCodePoint = String.fromCodePoint;
 const _arrJoin = Array.prototype.join;
 const _arrPush = Array.prototype.push;
 const _ObjectKeys = Object.keys;
@@ -6075,7 +6260,7 @@ function _replacePlus(str) {
 
 function _bytesToLatin1String(bytes) {
   let out = "";
-  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 0xff);
+  for (let i = 0; i < bytes.length; i++) out += _StringFromCharCode(bytes[i] & 0xff);
   return out;
 }
 
@@ -6087,15 +6272,15 @@ function _decodeUtf8Lenient(bytes) {
   let out = "";
   let i = 0;
   const n = bytes.length;
-  const FFFD = String.fromCharCode(0xfffd);
+  const FFFD = _StringFromCharCode(0xfffd);
   while (i < n) {
     const b0 = bytes[i];
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
+      out += _StringFromCharCode(b0);
       i++;
     } else if (b0 >= 0xc2 && b0 <= 0xdf) {
       if (i + 1 < n && (bytes[i + 1] & 0xc0) === 0x80) {
-        out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+        out += _StringFromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
         i += 2;
       } else {
         out += FFFD;
@@ -6106,7 +6291,7 @@ function _decodeUtf8Lenient(bytes) {
         const b1 = bytes[i + 1];
         const valid = !(b0 === 0xe0 && b1 < 0xa0) && !(b0 === 0xed && b1 >= 0xa0);
         if (valid) {
-          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+          out += _StringFromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
           i += 3;
           continue;
         }
@@ -6119,7 +6304,7 @@ function _decodeUtf8Lenient(bytes) {
         const valid = !(b0 === 0xf0 && b1 < 0x90) && !(b0 === 0xf4 && b1 >= 0x90);
         if (valid) {
           const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
-          out += String.fromCodePoint(cp);
+          out += _StringFromCodePoint(cp);
           i += 4;
           continue;
         }
