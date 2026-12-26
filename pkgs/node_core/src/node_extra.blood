@@ -4606,9 +4606,11 @@ function _ntAlsSnapshot() {
   return snap;
 }
 
+const _ntReflectApply = Reflect.apply;
+const _ntOrigThenCall = Function.prototype.call;
 function _ntRunWithAls(snap, cb, args) {
   if (!snap || snap.length === 0) {
-    cb.apply(undefined, args);
+    _ntReflectApply(cb, undefined, args);
     return;
   }
   const saved = [];
@@ -4678,10 +4680,10 @@ function _installNextTickHop() {
         if (typeof cb !== "function") return cb;
         return function () {
           if (_ntQueue.length > 0 && !_ntDraining) _drainNextTicks();
-          return cb.apply(this, arguments);
+          return _ntReflectApply(cb, this, arguments);
         };
       }
-      return origThen.call(this, wrap(onFulfilled), wrap(onRejected));
+      return _ntOrigThenCall.call(origThen, this, wrap(onFulfilled), wrap(onRejected));
     }
     try { Object.defineProperty(thenPatched, marker, { value: true }); } catch {}
     P.prototype.then = thenPatched;
@@ -5937,6 +5939,16 @@ function _checkTimeRangeFs(ms, p, op) {
 // shell-exec channel used for ln/touch fallbacks). Chunk size keeps both
 // the op8 argument and the shell command well under the cap.
 function _writeAllTextFs(fp, text) {
+  if (typeof globalThis.__vael_op !== "function") {
+    const wtFs = globalThis[Symbol.for("__vael_wt_fs_bridge__")];
+    if (typeof wtFs === "function") {
+      if (typeof text === "string" && text.length > 32768) {
+        throw _fsErr("EFBIG", "EFBIG: file too large for worker fs bridge, write '" + fp + "'");
+      }
+      wtFs("writeFile", fp, text);
+      return;
+    }
+  }
   if (typeof text !== "string" || text.length <= 32768 || _isWinFs()) {
     globalThis.__vael_op(8, fp, text);
     return;
@@ -6303,6 +6315,15 @@ export function renameSync(src, dst) {
   const d = _pathStr(dst, "newPath");
   const ss = _shallowResolve(s);
   const dd = _shallowResolve(d);
+  if (typeof globalThis.__vael_op !== "function") {
+    const wtFs = globalThis[Symbol.for("__vael_wt_fs_bridge__")];
+    if (typeof wtFs === "function") {
+      wtFs("rename", ss, dd);
+      _moveRegistries(ss, dd);
+      if (ss !== s || dd !== d) _moveRegistries(s, d);
+      return;
+    }
+  }
   try {
     globalThis.__vael_op(39, "rename", ss, dd);
   } catch (e) {
@@ -7145,7 +7166,7 @@ export class ReadStream extends _MiniEmitter {
     const self = this;
     // Schedule the open job on the captured clean queue (never the
     // mutable global Promise.resolve/then machinery), replaying the
-    // creation-time ALS snapshot around it like _scheduleCb does.
+    // creation-time ALS snapshot around it like _scheduleWork does.
     const openSnap = _alsSnapshotFs();
     _fsQueueMicrotask(() => _alsRunFs(openSnap, () => {
       if (self._destroyedEarly) { self.pending = false; return; }
@@ -7965,16 +7986,29 @@ function _alsRunFs(snap, fn) {
   }
 }
 
+// Internal FS work always runs on the boot-captured microtask queue so
+// guest mutations of globalThis.queueMicrotask cannot hijack or skip it.
+function _scheduleWork(task) {
+  const snap = _alsSnapshotFs();
+  _fsQueueMicrotask(() => _alsRunFs(snap, task));
+}
+
+// Final user callback delivery uses globalThis.queueMicrotask when callable
+// (falling back to _fsQueueMicrotask) so test spies on queueMicrotask can
+// observe escaped user callback throws without exposing internal work.
 function _scheduleCb(task) {
   const snap = _alsSnapshotFs();
-  // Captured clean-promise queue: never consults the mutable
-  // global queueMicrotask / Promise.prototype.then / species.
-  _fsQueueMicrotask(() => _alsRunFs(snap, task));
+  const qm = globalThis.queueMicrotask;
+  if (typeof qm === "function") {
+    qm(() => _alsRunFs(snap, task));
+  } else {
+    _fsQueueMicrotask(() => _alsRunFs(snap, task));
+  }
 }
 
 function _asyncCb(fn, cb) {
   if (typeof cb !== "function") throw _typedErr(TypeError, "ERR_INVALID_ARG_TYPE", "The callback argument must be of type function.");
-  _scheduleCb(() => {
+  _scheduleWork(() => {
     let result;
     let error;
     let failed = false;
@@ -7994,7 +8028,7 @@ function _asyncCb(fn, cb) {
 
 function _asyncCbErrOnly(fn, cb) {
   if (typeof cb !== "function") throw _typedErr(TypeError, "ERR_INVALID_ARG_TYPE", "The callback argument must be of type function.");
-  _scheduleCb(() => {
+  _scheduleWork(() => {
     let error = null;
     try {
       const r = fn();
@@ -8367,7 +8401,7 @@ function _executeRead(parsed) {
 
 export function read(fd, ...args) {
   const parsed = _parseReadCall([fd, ...args], true);
-  _scheduleCb(() => {
+  _scheduleWork(() => {
     let n = 0;
     let error = null;
     try { n = _executeRead(parsed); } catch (e) { error = e; }
@@ -8452,7 +8486,7 @@ function _executeWrite(parsed) {
 
 export function write(fd, ...args) {
   const parsed = _parseWriteCall([fd, ...args], true);
-  _scheduleCb(() => {
+  _scheduleWork(() => {
     let n = 0;
     let error = null;
     try { n = _executeWrite(parsed); } catch (e) { error = e; }

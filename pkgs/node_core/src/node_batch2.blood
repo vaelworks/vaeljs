@@ -41,6 +41,7 @@ const _PromiseResolve = Promise.resolve;
 const _PromiseThen = Promise.prototype.then;
 const _ObjectDefinePropertyT = Object.defineProperty;
 const _ObjectKeysT = Object.keys;
+const _ReflectApplyT = Reflect.apply;
 const _setValuesT = Function.prototype.call.bind(Set.prototype.values);
 const _setIterNextT = Function.prototype.call.bind(Object.getPrototypeOf(new Set().values()).next);
 const _driverCleanCtor = Object.create(null);
@@ -368,13 +369,32 @@ class Timeout {
     this._pubId = 0;
     this._nativeId = null;
     this._fired = false;
-    this._counted = true;
+    this._counted = false;
     this._alsSnap = _alsSnapshotT();
     this._telSnap = _telSnapshotT();
     this._arm();
   }
   _arm() {
     if (this._destroyed) return;
+    // In synchronous worker turns (op 40), long timers (>300ms) must not park
+    // the QuickJS event loop for tens of seconds; signal listening and yield
+    // without leaking _activeCount.
+    if (typeof globalThis.__vael_worker_msg_count === "function" && this._delay > 300) {
+      const reportPark = globalThis[Symbol.for("__vael_wt_report_parked_timer__")];
+      if (typeof reportPark === "function") {
+        try { reportPark(); } catch {}
+      }
+      if (this._counted) {
+        this._counted = false;
+        _activeCount = Math.max(0, _activeCount - 1);
+      }
+      this._nativeId = null;
+      return;
+    }
+    if (!this._counted) {
+      this._counted = true;
+      _activeCount++;
+    }
     // Repeating timers arm the next tick with a fresh timeout BEFORE the
     // callback runs (see _fire), so a busy callback cannot drift the
     // period: inter-tick deltas stay at the configured delay.
@@ -423,7 +443,7 @@ class Timeout {
         }
         _driverEnqueueMicrotask(() => {
           try {
-            cb.apply(this, args || []);
+            _ReflectApplyT(cb, this, args || []);
           } catch (err) {
             const proc = _timersProc();
             if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
@@ -445,7 +465,7 @@ class Timeout {
         // promise chain carry the context across the await from here.
         if (useAls) _alsScheduleReinstallT(snap, prevAls, 1, true);
         try {
-          cb.apply(this, args || []);
+          _ReflectApplyT(cb, this, args || []);
         } catch (err) {
           const proc = _timersProc();
           if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
@@ -492,8 +512,6 @@ class Timeout {
     if (this._destroyed) return this;
     if (this._fired) {
       this._fired = false;
-      this._counted = true;
-      _activeCount++;
       if (this._pubId > 0) _coercedIds.set(this._pubId, this);
       this._arm();
       return this;
@@ -527,7 +545,6 @@ export function setTimeout(fn, delay, ...args) {
     throw err;
   }
   const d = _coerceDelay(delay);
-  _activeCount++;
   return new Timeout(fn, d, args, false);
 }
 
@@ -569,7 +586,6 @@ export function setInterval(fn, delay, ...args) {
     throw err;
   }
   const d = _coerceDelay(delay);
-  _activeCount++;
   return new Timeout(fn, d, args, true);
 }
 
@@ -6695,6 +6711,11 @@ const _strIndexOf = String.prototype.indexOf;
 const _strSlice = String.prototype.slice;
 const _strLastIndexOf = String.prototype.lastIndexOf;
 const _TypeError = TypeError;
+const _modRawOp = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectHasOwn = Object.prototype.hasOwnProperty;
+const _JSONParse = JSON.parse;
+const _Function = Function;
 
 function _err(Ctor, msg, code) {
   const e = new Ctor(msg);
@@ -7127,6 +7148,86 @@ export function findPackageJSON(specifier, base) {
   return _walkForPkg(startDir);
 }
 
+function _modGetBuiltin(spec) {
+  if (spec === "node:module" || spec === "module") return Module;
+  const vael = globalThis.Vael;
+  if (vael && typeof vael.getBuiltInModule === "function") {
+    const m = vael.getBuiltInModule(spec);
+    if (m !== undefined) return m;
+  }
+  try {
+    const symReg = globalThis[Symbol.for("__vael_node_builtins__")];
+    if (symReg && _ObjectHasOwn.call(symReg, spec)) return symReg[spec];
+  } catch {}
+  try {
+    const legReg = globalThis.__vaelNodeBuiltins;
+    if (legReg && _ObjectHasOwn.call(legReg, spec)) return legReg[spec];
+  } catch {}
+  return undefined;
+}
+
+function _modCjsExec(filename, dirname, source) {
+  if (_ObjectHasOwn.call(Module._cache, filename)) return Module._cache[filename].exports;
+  const mod = { id: filename, filename, loaded: false, parent: null, children: [], paths: [] };
+  _ObjectDefineProperty(mod, "exports", { __proto__: null, value: {}, writable: true, enumerable: true, configurable: true });
+  Module._cache[filename] = mod;
+  const localRequire = _makeOpRequire(filename);
+  const cjsProcess = _modGetBuiltin("node:process");
+  const cjsBufMod = _modGetBuiltin("node:buffer");
+  const cjsBuffer = (cjsBufMod && cjsBufMod.Buffer) || undefined;
+  try {
+    new _Function(
+      "exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "global",
+      source + "\\n//# sourceURL=" + filename
+    ).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, cjsProcess, cjsBuffer, globalThis);
+  } catch (e) {
+    delete Module._cache[filename];
+    throw e;
+  }
+  mod.loaded = true;
+  return mod.exports;
+}
+
+function _modResolveRaw(fromPath, spec, resolveOnly) {
+  try {
+    return _JSONParse(_modRawOp(46, String(fromPath || ""), String(spec), resolveOnly));
+  } catch (e) {
+    if (e && typeof e === "object" && !e.code) {
+      try { e.code = "MODULE_NOT_FOUND"; } catch {}
+    }
+    throw e;
+  }
+}
+
+function _modCjsRequire(fromPath, spec) {
+  const res = _modResolveRaw(fromPath, spec, false);
+  if (res.kind === "builtin") return _modGetBuiltin(res.spec);
+  if (res.kind === "json") {
+    if (_ObjectHasOwn.call(Module._cache, res.path)) return Module._cache[res.path].exports;
+    const mod = { id: res.path, filename: res.path, loaded: true, parent: null, children: [], paths: [] };
+    _ObjectDefineProperty(mod, "exports", { __proto__: null, value: _JSONParse(res.source), writable: true, enumerable: true, configurable: true });
+    Module._cache[res.path] = mod;
+    return mod.exports;
+  }
+  if (res.kind === "cjs") return _modCjsExec(res.path, res.dir, res.source);
+  throw _err(Error, "Cannot find module '" + String(spec) + "'", "MODULE_NOT_FOUND");
+}
+
+function _makeOpRequire(fname) {
+  function req(spec) {
+    return _modCjsRequire(fname, spec);
+  }
+  req.resolve = function resolve(spec) {
+    const res = _modResolveRaw(fname, spec, true);
+    if (res.kind === "builtin") return res.spec;
+    return res.path;
+  };
+  req.cache = Module._cache;
+  req.main = undefined;
+  req.extensions = _extensions;
+  return req;
+}
+
 export function createRequire(filename) {
   let hostFn = undefined;
   try {
@@ -7139,6 +7240,24 @@ export function createRequire(filename) {
     if (root && typeof root.createRequire === "function") hostFn = root.createRequire;
   }
   if (typeof hostFn === "function") return hostFn(filename);
+  if (typeof _modRawOp === "function") {
+    let fname;
+    if (filename instanceof URL || (filename && typeof filename === "object" && typeof filename.href === "string" && typeof filename.protocol === "string")) {
+      if (filename.protocol !== "file:") {
+        throw _err(_TypeError, "The argument 'filename' must be a file URL object, file URL string, or absolute path string.", "ERR_INVALID_ARG_VALUE");
+      }
+      fname = decodeURIComponent(filename.pathname);
+    } else if (typeof filename === "string") {
+      if (_strStartsWith.call(filename, "file://")) {
+        fname = decodeURIComponent(new URL(filename).pathname);
+      } else {
+        fname = filename;
+      }
+    } else {
+      throw _err(_TypeError, "The argument 'filename' must be a file URL object, file URL string, or absolute path string.", "ERR_INVALID_ARG_VALUE");
+    }
+    return _makeOpRequire(fname);
+  }
   throw _err(Error, "createRequire is not supported in this context", "ERR_UNSUPPORTED");
 }
 

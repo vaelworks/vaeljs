@@ -2666,10 +2666,16 @@ export async function rejects(asyncFn, error, message) {
   let caught;
   let rejected = false;
   try {
-    await p;
-  } catch (e) {
+    await p.then(
+      () => {},
+      (e) => {
+        rejected = true;
+        caught = e;
+      },
+    );
+  } catch (syncErr) {
     rejected = true;
-    caught = e;
+    caught = syncErr;
   }
   if (!rejected) _throwFailure({ operator: "rejects" }, finalMessage || "Missing expected rejection");
   if (parsed.stringMessage !== undefined) {
@@ -2693,13 +2699,25 @@ export async function doesNotReject(asyncFn, error, message) {
   const matcher = parsed.matcher;
   const finalMessage = parsed.message;
   const p = _promiseFromRejectsArg(asyncFn);
+  let caught;
+  let rejected = false;
   try {
-    await p;
-  } catch (e) {
-    if (parsed.stringMessage !== undefined || matcher === undefined || matcher === null || _matchesError(e, matcher)) {
-      _throwFailure({ actual: e, operator: "doesNotReject" }, finalMessage || ("Got unwanted rejection: " + _safeFormatVal(e)));
+    await p.then(
+      () => {},
+      (e) => {
+        rejected = true;
+        caught = e;
+      },
+    );
+  } catch (syncErr) {
+    rejected = true;
+    caught = syncErr;
+  }
+  if (rejected) {
+    if (parsed.stringMessage !== undefined || matcher === undefined || matcher === null || _matchesError(caught, matcher)) {
+      _throwFailure({ actual: caught, operator: "doesNotReject" }, finalMessage || ("Got unwanted rejection: " + _safeFormatVal(caught)));
     }
-    throw e;
+    throw caught;
   }
 }
 
