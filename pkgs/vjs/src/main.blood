@@ -38,7 +38,7 @@ Options:
   --deny-run          Deny subprocess execution
   --allow-remote      Allow remote npm auto-install (implies --allow-net)
   --allow-native      Allow native addons (FFI)
-  --local-cjs-root <dir>  Root directory for local CommonJS packages (validated; accepted for compatibility)
+  --local-cjs-root <dir>  Root directory for local CommonJS packages
   --no-config         Skip vaeljs.jsonc manifest discovery
   --node-globals      Enable Node.js globals (accepted for compatibility)
   --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
@@ -187,6 +187,20 @@ priv fn extract_process_exit_code(err_text: str) -> Option<u8> {
         off2 = val_start
     }
     .None
+}
+
+/// Reads `process.exitCode` from the `node:process` singleton published on
+/// `globalThis[Symbol.for("__vael_node_process__")]` (or `globalThis.process`),
+/// normalized modulo 256. Returns `0u8` when the value is unset, not an
+/// integer, or the probe evaluation fails for any reason.
+priv fn read_process_exit_code(rt: vaeljs.core.Runtime) -> u8 needs { vaeljs.v8.Native } {
+    let raw = rt.eval_script("(function(){var p=globalThis[Symbol.for(\"__vael_node_process__\")]||globalThis.process;if(p&&typeof p.exitCode===\"number\"&&Number.isInteger(p.exitCode)){return String(((p.exitCode%256)+256)%256);}return \"\";})()", "<process-exit-code>") catch {
+        vaeljs.core.Error.Engine { .. } => return 0u8,
+        vaeljs.core.Error.Io { .. } => return 0u8,
+        vaeljs.core.Error.UnsupportedFormat { .. } => return 0u8,
+        vaeljs.core.Error.Permission { .. } => return 0u8,
+    }
+    parse_exit_code_at(raw, 0u64, false) ?? 0u8
 }
 
 /// Returns true if `code` contains ES module syntax (`import`/`export`
@@ -740,6 +754,10 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             }
         }
         write_line(format_test_summary(total_passed, total_failed, total_skipped, total_count, file_errors))
+        if total_failed == 0 && file_errors == 0 && total_passed == 0 && total_skipped > 0 {
+            std.sys.Stdio.eprintln("vjs test: no tests ran (all $total_skipped skipped)")
+            return 1u8
+        }
         return if total_failed == 0 && file_errors == 0 { 0u8 } else { 1u8 }
     }
 
@@ -1046,7 +1064,6 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     }
 
     let _ = node_globals
-    let _ = local_cjs_root
     let manifest = vaeljs.manifest.Manifest.empty()
     let manifest_dir = "."
     if !no_config && vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
@@ -1056,7 +1073,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         }
     }
 
-    let rt = vaeljs.core.Runtime.with_manifest(perms, manifest, manifest_dir) catch {
+    let rt = vaeljs.core.Runtime.with_options(vaeljs.core.RuntimeOptions { permissions: perms.clone(), manifest, manifest_dir: manifest_dir.clone(), local_cjs_root }) catch {
         e => {
             std.sys.Stdio.eprintln("vjs: failed to start V8 runtime: ${std.text.show(e)}")
             return 1u8
@@ -1079,7 +1096,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             if ns != "{}" {
                 write_line(ns)
             }
-            return 0u8
+            return read_process_exit_code(rt)
         }
         let out = rt.eval_script(target, "<eval>") catch {
             e => {
@@ -1094,7 +1111,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         if out != "undefined" {
             write_line(out)
         }
-        return 0u8
+        return read_process_exit_code(rt)
     }
 
     if allow_remote && !is_eval {
@@ -1116,7 +1133,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             return 1u8
         }
     }
-    0u8
+    read_process_exit_code(rt)
 }
 
 /// Binary entry point for `vjs`.

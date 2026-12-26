@@ -7,8 +7,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <direct.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 #define VAEL_V8_OK             0
@@ -80,6 +82,10 @@ typedef const void *(*V8ResolveModuleCallback)(
 
 extern const char *v8__V8__GetVersion(void);
 extern void *v8__Platform__NewDefaultPlatform(int thread_pool_size, bool idle_task_support);
+extern bool v8__Platform__PumpMessageLoop(void *platform, void *isolate, bool wait_for_work);
+extern void v8__Isolate__EnqueueMicrotask(void *isolate, const void *function);
+extern const void *v8__Exception__Error(const void *message);
+extern const void *v8__Exception__TypeError(const void *message);
 extern void v8__V8__InitializePlatform(void *platform);
 extern void v8__V8__Initialize(void);
 
@@ -151,6 +157,7 @@ extern int v8__Module__InstantiateModule(
     void *source_callback);
 extern const void *v8__Module__Evaluate(const void *self, const void *context);
 extern const void *v8__Module__GetModuleNamespace(const void *self);
+extern int v8__Module__GetStatus(const void *self);
 
 extern const void *v8__String__NewFromUtf8(void *isolate, const char *data, int new_type, int length);
 extern int v8__String__Utf8Length(const void *self, void *isolate);
@@ -225,6 +232,35 @@ static void ensure_v8_initialized(void) {
 }
 #endif
 
+/* Drain platform foreground tasks (which deliver FinalizationRegistry
+ * cleanup callbacks) interleaved with microtask checkpoints. The caller
+ * must have the isolate entered. Bounded to avoid starving the embedder
+ * or looping forever on continuously rescheduling tasks. */
+static void vael_v8_pump_tasks(void *isolate) {
+    if (!isolate) return;
+    if (!g_v8_platform) {
+        v8__Isolate__PerformMicrotaskCheckpoint(isolate);
+        return;
+    }
+    for (int i = 0; i < 64; i++) {
+        bool did_work = v8__Platform__PumpMessageLoop(g_v8_platform, isolate, false);
+        v8__Isolate__PerformMicrotaskCheckpoint(isolate);
+        if (!did_work) break;
+    }
+}
+
+/* Pump only platform foreground tasks (no microtask checkpoint). Used at
+ * host-callback boundaries, where running promise microtasks early would
+ * disturb JS ordering, but platform tasks such as FinalizationRegistry
+ * cleanup callbacks must be delivered by the embedder or they starve
+ * until the next top-level drain point. */
+static void vael_v8_pump_platform_tasks(void *isolate) {
+    if (!isolate || !g_v8_platform) return;
+    for (int i = 0; i < 64; i++) {
+        if (!v8__Platform__PumpMessageLoop(g_v8_platform, isolate, false)) break;
+    }
+}
+
 typedef struct VaelV8ModuleEntry {
     char *name;
     char *source;
@@ -233,6 +269,11 @@ typedef struct VaelV8ModuleEntry {
 } VaelV8ModuleEntry;
 
 extern int v8__Module__ScriptId(const void *self);
+
+typedef struct VaelV8ScriptIdEntry {
+    int script_id;
+    char *url;
+} VaelV8ScriptIdEntry;
 
 typedef struct VaelV8Isolate {
     void *isolate;
@@ -245,6 +286,9 @@ typedef struct VaelV8Isolate {
     int root_mod_script_id;
     const char *root_mod_name;
     size_t root_mod_name_len;
+    VaelV8ScriptIdEntry *script_id_urls;
+    size_t script_id_url_count;
+    size_t script_id_url_cap;
 } VaelV8Isolate;
 
 static int write_bytes(const char *src, size_t src_len,
@@ -281,6 +325,159 @@ static char *dup_cstr(const uint8_t *data, size_t len) {
     }
     s[len] = '\0';
     return s;
+}
+
+static bool vael_is_scheme_char(char c, bool first) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+    if (first) return false;
+    return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+}
+
+/* Build a file:// URL from a filesystem path, percent-encoding bytes that
+ * cannot appear verbatim in a URL path ('#', '?', '%', ' ', and control
+ * bytes < 0x20 / 0x7f). On _WIN32 backslashes become '/'; on POSIX a
+ * backslash is percent-encoded ('%5C') so filenames containing '\'
+ * round-trip cleanly through URL parsers. Caller owns the returned string. */
+static char *vael_v8_file_url_dup(const char *path) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t plen = strlen(path);
+    char *url = (char *)malloc(plen * 3 + 8);
+    if (!url) return NULL;
+    memcpy(url, "file://", 7);
+    size_t at = 7;
+    for (size_t i = 0; i < plen; i++) {
+        unsigned char c = (unsigned char)path[i];
+#if defined(_WIN32)
+        if (c == '\\') {
+            url[at++] = '/';
+            continue;
+        }
+#else
+        if (c == '\\') {
+            url[at++] = '%';
+            url[at++] = hex[(c >> 4) & 0xf];
+            url[at++] = hex[c & 0xf];
+            continue;
+        }
+#endif
+        if (c == '#' || c == '?' || c == '%' || c == ' ' || c < 0x20 || c == 0x7f) {
+            url[at++] = '%';
+            url[at++] = hex[(c >> 4) & 0xf];
+            url[at++] = hex[c & 0xf];
+        } else {
+            url[at++] = (char)c;
+        }
+    }
+    url[at] = '\0';
+    return url;
+}
+
+/* Normalized import.meta.url for a module name: filesystem paths become
+ * file:// URLs (relative paths resolved against the cwd); '<...>'
+ * placeholder names and strings that already carry a URI scheme are
+ * returned unchanged. Caller owns the returned string. */
+static char *vael_v8_module_url_dup(const char *name, size_t name_len) {
+    char *copy = dup_cstr((const uint8_t *)(name ? name : ""), name_len);
+    if (!copy) return NULL;
+    if (name_len == 0 || copy[0] == '<') return copy;
+    bool is_windows_drive = name_len >= 3 && copy[1] == ':' &&
+        (copy[2] == '/' || copy[2] == '\\');
+    if (!is_windows_drive) {
+        for (size_t i = 0; i < name_len; i++) {
+            char c = copy[i];
+            if (c == ':') {
+                if (i > 0) return copy;
+                break;
+            }
+            if (c == '/' || c == '\\') break;
+            if (!vael_is_scheme_char(c, i == 0)) break;
+        }
+    }
+#if defined(_WIN32)
+    bool is_abs = copy[0] == '/' || copy[0] == '\\' || is_windows_drive;
+#else
+    /* On POSIX '\' is a plain filename byte, not a separator: a leading
+     * '\' does not make a path absolute, so relative paths such as
+     * "\rel/mod.mjs" resolve against getcwd() below (with '\'
+     * percent-encoded by vael_v8_file_url_dup). */
+    bool is_abs = copy[0] == '/' || is_windows_drive;
+#endif
+    /* A bare name with no path separator (e.g. an in-memory module
+     * registered as "dyn_mod.mjs") is not a filesystem path: keep it
+     * verbatim as its import.meta.url. Real relative paths (containing
+     * a separator) are resolved against the cwd below. */
+    if (!is_abs && !strchr(copy, '/') && !strchr(copy, '\\')) return copy;
+    char cwd_buf[4096];
+    if (!is_abs) {
+#if defined(_WIN32)
+        if (!_getcwd(cwd_buf, (int)sizeof(cwd_buf))) return copy;
+#else
+        if (!getcwd(cwd_buf, sizeof(cwd_buf))) return copy;
+#endif
+        size_t cwd_len = strlen(cwd_buf);
+        bool cwd_slash = cwd_len > 0 && (cwd_buf[cwd_len - 1] == '/' || cwd_buf[cwd_len - 1] == '\\');
+        size_t path_len = cwd_len + (cwd_slash ? 0 : 1) + name_len;
+        char *joined = (char *)malloc(path_len + 1);
+        if (!joined) return copy;
+        memcpy(joined, cwd_buf, cwd_len);
+        size_t at = cwd_len;
+        if (!cwd_slash) joined[at++] = '/';
+        memcpy(joined + at, copy, name_len + 1);
+        free(copy);
+        char *url = vael_v8_file_url_dup(joined);
+        free(joined);
+        return url;
+    }
+    {
+        char *url = vael_v8_file_url_dup(copy);
+        if (!url) return copy;
+        free(copy);
+        return url;
+    }
+}
+
+static void vael_v8_record_script_id_url(VaelV8Isolate *vis, int script_id,
+                                          const char *name, size_t name_len) {
+    if (!vis || script_id < 0 || !name) return;
+    char *url = vael_v8_module_url_dup(name, name_len);
+    if (!url) return;
+    for (size_t i = 0; i < vis->script_id_url_count; i++) {
+        if (vis->script_id_urls[i].script_id == script_id) {
+            free(vis->script_id_urls[i].url);
+            vis->script_id_urls[i].url = url;
+            return;
+        }
+    }
+    if (vis->script_id_url_count == vis->script_id_url_cap) {
+        size_t next_cap = vis->script_id_url_cap == 0 ? 16 : vis->script_id_url_cap * 2;
+        VaelV8ScriptIdEntry *next = (VaelV8ScriptIdEntry *)realloc(
+            vis->script_id_urls, next_cap * sizeof(VaelV8ScriptIdEntry));
+        if (!next) { free(url); return; }
+        vis->script_id_urls = next;
+        vis->script_id_url_cap = next_cap;
+    }
+    vis->script_id_urls[vis->script_id_url_count].script_id = script_id;
+    vis->script_id_urls[vis->script_id_url_count].url = url;
+    vis->script_id_url_count++;
+}
+
+static const char *vael_v8_lookup_script_id_url(VaelV8Isolate *vis, int script_id) {
+    if (!vis) return NULL;
+    for (size_t i = 0; i < vis->script_id_url_count; i++) {
+        if (vis->script_id_urls[i].script_id == script_id) {
+            return vis->script_id_urls[i].url;
+        }
+    }
+    return NULL;
+}
+
+static void vael_v8_clear_script_id_urls(VaelV8Isolate *vis) {
+    if (!vis) return;
+    for (size_t i = 0; i < vis->script_id_url_count; i++) {
+        free(vis->script_id_urls[i].url);
+        vis->script_id_urls[i].url = NULL;
+    }
+    vis->script_id_url_count = 0;
 }
 
 static const void *v8_str(void *isolate, const char *s, size_t len) {
@@ -364,6 +561,9 @@ static const void *compile_module_local(VaelV8Isolate *vis,
     v8__ScriptCompiler__Source__CONSTRUCT(source_buf, src_str, origin_buf, NULL);
     const void *mod = v8__ScriptCompiler__CompileModule(vis->isolate, source_buf, 0, 0);
     v8__ScriptCompiler__Source__DESTRUCT(source_buf);
+    if (mod) {
+        vael_v8_record_script_id_url(vis, v8__Module__ScriptId(mod), name, name_len);
+    }
     return mod;
 }
 
@@ -460,6 +660,28 @@ static void vael_v8_host_write(const void *info) {
     }
 }
 
+/* Native queueMicrotask: enqueue directly on V8's microtask queue.
+ * The JS fallback installed by the web-globals bootstrap
+ * (`Promise.resolve().then(fn)`) performs a `then` property lookup, so
+ * guest code that poisons Promise.prototype.then silently drops every
+ * queued microtask (breaking e.g. net.connect's completion) on V8,
+ * where no native queueMicrotask exists. Lite engines provide one
+ * natively, which is why this only diverged on V8. */
+static void vael_v8_queue_microtask(const void *info) {
+    void *isolate = v8__FunctionCallbackInfo__GetIsolate(info);
+    if (!isolate) return;
+    const void *fn = NULL;
+    if (v8__FunctionCallbackInfo__Length(info) >= 1) {
+        fn = v8__FunctionCallbackInfo__Get(info, 0);
+    }
+    if (!fn || !v8__Value__IsFunction(fn)) {
+        const char *msg = "Failed to execute 'queueMicrotask': callback is not a function";
+        v8__Isolate__ThrowException(isolate, v8__Exception__TypeError(v8_str(isolate, msg, strlen(msg))));
+        return;
+    }
+    v8__Isolate__EnqueueMicrotask(isolate, fn);
+}
+
 void *vael_v8_isolate_new(void) {
     ensure_v8_initialized();
     if (v8__Isolate__CreateParams__SIZEOF() != sizeof(V8CreateParams)) {
@@ -495,6 +717,11 @@ void *vael_v8_isolate_new(void) {
         const void *key = v8_str(vis->isolate, "__vael_write", 12);
         v8__Object__Set(global, ctx, key, fn);
     }
+    const void *qm_fn = v8__Function__New(ctx, vael_v8_queue_microtask, NULL, 1, 0, 0);
+    if (global && qm_fn) {
+        const void *key = v8_str(vis->isolate, "queueMicrotask", 14);
+        v8__Object__Set(global, ctx, key, qm_fn);
+    }
     v8__Context__Exit(ctx);
     vis->context_global = v8__Global__New(vis->isolate, ctx);
     v8__HandleScope__DESTRUCT(hs);
@@ -514,6 +741,7 @@ void vael_v8_isolate_clear_modules(void *iso_ptr) {
         free(vis->modules[i].source);
     }
     vis->module_count = 0;
+    vael_v8_clear_script_id_urls(vis);
 }
 
 void vael_v8_isolate_free(void *iso_ptr) {
@@ -521,6 +749,7 @@ void vael_v8_isolate_free(void *iso_ptr) {
     if (!vis) return;
     vael_v8_isolate_clear_modules(vis);
     free(vis->modules);
+    free(vis->script_id_urls);
     if (vis->context_global) {
         v8__Global__Reset(vis->context_global);
     }
@@ -537,7 +766,7 @@ void vael_v8_isolate_perform_microtask_checkpoint(void *iso_ptr) {
     VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
     if (!vis || !vis->isolate) return;
     v8__Isolate__Enter(vis->isolate);
-    v8__Isolate__PerformMicrotaskCheckpoint(vis->isolate);
+    vael_v8_pump_tasks(vis->isolate);
     v8__Isolate__Exit(vis->isolate);
 }
 
@@ -630,7 +859,7 @@ int32_t vael_v8_eval_script(void *iso_ptr,
         rc = VAEL_V8_ERR_EXCEPTION;
     } else {
         const void *val = v8__Script__Run(script, ctx);
-        v8__Isolate__PerformMicrotaskCheckpoint(vis->isolate);
+        vael_v8_pump_tasks(vis->isolate);
         if (!val || v8__TryCatch__HasCaught(tc)) {
             format_try_catch(vis->isolate, ctx, tc, err_buf, err_cap, err_len);
             rc = VAEL_V8_ERR_EXCEPTION;
@@ -688,7 +917,7 @@ int32_t vael_v8_eval_json(void *iso_ptr,
         rc = VAEL_V8_ERR_EXCEPTION;
     } else {
         const void *val = v8__Script__Run(script, ctx);
-        v8__Isolate__PerformMicrotaskCheckpoint(vis->isolate);
+        vael_v8_pump_tasks(vis->isolate);
         if (!val || v8__TryCatch__HasCaught(tc)) {
             format_try_catch(vis->isolate, ctx, tc, err_buf, err_cap, err_len);
             rc = VAEL_V8_ERR_EXCEPTION;
@@ -741,13 +970,14 @@ int32_t vael_v8_eval_module(void *iso_ptr,
         vis->root_mod_script_id = v8__Module__ScriptId(mod);
         vis->root_mod_name = fname;
         vis->root_mod_name_len = flen;
+        vael_v8_record_script_id_url(vis, vis->root_mod_script_id, fname, flen);
         int inst = v8__Module__InstantiateModule(mod, ctx, vael_v8_resolve_module, NULL);
         if (inst != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
             format_try_catch(vis->isolate, ctx, tc, err_buf, err_cap, err_len);
             rc = VAEL_V8_ERR_EXCEPTION;
         } else {
             const void *eval_val = v8__Module__Evaluate(mod, ctx);
-            v8__Isolate__PerformMicrotaskCheckpoint(vis->isolate);
+            vael_v8_pump_tasks(vis->isolate);
             if (!eval_val || v8__TryCatch__HasCaught(tc)) {
                 format_try_catch(vis->isolate, ctx, tc, err_buf, err_cap, err_len);
                 rc = VAEL_V8_ERR_EXCEPTION;
@@ -1194,7 +1424,7 @@ void *vael_v8_eval_value(void *iso_ptr,
         format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
     } else {
         const void *val = v8__Script__Run(script, sc.ctx);
-        v8__Isolate__PerformMicrotaskCheckpoint(vis->isolate);
+        vael_v8_pump_tasks(vis->isolate);
         if (!val || v8__TryCatch__HasCaught(tc)) {
             format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
         } else {
@@ -1408,6 +1638,7 @@ void *vael_v8_val_call(void *fn_ptr, void *this_ptr,
     if (!v || v8__TryCatch__HasCaught(tc)) {
         format_try_catch(fn->vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
     } else {
+        vael_v8_pump_tasks(fn->vis->isolate);
         res = box_v8_val(fn->vis, v);
     }
     v8__TryCatch__DESTRUCT(tc);
@@ -1479,6 +1710,10 @@ static void vael_v8_host_trampoline(const void *fn_info) {
         v8__ReturnValue__Value__Set(&rv, info.ret_global);
         v8__Global__Reset(info.ret_global);
     }
+    /* Host callbacks are the embedder's per-operation boundary with JS:
+     * deliver any queued platform tasks (e.g. FinalizationRegistry
+     * cleanup) here so they are not starved while JS keeps running. */
+    vael_v8_pump_platform_tasks(cbd->vis->isolate);
 }
 
 int32_t vael_v8_register_host_fn(void *iso_ptr,
@@ -1534,6 +1769,7 @@ typedef const void *(*V8HostImportDynamicallyCb)(
 extern void v8__Isolate__SetHostInitializeImportMetaObjectCallback(void *isolate, V8HostInitImportMetaCb cb);
 extern void v8__Isolate__SetHostImportModuleDynamicallyCallback(void *isolate, V8HostImportDynamicallyCb cb);
 extern int v8__Module__ScriptId(const void *self);
+extern const void *v8__Promise__Then(const void *self, const void *context, const void *handler);
 extern const void *v8__Promise__Resolver__New(const void *context);
 extern const void *v8__Promise__Resolver__GetPromise(const void *self);
 extern int v8__Promise__Resolver__Resolve(const void *self, const void *context, const void *value);
@@ -1548,6 +1784,13 @@ static void vael_v8_init_import_meta(const void *context, const void *module, co
     const char *url = "<module>";
     if (vis && module) {
         int mid = v8__Module__ScriptId(module);
+        const char *table_url = vael_v8_lookup_script_id_url(vis, mid);
+        if (table_url) {
+            const void *k = v8_str(isolate, "url", 3);
+            const void *v = v8_str(isolate, table_url, strlen(table_url));
+            v8__Object__Set(meta, context, k, v);
+            return;
+        }
         if (vis->root_mod_name && vis->root_mod_script_id == mid) {
             const void *k = v8_str(isolate, "url", 3);
             const void *v = v8_str(isolate, vis->root_mod_name, vis->root_mod_name_len);
@@ -1564,6 +1807,23 @@ static void vael_v8_init_import_meta(const void *context, const void *module, co
     const void *k = v8_str(isolate, "url", 3);
     const void *v = v8_str(isolate, url, strlen(url));
     v8__Object__Set(meta, context, k, v);
+}
+
+/* onFulfilled handler for a dynamically imported module whose evaluation
+ * promise is still pending (top-level await): ignore the evaluation
+ * result and fulfill the chained promise with the module namespace,
+ * carried as this function's data. Chaining via v8__Promise__Then with
+ * only this handler propagates a later evaluation rejection to the
+ * chained promise unchanged, so no resolver/Global bookkeeping is
+ * needed here. */
+static void vael_v8_dynamic_import_return_ns(const void *info) {
+    const void *ns = v8__FunctionCallbackInfo__Data(info);
+    if (!ns) {
+        void *isolate = v8__FunctionCallbackInfo__GetIsolate(info);
+        ns = isolate ? v8__Undefined(isolate) : NULL;
+    }
+    uintptr_t *rv = v8__FunctionCallbackInfo__GetReturnValue(info);
+    v8__ReturnValue__Value__Set(&rv, ns);
 }
 
 static const void *vael_v8_import_dynamically(
@@ -1586,19 +1846,79 @@ static const void *vael_v8_import_dynamically(
         v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import failed", 21));
         return promise;
     }
-    int inst = v8__Module__InstantiateModule(mod, context, vael_v8_resolve_module, NULL);
-    if (inst != V8_MAYBE_TRUE) {
-        v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import instantiate failed", 33));
+    /* v8::Module::Status: 0=uninstantiated, 1=instantiating,
+     * 2=instantiated, 3=evaluating, 4=evaluated, 5=errored. An already
+     * evaluated builtin (e.g. node:path, linked and evaluated during
+     * bootstrap) must resolve to its existing namespace instead of
+     * failing a redundant instantiate/evaluate. */
+    int status = v8__Module__GetStatus(mod);
+    if (status == 5) {
+        static const char mod_errored[] = "dynamic import module errored";
+        v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, mod_errored, sizeof(mod_errored) - 1));
         return promise;
     }
+    /* Only an already-evaluated module (status 4) may shortcut straight to
+     * its namespace. A module still evaluating (status 3) may be pending on
+     * top-level await or may later reject, so it falls through to the
+     * instantiate/evaluate path below instead. */
+    if (status == 4) {
+        vael_v8_pump_tasks(isolate);
+        const void *ns = v8__Module__GetModuleNamespace(mod);
+        v8__Promise__Resolver__Resolve(resolver, context, ns ? ns : v8__Undefined(isolate));
+        return promise;
+    }
+    if (status != 2 && status != 3) {
+        int inst = v8__Module__InstantiateModule(mod, context, vael_v8_resolve_module, NULL);
+        if (inst != V8_MAYBE_TRUE) {
+            int status2 = v8__Module__GetStatus(mod);
+            if (status2 == 4) {
+                const void *ns = v8__Module__GetModuleNamespace(mod);
+                v8__Promise__Resolver__Resolve(resolver, context, ns ? ns : v8__Undefined(isolate));
+                return promise;
+            }
+            if (status2 == 5) {
+                static const char mod_errored[] = "dynamic import module errored";
+                v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, mod_errored, sizeof(mod_errored) - 1));
+                return promise;
+            }
+            if (status2 != 2 && status2 != 3) {
+                v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import instantiate failed", 33));
+                return promise;
+            }
+        }
+    }
     const void *eval_val = v8__Module__Evaluate(mod, context);
-    v8__Isolate__PerformMicrotaskCheckpoint(isolate);
+    vael_v8_pump_tasks(isolate);
     if (!eval_val) {
+        /* A module evaluated concurrently may report no result here but
+         * still have a usable namespace. */
+        if (v8__Module__GetStatus(mod) == 4) {
+            const void *ns = v8__Module__GetModuleNamespace(mod);
+            v8__Promise__Resolver__Resolve(resolver, context, ns ? ns : v8__Undefined(isolate));
+            return promise;
+        }
         v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import evaluate failed", 30));
         return promise;
     }
     if (v8__Value__IsPromise(eval_val) && v8__Promise__State(eval_val) == V8_PROMISE_REJECTED) {
         v8__Promise__Resolver__Reject(resolver, context, v8__Promise__Result(eval_val));
+        return promise;
+    }
+    if (v8__Value__IsPromise(eval_val) && v8__Promise__State(eval_val) == V8_PROMISE_PENDING) {
+        /* Evaluation is suspended on top-level await and may still
+         * reject: do not resolve with the namespace yet. Return a
+         * promise chained onto the evaluation promise whose fulfillment
+         * yields the namespace (carried as the handler's function data);
+         * a later rejection propagates through the chain unchanged. */
+        const void *pending_ns = v8__Module__GetModuleNamespace(mod);
+        const void *return_ns_fn = v8__Function__New(
+            context, vael_v8_dynamic_import_return_ns,
+            pending_ns ? pending_ns : v8__Undefined(isolate), 1, 0, 0);
+        const void *chained = return_ns_fn
+            ? v8__Promise__Then(eval_val, context, return_ns_fn)
+            : NULL;
+        if (chained) return chained;
+        v8__Promise__Resolver__Reject(resolver, context, v8_str(isolate, "dynamic import evaluate failed", 30));
         return promise;
     }
     const void *ns = v8__Module__GetModuleNamespace(mod);
@@ -1664,7 +1984,7 @@ int32_t vael_v8_promise_resolver_resolve(void *pr_ptr, void *val_ptr) {
     VaelV8Scope sc;
     v8_scope_enter(&sc, pr->vis);
     int r = v8__Promise__Resolver__Resolve(pr->resolver_global, sc.ctx, v->global);
-    v8__Isolate__PerformMicrotaskCheckpoint(pr->vis->isolate);
+    vael_v8_pump_tasks(pr->vis->isolate);
     v8_scope_leave(&sc);
     return r == V8_MAYBE_TRUE ? VAEL_V8_OK : VAEL_V8_ERR_EXCEPTION;
 }
@@ -1676,7 +1996,7 @@ int32_t vael_v8_promise_resolver_reject(void *pr_ptr, void *val_ptr) {
     VaelV8Scope sc;
     v8_scope_enter(&sc, pr->vis);
     int r = v8__Promise__Resolver__Reject(pr->resolver_global, sc.ctx, v->global);
-    v8__Isolate__PerformMicrotaskCheckpoint(pr->vis->isolate);
+    vael_v8_pump_tasks(pr->vis->isolate);
     v8_scope_leave(&sc);
     return r == V8_MAYBE_TRUE ? VAEL_V8_OK : VAEL_V8_ERR_EXCEPTION;
 }

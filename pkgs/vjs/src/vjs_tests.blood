@@ -245,6 +245,12 @@ test "vjs test runs .js, .mjs, .ts, .mts, and .vts files, reports failures, and 
                 assert(run_cli(neotales.args.Args.from_vec(["test", "--filter=good", "/t/mixed.js"])) == 0u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "/t/mixed.js", "--filter", "good"])) == 0u8)
 
+                std.sys.write_text("/t/skipped.js", "import { test } from 'vael:test';\ntest.skip('skipped case', () => {});\n")?
+                assert(run_cli(neotales.args.Args.from_vec(["test", "/t/skipped.js"])) == 1u8)
+
+                std.sys.write_text("/t/pass_and_skip.js", "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\ntest('alpha passes', () => strictEquals(2 + 2, 4));\ntest.skip('skipped case', () => {});\n")?
+                assert(run_cli(neotales.args.Args.from_vec(["test", "/t/pass_and_skip.js"])) == 0u8)
+
                 assert(run_cli(neotales.args.Args.from_vec(["test", "--filter"])) == 2u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "--filter=", "/t/mixed.js"])) == 2u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "--bogus", "/t/mixed.js"])) == 2u8)
@@ -285,6 +291,8 @@ test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
         provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
             assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from 'node:process'; process.exit(7);"])) == 7u8)
             assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from 'node:process'; process.exit(0);"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from \"node:process\"; process.exitCode = 3;"])) == 3u8)
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from \"node:process\"; process.exitCode = -1;"])) == 255u8)
             assert(run_cli(neotales.args.Args.from_vec(["-e", "import { platform } from 'vael:os'; console.log(platform);"])) == 0u8)
             assert(run_cli(neotales.args.Args.from_vec(["--allow-all", "-e", "import { platform } from 'vael:os'; console.log(platform);"])) == 0u8)
             assert(run_cli(neotales.args.Args.from_vec(["-e", "'await x'"])) == 0u8)
@@ -299,6 +307,8 @@ test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
                 std.sys.write_text("/cli_e/script.js", "export const ok = 1;\n")?
                 // Trailing `-e` after a script path must NOT flip `is_eval = true`
                 assert(run_cli(neotales.args.Args.from_vec(["/cli_e/script.js", "-e"])) == 0u8)
+                std.sys.write_text("/cli_e/exitcode.js", "import process from 'node:process';\nprocess.exitCode = 5;\n")?
+                assert(run_cli(neotales.args.Args.from_vec(["/cli_e/exitcode.js"])) == 5u8)
             }
         }
     }
@@ -333,6 +343,25 @@ test "vjs CLI --local-cjs-root validation, --allow-native, and -- separator" {
                 assert(run_cli(neotales.args.Args.from_vec(["--", "/cli_dash/--flaglike.js"])) == 0u8)
                 assert(run_cli(neotales.args.Args.from_vec(["--", "--allow-native"])) == 1u8)
             }
+        }
+    }
+}
+
+test "vjs CLI --local-cjs-root is passed through to RuntimeOptions for op 46" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            let base = "/tmp/vael_v46_vjs_local_cjs_root_cli_${std.sys.Clock.now()}_${vaeljs.std.uuid_v4()?}"
+            let root_dir = "$base/root"
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            std.sys.Fs.make_dir_all(root_dir)?
+            std.sys.write_text("$root_dir/mod.cjs", "module.exports = { answer: 42 };\n")?
+            std.sys.write_text("$base/outside.cjs", "module.exports = { secret: true };\n")?
+
+            let inside_code = "globalThis.__vael_op(46, \"$root_dir/entry.cjs\", \"./mod.cjs\");"
+            assert(run_cli(neotales.args.Args.from_vec(["--deny-all", "--local-cjs-root", root_dir.clone(), "-e", inside_code])) == 0u8)
+
+            let outside_code = "globalThis.__vael_op(46, \"$root_dir/entry.cjs\", \"../outside.cjs\");"
+            assert(run_cli(neotales.args.Args.from_vec(["--deny-all", "--local-cjs-root", root_dir, "-e", outside_code])) == 1u8)
         }
     }
 }

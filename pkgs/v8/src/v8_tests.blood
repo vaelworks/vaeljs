@@ -237,3 +237,62 @@ test "v8 import.meta.url, dynamic import(), and PromiseResolver" {
         assert(resolved == "{\"got\":100}")
     }
 }
+
+test "v8 dynamic import of pending top-level await that later rejects surfaces the rejection" {
+    provide { Native } {
+        let iso = Isolate.new()?
+        defer iso.close()
+
+        iso.register_module(
+            "dyn_pending_reject.mjs",
+            "await globalThis.__dynGate; export const x = 1;",
+        )?
+
+        let ns = iso.eval_module(
+            "let gateReject; const gate = new Promise((res, rej) => { gateReject = rej; }); globalThis.__dynGate = gate; const p = import('dyn_pending_reject.mjs'); queueMicrotask(() => gateReject(new Error('v8-dyn-tla-boom'))); let out; try { const m = await p; out = 'resolved:' + m.x; } catch (e) { out = 'caught:' + e.message; } export const result = out;",
+            "dyn_pending_main.mjs",
+        )?
+        assert(ns == "{\"result\":\"caught:v8-dyn-tla-boom\"}")
+    }
+}
+
+test "v8 queueMicrotask throws TypeError for missing or non-function argument" {
+    provide { Native } {
+        let iso = Isolate.new()?
+        defer iso.close()
+
+        let missing = iso.eval("try { queueMicrotask(); 'no-throw' } catch (e) { e instanceof TypeError ? e.name : 'other' }", "qm_missing.js")?
+        assert(missing.kind == .String)
+        assert(missing.text == "TypeError")
+
+        let non_fn = iso.eval("try { queueMicrotask(123); 'no-throw' } catch (e) { e instanceof TypeError ? e.name : 'other' }", "qm_nonfn.js")?
+        assert(non_fn.kind == .String)
+        assert(non_fn.text == "TypeError")
+    }
+}
+
+test "v8 import.meta.url percent-encodes backslash in POSIX filenames" {
+    provide { Native } {
+        let iso = Isolate.new()?
+        defer iso.close()
+
+        // On POSIX a backslash in a filename is data, not a separator:
+        // it percent-encodes to %5C in the file:// URL.
+        let abs_ns = iso.eval_module(
+            "export const url = import.meta.url;",
+            "/tmp/a\\b.mjs",
+        )?
+        assert(abs_ns == "{\"url\":\"file:///tmp/a%5Cb.mjs\"}")
+
+        // A leading '\' is not an absolute-path marker on POSIX, so
+        // '\rel/mod.mjs' resolves against the cwd (file:///<cwd>/...)
+        // instead of file://%5Crel/mod.mjs.
+        let rel_ns = iso.eval_module(
+            "export const url = import.meta.url;",
+            "\\rel/mod.mjs",
+        )?
+        assert(rel_ns.contains("\"url\":\"file:///"))
+        assert(rel_ns.ends_with("/%5Crel/mod.mjs\"}"))
+        assert(!rel_ns.contains("\\rel"))
+    }
+}
