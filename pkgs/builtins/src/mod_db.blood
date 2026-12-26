@@ -1579,12 +1579,33 @@ function __enforceRowBudget(rows, opts) {
     );
   }
 }
+function __normalizeSqlitePath(path) {
+  const s = __StringCtor(path);
+  if (s === "" || s === ":memory:") return ":memory:";
+  // Host SqliteConfig.validate rejects any path containing "://" as a
+  // scheme URL. A filesystem path with a colon-suffixed directory and
+  // redundant slashes (e.g. "/tmp/dir/sub://x.db") is not a scheme URL
+  // because a path separator precedes "://"; collapse "://" to ":/"
+  // so the host opens the exact same file.
+  const idx = s.indexOf("://");
+  if (idx !== -1) {
+    const before = s.slice(0, idx);
+    if (before.indexOf("/") !== -1 || before.indexOf("\\\\") !== -1) {
+      let out = s;
+      while (out.indexOf("://") !== -1) {
+        out = __replaceAll(out, "://", ":/");
+      }
+      return out;
+    }
+  }
+  return s;
+}
 function __newConn(path, setup) {
   const id = __nextConnId;
   __nextConnId += 1;
   const conn = {
     id: id,
-    path: path === "" ? ":memory:" : __StringCtor(path),
+    path: __normalizeSqlitePath(path),
     log: [],
     setup: ["PRAGMA foreign_keys = OFF"].concat(setup === undefined ? [] : setup),
     closed: false,
@@ -1866,6 +1887,7 @@ function __adapterOpen(config) {
     if (typeof database !== "string") {
       throw __adapterError("CONFIG", "sqlite config requires a database path");
     }
+    database = __normalizeSqlitePath(database);
     let maxConnections = __configField(cfg, "max_connections");
     if (maxConnections === undefined) maxConnections = __configField(cfg, "maxConnections");
     if (maxConnections === undefined) {

@@ -193,7 +193,7 @@ function _entryField(entry, fieldName) {
 
 function _loadKeepassDescriptor(descriptor) {
   const path = descriptor.path;
-  if (!_fs.existsSync(path)) {
+  if (!_fs.isFileSync(path)) {
     if (descriptor.optional === true) return _createObj(null);
     throw _configErr("VAEL_CONFIG_NOT_FOUND", "KeePass vault not found: " + path);
   }

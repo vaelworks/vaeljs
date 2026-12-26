@@ -1106,7 +1106,9 @@ function _quoteArg(s) {
 }
 
 function _shQuote(s) {
-  return "'" + String(s).replace(/'/g, "'\\\\''") + "'";
+  const sq = String.fromCharCode(39);
+  const dq = String.fromCharCode(34);
+  return sq + String(s).split(sq).join(sq + dq + sq + dq + sq) + sq;
 }
 
 function _runCmd(cmdLine) {
@@ -4798,7 +4800,69 @@ const _defineProp = Object.defineProperty;
 const _freeze = Object.freeze;
 const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
 const _enc = new TextEncoder();
-const _dec = new TextDecoder();
+const _dec = (() => { try { return new TextDecoder(); } catch { return null; } })();
+function _decodeUtf8Fallback(bytes) {
+  if (!(bytes instanceof Uint8Array)) return String(bytes || "");
+  let out = "";
+  let i = 0;
+  const n = bytes.length;
+  while (i < n) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i < n && (bytes[i] & 0xc0) === 0x80) {
+        const b1 = bytes[i++];
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      } else {
+        out += "\\uFFFD";
+      }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const lo = b0 === 0xe0 ? 0xa0 : 0x80;
+      const hi = b0 === 0xed ? 0x9f : 0xbf;
+      if (i < n && bytes[i] >= lo && bytes[i] <= hi) {
+        const b1 = bytes[i++];
+        if (i < n && (bytes[i] & 0xc0) === 0x80) {
+          const b2 = bytes[i++];
+          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+        } else {
+          out += "\\uFFFD";
+        }
+      } else {
+        out += "\\uFFFD";
+      }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const lo = b0 === 0xf0 ? 0x90 : 0x80;
+      const hi = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i < n && bytes[i] >= lo && bytes[i] <= hi) {
+        const b1 = bytes[i++];
+        if (i < n && (bytes[i] & 0xc0) === 0x80) {
+          const b2 = bytes[i++];
+          if (i < n && (bytes[i] & 0xc0) === 0x80) {
+            const b3 = bytes[i++];
+            const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+            out += String.fromCodePoint(cp);
+          } else {
+            out += "\\uFFFD";
+          }
+        } else {
+          out += "\\uFFFD";
+        }
+      } else {
+        out += "\\uFFFD";
+      }
+    } else {
+      out += "\\uFFFD";
+    }
+  }
+  return out;
+}
+function _decDecode(bytes) {
+  if (_dec !== null) {
+    try { return _dec.decode(bytes); } catch {}
+  }
+  return _decodeUtf8Fallback(bytes);
+}
 const _osInfo = _op ? JSON.parse(_op(24)) : { platform: "linux", arch: "x64" };
 const _isWin = _osInfo.platform === "windows" || _osInfo.platform === "win32";
 const _isMac = _osInfo.platform === "darwin";
@@ -4809,7 +4873,7 @@ export class CommandError extends Error {
   constructor(message, code = "VAEL_EXEC_FAILED", output = undefined) {
     super(message !== undefined ? String(message) : "Command failed");
     this.name = "CommandError";
-    _defineProp(this, "code", { value: String(code), writable: true, enumerable: true, configurable: true });
+    _defineProp(this, "code", { __proto__: null, value: String(code), writable: true, enumerable: true, configurable: true });
     if (output !== undefined) {
       this.output = output;
       if (typeof output.code === "number") this.exitCode = output.code;
@@ -5035,7 +5099,9 @@ function _quoteCmdArg(s) {
 }
 
 function _shQuote(s) {
-  return "'" + String(s).replace(/'/g, "'\\\\''") + "'";
+  const sq = String.fromCharCode(39);
+  const dq = String.fromCharCode(34);
+  return sq + String(s).split(sq).join(sq + dq + sq + dq + sq) + sq;
 }
 
 function _envGet(key) {
@@ -5167,7 +5233,7 @@ export async function which(name) {
 
 function _attachTrim(arr) {
   try {
-    _defineProp(arr, "trim", { __proto__: null, value: function () { return _dec.decode(arr).trim(); }, writable: true, configurable: true, enumerable: false });
+    _defineProp(arr, "trim", { __proto__: null, value: function () { return _decDecode(arr).trim(); }, writable: true, configurable: true, enumerable: false });
   } catch {}
   return arr;
 }
@@ -5182,7 +5248,7 @@ export class Output {
     this.stderr = _attachTrim(stderr instanceof Uint8Array ? stderr : _enc.encode(String(stderr || "")));
   }
   text() {
-    return _dec.decode(this.stdout);
+    return _decDecode(this.stdout);
   }
   lines() {
     const t = this.text();
@@ -5192,7 +5258,7 @@ export class Output {
     return arr;
   }
   errorText() {
-    return _dec.decode(this.stderr);
+    return _decDecode(this.stderr);
   }
   errorLines() {
     const t = this.errorText();
@@ -5265,15 +5331,17 @@ export class PathFinder {
     const q = String(query);
     const ql = q.toLowerCase();
     if (this._entries.has(ql)) return _cloneEntry(this._entries.get(ql));
-    for (const entry of this._entries.values()) {
-      if (entry.executable && entry.executable.toLowerCase() === ql) return _cloneEntry(entry);
+    let matched = undefined;
+    this._entries.forEach((entry) => {
+      if (matched !== undefined) return;
+      if (entry.executable && entry.executable.toLowerCase() === ql) { matched = _cloneEntry(entry); return; }
       const list = _isWin ? entry.windows : (_isMac ? entry.darwin : entry.linux);
       for (let i = 0; i < list.length; i += 1) {
         const exp = _expandEnvCandidate(list[i]);
-        if (exp === q || list[i] === q) return _cloneEntry(entry);
+        if (exp === q || list[i] === q) { matched = _cloneEntry(entry); return; }
       }
-    }
-    return undefined;
+    });
+    return matched;
   }
   findExeSync(name) {
     const entry = this.find(name);
@@ -5435,6 +5503,7 @@ function _applyExecOptions(cfg, options) {
 
 function _newCfg() {
   return {
+    __proto__: null,
     cwd: undefined,
     envClear: false,
     envSet: new Map(),
@@ -5454,8 +5523,12 @@ function _cfgFromCommand(command) {
   const cfg = _newCfg();
   cfg.cwd = command._cwd;
   cfg.envClear = command._envClear;
-  cfg.envSet = new Map(command._envSet);
-  cfg.envRemove = new Set(command._envRemove);
+  const envSet = new Map();
+  if (command._envSet) command._envSet.forEach((v, k) => { envSet.set(k, v); });
+  cfg.envSet = envSet;
+  const envRemove = new Set();
+  if (command._envRemove) command._envRemove.forEach((k) => { envRemove.add(k); });
+  cfg.envRemove = envRemove;
   cfg.stdin = command._stdin;
   cfg.stdoutMode = command._stdoutMode;
   cfg.stderrMode = command._stderrMode;
@@ -5468,20 +5541,25 @@ function _cfgFromCommand(command) {
 }
 
 function _envHasPath(setLike) {
-  for (const k of setLike) {
+  let found = false;
+  setLike.forEach((k) => {
+    if (found) return;
     const ks = String(k);
-    if (ks === "PATH" || ks.toUpperCase() === "PATH") return true;
-  }
-  return false;
+    if (ks === "PATH" || ks.toUpperCase() === "PATH") found = true;
+  });
+  return found;
 }
 
 function _effectiveChildPath(cfg) {
   if (!cfg) return { touched: false, value: undefined };
   if (cfg.envSet) {
-    for (const entry of cfg.envSet.entries()) {
-      const ks = String(entry[0]);
-      if (ks === "PATH" || ks.toUpperCase() === "PATH") return { touched: true, value: entry[1] };
-    }
+    let matched = null;
+    cfg.envSet.forEach((v, k) => {
+      if (matched !== null) return;
+      const ks = String(k);
+      if (ks === "PATH" || ks.toUpperCase() === "PATH") matched = { touched: true, value: v };
+    });
+    if (matched !== null) return matched;
   }
   if (cfg.envRemove && _envHasPath(cfg.envRemove)) return { touched: true, value: undefined };
   if (cfg.envClear) return { touched: true, value: undefined };
@@ -5595,7 +5673,7 @@ function _runDirectOrWrapped(file, args, cfg) {
     const tmp = (() => { try { return _op(37, "tmpdir"); } catch { return "/tmp"; } })();
     stdinFile = tmp + _dirSep + "vael-stdin-" + Date.now() + "-" + _randHex16();
     const data = cfg.stdin.data;
-    const text = typeof data === "string" ? data : _dec.decode(data);
+    const text = typeof data === "string" ? data : _decDecode(data);
     _op(8, stdinFile, text);
   }
 
@@ -5616,12 +5694,12 @@ function _runDirectOrWrapped(file, args, cfg) {
       execPrefix += "env ";
       if (cfg.envClear) execPrefix += "-i ";
       if (cfg.envRemove && !cfg.envClear) {
-        for (const k of cfg.envRemove) execPrefix += "-u " + _shQuote(k) + " ";
+        cfg.envRemove.forEach((k) => { execPrefix += "-u " + _shQuote(k) + " "; });
       }
       if (cfg.envSet) {
-        for (const [k, v] of cfg.envSet.entries()) {
+        cfg.envSet.forEach((v, k) => {
           execPrefix += _shQuote(k + "=" + v) + " ";
-        }
+        });
       }
     }
     const redir = stdinFile ? " < " + _shQuote(stdinFile) : "";
@@ -5939,6 +6017,16 @@ export class ChildProcess {
     // missing shell) falls back to the previous lazy behaviour, except
     // a denied run permission for the program itself, which is kept
     // and surfaced from _ensureOutput rather than discarded.
+    if (typeof Symbol.asyncDispose === "symbol") {
+      const self = this;
+      _defineProp(this, Symbol.asyncDispose, {
+        __proto__: null,
+        value: function () { return _reflectApplyE(ChildProcess.prototype[Symbol.asyncDispose], self, []); },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     try { this._startBackground(); } catch (err) {
       this._bgStarted = false;
       this._bgDir = null;
@@ -5986,7 +6074,7 @@ export class ChildProcess {
     if (cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined) {
       const stdinFile = dir + "/stdin";
       const data = cfg.stdin.data;
-      const text = typeof data === "string" ? data : _dec.decode(data);
+      const text = typeof data === "string" ? data : _decDecode(data);
       _op(8, stdinFile, text);
       stdinRedir = _shQuote(stdinFile);
     } else if (cfg.stdin === "inherit" && canInherit) {
@@ -6004,10 +6092,10 @@ export class ChildProcess {
       parts.push("env");
       if (cfg.envClear) parts.push("-i");
       else if (cfg.envRemove) {
-        for (const k of cfg.envRemove) { parts.push("-u"); parts.push(_shQuote(String(k))); }
+        cfg.envRemove.forEach((k) => { parts.push("-u"); parts.push(_shQuote(String(k))); });
       }
       if (cfg.envSet) {
-        for (const entry of cfg.envSet.entries()) parts.push(_shQuote(String(entry[0]) + "=" + String(entry[1])));
+        cfg.envSet.forEach((v, k) => { parts.push(_shQuote(String(k) + "=" + String(v))); });
       }
     }
     if (typeof cfg.timeout === "number" && cfg.timeout > 0) {
@@ -6313,7 +6401,7 @@ export class ChildProcess {
 
 if (typeof Symbol.asyncDispose === "symbol") {
   ChildProcess.prototype[Symbol.asyncDispose] = async function () {
-    if (this._disposed) return;
+    if (!this || this._disposed) return;
     this._disposed = true;
     if (!this._result && !this._killed) {
       this._killed = true;

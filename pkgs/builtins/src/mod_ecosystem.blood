@@ -7058,6 +7058,8 @@ import { request as _httpRequest } from "node:http";
 import { spawnSync as _spawnSyncS3 } from "node:child_process";
 import _processS3 from "node:process";
 
+const _VAEL_ENGINE = (typeof globalThis.Vael === "object" && globalThis.Vael !== null && typeof globalThis.Vael.engine === "string") ? globalThis.Vael.engine : "";
+
 export function presignUrl(spec) {
   const specJson = typeof spec === "string" ? spec : JSON.stringify(spec ?? {});
   return globalThis.__vael_op(41, "s3", "presign_url", specJson);
@@ -7321,28 +7323,44 @@ function _httpRequestSyncViaWorker(method, url, headers, bodyBytes) {
   };
   const specB64 = _bytesToB64(_textEncoder.encode(JSON.stringify(spec)));
   const execPath = (_processS3 && _processS3.execPath && String(_processS3.execPath).length > 0) ? String(_processS3.execPath) : "vjs";
+  const execBase = execPath.split("/").pop().split("\\\\").pop().toLowerCase();
+  const isLite = Boolean(
+    _VAEL_ENGINE === "vael-lite" ||
+    execBase === "vjs-lite" ||
+    execBase.startsWith("vjs-lite-") ||
+    execBase === "vjs-lite.exe"
+  );
   // The vjs CLI evaluates "-e" code as a module (top-level imports are
   // legal there), but any argument after the script is treated as an
   // input file unless separated by "--". The spec must therefore come
   // after "--" (it is read back as process.argv's last entry).
   //
-  // Least privilege for the child: it needs network access to this one
-  // endpoint and sys:read for process.argv (the spec channel); it reads
-  // no environment variables, files, or subprocesses, so no env/fs/run
-  // grant is passed. For an IPv4-literal host the net grant is scoped
-  // to connect@host:<ip>:<port> (no DNS lookup happens for literals);
-  // a hostname resolves to an address, which a name selector would not
-  // match, so named hosts fall back to the bare domain grant.
-  let netFlag = "--allow-net";
-  try {
-    const parsedUrl = new URL(url);
-    const parsedHost = parsedUrl.hostname || "";
-    if (/^\\d{1,3}(\\.\\d{1,3}){3}$$/.test(parsedHost)) {
-      const parsedPort = parsedUrl.port ? Number(parsedUrl.port) : (parsedUrl.protocol === "https:" ? 443 : 80);
-      netFlag = "--allow-net=connect@host:" + parsedHost + ":" + parsedPort;
-    }
-  } catch {}
-  const result = _spawnSyncS3(execPath, ["--allow-sys=read", netFlag, "-e", _S3_WORKER_SCRIPT, "--", specB64], { encoding: "utf8", maxBuffer: 67108864, timeout: 60000 });
+  // Under vjs-lite, unknown permission flags like "--allow-sys=read" are
+  // parsed as a script path, so pass only "-e", the worker script, "--",
+  // and the base64 spec. Under full vjs, pass least-privilege flags:
+  // network access to this one endpoint and sys:read for process.argv
+  // (the spec channel); it reads no environment variables, files, or
+  // subprocesses, so no env/fs/run grant is passed. For an IPv4-literal
+  // host the net grant is scoped to connect@host:<ip>:<port> (no DNS
+  // lookup happens for literals); a hostname resolves to an address,
+  // which a name selector would not match, so named hosts fall back to
+  // the bare domain grant.
+  let workerArgs;
+  if (isLite) {
+    workerArgs = ["-e", _S3_WORKER_SCRIPT, "--", specB64];
+  } else {
+    let netFlag = "--allow-net";
+    try {
+      const parsedUrl = new URL(url);
+      const parsedHost = parsedUrl.hostname || "";
+      if (/^\\d{1,3}(\\.\\d{1,3}){3}$$/.test(parsedHost)) {
+        const parsedPort = parsedUrl.port ? Number(parsedUrl.port) : (parsedUrl.protocol === "https:" ? 443 : 80);
+        netFlag = "--allow-net=connect@host:" + parsedHost + ":" + parsedPort;
+      }
+    } catch {}
+    workerArgs = ["--allow-sys=read", netFlag, "-e", _S3_WORKER_SCRIPT, "--", specB64];
+  }
+  const result = _spawnSyncS3(execPath, workerArgs, { encoding: "utf8", maxBuffer: 67108864, timeout: 60000 });
   if (!result || result.error) {
     throw new Error("S3 sync HTTP worker failed: " + String(result && result.error && result.error.message ? result.error.message : "spawn failed"));
   }

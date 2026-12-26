@@ -5,42 +5,496 @@ namespace vaeljs.builtins
 pub const BOOTSTRAP_CONSOLE_JS: str = """
 (() => {
   const _call = Function.prototype.call;
-  const _jsonStringify = JSON.stringify;
   const _objToString = _call.bind(Object.prototype.toString);
   const _symToString = _call.bind(Symbol.prototype.toString);
   const _bigIntToString = typeof BigInt === "function" ? _call.bind(BigInt.prototype.toString) : null;
   const _defineProperty = Object.defineProperty;
+  const _reflectDefineProperty = Reflect.defineProperty;
   const _freeze = Object.freeze;
   const _create = Object.create;
   const _assign = Object.assign;
+  const _isArray = Array.isArray;
   const _getOwnPropertyNames = Object.getOwnPropertyNames;
+  const _getOwnPropertySymbols = Object.getOwnPropertySymbols;
   const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-  const _fmt = (v) => {
+  const _getPrototypeOf = Object.getPrototypeOf;
+  const _charCodeAt = _call.bind(String.prototype.charCodeAt);
+  const _strSlice = _call.bind(String.prototype.slice);
+  const _fromCharCode = String.fromCharCode;
+  const _Set = Set;
+  const _setHas = _call.bind(Set.prototype.has);
+  const _setAdd = _call.bind(Set.prototype.add);
+  const _setDelete = _call.bind(Set.prototype.delete);
+  const _dateGetTime = _call.bind(Date.prototype.getTime);
+  const _dateToISOString = _call.bind(Date.prototype.toISOString);
+  const _reSourceDesc = _getOwnPropertyDescriptor(RegExp.prototype, "source");
+  const _reFlagsDesc = _getOwnPropertyDescriptor(RegExp.prototype, "flags");
+  const _reSourceGet = _reSourceDesc && _reSourceDesc.get ? _call.bind(_reSourceDesc.get) : null;
+  const _reFlagsGet = _reFlagsDesc && _reFlagsDesc.get ? _call.bind(_reFlagsDesc.get) : null;
+  const _mapSizeDesc = typeof Map === "function" ? _getOwnPropertyDescriptor(Map.prototype, "size") : null;
+  const _mapSizeGet = _mapSizeDesc && _mapSizeDesc.get ? _call.bind(_mapSizeDesc.get) : null;
+  const _mapEntries = typeof Map === "function" ? _call.bind(Map.prototype.entries) : null;
+  const _setSizeDesc = typeof Set === "function" ? _getOwnPropertyDescriptor(Set.prototype, "size") : null;
+  const _setSizeGet = _setSizeDesc && _setSizeDesc.get ? _call.bind(_setSizeDesc.get) : null;
+  const _setValues = typeof Set === "function" ? _call.bind(Set.prototype.values) : null;
+  const _abByteLenDesc = typeof ArrayBuffer === "function" ? _getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength") : null;
+  const _abByteLenGet = _abByteLenDesc && _abByteLenDesc.get ? _call.bind(_abByteLenDesc.get) : null;
+  const _sabByteLenDesc = typeof SharedArrayBuffer === "function" ? _getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength") : null;
+  const _sabByteLenGet = _sabByteLenDesc && _sabByteLenDesc.get ? _call.bind(_sabByteLenDesc.get) : null;
+  const _dvByteLenDesc = typeof DataView === "function" ? _getOwnPropertyDescriptor(DataView.prototype, "byteLength") : null;
+  const _dvByteLenGet = _dvByteLenDesc && _dvByteLenDesc.get ? _call.bind(_dvByteLenDesc.get) : null;
+  const _taProto = typeof Uint8Array === "function" ? _getPrototypeOf(Uint8Array.prototype) : null;
+  const _taTagDesc = _taProto ? _getOwnPropertyDescriptor(_taProto, Symbol.toStringTag) : null;
+  const _taTagGet = _taTagDesc && _taTagDesc.get ? _call.bind(_taTagDesc.get) : null;
+  const _taLenDesc = _taProto ? _getOwnPropertyDescriptor(_taProto, "length") : null;
+  const _taLenGet = _taLenDesc && _taLenDesc.get ? _call.bind(_taLenDesc.get) : null;
+  const _ErrorCtor = Error;
+  const _ProxyCtor = Proxy;
+  const _telSym = Symbol.for("vael.telemetry.internal");
+
+  const _HEX = "0123456789ABCDEF";
+  const _MAX_ITEMS = 100;
+  const _MAX_DEPTH = 4;
+  const _MAX_CHARS = 32768;
+
+  const _hex2 = (c) => _HEX[(c >> 4) & 15] + _HEX[c & 15];
+  const _hex4 = (c) => _HEX[(c >> 12) & 15] + _HEX[(c >> 8) & 15] + _HEX[(c >> 4) & 15] + _HEX[c & 15];
+
+  const _isBidiOrLineSep = (c) =>
+    c === 0x2028 || c === 0x2029 || c === 0x061C || c === 0x200E || c === 0x200F ||
+    (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069);
+
+  const _escapeString = (s, quoted, budget) => {
+    let out = quoted ? "'" : "";
+    const len = s.length;
+    const maxLen = budget.remaining > 0 ? budget.remaining : 0;
+    for (let i = 0; i < len; i++) {
+      if (out.length >= maxLen) {
+        out += "...";
+        break;
+      }
+      const c = _charCodeAt(s, i);
+      // Handle UTF-16 surrogates cleanly: valid pairs stay intact, lone surrogates become U+FFFD.
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 < len) {
+          const next = _charCodeAt(s, i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            out += _strSlice(s, i, i + 2);
+            i++;
+            continue;
+          }
+        }
+        out += "\\uFFFD";
+        continue;
+      }
+      if (c >= 0xDC00 && c <= 0xDFFF) {
+        out += "\\uFFFD";
+        continue;
+      }
+      if (quoted) {
+        if (c === 92) { out += "\\\\\\\\"; continue; }
+        if (c === 39) { out += "\\\\'"; continue; }
+        if (c === 10) { out += "\\\\n"; continue; }
+        if (c === 13) { out += "\\\\r"; continue; }
+        if (c === 9) { out += "\\\\t"; continue; }
+      }
+      if (c < 0x20) {
+        if (!quoted && (c === 9 || c === 10 || c === 13)) {
+          out += _fromCharCode(c);
+        } else {
+          out += "\\\\x" + _hex2(c);
+        }
+        continue;
+      }
+      if (c === 0x7F || (c >= 0x80 && c <= 0x9F)) {
+        out += "\\\\x" + _hex2(c);
+        continue;
+      }
+      if (_isBidiOrLineSep(c)) {
+        out += "\\\\u" + _hex4(c);
+        continue;
+      }
+      out += _fromCharCode(c);
+    }
+    if (quoted) out += "'";
+    budget.remaining -= out.length;
+    return out;
+  };
+
+  const _isIdentKey = (k) => {
+    if (k.length === 0) return false;
+    // Canonical non-negative integer index keys ("0", "1", "42") format unquoted.
+    const c0 = _charCodeAt(k, 0);
+    if (c0 === 48) return k.length === 1;
+    if (c0 >= 49 && c0 <= 57) {
+      for (let i = 1; i < k.length; i++) {
+        const c = _charCodeAt(k, i);
+        if (c < 48 || c > 57) return false;
+      }
+      return true;
+    }
+    for (let i = 0; i < k.length; i++) {
+      const c = _charCodeAt(k, i);
+      const isAlpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+      const isDigit = c >= 48 && c <= 57;
+      if (i === 0 ? !isAlpha : !(isAlpha || isDigit)) return false;
+    }
+    return true;
+  };
+
+  const _isHostProxy = (v) => {
     try {
-      if (typeof v === "string") return v;
-      if (v === null) return "null";
-      if (v === undefined) return "undefined";
-      if (typeof v === "boolean" || typeof v === "number") return String(v);
-      if (typeof v === "bigint") return (_bigIntToString ? _bigIntToString(v) : String(v)) + "n";
-      if (typeof v === "symbol") return _symToString(v);
+      if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(v) === true) return true;
+    } catch {}
+    try {
+      const tel = globalThis[_telSym];
+      if (tel && typeof tel.isProxy === "function" && tel.isProxy(v) === true) return true;
+    } catch {}
+    return false;
+  };
+
+  const _readSafeDataProp = (obj, key) => {
+    let cur = obj;
+    for (let hop = 0; hop < 8 && cur !== null && cur !== undefined; hop++) {
+      let d;
+      try { d = _getOwnPropertyDescriptor(cur, key); } catch { return undefined; }
+      if (d !== undefined) {
+        return "value" in d ? d.value : undefined;
+      }
+      try { cur = _getPrototypeOf(cur); } catch { return undefined; }
+    }
+    return undefined;
+  };
+
+  const _fmtVal = (v, depth, seen, budget, topLevel) => {
+    if (budget.remaining <= 0) return "...";
+    try {
+      if (typeof v === "string") return _escapeString(v, !topLevel, budget);
+      if (v === null) { budget.remaining -= 4; return "null"; }
+      if (v === undefined) { budget.remaining -= 9; return "undefined"; }
+      if (typeof v === "boolean") {
+        const s = v ? "true" : "false";
+        budget.remaining -= s.length;
+        return s;
+      }
+      if (typeof v === "number") {
+        const s = String(v);
+        budget.remaining -= s.length;
+        return s;
+      }
+      if (typeof v === "bigint") {
+        const s = (_bigIntToString ? _bigIntToString(v) : String(v)) + "n";
+        budget.remaining -= s.length;
+        return s;
+      }
+      if (typeof v === "symbol") {
+        const s = _symToString(v);
+        budget.remaining -= s.length;
+        return s;
+      }
       if (typeof v === "function") {
         try {
           const nameDesc = _getOwnPropertyDescriptor(v, "name");
           const fnName = nameDesc && typeof nameDesc.value === "string" && nameDesc.value ? nameDesc.value : "";
-          return fnName ? "[Function: " + fnName + "]" : "[Function (anonymous)]";
+          const s = fnName ? "[Function: " + fnName + "]" : "[Function (anonymous)]";
+          budget.remaining -= s.length;
+          return s;
         } catch {
+          budget.remaining -= 10;
           return "[Function]";
         }
       }
       if (typeof v === "object") {
+        if (_isHostProxy(v)) {
+          budget.remaining -= 7;
+          return "[Proxy]";
+        }
+        // Date
         try {
-          const s = _jsonStringify(v);
-          if (typeof s === "string") return s;
+          const t = _dateGetTime(v);
+          const s = t !== t ? "Invalid Date" : _dateToISOString(v);
+          budget.remaining -= s.length;
+          return s;
         } catch {}
+        // RegExp
+        if (_reSourceGet && _reFlagsGet) {
+          try {
+            const src = _reSourceGet(v);
+            const flg = _reFlagsGet(v);
+            const s = "/" + src + "/" + flg;
+            budget.remaining -= s.length;
+            return s;
+          } catch {}
+        }
+        // ArrayBuffer
+        if (_abByteLenGet) {
+          try {
+            const bl = _abByteLenGet(v);
+            const s = "ArrayBuffer(" + bl + ")";
+            budget.remaining -= s.length;
+            return s;
+          } catch {}
+        }
+        // SharedArrayBuffer
+        if (_sabByteLenGet) {
+          try {
+            const bl = _sabByteLenGet(v);
+            const s = "SharedArrayBuffer(" + bl + ")";
+            budget.remaining -= s.length;
+            return s;
+          } catch {}
+        }
+        // DataView
+        if (_dvByteLenGet) {
+          try {
+            const bl = _dvByteLenGet(v);
+            const s = "DataView(" + bl + ")";
+            budget.remaining -= s.length;
+            return s;
+          } catch {}
+        }
+        // TypedArray
+        if (_taTagGet && _taLenGet) {
+          let tag;
+          try { tag = _taTagGet(v); } catch { tag = undefined; }
+          if (typeof tag === "string") {
+            const len = _taLenGet(v);
+            let out = tag + "(" + len + ") [";
+            const limit = len < _MAX_ITEMS ? len : _MAX_ITEMS;
+            let emitted = 0;
+            for (let i = 0; i < limit; i++) {
+              if (budget.remaining <= 0) break;
+              if (emitted > 0) out += ", ";
+              out += _fmtVal(v[i], depth + 1, seen, budget, false);
+              emitted++;
+            }
+            if (len > emitted) {
+              if (emitted > 0) out += ", ";
+              out += "... " + (len - emitted) + " more items";
+            }
+            out += "]";
+            budget.remaining -= 4;
+            return out;
+          }
+        }
+        // Error
+        let isErr = false;
         try {
-          return _objToString(v);
+          isErr = v instanceof _ErrorCtor || _objToString(v) === "[object Error]";
         } catch {}
-        return "[Object]";
+        if (isErr) {
+          const rawName = _readSafeDataProp(v, "name");
+          const rawMsg = _readSafeDataProp(v, "message");
+          const rawStack = _readSafeDataProp(v, "stack");
+          const errName = typeof rawName === "string" && rawName ? rawName : "Error";
+          const errMsg = typeof rawMsg === "string" ? rawMsg : "";
+          const header = errMsg ? errName + ": " + errMsg : errName;
+          let full = header;
+          if (typeof rawStack === "string" && rawStack.length > 0) {
+            if (_strSlice(rawStack, 0, header.length) === header) {
+              full = rawStack;
+            } else {
+              full = header + "\\n" + rawStack;
+            }
+          }
+          return _escapeString(full, false, budget);
+        }
+        if (_setHas(seen, v)) {
+          budget.remaining -= 10;
+          return "[Circular]";
+        }
+        // Map
+        if (_mapSizeGet && _mapEntries) {
+          let mapSize = -1;
+          try { mapSize = _mapSizeGet(v); } catch {}
+          if (mapSize >= 0) {
+            if (depth > _MAX_DEPTH) {
+              const s = "Map(" + mapSize + ") [Map]";
+              budget.remaining -= s.length;
+              return s;
+            }
+            if (mapSize === 0) {
+              budget.remaining -= 9;
+              return "Map(0) {}";
+            }
+            _setAdd(seen, v);
+            try {
+              let out = "Map(" + mapSize + ") { ";
+              const iter = _mapEntries(v);
+              let count = 0;
+              while (count < _MAX_ITEMS && budget.remaining > 0) {
+                const step = iter.next();
+                if (step.done) break;
+                if (count > 0) out += ", ";
+                const pair = step.value;
+                out += _fmtVal(pair[0], depth + 1, seen, budget, false);
+                out += " => ";
+                out += _fmtVal(pair[1], depth + 1, seen, budget, false);
+                count++;
+              }
+              if (mapSize > count) {
+                if (count > 0) out += ", ";
+                out += "... " + (mapSize - count) + " more items";
+              }
+              out += " }";
+              budget.remaining -= 4;
+              return out;
+            } finally {
+              _setDelete(seen, v);
+            }
+          }
+        }
+        // Set
+        if (_setSizeGet && _setValues) {
+          let setSize = -1;
+          try { setSize = _setSizeGet(v); } catch {}
+          if (setSize >= 0) {
+            if (depth > _MAX_DEPTH) {
+              const s = "Set(" + setSize + ") [Set]";
+              budget.remaining -= s.length;
+              return s;
+            }
+            if (setSize === 0) {
+              budget.remaining -= 9;
+              return "Set(0) {}";
+            }
+            _setAdd(seen, v);
+            try {
+              let out = "Set(" + setSize + ") { ";
+              const iter = _setValues(v);
+              let count = 0;
+              while (count < _MAX_ITEMS && budget.remaining > 0) {
+                const step = iter.next();
+                if (step.done) break;
+                if (count > 0) out += ", ";
+                out += _fmtVal(step.value, depth + 1, seen, budget, false);
+                count++;
+              }
+              if (setSize > count) {
+                if (count > 0) out += ", ";
+                out += "... " + (setSize - count) + " more items";
+              }
+              out += " }";
+              budget.remaining -= 4;
+              return out;
+            } finally {
+              _setDelete(seen, v);
+            }
+          }
+        }
+        // Array
+        let isArr = false;
+        try { isArr = _isArray(v); } catch {}
+        if (isArr) {
+          if (depth > _MAX_DEPTH) {
+            budget.remaining -= 7;
+            return "[Array]";
+          }
+          const len = v.length;
+          if (len === 0) {
+            budget.remaining -= 2;
+            return "[]";
+          }
+          _setAdd(seen, v);
+          try {
+            let out = "[ ";
+            const limit = len < _MAX_ITEMS ? len : _MAX_ITEMS;
+            let emitted = 0;
+            for (let i = 0; i < limit; i++) {
+              if (budget.remaining <= 0) break;
+              if (emitted > 0) out += ", ";
+              let d;
+              try { d = _getOwnPropertyDescriptor(v, i); } catch { d = undefined; }
+              if (d === undefined) {
+                out += "<empty>";
+              } else if (d.get || d.set) {
+                out += d.get && d.set ? "[Getter/Setter]" : d.get ? "[Getter]" : "[Setter]";
+              } else {
+                out += _fmtVal(d.value, depth + 1, seen, budget, false);
+              }
+              emitted++;
+            }
+            if (len > emitted) {
+              if (emitted > 0) out += ", ";
+              out += "... " + (len - emitted) + " more items";
+            }
+            out += " ]";
+            budget.remaining -= 4;
+            return out;
+          } finally {
+            _setDelete(seen, v);
+          }
+        }
+        // General object (never invokes getters or toJSON)
+        if (depth > _MAX_DEPTH) {
+          budget.remaining -= 8;
+          return "[Object]";
+        }
+        let keys;
+        let syms;
+        try {
+          keys = _getOwnPropertyNames(v);
+          syms = _getOwnPropertySymbols(v);
+        } catch {
+          budget.remaining -= 15;
+          return "[Uninspectable]";
+        }
+        _setAdd(seen, v);
+        try {
+          let out = "";
+          let count = 0;
+          let totalEnum = 0;
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            let d;
+            try { d = _getOwnPropertyDescriptor(v, k); } catch { continue; }
+            if (!d || !d.enumerable) continue;
+            totalEnum++;
+            if (count >= _MAX_ITEMS || budget.remaining <= 0) continue;
+            if (count > 0) out += ", ";
+            const keyStr = _isIdentKey(k) ? k : _escapeString(k, true, budget);
+            let valStr;
+            if (d.get || d.set) {
+              valStr = d.get && d.set ? "[Getter/Setter]" : d.get ? "[Getter]" : "[Setter]";
+              budget.remaining -= valStr.length;
+            } else {
+              valStr = _fmtVal(d.value, depth + 1, seen, budget, false);
+            }
+            out += keyStr + ": " + valStr;
+            count++;
+          }
+          for (let i = 0; i < syms.length; i++) {
+            const sym = syms[i];
+            let d;
+            try { d = _getOwnPropertyDescriptor(v, sym); } catch { continue; }
+            if (!d || !d.enumerable) continue;
+            totalEnum++;
+            if (count >= _MAX_ITEMS || budget.remaining <= 0) continue;
+            if (count > 0) out += ", ";
+            const keyStr = "[" + _symToString(sym) + "]";
+            let valStr;
+            if (d.get || d.set) {
+              valStr = d.get && d.set ? "[Getter/Setter]" : d.get ? "[Getter]" : "[Setter]";
+              budget.remaining -= valStr.length;
+            } else {
+              valStr = _fmtVal(d.value, depth + 1, seen, budget, false);
+            }
+            out += keyStr + ": " + valStr;
+            count++;
+          }
+          if (totalEnum === 0) {
+            budget.remaining -= 2;
+            return "{}";
+          }
+          if (totalEnum > count) {
+            if (count > 0) out += ", ";
+            out += "... " + (totalEnum - count) + " more properties";
+          }
+          budget.remaining -= 4;
+          return "{ " + out + " }";
+        } finally {
+          _setDelete(seen, v);
+        }
       }
       return String(v);
     } catch {
@@ -49,10 +503,13 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
   };
   const _emit = (stream, args) => {
     if (typeof globalThis.__vael_write === "function") {
+      const budget = { __proto__: null, remaining: _MAX_CHARS };
+      const seen = new _Set();
       let out = "";
       for (let i = 0; i < args.length; i++) {
         if (i > 0) out += " ";
-        out += _fmt(args[i]);
+        out += _fmtVal(args[i], 0, seen, budget, true);
+        if (budget.remaining <= 0) break;
       }
       globalThis.__vael_write(stream, out + "\\n");
     }
@@ -63,13 +520,52 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     } catch {}
     return fn;
   };
-  const _installedConsole = {
+  const _nonEnumConsoleProps = {
+    __proto__: null,
+    Console: 1,
+    assert: 1,
+    clear: 1,
+    context: 1,
+    count: 1,
+    countReset: 1,
+    createTask: 1,
+    dir: 1,
+    dirxml: 1,
+    group: 1,
+    groupCollapsed: 1,
+    groupEnd: 1,
+    profile: 1,
+    profileEnd: 1,
+    table: 1,
+    time: 1,
+    timeEnd: 1,
+    timeLog: 1,
+    timeStamp: 1,
+    trace: 1,
+  };
+  const _consoleTarget = {
     log: _named("log", (...a) => _emit(1, a)),
     info: _named("info", (...a) => _emit(1, a)),
     debug: _named("debug", (...a) => _emit(1, a)),
     warn: _named("warn", (...a) => _emit(2, a)),
     error: _named("error", (...a) => _emit(2, a)),
   };
+  const _installedConsole = new _ProxyCtor(_consoleTarget, {
+    __proto__: null,
+    defineProperty(target, prop, desc) {
+      if (typeof prop === "string" && _nonEnumConsoleProps[prop] && desc && typeof desc === "object") {
+        const nextDesc = { __proto__: null };
+        if ("value" in desc) nextDesc.value = desc.value;
+        if ("writable" in desc) nextDesc.writable = desc.writable;
+        if ("get" in desc) nextDesc.get = desc.get;
+        if ("set" in desc) nextDesc.set = desc.set;
+        if ("configurable" in desc) nextDesc.configurable = desc.configurable;
+        nextDesc.enumerable = false;
+        return _reflectDefineProperty(target, prop, nextDesc);
+      }
+      return _reflectDefineProperty(target, prop, desc);
+    },
+  });
   globalThis.console = _installedConsole;
   if (globalThis.Vael === undefined) {
     _defineProperty(globalThis, "Vael", {

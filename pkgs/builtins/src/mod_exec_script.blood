@@ -1439,7 +1439,13 @@ function _resolveScriptSh() {
 function _processEnvEntries() {
   const out = [];
   try {
-    const proc = globalThis.process;
+    let proc = globalThis.process;
+    if (!proc || typeof proc !== "object") {
+      const vael = globalThis.Vael;
+      if (vael && typeof vael.getBuiltInModule === "function") {
+        proc = vael.getBuiltInModule("node:process");
+      }
+    }
     const env = proc && typeof proc === "object" ? proc.env : null;
     if (!env || typeof env !== "object") return out;
     const names = _getOwnNames(env);
@@ -1541,7 +1547,10 @@ async function _runScriptAsync(desc) {
     else {
       for (let i = 0; i < removes.length; i += 1) envPrefix += "-u " + _shQuoteScript(removes[i]) + " ";
     }
-    for (let i = 0; i < setOrder.length; i += 1) envPrefix += _shQuoteScript(setOrder[i] + "=" + sets[setOrder[i]]) + " ";
+    for (let i = 0; i < setOrder.length; i += 1) {
+      if (!(setOrder[i] in sets)) continue;
+      envPrefix += _shQuoteScript(setOrder[i] + "=" + sets[setOrder[i]]) + " ";
+    }
     let timeoutPrefix = "";
     if (parsed.timeout !== undefined) {
       const sec = Math.max(0.01, parsed.timeout / 1000).toFixed(3);
@@ -1551,7 +1560,7 @@ async function _runScriptAsync(desc) {
     for (let i = 0; i < desc.args.length; i += 1) argvSuffix += " " + _shQuoteScript(desc.args[i]);
     let inner = "";
     if (parsed.cwd !== undefined) inner += "cd " + _shQuoteScript(parsed.cwd) + " && ";
-    inner += envPrefix + timeoutPrefix + _shQuoteScript(_resolveScriptSh()) + " " + _shQuoteScript(scriptPath) + " vrun" + argvSuffix;
+    inner += envPrefix + timeoutPrefix + _shQuoteScript(_resolveScriptSh()) + " " + _shQuoteScript(scriptPath) + argvSuffix;
     const wrapperText =
       "printf '%s\\\\n' \\"$$$$\\" > " + _shQuoteScript(pidPath) + "\\n" +
       inner + " > " + _shQuoteScript(outPath) + " 2> " + _shQuoteScript(errPath) + "\\n" +
@@ -2272,15 +2281,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -3343,15 +3352,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -4414,15 +4423,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -5485,15 +5494,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -6556,15 +6565,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -7627,15 +7636,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -8698,15 +8707,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -9769,15 +9778,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -10840,15 +10849,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -11911,15 +11920,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -12982,15 +12991,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -14053,15 +14062,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
@@ -15124,15 +15133,15 @@ function _build(kind, input, args, shellArgs, materialize, probeFs, cwdOpt, pyth
         const p = _normalizeDashPath(effInput);
         const route = _dotnetRoute(p);
         if (route !== null) {
-          out.push("run", "--disable-build-servers", route);
-          preview.push("run", "--disable-build-servers", route);
+          out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
+          preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", route);
         }
         out.push(p); preview.push(p);
         if (route !== null && args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);
       } else {
-        out.push("run", "--disable-build-servers", "--file");
-        preview.push("run", "--disable-build-servers", "--file");
+        out.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
+        preview.push("run", "--disable-build-servers", "-clp:ErrorsOnly", "--file");
         pushTemp(effInput);
         if (args.length > 0) { out.push("--"); preview.push("--"); }
         pushAll(out, args); pushAll(preview, args);

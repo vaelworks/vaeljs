@@ -1530,6 +1530,15 @@ function createVaelTest(host, intrinsics) {
             );
         }
         testRunning = true;
+        let isCliRunner = false;
+        try {
+            const stack = new NativeError().stack;
+            if (typeof stack === "string" && stringIndexOf(stack, "(<test-runner>:") !== -1) {
+                isCliRunner = true;
+            }
+        } catch {
+            // Best-effort CLI runner detection.
+        }
         return sealPromise(function (resolve, reject) {
             const start = testCursor;
             const end = testQueueLength;
@@ -1546,6 +1555,24 @@ function createVaelTest(host, intrinsics) {
                         );
                     }
                     testPrintSummary();
+                }
+                if (
+                    isCliRunner &&
+                    testTotal > 0 &&
+                    testPassed === 0 &&
+                    testFailed === 0 &&
+                    testPending === 0 &&
+                    testUnhandled === 0 &&
+                    testUnsettled === 0
+                ) {
+                    reject(
+                        testError(
+                            "VAEL_TEST_NO_TESTS_RAN",
+                            "no tests ran (all tests were skipped)",
+                            "Error",
+                        ),
+                    );
+                    return;
                 }
                 if (
                     throwOnFailure &&
@@ -1824,12 +1851,16 @@ function createVaelTest(host, intrinsics) {
 const __Promise = Promise;
 const __PromiseProto = Promise.prototype;
 const __promiseThen = Promise.prototype.then;
+const __promiseReject = Promise.reject;
 const __resolvedPromise = Promise.resolve();
 const __SymbolSpecies = Symbol.species;
 const __getPrototypeOf = Object.getPrototypeOf;
 const __getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const __getOwnPropertyNames = Object.getOwnPropertyNames;
+const __getOwnPropertySymbols = Object.getOwnPropertySymbols;
 const __defineProperty = Object.defineProperty;
 const __isExtensible = Object.isExtensible;
+const __ReflectApply = Reflect.apply;
 const __DateNow = Date.now;
 const __Set = Set;
 const __setAdd = Function.prototype.call.bind(Set.prototype.add);
@@ -1837,9 +1868,94 @@ const __setHas = Function.prototype.call.bind(Set.prototype.has);
 const __setDelete = Function.prototype.call.bind(Set.prototype.delete);
 const __Map = Map;
 const __mapGet = Function.prototype.call.bind(Map.prototype.get);
+const __mapHas = Function.prototype.call.bind(Map.prototype.has);
 const __mapSet = Function.prototype.call.bind(Map.prototype.set);
 const __mapDelete = Function.prototype.call.bind(Map.prototype.delete);
+const __mapClear = Function.prototype.call.bind(Map.prototype.clear);
+const __mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
 const __noop = () => {};
+
+// Track unhandled Promise rejections for QuickJS-NG / Lite (which has no
+// JS-exposed native rejection hook). Capturing `__promiseThen` before wrapping
+// keeps `vael:test` immune to guest mutations of `Promise.prototype.then`.
+// Because `node:util` replaces `globalThis.Promise` and `node:timers` replaces
+// `globalThis.setTimeout`/`clearTimeout`/`setInterval`/`clearInterval` AFTER
+// `vael:test` is pre-loaded at bootstrap, `__ensureRuntimeHooks()` lazily
+// attaches the `Promise.reject` and timer wrappers to the active globals.
+const __pendingRejections = new __Map();
+let __unhandledHandler = null;
+let __hookedPromiseCtor = null;
+
+function __ensurePromiseRejectHook() {
+  const P = globalThis.Promise;
+  if (typeof P !== "function" || P === __hookedPromiseCtor) return;
+  __hookedPromiseCtor = P;
+  try {
+    const prevReject = P.reject;
+    if (typeof prevReject !== "function") return;
+    __defineProperty(P, "reject", {
+      __proto__: null,
+      value: function reject(reason) {
+        const p = __ReflectApply(prevReject, this, [reason]);
+        if (__unhandledHandler !== null && p !== null && typeof p === "object") {
+          __mapSet(__pendingRejections, p, reason);
+        }
+        return p;
+      },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {}
+}
+
+try {
+  const __prevThen = __PromiseProto.then;
+  __defineProperty(__PromiseProto, "then", {
+    __proto__: null,
+    value: function then(onFulfilled, onRejected) {
+      const derived = __ReflectApply(__prevThen, this, [onFulfilled, onRejected]);
+      if (this !== null && typeof this === "object" && __mapHas(__pendingRejections, this)) {
+        if (typeof onRejected === "function") {
+          __mapDelete(__pendingRejections, this);
+        } else {
+          const reason = __mapGet(__pendingRejections, this);
+          __mapDelete(__pendingRejections, this);
+          if (derived !== null && typeof derived === "object") {
+            __mapSet(__pendingRejections, derived, reason);
+          }
+        }
+      }
+      return derived;
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+} catch {}
+
+function __flushUnhandledRejections() {
+  if (typeof __unhandledHandler !== "function") return;
+  const entries = [];
+  let len = 0;
+  __mapForEach(__pendingRejections, (reason, promise) => {
+    __defineProperty(entries, len, {
+      __proto__: null,
+      value: { __proto__: null, promise, reason },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    len += 1;
+  });
+  __mapClear(__pendingRejections);
+  for (let i = 0; i < len; i += 1) {
+    const item = entries[i];
+    try {
+      __unhandledHandler(item.promise, item.reason, 1, false);
+    } catch {}
+  }
+}
 
 __defineProperty(__resolvedPromise, "constructor", {
   __proto__: null,
@@ -1914,9 +2030,160 @@ const __hasTimers =
   typeof globalThis.clearTimeout === "function";
 const __setTimeout = __hasTimers ? globalThis.setTimeout : null;
 const __clearTimeout = __hasTimers ? globalThis.clearTimeout : null;
+let __wrappedSetTimeout = null;
+let __wrappedSetInterval = null;
 const __fallbackCancelled = new __Set();
 const __fallbackRealHandles = new __Map();
 let __nextFallbackId = -1;
+
+// Track ref'd user timers separately from `vael:test`'s own internal timeout
+// and settle-probe timers (which invoke `__setTimeout` directly), so `settle`
+// can detect timers leaked by a strict test even when another test opts out.
+const __userTimers = new __Map();
+const __userTimersByNum = new __Map();
+let __userTimerSeq = 0;
+
+function __unregisterUserTimer(handle) {
+  if (handle === undefined || handle === null) return;
+  let target = handle;
+  if (!__mapHas(__userTimers, target)) {
+    let num;
+    try {
+      num = Number(handle);
+    } catch {
+      num = NaN;
+    }
+    if (num === num && __mapHas(__userTimersByNum, num)) {
+      target = __mapGet(__userTimersByNum, num);
+    }
+  }
+  const rec = __mapGet(__userTimers, target);
+  if (rec !== undefined) {
+    __mapDelete(__userTimers, target);
+    if (rec.numId !== undefined) __mapDelete(__userTimersByNum, rec.numId);
+  }
+}
+
+function __copyFunctionExtras(src, dst) {
+  try {
+    const names = __getOwnPropertyNames(src);
+    for (let i = 0; i < names.length; i += 1) {
+      const k = names[i];
+      if (k === "name" || k === "length" || k === "prototype") continue;
+      const d = __getOwnPropertyDescriptor(src, k);
+      if (d !== undefined) __defineProperty(dst, k, __nullProtoDescriptor(d));
+    }
+    const syms = __getOwnPropertySymbols(src);
+    for (let i = 0; i < syms.length; i += 1) {
+      const s = syms[i];
+      const d = __getOwnPropertyDescriptor(src, s);
+      if (d !== undefined) __defineProperty(dst, s, __nullProtoDescriptor(d));
+    }
+  } catch {}
+}
+
+function __ensureTimerHooks() {
+  if (
+    typeof globalThis.setTimeout === "function" &&
+    typeof globalThis.clearTimeout === "function" &&
+    globalThis.setTimeout !== __wrappedSetTimeout
+  ) {
+    const origST = globalThis.setTimeout;
+    const origCT = globalThis.clearTimeout;
+    try {
+      const wrappedST = function setTimeout(cb, ms, ...args) {
+        const wid = "ut:" + (++__userTimerSeq);
+        let handle;
+        const wrapped =
+          typeof cb === "function"
+            ? function (...cbArgs) {
+                __unregisterUserTimer(handle);
+                return __ReflectApply(cb, this, cbArgs);
+              }
+            : cb;
+        handle = __ReflectApply(origST, this, [wrapped, ms, ...args]);
+        if (typeof cb === "function" && handle !== undefined && handle !== null) {
+          let numId;
+          try {
+            const n = Number(handle);
+            if (n === n) numId = n;
+          } catch {}
+          __mapSet(__userTimers, handle, { __proto__: null, id: wid, numId });
+          if (numId !== undefined) __mapSet(__userTimersByNum, numId, handle);
+        }
+        return handle;
+      };
+      __copyFunctionExtras(origST, wrappedST);
+      const wrappedCT = function clearTimeout(handle) {
+        __unregisterUserTimer(handle);
+        return __ReflectApply(origCT, this, [handle]);
+      };
+      globalThis.setTimeout = wrappedST;
+      globalThis.clearTimeout = wrappedCT;
+      __wrappedSetTimeout = wrappedST;
+    } catch {}
+  }
+
+  if (
+    typeof globalThis.setInterval === "function" &&
+    typeof globalThis.clearInterval === "function" &&
+    globalThis.setInterval !== __wrappedSetInterval
+  ) {
+    const origSI = globalThis.setInterval;
+    const origCI = globalThis.clearInterval;
+    try {
+      const wrappedSI = function setInterval(cb, ms, ...args) {
+        const wid = "ui:" + (++__userTimerSeq);
+        const handle = __ReflectApply(origSI, this, [cb, ms, ...args]);
+        if (typeof cb === "function" && handle !== undefined && handle !== null) {
+          let numId;
+          try {
+            const n = Number(handle);
+            if (n === n) numId = n;
+          } catch {}
+          __mapSet(__userTimers, handle, { __proto__: null, id: wid, numId });
+          if (numId !== undefined) __mapSet(__userTimersByNum, numId, handle);
+        }
+        return handle;
+      };
+      __copyFunctionExtras(origSI, wrappedSI);
+      const wrappedCI = function clearInterval(handle) {
+        __unregisterUserTimer(handle);
+        return __ReflectApply(origCI, this, [handle]);
+      };
+      globalThis.setInterval = wrappedSI;
+      globalThis.clearInterval = wrappedCI;
+      __wrappedSetInterval = wrappedSI;
+    } catch {}
+  }
+}
+
+function __ensureRuntimeHooks() {
+  __created.ensureHandler();
+  __ensurePromiseRejectHook();
+  __ensureTimerHooks();
+}
+
+function __collectActiveUserWorkIds() {
+  const ids = [];
+  let len = 0;
+  __mapForEach(__userTimers, (rec, handle) => {
+    try {
+      if (handle && typeof handle.hasRef === "function" && !handle.hasRef()) {
+        return;
+      }
+    } catch {}
+    __defineProperty(ids, len, {
+      __proto__: null,
+      value: rec.id,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    len += 1;
+  });
+  return ids;
+}
 
 function __safeCreateTimer(cb, ms) {
   try {
@@ -1985,6 +2252,9 @@ const __created = createVaelTest({
     }
   },
   observePromise(p, onFulfilled, onRejected) {
+    if (typeof onRejected === "function" && p !== null && typeof p === "object") {
+      __mapDelete(__pendingRejections, p);
+    }
     __safePromiseThen(p, onFulfilled, onRejected);
   },
   print(text, isError) {
@@ -1999,12 +2269,36 @@ const __created = createVaelTest({
   },
   createTimer: __hasTimers ? __safeCreateTimer : undefined,
   cancelTimer: __hasTimers ? __safeCancelTimer : undefined,
+  setUnhandledRejectionHandler(fn) {
+    __unhandledHandler = typeof fn === "function" ? fn : null;
+  },
+  flushUnhandledRejections: __flushUnhandledRejections,
+  activeWorkIds: __collectActiveUserWorkIds,
+  eventLoopHasMoreWork() {
+    return __collectActiveUserWorkIds().length > 0;
+  },
 });
 
 const __mod = __created.module;
+const __rawTest = __mod.test;
+const __rawRun = __mod.run;
 
-export const test = __mod.test;
-export const run = __mod.run;
+export function test() {
+  __ensureRuntimeHooks();
+  return __ReflectApply(__rawTest, this, arguments);
+}
+test.skip = function skip() {
+  __ensureRuntimeHooks();
+  return __ReflectApply(__rawTest.skip, this, arguments);
+};
+test.todo = function todo() {
+  __ensureRuntimeHooks();
+  return __ReflectApply(__rawTest.todo, this, arguments);
+};
+export function run() {
+  __ensureRuntimeHooks();
+  return __ReflectApply(__rawRun, this, arguments);
+}
 export const MAX_TESTS = __mod.MAX_TESTS;
 export const TestFailureError = __mod.TestFailureError;
 

@@ -2336,8 +2336,50 @@ function installVaelConcurrency(host, promiseHooks) {
                 }
             }
             published.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
+            if (typeof published.__init === "function") {
+                taskContextInitHook = published.__init;
+                ensurePromiseResolveHook();
+            }
         } catch {
             // Context tracking is best-effort where no promise hook exists.
+        }
+    }
+
+    let taskContextInitHook = null;
+    let hookedPromiseCtor = null;
+
+    // QuickJS-NG / Lite has no native v8::PromiseHook calling `published.__init`,
+    // and `node:util` replaces `globalThis.Promise` after `vael:concurrency` loads.
+    // Lazily wrapping `globalThis.Promise.resolve` ensures `currentTaskExec` is
+    // propagated across `await Promise.resolve()` on the active Promise constructor.
+    function ensurePromiseResolveHook() {
+        if (typeof taskContextInitHook !== "function") return;
+        const P = globalThis.Promise;
+        if (typeof P !== "function" || P === hookedPromiseCtor) return;
+        hookedPromiseCtor = P;
+        try {
+            const origResolve = P.resolve;
+            if (typeof origResolve !== "function") return;
+            defineOwnData(
+                P,
+                "resolve",
+                function resolve(value) {
+                    const p = uncurry(origResolve, this, value);
+                    if (currentTaskExec !== null && p !== value && p !== null && typeof p === "object") {
+                        try {
+                            taskContextInitHook(p);
+                        } catch {
+                            // Best-effort context propagation.
+                        }
+                    }
+                    return p;
+                },
+                false,
+                true,
+                true,
+            );
+        } catch {
+            // Best-effort wrap when Promise.resolve is non-configurable.
         }
     }
 
@@ -2404,6 +2446,7 @@ function installVaelConcurrency(host, promiseHooks) {
         }
 
         spawn(fn) {
+            ensurePromiseResolveHook();
             if (this.#closed) {
                 throw new ConcurrencyError(
                     "VAEL_CONCURRENCY_SCOPE_CLOSED",
