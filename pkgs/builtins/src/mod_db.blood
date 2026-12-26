@@ -1257,16 +1257,481 @@ const __txs = new __MapCtor();
 let __nextConnId = 1;
 let __nextTxId = 1;
 const __STMT_SEP = "\\n--VAEL_STMT--\\n";
+const __STMT_PACK_SEP = __StringCtor.fromCharCode(10) + ";" + __StringCtor.fromCharCode(10);
 function __isMemoryPath(path) {
   return path === ":memory:" || path === "";
 }
-function __setupString(conn) {
+function __logStmtTargetBase(stmt) {
+  // Uppercase base (last dotted part, quotes stripped) of the table a
+  // simple INSERT/UPDATE/DELETE/REPLACE targets, or null for any
+  // other shape. Char-scan only; used by selective replay filtering.
+  const s = __StringCtor(stmt);
+  const n = s.length;
+  let i = 0;
+  function isWsAt(k) {
+    const c = __strCharCodeAt.call(s, k);
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+  }
+  function skipTriviaAt(k) {
+    for (;;) {
+      while (k < n && isWsAt(k)) k += 1;
+      if (s[k] === "-" && s[k + 1] === "-") {
+        k += 2;
+        while (k < n && __strCharCodeAt.call(s, k) !== 10) k += 1;
+        continue;
+      }
+      if (s[k] === "/" && s[k + 1] === "*") {
+        k += 2;
+        while (k < n && !(s[k] === "*" && s[k + 1] === "/")) k += 1;
+        if (k < n) k += 2;
+        continue;
+      }
+      return k;
+    }
+  }
+  function readWordAt(k) {
+    let j = k;
+    while (j < n && __isSqlIdentChar(s[j])) j += 1;
+    if (j === k) return null;
+    return { word: __StringCtor(s.slice(k, j)).toUpperCase(), end: j };
+  }
+  function readIdentAt(k) {
+    const ch = s[k];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const closeCh = ch === "[" ? "]" : ch;
+      let j = k + 1;
+      let val = "";
+      while (j < n) {
+        if (s[j] === closeCh) {
+          if (closeCh !== "]" && s[j + 1] === closeCh) { val += closeCh; j += 2; continue; }
+          break;
+        }
+        val += s[j]; j += 1;
+      }
+      if (j >= n) return null;
+      return { word: __StringCtor(val).toUpperCase(), end: j + 1 };
+    }
+    return readWordAt(k);
+  }
+  i = skipTriviaAt(i);
+  const verb = readWordAt(i);
+  if (verb === null) return null;
+  i = verb.end;
+  const isInsertLike = verb.word === "INSERT" || verb.word === "REPLACE";
+  if (verb.word === "INSERT") {
+    i = skipTriviaAt(i);
+    const maybeOr = readWordAt(i);
+    if (maybeOr !== null && maybeOr.word === "OR") {
+      i = skipTriviaAt(maybeOr.end);
+      const action = readWordAt(i);
+      if (action === null) return null;
+      i = action.end;
+    }
+  }
+  if (isInsertLike) {
+    i = skipTriviaAt(i);
+    const into = readWordAt(i);
+    if (into === null || into.word !== "INTO") return null;
+    i = into.end;
+  } else if (verb.word === "DELETE") {
+    i = skipTriviaAt(i);
+    const from = readWordAt(i);
+    if (from === null || from.word !== "FROM") return null;
+    i = from.end;
+  } else if (verb.word === "UPDATE") {
+    i = skipTriviaAt(i);
+    const maybeOrU = readWordAt(i);
+    if (maybeOrU !== null && maybeOrU.word === "OR") {
+      i = skipTriviaAt(maybeOrU.end);
+      const actionU = readWordAt(i);
+      if (actionU === null) return null;
+      i = actionU.end;
+    }
+  } else {
+    return null;
+  }
+  let base = null;
+  for (;;) {
+    i = skipTriviaAt(i);
+    const part = readIdentAt(i);
+    if (part === null || part.word === "") return null;
+    base = part.word;
+    i = skipTriviaAt(part.end);
+    if (s[i] === ".") { i += 1; continue; }
+    break;
+  }
+  return base;
+}
+function __stmtSecondWord(stmt) {
+  const s = __StringCtor(stmt);
+  const n = s.length;
+  let i = 0;
+  function skipTriviaAt(k) {
+    for (;;) {
+      while (k < n) {
+        const c = __strCharCodeAt.call(s, k);
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) { k += 1; continue; }
+        break;
+      }
+      if (s[k] === "-" && s[k + 1] === "-") {
+        k += 2;
+        while (k < n && __strCharCodeAt.call(s, k) !== 10) k += 1;
+        continue;
+      }
+      if (s[k] === "/" && s[k + 1] === "*") {
+        k += 2;
+        while (k < n && !(s[k] === "*" && s[k + 1] === "/")) k += 1;
+        if (k < n) k += 2;
+        continue;
+      }
+      return k;
+    }
+  }
+  function readWordAt(k) {
+    let j = k;
+    while (j < n && __isSqlIdentChar(s[j])) j += 1;
+    if (j === k) return null;
+    return { word: __StringCtor(s.slice(k, j)).toUpperCase(), end: j };
+  }
+  i = skipTriviaAt(i);
+  const first = readWordAt(i);
+  if (first === null) return null;
+  i = skipTriviaAt(first.end);
+  const second = readWordAt(i);
+  if (second === null) return null;
+  if (second.word === "TEMP" || second.word === "TEMPORARY") {
+    const third = readWordAt(skipTriviaAt(second.end));
+    return third === null ? second.word : third.word;
+  }
+  return second.word;
+}
+function __createTableBase(stmt) {
+  // Uppercase base (last dotted part) of a CREATE TABLE target, or
+  // null when the shape is anything else. Char-scan only.
+  const s = __StringCtor(stmt);
+  const n = s.length;
+  let i = 0;
+  function skipTriviaAt(k) {
+    for (;;) {
+      while (k < n) {
+        const c = __strCharCodeAt.call(s, k);
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) { k += 1; continue; }
+        break;
+      }
+      if (s[k] === "-" && s[k + 1] === "-") {
+        k += 2;
+        while (k < n && __strCharCodeAt.call(s, k) !== 10) k += 1;
+        continue;
+      }
+      if (s[k] === "/" && s[k + 1] === "*") {
+        k += 2;
+        while (k < n && !(s[k] === "*" && s[k + 1] === "/")) k += 1;
+        if (k < n) k += 2;
+        continue;
+      }
+      return k;
+    }
+  }
+  function readWordAt(k) {
+    let j = k;
+    while (j < n && __isSqlIdentChar(s[j])) j += 1;
+    if (j === k) return null;
+    return { word: __StringCtor(s.slice(k, j)).toUpperCase(), end: j };
+  }
+  function readIdentAt(k) {
+    const ch = s[k];
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const closeCh = ch === "[" ? "]" : ch;
+      let j = k + 1;
+      let val = "";
+      while (j < n) {
+        if (s[j] === closeCh) {
+          if (closeCh !== "]" && s[j + 1] === closeCh) { val += closeCh; j += 2; continue; }
+          break;
+        }
+        val += s[j]; j += 1;
+      }
+      if (j >= n) return null;
+      return { word: __StringCtor(val).toUpperCase(), end: j + 1 };
+    }
+    return readWordAt(k);
+  }
+  i = skipTriviaAt(i);
+  const w1 = readWordAt(i);
+  if (w1 === null || w1.word !== "CREATE") return null;
+  i = skipTriviaAt(w1.end);
+  let w2 = readWordAt(i);
+  if (w2 === null) return null;
+  if (w2.word === "TEMP" || w2.word === "TEMPORARY") {
+    i = skipTriviaAt(w2.end);
+    w2 = readWordAt(i);
+    if (w2 === null) return null;
+  }
+  if (w2.word !== "TABLE") return null;
+  i = skipTriviaAt(w2.end);
+  let w3 = readWordAt(i);
+  if (w3 !== null && w3.word === "IF") {
+    i = skipTriviaAt(w3.end);
+    const w4 = readWordAt(i);
+    if (w4 === null) return null;
+    i = skipTriviaAt(w4.end);
+    if (w4.word === "NOT") {
+      const w5 = readWordAt(i);
+      if (w5 === null || w5.word !== "EXISTS") return null;
+      i = skipTriviaAt(w5.end);
+    } else if (w4.word !== "EXISTS") return null;
+  }
+  let base = null;
+  for (;;) {
+    i = skipTriviaAt(i);
+    const part = readIdentAt(i);
+    if (part === null || part.word === "") return null;
+    base = part.word;
+    i = skipTriviaAt(part.end);
+    if (s[i] === ".") { i += 1; continue; }
+    break;
+  }
+  return base;
+}
+function __mentionsFast(upperStmt, baseUpper) {
+  // Boundary-checked mention test on an already-uppercased statement.
+  // Unlike __stmtMentionsTable it does not strip string literals, so
+  // it can over-approximate mentions (safe for inclusion decisions:
+  // a false positive only replays an extra statement).
+  if (baseUpper === null || baseUpper === undefined || baseUpper.length === 0) return false;
+  let idx = upperStmt.indexOf(baseUpper);
+  while (idx !== -1) {
+    const before = idx === 0 ? " " : upperStmt[idx - 1];
+    const afterIdx = idx + baseUpper.length;
+    const after = afterIdx >= upperStmt.length ? " " : upperStmt[afterIdx];
+    if (!__isSqlIdentChar(before) && !__isSqlIdentChar(after)) return true;
+    idx = upperStmt.indexOf(baseUpper, idx + 1);
+  }
+  return false;
+}
+let __ctasCache = new __MapCtor();
+let __ctasCacheSize = 0;
+function __isCtasStmt(stmt) {
+  // Cached wrapper: selective-replay scans re-ask about the same log
+  // statements on every execute, and tokenizing them each time is
+  // measurable on Lite renewal-style traffic.
+  const key = __StringCtor(stmt);
+  if (key.length <= 4096) {
+    const hit = __mapGetFn.call(__ctasCache, key);
+    if (hit !== undefined) return hit;
+  }
+  const r = __isCtasStmtUncached(key);
+  if (key.length <= 4096) {
+    if (__ctasCacheSize > 512) {
+      __ctasCache = new __MapCtor();
+      __ctasCacheSize = 0;
+    }
+    __mapSetFn.call(__ctasCache, key, r);
+    __ctasCacheSize += 1;
+  }
+  return r;
+}
+function __isCtasStmtUncached(stmt) {
+  // True for CREATE TABLE ... AS ... (CTAS). A malformed CREATE TABLE
+  // shape also returns true so callers bail to the safe full path.
+  const toks = __miniSqlTokens(stmt);
+  let p = 0;
+  if (toks.length === 0 || toks[p].k !== "word" || toks[p].v !== "CREATE") return false;
+  p += 1;
+  if (p < toks.length && toks[p].k === "word" && (toks[p].v === "TEMP" || toks[p].v === "TEMPORARY")) p += 1;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "TABLE") return false;
+  p += 1;
+  if (p < toks.length && toks[p].k === "word" && toks[p].v === "IF") {
+    p += 1;
+    if (p < toks.length && toks[p].k === "word" && toks[p].v === "NOT") p += 1;
+    if (p < toks.length && toks[p].k === "word" && toks[p].v === "EXISTS") p += 1;
+  }
+  for (;;) {
+    if (p >= toks.length || (toks[p].k !== "word" && toks[p].k !== "ident")) return true;
+    p += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+    break;
+  }
+  return p < toks.length && toks[p].k === "word" && toks[p].v === "AS";
+}
+function __setupHasView(conn) {
+  // Setup is fixed at connection creation, so cache like the other
+  // __vaelHas* conn flags; this runs on every execute.
+  if (typeof conn.__vaelHasView === "boolean") return conn.__vaelHasView;
+  let found = false;
+  if (conn.setup !== null && conn.setup !== undefined) {
+    for (let i = 0; i < conn.setup.length; i++) {
+      if (__firstVerb(conn.setup[i]) === "CREATE" && __stmtSecondWord(conn.setup[i]) === "VIEW") { found = true; break; }
+    }
+  }
+  conn.__vaelHasView = found;
+  return found;
+}
+function __setupString(conn, forStmts) {
   const parts = [];
   for (let i = 0; i < conn.setup.length; i++) parts[parts.length] = conn.setup[i];
   if (__isMemoryPath(conn.path)) {
-    for (let i = 0; i < conn.log.length; i++) parts[parts.length] = conn.log[i];
+    // Selective replay: when the caller names the statement(s) about
+    // to run, log DML that cannot affect them (different target
+    // table, no triggers/FKs/views through which effects could
+    // propagate) is skipped, collapsing renewal-style executes to
+    // the few statements touching their own table. DDL and other
+    // non-DML log entries always replay; setup always replays. Any
+    // doubt (guards below, unparseable targets, CREATE VIEW) falls
+    // back to the full replay.
+    let filtered = null;
+    if (forStmts !== null && forStmts !== undefined && forStmts.length > 0
+      && !__logHasCreateTrigger(conn) && !__logHasFkRef(conn)
+      && !__setupHasTriggerOrFk(conn) && !__setupHasView(conn)) {
+      const bases = [];
+      const stmtVerbs = [];
+      const stmtTargets = [];
+      let ok = true;
+      for (let fi2 = 0; fi2 < forStmts.length && ok; fi2++) {
+        const upFor = __StringCtor(forStmts[fi2]).toUpperCase();
+        if (upFor.indexOf("SQLITE_MASTER") !== -1 || upFor.indexOf("SQLITE_SCHEMA") !== -1
+          || upFor.indexOf("SQLITE_TEMP_MASTER") !== -1 || upFor.indexOf("TABLE_LIST") !== -1
+          || upFor.indexOf("LAST_INSERT_ROWID") !== -1 || upFor.indexOf("CHANGES") !== -1
+          || upFor.indexOf("TOTAL_CHANGES") !== -1) ok = false;
+      }
+      for (let i = 0; i < conn.log.length && ok; i++) {
+        const st = conn.log[i];
+        const verb = __firstVerb(st);
+        stmtVerbs[i] = verb;
+        stmtTargets[i] = null;
+        if (verb === "CREATE") {
+          const secondW = __stmtSecondWord(st);
+          if (secondW !== "TABLE" || __isCtasStmt(st)) ok = false;
+          continue;
+        }
+        if (verb === "ALTER" || verb === "DROP" || verb === "ATTACH" || verb === "DETACH"
+          || verb === "PRAGMA" || verb === "REINDEX" || verb === "ANALYZE" || verb === "VACUUM") {
+          ok = false;
+          break;
+        }
+        if (verb === "INSERT" || verb === "UPDATE" || verb === "DELETE" || verb === "REPLACE") {
+          const base = __logStmtTargetBase(st);
+          if (base === null) { ok = false; break; }
+          stmtTargets[i] = base;
+          let seen = false;
+          for (let bi = 0; bi < bases.length; bi++) { if (bases[bi] === base) { seen = true; break; } }
+          if (!seen) bases[bases.length] = base;
+        }
+      }
+      if (ok) {
+        // Precompute uppercased texts once: mention tests below are
+        // boundary indexOf scans over these, never per-char rebuilds.
+        const stmtUppers = [];
+        for (let i = 0; i < conn.log.length; i++) {
+          const verb = stmtVerbs[i];
+          stmtUppers[i] = (verb === "INSERT" || verb === "UPDATE" || verb === "DELETE" || verb === "REPLACE")
+            ? __StringCtor(conn.log[i]).toUpperCase()
+            : null;
+        }
+        const forUppers = [];
+        for (let fi = 0; fi < forStmts.length; fi++) forUppers[fi] = __StringCtor(forStmts[fi]).toUpperCase();
+        const wanted = [];
+        for (let bi = 0; bi < bases.length; bi++) {
+          let mentioned = false;
+          for (let fi = 0; fi < forUppers.length && !mentioned; fi++) {
+            if (__mentionsFast(forUppers[fi], bases[bi])) mentioned = true;
+          }
+          if (mentioned) wanted[wanted.length] = bases[bi];
+        }
+        // Dependency closure: a DML statement is replayed when its
+        // target or any table it mentions is already needed, and
+        // replaying it pulls in its target and every candidate table
+        // it mentions (its reads must observe their replayed state).
+        filtered = [];
+        {
+          const includedStmts = [];
+          for (let i = 0; i < conn.log.length; i++) includedStmts[i] = false;
+          let changed = true;
+          let guard = 0;
+          while (changed && guard <= bases.length + 1) {
+            changed = false;
+            guard += 1;
+            for (let i = 0; i < conn.log.length; i++) {
+              if (includedStmts[i]) continue;
+              const verb = stmtVerbs[i];
+              if (!(verb === "INSERT" || verb === "UPDATE" || verb === "DELETE" || verb === "REPLACE")) continue;
+              const base = stmtTargets[i];
+              let include = false;
+              if (base !== null) {
+                for (let wi = 0; wi < wanted.length; wi++) {
+                  if (wanted[wi] === base || __mentionsFast(stmtUppers[i], wanted[wi])) { include = true; break; }
+                }
+              }
+              if (!include) continue;
+              includedStmts[i] = true;
+              changed = true;
+              if (base !== null) {
+                let seenBase = false;
+                for (let wi = 0; wi < wanted.length; wi++) { if (wanted[wi] === base) { seenBase = true; break; } }
+                if (!seenBase) wanted[wanted.length] = base;
+              }
+              for (let bi = 0; bi < bases.length; bi++) {
+                let seenB = false;
+                for (let wi = 0; wi < wanted.length; wi++) { if (wanted[wi] === bases[bi]) { seenB = true; break; } }
+                if (!seenB && __mentionsFast(stmtUppers[i], bases[bi])) wanted[wanted.length] = bases[bi];
+              }
+            }
+          }
+          for (let i = 0; i < conn.log.length; i++) {
+            const verb = stmtVerbs[i];
+            const isDml = verb === "INSERT" || verb === "UPDATE" || verb === "DELETE" || verb === "REPLACE";
+            if (isDml) {
+              if (includedStmts[i]) filtered[filtered.length] = conn.log[i];
+              continue;
+            }
+            // CREATE TABLE (and every other non-DML statement) always
+            // replays: dependent DDL such as CREATE INDEX may need it,
+            // and selective replay already bailed above on dependent
+            // DDL shapes other than plain non-CTAS CREATE TABLE.
+            filtered[filtered.length] = conn.log[i];
+          }
+        }
+      }
+    }
+    const replayLog = filtered !== null ? filtered : conn.log;
+    for (let i = 0; i < replayLog.length; i++) parts[parts.length] = replayLog[i];
   }
-  return __arrJoin.call(parts, __STMT_SEP);
+  // Pack the replay script into ONE sqlite script (newline-semicolon
+  // between statements; the leading newline terminates any trailing line
+  // comment in the previous entry) instead of one VAEL_STMT-separated
+  // part per statement: the host exec_batch then runs a single
+  // multi-statement exec (bsqlite loops prepare/step internally)
+  // rather than a separate host call per replayed statement, which
+  // dominated :memory: execute cost as the log grew.
+  // Chunk boundaries: the host caps each exec'd script at 4 MiB
+  // (vaeljs.sqlite.MAX_SQL_BYTES), so whenever the next statement
+  // would push the current packed chunk past ~2 MiB, emit a
+  // VAEL_STMT separator instead of the pack separator, bounding
+  // every host-side chunk well under the cap.
+  const chunkMax = 2 * 1024 * 1024;
+  let totalLen = 0;
+  for (let i = 0; i < parts.length; i++) totalLen += parts[i].length + __STMT_PACK_SEP.length;
+  if (totalLen <= chunkMax) return __arrJoin.call(parts, __STMT_PACK_SEP);
+  const packedParts = [];
+  let chunkLen = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = __StringCtor(parts[i]);
+    if (i === 0) {
+      packedParts[packedParts.length] = part;
+      chunkLen = part.length;
+      continue;
+    }
+    if (chunkLen + __STMT_PACK_SEP.length + part.length > chunkMax) {
+      packedParts[packedParts.length] = __STMT_SEP;
+      packedParts[packedParts.length] = part;
+      chunkLen = part.length;
+    } else {
+      packedParts[packedParts.length] = __STMT_PACK_SEP;
+      packedParts[packedParts.length] = part;
+      chunkLen += __STMT_PACK_SEP.length + part.length;
+    }
+  }
+  return __arrJoin.call(packedParts, "");
 }
 function __splitStatements(sql) {
   // Split a possibly multi-statement script on top-level semicolons,
@@ -1361,7 +1826,7 @@ function __flushConnPending(conn) {
   if (tx === null || tx.pending === null || tx.pending === undefined || tx.pending.length === 0) return;
   const pending = tx.pending;
   tx.pending = [];
-  const setup = __setupString(conn);
+  const setup = __setupString(conn, pending);
   for (let i = 0; i < pending.length; i++) {
     __vaelOp(18, conn.path, pending[i], setup);
   }
@@ -1465,7 +1930,13 @@ function __miniSqlTokens(sql) {
       const closeCh = ch === "[" ? "]" : ch;
       let j = i + 1;
       let val = "";
-      while (j < n && s[j] !== closeCh) { val += s[j]; j += 1; }
+      while (j < n) {
+        if (s[j] === closeCh) {
+          if (closeCh !== "]" && s[j + 1] === closeCh) { val += closeCh; j += 2; continue; }
+          break;
+        }
+        val += s[j]; j += 1;
+      }
       if (j < n) j += 1;
       toks.push({ k: "ident", v: __StringCtor(val).toUpperCase() });
       i = j;
@@ -1634,7 +2105,7 @@ function __updateDeadStoreSig(sql) {
 }
 function __stmtMentionsTable(sql, baseUpper) {
   if (baseUpper === null || baseUpper === undefined || baseUpper.length === 0) return false;
-  const s = __StringCtor(sql);
+  const s = __StringCtor(sql).toUpperCase();
   const n = s.length;
   let out = "";
   let i = 0;
@@ -1654,7 +2125,7 @@ function __stmtMentionsTable(sql, baseUpper) {
       continue;
     }
     if (ch === '"' || ch === "`" || ch === "[" || ch === "]") { i += 1; continue; }
-    out += __StringCtor(ch).toUpperCase();
+    out += ch;
     i += 1;
   }
   let idx = out.indexOf(baseUpper);
@@ -1752,20 +2223,958 @@ function __removeLogEntryAt(conn, idx, tx) {
 function __deadUpdateSigMatches(sig, esig) {
   return esig !== null && sig !== null && esig.table === sig.table && esig.cols === sig.cols && esig.where === sig.where;
 }
+let __updateSigCache = new __MapCtor();
+let __updateSigCacheSize = 0;
+// Memoized __updateDeadStoreSig: exec-time dead-update compaction
+// parses the new statement and the previous log statement on every
+// write, and in steady-state renewal traffic the previous statement
+// is exactly the one parsed as "new" by the preceding exec. Statement
+// strings are immutable log keys and sig objects are treated as
+// read-only by all consumers, so sharing them is safe. The cache is
+// dropped wholesale once it grows past a few hundred entries.
+function __updateDeadStoreSigCached(sql) {
+  const key = __StringCtor(sql);
+  const hit = __mapGetFn.call(__updateSigCache, key);
+  if (hit !== undefined) return hit;
+  const sig = __updateDeadStoreSig(key);
+  if (key.length > 4096) return sig;
+  if (__updateSigCacheSize > 512) {
+    __updateSigCache = new __MapCtor();
+    __updateSigCacheSize = 0;
+  }
+  __mapSetFn.call(__updateSigCache, key, sig);
+  __updateSigCacheSize += 1;
+  return sig;
+}
+// Cheap structural fingerprint for simple UPDATE statements, used as
+// a fast path in dead-update compaction: tokenizing both statements
+// with __miniSqlTokens (the __updateDeadStoreSig route) allocates a
+// token object per token and dominated renewal executes. The
+// fingerprint is table|set-cols|normalized-where computed by a
+// char scan with no per-token allocation, under the same gates as
+// __updateDeadStoreSig (literal SET right-hand sides only, no
+// RETURNING/subquery/paren WHERE, no SET column referenced in
+// WHERE). It is used ONLY as an accelerator: callers fall back to
+// the tokenized sig comparison whenever the fingerprint is null or
+// the two fingerprints differ, so compaction semantics are exactly
+// the sig-based ones; fingerprint equality implies sig equality
+// because the normalization (uppercase outside literals, whitespace
+// collapsed outside literals, quoted identifiers unquoted and
+// uppercased) is a function of the token stream.
+function __updateFingerprint(sql) {
+  const s = __StringCtor(sql);
+  const n = s.length;
+  function isWsAt(i) {
+    const c = __strCharCodeAt.call(s, i);
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+  }
+  function skipStringAt(i) {
+    i += 1;
+    while (i < n) {
+      if (s[i] === "'") {
+        if (s[i + 1] === "'") { i += 2; continue; }
+        return i + 1;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+  function skipQuotedAt(i, closeCh) {
+    i += 1;
+    while (i < n) {
+      if (s[i] === closeCh) {
+        if (closeCh !== "]" && s[i + 1] === closeCh) { i += 2; continue; }
+        return i + 1;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+  function skipTriviaAt(i) {
+    for (;;) {
+      while (i < n && isWsAt(i)) i += 1;
+      if (s[i] === "-" && s[i + 1] === "-") {
+        i += 2;
+        while (i < n && __strCharCodeAt.call(s, i) !== 10) i += 1;
+        continue;
+      }
+      if (s[i] === "/" && s[i + 1] === "*") {
+        i += 2;
+        while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i += 1;
+        if (i < n) i += 2;
+        continue;
+      }
+      return i;
+    }
+  }
+  function readWordAt(i) {
+    let j = i;
+    while (j < n && __isSqlIdentChar(s[j])) j += 1;
+    if (j === i) return null;
+    return { word: __StringCtor(s.slice(i, j)).toUpperCase(), end: j };
+  }
+  function scanToKeyword(from, wantedA, wantedB) {
+    let depth = 0;
+    let scan = from;
+    while (scan < n) {
+      const ch = s[scan];
+      if (ch === "'") { const e = skipStringAt(scan); if (e === -1) return null; scan = e; continue; }
+      if (ch === '"' || ch === "`") { const e = skipQuotedAt(scan, ch); if (e === -1) return null; scan = e; continue; }
+      if (ch === "[") { const e = skipQuotedAt(scan, "]"); if (e === -1) return null; scan = e; continue; }
+      if ((ch === "-" && s[scan + 1] === "-") || (ch === "/" && s[scan + 1] === "*")) { scan = skipTriviaAt(scan); continue; }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") { depth -= 1; if (depth < 0) return null; }
+      else if (depth === 0 && __isSqlIdentChar(ch) && !(ch >= "0" && ch <= "9")) {
+        const w = readWordAt(scan);
+        if (w === null) return null;
+        if (w.word === wantedA || w.word === wantedB) return { start: scan, end: w.end, word: w.word };
+        scan = w.end;
+        continue;
+      }
+      scan += 1;
+    }
+    if (depth !== 0) return null;
+    return { start: -1, end: -1, word: null };
+  }
+  function isLiteralRhs(t) {
+    if (t.length === 0) return false;
+    const c0 = t[0];
+    if (c0 === "'") {
+      let k = 1;
+      while (k < t.length) {
+        if (t[k] === "'") {
+          if (t[k + 1] === "'") { k += 2; continue; }
+          return k === t.length - 1;
+        }
+        k += 1;
+      }
+      return false;
+    }
+    if ((c0 === "X" || c0 === "x") && t[1] === "'") {
+      let k = 2;
+      while (k < t.length) {
+        if (t[k] === "'") return k === t.length - 1;
+        k += 1;
+      }
+      return false;
+    }
+    {
+      let k = 0;
+      if (t[k] === "+" || t[k] === "-") k += 1;
+      let intDigits = 0;
+      while (k < t.length && t[k] >= "0" && t[k] <= "9") { k += 1; intDigits += 1; }
+      let fracDigits = 0;
+      if (t[k] === ".") {
+        k += 1;
+        while (k < t.length && t[k] >= "0" && t[k] <= "9") { k += 1; fracDigits += 1; }
+        if (intDigits === 0 && fracDigits === 0) return false;
+      } else if (intDigits === 0) return false;
+      if (t[k] === "e" || t[k] === "E") {
+        k += 1;
+        if (t[k] === "+" || t[k] === "-") k += 1;
+        let expDigits = 0;
+        while (k < t.length && t[k] >= "0" && t[k] <= "9") { k += 1; expDigits += 1; }
+        if (expDigits === 0) return false;
+      }
+      if (k === t.length) return true;
+    }
+    const up = __StringCtor(t).toUpperCase();
+    return up === "NULL" || up === "TRUE" || up === "FALSE";
+  }
+  const verbStart = skipTriviaAt(0);
+  const verb = readWordAt(verbStart);
+  if (verb === null || verb.word !== "UPDATE") return null;
+  const tableStart = skipTriviaAt(verb.end);
+  const setKw = scanToKeyword(tableStart, "SET", null);
+  if (setKw === null || setKw.start === -1) return null;
+  let tableKey = "";
+  {
+    // Strict (word|ident) ('.' (word|ident))* parse, matching
+    // __updateDeadStoreSig: aliases (AS ...), UPDATE OR <action>,
+    // INDEXED BY, extra words, and single-quoted literals all fall
+    // back to the tokenized sig route (null here).
+    let tp = tableStart;
+    const tParts = [];
+    for (;;) {
+      tp = skipTriviaAt(tp);
+      if (tp >= setKw.start) return null;
+      const chT = s[tp];
+      let partT = null;
+      if (chT === '"' || chT === "`" || chT === "[") {
+        const closeT = chT === "[" ? "]" : chT;
+        let j = tp + 1;
+        let valT = "";
+        let closedT = false;
+        while (j < n && j < setKw.start) {
+          if (s[j] === closeT) {
+            if (closeT !== "]" && s[j + 1] === closeT) { valT += closeT; j += 2; continue; }
+            closedT = true;
+            break;
+          }
+          valT += s[j];
+          j += 1;
+        }
+        if (!closedT) return null;
+        partT = __StringCtor(valT).toUpperCase();
+        if (partT.length === 0) return null;
+        if (/[\\s'|;.]/.test(partT)) return null;
+        tp = j + 1;
+      } else {
+        const wT = readWordAt(tp);
+        if (wT === null) return null;
+        partT = wT.word;
+        if (!/^[A-Z_][A-Z0-9_$]*$/.test(partT)) return null;
+        tp = wT.end;
+      }
+      tParts[tParts.length] = partT;
+      tp = skipTriviaAt(tp);
+      if (tp < setKw.start && s[tp] === ".") { tp += 1; continue; }
+      break;
+    }
+    if (skipTriviaAt(tp) !== setKw.start) return null;
+    if (tParts.length === 0) return null;
+    tableKey = __arrJoin.call(tParts, ".");
+  }
+  const afterKw = scanToKeyword(setKw.end, "WHERE", "RETURNING");
+  if (afterKw === null) return null;
+  if (afterKw.word === "RETURNING") return null;
+  const setSegEnd = afterKw.start === -1 ? n : afterKw.start;
+  // Collect SET assignments in s[setKw.end, setSegEnd).
+  const cols = [];
+  {
+    let depth = 0;
+    let segStart = setKw.end;
+    let assigns = [];
+    let scan = setKw.end;
+    for (;;) {
+      if (scan >= setSegEnd) { assigns[assigns.length] = [segStart, setSegEnd]; break; }
+      const ch = s[scan];
+      if (ch === "'") { const e = skipStringAt(scan); if (e === -1 || e > setSegEnd) return null; scan = e; continue; }
+      if (ch === '"' || ch === "`") { const e = skipQuotedAt(scan, ch); if (e === -1) return null; scan = e; continue; }
+      if (ch === "[") { const e = skipQuotedAt(scan, "]"); if (e === -1) return null; scan = e; continue; }
+      if ((ch === "-" && s[scan + 1] === "-") || (ch === "/" && s[scan + 1] === "*")) { scan = skipTriviaAt(scan); continue; }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") { depth -= 1; if (depth < 0) return null; }
+      else if (ch === "," && depth === 0) { assigns[assigns.length] = [segStart, scan]; segStart = scan + 1; }
+      scan += 1;
+    }
+    if (depth !== 0) return null;
+    for (let ai = 0; ai < assigns.length; ai++) {
+      const aStart = assigns[ai][0];
+      const aEnd = assigns[ai][1];
+      if (aStart >= aEnd) return null;
+      let eq = -1;
+      depth = 0;
+      scan = aStart;
+      while (scan < aEnd) {
+        const ch = s[scan];
+        if (ch === "'") { const e = skipStringAt(scan); if (e === -1) return null; scan = e; continue; }
+        if (ch === '"' || ch === "`") { const e = skipQuotedAt(scan, ch); if (e === -1) return null; scan = e; continue; }
+        if (ch === "[") { const e = skipQuotedAt(scan, "]"); if (e === -1) return null; scan = e; continue; }
+        if (ch === "(") depth += 1;
+        else if (ch === ")") depth -= 1;
+        else if (ch === "=" && depth === 0) { eq = scan; break; }
+        scan += 1;
+      }
+      if (eq === -1) return null;
+      let lhs = "";
+      {
+        let quoteClose = null;
+        let badLhs = false;
+        for (let k = aStart; k < eq; k++) {
+          const code = __strCharCodeAt.call(s, k);
+          const ch = s[k];
+          if (quoteClose !== null) {
+            if (ch === quoteClose) { quoteClose = null; continue; }
+            if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) { badLhs = true; break; }
+            lhs += __StringCtor(ch).toUpperCase();
+            continue;
+          }
+          if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) continue;
+          if (ch === '"' || ch === "`") { quoteClose = ch; continue; }
+          if (ch === "[") { quoteClose = "]"; continue; }
+          if (ch === "]") continue;
+          lhs += __StringCtor(ch).toUpperCase();
+        }
+        if (badLhs || quoteClose !== null) return null;
+      }
+      const dot = lhs.lastIndexOf(".");
+      const colName = dot === -1 ? lhs : lhs.slice(dot + 1);
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(colName)) return null;
+      let rStart = eq + 1;
+      let rEnd = aEnd;
+      while (rStart < rEnd && isWsAt(rStart)) rStart += 1;
+      while (rEnd > rStart && isWsAt(rEnd - 1)) rEnd -= 1;
+      if (!isLiteralRhs(s.slice(rStart, rEnd))) return null;
+      cols[cols.length] = colName;
+    }
+    if (cols.length === 0) return null;
+  }
+  let whereKey = "";
+  if (afterKw.start !== -1) {
+    const refs = [];
+    let pendingSpace = false;
+    let k = afterKw.end;
+    while (k < n) {
+      const ch = s[k];
+      if (ch === "'") {
+        const e = skipStringAt(k);
+        if (e === -1) return null;
+        if (pendingSpace && whereKey.length > 0) whereKey += " ";
+        pendingSpace = false;
+        whereKey += s.slice(k, e);
+        k = e;
+        continue;
+      }
+      if (ch === '"' || ch === "`" || ch === "[") {
+        const closeCh = ch === "[" ? "]" : ch;
+        const e = skipQuotedAt(k, closeCh);
+        if (e === -1) return null;
+        if (pendingSpace && whereKey.length > 0) whereKey += " ";
+        pendingSpace = false;
+        const innerRaw = __StringCtor(s.slice(k + 1, e - 1));
+        const inner = __StringCtor(closeCh === "]" ? innerRaw : innerRaw.split(closeCh + closeCh).join(closeCh)).toUpperCase();
+        whereKey += ch + __StringCtor(innerRaw).toUpperCase() + closeCh;
+        refs[refs.length] = inner;
+        k = e;
+        continue;
+      }
+      if ((ch === "-" && s[k + 1] === "-") || (ch === "/" && s[k + 1] === "*")) { k = skipTriviaAt(k); pendingSpace = true; continue; }
+      if (isWsAt(k)) { pendingSpace = true; k += 1; continue; }
+      if (ch === "(" || ch === ")" || ch === ";") return null;
+      if (__isSqlIdentChar(ch) && !(ch >= "0" && ch <= "9")) {
+        const w = readWordAt(k);
+        if (w === null) return null;
+        if (w.word === "RETURNING" || w.word === "SELECT" || w.word === "EXISTS" || w.word === "CASE" || w.word === "CAST" || w.word === "ORDER" || w.word === "LIMIT") return null;
+        if (pendingSpace && whereKey.length > 0) whereKey += " ";
+        pendingSpace = false;
+        whereKey += w.word;
+        refs[refs.length] = w.word;
+        k = w.end;
+        continue;
+      }
+      if (pendingSpace && whereKey.length > 0) whereKey += " ";
+      pendingSpace = false;
+      whereKey += __StringCtor(ch).toUpperCase();
+      k += 1;
+    }
+    const allow = ["AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE", "GLOB", "REGEXP", "MATCH", "BETWEEN", "TRUE", "FALSE", "COLLATE", "ESCAPE", "DISTINCT"];
+    for (let ri = 0; ri < refs.length; ri++) {
+      const ref = refs[ri];
+      let inCols = false;
+      for (let ci = 0; ci < cols.length; ci++) { if (cols[ci] === ref) { inCols = true; break; } }
+      if (!inCols) continue;
+      let allowed = false;
+      for (let ai2 = 0; ai2 < allow.length; ai2++) { if (allow[ai2] === ref) { allowed = true; break; } }
+      if (!allowed) return null;
+    }
+  }
+  return tableKey + "|" + __arrJoin.call(cols, ",") + "|" + whereKey;
+}
+function __updateFingerprintBase(fp) {
+  const pipe = fp.indexOf("|");
+  const tableKey = pipe === -1 ? fp : fp.slice(0, pipe);
+  const dot = tableKey.lastIndexOf(".");
+  return dot === -1 ? tableKey : tableKey.slice(dot + 1);
+}
 function __compactDeadUpdateForExec(conn, newStmt) {
   const tx = __connActiveTx(conn);
   const floor = __compactionTxFloor(tx);
   if (conn.log.length <= floor) return;
-  const sig = __updateDeadStoreSig(newStmt);
-  if (sig === null) return;
-  if (__logHasCreateTrigger(conn) || __logHasFkRef(conn)) return;
+  if (__logHasCreateTrigger(conn) || __logHasFkRef(conn) || __setupHasTriggerOrFk(conn)) return;
+  const fp = __updateFingerprint(newStmt);
+  const sig = fp === null ? __updateDeadStoreSigCached(newStmt) : null;
+  if (fp === null && sig === null) return;
+  const base = fp !== null ? __updateFingerprintBase(fp) : sig.base;
   for (let idx = conn.log.length - 1; idx >= floor; idx--) {
     const st = conn.log[idx];
-    if (!__stmtMentionsTable(st, sig.base)) continue;
-    const esig = __updateDeadStoreSig(st);
-    if (__deadUpdateSigMatches(sig, esig)) __removeLogEntryAt(conn, idx, tx);
+    if (!__stmtMentionsTable(st, base)) continue;
+    if (fp !== null) {
+      const efp = __updateFingerprint(st);
+      if (efp !== null && efp === fp) {
+        __removeLogEntryAt(conn, idx, tx);
+        return;
+      }
+    }
+    const esig = __updateDeadStoreSigCached(st);
+    const nsig = sig !== null ? sig : __updateDeadStoreSigCached(newStmt);
+    if (__deadUpdateSigMatches(nsig, esig)) __removeLogEntryAt(conn, idx, tx);
     return;
   }
+}
+function __parseInsertGroup(sql) {
+  // Like __parseSimpleInsert, but accepts one or more VALUES tuples.
+  // Only plain `INSERT INTO <table> (<cols>) VALUES (<literals>), ...`
+  // qualifies: no OR <action>, no SELECT source, no RETURNING, and every
+  // value is a plain literal (the same gate the dead-store compactions
+  // use), so the statement carries no evaluation-order surprises.
+  if (__firstVerb(sql) !== "INSERT") return null;
+  const toks = __miniSqlTokens(sql);
+  let p = 0;
+  if (toks.length < 2 || toks[p].v !== "INSERT") return null;
+  p += 1;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "INTO") return null;
+  p += 1;
+  const tableParts = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    __arrPush.call(tableParts, tk.v);
+    p += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+    break;
+  }
+  if (tableParts.length === 0) return null;
+  if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== "(") return null;
+  p += 1;
+  const cols = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    let colName = tk.v;
+    p += 1;
+    while (p + 1 < toks.length && toks[p].k === "sym" && toks[p].v === "." && (toks[p + 1].k === "word" || toks[p + 1].k === "ident")) { colName = toks[p + 1].v; p += 2; }
+    __arrPush.call(cols, colName);
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ",") { p += 1; continue; }
+    break;
+  }
+  if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== ")") return null;
+  p += 1;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "VALUES") return null;
+  p += 1;
+  let tuples = 0;
+  for (;;) {
+    if (p >= toks.length || toks[p].k !== "sym" || toks[p].v !== "(") return null;
+    p += 1;
+    const vals = [];
+    let curVal = [];
+    let vDepth = 0;
+    let closedTuple = false;
+    while (p < toks.length) {
+      const t = toks[p];
+      if (vDepth === 0 && t.k === "sym" && t.v === ",") { __arrPush.call(vals, curVal); curVal = []; p += 1; continue; }
+      if (t.k === "sym" && t.v === "(") vDepth += 1;
+      else if (t.k === "sym" && t.v === ")") {
+        if (vDepth === 0) { __arrPush.call(vals, curVal); curVal = []; p += 1; closedTuple = true; break; }
+        vDepth -= 1;
+      }
+      __arrPush.call(curVal, t);
+      p += 1;
+    }
+    if (!closedTuple) return null;
+    if (cols.length === 0 || vals.length !== cols.length) return null;
+    for (let vi = 0; vi < vals.length; vi++) {
+      if (!__sqlLiteralRhsOk(vals[vi])) return null;
+    }
+    tuples += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ",") { p += 1; continue; }
+    break;
+  }
+  if (p < toks.length) return null;
+  if (tuples === 0) return null;
+  let tableCanon = "";
+  for (let ti = 0; ti < tableParts.length; ti++) tableCanon += (ti === 0 ? "" : ".") + tableParts[ti];
+  let colsCanon = "";
+  for (let ci = 0; ci < cols.length; ci++) colsCanon += (ci === 0 ? "" : ",") + cols[ci];
+  return { table: tableCanon, base: tableParts[tableParts.length - 1], cols: colsCanon, tuples: tuples };
+}
+function __scanInsertValuesTuples(stmt) {
+  // Locates the VALUES keyword outside strings/quoted identifiers/
+  // comments and returns { start, tuples }: the index of the first
+  // tuple's '(' plus the verbatim "(...)" text of every tuple, or null
+  // when the tail is anything other than tuples separated by commas.
+  const s = __StringCtor(stmt);
+  const n = s.length;
+  let i = 0;
+  let valuesEnd = -1;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "'") {
+      i += 1;
+      while (i < n) {
+        if (s[i] === "'") {
+          if (s[i + 1] === "'") { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const closeCh = ch === "[" ? "]" : ch;
+      i += 1;
+      while (i < n) {
+        if (s[i] === closeCh) {
+          if (closeCh !== "]" && s[i + 1] === closeCh) { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "-" && s[i + 1] === "-") {
+      while (i < n && s[i] !== "\\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i += 1;
+      if (i < n) i += 2;
+      continue;
+    }
+    if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_" || ch === "$") {
+      let j = i;
+      let word = "";
+      while (j < n && __isSqlIdentChar(s[j])) { word += s[j]; j += 1; }
+      if (__StringCtor(word).toUpperCase() === "VALUES") { valuesEnd = j; break; }
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  if (valuesEnd === -1) return null;
+  const tuples = [];
+  let firstStart = -1;
+  i = valuesEnd;
+  for (;;) {
+    // Skip whitespace and comments before the next tuple.
+    for (;;) {
+      if (i < n && (s[i] === " " || s[i] === "\\t" || s[i] === "\\n" || s[i] === "\\r" || __strCharCodeAt.call(s, i) === 12 || __strCharCodeAt.call(s, i) === 11)) { i += 1; continue; }
+      if (s[i] === "-" && s[i + 1] === "-") {
+        while (i < n && s[i] !== "\\n") i += 1;
+        continue;
+      }
+      if (s[i] === "/" && s[i + 1] === "*") {
+        i += 2;
+        while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i += 1;
+        if (i < n) i += 2;
+        continue;
+      }
+      break;
+    }
+    if (i >= n || s[i] !== "(") return null;
+    const tupleStart = i;
+    if (firstStart === -1) firstStart = tupleStart;
+    let depth = 0;
+    let closed = false;
+    while (i < n) {
+      const c = s[i];
+      if (c === "'") {
+        i += 1;
+        while (i < n) {
+          if (s[i] === "'") {
+            if (s[i + 1] === "'") { i += 2; continue; }
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (c === '"' || c === "`" || c === "[") {
+        const closeCh = c === "[" ? "]" : c;
+        i += 1;
+        while (i < n) {
+          if (s[i] === closeCh) {
+            if (closeCh !== "]" && s[i + 1] === closeCh) { i += 2; continue; }
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (c === "-" && s[i + 1] === "-") {
+        while (i < n && s[i] !== "\\n") i += 1;
+        continue;
+      }
+      if (c === "/" && s[i + 1] === "*") {
+        i += 2;
+        while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i += 1;
+        if (i < n) i += 2;
+        continue;
+      }
+      if (c === "(") depth += 1;
+      else if (c === ")") {
+        depth -= 1;
+        i += 1;
+        if (depth === 0) { closed = true; break; }
+        continue;
+      }
+      i += 1;
+    }
+    if (!closed) return null;
+    tuples[tuples.length] = s.slice(tupleStart, i);
+    // Skip whitespace/comments, then expect ',' (next tuple) or the end
+    // of the statement (optional trailing ';' already stripped by the
+    // splitter that produced log entries, but tolerate it).
+    for (;;) {
+      if (i < n && (s[i] === " " || s[i] === "\\t" || s[i] === "\\n" || s[i] === "\\r" || __strCharCodeAt.call(s, i) === 12 || __strCharCodeAt.call(s, i) === 11)) { i += 1; continue; }
+      if (s[i] === "-" && s[i + 1] === "-") {
+        while (i < n && s[i] !== "\\n") i += 1;
+        continue;
+      }
+      if (s[i] === "/" && s[i + 1] === "*") {
+        i += 2;
+        while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i += 1;
+        if (i < n) i += 2;
+        continue;
+      }
+      break;
+    }
+    if (i >= n) break;
+    if (s[i] === ";") { i += 1; break; }
+    if (s[i] !== ",") return null;
+    i += 1;
+  }
+  if (tuples.length === 0 || firstStart === -1) return null;
+  return { start: firstStart, tuples: tuples };
+}
+function __setupHasFk(conn) {
+  if (conn.setup === null || conn.setup === undefined) return false;
+  for (let i = 0; i < conn.setup.length; i++) {
+    const up = __StringCtor(conn.setup[i]).toUpperCase();
+    if (up.indexOf("REFERENCES") !== -1 || up.indexOf("FOREIGN KEY") !== -1) return true;
+  }
+  return false;
+}
+function __setupHasTriggerOrFk(conn) {
+  // Cached on the connection (setup is immutable after creation):
+  // the uncached scan tokenizes every setup statement and runs on
+  // renewal-style executes via __compactDeadUpdateForExec.
+  if (typeof conn.__vaelHasTriggerOrFk === "boolean") return conn.__vaelHasTriggerOrFk;
+  let found = false;
+  if (conn.setup !== null && conn.setup !== undefined) {
+    for (let i = 0; i < conn.setup.length; i++) {
+      if (__isCreateTriggerStmt(conn.setup[i])) { found = true; break; }
+      const up = __StringCtor(conn.setup[i]).toUpperCase();
+      if (up.indexOf("REFERENCES") !== -1 || up.indexOf("FOREIGN KEY") !== -1) { found = true; break; }
+    }
+  }
+  conn.__vaelHasTriggerOrFk = found;
+  return found;
+}
+function __stmtIsMergeBailShape(stmt) {
+  const verb = __firstVerb(stmt);
+  if (verb === "CREATE") {
+    const second = __stmtSecondWord(stmt);
+    if (second === "VIEW") return true;
+    if (second === "TABLE" && __isCtasStmt(stmt)) return true;
+    return false;
+  }
+  if (verb === "ALTER") {
+    if (__stmtSecondWord(stmt) !== "TABLE") return false;
+    return __StringCtor(stmt).toUpperCase().indexOf("RENAME") !== -1;
+  }
+  return false;
+}
+function __logOrSetupHasMergeBailShape(conn) {
+  if (conn.setup !== null && conn.setup !== undefined) {
+    for (let i = 0; i < conn.setup.length; i++) {
+      if (__stmtIsMergeBailShape(conn.setup[i])) return true;
+    }
+  }
+  if (conn.log !== null && conn.log !== undefined) {
+    for (let i = 0; i < conn.log.length; i++) {
+      if (__stmtIsMergeBailShape(conn.log[i])) return true;
+    }
+  }
+  return false;
+}
+function __foldUpdateIntoInsert(insertStmt, updateStmt) {
+  // Returns the insert statement with the update's literal SET values
+  // folded in, or null when folding is not provably equivalent: the
+  // update must be a sig-simple UPDATE (literal assignments, no
+  // RETURNING) whose WHERE is a conjunction of col=literal equalities
+  // all satisfied by the inserted row, and every SET column must be
+  // one of the insert's columns. Token texts are reused verbatim for
+  // untouched values; replaced values use the update's literal token
+  // texts (strings verbatim, numbers verbatim, keywords uppercased
+  // by the tokenizer, which is valid SQL for NULL/TRUE/FALSE).
+  const isig = __parseSimpleInsert(insertStmt);
+  if (isig === null) return null;
+  for (let ci = 0; ci < isig.cols.length; ci++) {
+    for (let cj = ci + 1; cj < isig.cols.length; cj++) {
+      if (isig.cols[ci] === isig.cols[cj]) return null;
+    }
+  }
+  const toks = __miniSqlTokens(updateStmt);
+  let p = 0;
+  if (toks.length < 2 || toks[p].v !== "UPDATE") return null;
+  p += 1;
+  const tableParts = [];
+  for (;;) {
+    if (p >= toks.length) return null;
+    const tk = toks[p];
+    if (tk.k !== "word" && tk.k !== "ident") return null;
+    tableParts.push(tk.v);
+    p += 1;
+    if (p < toks.length && toks[p].k === "sym" && toks[p].v === ".") { p += 1; continue; }
+    break;
+  }
+  let tableCanon = "";
+  for (let ti = 0; ti < tableParts.length; ti++) tableCanon += (ti === 0 ? "" : ".") + tableParts[ti];
+  if (tableCanon !== isig.table) return null;
+  if (p >= toks.length || toks[p].k !== "word" || toks[p].v !== "SET") return null;
+  p += 1;
+  const assigns = [];
+  let whereToks = null;
+  {
+    let curAssign = [];
+    let depth = 0;
+    while (p < toks.length) {
+      const t = toks[p];
+      if (depth === 0 && t.k === "word" && t.v === "WHERE") { whereToks = []; p += 1; break; }
+      if (depth === 0 && t.k === "word" && t.v === "RETURNING") return null;
+      if (t.k === "sym" && t.v === "(") depth += 1;
+      else if (t.k === "sym" && t.v === ")") depth -= 1;
+      if (depth === 0 && t.k === "sym" && t.v === ",") { assigns[assigns.length] = curAssign; curAssign = []; p += 1; continue; }
+      __arrPush.call(curAssign, t);
+      p += 1;
+    }
+    if (whereToks === null && curAssign.length > 0) assigns[assigns.length] = curAssign;
+    else if (whereToks !== null) assigns[assigns.length] = curAssign;
+  }
+  if (assigns.length === 0) return null;
+  const setByCol = { __proto__: null };
+  for (let ai = 0; ai < assigns.length; ai++) {
+    const assign = assigns[ai];
+    let eqIdx = -1;
+    let aDepth = 0;
+    for (let ei = 0; ei < assign.length; ei++) {
+      const t = assign[ei];
+      if (t.k === "sym" && t.v === "(") aDepth += 1;
+      else if (t.k === "sym" && t.v === ")") aDepth -= 1;
+      else if (aDepth === 0 && t.k === "sym" && t.v === "=") { eqIdx = ei; break; }
+    }
+    if (eqIdx <= 0) return null;
+    let colName = "";
+    for (let li = 0; li < eqIdx; li++) {
+      const t = assign[li];
+      if (t.k === "word" || t.k === "ident") colName = t.v;
+      else if (!(t.k === "sym" && t.v === ".")) return null;
+    }
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(colName)) return null;
+    const rhs = assign.slice(eqIdx + 1);
+    if (!__sqlLiteralRhsOk(rhs)) return null;
+    let rhsText = "";
+    for (let ri = 0; ri < rhs.length; ri++) rhsText += (rhs[ri].k === "blob" ? "X" : "") + rhs[ri].v;
+    setByCol[colName] = rhsText;
+  }
+  if (whereToks === null) return null;
+  while (p < toks.length) { __arrPush.call(whereToks, toks[p]); p += 1; }
+  if (whereToks.length === 0) return null;
+  {
+    let wi = 0;
+    let first = true;
+    while (wi < whereToks.length) {
+      if (!first) {
+        if (!(whereToks[wi].k === "word" && whereToks[wi].v === "AND")) return null;
+        wi += 1;
+      }
+      first = false;
+      let colName = "";
+      let sawCol = false;
+      while (wi < whereToks.length && !(whereToks[wi].k === "sym" && whereToks[wi].v === "=")) {
+        const t = whereToks[wi];
+        if (t.k === "word" || t.k === "ident") { colName = t.v; sawCol = true; wi += 1; continue; }
+        if (t.k === "sym" && t.v === ".") { wi += 1; continue; }
+        return null;
+      }
+      if (!sawCol || wi >= whereToks.length) return null;
+      wi += 1;
+      const rhs = [];
+      let rDepth = 0;
+      while (wi < whereToks.length) {
+        const t = whereToks[wi];
+        if (rDepth === 0 && t.k === "word" && t.v === "AND") break;
+        if (t.k === "sym" && t.v === "(") rDepth += 1;
+        else if (t.k === "sym" && t.v === ")") rDepth -= 1;
+        __arrPush.call(rhs, t);
+        wi += 1;
+      }
+      if (!__sqlLiteralRhsOk(rhs)) return null;
+      const rhsNorm = __sqlTokensNorm(rhs);
+      if (rhsNorm === "word:NULL") return null;
+      let foundIdx = -1;
+      for (let ci = 0; ci < isig.cols.length; ci++) { if (isig.cols[ci] === colName) { foundIdx = ci; break; } }
+      if (foundIdx === -1 || isig.vals[foundIdx] !== rhsNorm) return null;
+    }
+  }
+  const itoks = __miniSqlTokens(insertStmt);
+  const vIdx = itoks.length - 1;
+  void vIdx;
+  let valsTexts = [];
+  {
+    let ip = 0;
+    while (ip < itoks.length && !(itoks[ip].k === "word" && itoks[ip].v === "VALUES")) ip += 1;
+    if (ip >= itoks.length) return null;
+    ip += 1;
+    if (ip >= itoks.length || itoks[ip].v !== "(") return null;
+    ip += 1;
+    let curVal = [];
+    let closed = false;
+    while (ip < itoks.length) {
+      const t = itoks[ip];
+      if (t.k === "sym" && t.v === ",") { valsTexts[valsTexts.length] = curVal; curVal = []; ip += 1; continue; }
+      if (t.k === "sym" && t.v === ")") { valsTexts[valsTexts.length] = curVal; ip += 1; closed = true; break; }
+      if (t.k === "sym" && t.v === "(") return null;
+      __arrPush.call(curVal, t);
+      ip += 1;
+    }
+    if (!closed || valsTexts.length !== isig.cols.length) return null;
+  }
+  const newVals = [];
+  for (let ci = 0; ci < isig.cols.length; ci++) {
+    const colName = isig.cols[ci];
+    if (__hasOwnFn.call(setByCol, colName)) {
+      newVals[newVals.length] = setByCol[colName];
+    } else {
+      let txt = "";
+      const vt = valsTexts[ci];
+      for (let vi = 0; vi < vt.length; vi++) txt += (vt[vi].k === "blob" ? "X" : "") + vt[vi].v;
+      newVals[newVals.length] = txt;
+    }
+  }
+  const setCols = __objKeys(setByCol);
+  for (let si2 = 0; si2 < setCols.length; si2++) {
+    let known = false;
+    for (let ci = 0; ci < isig.cols.length; ci++) { if (isig.cols[ci] === setCols[si2]) { known = true; break; } }
+    if (!known) return null;
+  }
+  const scan = __scanInsertValuesTuples(insertStmt);
+  if (scan === null || scan.tuples.length !== 1) return null;
+  return __StringCtor(insertStmt).slice(0, scan.start) + "(" + __arrJoin.call(newVals, ",") + ")";
+}
+function __mergeMemoryLogInserts(conn) {
+  // Rebuilds the :memory: replay log with runs of compatible plain
+  // INSERTs folded into single multi-row INSERTs. An insert may move
+  // earlier across statements that never mention its table; the first
+  // statement mentioning the table that is not a compatible insert is
+  // a hard barrier. Callers gate this on the same no-trigger/no-FK/
+  // no-AUTOINCREMENT/no-rowid-function conditions as the dead-store
+  // compactions, and every folded value is a literal checked by
+  // __parseInsertGroup, so replayed row state (including rowids
+  // assigned in order) is identical while the per-statement replay
+  // cost collapses. Tuples per merged statement stay well under
+  // SQLite's compound-select row cap.
+  if (__logOrSetupHasMergeBailShape(conn)) return;
+  const src = conn.log;
+  const out = [];
+  const anchors = [];
+  for (let ei = 0; ei < src.length; ei++) {
+    const stmt = src[ei];
+    const dsig = __parseSimpleDelete(stmt);
+    if (dsig !== null) {
+      // Fold a simple DELETE that provably removes either nothing
+      // (the table has no writer in the rebuilt log or setup, so it
+      // is empty at this replay point) or exactly the one writer
+      // row in it (that insert is dropped with the delete). Any other
+      // writer mentioning the table, or a setup statement mentioning
+      // it, keeps the delete verbatim.
+      let setupMentions = false;
+      if (conn.setup !== null && conn.setup !== undefined) {
+        for (let si = 0; si < conn.setup.length && !setupMentions; si++) {
+          if (__stmtMentionsTable(conn.setup[si], dsig.base)) setupMentions = true;
+        }
+      }
+      if (!setupMentions) {
+        let writerCount = 0;
+        let lastWriterIdx = -1;
+        let lastMentionIdx = -1;
+        for (let oi = 0; oi < out.length; oi++) {
+          if (!__stmtMentionsTable(out[oi], dsig.base)) continue;
+          lastMentionIdx = oi;
+          const verb = __firstVerb(out[oi]);
+          if (verb === "INSERT" || verb === "UPDATE" || verb === "DELETE" || verb === "REPLACE") {
+            writerCount += 1;
+            lastWriterIdx = oi;
+          }
+        }
+        let handled = false;
+        if (writerCount === 0 && lastMentionIdx !== -1 && __firstVerb(out[lastMentionIdx]) === "CREATE") {
+          handled = true;
+        } else if (writerCount === 1 && lastWriterIdx === lastMentionIdx) {
+          const isig = __parseSimpleInsert(out[lastWriterIdx]);
+          if (isig !== null && __insertMatchesDelete(isig, dsig)) {
+            for (let j = lastWriterIdx; j < out.length - 1; j++) { out[j] = out[j + 1]; anchors[j] = anchors[j + 1]; }
+            out.length = out.length - 1;
+            anchors.length = anchors.length - 1;
+            handled = true;
+          }
+        }
+        if (handled) continue;
+      }
+    }
+    const usig = __updateDeadStoreSigCached(stmt);
+    if (usig !== null) {
+      // Fold into the sole preceding writer when it is a single-row
+      // insert anchor for the same table (see __foldUpdateIntoInsert
+      // for the equivalence conditions).
+      let setupMentionsU = false;
+      if (conn.setup !== null && conn.setup !== undefined) {
+        for (let si2 = 0; si2 < conn.setup.length && !setupMentionsU; si2++) {
+          if (__stmtMentionsTable(conn.setup[si2], usig.base)) setupMentionsU = true;
+        }
+      }
+      let li = -1;
+      let writerCount = 0;
+      for (let oi = out.length - 1; oi >= 0; oi--) {
+        if (!__stmtMentionsTable(out[oi], usig.base)) continue;
+        if (li === -1) li = oi;
+        const verb = __firstVerb(out[oi]);
+        if (verb === "INSERT" || verb === "UPDATE" || verb === "DELETE" || verb === "REPLACE") writerCount += 1;
+      }
+      if (!setupMentionsU && li !== -1 && writerCount === 1 && anchors[li] !== null && anchors[li] !== undefined && anchors[li].tuples.length === 1) {
+        const folded = __foldUpdateIntoInsert(out[li], stmt);
+        if (folded !== null) {
+          out[li] = folded;
+          const fscan = __scanInsertValuesTuples(folded);
+          if (fscan !== null) {
+            let fBytes = 0;
+            for (let ti2 = 0; ti2 < fscan.tuples.length; ti2++) fBytes += fscan.tuples[ti2].length;
+            anchors[li] = { key: anchors[li].key, prefix: __StringCtor(folded).slice(0, fscan.start), tuples: fscan.tuples, bytes: fBytes };
+          }
+          continue;
+        }
+      }
+    }
+    const sig = __parseInsertGroup(stmt);
+    const scan = sig !== null ? __scanInsertValuesTuples(stmt) : null;
+    if (sig !== null && scan !== null && scan.tuples.length === sig.tuples) {
+      const key = sig.table + __StringCtor.fromCharCode(0) + sig.cols + __StringCtor.fromCharCode(0);
+      let anchorIdx = -1;
+      for (let ai = out.length - 1; ai >= 0; ai--) {
+        const anch = anchors[ai];
+        if (anch !== null && anch !== undefined && anch.key === key) { anchorIdx = ai; break; }
+        if (__stmtMentionsTable(out[ai], sig.base)) break;
+      }
+      let addBytes = 0;
+      for (let ti = 0; ti < scan.tuples.length; ti++) addBytes += scan.tuples[ti].length + 2;
+      if (anchorIdx >= 0 && anchors[anchorIdx].tuples.length + scan.tuples.length <= 100
+        && (anchors[anchorIdx].bytes || 0) + addBytes <= 512 * 1024) {
+        const anch = anchors[anchorIdx];
+        for (let ti = 0; ti < scan.tuples.length; ti++) anch.tuples[anch.tuples.length] = scan.tuples[ti];
+        anch.bytes = (anch.bytes || 0) + addBytes;
+        out[anchorIdx] = anch.prefix + __arrJoin.call(anch.tuples, ", ");
+        continue;
+      }
+      out[out.length] = stmt;
+      const ownTuples = [];
+      for (let ti = 0; ti < scan.tuples.length; ti++) ownTuples[ownTuples.length] = scan.tuples[ti];
+      let ownBytes = 0;
+      for (let ti = 0; ti < scan.tuples.length; ti++) ownBytes += scan.tuples[ti].length;
+      anchors[anchors.length] = { key: key, prefix: __StringCtor(stmt).slice(0, scan.start), tuples: ownTuples, bytes: ownBytes };
+      continue;
+    }
+    out[out.length] = stmt;
+    anchors[anchors.length] = null;
+  }
+  conn.log = out;
 }
 function __compactMemoryLogForCommit(conn, tx) {
   try {
@@ -1778,7 +3187,7 @@ function __compactMemoryLogForCommit(conn, tx) {
       changed = false;
       let restart = false;
       for (let j = startJ; j < conn.log.length && !restart; j++) {
-        const sig = __updateDeadStoreSig(conn.log[j]);
+        const sig = __updateDeadStoreSigCached(conn.log[j]);
         if (sig === null) {
           if (hasRowidFunc) continue;
           if (__logHasAutoInc(conn)) continue;
@@ -1797,7 +3206,7 @@ function __compactMemoryLogForCommit(conn, tx) {
         for (let idx = j - 1; idx >= 0; idx--) {
           const st = conn.log[idx];
           if (!__stmtMentionsTable(st, sig.base)) continue;
-          const esig = __updateDeadStoreSig(st);
+          const esig = __updateDeadStoreSigCached(st);
           if (__deadUpdateSigMatches(sig, esig)) {
             __removeLogEntryAt(conn, idx, null);
             changed = true;
@@ -1807,6 +3216,9 @@ function __compactMemoryLogForCommit(conn, tx) {
           break;
         }
       }
+    }
+    if (!hasRowidFunc && !__logHasAutoInc(conn) && !__setupHasTriggerOrFk(conn)) {
+      __mergeMemoryLogInserts(conn);
     }
   } catch (ignoredCompact) {}
 }
@@ -1939,6 +3351,7 @@ function __parseSimpleInsert(sql) {
 function __insertMatchesDelete(isig, dsig) {
   if (isig === null || dsig === null || isig.table !== dsig.table) return false;
   for (let ei = 0; ei < dsig.eqCols.length; ei++) {
+    if (dsig.eqVals[ei] === "word:NULL") return false;
     let found = false;
     for (let ci = 0; ci < isig.cols.length; ci++) {
       if (isig.cols[ci] === dsig.eqCols[ei]) {
@@ -1992,7 +3405,7 @@ function __execSql(conn, sql) {
     if (tx !== null && tx.pending !== null && tx.pending !== undefined && tx.pending.length > 0) {
       __flushConnPending(conn);
     }
-    const setup = __setupString(conn);
+    const setup = __setupString(conn, [stmt]);
     let result;
     try {
       result = __NumberCtor(__vaelOp(18, conn.path, stmt, setup));
@@ -2032,7 +3445,7 @@ function __execSql(conn, sql) {
 function __querySql(conn, sql) {
   try { if (conn.__vaelHasRowidFunc !== true && __stmtHasRowidFunc(sql)) conn.__vaelHasRowidFunc = true; } catch (ignoredRowid) {}
   if (!__isMemoryPath(conn.path)) __flushConnPending(conn);
-  const setup = __setupString(conn);
+  const setup = __setupString(conn, [sql]);
   let raw;
   try {
     raw = __vaelOp(25, conn.path, setup, sql);
@@ -2044,8 +3457,9 @@ function __querySql(conn, sql) {
 }
 function __pragmaTableInfo(conn, table) {
   try {
-    const setup = __setupString(conn);
-    const raw = __vaelOp(25, conn.path, setup, "PRAGMA table_info(" + __quoteIdent("sqlite", table) + ")");
+    const pragmaSql = "PRAGMA table_info(" + __quoteIdent("sqlite", table) + ")";
+    const setup = __setupString(conn, [pragmaSql]);
+    const raw = __vaelOp(25, conn.path, setup, pragmaSql);
     const rows = __jsonParse(__StringCtor(raw));
     const map = {};
     for (let i = 0; i < rows.length; i++) {
@@ -2180,11 +3594,16 @@ function __normalizeSqlitePath(path) {
 function __newConn(path, setup) {
   const id = __nextConnId;
   __nextConnId += 1;
+  const np = __normalizeSqlitePath(path);
   const conn = {
     id: id,
-    path: __normalizeSqlitePath(path),
+    path: np,
     log: [],
-    setup: ["PRAGMA foreign_keys = OFF"].concat(setup === undefined ? [] : setup),
+    // Fresh :memory: databases already default to foreign_keys OFF,
+    // so the explicit pragma only adds a replayed statement to every
+    // setup script; keep it for file-backed paths where a persisted
+    // pragma could differ.
+    setup: (__isMemoryPath(np) ? [] : ["PRAGMA foreign_keys = OFF"]).concat(setup === undefined ? [] : setup),
     closed: false,
   };
   __mapSetFn.call(__conns, id, conn);
@@ -2600,10 +4019,18 @@ const __opTxCommit = __wrapOutcome(function (txId) {
   }
   if (connForCommit !== undefined) {
     let violations = null;
-    try {
-      violations = __querySql(connForCommit, "PRAGMA foreign_key_check");
-    } catch (e) {
-      violations = null;
+    // For :memory: connections the replay log plus setup fully
+    // determine the schema, so when neither mentions a foreign key
+    // the check is provably empty and its full-log replay can be
+    // skipped. File-backed connections always run the check against
+    // the on-disk schema.
+    const skipFkCheck = __isMemoryPath(connForCommit.path) && !__logHasFkRef(connForCommit) && !__setupHasFk(connForCommit);
+    if (!skipFkCheck) {
+      try {
+        violations = __querySql(connForCommit, "PRAGMA foreign_key_check");
+      } catch (e) {
+        violations = null;
+      }
     }
     if (violations !== null && violations.length > 0) {
       __rollbackTxAdapter(txId);
@@ -13315,10 +14742,6 @@ function installVaelDbMigrate(host) {
         const q = (name) => quoteIdent(dialect, name);
         const barrierCol = ledgerBarrierColumn(dialect);
         const head = appliedRows.length > 0 ? appliedRows[appliedRows.length - 1] : null;
-        await exec.execute(
-            `DELETE FROM $${metaTable} WHERE $${q("module")}=$${ledgerPlaceholder(dialect, 0)}`,
-            [common.module],
-        );
         const columns = `$${q("module")},$${q("fingerprint")},$${q(barrierCol)},$${q("barrier_checksum")},$${q("dirty_version")},$${q("dirty_checksum")},$${q("dirty_direction")},$${q("dirty_stage")},$${q("applied_count")},$${q("head_version")},$${q("head_checksum")}`;
         const params = [
             common.module,
@@ -13334,6 +14757,10 @@ function installVaelDbMigrate(host) {
             head === null ? null : head.checksum,
         ];
         const placeholders = placeholderList(dialect, params.length);
+        await exec.execute(
+            `DELETE FROM $${metaTable} WHERE $${q("module")}=$${ledgerPlaceholder(dialect, 0)}`,
+            [common.module],
+        );
         await exec.execute(`INSERT INTO $${metaTable} ($${columns}) VALUES ($${placeholders})`, params);
     }
 
@@ -13833,6 +15260,12 @@ function installVaelDbMigrate(host) {
                         // (`rowsAffected !== 1`) throws
                         // MIGRATION_LOCK_LOST here, so the transaction
                         // rolls back with no history/meta recorded.
+                        // Statement-free steps renew too: R5 fencing is
+                        // preserved even on non-row-locking providers,
+                        // where the back-to-back renewals around a
+                        // statement-free step take the strictly
+                        // monotonic expiry bump (see the in-tx fence
+                        // note above) instead of skipping the fence.
                         await pinPromise(renewCustomMigrationLock(migrationLock, exec));
                         await insertHistoryRow(
                             exec,
@@ -13995,6 +15428,7 @@ function installVaelDbMigrate(host) {
                         // R5 post-step fence: re-verify ownership in
                         // this transaction before deleting history /
                         // writing meta; on loss the tx rolls back.
+                        // Statement-free steps renew too (see customUp).
                         await pinPromise(renewCustomMigrationLock(migrationLock, exec));
                         await deleteHistoryRow(exec, dialect, common, def.version);
                         await writeLedgerMeta(
