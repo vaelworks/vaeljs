@@ -1242,6 +1242,17 @@ function createVaelTest(host, intrinsics) {
         }
     }
 
+    /**
+     * Re-arm the handler after the host disconnected it when a manual
+     * `run()` finished. `testEnsureHandler` is once-only, so without this
+     * a second manual `run()` in the same process would silently lose
+     * unhandled-rejection tracking.
+     */
+    function testReconnectHandler() {
+        testHandlerInstalled = false;
+        testEnsureHandler();
+    }
+
     /** Thrown by `run()` after one or more tests failed, were pending, or left an unhandled rejection. */
     class TestFailureError extends NativeError {
         constructor(message, failures) {
@@ -1844,13 +1855,14 @@ function createVaelTest(host, intrinsics) {
     return {
         module: testModule,
         ensureHandler: testEnsureHandler,
+        reconnectHandler: testReconnectHandler,
     };
 }
 
 
 const __Promise = Promise;
 const __PromiseProto = Promise.prototype;
-const __promiseThen = Promise.prototype.then;
+let __promiseThen = Promise.prototype.then;
 const __promiseReject = Promise.reject;
 const __resolvedPromise = Promise.resolve();
 const __SymbolSpecies = Symbol.species;
@@ -1863,79 +1875,154 @@ const __isExtensible = Object.isExtensible;
 const __ReflectApply = Reflect.apply;
 const __DateNow = Date.now;
 const __Set = Set;
-const __setAdd = Function.prototype.call.bind(Set.prototype.add);
-const __setHas = Function.prototype.call.bind(Set.prototype.has);
+const __NativeError = Error;
+const __stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+let __setAdd = Function.prototype.call.bind(Set.prototype.add);
+let __setHas = Function.prototype.call.bind(Set.prototype.has);
 const __setDelete = Function.prototype.call.bind(Set.prototype.delete);
 const __Map = Map;
-const __mapGet = Function.prototype.call.bind(Map.prototype.get);
-const __mapHas = Function.prototype.call.bind(Map.prototype.has);
-const __mapSet = Function.prototype.call.bind(Map.prototype.set);
-const __mapDelete = Function.prototype.call.bind(Map.prototype.delete);
-const __mapClear = Function.prototype.call.bind(Map.prototype.clear);
-const __mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
+let __mapGet = Function.prototype.call.bind(Map.prototype.get);
+let __mapHas = Function.prototype.call.bind(Map.prototype.has);
+let __mapSet = Function.prototype.call.bind(Map.prototype.set);
+let __mapDelete = Function.prototype.call.bind(Map.prototype.delete);
+let __mapClear = Function.prototype.call.bind(Map.prototype.clear);
+let __mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
 const __noop = () => {};
 
 // Track unhandled Promise rejections for QuickJS-NG / Lite (which has no
-// JS-exposed native rejection hook). Capturing `__promiseThen` before wrapping
-// keeps `vael:test` immune to guest mutations of `Promise.prototype.then`.
-// Because `node:util` replaces `globalThis.Promise` and `node:timers` replaces
-// `globalThis.setTimeout`/`clearTimeout`/`setInterval`/`clearInterval` AFTER
-// `vael:test` is pre-loaded at bootstrap, `__ensureRuntimeHooks()` lazily
-// attaches the `Promise.reject` and timer wrappers to the active globals.
-const __pendingRejections = new __Map();
-let __unhandledHandler = null;
-let __hookedPromiseCtor = null;
-
-function __ensurePromiseRejectHook() {
-  const P = globalThis.Promise;
-  if (typeof P !== "function" || P === __hookedPromiseCtor) return;
-  __hookedPromiseCtor = P;
-  try {
-    const prevReject = P.reject;
-    if (typeof prevReject !== "function") return;
-    __defineProperty(P, "reject", {
-      __proto__: null,
-      value: function reject(reason) {
-        const p = __ReflectApply(prevReject, this, [reason]);
-        if (__unhandledHandler !== null && p !== null && typeof p === "object") {
-          __mapSet(__pendingRejections, p, reason);
-        }
-        return p;
-      },
-      writable: true,
-      enumerable: false,
-      configurable: true,
-    });
-  } catch {}
-}
-
+// JS-exposed native rejection hook). The tracking wrappers are installed
+// by the bootstrap (BOOTSTRAP_CONSOLE_JS in builtins.blood) BEFORE any
+// module evaluation, so modules that capture `Promise.prototype.then`
+// at load time capture the wrappers and deregister rejections they
+// observe through captured intrinsics. This host only connects the
+// runner handler and flushes the shared pending set; it falls back to
+// installing identical wrappers itself when the bootstrap tracker is
+// absent. `__promiseThen` is repointed at the pristine original then so
+// this host's own safe observation bypasses tracking (and guest
+// tampering of `Promise.prototype.then` after bootstrap).
+const __trackerSym = Symbol.for("vael.internal.rejectionTracker");
+let __tracker = null;
 try {
-  const __prevThen = __PromiseProto.then;
-  __defineProperty(__PromiseProto, "then", {
-    __proto__: null,
-    value: function then(onFulfilled, onRejected) {
+  const __existing = globalThis[__trackerSym];
+  if (__existing !== null && typeof __existing === "object" && __existing.pending) __tracker = __existing;
+  // Private handoff: remove the bootstrap slot immediately after reading
+  // it so guest code cannot discover, clear, or replace the tracker via
+  // Symbol.for("vael.internal.rejectionTracker") after this module loads.
+  delete globalThis[__trackerSym];
+} catch {}
+if (__tracker !== null && __tracker.intrinsics !== null && typeof __tracker.intrinsics === "object") {
+  // Prefer the bootstrap-captured pristine intrinsics over this module's
+  // own captures: they were taken before any guest code ran, so even a
+  // guest that polluted Map.prototype / Set.prototype before importing
+  // vael:test cannot redirect flush/cleanup/hook tracking.
+  const __ti = __tracker.intrinsics;
+  const __ra = typeof __ti.reflectApply === "function" ? __ti.reflectApply : __ReflectApply;
+  if (typeof __ti.mapGet === "function") __mapGet = (__m, __k) => __ra(__ti.mapGet, __m, [__k]);
+  if (typeof __ti.mapSet === "function") __mapSet = (__m, __k, __v) => __ra(__ti.mapSet, __m, [__k, __v]);
+  if (typeof __ti.mapHas === "function") __mapHas = (__m, __k) => __ra(__ti.mapHas, __m, [__k]) === true;
+  if (typeof __ti.mapDelete === "function") __mapDelete = (__m, __k) => __ra(__ti.mapDelete, __m, [__k]);
+  if (typeof __ti.mapClear === "function") __mapClear = (__m) => { __ra(__ti.mapClear, __m, []); };
+  if (typeof __ti.mapForEach === "function") __mapForEach = (__m, __cb) => { __ra(__ti.mapForEach, __m, [__cb]); };
+  if (typeof __ti.setHas === "function") __setHas = (__s, __v) => __ra(__ti.setHas, __s, [__v]) === true;
+  if (typeof __ti.setAdd === "function") __setAdd = (__s, __v) => { __ra(__ti.setAdd, __s, [__v]); return __s; };
+}
+if (__tracker === null) {
+  __tracker = { __proto__: null, pending: new __Map(), handler: null, origThen: __promiseThen, origFinally: __PromiseProto.finally, origReject: __promiseReject, hooked: new __Set([__Promise]), wrappedThen: null, wrappedFinally: null, makeReject: null };
+  const __isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
+  const __makeReject = (prev) => function reject(reason) {
+    const p = __ReflectApply(prev, this, [reason]);
+    if (__tracker.handler !== null && __isObj(p)) __mapSet(__tracker.pending, p, reason);
+    return p;
+  };
+  __tracker.makeReject = __makeReject;
+  try {
+    const __prevThen = __promiseThen;
+    const __wrappedThen = function then(onFulfilled, onRejected) {
       const derived = __ReflectApply(__prevThen, this, [onFulfilled, onRejected]);
-      if (this !== null && typeof this === "object" && __mapHas(__pendingRejections, this)) {
+      if (__isObj(this) && __mapHas(__tracker.pending, this)) {
         if (typeof onRejected === "function") {
-          __mapDelete(__pendingRejections, this);
+          __mapDelete(__tracker.pending, this);
         } else {
-          const reason = __mapGet(__pendingRejections, this);
-          __mapDelete(__pendingRejections, this);
-          if (derived !== null && typeof derived === "object") {
-            __mapSet(__pendingRejections, derived, reason);
-          }
+          const reason = __mapGet(__tracker.pending, this);
+          __mapDelete(__tracker.pending, this);
+          if (__isObj(derived)) __mapSet(__tracker.pending, derived, reason);
         }
       }
       return derived;
-    },
-    writable: true,
-    enumerable: false,
-    configurable: true,
-  });
-} catch {}
+    };
+    __tracker.wrappedThen = __wrappedThen;
+    __defineProperty(__PromiseProto, "then", { __proto__: null, value: __wrappedThen, writable: true, enumerable: false, configurable: true });
+    if (typeof __PromiseProto.finally === "function") {
+      const __prevFinally = __PromiseProto.finally;
+      const __wrappedFinally = function fin(onFinally) {
+        const wasPending = __isObj(this) && __mapHas(__tracker.pending, this);
+        const reason = wasPending ? __mapGet(__tracker.pending, this) : undefined;
+        if (wasPending) __mapDelete(__tracker.pending, this);
+        const derived = __ReflectApply(__prevFinally, this, [onFinally]);
+        if (wasPending && __isObj(derived)) __mapSet(__tracker.pending, derived, reason);
+        return derived;
+      };
+      __tracker.wrappedFinally = __wrappedFinally;
+      __defineProperty(__PromiseProto, "finally", { __proto__: null, value: __wrappedFinally, writable: true, enumerable: false, configurable: true });
+    }
+    if (typeof __promiseReject === "function") {
+      __defineProperty(__Promise, "reject", { __proto__: null, value: __makeReject(__promiseReject), writable: true, enumerable: false, configurable: true });
+    }
+  } catch {}
+  try {
+    __defineProperty(globalThis, __trackerSym, { __proto__: null, value: __tracker, writable: false, enumerable: false, configurable: true });
+  } catch {}
+  // Same private handoff as the bootstrap path: nothing is left on
+  // globalThis for guest code to discover once this module has loaded.
+  try { delete globalThis[__trackerSym]; } catch {}
+}
+if (typeof __tracker.origThen === "function") __promiseThen = __tracker.origThen;
+const __pendingRejections = __tracker.pending;
+
+function __ensurePromiseRejectHook() {
+  // Re-attach tracking when guest code replaces `globalThis.Promise`
+  // with a constructor whose `reject`/`then` are not yet tracked.
+  const P = globalThis.Promise;
+  if (typeof P !== "function" || P === null) return;
+  try {
+    const hooked = __tracker.hooked;
+    const already = hooked !== null && typeof hooked === "object" && typeof __setHas === "function" ? __setHas(hooked, P) : false;
+    if (already) return;
+    if (hooked !== null && typeof hooked === "object" && typeof __setAdd === "function") __setAdd(hooked, P);
+    const prevReject = P.reject;
+    if (typeof prevReject === "function" && typeof __tracker.makeReject === "function") {
+      __defineProperty(P, "reject", {
+        __proto__: null,
+        value: __tracker.makeReject(prevReject),
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    const proto = P.prototype;
+    if (proto !== null && typeof proto === "object" && typeof proto.then === "function" && proto.then !== __tracker.wrappedThen && proto !== __PromiseProto) {
+      const prevThen = proto.then;
+      const wrapped = function then(onFulfilled, onRejected) {
+        const derived = __ReflectApply(prevThen, this, [onFulfilled, onRejected]);
+        if (this !== null && (typeof this === "object" || typeof this === "function") && __mapHas(__pendingRejections, this)) {
+          if (typeof onRejected === "function") {
+            __mapDelete(__pendingRejections, this);
+          } else {
+            const reason = __mapGet(__pendingRejections, this);
+            __mapDelete(__pendingRejections, this);
+            if (derived !== null && typeof derived === "object") __mapSet(__pendingRejections, derived, reason);
+          }
+        }
+        return derived;
+      };
+      __defineProperty(proto, "then", { __proto__: null, value: wrapped, writable: true, enumerable: false, configurable: true });
+    }
+  } catch {}
+}
 
 function __flushUnhandledRejections() {
-  if (typeof __unhandledHandler !== "function") return;
+  const __handler = __tracker.handler;
+  if (typeof __handler !== "function") return;
   const entries = [];
   let len = 0;
   __mapForEach(__pendingRejections, (reason, promise) => {
@@ -1952,7 +2039,7 @@ function __flushUnhandledRejections() {
   for (let i = 0; i < len; i += 1) {
     const item = entries[i];
     try {
-      __unhandledHandler(item.promise, item.reason, 1, false);
+      __handler(item.promise, item.reason, 1, false);
     } catch {}
   }
 }
@@ -2158,13 +2245,39 @@ function __ensureTimerHooks() {
   }
 }
 
+// Timer wrappers replace `globalThis.setTimeout` & friends, which breaks
+// the `globalThis.setTimeout === node:timers.setTimeout` identity that
+// user code (and node:timers itself) relies on. They are therefore only
+// installed for a manual `run()` call (the `vael:test` runner invoked
+// from user code, e.g. a child-process leak check), never for the CLI
+// test runner, whose stack carries the `<test-runner>:` frame. Test
+// bodies only execute after `run()` starts, so deferring installation
+// to `run()` still observes every timer a body creates.
+//
+// Boundary constraint (`pkgs/builtins/` only): QuickJS-NG does not expose
+// `JS_SetHostPromiseRejectionTracker` to JS from this package, so the
+// JS-level tracker above is the only option here and there is no native
+// host hook to fall back on. That is why the CLI/manual gate in `run()`
+// must stay: forcing the manual path for CLI runs would replace the
+// native `Promise` identity required by CLI suites such as
+// `assert.test.js` / `results.test.ts`, and breaking
+// `globalThis.setTimeout === node:timers.setTimeout` would break
+// `audit_batch_5b2_node_timers_cp.test.js`.
+let __timerTrackingEnabled = false;
+
 function __ensureRuntimeHooks() {
-  __created.ensureHandler();
+  // Deliberately do not connect the unhandled-rejection handler here:
+  // registration happens in both CLI and manual runs, and connecting
+  // the handler turns every `Promise.reject` into a tracked thenable.
+  // The handler is connected in `run()` for manual runs only (see the
+  // CLI/manual gate there), matching the pre-tracking CLI behaviour in
+  // which detached rejects created for inspection or adoption inside a
+  // CLI suite are not reported by this host.
   __ensurePromiseRejectHook();
-  __ensureTimerHooks();
 }
 
 function __collectActiveUserWorkIds() {
+  if (!__timerTrackingEnabled) return [];
   const ids = [];
   let len = 0;
   __mapForEach(__userTimers, (rec, handle) => {
@@ -2270,7 +2383,7 @@ const __created = createVaelTest({
   createTimer: __hasTimers ? __safeCreateTimer : undefined,
   cancelTimer: __hasTimers ? __safeCancelTimer : undefined,
   setUnhandledRejectionHandler(fn) {
-    __unhandledHandler = typeof fn === "function" ? fn : null;
+    __tracker.handler = typeof fn === "function" ? fn : null;
   },
   flushUnhandledRejections: __flushUnhandledRejections,
   activeWorkIds: __collectActiveUserWorkIds,
@@ -2297,7 +2410,49 @@ test.todo = function todo() {
 };
 export function run() {
   __ensureRuntimeHooks();
-  return __ReflectApply(__rawRun, this, arguments);
+  let __isCliRunner = false;
+  try {
+    const __stack = new __NativeError().stack;
+    if (typeof __stack === "string" && __stringIndexOf(__stack, "(<test-runner>:") !== -1) __isCliRunner = true;
+  } catch {}
+  // CLI/manual gate: see the pkgs/builtins/ boundary constraint above
+  // (no JS-exposed JS_SetHostPromiseRejectionTracker in QuickJS-NG here;
+  // CLI suites need native Promise identity and the
+  // globalThis.setTimeout === node:timers.setTimeout identity).
+  let __enabledManualTracking = false;
+  if (!__isCliRunner) {
+    // Re-entrancy: only the run() that first enables tracking owns its
+    // teardown. A nested run() (which __rawRun rejects as already
+    // running) must not disconnect the outer run's tracking.
+    __enabledManualTracking = !__timerTrackingEnabled;
+    if (typeof __created.reconnectHandler === "function") __created.reconnectHandler();
+    else __created.ensureHandler();
+    __timerTrackingEnabled = true;
+    __ensureTimerHooks();
+  }
+  const __disconnectManualTracking = () => {
+    if (!__enabledManualTracking) return;
+    __enabledManualTracking = false;
+    __tracker.handler = null;
+    __mapClear(__pendingRejections);
+    __timerTrackingEnabled = false;
+  };
+  let __result;
+  try {
+    __result = __ReflectApply(__rawRun, this, arguments);
+  } catch (__runError) {
+    __disconnectManualTracking();
+    throw __runError;
+  }
+  if (__enabledManualTracking && __result !== null && (typeof __result === "object" || typeof __result === "function") && typeof __promiseThen === "function") {
+    // Runs before any caller-attached continuation (attached first), in
+    // both the resolve and reject paths, via the pristine captured then.
+    // The returned promise itself is unchanged.
+    try {
+      __ReflectApply(__promiseThen, __result, [__disconnectManualTracking, __disconnectManualTracking]);
+    } catch {}
+  }
+  return __result;
 }
 export const MAX_TESTS = __mod.MAX_TESTS;
 export const TestFailureError = __mod.TestFailureError;
