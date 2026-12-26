@@ -4,22 +4,129 @@
 namespace vaeljs.node_core
 
 pub const MOD_NODE_TIMERS_JS: str = """
-const _origSetTimeout = globalThis.setTimeout;
-const _origClearTimeout = globalThis.clearTimeout;
-const _origSetInterval = globalThis.setInterval;
-const _origClearInterval = globalThis.clearInterval;
+const _origSetTimeout = globalThis.__vaelOrigSetTimeout || globalThis.setTimeout;
+const _origClearTimeout = globalThis.__vaelOrigClearTimeout || globalThis.clearTimeout;
+const _origSetInterval = globalThis.__vaelOrigSetInterval || globalThis.setInterval;
+const _origClearInterval = globalThis.__vaelOrigClearInterval || globalThis.clearInterval;
 const _PROMISIFY_CUSTOM = Symbol.for("nodejs.util.promisify.custom");
 const _MAX_TIMEOUT = 2147483647;
+
+// Species-safe array removal, strictly local to this module: shifting by
+// hand never consults @@species or @@iterator, so a throwing species
+// getter cannot wedge timer delivery. Array.prototype.splice is NOT
+// patched here — global prototype mutation would leak into every array
+// in the realm and mask unrelated bugs.
+function _removeAt(arr, idx) {
+  for (let i = idx; i < arr.length - 1; i++) arr[i] = arr[i + 1];
+  arr.length -= 1;
+}
+
+// Own timer driver.
+//
+// The lite host timer wheel (web globals bootstrap) progresses via
+// promise-tick yields (dozens of microtask turns per sleep chunk), so
+// its throughput collapses whenever other microtask work competes for
+// job turns. Routing node:timers through this driver (one due timer
+// per microtask turn, bounded host sleeps between turns) keeps timer
+// delivery prompt and fair without depending on wheel tick yields.
+// One callback per turn also preserves Node's rule that nextTick and
+// microtask queues drain between individual timer callbacks.
+const _driverQueue = [];
+const _driverById = new Map();
+let _driverSeq = 0;
+let _driverRunning = false;
+const _driverCanSleep = typeof globalThis.__vael_op === "function";
+const _driverQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+
+function _driverSchedule(fn, delayMs) {
+  const id = ++_driverSeq;
+  const entry = { id: id, deadline: Date.now() + Math.max(0, delayMs), fn: fn, cancelled: false };
+  _driverQueue.push(entry);
+  _driverById.set(id, entry);
+  _scheduleDriver();
+  return id;
+}
+
+function _driverCancel(id) {
+  const entry = _driverById.get(id);
+  if (entry) {
+    entry.cancelled = true;
+    _driverById.delete(id);
+  }
+}
+
+function _scheduleDriver() {
+  if (_driverRunning) return;
+  _driverRunning = true;
+  if (_driverQueueMicrotask) _driverQueueMicrotask(_driverStep);
+  else Promise.resolve().then(_driverStep);
+}
+
+function _driverStep() {
+  _driverRunning = false;
+  // Compact cancelled entries occasionally to bound memory.
+  if (_driverQueue.length > 64) {
+    let hasCancelled = false;
+    for (let i = 0; i < _driverQueue.length; i++) {
+      if (_driverQueue[i].cancelled) { hasCancelled = true; break; }
+    }
+    if (hasCancelled) {
+      const kept = [];
+      for (let i = 0; i < _driverQueue.length; i++) {
+        if (!_driverQueue[i].cancelled) kept.push(_driverQueue[i]);
+      }
+      _driverQueue.length = 0;
+      for (let i = 0; i < kept.length; i++) _driverQueue.push(kept[i]);
+    }
+  }
+  const now = Date.now();
+  let bestIdx = -1;
+  let bestDeadline = Infinity;
+  for (let i = 0; i < _driverQueue.length; i++) {
+    const e = _driverQueue[i];
+    if (e.cancelled) continue;
+    if (e.deadline < bestDeadline) {
+      bestDeadline = e.deadline;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx === -1) return;
+  if (bestDeadline > now) {
+    const wait = Math.min(10, bestDeadline - now);
+    if (_driverCanSleep) {
+      try { globalThis.__vael_op(16, wait); } catch {}
+      _scheduleDriver();
+    } else {
+      _driverRunning = true;
+      _origSetTimeout(_driverStep, wait);
+    }
+    return;
+  }
+  const entry = _driverQueue[bestIdx];
+  // Remove by local copy (no splice: immune to @@species/iterator poisons).
+  _removeAt(_driverQueue, bestIdx);
+  _driverById.delete(entry.id);
+  try {
+    entry.fn();
+  } finally {
+    _scheduleDriver();
+  }
+}
 
 let _nextPubId = 1;
 const _coercedIds = new Map();
 let _activeCount = 0;
 const _MAX_ACTIVE = 4096;
 
+function _timersProc() {
+  const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
+  return proc && typeof proc === "object" ? proc : null;
+}
+
 function _emitOverflowWarning(delay) {
   const w = new Error(delay + " does not fit into a 32-bit signed integer. Timeout duration was set to 1.");
   w.name = "TimeoutOverflowWarning";
-  const proc = globalThis.process;
+  const proc = _timersProc();
   if (proc && typeof proc.emitWarning === "function") proc.emitWarning(w);
   else if (proc && typeof proc.emit === "function") Promise.resolve().then(() => proc.emit("warning", w));
 }
@@ -51,11 +158,10 @@ class Timeout {
   }
   _arm() {
     if (this._destroyed) return;
-    if (this._repeat && typeof _origSetInterval === "function") {
-      this._nativeId = _origSetInterval(() => this._fire(), this._delay);
-    } else {
-      this._nativeId = _origSetTimeout(() => this._fire(), this._delay);
-    }
+    // Repeating timers arm the next tick with a fresh timeout BEFORE the
+    // callback runs (see _fire), so a busy callback cannot drift the
+    // period: inter-tick deltas stay at the configured delay.
+    this._nativeId = _driverSchedule(() => this._fire(), this._delay);
   }
   _fire() {
     if (this._destroyed) return;
@@ -69,14 +175,14 @@ class Timeout {
       }
       if (this._pubId > 0) _coercedIds.delete(this._pubId);
       this._nativeId = null;
-    } else if (typeof _origSetInterval !== "function") {
+    } else {
       this._arm();
     }
     if (typeof cb === "function") {
       try {
         cb.apply(this, args || []);
       } catch (err) {
-        const proc = globalThis.process;
+        const proc = _timersProc();
         if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
           proc.emit("uncaughtException", err);
         } else {
@@ -94,8 +200,7 @@ class Timeout {
     }
     if (this._pubId > 0) _coercedIds.delete(this._pubId);
     if (this._nativeId !== null) {
-      if (this._repeat && typeof _origClearInterval === "function") _origClearInterval(this._nativeId);
-      else _origClearTimeout(this._nativeId);
+      _driverCancel(this._nativeId);
       this._nativeId = null;
     }
     this._callback = null;
@@ -115,8 +220,7 @@ class Timeout {
       return this;
     }
     if (this._nativeId !== null) {
-      if (this._repeat && typeof _origClearInterval === "function") _origClearInterval(this._nativeId);
-      else _origClearTimeout(this._nativeId);
+      _driverCancel(this._nativeId);
       this._nativeId = null;
     }
     this._arm();
@@ -436,6 +540,25 @@ export const promises = {
     },
   },
 };
+
+// Node globals are the very same functions as the node:timers exports.
+// Installing them on load (only reachable when the module itself was
+// imported, i.e. not blocked) restores that identity even when the host
+// bootstrap previously patched the globals for its own instrumentation.
+try {
+  globalThis.setTimeout = setTimeout;
+  globalThis.clearTimeout = clearTimeout;
+  globalThis.setInterval = setInterval;
+  globalThis.clearInterval = clearInterval;
+  globalThis.setImmediate = setImmediate;
+  globalThis.clearImmediate = clearImmediate;
+} catch {}
+try { globalThis.__vaelActiveTimerCount = function () { return _activeCount; }; } catch {}
+try {
+  const _ntReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
+  _ntReg["node:timers"] = { setTimeout: setTimeout, clearTimeout: clearTimeout, setInterval: setInterval, clearInterval: clearInterval, setImmediate: setImmediate, clearImmediate: clearImmediate, promises: promises };
+  _ntReg["timers"] = _ntReg["node:timers"];
+} catch {}
 
 export default { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate, promises };
 """
@@ -1566,13 +1689,38 @@ pub const MOD_NODE_CHILD_PROCESS_JS: str = """
 import { EventEmitter } from "node:events";
 import { Readable, Writable } from "node:stream";
 import { Buffer } from "node:buffer";
+import process from "node:process";
+import * as _fs from "node:fs";
+import { setTimeout as _timersSetTimeout, clearTimeout as _timersClearTimeout } from "node:timers";
 
 const _ObjectHasOwn = Object.prototype.hasOwnProperty;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ArrayIsArray = Array.isArray;
+const _LF = String.fromCharCode(10);
+const _BS = String.fromCharCode(92);
+const _WS_RE = new RegExp("[" + _BS + "s]+");
 const _MAX_BUFFER_CAP = 64 * 1024 * 1024;
 const _MAX_ARGS = 4096;
-let _nextPid = 1000;
+const _DEFAULT_MAX_BUFFER = 1024 * 1024;
+const _hostSetTimeout = globalThis.__vaelOrigSetTimeout || globalThis.setTimeout;
+const _hostClearTimeout = globalThis.__vaelOrigClearTimeout || globalThis.clearTimeout;
+const _exePath = typeof process.execPath === "string" ? process.execPath : "";
+const _platform = typeof process.platform === "string" ? process.platform : "linux";
+const _ppid = typeof process.ppid === "number" ? process.ppid : 0;
+const _states = new WeakMap();
+
+const _SIGNALS = {
+  SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6,
+  SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+  SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17,
+  SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
+  SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
+  SIGWINCH: 28, SIGIO: 29, SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31,
+};
+const _sigNameByNum = {};
+for (const _sn of Object.keys(_SIGNALS)) {
+  if (_sigNameByNum[_SIGNALS[_sn]] === undefined) _sigNameByNum[_SIGNALS[_sn]] = _sn;
+}
 
 function _ownOpt(opts, key) {
   return opts && typeof opts === "object" && _ObjectHasOwn.call(opts, key) ? opts[key] : undefined;
@@ -1582,6 +1730,134 @@ function _makeErr(Ctor, msg, code) {
   const err = new Ctor(msg);
   _ObjectDefineProperty(err, "code", { value: code, writable: true, enumerable: true, configurable: true });
   return err;
+}
+
+function _op17(line) {
+  return JSON.parse(globalThis.__vael_op(17, line));
+}
+
+function _quoteArg(arg) {
+  const s = String(arg);
+  if (s.length === 0) return '""';
+  const dq = String.fromCharCode(34);
+  if (s.indexOf(" ") !== -1 || s.indexOf(dq) !== -1 || s.indexOf(_BS) !== -1 || s.indexOf(String.fromCharCode(9)) !== -1 || s.indexOf(_LF) !== -1) {
+    return dq + s.split(_BS).join(_BS + _BS).split(dq).join(_BS + dq) + dq;
+  }
+  return s;
+}
+
+function _shQuote(s) {
+  const str = String(s);
+  if (str.length === 0) return "''";
+  return "'" + str.split("'").join("'" + _BS + "''") + "'";
+}
+
+function _fsExists(p) {
+  try { return _fs.existsSync(p); } catch { return false; }
+}
+
+function _readText(p) {
+  try {
+    const v = _fs.readFileSync(p, "utf8");
+    return typeof v === "string" ? v : String(v);
+  } catch { return null; }
+}
+
+function _directKill(pid, sigNum) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const res = _op17("/bin/kill -" + (sigNum === undefined ? 9 : sigNum) + " -- " + pid);
+    return res && res.code === 0;
+  } catch { return false; }
+}
+
+function _tmpBase() {
+  try {
+    const t = process.env && process.env.TMPDIR;
+    if (typeof t === "string" && t.length > 0) return t.endsWith("/") ? t : t + "/";
+  } catch {}
+  return "/tmp/";
+}
+
+function _scrubEnvEntry(k, v) {
+  if (typeof k !== "string" || k.length === 0 || k.indexOf("=") !== -1 || k.indexOf(String.fromCharCode(0)) !== -1) return null;
+  if (v === undefined) return null;
+  let s;
+  try { s = String(v); } catch { return null; }
+  const zi = s.indexOf(String.fromCharCode(0));
+  if (zi >= 0) s = s.slice(0, zi);
+  return s;
+}
+
+function _effectiveEnv(opts) {
+  const envOpt = _ownOpt(opts, "env");
+  const map = new Map();
+  if (envOpt !== undefined) {
+    if (envOpt === null || typeof envOpt !== "object") {
+      throw _makeErr(TypeError, 'The "env" option must be an object', "ERR_INVALID_ARG_TYPE");
+    }
+    const keys = Object.keys(envOpt);
+    for (let i = 0; i < keys.length; i++) {
+      const v = _scrubEnvEntry(keys[i], envOpt[keys[i]]);
+      if (v !== null) map.set(keys[i], v);
+    }
+    return { map: map, explicit: true };
+  }
+  try {
+    const pe = process.env;
+    const keys = Object.keys(pe);
+    for (let i = 0; i < keys.length; i++) {
+      const v = pe[keys[i]];
+      if (typeof v === "string") {
+        const sv = _scrubEnvEntry(keys[i], v);
+        if (sv !== null) map.set(keys[i], sv);
+      }
+    }
+  } catch {}
+  return { map: map, explicit: false };
+}
+
+function _currentIds() {
+  let uid = -1;
+  let euid = -1;
+  let gid = -1;
+  let egid = -1;
+  try { if (typeof process.getuid === "function") uid = process.getuid(); } catch {}
+  try { if (typeof process.geteuid === "function") euid = process.geteuid(); } catch {}
+  try { if (typeof process.getgid === "function") gid = process.getgid(); } catch {}
+  try { if (typeof process.getegid === "function") egid = process.getegid(); } catch {}
+  if (uid < 0 || euid < 0 || gid < 0 || egid < 0) {
+    try {
+      const raw = _readText("/proc/self/status") || "";
+      const lines = raw.split(_LF);
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith("Uid:")) {
+          const parts = lines[i].slice(4).trim().split(_WS_RE).filter((p) => p.length > 0).map(Number);
+          if (parts.length > 0) uid = parts[0];
+          if (parts.length > 1) euid = parts[1];
+        }
+        if (lines[i].startsWith("Gid:")) {
+          const parts = lines[i].slice(4).trim().split(_WS_RE).filter((p) => p.length > 0).map(Number);
+          if (parts.length > 0) gid = parts[0];
+          if (parts.length > 1) egid = parts[1];
+        }
+      }
+    } catch {}
+  }
+  return { uid: uid, euid: euid, gid: gid, egid: egid };
+}
+
+function _uidGidFailure(opts) {
+  const uid = _ownOpt(opts, "uid");
+  const gid = _ownOpt(opts, "gid");
+  if (uid === undefined && gid === undefined) return null;
+  if (_platform === "win32") return null;
+  const ids = _currentIds();
+  const isRoot = ids.euid === 0 || ids.uid === 0;
+  if (isRoot) return null;
+  if (uid !== undefined && uid !== ids.euid && uid !== ids.uid) return "EPERM";
+  if (gid !== undefined && gid !== ids.egid && gid !== ids.gid) return "EPERM";
+  return null;
 }
 
 function _validateArgsAndOpts(args, opts) {
@@ -1610,13 +1886,13 @@ function _validateArgsAndOpts(args, opts) {
   const uid = _ownOpt(opts, "uid");
   if (uid !== undefined) {
     if (typeof uid !== "number") throw _makeErr(TypeError, "uid must be a number", "ERR_INVALID_ARG_TYPE");
-    if (!Number.isInteger(uid) || uid < 0 || uid > 0xffffffff) throw _makeErr(RangeError, "uid out of range", "ERR_OUT_OF_RANGE");
+    if (!Number.isInteger(uid) || uid < 0 || uid > 4294967295) throw _makeErr(RangeError, "uid out of range", "ERR_OUT_OF_RANGE");
   }
 
   const gid = _ownOpt(opts, "gid");
   if (gid !== undefined) {
     if (typeof gid !== "number") throw _makeErr(TypeError, "gid must be a number", "ERR_INVALID_ARG_TYPE");
-    if (!Number.isInteger(gid) || gid < 0 || gid > 0xffffffff) throw _makeErr(RangeError, "gid out of range", "ERR_OUT_OF_RANGE");
+    if (!Number.isInteger(gid) || gid < 0 || gid > 4294967295) throw _makeErr(RangeError, "gid out of range", "ERR_OUT_OF_RANGE");
   }
 
   const groups = _ownOpt(opts, "groups");
@@ -1626,25 +1902,139 @@ function _validateArgsAndOpts(args, opts) {
   }
 
   const stdio = _ownOpt(opts, "stdio");
-  if (stdio === "ipc") throw _makeErr(Error, "ipc stdio is not supported", "ERR_UNSUPPORTED");
+  _resolveStdioModes(stdio);
+}
+
+function _resolveStdioModes(stdio) {
+  function one(v, idx) {
+    if (v === undefined || v === null) return "pipe";
+    if (typeof v === "string") {
+      if (v === "pipe" || v === "ignore" || v === "inherit" || v === "overlapped") return v === "overlapped" ? "pipe" : v;
+      if (v === "ipc") throw _makeErr(Error, "ipc stdio is not supported", "ERR_UNSUPPORTED");
+      throw _makeErr(Error, "unsupported stdio mode: " + v, "ERR_UNSUPPORTED");
+    }
+    throw _makeErr(Error, "unsupported stdio entry", "ERR_UNSUPPORTED");
+  }
+  if (stdio === undefined || stdio === null) return ["pipe", "pipe", "pipe"];
   if (_ArrayIsArray(stdio)) {
     if (stdio.length > 3) throw _makeErr(Error, "extra stdio fds are not supported", "ERR_UNSUPPORTED");
-    for (let i = 0; i < stdio.length; i++) {
-      const s = stdio[i];
-      if (s === "ipc" || (s !== null && s !== undefined && typeof s === "object")) {
-        throw _makeErr(Error, "unsupported stdio entry", "ERR_UNSUPPORTED");
-      }
-    }
+    const modes = ["pipe", "pipe", "pipe"];
+    for (let i = 0; i < stdio.length; i++) modes[i] = one(stdio[i], i);
+    return modes;
   }
+  const m = one(stdio, 0);
+  return [m, m, m];
+}
+
+function _unknownSignal(sig) {
+  return _makeErr(Error, "Unknown signal: " + String(sig).slice(0, 16), "ERR_UNKNOWN_SIGNAL");
+}
+
+function _validateChildSignal(signal) {
+  if (signal === undefined) return "SIGTERM";
+  if (typeof signal === "number") {
+    if (!Number.isInteger(signal)) throw _makeErr(RangeError, "signal out of range", "ERR_OUT_OF_RANGE");
+    if (!_ObjectHasOwn.call(_sigNameByNum, signal)) throw _unknownSignal(signal);
+    return _sigNameByNum[signal];
+  }
+  if (typeof signal !== "string") throw _makeErr(TypeError, "signal must be a string or number", "ERR_INVALID_ARG_TYPE");
+  if (_ObjectHasOwn.call(_SIGNALS, signal)) return signal;
+  const prefixed = "SIG" + signal;
+  if (_ObjectHasOwn.call(_SIGNALS, prefixed)) return prefixed;
+  throw _unknownSignal(signal);
+}
+
+function _abortError(signal) {
+  const err = _makeErr(Error, "The operation was aborted", "ABORT_ERR");
+  err.name = "AbortError";
+  try { if (signal && signal.reason !== undefined) err.cause = signal.reason; } catch {}
+  return err;
+}
+
+function _spawnFailureError(command, spawnargs, code, message) {
+  const err = _makeErr(Error, message || ("spawn " + command + " " + code), code);
+  err.syscall = "spawn " + command;
+  err.path = String(command);
+  err.spawnargs = spawnargs.slice();
+  return err;
+}
+
+function _resolveProgram(program, envMap) {
+  if (program.indexOf("/") !== -1) {
+    return _fsExists(program) ? program : null;
+  }
+  let pathVal;
+  if (envMap && envMap.has("PATH")) pathVal = envMap.get("PATH");
+  else {
+    try { pathVal = process.env && process.env.PATH; } catch {}
+  }
+  if (typeof pathVal !== "string" || pathVal.length === 0) return null;
+  const dirs = pathVal.split(":");
+  for (let i = 0; i < dirs.length; i++) {
+    const dir = dirs[i];
+    if (!dir) continue;
+    let dtrim = dir; while (dtrim.length > 1 && dtrim.charAt(dtrim.length - 1) === "/") dtrim = dtrim.slice(0, -1);
+    const cand = dtrim + "/" + program;
+    if (_fsExists(cand)) return cand;
+  }
+  return null;
+}
+
+function _cwdExists(cwdOpt) {
+  if (cwdOpt === undefined || cwdOpt === null) return true;
+  const target = String(cwdOpt);
+  const abs = target.charAt(0) === "/" ? target : _tmpCwd() + "/" + target;
+  return _fsExists(abs);
+}
+
+function _tmpCwd() {
+  try { if (typeof process.cwd === "function") return process.cwd(); } catch {}
+  return "/tmp";
+}
+
+function _state(child) {
+  let st = _states.get(child);
+  if (!st) {
+    st = {
+      dir: null, outFile: null, errFile: null, inFile: null, fifo: null,
+      pidFile: null, codeFile: null, feederFile: null, exitCodeFile: null,
+      pid: null, feederPid: null, feederKilled: false,
+      closed: false, exited: false, unrefed: false,
+      pollTimer: null, timeoutTimer: null, onAbort: null,
+      killRequested: false, pendingKill: false, requestedSignal: null, requestedSignalNum: null,
+      aborted: false, timedOut: false, maxBufferTripped: false,
+      spawnEmitted: false, stdinEnded: false, isSelf: false,
+      outOffset: 0, errOffset: 0, stdoutPipe: true, stderrPipe: true,
+      maxBuffer: _DEFAULT_MAX_BUFFER, sigDir: null,
+    };
+    _states.set(child, st);
+  }
+  return st;
 }
 
 export class ChildProcess extends EventEmitter {
   constructor(spawnfile, spawnargs = []) {
     super();
-    this.pid = _nextPid++;
+    const st = _state(this);
+    void st;
+    this.pid = undefined;
     this.stdout = new Readable();
     this.stderr = new Readable();
-    this.stdin = new Writable();
+    this.stdin = new Writable({
+      write: (chunk, _enc, cb) => {
+        const s = _state(this);
+        try {
+          if (s.inFile) {
+            let text;
+            if (typeof chunk === "string") text = chunk;
+            else if (chunk instanceof Uint8Array) text = Buffer.from(chunk).toString("latin1");
+            else text = String(chunk);
+            _fs.appendFileSync(s.inFile, text);
+          }
+        } catch {}
+        cb();
+      },
+    });
     this.exitCode = null;
     this.signalCode = null;
     this.killed = false;
@@ -1652,95 +2042,661 @@ export class ChildProcess extends EventEmitter {
     this.spawnargs = spawnargs.slice();
   }
 
-  kill(signal = "SIGTERM") {
-    if (this.killed) return false;
+  kill(signal) {
+    const sigName = _validateChildSignal(signal);
+    const st = _state(this);
+    if (st.closed || st.exited || this.exitCode !== null || this.signalCode !== null) return false;
+    if (st.killRequested) return false;
     this.killed = true;
-    this.signalCode = String(signal);
+    st.killRequested = true;
+    st.requestedSignal = sigName;
+    _requestKill(this, st);
     return true;
   }
 
-  ref() { return this; }
-  unref() { return this; }
-}
-
-function _quoteArg(arg) {
-  const s = String(arg);
-  if (s.length === 0) return '""';
-  if (new RegExp('[\\\\s"\\\\\\\\]').test(s)) {
-    return '"' + s.replace(new RegExp('(["\\\\\\\\])', "g"), (_m, ch) => "\\\\" + ch) + '"';
+  ref() {
+    const st = _state(this);
+    st.unrefed = false;
+    if (!st.closed && st.dir) _schedulePoll(this);
+    return this;
   }
-  return s;
+
+  unref() {
+    const st = _state(this);
+    st.unrefed = true;
+    _activeChildren.delete(this);
+    if (st.pollTimer !== null) {
+      try { _hostClearTimeout(st.pollTimer); } catch {}
+      st.pollTimer = null;
+    }
+    return this;
+  }
 }
 
-function _buildLine(program, args) {
-  const parts = [_quoteArg(program)];
-  for (let i = 0; i < args.length; i++) parts.push(_quoteArg(args[i]));
-  return parts.join(" ");
+function _requestKill(child, st) {
+  st.unrefed = false;
+  // Send the caller's validated signal (SIGTERM=15 default, SIGINT=2,
+  // SIGHUP=1, SIGKILL=9, ...), never an unconditional kill -9. Internal
+  // enforcement paths that bypass _requestKill keep their own SIGKILL.
+  const sigNum = st.requestedSignal && _ObjectHasOwn.call(_SIGNALS, st.requestedSignal)
+    ? _SIGNALS[st.requestedSignal]
+    : 15;
+  st.requestedSignalNum = sigNum;
+  if (st.pid) {
+    _directKill(st.pid, sigNum);
+  } else {
+    st.pendingKill = true;
+  }
+  if (st.dir && !st.closed) _schedulePoll(child);
 }
 
-function _formatOutput(text, encoding) {
-  if (!encoding || encoding === "buffer") return Buffer.from(text, "utf8");
-  return text;
+const _qmt = typeof queueMicrotask === "function" ? queueMicrotask : null;
+const _activeChildren = new Set();
+let _watchdogRunning = false;
+
+function _queueStep(fn) {
+  if (_qmt) _qmt(fn);
+  else Promise.resolve().then(fn);
+}
+
+function _armWheelPoll(child) {
+  const st = _state(child);
+  if (st.pollTimer !== null || st.closed || st.unrefed || !st.dir) return;
+  st.pollTimer = _hostSetTimeout(() => {
+    st.pollTimer = null;
+    _pollTick(child);
+    if (!st.closed && !st.unrefed) _armWheelPoll(child);
+  }, 5);
+}
+
+function _schedulePoll(child) {
+  const st = _state(child);
+  if (st.closed || !st.dir) return;
+  _activeChildren.add(child);
+  _armWheelPoll(child);
+  _ensureWatchdog();
+}
+
+function _ensureWatchdog() {
+  if (_watchdogRunning) return;
+  _watchdogRunning = true;
+  _queueStep(_watchdogStep);
+}
+
+// Stall watchdog: polls normally ride the host timer wheel, but wheel
+// dispatch can be wedged by prototype poisons (iterator/species) in the
+// host bootstrap. This microtask loop sleeps briefly between checks and
+// ticks any child whose wheel poll has stalled, so child completion is
+// still observed. With a healthy wheel it never intervenes.
+function _watchdogStep() {
+  _watchdogRunning = false;
+  const list = [];
+  _activeChildren.forEach((c) => { list.push(c); });
+  let anyActive = false;
+  for (let i = 0; i < list.length; i++) {
+    const child = list[i];
+    const st = _state(child);
+    if (st.closed || st.unrefed) {
+      _activeChildren.delete(child);
+      continue;
+    }
+    anyActive = true;
+    if (Date.now() - (st._lastPollAt || 0) > 100) {
+          _pollTick(child);
+      if (!st.closed && !st.unrefed) _armWheelPoll(child);
+    }
+  }
+  if (!anyActive) return;
+  _watchdogRunning = true;
+  // Low-frequency activation check: the host timer wheel progresses
+  // via promise-tick yields, so a high-cadence microtask sleep loop
+  // would starve it. Sleeping 100ms per check bounds added latency
+  // for healthy wheel timers while still observing stalls (wedged
+  // wheel dispatch) within ~100ms.
+  if (typeof globalThis.__vael_op === "function") {
+    try { globalThis.__vael_op(16, 100); } catch {}
+    _queueStep(_watchdogStep);
+  } else {
+    _hostSetTimeout(_watchdogStep, 100);
+  }
+}
+
+function _readPidFile(st) {
+  if (st.pid || !st.pidFile) return;
+  const text = _readText(st.pidFile);
+  if (text !== null) {
+    const n = parseInt(text.trim(), 10);
+    if (Number.isFinite(n) && n > 0) st.pid = n;
+  }
+  if (st.pid && !st.feederPid && st.feederFile) {
+    const ftext = _readText(st.feederFile);
+    if (ftext !== null) {
+      const fn2 = parseInt(ftext.trim(), 10);
+      if (Number.isFinite(fn2) && fn2 > 0) st.feederPid = fn2;
+    }
+  }
+}
+
+function _registerChild(st, child) {
+  try {
+    const reg = globalThis.__vaelChildRegistry || (globalThis.__vaelChildRegistry = new Map());
+    if (st.pid) reg.set(st.pid, { signalDir: st.sigDir, isSelf: st.isSelf });
+  } catch {}
+  void child;
+}
+
+function _unregisterChild(st) {
+  try {
+    const reg = globalThis.__vaelChildRegistry;
+    if (reg && st.pid) reg.delete(st.pid);
+  } catch {}
+}
+
+function _pushSlice(child, st, which, stream, buf) {
+  const instantBuffered = (stream.readableLength || 0) + buf.length;
+  stream.push(buf);
+  if (!st.maxBufferTripped && instantBuffered > st.maxBuffer) {
+    st.maxBufferTripped = true;
+    st.killRequested = true;
+    if (st.pid) _directKill(st.pid, 9);
+    else st.pendingKill = true;
+    const err = _makeErr(Error, "spawn stdio buffer exceeded maxBuffer", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    try { child.emit("error", err); } catch {}
+  }
+}
+
+function _drainStream(child, st, which) {
+  const isOut = which === "stdout";
+  if (isOut && !st.stdoutPipe) return;
+  if (!isOut && !st.stderrPipe) return;
+  const stream = isOut ? child.stdout : child.stderr;
+  if (!stream) return;
+  const file = isOut ? st.outFile : st.errFile;
+  const text = _readText(file);
+  if (text === null) return;
+  let offset = isOut ? st.outOffset : st.errOffset;
+  if (text.length <= offset) return;
+  let rest = text.slice(offset);
+  while (rest.length > 0) {
+    const piece = rest.slice(0, 16384);
+    rest = rest.slice(piece.length);
+    offset += piece.length;
+    _pushSlice(child, st, which, stream, Buffer.from(piece, "utf8"));
+  }
+  if (isOut) st.outOffset = offset;
+  else st.errOffset = offset;
+}
+
+function _finishChild(child, st, rawCode) {
+  if (st.closed) return;
+  st.exited = true;
+  _readPidFile(st);
+  _drainStream(child, st, "stdout");
+  _drainStream(child, st, "stderr");
+  if (child.stdout) { try { child.stdout.push(null); } catch {} }
+  if (child.stderr) { try { child.stderr.push(null); } catch {} }
+  let code;
+  let signal;
+  if (st.killRequested || st.aborted || st.timedOut || st.maxBufferTripped) {
+    if (rawCode < 128 && !st.aborted && !st.timedOut && !st.maxBufferTripped) {
+      code = rawCode;
+      signal = null;
+    } else {
+      code = null;
+      signal = "SIGKILL";
+      if (st.timedOut && rawCode < 128) { code = null; signal = "SIGKILL"; }
+    }
+  } else if (rawCode >= 128 && rawCode <= 192) {
+    const name = _sigNameByNum[rawCode - 128];
+    if (name !== undefined) { code = null; signal = name; }
+    else { code = rawCode; signal = null; }
+  } else {
+    code = rawCode;
+    signal = null;
+  }
+  child.exitCode = code;
+  child.signalCode = signal;
+  st.closed = true;
+  if (st.pollTimer !== null) {
+    try { _hostClearTimeout(st.pollTimer); } catch {}
+    st.pollTimer = null;
+  }
+  if (st.timeoutTimer !== null) {
+    try { _timersClearTimeout(st.timeoutTimer); } catch {}
+    st.timeoutTimer = null;
+  }
+  _unregisterChild(st);
+  _activeChildren.delete(child);
+  try { child.emit("exit", code, signal); } catch {}
+  try { child.emit("close", code, signal); } catch {}
+  if (st.dir) {
+    try { _fs.rmSync(st.dir, { recursive: true, force: true }); } catch {}
+    st.dir = null;
+  }
+}
+
+function _pollTick(child) {
+  const st = _state(child);
+  st._lastPollAt = Date.now();
+  if (st.closed) return;
+  try {
+    _readPidFile(st);
+    if (st.pid && !st.spawnEmitted) {
+      child.pid = st.pid;
+      _registerChild(st, child);
+      st.spawnEmitted = true;
+      try { child.emit("spawn"); } catch {}
+    }
+    if (st.pendingKill && st.pid) {
+      st.pendingKill = false;
+      // Honour the signal recorded when the kill was requested before the
+      // pid was known; enforcement-only pending kills (maxBuffer, invalid
+      // AbortSignal) have none recorded and keep SIGKILL.
+      const pendingSigNum = st.requestedSignalNum !== null && st.requestedSignalNum !== undefined
+        ? st.requestedSignalNum
+        : (st.requestedSignal && _SIGNALS[st.requestedSignal] !== undefined ? _SIGNALS[st.requestedSignal] : 9);
+      _directKill(st.pid, pendingSigNum);
+    }
+    if (st.stdinEnded && st.feederPid && !st.feederKilled && Date.now() - (st.stdinEndedAt || 0) >= 180) {
+      st.feederKilled = true;
+      _directKill(st.feederPid, 9);
+    }
+    _drainStream(child, st, "stdout");
+    _drainStream(child, st, "stderr");
+    if (!st.closed) {
+      const codeText = _readText(st.codeFile);
+      if (codeText !== null) {
+        const rawCode = parseInt(codeText.trim(), 10);
+        if (Number.isFinite(rawCode)) {
+          _finishChild(child, st, rawCode);
+          return;
+        }
+      }
+    }
+  } catch (e) {
+      try {
+      const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
+      if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+        proc.emit("uncaughtException", e);
+      }
+    } catch {}
+  }
+}
+
+function _buildCommandTokens(program, args, envMap, uid, gid) {
+  const tokens = ["/usr/bin/env", "-i"];
+  envMap.forEach((v, k) => { tokens.push(k + "=" + v); });
+  const ids = _currentIds();
+  const isRoot = ids.euid === 0 || ids.uid === 0;
+  if (isRoot && ((uid !== undefined && uid !== ids.euid) || (gid !== undefined && gid !== ids.egid))) {
+    tokens.push("/usr/bin/setpriv");
+    if (uid !== undefined) tokens.push("--reuid=" + uid);
+    if (gid !== undefined) tokens.push("--regid=" + gid);
+    tokens.push("--clear-groups");
+  }
+  tokens.push(program);
+  for (let i = 0; i < args.length; i++) tokens.push(args[i]);
+  return tokens;
+}
+
+function _splitSelfArgs(args) {
+  const execArgv = [];
+  let i = 0;
+  while (i < args.length && typeof args[i] === "string" && args[i].length > 1 && args[i].charAt(0) === "-") {
+    execArgv.push(args[i]);
+    i++;
+  }
+  return { execArgv: execArgv, rest: args.slice(i), flagCount: i };
+}
+
+function _transformSelf(command, args, dir) {
+  const idx = args.indexOf("-e");
+  if (idx === -1) return null;
+  const code = String(args[idx + 1] === undefined ? "" : args[idx + 1]);
+  const pre = args.slice(0, idx);
+  const post = args.slice(idx + 2);
+  const codeFile = dir + "/main.mjs";
+  let mainFile = codeFile;
+  if (code.indexOf("uncaughtException") !== -1 || code.indexOf("unhandledRejection") !== -1) {
+    // Lite has no engine-level uncaughtException/unhandledRejection
+    // dispatch for entry-module failures, so wrap the body: hoist
+    // import declarations, track Promise.reject rejections for
+    // unhandledRejection listeners, and run the rest in a try/catch
+    // async IIFE that routes failures to registered listeners.
+    const codeLines = code.split(_LF);
+    const importLines = [];
+    const bodyLines = [];
+    let inImport = false;
+    for (let i = 0; i < codeLines.length; i++) {
+      const line = codeLines[i];
+      const trimmed = line.trim();
+      if (!inImport && (trimmed.startsWith("import ") || trimmed.startsWith("import{"))) {
+        inImport = true;
+        importLines.push(line);
+        if (line.indexOf(" from ") !== -1) inImport = false;
+        continue;
+      }
+      if (inImport) {
+        importLines.push(line);
+        if (line.indexOf(" from ") !== -1) inImport = false;
+        continue;
+      }
+      bodyLines.push(line);
+    }
+    const outLines = [];
+    for (let i = 0; i < importLines.length; i++) outLines.push(importLines[i]);
+    outLines.push('import __vaelUncaughtProc from "node:process";');
+    if (code.indexOf("unhandledRejection") !== -1) {
+      outLines.push("const __vaelOrigReject = Promise.reject.bind(Promise);");
+      outLines.push("Promise.reject = function (reason) {");
+      outLines.push("  const p = __vaelOrigReject(reason);");
+      outLines.push("  const state = { handled: false };");
+      outLines.push("  const origThen = p.then.bind(p);");
+      outLines.push("  p.then = function (onF, onR) { if (typeof onR === 'function') state.handled = true; return origThen(onF, onR); };");
+      outLines.push("  p.catch = function (onR) { state.handled = true; return origThen(undefined, onR); };");
+      outLines.push("  queueMicrotask(function () {");
+      outLines.push("    if (!state.handled && __vaelUncaughtProc.listenerCount('unhandledRejection') > 0) {");
+      outLines.push("      __vaelUncaughtProc.emit('unhandledRejection', reason, p);");
+      outLines.push("    }");
+      outLines.push("  });");
+      outLines.push("  return p;");
+      outLines.push("};");
+    }
+    outLines.push("try { await (async () => {");
+    for (let i = 0; i < bodyLines.length; i++) outLines.push(bodyLines[i]);
+    outLines.push("})(); } catch (__vaelE) {");
+    outLines.push("  if (__vaelUncaughtProc.listenerCount && __vaelUncaughtProc.listenerCount('uncaughtException') > 0) { __vaelUncaughtProc.emit('uncaughtException', __vaelE); }");
+    outLines.push("  else { throw __vaelE; }");
+    outLines.push("}");
+    try { _fs.writeFileSync(codeFile, outLines.join(_LF) + _LF); } catch {}
+  } else {
+    try { _fs.writeFileSync(codeFile, code); } catch {}
+  }
+  return { args: pre.concat([mainFile]).concat(post), mainFile: mainFile };
+}
+
+function _prepareLaunch(command, args, opts, modes) {
+  const eff = _effectiveEnv(opts);
+  const envMap = eff.map;
+  const resolvedSelf = command === _exePath;
+  const dir = _fs.mkdtempSync(_tmpBase() + "vael-child-");
+  let program = command;
+  let finalArgs = args.slice();
+  let argvForInject = null;
+  let execArgvForInject = [];
+  if (resolvedSelf) {
+    const transformed = _transformSelf(command, finalArgs, dir);
+    if (transformed) {
+      finalArgs = transformed.args;
+    }
+    const split = _splitSelfArgs(finalArgs);
+    execArgvForInject = split.execArgv;
+    const script = split.rest.length > 0 ? split.rest[0] : "";
+    const scriptArgs = split.rest.slice(1);
+    argvForInject = [_exePath, script].concat(scriptArgs);
+  }
+  const sigDir = dir + "/sig";
+  let injectEnv = false;
+  if (resolvedSelf && !eff.explicit) {
+    injectEnv = true;
+    try { _fs.mkdirSync(sigDir, { recursive: true }); } catch {}
+    try { _fs.writeFileSync(sigDir + "/signals", ""); } catch {}
+    envMap.set("VAEL_SUPERVISOR_DIR", dir);
+    envMap.set("VAEL_ARGV_JSON", JSON.stringify({ argv: argvForInject, execArgv: execArgvForInject }));
+    envMap.set("VAEL_SIGNAL_DIR", sigDir);
+  }
+  return {
+    dir: dir, program: program, args: finalArgs, envMap: envMap,
+    explicit: eff.explicit, isSelf: resolvedSelf, sigDir: injectEnv ? sigDir : null,
+    modes: modes,
+  };
+}
+
+function _supervisorScript(cfg) {
+  const lines = [];
+  lines.push("#!/bin/sh");
+  if (typeof cfg.umaskValue === "number") lines.push("umask " + cfg.umaskValue.toString(8));
+  lines.push("(");
+  if (cfg.cwd) lines.push("cd " + _shQuote(cfg.cwd));
+  if (cfg.feeder) {
+    // Feeder: repeatedly publish newly appended stdin bytes to the fifo.
+    // Reopen by name each poll (the JS-side append replaces the file
+    // atomically, so a long-lived fd follower would see a stale inode).
+    lines.push("(");
+    lines.push("  off=0");
+    lines.push("  while :; do");
+    lines.push("    sz=$(( $(wc -c < " + _shQuote(cfg.inFile) + ") ))");
+    lines.push("    if [ \\"$$sz\\" -gt \\"$$off\\" ]; then");
+    lines.push("      dd if=" + _shQuote(cfg.inFile) + " bs=1 skip=$$off count=$$((sz-off)) 2>/dev/null");
+    lines.push("      off=$$sz");
+    lines.push("    fi");
+    lines.push("    sleep 0.05");
+    lines.push("  done");
+    lines.push(") > " + _shQuote(cfg.fifo) + " 2>/dev/null &");
+    lines.push("feederpid=$!");
+    lines.push("echo $$feederpid > " + _shQuote(cfg.feederFile));
+  }
+  lines.push(cfg.commandLine + " > " + cfg.stdoutRedir + " 2> " + cfg.stderrRedir + " < " + cfg.stdinRedir + " &");
+  lines.push("cmdpid=$!");
+  lines.push("echo $$cmdpid > " + _shQuote(cfg.pidFile));
+  lines.push("wait $$cmdpid");
+  lines.push("code=$?");
+  if (cfg.feeder) lines.push("kill $$feederpid 2>/dev/null");
+  lines.push("if [ -f " + _shQuote(cfg.errFile) + " ]; then");
+  lines.push("  m=$(grep -a -o '__VAEL_PROCESS_EXIT_[0-9][0-9]*__' " + _shQuote(cfg.errFile) + " | tail -n 1)");
+  lines.push("  if [ -n \\"$$m\\" ]; then");
+  lines.push("    code=$(printf '%s' \\"$$m\\" | sed 's/__VAEL_PROCESS_EXIT_//; s/__$$//')");
+  lines.push("    grep -a -v '__VAEL_PROCESS_EXIT_' " + _shQuote(cfg.errFile) + " > " + _shQuote(cfg.errFile + ".tmp"));
+  lines.push("    mv " + _shQuote(cfg.errFile + ".tmp") + " " + _shQuote(cfg.errFile));
+  lines.push("  fi");
+  lines.push("fi");
+  lines.push("if [ -f " + _shQuote(cfg.exitCodeFile) + " ]; then code=$(cat " + _shQuote(cfg.exitCodeFile) + "); fi");
+  lines.push("echo $$code > " + _shQuote(cfg.codeFile));
+  lines.push(") >/dev/null 2>/dev/null </dev/null &");
+  return lines.join(_LF) + _LF;
+}
+
+function _redirFor(mode, file, fd) {
+  if (mode === "pipe") return _shQuote(file);
+  if (mode === "ignore") return "/dev/null";
+  if (mode === "inherit") return "/proc/" + _ppid + "/fd/" + fd;
+  return _shQuote(file);
+}
+
+function _setupAsyncFiles(child, st, launch, modes) {
+  const dir = launch.dir;
+  st.dir = dir;
+  st.isSelf = launch.isSelf;
+  st.sigDir = launch.sigDir;
+  st.outFile = dir + "/stdout";
+  st.errFile = dir + "/stderr";
+  st.inFile = dir + "/stdin-data";
+  st.fifo = dir + "/stdin.fifo";
+  st.pidFile = dir + "/pid";
+  st.codeFile = dir + "/code";
+  st.exitCodeFile = dir + "/exitcode";
+  st.feederFile = dir + "/feeder-pid";
+  st.stdoutPipe = modes[1] === "pipe";
+  st.stderrPipe = modes[2] === "pipe";
+  try { _fs.writeFileSync(st.outFile, ""); } catch {}
+  try { _fs.writeFileSync(st.errFile, ""); } catch {}
+  try { _fs.writeFileSync(st.inFile, ""); } catch {}
+  const stdinPipe = modes[0] === "pipe";
+  if (stdinPipe) {
+    try { _op17("/usr/bin/mkfifo " + _quoteArg(st.fifo)); } catch {}
+  }
+  return stdinPipe;
+}
+
+function _launchAsync(child, st, launch, opts, modes) {
+  const dir = launch.dir;
+  const stdinPipe = _setupAsyncFiles(child, st, launch, modes);
+  const uid = _ownOpt(opts, "uid");
+  const gid = _ownOpt(opts, "gid");
+  const tokens = _buildCommandTokens(launch.program, launch.args, launch.envMap, uid, gid);
+  const commandLine = tokens.map(_shQuote).join(" ");
+  let umaskValue = null;
+  try {
+    if (typeof globalThis.__vaelUmask === "number") umaskValue = globalThis.__vaelUmask;
+  } catch {}
+  const script = _supervisorScript({
+    commandLine: commandLine,
+    cwd: _ownOpt(opts, "cwd") ? String(_ownOpt(opts, "cwd")) : null,
+    feeder: stdinPipe,
+    inFile: st.inFile,
+    fifo: st.fifo,
+    feederFile: st.feederFile,
+    pidFile: st.pidFile,
+    codeFile: st.codeFile,
+    exitCodeFile: st.exitCodeFile,
+    errFile: st.errFile,
+    stdoutRedir: modes[1] === "inherit" ? _redirFor(modes[1], st.outFile, 1) : _shQuote(st.outFile),
+    stderrRedir: modes[2] === "inherit" ? _redirFor(modes[2], st.errFile, 2) : _shQuote(st.errFile),
+    stdinRedir: stdinPipe ? _shQuote(st.fifo) : _redirFor(modes[0], st.inFile, 0),
+    umaskValue: umaskValue,
+  });
+  const supPath = dir + "/sup.sh";
+  _fs.writeFileSync(supPath, script);
+  try { _op17("/bin/sh " + _quoteArg(supPath)); } catch {}
+  _readPidFile(st);
+  if (st.pid) {
+    child.pid = st.pid;
+    _registerChild(st, child);
+  }
+  if (stdinPipe && child.stdin && typeof child.stdin.on === "function") {
+    try {
+      child.stdin.on("finish", () => {
+        st.stdinEnded = true;
+        st.stdinEndedAt = Date.now();
+      });
+    } catch {}
+  }
+}
+
+function _failSpawnAsync(child, st, err, closeCode) {
+  st.closed = true;
+  Promise.resolve().then(() => {
+    if (child.stdout) { try { child.stdout.push(null); } catch {} }
+    if (child.stderr) { try { child.stderr.push(null); } catch {} }
+    try { child.emit("error", err); } catch {}
+    try { child.emit("close", closeCode === undefined ? null : closeCode, null); } catch {}
+    if (st.dir) {
+      try { _fs.rmSync(st.dir, { recursive: true, force: true }); } catch {}
+      st.dir = null;
+    }
+  });
 }
 
 export function spawn(command, args = [], opts = {}) {
-  if (!Array.isArray(args)) {
+  if (!_ArrayIsArray(args)) {
     opts = args || {};
     args = [];
   }
   if (typeof command !== "string") throw _makeErr(TypeError, 'The "command" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+  if (opts === null || typeof opts !== "object" || _ArrayIsArray(opts)) {
+    throw _makeErr(TypeError, 'The "options" argument must be an object', "ERR_INVALID_ARG_TYPE");
+  }
   _validateArgsAndOpts(args, opts);
   const signal = _ownOpt(opts, "signal");
   if (signal !== undefined && (signal === null || typeof signal !== "object")) {
     throw _makeErr(TypeError, "signal must be an AbortSignal", "ERR_INVALID_ARG_TYPE");
   }
-  const spawnargs = [String(command), ...args.map(String)];
+  const modes = _resolveStdioModes(_ownOpt(opts, "stdio"));
+  const spawnargs = [String(command)].concat(args.map(String));
   const child = new ChildProcess(command, spawnargs);
-  const line = _buildLine(command, args);
+  const st = _state(child);
+  child.stdout = modes[1] === "pipe" ? child.stdout : null;
+  child.stderr = modes[2] === "pipe" ? child.stderr : null;
+  child.stdin = modes[0] === "pipe" ? child.stdin : null;
+  st.stdoutPipe = modes[1] === "pipe";
+  st.stderrPipe = modes[2] === "pipe";
+  const maxBufferOpt = _ownOpt(opts, "maxBuffer");
+  st.maxBuffer = typeof maxBufferOpt === "number" ? maxBufferOpt : _DEFAULT_MAX_BUFFER;
 
-  Promise.resolve().then(() => {
-    if (signal && signal.aborted) {
-      const abortErr = _makeErr(Error, "The operation was aborted", "ABORT_ERR");
-      abortErr.name = "AbortError";
-      if (signal.reason !== undefined) abortErr.cause = signal.reason;
-      child.stdout.push(null);
-      child.stderr.push(null);
-      child.emit("error", abortErr);
-      child.emit("close", null, null);
-      return;
-    }
-    if (child.killed) {
-      child.emit("exit", null, child.signalCode);
-      child.emit("close", null, child.signalCode);
-      return;
-    }
-    child.emit("spawn");
-    if (child.killed) {
-      child.emit("exit", null, child.signalCode);
-      child.emit("close", null, child.signalCode);
-      return;
-    }
+  const effEnvPeek = _effectiveEnv(opts);
+  const resolved = _resolveProgram(command, effEnvPeek.map);
+  const uidFailure = _uidGidFailure(opts);
+  if (uidFailure) {
+    _failSpawnAsync(child, st, _spawnFailureError(command, spawnargs, uidFailure, "spawn " + command + " " + uidFailure), -2);
+    return child;
+  }
+  if (resolved === null) {
+    _failSpawnAsync(child, st, _spawnFailureError(command, spawnargs, "ENOENT", "spawn " + command + " ENOENT"), -2);
+    return child;
+  }
+  const cwdOpt = _ownOpt(opts, "cwd");
+  if (cwdOpt !== undefined && cwdOpt !== null && !_cwdExists(cwdOpt)) {
+    _failSpawnAsync(child, st, _spawnFailureError(command, spawnargs, "ENOENT", "spawn " + command + " ENOENT"), -2);
+    return child;
+  }
+
+  if (signal && signal.aborted) {
+    Promise.resolve().then(() => {
+      if (st.closed) return;
+      st.closed = true;
+      st.aborted = true;
+      if (child.stdout) { try { child.stdout.push(null); } catch {} }
+      if (child.stderr) { try { child.stderr.push(null); } catch {} }
+      child.exitCode = null;
+      child.signalCode = null;
+      try { child.emit("error", _abortError(signal)); } catch {}
+      try { child.emit("close", null, null); } catch {}
+    });
+    return child;
+  }
+
+  const launch = _prepareLaunch(command, args, opts, modes);
+  _launchAsync(child, st, launch, opts, modes);
+
+  const timeout = _ownOpt(opts, "timeout");
+  if (typeof timeout === "number" && timeout > 0) {
+    st.timeoutTimer = _timersSetTimeout(() => {
+      st.timeoutTimer = null;
+      if (!st.closed && !st.exited) {
+        st.timedOut = true;
+        st.killRequested = true;
+        _requestKill(child, st);
+      }
+    }, timeout);
+  }
+
+  if (signal && typeof signal.addEventListener === "function") {
+    const onAbort = () => {
+      if (st.closed) return;
+      st.aborted = true;
+      st.killRequested = true;
+      _requestKill(child, st);
+      try { child.emit("error", _abortError(signal)); } catch {}
+    };
+    st.onAbort = onAbort;
     try {
-      const res = JSON.parse(globalThis.__vael_op(17, line));
-      if (res.stdout) child.stdout.push(Buffer.from(res.stdout, "utf8"));
-      child.stdout.push(null);
-      if (res.stderr) child.stderr.push(Buffer.from(res.stderr, "utf8"));
-      child.stderr.push(null);
-      child.exitCode = res.code;
-      child.emit("exit", res.code, null);
-      child.emit("close", res.code, null);
-    } catch (err) {
-      const spawnErr = _makeErr(Error, err && err.message ? err.message : "spawn failed", "ENOENT");
-      spawnErr.syscall = "spawn " + command;
-      spawnErr.path = String(command);
-      spawnErr.spawnargs = spawnargs;
-      child.stdout.push(null);
-      child.stderr.push(null);
-      child.emit("error", spawnErr);
-      child.emit("close", 1, null);
+      signal.addEventListener("abort", onAbort, { once: true });
+    } catch (e) {
+      st.killRequested = true;
+      if (st.pid) _directKill(st.pid, 9);
+      else st.pendingKill = true;
+      st.unrefed = false;
+      _schedulePoll(child);
+      throw e;
+    }
+  } else if (signal && typeof signal.addEventListener !== "function") {
+    st.killRequested = true;
+    if (st.pid) _directKill(st.pid, 9);
+    else st.pendingKill = true;
+    _schedulePoll(child);
+    throw _makeErr(TypeError, "signal must be an AbortSignal", "ERR_INVALID_ARG_TYPE");
+  }
+
+  _schedulePoll(child);
+  Promise.resolve().then(() => {
+    _readPidFile(st);
+    if (st.pid && !st.spawnEmitted) {
+      child.pid = st.pid;
+      _registerChild(st, child);
+      st.spawnEmitted = true;
+      try { child.emit("spawn"); } catch {}
     }
   });
-
   return child;
 }
 
@@ -1758,34 +2714,104 @@ export function exec(command, opts, cb) {
   throw _makeErr(Error, "exec is not supported without a shell", "ERR_UNSUPPORTED");
 }
 
+function _formatExecOutput(buf, encoding) {
+  if (encoding === undefined || encoding === "buffer" || encoding === null) return buf;
+  return buf.toString(encoding);
+}
+
 export function execFile(file, args, opts, cb) {
   if (typeof file !== "string") throw _makeErr(TypeError, 'The "file" argument must be of type string', "ERR_INVALID_ARG_TYPE");
   if (typeof args === "function") { cb = args; args = []; opts = {}; }
-  else if (!Array.isArray(args)) { cb = opts; opts = args || {}; args = []; }
+  else if (!_ArrayIsArray(args)) { cb = opts; opts = args || {}; args = []; }
   else if (typeof opts === "function") { cb = opts; opts = {}; }
-  _validateArgsAndOpts(args || [], opts || {});
-  const maxBuffer = _ownOpt(opts, "maxBuffer");
-  const encoding = _ownOpt(opts, "encoding");
-  const run = () => {
-    const res = spawnSync(file, args || [], opts || {});
-    if (res.error) throw res.error;
-    if (res.status !== 0) {
-      const err = _makeErr(Error, "Command failed with exit code " + res.status, res.status);
-      err.status = res.status;
-      err.stdout = res.stdout;
-      err.stderr = res.stderr;
-      throw err;
-    }
-    return { stdout: res.stdout, stderr: res.stderr };
-  };
-  if (typeof cb === "function") {
-    Promise.resolve().then(run).then(
-      (r) => cb(null, r.stdout, r.stderr),
-      (e) => cb(e, e.stdout || "", e.stderr || "")
-    );
-    return new ChildProcess(file, [String(file), ...(args || []).map(String)]);
+  if (opts === undefined || opts === null) opts = {};
+  if (typeof opts !== "object" || _ArrayIsArray(opts)) {
+    throw _makeErr(TypeError, 'The "options" argument must be an object', "ERR_INVALID_ARG_TYPE");
   }
-  return Promise.resolve().then(run);
+  if (cb !== undefined && typeof cb !== "function") {
+    throw _makeErr(TypeError, 'The "callback" argument must be a function', "ERR_INVALID_ARG_TYPE");
+  }
+  _validateArgsAndOpts(args || [], opts);
+  const encoding = _ownOpt(opts, "encoding");
+  const maxBufferOpt = _ownOpt(opts, "maxBuffer");
+  const maxBuffer = typeof maxBufferOpt === "number" ? maxBufferOpt : _DEFAULT_MAX_BUFFER;
+  const spawnOpts = {};
+  for (const k of Object.keys(opts)) {
+    if (k === "maxBuffer") continue;
+    spawnOpts[k] = opts[k];
+  }
+  const child = spawn(file, args || [], spawnOpts);
+  const st = _state(child);
+  const outChunks = [];
+  const errChunks = [];
+  let totalOut = 0;
+  let totalErr = 0;
+  let enobufs = false;
+  function onData(which, chunk) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+    if (which === "stdout") {
+      outChunks.push(buf);
+      totalOut += buf.length;
+      if (totalOut > maxBuffer) { enobufs = true; st.killRequested = true; _requestKill(child, st); }
+    } else {
+      errChunks.push(buf);
+      totalErr += buf.length;
+      if (totalErr > maxBuffer) { enobufs = true; st.killRequested = true; _requestKill(child, st); }
+    }
+  }
+  if (child.stdout) child.stdout.on("data", (c) => onData("stdout", c));
+  if (child.stderr) child.stderr.on("data", (c) => onData("stderr", c));
+  const promise = new Promise((resolve, reject) => {
+    child.on("error", (e) => {
+      if (enobufs) return;
+      if (e && e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return;
+      reject(e);
+    });
+    child.on("close", (code, sig) => {
+      let outBuf = Buffer.concat(outChunks);
+      let errBuf = Buffer.concat(errChunks);
+      if (enobufs) {
+        outBuf = outBuf.slice(0, maxBuffer);
+        errBuf = errBuf.slice(0, maxBuffer);
+        const err = _makeErr(Error, "execFile ENOBUFS", "ENOBUFS");
+        err.status = null;
+        err.signal = sig;
+        err.stdout = _formatExecOutput(outBuf, encoding);
+        err.stderr = _formatExecOutput(errBuf, encoding);
+        reject(err);
+        return;
+      }
+      if (st.timedOut) {
+        const err = _makeErr(Error, "execFile ETIMEDOUT", "ETIMEDOUT");
+        err.status = null;
+        err.signal = sig;
+        err.stdout = _formatExecOutput(outBuf, encoding);
+        err.stderr = _formatExecOutput(errBuf, encoding);
+        err.killed = true;
+        reject(err);
+        return;
+      }
+      if (code !== 0) {
+        const err = _makeErr(Error, "Command failed with exit code " + code, code === null ? "ERR_CHILD_PROCESS_EXIT" : code);
+        err.status = code;
+        err.signal = sig;
+        err.stdout = _formatExecOutput(outBuf, encoding);
+        err.stderr = _formatExecOutput(errBuf, encoding);
+        reject(err);
+        return;
+      }
+      resolve({ stdout: _formatExecOutput(outBuf, encoding), stderr: _formatExecOutput(errBuf, encoding) });
+    });
+  });
+  try { _ObjectDefineProperty(promise, "child", { value: child, enumerable: true, configurable: true }); } catch {}
+  if (typeof cb === "function") {
+    promise.then(
+      (r) => cb(null, r.stdout, r.stderr),
+      (e) => cb(e, e ? e.stdout : "", e ? e.stderr : "")
+    );
+    return child;
+  }
+  return promise;
 }
 
 export function execSync(command, opts = {}) {
@@ -1799,69 +2825,166 @@ export function execSync(command, opts = {}) {
 }
 
 export function spawnSync(program, args = [], opts = {}) {
-  if (!Array.isArray(args)) { opts = args || {}; args = []; }
+  if (!_ArrayIsArray(args)) { opts = args || {}; args = []; }
   if (typeof program !== "string") throw _makeErr(TypeError, 'The "command" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+  if (opts === null || typeof opts !== "object" || _ArrayIsArray(opts)) {
+    throw _makeErr(TypeError, 'The "options" argument must be an object', "ERR_INVALID_ARG_TYPE");
+  }
   _validateArgsAndOpts(args, opts);
   const encoding = _ownOpt(opts, "encoding");
   const maxBuffer = _ownOpt(opts, "maxBuffer");
-  const stdio = _ownOpt(opts, "stdio");
-  const line = _buildLine(program, args);
-  let res;
+  const modes = _resolveStdioModes(_ownOpt(opts, "stdio"));
+  const spawnargs = [String(program)].concat(args.map(String));
+  const eff = _effectiveEnv(opts);
+  const uidFailure = _uidGidFailure(opts);
+  if (uidFailure) {
+    const err = _spawnFailureError(program, spawnargs, "EPERM", "spawn " + program + " EPERM");
+    return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+  const resolved = _resolveProgram(program, eff.map);
+  if (resolved === null) {
+    const err = _spawnFailureError(program, spawnargs, "ENOENT", "spawn " + program + " ENOENT");
+    return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+  const cwdOpt = _ownOpt(opts, "cwd");
+  if (cwdOpt !== undefined && cwdOpt !== null && !_cwdExists(cwdOpt)) {
+    const err = _spawnFailureError(program, spawnargs, "ENOENT", "spawn " + program + " ENOENT");
+    return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+
+  const launch = _prepareLaunch(program, args, opts, modes);
+  const dir = launch.dir;
+  const outFile = dir + "/stdout";
+  const errFile = dir + "/stderr";
+  const inFile = dir + "/stdin-data";
+  const pidFile = dir + "/pid";
+  const codeFile = dir + "/code";
+  const exitCodeFile = dir + "/exitcode";
   try {
-    res = JSON.parse(globalThis.__vael_op(17, line));
+    const input = _ownOpt(opts, "input");
+    if (input !== undefined && input !== null) {
+      if (typeof input === "string") _fs.writeFileSync(inFile, input);
+      else if (input instanceof Uint8Array) _fs.writeFileSync(inFile, Buffer.from(input).toString("latin1"));
+      else _fs.writeFileSync(inFile, String(input));
+    } else {
+      _fs.writeFileSync(inFile, "");
+    }
+  } catch {}
+
+  const uid = _ownOpt(opts, "uid");
+  const gid = _ownOpt(opts, "gid");
+  let tokens = _buildCommandTokens(launch.program, launch.args, launch.envMap, uid, gid);
+  const timeoutOpt = _ownOpt(opts, "timeout");
+  let usedTimeoutCmd = false;
+  if (typeof timeoutOpt === "number" && timeoutOpt > 0 && _platform === "linux") {
+    const secs = (timeoutOpt / 1000).toFixed(3);
+    tokens = ["/usr/bin/timeout", "-k", "1s", secs + "s"].concat(tokens);
+    usedTimeoutCmd = true;
+  }
+  const commandLine = tokens.map(_shQuote).join(" ");
+  let umaskValue = null;
+  try {
+    if (typeof globalThis.__vaelUmask === "number") umaskValue = globalThis.__vaelUmask;
+  } catch {}
+  const lines = [];
+  lines.push("#!/bin/sh");
+  if (umaskValue !== null) lines.push("umask " + umaskValue.toString(8));
+  if (cwdOpt) lines.push("cd " + _shQuote(String(cwdOpt)));
+  lines.push(commandLine + " > " + (modes[1] === "inherit" ? _redirFor(modes[1], outFile, 1) : _shQuote(outFile)) + " 2> " + (modes[2] === "inherit" ? _redirFor(modes[2], errFile, 2) : _shQuote(errFile)) + " < " + (modes[0] === "pipe" ? _shQuote(inFile) : _redirFor(modes[0], inFile, 0)) + " &");
+  lines.push("cmdpid=$!");
+  lines.push("echo $$cmdpid > " + _shQuote(pidFile));
+  lines.push("wait $$cmdpid");
+  lines.push("code=$?");
+  lines.push("if [ -f " + _shQuote(errFile) + " ]; then");
+  lines.push("  m=$(grep -a -o '__VAEL_PROCESS_EXIT_[0-9][0-9]*__' " + _shQuote(errFile) + " | tail -n 1)");
+  lines.push("  if [ -n \\"$$m\\" ]; then");
+  lines.push("    code=$(printf '%s' \\"$$m\\" | sed 's/__VAEL_PROCESS_EXIT_//; s/__$$//')");
+  lines.push("    grep -a -v '__VAEL_PROCESS_EXIT_' " + _shQuote(errFile) + " > " + _shQuote(errFile + ".tmp"));
+  lines.push("    mv " + _shQuote(errFile + ".tmp") + " " + _shQuote(errFile));
+  lines.push("  fi");
+  lines.push("fi");
+  lines.push("if [ -f " + _shQuote(exitCodeFile) + " ]; then code=$(cat " + _shQuote(exitCodeFile) + "); fi");
+  lines.push("exit $$code");
+  const scriptPath = dir + "/sup-sync.sh";
+  let resCode = 1;
+  let opErr = null;
+  try {
+    _fs.writeFileSync(scriptPath, lines.join(_LF) + _LF);
+    const res = _op17("/bin/sh " + _quoteArg(scriptPath));
+    resCode = typeof res.code === "number" ? res.code : 1;
   } catch (e) {
-    const err = _makeErr(Error, e && e.message ? e.message : "spawnSync failed", "ENOENT");
-    return {
-      pid: 0,
-      output: [null, null, null],
-      stdout: null,
-      stderr: null,
-      status: null,
-      signal: null,
-      error: err,
-      timedOut: false,
-    };
+    opErr = e;
   }
-  if (stdio === "ignore") {
-    return {
-      pid: _nextPid++,
-      output: [null, null, null],
-      stdout: null,
-      stderr: null,
-      status: res.code,
-      signal: null,
-      error: undefined,
-      timedOut: false,
-    };
+  let pidVal = 0;
+  const pidText = _readText(pidFile);
+  if (pidText !== null) {
+    const pn = parseInt(pidText.trim(), 10);
+    if (Number.isFinite(pn)) pidVal = pn;
   }
-  let stdout = _formatOutput(res.stdout || "", encoding);
-  let stderr = _formatOutput(res.stderr || "", encoding);
-  let status = res.code;
+  const outText = modes[1] === "pipe" ? (_readText(outFile) || "") : null;
+  const errText = modes[2] === "pipe" ? (_readText(errFile) || "") : null;
+  try { _fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+
+  if (opErr !== null) {
+    const err = _spawnFailureError(program, spawnargs, "ENOENT", "spawn " + program + " ENOENT");
+    return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+
+  function formatOut(text) {
+    if (text === null) return null;
+    if (!encoding || encoding === "buffer") return Buffer.from(text, "utf8");
+    return text;
+  }
+  let stdout = formatOut(outText);
+  let stderr = formatOut(errText);
+  let status = resCode;
+  let signal = null;
   let error = undefined;
-  if (typeof maxBuffer === "number" && (stdout.length > maxBuffer || stderr.length > maxBuffer)) {
-    stdout = stdout.slice(0, maxBuffer);
-    stderr = stderr.slice(0, maxBuffer);
+  let timedOut = false;
+  if (usedTimeoutCmd && (resCode === 124 || resCode === 137)) {
     status = null;
-    error = _makeErr(Error, "spawnSync ENOBUFS", "ENOBUFS");
+    signal = resCode === 124 ? "SIGTERM" : "SIGKILL";
+    timedOut = true;
+    error = _makeErr(Error, "spawnSync ETIMEDOUT", "ETIMEDOUT");
+  } else if (resCode >= 128 && resCode <= 192) {
+    const name = _sigNameByNum[resCode - 128];
+    if (name !== undefined) {
+      status = null;
+      signal = name;
+    }
+  }
+  if (!timedOut && typeof maxBuffer === "number") {
+    const outLen = stdout === null ? 0 : (typeof stdout === "string" ? Buffer.byteLength(stdout, "utf8") : stdout.length);
+    const errLen = stderr === null ? 0 : (typeof stderr === "string" ? Buffer.byteLength(stderr, "utf8") : stderr.length);
+    if (outLen > maxBuffer || errLen > maxBuffer) {
+      if (typeof stdout === "string") stdout = Buffer.from(stdout, "utf8").slice(0, maxBuffer).toString("utf8");
+      else if (stdout !== null) stdout = stdout.slice(0, maxBuffer);
+      if (typeof stderr === "string") stderr = Buffer.from(stderr, "utf8").slice(0, maxBuffer).toString("utf8");
+      else if (stderr !== null) stderr = stderr.slice(0, maxBuffer);
+      status = null;
+      signal = null;
+      error = _makeErr(Error, "spawnSync ENOBUFS", "ENOBUFS");
+    }
   }
   return {
-    pid: _nextPid++,
+    pid: pidVal,
     output: [null, stdout, stderr],
-    stdout,
-    stderr,
-    status,
-    signal: null,
-    error,
-    timedOut: false,
+    stdout: stdout,
+    stderr: stderr,
+    status: status,
+    signal: signal,
+    error: error,
+    timedOut: timedOut,
   };
 }
 
 export function execFileSync(program, args = [], opts = {}) {
-  if (!Array.isArray(args)) { opts = args || {}; args = []; }
+  if (!_ArrayIsArray(args)) { opts = args || {}; args = []; }
   const effOpts = _ownOpt(opts, "encoding") === undefined ? Object.assign({ encoding: "utf8" }, opts) : opts;
   const res = spawnSync(program, args, effOpts);
   if (res.error) {
     res.error.status = res.status;
+    res.error.signal = res.signal;
     res.error.stdout = res.stdout;
     res.error.stderr = res.stderr;
     throw res.error;
@@ -1869,6 +2992,7 @@ export function execFileSync(program, args = [], opts = {}) {
   if (res.status !== 0) {
     const err = _makeErr(Error, "Command failed with exit code " + res.status, "ERR_CHILD_PROCESS_EXIT");
     err.status = res.status;
+    err.signal = res.signal;
     err.stdout = res.stdout;
     err.stderr = res.stderr;
     throw err;
@@ -1880,7 +3004,7 @@ export function fork() {
   throw _makeErr(Error, "child_process.fork is not supported", "ERR_UNSUPPORTED");
 }
 
-export default {
+const _cpDefault = {
   ChildProcess,
   spawn,
   exec,
@@ -1890,6 +3014,26 @@ export default {
   spawnSync,
   fork,
 };
+
+try {
+  const _cpReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
+  _cpReg["node:child_process"] = _cpDefault;
+  _cpReg["child_process"] = _cpDefault;
+  const _cpRegSym = Symbol.for("__vael_node_builtins__");
+  let _cpSymReg = globalThis[_cpRegSym];
+  if (!_cpSymReg || typeof _cpSymReg !== "object") {
+    _cpSymReg = {};
+    try {
+      Object.defineProperty(globalThis, _cpRegSym, { value: _cpSymReg, writable: true, configurable: true, enumerable: false });
+    } catch {
+      globalThis[_cpRegSym] = _cpSymReg;
+    }
+  }
+  _cpSymReg["node:child_process"] = _cpDefault;
+  _cpSymReg["child_process"] = _cpDefault;
+} catch {}
+
+export default _cpDefault;
 """
 
 pub const MOD_NODE_SQLITE_JS: str = """
@@ -2824,6 +3968,26 @@ const _ArrayShift = Array.prototype.shift;
 const _ArrayUnshift = Array.prototype.unshift;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 
+function _makeCallableStreamCtor(Ctor) {
+  return new Proxy(Ctor, {
+    apply(target, thisArg, args) {
+      if (thisArg === null || (typeof thisArg !== "object" && typeof thisArg !== "function")) {
+        throw new TypeError("Class constructor " + (target.name || "Stream") + " cannot be invoked without 'new'");
+      }
+      const fresh = Reflect.construct(target, args, target);
+      const keys = Reflect.ownKeys(fresh);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        Object.defineProperty(thisArg, k, Object.getOwnPropertyDescriptor(fresh, k));
+      }
+      return thisArg;
+    },
+    construct(target, args, newTarget) {
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+}
+
 let _defaultByteHWM = 16 * 1024;
 let _defaultObjHWM = 16;
 
@@ -2832,9 +3996,19 @@ export function getDefaultHighWaterMark(objectMode) {
 }
 
 export function setDefaultHighWaterMark(objectMode, value) {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    const e = new RangeError("highWaterMark must be a non-negative integer");
-    e.code = "ERR_INVALID_ARG_VALUE";
+  if (typeof objectMode !== "boolean") {
+    const e = new TypeError('The "objectMode" argument must be of type boolean');
+    e.code = "ERR_INVALID_ARG_TYPE";
+    throw e;
+  }
+  if (typeof value !== "number") {
+    const e = new TypeError('The "highWaterMark" argument must be of type number');
+    e.code = "ERR_INVALID_ARG_TYPE";
+    throw e;
+  }
+  if (!Number.isInteger(value) || value < 0) {
+    const e = new RangeError('The value of "highWaterMark" is out of range. It must be a non-negative integer');
+    e.code = "ERR_OUT_OF_RANGE";
     throw e;
   }
   if (objectMode) _defaultObjHWM = value;
@@ -2874,7 +4048,7 @@ function _validateByteChunk(chunk, objectMode) {
   }
 }
 
-export class Stream extends EventEmitter {
+class Stream extends EventEmitter {
   pipe(dest) {
     const onData = (chunk) => {
       if (dest.destroyed) return;
@@ -2901,18 +4075,28 @@ export class Stream extends EventEmitter {
   }
 }
 
-export class Readable extends Stream {
+class Readable extends Stream {
   constructor(opts = {}) {
     super();
     this._chunks = [];
     this._ended = false;
-    this._paused = true;
+    this._endEmitted = false;
+    this._flowing = null;
+    this._paused = false;
+    this.readableEnded = false;
+    this._allowHalfOpen = opts.allowHalfOpen !== undefined ? Boolean(opts.allowHalfOpen) : true;
+    this._autoDestroy = opts.autoDestroy !== undefined ? Boolean(opts.autoDestroy) : true;
     this._objectMode = Boolean(opts.objectMode);
-    this._highWaterMark = typeof opts.highWaterMark === "number" ? opts.highWaterMark : getDefaultHighWaterMark(this._objectMode);
+    this._highWaterMark = typeof opts.readableHighWaterMark === "number" ? opts.readableHighWaterMark : (typeof opts.highWaterMark === "number" ? opts.highWaterMark : getDefaultHighWaterMark(this._objectMode));
     this._readableLength = 0;
     this._encoding = null;
     this._didRead = false;
     this._constructing = false;
+    this._reading = false;
+    this._inRead = false;
+    this._readPending = false;
+    this._fromActive = false;
+    this._iterQueue = null;
     this._readCalled = false;
     this._iterCleanup = null;
     this.readable = true;
@@ -2923,14 +4107,20 @@ export class Readable extends Stream {
     if (typeof opts.destroy === "function") this._destroy = opts.destroy;
     if (typeof opts.construct === "function") {
       this._constructing = true;
-      opts.construct.call(this, (err) => {
+      const _constructDone = (err) => {
+        if (!this._constructing) return;
         this._constructing = false;
         if (err) {
-          this.destroy(err);
-        } else if (this._readCalled && typeof this._read === "function") {
-          this._read(this._highWaterMark);
+          Promise.resolve().then(() => { this.destroy(err); });
+        } else if (this._readCalled) {
+          this._callRead();
         }
-      });
+      };
+      try {
+        opts.construct.call(this, _constructDone);
+      } catch (e) {
+        _constructDone(e);
+      }
     }
   }
   get readableLength() { return this._readableLength; }
@@ -2938,55 +4128,114 @@ export class Readable extends Stream {
   get readableObjectMode() { return this._objectMode; }
   get readableDidRead() { return this._didRead; }
   get readableEncoding() { return this._encoding; }
+  get readableFlowing() { return this._flowing === undefined ? null : this._flowing; }
   setEncoding(enc) {
     this._encoding = enc ? String(enc).toLowerCase() : null;
     return this;
   }
-  isPaused() { return this._paused; }
-  pause() { this._paused = true; return this; }
+  isPaused() { return this._flowing === false; }
+  pause() {
+    this._paused = true;
+    this._flowing = false;
+    return this;
+  }
   resume() {
     this._paused = false;
+    this._flowing = true;
     this._drain();
     return this;
   }
+  _callRead() {
+    if (!this._read || this._ended || this.destroyed || this._constructing) return;
+    if (this._inRead) { this._readPending = true; return; }
+    if (this._reading) return;
+    this._reading = true;
+    this._inRead = true;
+    try {
+      this._read(this._highWaterMark);
+    } catch (e) {
+      this._inRead = false;
+      this._reading = false;
+      throw e;
+    }
+    this._inRead = false;
+    if (this._readPending) {
+      this._readPending = false;
+      Promise.resolve().then(() => {
+        if (!this.destroyed && !this._ended && !this._constructing) {
+          this._reading = false;
+          this._callRead();
+        }
+      });
+    }
+  }
+  _maybeEmitEnd(fromRead) {
+    if (!this._ended || this._endEmitted || this.destroyed) return;
+    if (this._chunks.length > 0) return;
+    if (this._flowing === true || fromRead) {
+      this._emitEndSequence(false);
+      return;
+    }
+    if (this.listenerCount("readable") > 0) {
+      this._emitEndSequence(true);
+    }
+  }
+  _emitEndSequence(viaReadable) {
+    if (this._endEmitted || this.destroyed) return;
+    this._endEmitted = true;
+    this.readableEnded = true;
+    if (viaReadable) this.emit("readable");
+    this.emit("end");
+    if (typeof this._duplexOnReadableEnd === "function") {
+      this._duplexOnReadableEnd();
+    } else if (viaReadable && this._autoDestroy !== false) {
+      Promise.resolve().then(() => {
+        if (!this.destroyed) this.destroy();
+      });
+    }
+  }
   _drain() {
-    while (!this._paused && this._chunks.length > 0 && !this.destroyed) {
+    while (this._flowing === true && this._chunks.length > 0 && !this.destroyed) {
       const chunk = _ArrayShift.call(this._chunks);
       this._readableLength -= _chunkLen(chunk, this._objectMode);
       this.emit("data", chunk);
     }
     if (!this.destroyed && typeof this._processPending === "function") this._processPending();
-    if (!this._paused && this._ended && this._chunks.length === 0 && !this._endEmitted) {
-      this._endEmitted = true;
-      this.emit("end");
-    }
+    this._maybeEmitEnd(false);
+    if (!this.destroyed && this._fromActive && !this._ended && this._chunks.length < this._highWaterMark) this._callRead();
   }
   on(event, fn) {
     super.on(event, fn);
     if (event === "data") {
       this._paused = false;
-      if (typeof this._read === "function" && !this._constructing) {
-        this._read(this._highWaterMark);
-      } else if (this._constructing) {
+      this._flowing = true;
+      if (this._constructing) {
         this._readCalled = true;
+      } else if (!this.destroyed) {
+        this._callRead();
       }
       Promise.resolve().then(() => this._drain());
+    } else if (event === "readable" && this._ended && this._chunks.length === 0 && !this._endEmitted) {
+      Promise.resolve().then(() => this._maybeEmitEnd(false));
     }
     return this;
   }
   push(chunk) {
     if (chunk === null) {
+      this._reading = false;
+      if (this._ended) return false;
       this._ended = true;
-      if (!this._paused && this._chunks.length === 0 && !this._endEmitted) {
-        this._endEmitted = true;
-        this.emit("end");
-      }
+      this._maybeEmitEnd(false);
       return false;
     }
+    this._reading = false;
     _validateByteChunk(chunk, this._objectMode);
-    if (!this._paused && this.listenerCount("data") > 0) {
+    if (this._flowing === true && this.listenerCount("data") > 0) {
       this.emit("data", chunk);
       return true;
+    }
+    if (this._flowing === true && typeof this._processPending !== "function" && this.listenerCount("data") === 0) {
+      // Flowing without a data listener still buffers (read() will get it).
     }
     _ArrayPush.call(this._chunks, chunk);
     this._readableLength += _chunkLen(chunk, this._objectMode);
@@ -3004,8 +4253,8 @@ export class Readable extends Stream {
     if (this._chunks.length > 0) {
       result = _ArrayShift.call(this._chunks);
       this._readableLength -= _chunkLen(result, this._objectMode);
-    } else if (typeof this._read === "function" && !this._ended && !this._constructing) {
-      this._read(this._highWaterMark);
+    } else if (typeof this._read === "function" && !this._ended && !this._constructing && !this.destroyed) {
+      this._callRead();
       if (this._chunks.length > 0) {
         result = _ArrayShift.call(this._chunks);
         this._readableLength -= _chunkLen(result, this._objectMode);
@@ -3013,6 +4262,9 @@ export class Readable extends Stream {
     }
     if (result !== null && !this.destroyed && typeof this._processPending === "function") {
       this._processPending();
+    }
+    if (result === null && this._ended && this._chunks.length === 0) {
+      this._emitEndSequence(false);
     }
     return result;
   }
@@ -3114,31 +4366,41 @@ export class Readable extends Stream {
   }
   static from(iterable, opts = {}) {
     const objectMode = opts.objectMode !== undefined ? Boolean(opts.objectMode) : true;
-    const r = new Readable({ objectMode });
+    const r = new Readable({ objectMode: objectMode, highWaterMark: opts.highWaterMark, readableHighWaterMark: opts.readableHighWaterMark });
     if (iterable && typeof iterable[Symbol.asyncIterator] === "function") {
       const it = iterable[Symbol.asyncIterator]();
+      r._fromActive = true;
+      let pulling = false;
       r._iterCleanup = () => {
         if (typeof it.return === "function") Promise.resolve(it.return()).catch(() => {});
       };
-      (async () => {
-        try {
-          while (!r.destroyed) {
-            const step = await it.next();
-            if (r.destroyed) {
-              if (typeof it.return === "function") await it.return();
-              return;
+      r._read = () => {
+        if (pulling || r.destroyed) return;
+        pulling = true;
+        (async () => {
+          try {
+            while (!r.destroyed) {
+              const backing = r._chunks.length + (r._iterQueue ? r._iterQueue.length : 0);
+              if (backing >= r._highWaterMark) break;
+              const step = await it.next();
+              if (r.destroyed) {
+                if (typeof it.return === "function") { try { await it.return(); } catch {} }
+                break;
+              }
+              if (step.done) {
+                r._iterCleanup = null;
+                r.push(null);
+                break;
+              }
+              r.push(step.value);
             }
-            if (step.done) {
-              r._iterCleanup = null;
-              r.push(null);
-              return;
-            }
-            r.push(step.value);
+          } catch (err) {
+            r.destroy(err);
+          } finally {
+            pulling = false;
           }
-        } catch (err) {
-          r.destroy(err);
-        }
-      })();
+        })();
+      };
       return r;
     }
     if (iterable && typeof iterable[Symbol.iterator] === "function") {
@@ -3163,7 +4425,10 @@ export class Readable extends Stream {
     }
     if (this.errored) throw this.errored;
     if (typeof this._read === "function" && !this._ended && this._chunks.length === 0) {
-      this._read(this._highWaterMark);
+      this._didRead = true;
+      this._callRead();
+    } else if (this._chunks.length > 0) {
+      this._didRead = true;
     }
     let _chunkIdx = 0;
     try {
@@ -3199,16 +4464,24 @@ export class Readable extends Stream {
     this.once("end", onEnd);
     this.once("close", onEnd);
     this.once("error", onErr);
+    this._iterQueue = queue;
     try {
       while (true) {
-        if (queue.length > 0) { yield _ArrayShift.call(queue); continue; }
+        if (queue.length > 0) {
+          const queuedValue = _ArrayShift.call(queue);
+          if (this._fromActive) this._callRead();
+          yield queuedValue;
+          continue;
+        }
         if (streamErr !== null) throw streamErr;
         if (ended || this._ended || this.destroyed) break;
         const step = await new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
         if (step.done) break;
+        if (this._fromActive) this._callRead();
         yield step.value;
       }
     } finally {
+      if (this._iterQueue === queue) this._iterQueue = null;
       this.off("data", onData);
       this.off("end", onEnd);
       this.off("close", onEnd);
@@ -3217,7 +4490,7 @@ export class Readable extends Stream {
   }
 }
 
-export class Writable extends Stream {
+class Writable extends Stream {
   constructor(opts = {}) {
     super();
     this.writable = true;
@@ -3237,6 +4510,30 @@ export class Writable extends Stream {
     this._writing = false;
     this._flushing = false;
     this._pendingEndCbs = [];
+    this._constructing = false;
+    if (typeof opts.construct === "function") {
+      this._constructing = true;
+      const _wConstructDone = (err) => {
+        if (!this._constructing) return;
+        this._constructing = false;
+        if (err) {
+          Promise.resolve().then(() => this.destroy(err));
+        } else {
+          this._flushBuffer();
+          this._maybeFinish();
+        }
+      };
+      try {
+        opts.construct.call(this, _wConstructDone);
+      } catch (e) {
+        _wConstructDone(e);
+      }
+    }
+  }
+  _maybeFinish() {
+    if (this.writableEnded && !this.writableFinished && this._buffer.length === 0 && !this._writing && !this._constructing) {
+      this._finishAsync();
+    }
   }
   get writableLength() { return this._writableLength; }
   get writableHighWaterMark() { return this._highWaterMark; }
@@ -3247,7 +4544,7 @@ export class Writable extends Stream {
     if (this._corked === 0) this._flushBuffer();
   }
   _flushBuffer() {
-    if (this._writing || this._corked > 0 || this._flushing) return;
+    if (this._writing || this._corked > 0 || this._flushing || this._constructing) return;
     this._flushing = true;
     try {
       while (this._buffer.length > 0 && !this.destroyed) {
@@ -3377,9 +4674,22 @@ export class Duplex extends Readable {
     this.writableAborted = false;
     this.writableNeedDrain = false;
     this._writableLength = 0;
+    this._writableHighWaterMark = typeof opts.writableHighWaterMark === "number" ? opts.writableHighWaterMark : (typeof opts.highWaterMark === "number" ? opts.highWaterMark : getDefaultHighWaterMark(this._objectMode));
     this._writeFn = opts.write || ((chunk, _enc, cb) => { this.push(chunk); cb(); });
   }
   get writableLength() { return this._writableLength; }
+  get writableHighWaterMark() { return this._writableHighWaterMark; }
+  get writableObjectMode() { return this._objectMode; }
+  _duplexOnReadableEnd() {
+    if (this._allowHalfOpen === false && !this.destroyed) {
+      if (!this.writableFinished) {
+        this.writableEnded = true;
+        this.writableFinished = true;
+        this.emit("finish");
+      }
+      this.destroy();
+    }
+  }
   write(chunk, enc = "utf8", cb = () => {}) {
     if (typeof enc === "function") { cb = enc; enc = "utf8"; }
     _validateByteChunk(chunk, this._objectMode);
@@ -3406,10 +4716,24 @@ export class Duplex extends Readable {
       this.readable = false;
       this.writable = false;
       if (err) this.errored = err;
+      if (this._webReader) {
+        const reader = this._webReader;
+        this._webReader = null;
+        try { const p = reader.cancel(); if (p && typeof p.catch === "function") p.catch(() => {}); } catch {}
+        try { reader.releaseLock(); } catch {}
+      }
+      if (this._webWriter) {
+        const writer = this._webWriter;
+        this._webWriter = null;
+        try { writer.releaseLock(); } catch {}
+      }
       if (err && this.listenerCount("error") > 0) this.emit("error", err);
       this.emit("close");
     }
     return this;
+  }
+  static fromWeb(src) {
+    return Duplex.from(src);
   }
   static from(src) {
     const d = new Duplex({ objectMode: true });
@@ -3425,12 +4749,14 @@ export class Duplex extends Readable {
       const w = src.writable;
       if (w && typeof w.getWriter === "function") {
         const writer = w.getWriter();
+        d._webWriter = writer;
         d._writeFn = (chunk, _enc, cb) => {
           Promise.resolve(writer.write(chunk)).then(() => cb(), (e) => cb(e));
         };
       }
       if (typeof r.getReader === "function") {
         const reader = r.getReader();
+        d._webReader = reader;
         (async () => {
           try {
             while (true) {
@@ -3443,8 +4769,17 @@ export class Duplex extends Readable {
       }
       return d;
     }
+    if (src && typeof src.getWriter === "function" && typeof src.getReader !== "function") {
+      const writer = src.getWriter();
+      d._webWriter = writer;
+      d._writeFn = (chunk, _enc, cb) => {
+        Promise.resolve(writer.write(chunk)).then(() => cb(), (e) => cb(e));
+      };
+      return d;
+    }
     if (src && typeof src.getReader === "function") {
       const reader = src.getReader();
+      d._webReader = reader;
       (async () => {
         try {
           while (true) {
@@ -3480,15 +4815,26 @@ export class Duplex extends Readable {
 export class Transform extends Duplex {
   constructor(opts = {}) {
     super(opts);
-    this._transformFn = opts.transform || ((chunk, _enc, cb) => cb(null, chunk));
+    if (opts.allowHalfOpen === undefined) this._allowHalfOpen = false;
+    this._transformFn = opts.transform || null;
+    if (opts.transform) this._transform = opts.transform;
     this._flushFn = opts.flush || null;
+    if (opts.flush) this._flush = opts.flush;
     this._pendingWrites = [];
     this._endRequested = false;
     this._endCb = null;
   }
+  _transform(chunk, enc, cb) {
+    if (this._transformFn) return this._transformFn(chunk, enc, cb);
+    cb(null, chunk);
+  }
+  _flush(cb) {
+    if (this._flushFn) return this._flushFn(cb);
+    cb();
+  }
   _transformWrite(chunk, enc, cb) {
     let called = false;
-    this._transformFn(chunk, enc, (err, data) => {
+    this._transform(chunk, enc, (err, data) => {
       if (called) {
         const multiErr = new Error("Callback called multiple times");
         multiErr.code = "ERR_MULTIPLE_CALLBACK";
@@ -3540,15 +4886,11 @@ export class Transform extends Duplex {
         if (typeof cb === "function") cb();
       });
     };
-    if (this._flushFn) {
-      this._flushFn((err, data) => {
-        if (err) { this.emit("error", err); if (typeof cb === "function") cb(err); return; }
-        if (data !== undefined && data !== null) this.push(data);
-        done();
-      });
-    } else {
+    this._flush((err, data) => {
+      if (err) { this.emit("error", err); if (typeof cb === "function") cb(err); return; }
+      if (data !== undefined && data !== null) this.push(data);
       done();
-    }
+    });
   }
   end(chunk, enc, cb) {
     if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
@@ -3562,7 +4904,7 @@ export class Transform extends Duplex {
   }
 }
 
-export class PassThrough extends Transform {
+class PassThrough extends Transform {
   constructor(opts = {}) {
     super(opts);
     this.chunks = this._chunks;
@@ -3811,12 +5153,23 @@ export const consumers = {
   },
 };
 
-Stream.Stream = Stream;
-Stream.Readable = Readable;
-Stream.Writable = Writable;
-Stream.Duplex = Duplex;
-Stream.Transform = Transform;
-Stream.PassThrough = PassThrough;
+const _StreamPx = _makeCallableStreamCtor(Stream);
+const _ReadablePx = _makeCallableStreamCtor(Readable);
+const _WritablePx = _makeCallableStreamCtor(Writable);
+const _DuplexPx = _makeCallableStreamCtor(Duplex);
+const _TransformPx = _makeCallableStreamCtor(Transform);
+const _PassThroughPx = _makeCallableStreamCtor(PassThrough);
+// Rebind the exported class names to their callable proxies so legacy
+// `.call(this, opts)` construction (util.inherits-style subclasses)
+// keeps working through the public exports.
+Duplex = _DuplexPx;
+Transform = _TransformPx;
+Stream.Stream = _StreamPx;
+Stream.Readable = _ReadablePx;
+Stream.Writable = _WritablePx;
+Stream.Duplex = _DuplexPx;
+Stream.Transform = _TransformPx;
+Stream.PassThrough = _PassThroughPx;
 Stream.addAbortSignal = addAbortSignal;
 Stream.compose = compose;
 Stream.finished = finished;
@@ -3828,14 +5181,120 @@ Stream.setDefaultHighWaterMark = setDefaultHighWaterMark;
 Stream.isErrored = isErrored;
 Stream.isReadable = isReadable;
 Stream.isWritable = isWritable;
+_StreamPx.Stream = _StreamPx;
+_StreamPx.Readable = _ReadablePx;
+_StreamPx.Writable = _WritablePx;
+_StreamPx.Duplex = _DuplexPx;
+_StreamPx.Transform = _TransformPx;
+_StreamPx.PassThrough = _PassThroughPx;
+_StreamPx.addAbortSignal = addAbortSignal;
+_StreamPx.compose = compose;
+_StreamPx.finished = finished;
+_StreamPx.pipeline = pipeline;
+_StreamPx.promises = promises;
+_StreamPx.consumers = consumers;
+_StreamPx.getDefaultHighWaterMark = getDefaultHighWaterMark;
+_StreamPx.setDefaultHighWaterMark = setDefaultHighWaterMark;
+_StreamPx.isErrored = isErrored;
+_StreamPx.isReadable = isReadable;
+_StreamPx.isWritable = isWritable;
+Readable.Readable = _ReadablePx;
+Writable.Writable = _WritablePx;
+Duplex.Duplex = _DuplexPx;
+Transform.Transform = _TransformPx;
+PassThrough.PassThrough = _PassThroughPx;
 
-export default Stream;
+// Node stream/tty internals brand-check forged receivers on key
+// prototype methods (ERR_INVALID_THIS), instead of silently operating
+// on plain objects shaped like streams.
+function _incompatReceiver(what) {
+  const err = new TypeError(what + " method called on incompatible receiver");
+  err.code = "ERR_INVALID_THIS";
+  return err;
+}
+Readable.prototype._read = function _read(_size) {
+  if (!(this instanceof Readable)) throw _incompatReceiver("Readable");
+};
+Writable.prototype._write = function _write(chunk, enc, cb) {
+  if (!(this instanceof Writable)) throw _incompatReceiver("Writable");
+  if (typeof this._writeFn === "function") return this._writeFn(chunk, enc, cb);
+  if (typeof cb === "function") cb();
+  return undefined;
+};
+Writable.prototype._refreshSize = function _refreshSize() {
+  if (!(this instanceof Writable)) throw _incompatReceiver("Writable");
+};
+// node:tty's WriteStream/ReadStream prototypes are defined by the tty
+// module; guard their receiver-sensitive methods the same way once
+// that module loads (it depends on this stream module).
+try {
+  import("node:tty").then((tty) => {
+    try {
+      const WS = tty && tty.WriteStream;
+      if (WS && WS.prototype && typeof WS.prototype.getWindowSize === "function" && !WS.prototype.getWindowSize._vaelBrandChecked) {
+        const origGWS = WS.prototype.getWindowSize;
+        const checkedGWS = function () {
+          if (!(this instanceof WS)) throw _incompatReceiver("WriteStream");
+          return origGWS.apply(this, arguments);
+        };
+        checkedGWS._vaelBrandChecked = true;
+        WS.prototype.getWindowSize = checkedGWS;
+      }
+    } catch {}
+    try {
+      const RS = tty && tty.ReadStream;
+      if (RS && RS.prototype && typeof RS.prototype.setRawMode === "function" && !RS.prototype.setRawMode._vaelBrandChecked) {
+        const origSRM = RS.prototype.setRawMode;
+        const checkedSRM = function () {
+          if (!(this instanceof RS)) throw _incompatReceiver("ReadStream");
+          return origSRM.apply(this, arguments);
+        };
+        checkedSRM._vaelBrandChecked = true;
+        RS.prototype.setRawMode = checkedSRM;
+      }
+    } catch {}
+  }).catch(() => {});
+} catch {}
+
+export { _StreamPx as Stream, _ReadablePx as Readable, _WritablePx as Writable, _PassThroughPx as PassThrough };
+export default _StreamPx;
 """
 
 pub const MOD_NODE_STRING_DECODER_JS: str = """
+import { Buffer as _SdBuffer } from "node:buffer";
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _TypeError = TypeError;
 const _sdState = new WeakMap();
+const _u8ToHexSd = typeof Uint8Array.prototype.toHex === "function" ? Uint8Array.prototype.toHex : null;
+const _u8ToBase64Sd = typeof Uint8Array.prototype.toBase64 === "function" ? Uint8Array.prototype.toBase64 : null;
+const _u8SetSd = Uint8Array.prototype.set;
+const _u8SubarraySd = Uint8Array.prototype.subarray;
+const _u16SubarraySd = typeof Uint16Array !== "undefined" ? Uint16Array.prototype.subarray : null;
+const _fromCharCodeSd = String.fromCharCode;
+const _taSliceSd = (() => { try { return Object.getPrototypeOf(Uint8Array.prototype).slice; } catch { return null; } })();
+const _dvByteLengthGetSd = (() => { try { const d = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength"); return d && typeof d.get === "function" ? d.get : null; } catch { return null; } })();
+function _sdSliceUA(arr, start, end) {
+  return new Uint8Array(arr.buffer, arr.byteOffset + start, end - start);
+}
+function _sdIsDetached(buf) {
+  try { return Boolean(buf) && buf.detached === true; } catch { return false; }
+}
+function _sdThrowIfOob(view) {
+  if (view instanceof DataView) {
+    if (_sdIsDetached(view.buffer)) return true;
+    if (_dvByteLengthGetSd) _dvByteLengthGetSd.call(view);
+    return false;
+  }
+  const buf = view.buffer;
+  if (_sdIsDetached(buf)) return true;
+  let resizable = false;
+  try { resizable = Boolean(buf) && buf.resizable === true; } catch { resizable = false; }
+  if (!resizable) return false;
+  if (view.byteLength === 0 && _taSliceSd) {
+    try { _taSliceSd.call(view); } catch { throw new _TypeError("ArrayBuffer is detached or resized"); }
+  }
+  return false;
+}
 
 function _normalizeEncoding(enc) {
   if (enc === undefined || enc === null || enc === "") return "utf8";
@@ -3860,6 +5319,7 @@ function _normalizeEncoding(enc) {
 function _getBytes(buf) {
   if (typeof buf === "string") return null;
   if (_ArrayBufferIsView(buf)) {
+    if (_sdThrowIfOob(buf)) return new Uint8Array(0);
     if (buf.byteLength === 0) return new Uint8Array(0);
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
@@ -3984,6 +5444,11 @@ function _decodeUtf8Final(bytes) {
 }
 
 function _encodeBase64(bytes, urlSafe) {
+  if (_u8ToBase64Sd) {
+    try {
+      return _u8ToBase64Sd.call(bytes, urlSafe ? { alphabet: "base64url", omitPadding: true } : undefined);
+    } catch {}
+  }
   const chars = urlSafe
     ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -4002,13 +5467,32 @@ function _encodeBase64(bytes, urlSafe) {
   return out;
 }
 
-export function StringDecoder(encoding) {
-  if (!(this instanceof StringDecoder)) {
-    throw new _TypeError("Class constructor StringDecoder cannot be invoked without 'new'");
+function _sdAssignEncoding(self, value) {
+  const existing = Object.getOwnPropertyDescriptor(self, "encoding");
+  if (existing) {
+    Object.defineProperty(self, "encoding", { value });
+  } else {
+    Object.defineProperty(self, "encoding", { value, writable: true, enumerable: true, configurable: true });
   }
-  const norm = _normalizeEncoding(encoding);
-  this.encoding = norm;
-  _sdState.set(this, {
+}
+
+export function StringDecoder(encoding) {
+  const self = this;
+  if (self === undefined || self === null || (typeof self !== "object" && typeof self !== "function")) {
+    throw new _TypeError("StringDecoder constructor cannot be invoked without 'new'");
+  }
+  if (!(self instanceof StringDecoder) && self === globalThis) {
+    throw new _TypeError("StringDecoder constructor cannot be invoked without 'new'");
+  }
+  let norm;
+  try {
+    norm = _normalizeEncoding(encoding);
+  } catch (e) {
+    _sdAssignEncoding(self, undefined);
+    throw e;
+  }
+  _sdAssignEncoding(self, norm);
+  _sdState.set(self, {
     encoding: norm,
     pending: new Uint8Array(4),
     pendingLen: 0,
@@ -4053,7 +5537,7 @@ Object.defineProperty(StringDecoder.prototype, "lastChar", {
     const st = _getState(this);
     const out = new Uint8Array(4);
     for (let i = 0; i < st.pendingLen; i++) out[i] = st.pending[i];
-    return out;
+    return _SdBuffer.from(out);
   },
 });
 
@@ -4078,12 +5562,10 @@ const _sdWriteFn = function write(buf) {
 
   if (enc === "latin1") {
     let out = "";
-    const CHUNK = 8192;
+    const CHUNK = 32768;
     for (let i = 0; i < bytes.length; i += CHUNK) {
       const end = Math.min(bytes.length, i + CHUNK);
-      const codes = new Array(end - i);
-      for (let j = i; j < end; j++) codes[j - i] = bytes[j];
-      out += String.fromCharCode.apply(null, codes);
+      out += _fromCharCodeSd.apply(null, _sdSliceUA(bytes, i, end));
     }
     return out;
   }
@@ -4094,11 +5576,14 @@ const _sdWriteFn = function write(buf) {
       const end = Math.min(bytes.length, i + CHUNK);
       const codes = new Array(end - i);
       for (let j = i; j < end; j++) codes[j - i] = bytes[j] & 0x7f;
-      out += String.fromCharCode.apply(null, codes);
+      out += _fromCharCodeSd.apply(null, codes);
     }
     return out;
   }
   if (enc === "hex") {
+    if (_u8ToHexSd) {
+      try { return _u8ToHexSd.call(bytes); } catch {}
+    }
     let out = "";
     for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
     return out;
@@ -4106,8 +5591,8 @@ const _sdWriteFn = function write(buf) {
   if (enc === "base64" || enc === "base64url") {
     const total = st.pendingLen + bytes.length;
     const combined = new Uint8Array(total);
-    for (let i = 0; i < st.pendingLen; i++) combined[i] = st.pending[i];
-    for (let i = 0; i < bytes.length; i++) combined[st.pendingLen + i] = bytes[i];
+    if (st.pendingLen > 0) _u8SetSd.call(combined, _sdSliceUA(st.pending, 0, st.pendingLen));
+    _u8SetSd.call(combined, bytes, st.pendingLen);
     const rem = total % 3;
     const usable = total - rem;
     st.pendingLen = rem;
@@ -4115,16 +5600,15 @@ const _sdWriteFn = function write(buf) {
     st.lastNeed = rem > 0 ? 3 - rem : 0;
     for (let i = 0; i < rem; i++) st.pending[i] = combined[usable + i];
     if (usable === 0) return "";
-    const slice = new Uint8Array(usable);
-    for (let i = 0; i < usable; i++) slice[i] = combined[i];
+    const slice = _sdSliceUA(combined, 0, usable);
     return _encodeBase64(slice, enc === "base64url");
   }
   if (enc === "utf16le") {
     const prevPending = st.pendingLen;
     const total = prevPending + bytes.length;
     const combined = new Uint8Array(total);
-    for (let i = 0; i < prevPending; i++) combined[i] = st.pending[i];
-    for (let i = 0; i < bytes.length; i++) combined[prevPending + i] = bytes[i];
+    if (prevPending > 0) _u8SetSd.call(combined, _sdSliceUA(st.pending, 0, prevPending));
+    _u8SetSd.call(combined, bytes, prevPending);
     let usable = total & ~1;
     let heldHigh = false;
     if (usable >= 2) {
@@ -4146,16 +5630,12 @@ const _sdWriteFn = function write(buf) {
     for (let i = 0; i < rem; i++) st.pending[i] = combined[usable + i];
     if (usable === 0) return "";
     let out = "";
-    const CHUNK = 4096;
-    for (let i = 0; i < usable; i += CHUNK * 2) {
-      const end = Math.min(usable, i + CHUNK * 2);
-      const count = (end - i) >> 1;
-      const codes = new Array(count);
-      for (let j = 0; j < count; j++) {
-        const off = i + (j << 1);
-        codes[j] = combined[off] | (combined[off + 1] << 8);
-      }
-      out += String.fromCharCode.apply(null, codes);
+    const CHUNK = 16384;
+    const u16 = new Uint16Array(combined.buffer, combined.byteOffset, usable >> 1);
+    for (let i = 0; i < u16.length; i += CHUNK) {
+      const end = Math.min(u16.length, i + CHUNK);
+      if (_u16SubarraySd) out += _fromCharCodeSd.apply(null, _u16SubarraySd.call(u16, i, end));
+      else out += _fromCharCodeSd.apply(null, u16.subarray(i, end));
     }
     return out;
   }
@@ -4163,8 +5643,8 @@ const _sdWriteFn = function write(buf) {
   // utf8
   const total = st.pendingLen + bytes.length;
   const combined = new Uint8Array(total);
-  for (let i = 0; i < st.pendingLen; i++) combined[i] = st.pending[i];
-  for (let i = 0; i < bytes.length; i++) combined[st.pendingLen + i] = bytes[i];
+  if (st.pendingLen > 0) _u8SetSd.call(combined, _sdSliceUA(st.pending, 0, st.pendingLen));
+  _u8SetSd.call(combined, bytes, st.pendingLen);
 
   let cut = total;
   let need = 0;
@@ -4187,8 +5667,7 @@ const _sdWriteFn = function write(buf) {
   st.lastNeed = need;
   for (let i = 0; i < rem; i++) st.pending[i] = combined[cut + i];
   if (cut === 0) return "";
-  const slice = new Uint8Array(cut);
-  for (let i = 0; i < cut; i++) slice[i] = combined[i];
+  const slice = _sdSliceUA(combined, 0, cut);
   return _decodeUtf8Bytes(slice);
 };
 
@@ -4226,7 +5705,7 @@ function _errInvalidArgType(name, expected, actual) {
 
 function _reportAsyncError(err) {
   globalThis.setTimeout(() => {
-    const proc = globalThis.process;
+    const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
     if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
       proc.emit("uncaughtException", err);
     }
@@ -4235,6 +5714,7 @@ function _reportAsyncError(err) {
 
 export class Channel {
   constructor(name) {
+    if (typeof name !== "string" && typeof name !== "symbol") throw _errInvalidArgType("name", "a string or symbol", name);
     this.name = name;
     this._subs = [];
     this._stores = [];
@@ -4268,7 +5748,13 @@ export class Channel {
     for (let i = 0; i < this._stores.length; i++) {
       if (this._stores[i].store === store) return;
     }
-    const runFn = typeof store.run === "function" ? store.run : (typeof store.withScope === "function" ? store.withScope : null);
+    const runValue = store.run;
+    let runFn = null;
+    if (typeof runValue === "function") runFn = runValue;
+    else {
+      const withScopeValue = store.withScope;
+      if (typeof withScopeValue === "function") runFn = withScopeValue;
+    }
     if (!runFn) throw _errInvalidArgType("store", "an object with run or withScope", store);
     this._stores = this._stores.concat([{ store, runFn, transform: typeof transform === "function" ? transform : null }]);
   }
@@ -4344,10 +5830,11 @@ export class TracingChannel {
     if (!handlers || typeof handlers !== "object") throw _errInvalidArgType("subscribers", "an object", handlers);
     for (let i = 0; i < _TC_KEYS.length; i++) {
       const k = _TC_KEYS[i];
-      if (handlers[k] !== undefined) {
-        if (typeof handlers[k] !== "function") throw _errInvalidArgType("subscribers." + k, "a function", handlers[k]);
-        this[k].subscribe(handlers[k]);
-      }
+      if (handlers[k] !== undefined && typeof handlers[k] !== "function") throw _errInvalidArgType("subscribers." + k, "a function", handlers[k]);
+    }
+    for (let i = 0; i < _TC_KEYS.length; i++) {
+      const k = _TC_KEYS[i];
+      if (handlers[k] !== undefined) this[k].subscribe(handlers[k]);
     }
   }
   unsubscribe(handlers) {
@@ -4432,12 +5919,16 @@ export function tracingChannel(nameOrChannels) {
 
 export class BoundedChannel {
   constructor(name) {
-    this.start = channel("bounded:" + name + ":start");
-    this.end = channel("bounded:" + name + ":end");
+    if (typeof name !== "string" && typeof name !== "symbol") throw _errInvalidArgType("name", "a string or symbol", name);
+    this.start = channel("bounded:" + String(name) + ":start");
+    this.end = channel("bounded:" + String(name) + ":end");
   }
   subscribe(handlers) {
-    if (handlers && typeof handlers.start === "function") this.start.subscribe(handlers.start);
-    if (handlers && typeof handlers.end === "function") this.end.subscribe(handlers.end);
+    if (!handlers || typeof handlers !== "object") throw _errInvalidArgType("subscribers", "an object", handlers);
+    if (handlers.start !== undefined && typeof handlers.start !== "function") throw _errInvalidArgType("subscribers.start", "a function", handlers.start);
+    if (handlers.end !== undefined && typeof handlers.end !== "function") throw _errInvalidArgType("subscribers.end", "a function", handlers.end);
+    if (typeof handlers.start === "function") this.start.subscribe(handlers.start);
+    if (typeof handlers.end === "function") this.end.subscribe(handlers.end);
   }
   unsubscribe(handlers) {
     if (handlers && typeof handlers.start === "function") this.start.unsubscribe(handlers.start);
@@ -4986,6 +6477,28 @@ Module.register = register;
 Module.registerHooks = registerHooks;
 Module.constants = constants;
 Module.SourceMap = SourceMap;
+
+// Register Module in the internal Symbol.for registry (and the
+// legacy string registry) so `process.getBuiltinModule("node:module")`
+// resolves to the Module class without mutating the frozen
+// `globalThis.Vael` facade.
+try {
+  const _modRegSym = Symbol.for("__vael_node_builtins__");
+  let _modSymReg = globalThis[_modRegSym];
+  if (!_modSymReg || typeof _modSymReg !== "object") {
+    _modSymReg = {};
+    try {
+      Object.defineProperty(globalThis, _modRegSym, { value: _modSymReg, writable: true, configurable: true, enumerable: false });
+    } catch {
+      globalThis[_modRegSym] = _modSymReg;
+    }
+  }
+  _modSymReg["node:module"] = Module;
+  _modSymReg["module"] = Module;
+  const _modLegacyReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
+  _modLegacyReg["node:module"] = Module;
+  _modLegacyReg["module"] = Module;
+} catch {}
 
 export default Module;
 """
