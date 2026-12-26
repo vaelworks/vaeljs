@@ -3,6 +3,190 @@ namespace vaeljs.builtins
 
 /// Installs `globalThis.console` wired to the native `__vael_write(stream, text)` hook.
 pub const BOOTSTRAP_CONSOLE_JS: str = """
+// Unhandled-rejection tracker, installed before any other bootstrap code
+// or module evaluation so that every module which captures
+// `Promise.prototype.then` / `Promise.prototype.finally` / `Promise.reject`
+// at load time captures these wrappers (and therefore deregisters a
+// rejection when it observes it through a captured intrinsic or a public
+// `.then`). Native promises cannot observe `await` handling: the engine
+// performs `await` / `PromiseResolve` assimilation internally and never
+// consults the `then` property. A tracked rejection is therefore
+// returned as a thenable wrapper around the native promise (its
+// prototype is `Promise.prototype`, so `instanceof Promise` holds), and
+// assimilation by `await`, `Promise.all`, async-function return, or any
+// other thenable consumer calls the wrapper `then` and deregisters it.
+// When no test handler is connected the native promise is returned
+// unchanged. `vael:test` connects its handler and flushes through the
+// shared state at Symbol.for("vael.internal.rejectionTracker"); see
+// mod_testing.blood. Every intrinsic the tracker uses is captured once
+// at install time and invoked only through those captures (the captured
+// `Reflect.apply` / `Function.prototype.call`), so later guest pollution
+// such as `Map.prototype.set = () => { throw new Error("polluted"); }`
+// cannot break `Promise.reject` / `.then` tracking. The handoff state is
+// published non-enumerable and non-writable, and `vael:test` deletes the
+// global slot immediately after reading it, so guest code cannot
+// discover, clear, or replace the tracker through `globalThis`.
+(() => {
+  try {
+    const _sym = Symbol.for("vael.internal.rejectionTracker");
+    if (globalThis[_sym]) return;
+    const _P = globalThis.Promise;
+    if (typeof _P !== "function" || !_P.prototype) return;
+    const _origThen = _P.prototype.then;
+    const _origFinally = _P.prototype.finally;
+    if (typeof _origThen !== "function") return;
+    const _fnCall = Function.prototype.call;
+    const _reflectApply = Reflect.apply;
+    const _objCreate = Object.create;
+    const _objDefineProperty = Object.defineProperty;
+    const _MapCtor = Map;
+    const _WeakMapCtor = WeakMap;
+    const _WeakSetCtor = WeakSet;
+    const _SetCtor = Set;
+    const _mapGet = Map.prototype.get;
+    const _mapSet = Map.prototype.set;
+    const _mapHas = Map.prototype.has;
+    const _mapDelete = Map.prototype.delete;
+    const _mapClear = Map.prototype.clear;
+    const _mapForEach = Map.prototype.forEach;
+    const _weakMapGet = WeakMap.prototype.get;
+    const _weakMapSet = WeakMap.prototype.set;
+    const _weakSetAdd = WeakSet.prototype.add;
+    const _weakSetHas = WeakSet.prototype.has;
+    const _setHas = Set.prototype.has;
+    const _setAdd = Set.prototype.add;
+    const _pending = new _MapCtor();
+    const _nativeOf = new _WeakMapCtor();
+    const _observedSet = new _WeakSetCtor();
+    const _state = { pending: _pending, handler: null, origThen: _origThen, origFinally: _origFinally, origReject: _P.reject, hooked: new _SetCtor([_P]), wrappedThen: null, wrappedFinally: null, makeReject: null, wrap: null, intrinsics: { __proto__: null, fnCall: _fnCall, reflectApply: _reflectApply, objectCreate: _objCreate, objectDefineProperty: _objDefineProperty, mapGet: _mapGet, mapSet: _mapSet, mapHas: _mapHas, mapDelete: _mapDelete, mapClear: _mapClear, mapForEach: _mapForEach, weakMapGet: _weakMapGet, weakMapSet: _weakMapSet, setHas: _setHas, setAdd: _setAdd } };
+    const _isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
+    // Wrap a promise derived from an already-tracked rejection. Unlike
+    // `_wrap` (whose reason is known synchronously), a derived promise's
+    // rejection reason is only known once it settles: a passthrough
+    // `.then()` / `.finally()` keeps the original reason, but a throwing
+    // `onRejected` / `onFinally` replaces it. So `_wrapDerived` attaches
+    // its own observer to the native promise which, unless this wrapper
+    // is itself observed through `.then` / `.finally` first, records the
+    // ACTUAL rejection reason in `_pending` when the native promise
+    // rejects. Fulfilled derivations record nothing. Every derived
+    // branch returned from `.then` / `.finally` is again a
+    // `_wrapDerived`, so each branch is tracked (or deregistered when
+    // observed) independently with its own actual reason.
+    function _wrapDerived(_native) {
+      const _w = _objCreate(_P.prototype);
+      _reflectApply(_weakMapSet, _nativeOf, [_w, _native]);
+      _reflectApply(_fnCall, _origThen, [_native, undefined, (err) => {
+        if (_reflectApply(_weakSetHas, _observedSet, [_w]) !== true && _state.handler !== null) _reflectApply(_mapSet, _pending, [_w, err]);
+      }]);
+      _objDefineProperty(_w, "then", {
+        __proto__: null,
+        value: function then(onFulfilled, onRejected) {
+          const _derived = _reflectApply(_fnCall, _origThen, [_native, onFulfilled, onRejected]);
+          _reflectApply(_weakSetAdd, _observedSet, [this]);
+          _reflectApply(_mapDelete, _pending, [_w]);
+          if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
+          return _derived;
+        },
+        writable: true, enumerable: false, configurable: true,
+      });
+      _objDefineProperty(_w, "catch", {
+        __proto__: null,
+        value: function _catch(onRejected) {
+          return this.then(undefined, onRejected);
+        },
+        writable: true, enumerable: false, configurable: true,
+      });
+      if (typeof _origFinally === "function") {
+        _objDefineProperty(_w, "finally", {
+          __proto__: null,
+          value: function fin(onFinally) {
+            _reflectApply(_weakSetAdd, _observedSet, [this]);
+            _reflectApply(_mapDelete, _pending, [_w]);
+            const _derived = _reflectApply(_fnCall, _origFinally, [_native, onFinally]);
+            if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
+            return _derived;
+          },
+          writable: true, enumerable: false, configurable: true,
+        });
+      }
+      return _w;
+    }
+    function _wrap(_native, _reason) {
+      const _w = _objCreate(_P.prototype);
+      _reflectApply(_weakMapSet, _nativeOf, [_w, _native]);
+      _reflectApply(_mapSet, _pending, [_w, _reason]);
+      _objDefineProperty(_w, "then", {
+        __proto__: null,
+        value: function then(onFulfilled, onRejected) {
+          const _derived = _reflectApply(_fnCall, _origThen, [_native, onFulfilled, onRejected]);
+          _reflectApply(_mapDelete, _pending, [_w]);
+          if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
+          return _derived;
+        },
+        writable: true, enumerable: false, configurable: true,
+      });
+      _objDefineProperty(_w, "catch", {
+        __proto__: null,
+        value: function _catch(onRejected) {
+          return this.then(undefined, onRejected);
+        },
+        writable: true, enumerable: false, configurable: true,
+      });
+      if (typeof _origFinally === "function") {
+        _objDefineProperty(_w, "finally", {
+          __proto__: null,
+          value: function fin(onFinally) {
+            _reflectApply(_mapDelete, _pending, [_w]);
+            const _derived = _reflectApply(_fnCall, _origFinally, [_native, onFinally]);
+            if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
+            return _derived;
+          },
+          writable: true, enumerable: false, configurable: true,
+        });
+      }
+      return _w;
+    }
+    _state.wrap = _wrap;
+    function _wrappedThen(onFulfilled, onRejected) {
+      const _nativeThis = _isObj(this) ? (_reflectApply(_weakMapGet, _nativeOf, [this]) || this) : this;
+      const _isTracked = _isObj(this) && _reflectApply(_weakMapGet, _nativeOf, [this]) !== undefined;
+      if (_isTracked) _reflectApply(_weakSetAdd, _observedSet, [this]);
+      const _derived = _reflectApply(_fnCall, _origThen, [_nativeThis, onFulfilled, onRejected]);
+      if (_isTracked) {
+        _reflectApply(_mapDelete, _pending, [this]);
+        if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
+      }
+      return _derived;
+    }
+    function _makeReject(_prev) {
+      return function reject(reason) {
+        const _p = _reflectApply(_fnCall, _prev, [this, reason]);
+        if (_state.handler !== null && _isObj(_p)) return _wrap(_p, reason);
+        return _p;
+      };
+    }
+    _state.wrappedThen = _wrappedThen;
+    _state.makeReject = _makeReject;
+    if (typeof _P.reject === "function") {
+      _objDefineProperty(_P, "reject", { __proto__: null, value: _makeReject(_P.reject), writable: true, enumerable: false, configurable: true });
+    }
+    _objDefineProperty(_P.prototype, "then", { __proto__: null, value: _wrappedThen, writable: true, enumerable: false, configurable: true });
+    if (typeof _origFinally === "function") {
+      function _wrappedFinally(onFinally) {
+        const _nativeThis = _isObj(this) ? (_reflectApply(_weakMapGet, _nativeOf, [this]) || this) : this;
+        const _isTracked = _isObj(this) && _reflectApply(_weakMapGet, _nativeOf, [this]) !== undefined;
+        if (_isTracked) _reflectApply(_weakSetAdd, _observedSet, [this]);
+        if (_isTracked) _reflectApply(_mapDelete, _pending, [this]);
+        const _derived = _reflectApply(_fnCall, _origFinally, [_nativeThis, onFinally]);
+        if (_isTracked && _state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
+        return _derived;
+      }
+      _state.wrappedFinally = _wrappedFinally;
+      _objDefineProperty(_P.prototype, "finally", { __proto__: null, value: _wrappedFinally, writable: true, enumerable: false, configurable: true });
+    }
+    _objDefineProperty(globalThis, _sym, { __proto__: null, value: _state, writable: false, enumerable: false, configurable: true });
+  } catch {}
+})();
 (() => {
   const _call = Function.prototype.call;
   const _objToString = _call.bind(Object.prototype.toString);
