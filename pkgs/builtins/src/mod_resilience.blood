@@ -281,9 +281,28 @@ function installVaelResilience(host) {
         promiseThen(promise, onFulfilled, onRejected);
     }
 
+    // Attach settlement handlers to a genuine promise without depending on
+    // a single observation path: the uncurried `Promise.prototype.then`
+    // first (internal-slot brand check only, no user `then` read and no
+    // species constructor taken from a user-visible `constructor`), then
+    // the host observer. Returns `false` only when both paths decline.
+    function attachPromiseHandlers(promise, onFulfilled, onRejected) {
+        try {
+            promiseThen(promise, onFulfilled, onRejected);
+            return true;
+        } catch {
+            try {
+                attachPromiseObservation(promise, onFulfilled, onRejected);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+    }
+
     function observePromiseSilently(promise) {
         try {
-            attachPromiseObservation(promise, noop, noop);
+            attachPromiseHandlers(promise, noop, noop);
         } catch {
             // Ignore observation errors on pathological thenables.
         }
@@ -301,8 +320,11 @@ function installVaelResilience(host) {
                 retainer.maybeRelease();
             };
             try {
-                attachPromiseObservation(promise, settle, settle);
-                retained = true;
+                if (attachPromiseHandlers(promise, settle, settle)) {
+                    retained = true;
+                } else {
+                    settle();
+                }
             } catch {
                 settle();
             }
@@ -1885,6 +1907,99 @@ function installVaelResilience(host) {
             await customSleeper(ms, signal !== undefined ? signal : neverAbortSignal);
             return;
         }
+        // Prefer the live global timers, looked up at call time, over the
+        // concurrency module's timers captured when that module was first
+        // evaluated. A captured-at-load timer that is unavailable or bound
+        // to a stale realm must not strand a timeout/hedge/retry wait while
+        // the live global timers are working.
+        const liveSetTimeout = globalThis.setTimeout;
+        const liveClearTimeout = globalThis.clearTimeout;
+        if (typeof liveSetTimeout === "function") {
+            await new NativePromise((resolve, reject) => {
+                let done = false;
+                let handle;
+                let unsub = noop;
+                const onAbort = () => {
+                    if (done) return;
+                    done = true;
+                    if (typeof liveClearTimeout === "function") {
+                        try {
+                            liveClearTimeout(handle);
+                        } catch {
+                            // Ignore timer cancellation errors.
+                        }
+                    }
+                    let reason;
+                    try {
+                        reason = signal !== undefined ? signal.reason : undefined;
+                    } catch {
+                        reason = undefined;
+                    }
+                    reject(toCancelError(reason));
+                };
+                if (signal !== undefined) {
+                    try {
+                        if (typeof signal.onCancel === "function") {
+                            unsub = signal.onCancel(onAbort);
+                        } else if (typeof signal.addEventListener === "function") {
+                            signal.addEventListener("abort", onAbort, {
+                                __proto__: null,
+                                once: true,
+                            });
+                            unsub = () => {
+                                try {
+                                    signal.removeEventListener("abort", onAbort);
+                                } catch {
+                                    // Ignore listener removal errors.
+                                }
+                            };
+                        }
+                    } catch (err) {
+                        if (!done) {
+                            done = true;
+                            reject(err);
+                        }
+                        return;
+                    }
+                    if (done) return;
+                    try {
+                        if (signal.aborted) {
+                            onAbort();
+                            return;
+                        }
+                    } catch (err) {
+                        if (!done) {
+                            done = true;
+                            reject(err);
+                        }
+                        return;
+                    }
+                }
+                try {
+                    handle = liveSetTimeout(() => {
+                        if (done) return;
+                        done = true;
+                        try {
+                            unsub();
+                        } catch {
+                            // Ignore listener removal errors.
+                        }
+                        resolve(undefined);
+                    }, ms);
+                } catch (err) {
+                    if (!done) {
+                        done = true;
+                        try {
+                            unsub();
+                        } catch {
+                            // Ignore listener removal errors.
+                        }
+                        reject(err);
+                    }
+                }
+            });
+            return;
+        }
         if (ms === 0 && !hasTimers) {
             await promiseResolve(undefined);
             return;
@@ -2311,7 +2426,7 @@ function installVaelResilience(host) {
                         resolve({ aborted: true, reason });
                     });
                     if (done) return;
-                    attachPromiseObservation(
+                    const attached = attachPromiseHandlers(
                         operationPromise,
                         (val) => {
                             if (done) return;
@@ -2326,6 +2441,15 @@ function installVaelResilience(host) {
                             reject(err);
                         },
                     );
+                    if (!attached && !done) {
+                        done = true;
+                        unsub();
+                        reject(
+                            new NativeTypeError(
+                                "Pipeline operation promise could not be observed",
+                            ),
+                        );
+                    }
                 });
             }
 
@@ -2517,7 +2641,11 @@ function installVaelResilience(host) {
                         const sleepCancelSource = sleepLinked.source;
 
                         const sleeperFn = frame.execSleeper;
-                        if (sleeperFn === undefined && !hasTimers) {
+                        if (
+                            sleeperFn === undefined &&
+                            !hasTimers &&
+                            typeof globalThis.setTimeout !== "function"
+                        ) {
                             arrayPop(deadlines);
                             innerLinked.unlink();
                             sleepLinked.unlink();
@@ -2544,18 +2672,46 @@ function installVaelResilience(host) {
                         promiseThen(timerPromise, noop, noop);
 
                         try {
-                            const raced = await promiseRace([
-                                promiseThen(
+                            // Settle-once manual race: attach directly to the
+                            // inner and timer promises instead of racing
+                            // derived promises through `Promise.race`, so a
+                            // non-cooperative inner promise that stays
+                            // pending (or rejects long after the deadline)
+                            // can never strand or replace the timeout win.
+                            const raced = await new NativePromise((resolveRace) => {
+                                let raceDone = false;
+                                const winRace = (result) => {
+                                    if (raceDone) return;
+                                    raceDone = true;
+                                    resolveRace(result);
+                                };
+                                const attachedInner = attachPromiseHandlers(
                                     innerPromise,
-                                    (outcome) => ({ kind: "inner", outcome }),
-                                    (err) => ({ kind: "inner_err", err }),
-                                ),
-                                promiseThen(
+                                    (outcome) => winRace({ kind: "inner", outcome }),
+                                    (err) => winRace({ kind: "inner_err", err }),
+                                );
+                                if (!attachedInner) {
+                                    winRace({
+                                        kind: "timer_err",
+                                        err: new NativeTypeError(
+                                            "Pipeline inner promise could not be observed",
+                                        ),
+                                    });
+                                }
+                                const attachedTimer = attachPromiseHandlers(
                                     timerPromise,
-                                    () => ({ kind: "timeout" }),
-                                    (err) => ({ kind: "timer_err", err }),
-                                ),
-                            ]);
+                                    () => winRace({ kind: "timeout" }),
+                                    (err) => winRace({ kind: "timer_err", err }),
+                                );
+                                if (!attachedTimer) {
+                                    winRace({
+                                        kind: "timer_err",
+                                        err: new NativeTypeError(
+                                            "Pipeline timer promise could not be observed",
+                                        ),
+                                    });
+                                }
+                            });
 
                             if (raced.kind === "inner") {
                                 try {
@@ -2778,7 +2934,12 @@ function installVaelResilience(host) {
                         const maxHedges = p.maxHedges;
                         const delayMs = p.delayMs;
                         const sleeperFn = frame.execSleeper;
-                        if (delayMs > 0 && sleeperFn === undefined && !hasTimers) {
+                        if (
+                            delayMs > 0 &&
+                            sleeperFn === undefined &&
+                            !hasTimers &&
+                            typeof globalThis.setTimeout !== "function"
+                        ) {
                             throw new ConcurrencyError(
                                 "VAEL_CONCURRENCY_NO_TIMER",
                                 "Timers are not available in this runtime",
@@ -4013,7 +4174,7 @@ const __bundle = installVaelResilience({
   isNativePromise(v) {
     if (v === null || typeof v !== "object") return false;
     try {
-      _safePromiseThen(v, undefined, _noop);
+      _safePromiseThen(v, _noop, _noop);
       return true;
     } catch {
       return false;

@@ -5,7 +5,8 @@ namespace vaeljs.builtins
 
 pub const MOD_OS_PROC_JS: str = """
 import { UNIX, WINDOWS } from "vael:os";
-import { readTextFileSync, existsSync } from "vael:fs";
+import { readTextFileSync } from "vael:fs";
+function existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { execSync } from "vael:exec";
 
 const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
@@ -33,6 +34,29 @@ function _validatePid(pid, fnName) {
     throw new RangeError(fnName + " pid must be a positive integer");
   }
   return pid;
+}
+
+// vael:exec execSync returns an Output whose stdout/stderr are Uint8Array
+// (decodable via .text()); String(output) would yield comma-joined byte
+// numbers, so always decode through here before parsing command output.
+function _execText(res) {
+  if (!res) return "";
+  const out = res.stdout;
+  if (out instanceof Uint8Array) return new TextDecoder().decode(out);
+  if (typeof res.text === "function") {
+    try { return res.text(); } catch { return ""; }
+  }
+  return String(out || "");
+}
+
+function _execErrText(res) {
+  if (!res) return "";
+  const err = res.stderr;
+  if (err instanceof Uint8Array) return new TextDecoder().decode(err);
+  if (typeof res.errorText === "function") {
+    try { return res.errorText(); } catch { return ""; }
+  }
+  return String(err || "");
 }
 
 function _isExoticIterator(v) {
@@ -228,16 +252,22 @@ export function current() {
   if (arguments.length !== 0) {
     throw new TypeError("current takes no arguments");
   }
-  const fromOp = _tryOpProc("current");
-  if (fromOp && typeof fromOp === "object" && typeof fromOp.pid === "number" && fromOp.pid >= 1) {
-    return _freezeProcessInfo(fromOp);
-  }
+  // Prefer /proc/self: the host proc op only reports {pid,ppid,cwd,exe}
+  // (no name/uid/cmdline), which cannot satisfy ProcessInfo on its own.
   const selfInfo = _readProcDir("/proc/self");
   if (selfInfo !== null) return selfInfo;
+  const fromOp = _tryOpProc("current");
+  if (
+    fromOp && typeof fromOp === "object" && typeof fromOp.pid === "number" && fromOp.pid >= 1 &&
+    typeof fromOp.name === "string" && fromOp.name.length > 0 &&
+    (WINDOWS || typeof fromOp.uid === "number")
+  ) {
+    return _freezeProcessInfo(fromOp);
+  }
   try {
     const res = execSync("ps -o pid=,ppid=,uid=,comm= -p $$");
     if (res && res.code === 0) {
-      const line = String(res.stdout || "").trim();
+      const line = _execText(res).trim();
       const m = /^(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$/.exec(line);
       if (m) {
         return _freezeProcessInfo({
@@ -266,20 +296,26 @@ export function get(pid) {
     throw new TypeError("get takes 1 argument");
   }
   const p = _validatePid(pid, "get");
-  const fromOp = _tryOpProc("get", p);
-  if (fromOp === null) return null;
-  if (fromOp && typeof fromOp === "object" && typeof fromOp.pid === "number") {
-    return _freezeProcessInfo(fromOp);
-  }
+  // /proc/<pid> is authoritative when present. The host proc op ignores
+  // the requested pid and always describes the current process, so it
+  // must never answer for a different pid (e.g. a nonexistent one).
   const procInfo = _readProcDir("/proc/" + p);
   if (procInfo !== null) return procInfo;
   if (existsSync("/proc/self/stat")) {
     return null;
   }
+  const fromOp = _tryOpProc("get", p);
+  if (fromOp === null) return null;
+  if (
+    fromOp && typeof fromOp === "object" && fromOp.pid === p &&
+    typeof fromOp.name === "string" && fromOp.name.length > 0
+  ) {
+    return _freezeProcessInfo(fromOp);
+  }
   try {
     const res = execSync("ps -o pid=,ppid=,uid=,comm= -p " + p);
     if (res && res.code === 0) {
-      const line = String(res.stdout || "").trim();
+      const line = _execText(res).trim();
       const m = /^(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$/.exec(line);
       if (m) {
         return _freezeProcessInfo({
@@ -301,11 +337,11 @@ export function isRunning(pid) {
     throw new TypeError("isRunning takes 1 argument");
   }
   const p = _validatePid(pid, "isRunning");
-  const fromOp = _tryOpProc("is_running", p);
-  if (typeof fromOp === "boolean") return fromOp;
   if (existsSync("/proc/self/stat")) {
     return existsSync("/proc/" + p + "/stat");
   }
+  const fromOp = _tryOpProc("is_running", p);
+  if (typeof fromOp === "boolean") return fromOp;
   try {
     const res = execSync("kill -0 " + p);
     return Boolean(res && res.code === 0);
@@ -329,8 +365,8 @@ function _listAll() {
   let sawSelf = false;
   try {
     const res = execSync("ps -eo pid=,ppid=,uid=,comm=");
-    if (res && res.code === 0 && typeof res.stdout === "string") {
-      const lines = res.stdout.split(/\\r?\\n/);
+    if (res && res.code === 0) {
+      const lines = _execText(res).split(/\\r?\\n/);
       for (let i = 0; i < lines.length && out.length < 65536; i += 1) {
         const line = lines[i].trim();
         if (line.length === 0) continue;
@@ -462,6 +498,18 @@ const _freeze = Object.freeze;
 const _isArray = Array.isArray;
 
 const _VALID_VARIANTS = new Set(["desktop", "server", "domain-controller", "unknown"]);
+
+// vael:exec execSync stdout/stderr are Uint8Array; decode before parsing
+// (String() on them would produce comma-joined byte numbers).
+function _execText(res) {
+  if (!res) return "";
+  const out = res.stdout;
+  if (out instanceof Uint8Array) return new TextDecoder().decode(out);
+  if (typeof res.text === "function") {
+    try { return res.text(); } catch { return ""; }
+  }
+  return String(out || "");
+}
 
 function _freezeRelease(raw) {
   const info = _create(null);
@@ -776,16 +824,49 @@ export function release() {
   if (arguments.length !== 0) {
     throw new TypeError("release takes no arguments");
   }
+  // Real host architecture first (uname -m), then the vael:os arch import.
+  let architecture = "";
+  try {
+    const m = execSync("uname -m");
+    if (m && m.code === 0 && _execText(m).trim().length > 0) {
+      architecture = _execText(m).trim();
+    }
+  } catch { /* ignore */ }
+  if (architecture.length === 0 && typeof arch === "string" && arch.length > 0) {
+    architecture = arch;
+  }
   if (_op !== null) {
     try {
       const res = _op(37, "release");
-      if (typeof res === "string" && res.length > 0) {
-        const parsed = JSON.parse(res);
-        if (parsed && typeof parsed === "object" && typeof parsed.id === "string" && parsed.id.length > 0) {
-          return _freezeRelease(parsed);
-        }
-      } else if (res && typeof res === "object" && typeof res.id === "string" && res.id.length > 0) {
-        return _freezeRelease(res);
+      const parsed = typeof res === "string" && res.length > 0 ? JSON.parse(res) : res;
+      if (parsed && typeof parsed === "object" && typeof parsed.id === "string" && parsed.id.length > 0) {
+        // Host release_json uses uname/os-release field names
+        // ({sysname,release,version,machine,id,name,prettyName,versionId}),
+        // not OsRelease names: map machine -> architecture and
+        // release -> kernelVersion/build instead of reading them empty.
+        const kernelFromOp =
+          typeof parsed.kernelVersion === "string" && parsed.kernelVersion.length > 0
+            ? parsed.kernelVersion
+            : (typeof parsed.release === "string" ? parsed.release : "");
+        return _freezeRelease({
+          id: parsed.id,
+          idLike: parsed.idLike,
+          name: parsed.name,
+          prettyName: parsed.prettyName,
+          version: parsed.version,
+          versionId: parsed.versionId,
+          displayVersion: parsed.displayVersion,
+          codename: parsed.codename,
+          build: typeof parsed.build === "string" && parsed.build.length > 0 ? parsed.build : kernelFromOp,
+          ubr: parsed.ubr,
+          edition: parsed.edition,
+          variant: parsed.variant,
+          kernelVersion: kernelFromOp,
+          architecture:
+            typeof parsed.architecture === "string" && parsed.architecture.length > 0
+              ? parsed.architecture
+              : (typeof parsed.machine === "string" && parsed.machine.length > 0 ? parsed.machine : architecture),
+        });
       }
     } catch { /* fallback */ }
   }
@@ -795,16 +876,10 @@ export function release() {
   } catch {
     try {
       const u = execSync("uname -r");
-      if (u && u.code === 0) kernelVersion = String(u.stdout || "").trim();
+      if (u && u.code === 0) kernelVersion = _execText(u).trim();
     } catch { /* ignore */ }
   }
-  let architecture = arch || "x64";
-  try {
-    const m = execSync("uname -m");
-    if (m && m.code === 0 && String(m.stdout || "").trim().length > 0) {
-      architecture = String(m.stdout).trim();
-    }
-  } catch { /* ignore */ }
+  if (architecture.length === 0) architecture = "x64";
   if (LINUX) {
     let raw = null;
     try {
@@ -1247,7 +1322,31 @@ function _tryOpSysinfo(sub, arg) {
 }
 
 function _shellQuote(s) {
-  return "'" + String(s).replace(/'/g, "\\\\'") + "'";
+  // POSIX single-quoting: close ', escaped ', reopen '.
+  return "'" + String(s).split("'").join(String.fromCharCode(39, 92, 39, 39)) + "'";
+}
+
+// vael:exec execSync stdout/stderr are Uint8Array; decode before parsing
+// (String() on them would produce comma-joined byte numbers, which is
+// why df/ps/uname output previously looked like garbage here).
+function _execText(res) {
+  if (!res) return "";
+  const out = res.stdout;
+  if (out instanceof Uint8Array) return new TextDecoder().decode(out);
+  if (typeof res.text === "function") {
+    try { return res.text(); } catch { return ""; }
+  }
+  return String(out || "");
+}
+
+function _execErrText(res) {
+  if (!res) return "";
+  const err = res.stderr;
+  if (err instanceof Uint8Array) return new TextDecoder().decode(err);
+  if (typeof res.errorText === "function") {
+    try { return res.errorText(); } catch { return ""; }
+  }
+  return String(err || "");
 }
 
 export function hostname() {
@@ -1273,7 +1372,7 @@ export function hostname() {
   try {
     const res = execSync("hostname");
     if (res && res.code === 0) {
-      const h = String(res.stdout || "").trim();
+      const h = _execText(res).trim();
       if (h.length > 0) return h;
     }
   } catch { /* fallback */ }
@@ -1435,17 +1534,28 @@ export function diskUsage(path) {
   }
   const res = execSync("df -Pk -- " + _shellQuote(path));
   if (!res || res.code !== 0) {
-    throw new Error((res && res.stderr) ? String(res.stderr).trim() : ("diskUsage failed for " + path));
+    throw new Error(_execErrText(res).trim() || ("diskUsage failed for " + path));
   }
-  const lines = String(res.stdout || "").trim().split(/\\r?\\n/).slice(1);
+  const lines = _execText(res).trim().split(/\\r?\\n/).slice(1);
   const joined = lines.join(" ").trim();
-  const tokens = joined.split(/\\s+/);
-  if (tokens.length < 6) {
+  const tokens = joined.split(/\\s+/).filter((t) => t.length > 0);
+  // df -Pk columns: <filesystem> <1K-blocks> <used> <available> <cap%> <mount>.
+  // The filesystem/mount fields may contain spaces or wrap onto their own
+  // line, so anchor on the first run of three integer columns followed by
+  // a percentage token instead of assuming fixed positions 1..3.
+  let numIdx = -1;
+  for (let i = 0; i + 3 < tokens.length; i += 1) {
+    if (/^\\d+$/.test(tokens[i]) && /^\\d+$/.test(tokens[i + 1]) && /^\\d+$/.test(tokens[i + 2]) && /^\\d+%$/.test(tokens[i + 3])) {
+      numIdx = i;
+      break;
+    }
+  }
+  if (numIdx < 0) {
     throw new Error("Unexpected df output for " + path);
   }
-  const totalBlocks = parseInt(tokens[1], 10);
-  const usedBlocks = parseInt(tokens[2], 10);
-  const availBlocks = parseInt(tokens[3], 10);
+  const totalBlocks = parseInt(tokens[numIdx], 10);
+  const usedBlocks = parseInt(tokens[numIdx + 1], 10);
+  const availBlocks = parseInt(tokens[numIdx + 2], 10);
   const totalBytes = Math.max(1, totalBlocks * 1024);
   const availableBytes = Math.max(0, Math.min(totalBytes, availBlocks * 1024));
   const freeBytes = Math.max(0, Math.min(totalBytes, totalBytes - usedBlocks * 1024));
@@ -1541,8 +1651,8 @@ export function networkInterfaces() {
   const byName = _create(null);
   try {
     const linkRes = execSync("ip -o link show");
-    if (linkRes && linkRes.code === 0 && typeof linkRes.stdout === "string") {
-      const lines = linkRes.stdout.split(/\\r?\\n/);
+    if (linkRes && linkRes.code === 0) {
+      const lines = _execText(linkRes).split(/\\r?\\n/);
       for (let i = 0; i < lines.length; i += 1) {
         const m = /^\\d+:\\s+([^:@]+)[@:]/.exec(lines[i].trim());
         if (!m) continue;
@@ -1554,8 +1664,8 @@ export function networkInterfaces() {
   } catch { /* ignore */ }
   try {
     const addrRes = execSync("ip -o addr show");
-    if (addrRes && addrRes.code === 0 && typeof addrRes.stdout === "string") {
-      const lines = addrRes.stdout.split(/\\r?\\n/);
+    if (addrRes && addrRes.code === 0) {
+      const lines = _execText(addrRes).split(/\\r?\\n/);
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i].trim();
         if (!line) continue;
@@ -1628,12 +1738,13 @@ function _freezeGroup(raw) {
 function _freezeUser(raw) {
   const u = _create(null);
   u.username = String(raw.username || "");
-  u.uid = typeof raw.uid === "number" && Number.isSafeInteger(raw.uid) ? raw.uid : null;
-  u.gid = typeof raw.gid === "number" && Number.isSafeInteger(raw.gid) ? raw.gid : null;
+  u.uid = typeof raw.uid === "number" && Number.isSafeInteger(raw.uid) && raw.uid >= 0 ? raw.uid : null;
+  u.gid = typeof raw.gid === "number" && Number.isSafeInteger(raw.gid) && raw.gid >= 0 ? raw.gid : null;
   u.sid = typeof raw.sid === "string" ? raw.sid : null;
   u.domain = typeof raw.domain === "string" ? raw.domain : null;
   u.fullName = typeof raw.fullName === "string" ? raw.fullName : null;
-  u.homeDir = typeof raw.homeDir === "string" ? raw.homeDir : null;
+  // Host user_json spells this "homedir"; passwd rows use "homeDir".
+  u.homeDir = typeof raw.homeDir === "string" ? raw.homeDir : (typeof raw.homedir === "string" ? raw.homedir : null);
   u.shell = typeof raw.shell === "string" ? raw.shell : null;
   u.primaryGroup = raw.primaryGroup && typeof raw.primaryGroup === "object" ? _freezeGroup(raw.primaryGroup) : null;
   return _freeze(u);
@@ -1647,6 +1758,18 @@ function _tryOpUser(sub, arg) {
     if (res !== undefined) return res;
   } catch { /* fallback */ }
   return undefined;
+}
+
+// vael:exec execSync stdout is Uint8Array; decode before parsing it as
+// text (String() on it would yield comma-joined byte numbers).
+function _execText(res) {
+  if (!res) return "";
+  const out = res.stdout;
+  if (out instanceof Uint8Array) return new TextDecoder().decode(out);
+  if (typeof res.text === "function") {
+    try { return res.text(); } catch { return ""; }
+  }
+  return String(out || "");
 }
 
 function _readEtcPasswd() {
@@ -1735,7 +1858,7 @@ function _readSelfIds() {
     try {
       const u = execSync("id -u");
       if (u && u.code === 0) {
-        const parsed = parseInt(String(u.stdout).trim(), 10);
+        const parsed = parseInt(_execText(u).trim(), 10);
         if (Number.isSafeInteger(parsed) && parsed >= 0) {
           uid = parsed;
           euid = parsed;
@@ -1747,7 +1870,7 @@ function _readSelfIds() {
     try {
       const g = execSync("id -g");
       if (g && g.code === 0) {
-        const parsed = parseInt(String(g.stdout).trim(), 10);
+        const parsed = parseInt(_execText(g).trim(), 10);
         if (Number.isSafeInteger(parsed) && parsed >= 0) {
           gid = parsed;
           egid = parsed;
@@ -1813,8 +1936,8 @@ export function current() {
   let uname = "user";
   try {
     const r = execSync("id -un");
-    if (r && r.code === 0 && String(r.stdout || "").trim().length > 0) {
-      uname = String(r.stdout).trim();
+    if (r && r.code === 0 && _execText(r).trim().length > 0) {
+      uname = _execText(r).trim();
     }
   } catch { /* ignore */ }
   return _freezeUser({
@@ -1845,7 +1968,13 @@ export function lookup(idOrName) {
   if (key === "") return null;
   const fromOp = _tryOpUser("lookup", key);
   if (fromOp === null) return null;
-  if (fromOp && typeof fromOp === "object" && typeof fromOp.username === "string") {
+  // The host user op ignores the requested key and always returns the
+  // current user, so only accept it when it actually matches the lookup;
+  // otherwise an unknown account would wrongly resolve to the caller.
+  if (
+    fromOp && typeof fromOp === "object" && typeof fromOp.username === "string" && fromOp.username.length > 0 &&
+    ((typeof key === "number" && fromOp.uid === key) || (typeof key === "string" && fromOp.username === key))
+  ) {
     return _freezeUser(fromOp);
   }
   const passwd = _readEtcPasswd();
@@ -1884,7 +2013,12 @@ export function lookupGroup(idOrName) {
   if (key === "") return null;
   const fromOp = _tryOpUser("lookupGroup", key);
   if (fromOp === null) return null;
-  if (fromOp && typeof fromOp === "object" && typeof fromOp.name === "string") {
+  // Same host-op caveat as lookup(): the user payload has no group
+  // "name" at all, and must only be accepted on an exact match.
+  if (
+    fromOp && typeof fromOp === "object" && typeof fromOp.name === "string" && fromOp.name.length > 0 &&
+    ((typeof key === "number" && fromOp.gid === key) || (typeof key === "string" && fromOp.name === key))
+  ) {
     return _freezeGroup(fromOp);
   }
   const grpList = _readEtcGroup();
@@ -1973,7 +2107,7 @@ export function isElevated() {
 
 pub const MOD_OS_SERVICE_JS: str = """
 import { LINUX, DARWIN } from "vael:os";
-import { existsSync } from "vael:fs";
+function existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { execSync } from "vael:exec";
 
 const _create = Object.create;

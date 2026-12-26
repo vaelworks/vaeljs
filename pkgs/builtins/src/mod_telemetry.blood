@@ -542,7 +542,7 @@ function installVaelTelemetry(host, promiseHooks) {
     // injection in `__init` below, and for provider/lifecycle continuations.
     // Microtask scheduling goes through the bootstrap carrier, never a
     // factory-time `globalThis.queueMicrotask` capture.
-    const bootPromiseThen = P.promiseThen || Function.prototype.call.bind(Promise.prototype.then);
+    const bootPromiseThenRaw = P.promiseThen || Function.prototype.call.bind(Promise.prototype.then);
     const PromiseCtor = P.Promise || Promise;
     const promiseResolve = P.promiseResolve || Function.prototype.call.bind(Promise.resolve, Promise);
     const arrayPush = P.arrayPush || Function.prototype.call.bind(Array.prototype.push);
@@ -688,53 +688,254 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         return p;
     }
-    // Async adoption is the only path that survives a frozen or sealed
-    // native promise under a poisoned `Promise[Symbol.species]`:
-    // ECMA-262 `Await` performs `PerformPromiseThen` on the awaited
-    // promise with no result capability, so it never invokes
-    // `SpeciesConstructor`/`Promise[Symbol.species]` and never mutates
-    // (guards) the awaited promise — `guardPromise` silently fails on
-    // a frozen promise, after which `new PromiseCtor(r => r(pending))`
-    // or `bootPromiseThen(pending, ...)` would consult species via
-    // `Promise.prototype.then`. The returned outer promise is a fresh
-    // async promise, guarded by callers via `guardPromise` so later
-    // `.then`/`await` species lookups on it fall back to intrinsic
-    // Promise. `isThenableResult` gates the `await`, so a non-thenable
-    // (including one merely inheriting a poisoned
+    // Species-neutralized synchronous registration. Engines resolve a
+    // promise's `constructor[Symbol.species]` when creating the derived
+    // promise for `.then`/await-capability registration, and a frozen
+    // flush promise cannot be guarded (`guardPromise` silently fails),
+    // so neither `await pending` nor `bootPromiseThen` on it is safe
+    // under a throwing/hijacking `Promise[Symbol.species]`. Temporarily
+    // replacing the species on the captured intrinsic Promise for the
+    // duration of one synchronous registration (derived-promise creation
+    // plus reaction registration, both synchronous) makes that
+    // registration fall back to the intrinsic Promise; the guest-visible
+    // descriptor is restored in the same synchronous segment, before any
+    // guest code can observe the swap, and reactions already registered
+    // settle later without consulting species again.
+    //
+    // The constructor the engine actually consults is NOT necessarily
+    // the captured intrinsic: `node:util` loads after this module and
+    // replaces `globalThis.Promise` with its tracked wrapper
+    // (`_TrackedPromiseCtor`, whose prototype chain inherits the
+    // intrinsic statics and whose object is installed as
+    // `Promise.prototype.constructor`). Derived-promise creation then
+    // reads `globalThis.Promise[Symbol.species]` /
+    // `promise.constructor[Symbol.species]` on the TRACKED wrapper, so
+    // a guest poison planted on the global Promise is invisible to a
+    // swap that only touches the intrinsic. Neutralize every candidate
+    // constructor — the intrinsic, the current global Promise (if
+    // different), and the prototype's `constructor` (if different) —
+    // and restore each one's own descriptor (or delete the temporary
+    // own shadow, returning an inheriting wrapper to its inherited
+    // species) in the same synchronous segment.
+    const speciesSymbol = Symbol.species;
+    function withSafeSpecies(fn) {
+        if (!speciesSymbol || typeof PromiseCtor !== "function") return fn();
+        const targets = [];
+        const addTarget = (candidate) => {
+            if (typeof candidate !== "function" && !candidate) return;
+            for (let i = 0; i < targets.length; i += 1) {
+                if (targets[i] === candidate) return;
+            }
+            arrayPush(targets, candidate);
+        };
+        addTarget(PromiseCtor);
+        try {
+            addTarget(globalThis.Promise);
+        } catch {
+            // A throwing global accessor cannot be swapped; the
+            // intrinsic swap above still covers guarded promises.
+        }
+        try {
+            const proto = PromiseCtor.prototype;
+            if (proto) addTarget(proto.constructor);
+        } catch {
+            // A throwing `constructor` accessor cannot be swapped; the
+            // global-Promise swap above covers the tracked wrapper,
+            // whose prototype is the intrinsic prototype.
+        }
+        const installed = [];
+        for (let ti = 0; ti < targets.length; ti += 1) {
+            const target = targets[ti];
+            let saved = null;
+            let ok = false;
+            try {
+                saved = getOwnPropertyDescriptor(target, speciesSymbol);
+                defineProperty(target, speciesSymbol, {
+                    value: PromiseCtor, writable: true, enumerable: false, configurable: true,
+                });
+                ok = true;
+            } catch {
+                ok = false;
+            }
+            if (ok) arrayPush(installed, [target, saved]);
+        }
+        try {
+            return fn();
+        } finally {
+            for (let ri = installed.length - 1; ri >= 0; ri -= 1) {
+                const target = installed[ri][0];
+                const saved = installed[ri][1];
+                try {
+                    if (saved) defineProperty(target, speciesSymbol, saved);
+                    else delete target[speciesSymbol];
+                } catch {
+                    // Best effort restore; registration already happened.
+                }
+            }
+        }
+    }
+    // Every internal reaction registration goes through this wrapper:
+    // the promise is guarded (own undefined constructor where possible)
+    // and registration runs under a neutralized species, so neither a
+    // throwing/hijacking `Promise[Symbol.species]` nor a frozen flush
+    // promise can hijack or break derived-promise creation. Call sites
+    // that already wrap in `withSafeSpecies` nest harmlessly (the inner
+    // swap saves and restores the already-swapped descriptor).
+    function bootPromiseThen(promise, onFulfilled, onRejected) {
+        return withSafeSpecies(() => bootPromiseThenRaw(guardPromise(promise), onFulfilled, onRejected));
+    }
+    // Manual adoption (never `await`, never resolving a fresh promise
+    // with the pending value outside `withSafeSpecies`): reactions are
+    // registered on the pending promise itself through the boot-captured
+    // `then` under a neutralized species, so a frozen/sealed flush
+    // promise under a poisoned species still settles this promise with
+    // the exact flush outcome. `isThenableResult` gates registration, so
+    // a non-thenable (including one merely inheriting a poisoned
     // `Object.prototype.then`) is never awaited.
-    async function adoptThenable(value) {
-        if (isThenableResult(value)) {
-            const result = await value;
+    function adoptThenable(value) {
+        if (!isThenableResult(value)) {
+            if (value && (typeof value === "object" || typeof value === "function")) {
+                try {
+                    if (typeof value.then === "function") return resolvedPromise();
+                } catch {
+                    return resolvedPromise();
+                }
+            }
+            return withSafeSpecies(
+                () => guardPromise(new PromiseCtor((resolve) => { resolve(value); })),
+            );
+        }
+        let doResolve = null;
+        let doReject = null;
+        const out = guardPromise(new PromiseCtor((resolve, reject) => {
+            doResolve = resolve;
+            doReject = reject;
+        }));
+        const onFulfilled = (result) => {
             // A fulfilled plain object is safe to return normally, but
-            // under a poisoned `Object.prototype.then` the async
-            // resolution would call that inherited `then` and reject.
-            // Degrade to `undefined` in that poison-only case (flush
-            // callers ignore the value); normally the value is kept.
+            // under a poisoned `Object.prototype.then` resolving with it
+            // would call that inherited `then` and reject. Degrade to
+            // `undefined` in that poison-only case (flush callers ignore
+            // the value); normally the value is kept.
             if (result && (typeof result === "object" || typeof result === "function")
                 && !isThenableResult(result)) {
                 try {
-                    if (typeof result.then === "function") return undefined;
+                    if (typeof result.then === "function") {
+                        withSafeSpecies(() => doResolve(undefined));
+                        return;
+                    }
                 } catch {
-                    return undefined;
+                    withSafeSpecies(() => doResolve(undefined));
+                    return;
                 }
             }
-            return result;
-        }
-        if (value && (typeof value === "object" || typeof value === "function")) {
+            withSafeSpecies(() => doResolve(result));
+        };
+        const onRejected = (reason) => {
+            withSafeSpecies(() => doReject(reason));
+        };
+        try {
+            withSafeSpecies(() => {
+                const derived = bootPromiseThen(guardPromise(value), onFulfilled, onRejected);
+                if (derived) {
+                    try {
+                        bootPromiseThen(guardPromise(derived), undefined, () => {});
+                    } catch { /* best effort swallow */ }
+                }
+            });
+        } catch {
+            // Custom (non-native) thenable: `Promise.prototype.then`
+            // rejects it synchronously. Adopt it through a native wrapper
+            // promise resolved with it under a neutralized species, then
+            // register the same reactions on the wrapper.
             try {
-                if (typeof value.then === "function") return undefined;
-            } catch {
-                return undefined;
+                const wrapper = withSafeSpecies(
+                    () => guardPromise(new PromiseCtor((resolve) => { resolve(value); })),
+                );
+                withSafeSpecies(() => {
+                    const derived = bootPromiseThen(wrapper, onFulfilled, onRejected);
+                    if (derived) {
+                        try {
+                            bootPromiseThen(guardPromise(derived), undefined, () => {});
+                        } catch { /* best effort swallow */ }
+                    }
+                });
+            } catch (err) {
+                onRejected(err);
             }
         }
-        return value;
+        return out;
     }
-    async function settleAfterFlush(pending, closeFn) {
-        try {
-            if (isThenableResult(pending)) await pending;
-        } finally {
-            closeFn();
+    function settleAfterFlush(pending, closeFn) {
+        if (!isThenableResult(pending)) {
+            try {
+                closeFn();
+            } catch (err) {
+                return rejectedPromise(err);
+            }
+            return resolvedPromise();
         }
+        let doResolve = null;
+        let doReject = null;
+        const out = guardPromise(new PromiseCtor((resolve, reject) => {
+            doResolve = resolve;
+            doReject = reject;
+        }));
+        let settled = false;
+        const finish = (isError, outcome) => {
+            if (settled) return;
+            settled = true;
+            let closeErr = null;
+            let closeThrew = false;
+            try {
+                closeFn();
+            } catch (err) {
+                closeThrew = true;
+                closeErr = err;
+            }
+            if (closeThrew) {
+                withSafeSpecies(() => doReject(closeErr));
+            } else if (isError) {
+                withSafeSpecies(() => doReject(outcome));
+            } else {
+                withSafeSpecies(() => doResolve(undefined));
+            }
+        };
+        try {
+            withSafeSpecies(() => {
+                const derived = bootPromiseThen(
+                    guardPromise(pending),
+                    (v) => finish(false, v),
+                    (e) => finish(true, e),
+                );
+                if (derived) {
+                    try {
+                        bootPromiseThen(guardPromise(derived), undefined, () => {});
+                    } catch { /* best effort swallow */ }
+                }
+            });
+        } catch (err) {
+            try {
+                const wrapper = withSafeSpecies(
+                    () => guardPromise(new PromiseCtor((resolve) => { resolve(pending); })),
+                );
+                withSafeSpecies(() => {
+                    const derived = bootPromiseThen(
+                        wrapper,
+                        (v) => finish(false, v),
+                        (e) => finish(true, e),
+                    );
+                    if (derived) {
+                        try {
+                            bootPromiseThen(guardPromise(derived), undefined, () => {});
+                        } catch { /* best effort swallow */ }
+                    }
+                });
+            } catch {
+                finish(true, err);
+            }
+        }
+        return out;
     }
     function bootResolved(value) {
         return guardPromise(adoptThenable(value));
@@ -913,6 +1114,16 @@ function installVaelTelemetry(host, promiseHooks) {
     //     which composes with node:async_hooks' own patch when both wrap.
     let currentCtx = undefined;
     let carrierUsesHooks = false;
+    // Monotonic installation counter for auxiliary wrapper boundaries
+    // (patched then/timer/queueMicrotask/Promise.resolve callbacks).
+    // Reinstall and deferred-cleanup jobs capture the counter when
+    // scheduled and apply only if it is unchanged when they run: under
+    // the Lite host, jobs queued in one turn can run after a sibling
+    // scope installed its context in a later turn, and a stale
+    // reinstall/cleanup must never clobber that sibling's pending
+    // continuation. Subscriber restores from the native promise hooks
+    // do not increment it (they run at every reaction job by design).
+    let carrierInstallSeq = 0;
     const carrierStates = new makeWeakMap();
     const origSetTimeoutForSpin = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
     const carrierAls = typeof host.AsyncLocalStorage === "function"
@@ -931,33 +1142,114 @@ function installVaelTelemetry(host, promiseHooks) {
     // of [als, store, enabled] triples (never a Map, whose live `size`
     // a guest could observe), read through the _store/_enabled fields
     // the node_core implementation maintains.
-    function alsSnapshot() {
-        const out = [];
-        let reg = null;
+    function alsRegistryObject() {
         try {
-            reg = globalThis[Symbol.for("vael.als.enabledStores")];
+            const reg = globalThis[Symbol.for("vael.als.enabledStores")];
+            return reg && (typeof reg === "object" || typeof reg === "function") ? reg : null;
         } catch {
-            return out;
+            return null;
         }
-        if (!reg || (typeof reg !== "object" && typeof reg !== "function")) return out;
+    }
+    // The node:async_hooks implementation deletes an instance from the
+    // shared registry when an inner `run`/`exit` sync-exits with a
+    // disabled previous state, even when an outer `run` (or an `exit`
+    // finally) has just restored that instance as enabled with the outer
+    // store. Snapshots taken through the registry alone then miss the
+    // instance entirely, and a restore against such a snapshot writes
+    // `undefined` over the live outer store. Remember every instance
+    // ever observed in the registry (WeakRef where available, so dead
+    // instances are prunable on the next snapshot) and snapshot those
+    // too, reading `_store`/`_enabled` straight off the instance.
+    const knownAlsRefs = [];
+    const knownAlsSet = new makeWeakSet();
+    const WeakRefCtorForAls = typeof WeakRef === "function" ? WeakRef : null;
+    function rememberAls(als) {
+        if (!als || (typeof als !== "object" && typeof als !== "function")) return;
         try {
-            for (const als of reg) {
-                try {
-                    arrayPush(out, [als, als._store, als._enabled]);
-                } catch {
-                    // Skip an unreadable registry entry.
-                }
-            }
+            if (weakHas(knownAlsSet, als) === true) return;
+            weakAdd(knownAlsSet, als);
         } catch {
-            // A hostile registry shape yields an empty snapshot.
+            return;
+        }
+        try {
+            arrayPush(knownAlsRefs, WeakRefCtorForAls ? new WeakRefCtorForAls(als) : als);
+        } catch {
+            // Remembering is best effort.
+        }
+        maybeWrapAlsPrototype(als);
+    }
+    function knownAlsInstances() {
+        const liveRefs = [];
+        const out = [];
+        for (let i = 0; i < knownAlsRefs.length; i += 1) {
+            const ref = knownAlsRefs[i];
+            let als = null;
+            try {
+                als = WeakRefCtorForAls ? ref.deref() : ref;
+            } catch {
+                als = null;
+            }
+            if (als) {
+                arrayPush(liveRefs, ref);
+                arrayPush(out, als);
+            }
+        }
+        if (liveRefs.length !== knownAlsRefs.length) {
+            knownAlsRefs.length = 0;
+            for (let i = 0; i < liveRefs.length; i += 1) arrayPush(knownAlsRefs, liveRefs[i]);
         }
         return out;
     }
+    function alsSnapshot() {
+        const out = [];
+        const seen = [];
+        const pushEntry = (als) => {
+            for (let i = 0; i < seen.length; i += 1) {
+                if (seen[i] === als) return;
+            }
+            arrayPush(seen, als);
+            try {
+                arrayPush(out, [als, als._store, als._enabled]);
+            } catch {
+                // Skip an unreadable entry.
+            }
+        };
+        const reg = alsRegistryObject();
+        if (reg) {
+            try {
+                for (const als of reg) {
+                    rememberAls(als);
+                    pushEntry(als);
+                }
+            } catch {
+                // A hostile registry shape yields only known entries.
+            }
+        }
+        const known = knownAlsInstances();
+        for (let i = 0; i < known.length; i += 1) pushEntry(known[i]);
+        return out;
+    }
+    let alsExitDepth = 0;
+    function alsSnapshotHasEnabled(snapshot) {
+        if (alsExitDepth > 0) return snapshot.length > 0;
+        for (let i = 0; i < snapshot.length; i += 1) {
+            if (snapshot[i][2] === true) return true;
+        }
+        return false;
+    }
     function alsApply(snapshot) {
         for (let i = 0; i < snapshot.length; i += 1) {
+            const als = snapshot[i][0];
             try {
-                snapshot[i][0]._store = snapshot[i][1];
-                snapshot[i][0]._enabled = snapshot[i][2];
+                als._store = snapshot[i][1];
+                als._enabled = snapshot[i][2];
+                rememberAls(als);
+                if (snapshot[i][2] === true) {
+                    const reg = alsRegistryObject();
+                    if (reg) {
+                        try { setAdd(reg, als); } catch { /* not a Set registry */ }
+                    }
+                }
             } catch {
                 // Best effort: one broken store must not block the rest.
             }
@@ -979,12 +1271,323 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
                 als._store = prevStore;
                 als._enabled = prevEnabled;
+                rememberAls(als);
+                if (prevEnabled === true) {
+                    const reg = alsRegistryObject();
+                    if (reg) {
+                        try { setAdd(reg, als); } catch { /* not a Set registry */ }
+                    }
+                }
             } catch {
                 // Best effort restore.
             }
         }
     }
+    // Rebind for `_store`-style node ALS instances. Their `run`/`exit`
+    // restore `_store` synchronously at sync exit, so the store of an
+    // enclosing run is gone from the instance by the time an inner
+    // promise settles, and the engine's internal await continuation
+    // (which bypasses the patched `then`) resumes with whatever the
+    // deferred cleanups left. Wrapping the prototype's `run`/`exit`
+    // once lets us snapshot the ALS state before the call and register
+    // — before the caller can register its own continuation — a
+    // reaction on the returned native promise that re-applies that
+    // snapshot for the caller's continuation, then unwinds behind it.
+    // A per-promise token makes the outermost (last) wrap win when the
+    // same promise is returned through nested run/exit calls. Only
+    // genuine native promises are touched (`instanceof` never reads
+    // `then`), so return identity and then-getter laziness are preserved;
+    // instances without own `_store`/`_enabled` fields (linked-list ALS)
+    // are never wrapped.
+    const wrappedAlsPrototypes = new makeWeakSet();
+    const alsRebindTokens = new makeWeakMap();
+    const alsRebindApplied = [];
+    // A rebind reaction's "previous" snapshot may itself be state an
+    // earlier rebind applied for a nested returned promise (e.g. the
+    // outer als.run rebind reacting after the inner exit rebind already
+    // restored the outer store for its continuation). Restoring that
+    // transient state in cleanup would leak it. Resolve each entry
+    // back through the latest matching applied record to the state that
+    // preceded any rebind apply.
+    function resolveRebindPrev(nowAls) {
+        const out = [];
+        for (let i = 0; i < nowAls.length; i += 1) {
+            let resolved = nowAls[i];
+            for (let guard = 0; guard < alsRebindApplied.length + 1; guard += 1) {
+                let next = null;
+                for (let k = alsRebindApplied.length - 1; k >= 0; k -= 1) {
+                    const rec = alsRebindApplied[k];
+                    let appliedEntry = null;
+                    let prevEntry = null;
+                    for (let j = 0; j < rec.snapshotBefore.length; j += 1) {
+                        if (rec.snapshotBefore[j][0] === resolved[0]) appliedEntry = rec.snapshotBefore[j];
+                    }
+                    if (!appliedEntry) continue;
+                    if (appliedEntry[1] !== resolved[1] || appliedEntry[2] !== resolved[2]) continue;
+                    for (let j = 0; j < rec.nowAls.length; j += 1) {
+                        if (rec.nowAls[j][0] === resolved[0]) prevEntry = rec.nowAls[j];
+                    }
+                    if (prevEntry) next = prevEntry;
+                    break;
+                }
+                if (!next || next === resolved) break;
+                resolved = next;
+            }
+            arrayPush(out, resolved);
+        }
+        return out;
+    }
+    // For a patched-`then` wrapper reacting to a promise returned
+    // through als.run/exit: the engine may call the patched `then`
+    // after the synchronous segment that suspended the awaiting scope
+    // (e.g. after the outer run's sync-exit restored the store), so the
+    // wrapper's captured ALS snapshot can be stale-idle while the
+    // winning rebind reaction for that same promise has just applied
+    // the true caller snapshot. The applied snapshot wins per-entry.
+    function alsWithRebindApplied(capturedAls, promiseObj) {
+        if (!promiseObj || (typeof promiseObj !== "object" && typeof promiseObj !== "function")) {
+            return capturedAls;
+        }
+        let tok = null;
+        try {
+            tok = weakMapGet(alsRebindTokens, promiseObj) || null;
+        } catch {
+            return capturedAls;
+        }
+        if (!tok || !tok.appliedSnapshot || tok.appliedSeq !== tok.seq) return capturedAls;
+        const applied = tok.appliedSnapshot;
+        const out = [];
+        for (let i = 0; i < capturedAls.length; i += 1) {
+            let entry = capturedAls[i];
+            for (let j = 0; j < applied.length; j += 1) {
+                if (applied[j][0] === entry[0]) {
+                    entry = applied[j];
+                    break;
+                }
+            }
+            arrayPush(out, entry);
+        }
+        for (let j = 0; j < applied.length; j += 1) {
+            let found = false;
+            for (let i = 0; i < capturedAls.length; i += 1) {
+                if (capturedAls[i][0] === applied[j][0]) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) arrayPush(out, applied[j]);
+        }
+        return out;
+    }
+    function rebindAlsReturnedPromise(result, snapshotBefore, callAls, callStore, callEnabled) {
+        if (!result || typeof result !== "object") return;
+        let isNative = false;
+        try {
+            isNative = result instanceof PromiseCtor;
+        } catch {
+            isNative = false;
+        }
+        if (!isNative) return;
+        let token = null;
+        try {
+            token = weakMapGet(alsRebindTokens, result) || null;
+            if (!token) {
+                token = { seq: 0, appliedSnapshot: null, appliedSeq: 0, callStates: [] };
+                weakMapSet(alsRebindTokens, result, token);
+            }
+            token.seq += 1;
+            if (callAls) arrayPush(token.callStates, [callAls, callStore, callEnabled]);
+        } catch {
+            return;
+        }
+        const mySeq = token.seq;
+        // Skip restoring an entry only when a DIFFERENT enabled sibling
+        // scope currently owns that ALS instance; an inactive/disabled
+        // instance (already cleaned up) or a matching inner call state
+        // must still accept the outer snapshot.
+        const matchesCallState = (als, curStore, curEnabled) => {
+            if (curEnabled !== true && alsExitDepth === 0) return true;
+            let sawAls = false;
+            for (let ci = 0; ci < token.callStates.length; ci += 1) {
+                const st = token.callStates[ci];
+                if (st[0] !== als) continue;
+                sawAls = true;
+                if (st[1] === curStore && st[2] === curEnabled) return true;
+            }
+            return !sawAls;
+        };
+        const isFinishedCallState = (entry) => {
+            for (let ci = 0; ci < token.callStates.length; ci += 1) {
+                const st = token.callStates[ci];
+                if (st[0] === entry[0] && st[1] === entry[1] && st[2] === entry[2]) return true;
+            }
+            return false;
+        };
+        const reaction = () => {
+            if (token.seq !== mySeq) return;
+            const rawNow = alsSnapshot();
+            const targetSnap = [];
+            for (let si = 0; si < snapshotBefore.length; si += 1) {
+                const entry = snapshotBefore[si];
+                const als = entry[0];
+                let curStore;
+                let curEnabled = false;
+                try {
+                    curStore = als._store;
+                    curEnabled = als._enabled;
+                } catch {
+                    continue;
+                }
+                if (!matchesCallState(als, curStore, curEnabled)) continue;
+                arrayPush(targetSnap, entry);
+            }
+            if (targetSnap.length === 0) return;
+            const inTarget = (entry) => {
+                for (let ti = 0; ti < targetSnap.length; ti += 1) {
+                    const t = targetSnap[ti];
+                    if (t[0] === entry[0] && t[1] === entry[1] && t[2] === entry[2]) return true;
+                }
+                return false;
+            };
+            const resolvedNow = resolveRebindPrev(rawNow);
+            const nowAls = [];
+            for (let ni = 0; ni < resolvedNow.length; ni += 1) {
+                const e = resolvedNow[ni];
+                // Do not let cleanup resurrect a finished inner call's store.
+                arrayPush(nowAls, isFinishedCallState(e) && !inTarget(e) ? [e[0], undefined, false] : e);
+            }
+            token.appliedSnapshot = targetSnap;
+            token.appliedSeq = mySeq;
+            if (alsRebindApplied.length > 1024) alsRebindApplied.length = 0;
+            arrayPush(alsRebindApplied, { snapshotBefore: targetSnap, nowAls });
+            alsApply(targetSnap);
+            // Delay cleanup by two promise microtask hops so QuickJS's
+            // two-hop `await` continuation observes the rebound snapshot.
+            scheduleBootMicrotask(() => {
+                scheduleBootMicrotask(() => {
+                    if (token.seq !== mySeq) return;
+                    alsRestoreIfCurrent(targetSnap, nowAls);
+                });
+            });
+        };
+        try {
+            withSafeSpecies(() => {
+                const derived = bootPromiseThen(guardPromise(result), reaction, reaction);
+                if (derived) {
+                    try {
+                        bootPromiseThen(guardPromise(derived), undefined, () => {});
+                    } catch { /* best effort swallow */ }
+                }
+            });
+        } catch {
+            // Best effort rebind.
+        }
+    }
+    function maybeWrapAlsPrototype(als) {
+        let proto = null;
+        try {
+            proto = objectGetPrototypeOf(als);
+        } catch {
+            return;
+        }
+        if (!proto || (typeof proto !== "object" && typeof proto !== "function")) return;
+        try {
+            if (weakHas(wrappedAlsPrototypes, proto) === true) return;
+        } catch {
+            return;
+        }
+        try {
+            if (!hasOwn(als, "_store") || !hasOwn(als, "_enabled")) return;
+        } catch {
+            return;
+        }
+        let origRun = null;
+        let origExit = null;
+        try {
+            origRun = proto.run;
+            origExit = proto.exit;
+        } catch {
+            return;
+        }
+        if (typeof origRun !== "function" || typeof origExit !== "function") return;
+        // `alsSnapshot()` only sees instances currently published in
+        // the enabled-stores registry (or remembered from an earlier
+        // snapshot). A fresh instance's first `run`/`exit` therefore
+        // snapshots WITHOUT its own pre-call entry, and the rebind
+        // reaction would re-apply an empty snapshot — leaving the
+        // inner store in place for the caller's continuation.
+        // Capture this instance's own pre-call fields directly and
+        // splice them into the snapshot when no entry for it exists.
+        function snapshotBeforeCall(als) {
+            const snapshot = alsSnapshot();
+            try {
+                if (als && (typeof als === "object" || typeof als === "function")
+                    && hasOwn(als, "_store") && hasOwn(als, "_enabled")) {
+                    let found = false;
+                    for (let i = 0; i < snapshot.length; i += 1) {
+                        if (snapshot[i][0] === als) found = true;
+                    }
+                    if (!found) arrayPush(snapshot, [als, als._store, als._enabled]);
+                }
+            } catch {
+                // Best effort: the registry snapshot still applies.
+            }
+            return snapshot;
+        }
+        const wrappedRun = function (...args) {
+            ensureTelemetryAuxPatches();
+            const snapshotBefore = snapshotBeforeCall(this);
+            const result = reflectApply(origRun, this, args);
+            rebindAlsReturnedPromise(result, snapshotBefore, this, args[0], true);
+            return result;
+        };
+        const wrappedExit = function (...args) {
+            ensureTelemetryAuxPatches();
+            const snapshotBefore = snapshotBeforeCall(this);
+            alsExitDepth += 1;
+            let result;
+            try {
+                result = reflectApply(origExit, this, args);
+            } finally {
+                alsExitDepth -= 1;
+            }
+            rebindAlsReturnedPromise(result, snapshotBefore, this, undefined, false);
+            return result;
+        };
+        try {
+            defineProperty(proto, "run", {
+                value: wrappedRun, writable: true, configurable: true, enumerable: false,
+            });
+            defineProperty(proto, "exit", {
+                value: wrappedExit, writable: true, configurable: true, enumerable: false,
+            });
+            weakAdd(wrappedAlsPrototypes, proto);
+        } catch {
+            // Frozen prototype: propagation stays best effort.
+        }
+    }
     function scheduleBootMicrotask(fn) {
+        // Schedule through a promise reaction, NOT queueMicrotask: hosts
+        // may drain the queueMicrotask queue in a separate phase (to
+        // empty, before or after promise jobs), which would run a
+        // deferred cleanup before the continuation it must follow, or a
+        // reinstall after a sibling continuation. Promise jobs share the
+        // single FIFO queue with await/.then continuations, so a cleanup
+        // scheduled after a continuation was queued always runs after
+        // it, and a reinstall scheduled before a callback always runs
+        // before the continuations that callback queues — under any
+        // macrotask interleaving, queue order is preserved.
+        try {
+            const derived = bootPromiseThen(resolvedPromise(), fn);
+            if (derived) {
+                try {
+                    bootPromiseThen(guardPromise(derived), undefined, () => {});
+                } catch { /* best effort swallow */ }
+            }
+            return;
+        } catch {
+            // fall through to the bootstrap queueMicrotask below
+        }
         try {
             if (promiseHooksCarrier && typeof promiseHooksCarrier.scheduleMicrotask === "function") {
                 promiseHooksCarrier.scheduleMicrotask(fn);
@@ -1001,6 +1604,21 @@ function installVaelTelemetry(host, promiseHooks) {
     // captured context. When the owning scope is still unsettled, its
     // settle handler / spin owns the final restore and this cleanup
     // must not clobber the still-current context.
+    function unwrapSettledCtx(ctx) {
+        let cur = ctx;
+        for (let i = 0; i < 16; i += 1) {
+            if (!cur || (typeof cur !== "object" && typeof cur !== "function")) break;
+            let st = null;
+            try {
+                st = weakMapGet(carrierStates, cur) || null;
+            } catch {
+                st = null;
+            }
+            if (!st || !st.settled || st.prev === cur) break;
+            cur = st.prev;
+        }
+        return cur;
+    }
     function deferredCarrierCleanup(captured, capturedAls, prevCtx, prevAls) {
         scheduleBootMicrotask(() => {
             let state = null;
@@ -1012,27 +1630,39 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
             }
             if (state && !state.settled) return;
-            if (currentCtx === captured) currentCtx = prevCtx;
+            if (currentCtx === captured) currentCtx = unwrapSettledCtx(prevCtx);
             alsRestoreIfCurrent(capturedAls, prevAls);
         });
     }
-    // Re-installs the captured context from a microtask queued BEFORE the
-    // wrapped callback runs, so it lands ahead of the await continuation
-    // job the callback queues (the engine resolve call) in the FIFO job
-    // queue. Without it, a sibling scope's wrapper job interleaved by the
-    // host event loop between this wrapper and its continuation leaks its
-    // own context into the continuation segment (concurrent baggage/span
-    // scopes seeing each other's stores). The follow-up deferred cleanup
-    // still restores the enclosing context behind queued continuations.
-    // `gate`, when supplied, lets a throwing timer callback cancel the
-    // reinstall (its synchronous catch restore already ran).
-    function scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, gate) {
-        scheduleBootMicrotask(() => {
+    // Re-installs the captured context ahead of the await continuation
+    // job the callback queues in the FIFO job queue, then unwinds it
+    // one hop later. `hops === 2` matches timer callbacks whose
+    // `resolve(p)` triggers QuickJS's two-hop `await` continuation
+    // (`PromiseResolveThenableJob` -> resume), so the install lands
+    // directly ahead of the resume job even when a sibling timer or
+    // callback ran in between. `gate`, when supplied, lets a throwing
+    // callback cancel the reinstall.
+    function scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, gate, hops) {
+        const apply = () => {
             if (gate && gate.skip) return;
+            const ambientPrev = unwrapSettledCtx(prev);
+            const ambientPrevAls = resolveRebindPrev(prevAls);
+            if (capturedAls && capturedAls.length > 0) {
+                if (alsRebindApplied.length > 1024) alsRebindApplied.length = 0;
+                arrayPush(alsRebindApplied, { snapshotBefore: capturedAls, nowAls: ambientPrevAls });
+            }
             currentCtx = captured;
             alsApply(capturedAls);
-            deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
-        });
+            deferredCarrierCleanup(captured, capturedAls, ambientPrev, ambientPrevAls);
+        };
+        if (hops === 2) {
+            scheduleBootMicrotask(() => {
+                if (gate && gate.skip) return;
+                scheduleBootMicrotask(apply);
+            });
+        } else {
+            scheduleBootMicrotask(apply);
+        }
     }
     function scheduleCarrierSpin(value, state) {
         if (!origSetTimeoutForSpin || state.spins > 100000) return;
@@ -1054,6 +1684,14 @@ function installVaelTelemetry(host, promiseHooks) {
         return carrierAls ? carrierAls.getStore() : currentCtx;
     }
     function carrierRun(value, fn, thisArg, args) {
+        // Re-assert the auxiliary patches on the CURRENT globals
+        // before entering the scope: `node:util`/`node:timers` load
+        // after this module and replace `globalThis.Promise` (tracked
+        // wrapper with its own `resolve`) and `globalThis.setTimeout`
+        // (driver-based timers), neither of which passes through the
+        // patches installed at factory time. Marker-guarded, so the
+        // steady-state cost is a few global reads.
+        ensureTelemetryAuxPatches();
         if (carrierAls) return carrierAls.run(value, fn, thisArg, args);
         const prev = currentCtx;
         const prevAls = alsSnapshot();
@@ -1079,7 +1717,7 @@ function installVaelTelemetry(host, promiseHooks) {
         // promise through the boot then, ahead of caller reactions)
         // restores the enclosing context before caller continuations.
         currentCtx = prev;
-        if (!trackable || carrierUsesHooks || !isThenableResult(result)) {
+        if (!trackable || !isThenableResult(result)) {
             return result;
         }
         const state = {
@@ -1090,6 +1728,27 @@ function installVaelTelemetry(host, promiseHooks) {
         } catch {
             // Tracking is best effort; settle restore below still runs.
         }
+        // With native promise hooks the settle reaction is redundant
+        // (before/after hooks own per-job restore), but the state must
+        // still be registered: deferred carrier cleanups consult it to
+        // stay out of the way while the scope is unsettled, and without
+        // registration they prematurely restored the enclosing context
+        // into pending continuations.
+        if (carrierUsesHooks) {
+            try {
+                withSafeSpecies(() => {
+                    const derived = bootPromiseThen(guardPromise(result), () => { state.settled = true; }, () => { state.settled = true; });
+                    if (derived) {
+                        try {
+                            bootPromiseThen(guardPromise(derived), undefined, () => {});
+                        } catch { /* best effort swallow */ }
+                    }
+                });
+            } catch {
+                state.settled = true;
+            }
+            return result;
+        }
         const settle = () => {
             if (state.settled) return;
             state.settled = true;
@@ -1097,8 +1756,14 @@ function installVaelTelemetry(host, promiseHooks) {
             alsRestoreIfCurrent(state.exitAls, state.prevAls);
         };
         try {
-            const derived = bootPromiseThen(guardPromise(result), settle, settle);
-            if (derived) bootPromiseThen(guardPromise(derived), undefined, () => {});
+            withSafeSpecies(() => {
+                const derived = bootPromiseThen(guardPromise(result), settle, settle);
+                if (derived) {
+                    try {
+                        bootPromiseThen(guardPromise(derived), undefined, () => {});
+                    } catch { /* best effort swallow */ }
+                }
+            });
         } catch {
             state.settled = true;
             if (currentCtx === value) currentCtx = state.prev;
@@ -1113,7 +1778,7 @@ function installVaelTelemetry(host, promiseHooks) {
     // its creation context); deriving here — after `carrierRun` restored
     // the caller's context — captures the caller, exactly like the
     // `withSpan` lifecycle wrap. Rejections propagate unchanged.
-    function passthroughDerived(result, prevCtx, prevAls) {
+    function passthroughDerived(result, prevCtx, prevAls, store) {
         if (isThenableResult(result)) {
             const exitAls = alsSnapshot();
             const restore = () => {
@@ -1121,8 +1786,13 @@ function installVaelTelemetry(host, promiseHooks) {
                 // promise: re-install the enclosing context captured
                 // before carrierRun, covering callbacks that completed
                 // synchronously (whose settle job saw the enclosing
-                // sync-exit restore already applied).
-                if (prevCtx !== undefined || prevAls) currentCtx = prevCtx;
+                // sync-exit restore already applied). Guarded by store
+                // identity: when a sibling scope owns the current
+                // context, an unconditional restore would clobber the
+                // sibling's pending continuation.
+                if (store !== undefined) {
+                    if (currentCtx === store || currentCtx === prevCtx || currentCtx === undefined) currentCtx = prevCtx;
+                } else if (prevCtx !== undefined || prevAls) currentCtx = prevCtx;
                 if (prevAls) alsRestoreIfCurrent(exitAls, prevAls);
             };
             return bootPromiseThen(
@@ -1350,6 +2020,7 @@ function installVaelTelemetry(host, promiseHooks) {
                             // One-shot: a scheduler that both queues `reset` and
                             // throws must not decrement `activeRestoreDepth` twice.
                             let resetDone = false;
+                            const seqAtSchedule = carrierInstallSeq;
                             const reset = () => {
                                 if (resetDone) return;
                                 resetDone = true;
@@ -1360,6 +2031,15 @@ function installVaelTelemetry(host, promiseHooks) {
                                 rootPrevs = null;
                                 lastRestored = null;
                                 if (!baseline || !restored) return;
+                                // A wrapper boundary (patched then/timer/
+                                // Promise.resolve) installed a newer context
+                                // after this reset was scheduled: its queued
+                                // continuation is still pending behind this
+                                // job, so unwinding to the baseline here
+                                // would leak the baseline into it. The
+                                // continuation's own before-hook and the
+                                // scope settle restores own that unwind.
+                                if (carrierInstallSeq !== seqAtSchedule) return;
                                 for (let i = subs.length - 1; i >= 0; i -= 1) {
                                     try {
                                         const now = subs[i].capture();
@@ -1378,7 +2058,17 @@ function installVaelTelemetry(host, promiseHooks) {
                             // recursively schedule restore reactions forever.
                             injecting = true;
                             try {
-                                promiseHooksCarrier.scheduleMicrotask(reset);
+                                // Schedule through a promise reaction, not
+                                // the raw bootstrap queueMicrotask: hosts
+                                // may drain the queueMicrotask queue in a
+                                // separate phase from promise jobs, which
+                                // would run this reset ahead of the await
+                                // continuation it must follow and restore
+                                // a sibling scope's context into it. A
+                                // promise job lands behind every reaction
+                                // already queued at settle time, in FIFO
+                                // order with those continuations.
+                                scheduleBootMicrotask(reset);
                             } catch (err) {
                                 if (!resetDone) {
                                     resetDone = true;
@@ -1416,10 +2106,16 @@ function installVaelTelemetry(host, promiseHooks) {
                             throw reason;
                         };
                         weakAdd(internalCallbacks, restoreOnReject);
-                        const derived = bootPromiseThen(
-                            guardPromise(promise), restoreReaction, restoreOnReject,
-                        );
-                        if (derived) bootPromiseThen(guardPromise(derived), undefined, () => {});
+                        withSafeSpecies(() => {
+                            const derived = bootPromiseThen(
+                                guardPromise(promise), restoreReaction, restoreOnReject,
+                            );
+                            if (derived) {
+                                try {
+                                    bootPromiseThen(guardPromise(derived), undefined, () => {});
+                                } catch { /* best effort swallow */ }
+                            }
+                        });
                     } catch {
                         // Injection is best-effort context propagation.
                     } finally {
@@ -1436,7 +2132,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
                 const m = entry && entry.cancelled !== true ? entry.vals : null;
                 if (!m) {
-                    stackTop = { __proto__: null, promise: promise, prevs: null, count: 0, prev: stackTop };
+                    stackTop = { __proto__: null, promise: promise, prevs: null, vals: null, count: 0, prev: stackTop };
                     return;
                 }
                 const prevs = create(null);
@@ -1447,7 +2143,7 @@ function installVaelTelemetry(host, promiseHooks) {
                         prevs[i] = undefined;
                     }
                 }
-                stackTop = { __proto__: null, promise: promise, prevs, count: subs.length, prev: stackTop };
+                stackTop = { __proto__: null, promise: promise, prevs, vals: m, count: subs.length, prev: stackTop };
             },
             __after() {
                 const node = stackTop;
@@ -1457,7 +2153,18 @@ function installVaelTelemetry(host, promiseHooks) {
                 if (!prevs) return;
                 for (let i = node.count - 1; i >= 0; i -= 1) {
                     try {
-                        subs[i].restore(prevs[i]);
+                        // Restore the pre-job state only when the job
+                        // left the applied state untouched. A wrapped
+                        // callback (patched then/timer) deliberately
+                        // installs its captured state and queues the
+                        // real continuation behind it; restoring the
+                        // pre-job state unconditionally would undo that
+                        // installation and leak the pre-job (possibly
+                        // sibling) context into the continuation.
+                        const now = subs[i].capture();
+                        if (node.vals && sameCaptured(now, node.vals[i])) {
+                            subs[i].restore(prevs[i]);
+                        }
                     } catch {
                         // Isolate a failing hook from the others.
                     }
@@ -1548,32 +2255,97 @@ function installVaelTelemetry(host, promiseHooks) {
         }
     }
 
+    // Lazily re-assert the auxiliary patches on the CURRENT globals.
+    // This module is evaluated before `node:util` and `node:timers`:
+    // `node:util` then replaces `globalThis.Promise` with its tracked
+    // wrapper (sharing the intrinsic prototype, but carrying its OWN
+    // `resolve` that shortcuts genuine promises back to themselves —
+    // bypassing the patched `Promise.resolve` thenable that carries
+    // the captured context across `await`), and `node:timers`
+    // replaces `globalThis.setTimeout` with a driver-based timer
+    // whose callbacks run under the driver's context, never through
+    // the patched timer wrapper. Re-running the marker-guarded
+    // installer from scope entry (carrierRun / ALS run-exit wrappers
+    // / patched Promise.resolve) wraps the CURRENT globals:
+    // the tracked constructor gains the patched `resolve` (whose
+    // own-specie shortcut goes through the native resolve captured
+    // at first install, and whose in-scope result is the capturing
+    // thenable even for promise values), and the current
+    // `setTimeout`/`queueMicrotask` gain their capturing wrappers.
+    // `Promise.prototype.then` is shared with the tracked wrapper,
+    // and `node:process`'s nextTick hop already wraps this module's
+    // patched `then` (recognizable by its marker), so the `then`
+    // layer is only (re)installed when neither marker is present.
+    let auxPatchesEnsuring = false;
+    let auxPatchInstallerRan = false;
+    function ensureTelemetryAuxPatches() {
+        // Only re-assert where the installer already ran at factory
+        // time. Engines with a host AsyncLocalStorage carrier (or
+        // Deno promise hooks) deliberately never install the
+        // auxiliary patches; re-running there would double-wrap
+        // boundaries the host carrier already owns.
+        if (!auxPatchInstallerRan || auxPatchesEnsuring) return;
+        auxPatchesEnsuring = true;
+        try {
+            installThenPatchCarrier();
+        } catch {
+            // Best effort: the factory-time patches remain in place.
+        } finally {
+            auxPatchesEnsuring = false;
+        }
+    }
+
     function installThenPatchCarrier() {
+        auxPatchInstallerRan = true;
         const marker = Symbol.for("vael.telemetry.thenPatched");
+        const hopMarker = Symbol.for("vael.process.nextTickHop");
         const current = Promise.prototype.then;
-        if (current && current[marker]) return;
+        // `then` for the Promise.resolve thenable below: the
+        // pre-patch `then` of THIS invocation. On a re-run that only
+        // re-wraps `resolve`/`setTimeout` (then layer already present
+        // directly or under the nextTick hop), this is the current
+        // outer `then`, which delegates to the patched layer.
+        let thenForResolve = current;
+        if (!current || (!current[marker] && !current[hopMarker])) {
         const origThen = current;
+        thenForResolve = origThen;
         function patchedThen(onFulfilled, onRejected) {
+            const selfPromise = this;
             const captured = currentCtx;
             const capturedAls = alsSnapshot();
-            if (captured === undefined && capturedAls.length === 0) {
-                return reflectApply(origThen, this, [onFulfilled, onRejected]);
+            if (captured === undefined && !alsSnapshotHasEnabled(capturedAls)) {
+                // Registration itself must be species-safe: the engine
+                // calls this patched `then` for await/adoption on
+                // unguarded promises too, and the native species lookup
+                // for the derived promise must not hit a poisoned
+                // `Promise[Symbol.species]`.
+                return withSafeSpecies(() => reflectApply(origThen, this, [onFulfilled, onRejected]));
             }
             const wrap = (cb) => (typeof cb === "function"
                 ? function wrappedTelemetryCallback(value) {
+                    carrierInstallSeq += 1;
                     const prev = currentCtx;
                     const prevAls = alsSnapshot();
+                    const effectiveAls = alsWithRebindApplied(capturedAls, selfPromise);
                     currentCtx = captured;
-                    alsApply(capturedAls);
-                    scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, null);
+                    alsApply(effectiveAls);
+                    const reinstallGate = { skip: false };
+                    scheduleCarrierReinstall(captured, effectiveAls, prev, prevAls, reinstallGate);
                     try {
                         return cb(value);
+                    } catch (err) {
+                        reinstallGate.skip = true;
+                        throw err;
                     } finally {
-                        deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+                        // Restore synchronously so unrelated queued jobs
+                        // (e.g. PromiseResolveThenableJob or timer driver
+                        // reschedules) never observe this callback's context.
+                        currentCtx = prev;
+                        alsRestoreIfCurrent(effectiveAls, prevAls);
                     }
                 }
                 : cb);
-            return reflectApply(origThen, this, [wrap(onFulfilled), wrap(onRejected)]);
+            return withSafeSpecies(() => reflectApply(origThen, this, [wrap(onFulfilled), wrap(onRejected)]));
         }
         defineProperty(patchedThen, marker, { value: true });
         defineProperty(Promise.prototype, "then", {
@@ -1581,6 +2353,7 @@ function installVaelTelemetry(host, promiseHooks) {
             writable: true,
             configurable: true,
         });
+        }
         const stMarker = Symbol.for("vael.telemetry.setTimeoutPatched");
         const origSetTimeout = globalThis.setTimeout;
         if (typeof origSetTimeout === "function" && !origSetTimeout[stMarker]) {
@@ -1590,36 +2363,43 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
                 const captured = currentCtx;
                 const capturedAls = alsSnapshot();
-                if (captured === undefined && capturedAls.length === 0) {
+                if (captured === undefined && !alsSnapshotHasEnabled(capturedAls)) {
                     return reflectApply(origSetTimeout, globalThis, [fn, delay, ...rest]);
                 }
                 function wrappedTimer(...cbArgs) {
+                    carrierInstallSeq += 1;
                     const prev = currentCtx;
                     const prevAls = alsSnapshot();
                     currentCtx = captured;
                     alsApply(capturedAls);
                     const reinstallGate = { skip: false };
-                    scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, reinstallGate);
-                    let threw = false;
+                    scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, reinstallGate, 2);
                     try {
                         return reflectApply(fn, this, cbArgs);
                     } catch (err) {
-                        threw = true;
                         reinstallGate.skip = true;
-                        currentCtx = prev;
-                        alsRestoreIfCurrent(capturedAls, prevAls);
                         throw err;
                     } finally {
-                        if (!threw) deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+                        // Restore synchronously so node:timers' driver
+                        // reschedule never captures this timer's context.
+                        currentCtx = prev;
+                        alsRestoreIfCurrent(capturedAls, prevAls);
                     }
                 }
                 const savedCtx = currentCtx;
                 const savedAls = alsSnapshot();
+                const savedExitDepth = alsExitDepth;
+                const clearedAls = [];
+                for (let ci = 0; ci < savedAls.length; ci += 1) {
+                    arrayPush(clearedAls, [savedAls[ci][0], undefined, false]);
+                }
                 currentCtx = undefined;
+                alsExitDepth = 0;
                 try {
-                    alsApply([]);
+                    alsApply(clearedAls);
                     return reflectApply(origSetTimeout, globalThis, [wrappedTimer, delay, ...rest]);
                 } finally {
+                    alsExitDepth = savedExitDepth;
                     currentCtx = savedCtx;
                     alsApply(savedAls);
                 }
@@ -1638,20 +2418,26 @@ function installVaelTelemetry(host, promiseHooks) {
                 if (typeof fn !== "function") return reflectApply(origQueueMicrotask, globalThis, [fn]);
                 const captured = currentCtx;
                 const capturedAls = alsSnapshot();
-                if (captured === undefined && capturedAls.length === 0) {
+                if (captured === undefined && !alsSnapshotHasEnabled(capturedAls)) {
                     return reflectApply(origQueueMicrotask, globalThis, [fn]);
                 }
                 return reflectApply(origQueueMicrotask, globalThis, [
                     function wrappedTelemetryMicrotask() {
+                        carrierInstallSeq += 1;
                         const prev = currentCtx;
                         const prevAls = alsSnapshot();
                         currentCtx = captured;
                         alsApply(capturedAls);
-                        scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, null);
+                        const reinstallGate = { skip: false };
+                        scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, reinstallGate);
                         try {
                             return fn();
+                        } catch (err) {
+                            reinstallGate.skip = true;
+                            throw err;
                         } finally {
-                            deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+                            currentCtx = prev;
+                            alsRestoreIfCurrent(capturedAls, prevAls);
                         }
                     },
                 ]);
@@ -1677,37 +2463,72 @@ function installVaelTelemetry(host, promiseHooks) {
         const prMarker = Symbol.for("vael.telemetry.promiseResolvePatched");
         const origPromiseResolve = Promise.resolve;
         if (typeof origPromiseResolve === "function" && !origPromiseResolve[prMarker]) {
+            const promiseTrackerMarker = Symbol.for("vael.util.promiseTrackerInstalled");
             function patchedPromiseResolve(value) {
+                // Heal the CURRENT global Promise (the tracked
+                // wrapper, when installed) so later calls enter this
+                // patch directly instead of the tracked wrapper's
+                // promise-identity shortcut.
+                ensureTelemetryAuxPatches();
                 const captured = currentCtx;
                 const capturedAls = alsSnapshot();
-                if (captured === undefined && capturedAls.length === 0) {
-                    return reflectApply(origPromiseResolve, Promise, [value]);
+                // Always delegate to the boot-captured unpatched native
+                // `promiseResolve`, never `origPromiseResolve`: after
+                // `node:util` wraps `PromiseCtor.resolve` (which already
+                // carries our first patch), delegating to
+                // `_TrackedPromiseCtor.resolve` would return a plain
+                // thenable instead of a native Promise, causing
+                // `TypeError: Promise object expected` in `thenForResolve`.
+                if (captured === undefined && !alsSnapshotHasEnabled(capturedAls)) {
+                    if (value !== null && (typeof value === "object" || typeof value === "function")) {
+                        let isNative = false;
+                        try { isNative = value instanceof PromiseCtor; } catch { isNative = false; }
+                        if (isNative) {
+                            try {
+                                const ctor = value.constructor;
+                                const curPromise = globalThis.Promise;
+                                if (ctor === PromiseCtor
+                                    || (curPromise && curPromise[promiseTrackerMarker] === true && ctor === curPromise)) {
+                                    return value;
+                                }
+                            } catch {
+                                // Fall through to native Promise.resolve under safe species.
+                            }
+                        }
+                    }
+                    return withSafeSpecies(() => promiseResolve(value));
                 }
-                const inner = reflectApply(origPromiseResolve, Promise, [value]);
+                const inner = withSafeSpecies(() => promiseResolve(value));
                 const wrapCb = (cb) => (typeof cb === "function"
                     ? function wrappedResolveCallback(v) {
+                        carrierInstallSeq += 1;
                         const prev = currentCtx;
                         const prevAls = alsSnapshot();
                         currentCtx = captured;
                         alsApply(capturedAls);
-                        scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, null);
+                        const reinstallGate = { skip: false };
+                        scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, reinstallGate);
                         try {
                             return cb(v);
+                        } catch (err) {
+                            reinstallGate.skip = true;
+                            throw err;
                         } finally {
-                            deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+                            currentCtx = prev;
+                            alsRestoreIfCurrent(capturedAls, prevAls);
                         }
                     }
                     : cb);
                 const thenable = {
                     then(onFulfilled, onRejected) {
-                        return reflectApply(origThen, inner, [wrapCb(onFulfilled), wrapCb(onRejected)]);
+                        return withSafeSpecies(() => reflectApply(thenForResolve, inner, [wrapCb(onFulfilled), wrapCb(onRejected)]));
                     },
                     catch(onRejected) {
-                        return reflectApply(origThen, inner, [undefined, wrapCb(onRejected)]);
+                        return withSafeSpecies(() => reflectApply(thenForResolve, inner, [undefined, wrapCb(onRejected)]));
                     },
                     finally(onFinally) {
                         const cb = typeof onFinally === "function" ? wrapCb(onFinally) : onFinally;
-                        return reflectApply(origThen, inner, [cb, cb]);
+                        return withSafeSpecies(() => reflectApply(thenForResolve, inner, [cb, cb]));
                     },
                 };
                 return thenable;
@@ -2858,7 +3679,7 @@ function installVaelTelemetry(host, promiseHooks) {
             merged,
         );
         const prevAls = alsSnapshot();
-        return passthroughDerived(carrierRun(store, fn, undefined, []), parent, prevAls);
+        return passthroughDerived(carrierRun(store, fn, undefined, []), parent, prevAls, store);
     }
     function parseBaggage(header) {
         const out = create(null);
@@ -3098,7 +3919,7 @@ function installVaelTelemetry(host, promiseHooks) {
     }
     function providerAsyncDispose() {
         this.flushSync();
-        const result = this.shutdown();
+        const result = withSafeSpecies(() => this.shutdown());
         return isThenableResult(result)
             ? bootResolved(result)
             : resolvedPromise();
@@ -3142,7 +3963,7 @@ function installVaelTelemetry(host, promiseHooks) {
             filter: filterInstance,
             includeBaggage,
             emit: (record) => emitFn(record),
-            flush: flushFn ? () => bootResolved(flushFn()) : () => resolvedPromise(),
+            flush: flushFn ? () => bootResolved(withSafeSpecies(() => flushFn())) : () => resolvedPromise(),
             flushSync: flushSyncFn ? () => { flushSyncFn(); } : () => {},
             shutdown: shutdownFn ? () => shutdownFn() : undefined,
         };
@@ -3160,7 +3981,7 @@ function installVaelTelemetry(host, promiseHooks) {
             defineProperty(provider, symbolAsyncDispose, {
                 value: () => {
                     provider.flushSync();
-                    const result = shutdownFn ? shutdownFn() : undefined;
+                    const result = shutdownFn ? withSafeSpecies(() => shutdownFn()) : undefined;
                     return isThenableResult(result)
                         ? bootResolved(result)
                         : resolvedPromise();
@@ -3933,7 +4754,7 @@ function installVaelTelemetry(host, promiseHooks) {
             // `Promise[Symbol.species]` replace the original error.
             let pending;
             try {
-                pending = this.flush();
+                pending = withSafeSpecies(() => this.flush());
             } catch (err) {
                 this.close();
                 return rejectedPromise(err);
@@ -3953,7 +4774,7 @@ function installVaelTelemetry(host, promiseHooks) {
         function fileAsyncDispose() {
             let pending;
             try {
-                pending = this.flush();
+                pending = withSafeSpecies(() => this.flush());
             } catch (err) {
                 this.close();
                 return rejectedPromise(err);
@@ -4413,7 +5234,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 throw typeErr("FileLogger method requires a FileLogger receiver");
             }
             const provider = this.provider;
-            if (provider && typeof provider.flush === "function") return bootResolved(provider.flush());
+            if (provider && typeof provider.flush === "function") return bootResolved(withSafeSpecies(() => provider.flush()));
             return resolvedPromise();
         }
 
@@ -4456,9 +5277,9 @@ function installVaelTelemetry(host, promiseHooks) {
             const provider = this.provider;
             let pending;
             try {
-                pending = provider && typeof provider.shutdown === "function"
+                pending = withSafeSpecies(() => (provider && typeof provider.shutdown === "function"
                     ? provider.shutdown()
-                    : this.flush();
+                    : this.flush()));
             } catch (err) {
                 try {
                     this.close();
@@ -4493,7 +5314,7 @@ function installVaelTelemetry(host, promiseHooks) {
         function fileLoggerAsyncDispose() {
             let pending = null;
             try {
-                pending = this.flush();
+                pending = withSafeSpecies(() => this.flush());
             } catch (err) {
                 this.close();
                 throw err;
@@ -4693,7 +5514,7 @@ function installVaelTelemetry(host, promiseHooks) {
             name: !nameEntry.omit && typeof nameEntry.value === "string" ? nameEntry.value : "custom-tracer-provider",
             onStart: onStartFn ? (r) => onStartFn(r) : undefined,
             onEnd: onEndFn ? (r) => onEndFn(r) : undefined,
-            flush: flushFn ? () => bootResolved(flushFn()) : () => resolvedPromise(),
+            flush: flushFn ? () => bootResolved(withSafeSpecies(() => flushFn())) : () => resolvedPromise(),
             flushSync: flushSyncFn ? () => { flushSyncFn(); } : () => {},
             shutdown: shutdownFn ? () => shutdownFn() : undefined,
         };
@@ -4711,7 +5532,7 @@ function installVaelTelemetry(host, promiseHooks) {
             defineProperty(provider, symbolAsyncDispose, {
                 value: () => {
                     provider.flushSync();
-                    const result = shutdownFn ? shutdownFn() : undefined;
+                    const result = shutdownFn ? withSafeSpecies(() => shutdownFn()) : undefined;
                     return isThenableResult(result)
                         ? bootResolved(result)
                         : resolvedPromise();
@@ -4911,7 +5732,7 @@ function installVaelTelemetry(host, promiseHooks) {
         const prevCtx = carrierGet();
         const prevAls = alsSnapshot();
         const store = makeTelemetryStore(span, context, undefined);
-        return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls);
+        return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls, store);
     }
 
     function isHexLower(text, length) {
@@ -5503,7 +6324,7 @@ function installVaelTelemetry(host, promiseHooks) {
             const prevCtx = carrierGet();
             const prevAls = alsSnapshot();
             const store = makeTelemetryStore(this, this.context(), undefined);
-            return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls);
+            return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls, store);
         }
 
         end() {
@@ -5785,7 +6606,7 @@ function installVaelTelemetry(host, promiseHooks) {
         if (isThenableResult(result)) {
             const exitAls = alsSnapshot();
             const restore = () => {
-                currentCtx = prevCtx;
+                if (currentCtx === store || currentCtx === prevCtx || currentCtx === undefined) currentCtx = prevCtx;
                 alsRestoreIfCurrent(exitAls, prevAls);
             };
             return bootPromiseThen(
@@ -6449,8 +7270,10 @@ function installVaelTelemetry(host, promiseHooks) {
             return freeze({ __proto__: null, span, headers });
         },
         run(ticket, fn) {
+            const prevCtx = carrierGet();
+            const prevAls = alsSnapshot();
             const store = makeTelemetryStore(ticket.span, ticket.span.context(), undefined);
-            return carrierRun(store, fn, undefined, []);
+            return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls, store);
         },
         finish(ticket, isError, error) {
             const span = ticket && ticket.span;
