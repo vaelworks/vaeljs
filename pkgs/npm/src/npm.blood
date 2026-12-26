@@ -139,6 +139,26 @@ pub fn parse_package_type(package_json: str) -> vaeljs.module_policy.PackageType
     }
 }
 
+/// Returns `true` if the root JSON object has an `"exports"` field, even when
+/// its value is `null`, a string, or an object. Uses `get_field` (not
+/// `opt_field`, which skips `null` values) so a present-but-`null` field counts.
+pub fn has_exports_field(package_json: str) -> bool {
+    let b = std.bytes.Bytes.with_capacity(package_json.len())
+    b.push_str(package_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let root_kind = cur.kind() catch { std.json.Bad { .. } => return false }
+    if root_kind != .Object {
+        return false
+    }
+    let check_cur = cur
+    check_cur.skip_value() catch { std.json.Bad { .. } => return false }
+    if !check_cur.at_end() {
+        return false
+    }
+    let exports_opt = cur.get_field("exports") catch { std.json.Bad { .. } => return false }
+    exports_opt is .Some(_)
+}
+
 /// Returns `true` if `version` satisfies `req` using upstream Blood `semver`.
 pub fn matches_version(version: str, req: str) -> bool fails { Error } {
     let v = semver.Version.parse(version) catch {
@@ -251,7 +271,90 @@ priv fn is_safe_export_target(target: str) -> bool {
     !has_invalid_relative_segments(rest)
 }
 
-priv fn resolve_export_target(cur: std.json.Cursor, depth: u64) -> Option<str> {
+/// Returns `true` if `path` is a safe relative path under the package root.
+///
+/// Strips an optional leading `"./"`, then rejects empty or `"."` remainders,
+/// absolute paths, backslashes, control characters, percent-encoded
+/// traversal (`%2e`/`%2f`/`%5c`/`%00`, case-insensitive), and any empty,
+/// `"."`, or `".."` segment (including a trailing `"/"`).
+priv fn is_safe_package_entry_path(path: str) -> bool {
+    if path.is_empty() || path == "." {
+        return false
+    }
+    if has_invalid_path_chars(path) {
+        return false
+    }
+    let rel = path.clone()
+    if path.starts_with("./") {
+        let rb = std.bytes.Bytes.with_capacity(path.len() - 2)
+        rb.push_str(path[2..path.len()])
+        rel = rb.to_str() ?? ""
+    }
+    if rel.is_empty() || rel == "." || rel.starts_with("/") {
+        return false
+    }
+    !has_invalid_relative_segments(rel)
+}
+
+priv fn export_slice_owned(s: str, start: u64, end_idx: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end_idx - start)
+    b.push_str(s[start..end_idx])
+    b.to_str() ?? ""
+}
+
+priv fn substitute_wildcard_star(target: str, matched: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + matched.len())
+    for i in 0..target.len() {
+        if target.byte(i) == '*' {
+            b.push_str(matched)
+        } else {
+            b.push_byte(target.byte(i))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_safe_bare_import_target(target: str) -> bool {
+    if target.is_empty() || target.starts_with("/") || target.starts_with("#") {
+        return false
+    }
+    if has_invalid_path_chars(target) {
+        return false
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    if target.contains(":") {
+        if !target.starts_with("node:") {
+            return false
+        }
+        let rest = export_slice_owned(target, 5, target.len())
+        if rest.is_empty() || has_invalid_relative_segments(rest) {
+            return false
+        }
+        return true
+    }
+    !has_invalid_relative_segments(target)
+}
+
+priv fn resolved_target_is_valid(target: str, allow_bare: bool, allow_trailing_slash: bool) -> bool {
+    if target.starts_with("./") {
+        if allow_trailing_slash && target.ends_with("/") && target.len() > 2 {
+            let trimmed = export_slice_owned(target, 0, target.len() - 1)
+            return is_safe_export_target(trimmed)
+        }
+        return is_safe_export_target(target)
+    }
+    if allow_bare {
+        return is_safe_bare_import_target(target)
+    }
+    false
+}
+
+priv fn resolve_target_value(cur: std.json.Cursor, conditions: [str], depth: u64, allow_bare: bool, allow_trailing_slash: bool) -> Option<str> {
     if depth > 32 {
         return .None
     }
@@ -259,19 +362,33 @@ priv fn resolve_export_target(cur: std.json.Cursor, depth: u64) -> Option<str> {
     match kind {
         .Str => {
             let target = cur.as_str() catch { std.json.Bad { .. } => return .None }
-            if is_safe_export_target(target) { .Some(target) } else { .None }
+            if resolved_target_is_valid(target, allow_bare, allow_trailing_slash) { .Some(target.clone()) } else { .None }
+        }
+        .Null => .None,
+        .Array => {
+            let scan = cur
+            loop {
+                let elem_opt = scan.next_elem() catch { std.json.Bad { .. } => return .None }
+                let .Some(elem_cur) = elem_opt else { break }
+                let resolved = resolve_target_value(elem_cur, conditions, depth + 1, allow_bare, allow_trailing_slash)
+                if resolved is .Some(_) {
+                    return resolved
+                }
+            }
+            .None
         }
         .Object => {
-            let conditions: Vec<str> = ["import", "module", "default", "require"]
             for cond in conditions {
-                let cond_opt = cur.opt_field(cond) catch { std.json.Bad { .. } => return .None }
+                let cond_opt = cur.get_field(cond) catch { std.json.Bad { .. } => return .None }
                 let .Some(cond_cur) = cond_opt else { continue }
                 let cond_kind = cond_cur.kind() catch { std.json.Bad { .. } => return .None }
-                if cond_kind == .Str {
-                    let target = cond_cur.as_str() catch { std.json.Bad { .. } => return .None }
-                    return if is_safe_export_target(target) { .Some(target) } else { .None }
+                if cond_kind == .Null {
+                    return .None
                 }
-                let resolved = resolve_export_target(cond_cur, depth + 1)
+                if cond_kind == .Str {
+                    return resolve_target_value(cond_cur, conditions, depth + 1, allow_bare, allow_trailing_slash)
+                }
+                let resolved = resolve_target_value(cond_cur, conditions, depth + 1, allow_bare, allow_trailing_slash)
                 if resolved is .Some(_) {
                     return resolved
                 }
@@ -282,14 +399,124 @@ priv fn resolve_export_target(cur: std.json.Cursor, depth: u64) -> Option<str> {
     }
 }
 
-/// Resolves an entry point from a `package.json` `"exports"` field for `subpath`.
+priv fn resolve_export_target(cur: std.json.Cursor, conditions: [str], depth: u64) -> Option<str> {
+    resolve_target_value(cur, conditions, depth, false, false)
+}
+
+priv fn find_best_wildcard_entry(map_cur: std.json.Cursor, needle: str, prefix_req: str) -> Option<(str, str)> {
+    let best_key: Option<str> = .None
+    let best_matched: Option<str> = .None
+    let best_prefix_len: u64 = 0
+    let best_suffix_len: u64 = 0
+    let found = false
+    let scan = map_cur
+    loop {
+        let field_opt = scan.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => return .None }
+        if !key.starts_with(prefix_req) {
+            continue
+        }
+        let star_idx: u64 = key.len()
+        let has_star = false
+        let star_count: u64 = 0
+        for i in 0..key.len() {
+            if key.byte(i) == '*' {
+                star_count = star_count + 1
+                if !has_star {
+                    star_idx = i
+                    has_star = true
+                }
+            }
+        }
+        if !has_star || star_count != 1 {
+            continue
+        }
+        let prefix_len = star_idx
+        let suffix_start = star_idx + 1
+        let suffix_len = key.len() - suffix_start
+        if needle.len() < prefix_len + suffix_len {
+            continue
+        }
+        let prefix = export_slice_owned(key, 0, prefix_len)
+        let suffix = export_slice_owned(key, suffix_start, key.len())
+        if !needle.starts_with(prefix) {
+            continue
+        }
+        if suffix_len > 0 && !needle.ends_with(suffix) {
+            continue
+        }
+        if found {
+            let better = prefix_len > best_prefix_len || (prefix_len == best_prefix_len && suffix_len > best_suffix_len)
+            if !better {
+                continue
+            }
+        }
+        let matched = export_slice_owned(needle, prefix_len, needle.len() - suffix_len)
+        best_key = .Some(key.clone())
+        best_matched = .Some(matched)
+        best_prefix_len = prefix_len
+        best_suffix_len = suffix_len
+        found = true
+    }
+    if !found {
+        return .None
+    }
+    let .Some(k) = best_key else { return .None }
+    let .Some(m) = best_matched else { return .None }
+    .Some((k, m))
+}
+
+priv fn find_best_legacy_prefix_entry(map_cur: std.json.Cursor, needle: str) -> Option<(str, str)> {
+    let best_key: Option<str> = .None
+    let best_len: u64 = 0
+    let found = false
+    let scan = map_cur
+    loop {
+        let field_opt = scan.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => return .None }
+        if !key.ends_with("/") {
+            continue
+        }
+        if !needle.starts_with(key) {
+            continue
+        }
+        if found && key.len() <= best_len {
+            continue
+        }
+        best_key = .Some(key.clone())
+        best_len = key.len()
+        found = true
+    }
+    if !found {
+        return .None
+    }
+    let .Some(k) = best_key else { return .None }
+    let remainder = export_slice_owned(needle, k.len(), needle.len())
+    .Some((k, remainder))
+}
+
+priv fn cursor_string_field(cur: std.json.Cursor, name: str) -> Option<str> {
+    let opt = cur.opt_field(name) catch { std.json.Bad { .. } => return .None }
+    let .Some(field_cur) = opt else { return .None }
+    let kind = field_cur.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != .Str {
+        return .None
+    }
+    let v = field_cur.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(v.clone())
+}
+
+/// Resolves an entry point from a `package.json` `"exports"` field for `subpath`
+/// using the given conditional `conditions`, tried in order.
 ///
-/// Supports string shorthand, subpath maps, root conditional objects, and nested
-/// conditional exports (`"import"` > `"module"` > `"default"` > `"require"`).
-/// Rejects malformed JSON, missing or `null` exports, and any subpath or target
-/// containing path traversal, backslashes, control characters, empty segments, or
-/// non-`"./"` targets.
-pub fn resolve_package_export(package_json: str, subpath: Option<str>) -> Option<str> {
+/// Supports string shorthand, subpath maps, root and nested conditional objects,
+/// array fallbacks, `*` wildcard patterns (most specific match wins), and legacy
+/// trailing-`/` prefix maps. A `null` entry blocks resolution (no fallthrough to
+/// wildcards). Rejects malformed JSON, path traversal, backslashes, control
+/// characters, percent-encoded traversal, and non-`"./"` targets.
+pub fn resolve_package_export_with_conditions(package_json: str, subpath: Option<str>, conditions: [str]) -> Option<str> {
     let .Some(norm_subpath) = normalize_export_subpath(subpath) else { return .None }
 
     let b = std.bytes.Bytes.with_capacity(package_json.len())
@@ -315,7 +542,7 @@ pub fn resolve_package_export(package_json: str, subpath: Option<str>) -> Option
             if norm_subpath != "." {
                 return .None
             }
-            resolve_export_target(exports_cur, 0)
+            resolve_export_target(exports_cur, conditions, 0)
         }
         .Object => {
             let scan = exports_cur
@@ -330,16 +557,447 @@ pub fn resolve_package_export(package_json: str, subpath: Option<str>) -> Option
                 }
             }
             if has_subpath_key {
-                let entry_opt = exports_cur.opt_field(norm_subpath) catch { std.json.Bad { .. } => return .None }
-                let .Some(entry_cur) = entry_opt else { return .None }
-                resolve_export_target(entry_cur, 0)
+                let entry_opt = exports_cur.get_field(norm_subpath) catch { std.json.Bad { .. } => return .None }
+                if entry_opt is .Some(entry_cur) {
+                    return resolve_export_target(entry_cur, conditions, 0)
+                }
+                let wild_opt = find_best_wildcard_entry(exports_cur, norm_subpath, "./")
+                if wild_opt is .Some(pair) {
+                    let wild_key = pair.0
+                    let wild_matched = pair.1
+                    let w_entry_opt = exports_cur.get_field(wild_key) catch { std.json.Bad { .. } => return .None }
+                    let .Some(w_entry) = w_entry_opt else { return .None }
+                    let resolved_opt = resolve_export_target(w_entry, conditions, 0)
+                    let .Some(resolved) = resolved_opt else { return .None }
+                    let substituted = substitute_wildcard_star(resolved, wild_matched)
+                    return if is_safe_export_target(substituted) { .Some(substituted) } else { .None }
+                }
+                let legacy_opt = find_best_legacy_prefix_entry(exports_cur, norm_subpath)
+                if legacy_opt is .Some(lpair) {
+                    let legacy_key = lpair.0
+                    let remainder = lpair.1
+                    let l_entry_opt = exports_cur.get_field(legacy_key) catch { std.json.Bad { .. } => return .None }
+                    let .Some(l_entry) = l_entry_opt else { return .None }
+                    let resolved_opt = resolve_target_value(l_entry, conditions, 0, false, true)
+                    let .Some(resolved) = resolved_opt else { return .None }
+                    if !resolved.ends_with("/") {
+                        return .None
+                    }
+                    let joined = "${resolved}${remainder}"
+                    return if is_safe_export_target(joined) { .Some(joined) } else { .None }
+                }
+                .None
             } else {
                 if norm_subpath != "." {
                     return .None
                 }
-                resolve_export_target(exports_cur, 0)
+                resolve_export_target(exports_cur, conditions, 0)
             }
         }
         _ => .None,
     }
+}
+
+/// Resolves an entry point from a `package.json` `"exports"` field for `subpath`.
+///
+/// Delegates to [[resolve_package_export_with_conditions]] with conditions
+/// `["node", "import", "module", "default", "require"]`.
+pub fn resolve_package_export(package_json: str, subpath: Option<str>) -> Option<str> {
+    resolve_package_export_with_conditions(package_json, subpath, ["node", "import", "module", "default", "require"])
+}
+
+/// Resolves a `#...` subpath import from a `package.json` `"imports"` field.
+///
+/// Requires `import_spec` to start with `#` and contain no invalid path characters.
+/// Supports exact keys and `*` wildcard keys (most specific match wins), conditional
+/// objects using `conditions`, and array fallbacks. Targets may be safe `./...`
+/// relative paths or valid bare/`node:` package specifiers; `*` in a wildcard
+/// target is substituted with the matched text and the result is revalidated.
+pub fn resolve_package_import(package_json: str, import_spec: str, conditions: [str]) -> Option<str> {
+    if !import_spec.starts_with("#") || has_invalid_path_chars(import_spec) {
+        return .None
+    }
+    for i in 0..import_spec.len() {
+        if import_spec.byte(i) <= 0x20u8 {
+            return .None
+        }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(package_json.len())
+    b.push_str(package_json)
+    let cur = std.json.Cursor.new(b.view_of())
+
+    let root_kind = cur.kind() catch { std.json.Bad { .. } => return .None }
+    if root_kind != .Object {
+        return .None
+    }
+    let check_cur = cur
+    check_cur.skip_value() catch { std.json.Bad { .. } => return .None }
+    if !check_cur.at_end() {
+        return .None
+    }
+
+    let imports_opt = cur.opt_field("imports") catch { std.json.Bad { .. } => return .None }
+    let .Some(imports_cur) = imports_opt else { return .None }
+    let imports_kind = imports_cur.kind() catch { std.json.Bad { .. } => return .None }
+    if imports_kind != .Object {
+        return .None
+    }
+
+    let entry_opt = imports_cur.get_field(import_spec) catch { std.json.Bad { .. } => return .None }
+    if entry_opt is .Some(entry_cur) {
+        return resolve_target_value(entry_cur, conditions, 0, true, false)
+    }
+    let wild_opt = find_best_wildcard_entry(imports_cur, import_spec, "#")
+    if wild_opt is .Some(pair) {
+        let wild_key = pair.0
+        let wild_matched = pair.1
+        let w_entry_opt = imports_cur.get_field(wild_key) catch { std.json.Bad { .. } => return .None }
+        let .Some(w_entry) = w_entry_opt else { return .None }
+        let resolved_opt = resolve_target_value(w_entry, conditions, 0, true, false)
+        let .Some(resolved) = resolved_opt else { return .None }
+        let substituted = substitute_wildcard_star(resolved, wild_matched)
+        return if resolved_target_is_valid(substituted, true, false) { .Some(substituted) } else { .None }
+    }
+    .None
+}
+
+/// Extracts entry-point fields from a `package.json` document using proper JSON parsing.
+///
+/// If `prefer_esm` is true, pushes `"module"` (when a safe relative path) followed by
+/// `"main"` (when a safe relative path); otherwise pushes only `"main"`. Unsafe
+/// values (traversal, absolute, empty, or percent-encoded/backslash/control
+/// characters) are rejected. Handles pretty-printed JSON with arbitrary
+/// whitespace and newlines.
+pub fn parse_package_entry_fields(package_json: str, prefer_esm: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.Bytes.with_capacity(package_json.len())
+    b.push_str(package_json)
+    let cur = std.json.Cursor.new(b.view_of())
+
+    let root_kind = cur.kind() catch { std.json.Bad { .. } => return out }
+    if root_kind != .Object {
+        return out
+    }
+    let check_cur = cur
+    check_cur.skip_value() catch { std.json.Bad { .. } => return out }
+    if !check_cur.at_end() {
+        return out
+    }
+
+    if prefer_esm {
+        let module_opt = cursor_string_field(cur, "module")
+        if module_opt is .Some(module_val) {
+            if is_safe_package_entry_path(module_val) {
+                out.push(module_val.clone())
+            }
+        }
+    }
+    let main_opt = cursor_string_field(cur, "main")
+    if main_opt is .Some(main_val) {
+        if is_safe_package_entry_path(main_val) {
+            out.push(main_val.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` if `spec` is a standard Node built-in module name without the `node:` prefix.
+pub fn is_bare_node_builtin(spec: str) -> bool {
+    match spec {
+        "assert" | "assert/strict" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" | "constants" | "crypto" | "dgram" => true,
+        "diagnostics_channel" | "dns" | "dns/promises" | "domain" | "events" | "fs" | "fs/promises" | "http" | "http2" | "https" => true,
+        "inspector" | "inspector/promises" | "module" | "net" | "os" | "path" | "path/posix" | "path/win32" | "perf_hooks" | "process" => true,
+        "punycode" | "querystring" | "readline" | "readline/promises" | "repl" | "stream" | "stream/consumers" | "stream/promises" | "stream/web" => true,
+        "string_decoder" | "sys" | "timers" | "timers/promises" | "tls" | "trace_events" | "tty" | "url" | "util" | "util/types" => true,
+        "v8" | "vm" | "wasi" | "worker_threads" | "zlib" => true,
+        _ => false,
+    }
+}
+
+/// Normalizes a bare Node built-in name to its `node:`-prefixed form, or `.None` if not a built-in.
+pub fn normalize_bare_node_builtin(spec: str) -> Option<str> {
+    if is_bare_node_builtin(spec) {
+        .Some("node:$spec")
+    } else {
+        .None
+    }
+}
+
+/// Parses a bare package specifier into `(package_name, subpath)`.
+///
+/// Handles unscoped (`pkg`, `pkg/sub/path`) and scoped (`@scope/pkg`,
+/// `@scope/pkg/sub/path`) forms. The subpath, when present, has no leading `./`.
+/// Rejects empty specs, `.`/`..`/`./`/`../`/`/`/`#` forms, anything containing `:`
+/// or invalid path characters, and subpaths with empty, `.`, or `..` segments.
+pub fn parse_bare_package_specifier(spec: str) -> Option<(str, Option<str>)> {
+    if spec.is_empty() || spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") || spec.starts_with("#") || spec.contains(":") || spec.ends_with("/") {
+        return .None
+    }
+    if has_invalid_path_chars(spec) {
+        return .None
+    }
+    for i in 0..spec.len() {
+        if spec.byte(i) <= 0x20u8 {
+            return .None
+        }
+    }
+    if spec.starts_with("@") {
+        let s1: u64 = spec.len()
+        let has_s1 = false
+        for i in 0..spec.len() {
+            if spec.byte(i) == '/' && !has_s1 {
+                s1 = i
+                has_s1 = true
+            }
+        }
+        if !has_s1 {
+            return .None
+        }
+        let s2: u64 = spec.len()
+        let has_s2 = false
+        for i in (s1 + 1)..spec.len() {
+            if spec.byte(i) == '/' && !has_s2 {
+                s2 = i
+                has_s2 = true
+            }
+        }
+        let name_end: u64 = if has_s2 { s2 } else { spec.len() }
+        let scope = export_slice_owned(spec, 1, s1)
+        let pkg = export_slice_owned(spec, s1 + 1, name_end)
+        if !is_valid_npm_segment(scope) || !is_valid_npm_segment(pkg) {
+            return .None
+        }
+        let name = export_slice_owned(spec, 0, name_end)
+        if !has_s2 {
+            return .Some((name, .None))
+        }
+        let sub = export_slice_owned(spec, s2 + 1, spec.len())
+        if sub.is_empty() || has_invalid_relative_segments(sub) {
+            return .None
+        }
+        return .Some((name, .Some(sub)))
+    }
+    let s1: u64 = spec.len()
+    let has_s1 = false
+    for i in 0..spec.len() {
+        if spec.byte(i) == '/' && !has_s1 {
+            s1 = i
+            has_s1 = true
+        }
+    }
+    if !has_s1 {
+        if !is_valid_npm_segment(spec) {
+            return .None
+        }
+        return .Some((spec.clone(), .None))
+    }
+    let name = export_slice_owned(spec, 0, s1)
+    if !is_valid_npm_segment(name) {
+        return .None
+    }
+    let sub = export_slice_owned(spec, s1 + 1, spec.len())
+    if sub.is_empty() || has_invalid_relative_segments(sub) {
+        return .None
+    }
+    .Some((name, .Some(sub)))
+}
+
+/// A single resolved version entry parsed from an npm packument document.
+@derive(Eq, Show)
+pub struct PackumentVersion {
+    pub version: str,
+    pub tarball_url: str,
+    pub integrity: str,
+    pub dependencies: Vec<(str, str)>,
+}
+
+priv fn version_string_is_greater(candidate: str, current: str) -> bool {
+    let .Ok(cv) = try semver.Version.parse(candidate) else { return false }
+    let .Ok(uv) = try semver.Version.parse(current) else { return true }
+    cv.cmp_precedence(uv) == .Greater
+}
+
+priv fn select_highest_with_fallbacks(keys: Vec<str>, req: str) -> (bool, Option<str>) {
+    let parsed_any = false
+    let best: Option<str> = .None
+    let direct: Option<Option<str>> = try {
+        let r = select_highest_matching(keys.view_of(), req)?
+        .Some(r)
+    } catch { Error.InvalidSpecifier { .. } => .None }
+    if direct is .Some(direct_opt) {
+        parsed_any = true
+        best = direct_opt
+        return (parsed_any, best)
+    }
+    for branch in req.split("||") {
+        let trimmed = branch.trim().clone()
+        let replaced = trimmed.replace("x", "*").replace("X", "*")
+        let candidates: Vec<str> = [trimmed, replaced]
+        for cand in candidates {
+            if cand.is_empty() {
+                continue
+            }
+            let res: Option<Option<str>> = try {
+                let r = select_highest_matching(keys.view_of(), cand)?
+                .Some(r)
+            } catch { Error.InvalidSpecifier { .. } => .None }
+            if res is .Some(res_opt) {
+                parsed_any = true
+                if res_opt is .Some(hit) {
+                    match best {
+                        .None => {
+                            best = .Some(hit.clone())
+                        }
+                        .Some(cur_best) => {
+                            if version_string_is_greater(hit, cur_best) {
+                                best = .Some(hit.clone())
+                            }
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    (parsed_any, best)
+}
+
+/// Parses an npm packument document and selects a version matching `version_req`.
+///
+/// When `version_req` is `.None`, `""`, `"*"`, or `"latest"`, picks `dist-tags.latest`.
+/// A dist-tag name picks its tagged version; an exact version key wins next; otherwise
+/// the highest version matching the semver requirement is selected, with simple `||`
+/// branch and `x`/`X`-wildcard normalizations tried before falling back to
+/// `dist-tags.latest`. Extracts `dist.tarball` (required), `dist.integrity`
+/// (optional, default `""`), and the `dependencies` name/range pairs.
+pub fn parse_packument_version(packument_json: str, version_req: Option<str>) -> Option<PackumentVersion> {
+    let b = std.bytes.Bytes.with_capacity(packument_json.len())
+    b.push_str(packument_json)
+    let cur = std.json.Cursor.new(b.view_of())
+
+    let root_kind = cur.kind() catch { std.json.Bad { .. } => return .None }
+    if root_kind != .Object {
+        return .None
+    }
+    let check_cur = cur
+    check_cur.skip_value() catch { std.json.Bad { .. } => return .None }
+    if !check_cur.at_end() {
+        return .None
+    }
+
+    let versions_opt = cur.opt_field("versions") catch { std.json.Bad { .. } => return .None }
+    let .Some(versions_cur) = versions_opt else { return .None }
+    let versions_kind = versions_cur.kind() catch { std.json.Bad { .. } => return .None }
+    if versions_kind != .Object {
+        return .None
+    }
+
+    let dist_tags_opt = cur.opt_field("dist-tags") catch { std.json.Bad { .. } => return .None }
+    let latest_opt: Option<str> = .None
+    if dist_tags_opt is .Some(dt_cur) {
+        latest_opt = cursor_string_field(dt_cur, "latest")
+    }
+
+    let version_keys: Vec<str> = []
+    let scan = versions_cur
+    loop {
+        let field_opt = scan.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => return .None }
+        version_keys.push(key.clone())
+    }
+    if version_keys.is_empty() {
+        return .None
+    }
+
+    let chosen: Option<str> = .None
+    match version_req {
+        .None => {
+            chosen = latest_opt
+        }
+        .Some(req) => {
+            if req.is_empty() || req == "*" || req == "latest" {
+                chosen = latest_opt
+            } else {
+                let tag_version: Option<str> = .None
+                if dist_tags_opt is .Some(dt_cur2) {
+                    tag_version = cursor_string_field(dt_cur2, req)
+                }
+                if tag_version is .Some(tv) {
+                    chosen = .Some(tv.clone())
+                } else {
+                    let exact = false
+                    for k in version_keys.view_of() {
+                        if k == req {
+                            exact = true
+                        }
+                    }
+                    if exact {
+                        chosen = .Some(req.clone())
+                    } else {
+                        let sel = select_highest_with_fallbacks(version_keys, req)
+                        if sel.0 {
+                            chosen = sel.1
+                        } else {
+                            chosen = latest_opt
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(chosen_version) = chosen else { return .None }
+    let exists = false
+    for k in version_keys.view_of() {
+        if k == chosen_version {
+            exists = true
+        }
+    }
+    if !exists {
+        return .None
+    }
+
+    let entry_opt = versions_cur.opt_field(chosen_version) catch { std.json.Bad { .. } => return .None }
+    let .Some(entry_cur) = entry_opt else { return .None }
+    let entry_kind = entry_cur.kind() catch { std.json.Bad { .. } => return .None }
+    if entry_kind != .Object {
+        return .None
+    }
+    let dist_opt = entry_cur.opt_field("dist") catch { std.json.Bad { .. } => return .None }
+    let .Some(dist_cur) = dist_opt else { return .None }
+    let tarball_opt = cursor_string_field(dist_cur, "tarball")
+    let .Some(tarball_url) = tarball_opt else { return .None }
+    if tarball_url.is_empty() {
+        return .None
+    }
+    let integrity_opt = cursor_string_field(dist_cur, "integrity")
+    let integrity = ""
+    match integrity_opt {
+        .Some(v) => {
+            integrity = v
+        }
+        .None => {}
+    }
+
+    let dependencies: Vec<(str, str)> = []
+    let deps_opt = entry_cur.opt_field("dependencies") catch { std.json.Bad { .. } => return .None }
+    if deps_opt is .Some(deps_cur) {
+        let deps_kind = deps_cur.kind() catch { std.json.Bad { .. } => return .None }
+        if deps_kind == .Object {
+            let dep_scan = deps_cur
+            loop {
+                let dep_field_opt = dep_scan.next_field() catch { std.json.Bad { .. } => return .None }
+                let .Some(dep_field) = dep_field_opt else { break }
+                let dep_name = dep_field.key_str() catch { std.json.Bad { .. } => return .None }
+                let val_kind = dep_field.value.kind() catch { std.json.Bad { .. } => return .None }
+                if val_kind == .Str {
+                    let dep_range = dep_field.value.as_str() catch { std.json.Bad { .. } => return .None }
+                    dependencies.push((dep_name.clone(), dep_range.clone()))
+                }
+            }
+        }
+    }
+
+    .Some(PackumentVersion { version: chosen_version, tarball_url, integrity, dependencies })
 }

@@ -36,6 +36,9 @@ Options:
   --deny-net          Deny network access
   --allow-run         Allow subprocess execution
   --deny-run          Deny subprocess execution
+  --allow-remote      Allow remote npm auto-install (implies --allow-net)
+  --no-config         Skip vaeljs.jsonc manifest discovery
+  --node-globals      Enable Node.js globals (accepted for compatibility)
   --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
   -V, --version       Print version information
   -h, --help          Print this help message
@@ -350,7 +353,7 @@ priv fn build_test_runner(filter: Option<str>) -> str {
     out.to_str() ?? ""
 }
 
-priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
+priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
     if raw_args.is_empty() {
         write_line(USAGE)
         return 0u8
@@ -889,6 +892,9 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let perms = vaeljs.module_policy.Permissions.allow_all()
     let is_eval = first == "eval" || first == "-e" || first == "--eval"
     let as_module = false
+    let allow_remote = false
+    let no_config = false
+    let node_globals = false
     let start_idx: u64 = if is_eval || first == "run" { 1 } else { 0 }
     let target = ""
 
@@ -956,6 +962,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.ffi = true
         } else if a == "--deny-ffi" {
             perms.ffi = false
+        } else if a == "--allow-remote" {
+            allow_remote = true
+            perms.net = .AllowAll
+        } else if a == "--no-config" {
+            no_config = true
+        } else if a == "--node-globals" {
+            node_globals = true
         } else if a == "--module" || a == "-m" {
             as_module = true
         } else if target.is_empty() && (a == "-e" || a == "--eval") {
@@ -971,9 +984,10 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return 2u8
     }
 
+    let _ = node_globals
     let manifest = vaeljs.manifest.Manifest.empty()
     let manifest_dir = "."
-    if vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
+    if !no_config && vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
         if (try vaeljs.manifest.Manifest.from_path(mpath)) is .Ok(parsed) {
             manifest = parsed
             manifest_dir = std.path.parent(mpath) catch { NotFound { .. } => "." }
@@ -1019,6 +1033,15 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             write_line(out)
         }
         return 0u8
+    }
+
+    if allow_remote && !is_eval {
+        vaeljs.lite_core.ensure_remote_npm_packages(perms, target, manifest_dir) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs-lite: ${std.text.show(e)}")
+                return 1u8
+            }
+        }
     }
 
     let _ = rt.run_file(target) catch {

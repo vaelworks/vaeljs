@@ -1228,6 +1228,107 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_return(r)
                         }
                     }
+                } else if op_id == 46 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let a2 = info.arg(2u32)?
+                    defer a2.close()
+                    let from_path_raw = a1.as_str()?
+                    let specifier = a2.as_str()?
+                    let resolve_only = if info.argc() >= 4u32 {
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        a3.as_bool()?
+                    } else {
+                        false
+                    }
+                    let from_path = file_url_to_path(from_path_raw)
+                    let from_dir = if from_path.is_empty() { "." } else { dirname_of(from_path) }
+                    let resolved_path = ""
+                    let builtin_spec = ""
+                    if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
+                        builtin_spec = normalize_builtin_scheme(specifier)
+                    } else if specifier.starts_with("npm:") {
+                        let parsed_npm = vaeljs.npm.parse_npm_specifier(specifier) catch {
+                            vaeljs.npm.Error.InvalidSpecifier { reason, .. } => { info.set_error(reason); return -1i32 }
+                        }
+                        let npm_pkg_opt = find_pkg_dir_in_node_modules(perms, from_dir, parsed_npm.name)
+                        if npm_pkg_opt is .Some(npm_pkg_dir) {
+                            if resolve_package_entry(perms, npm_pkg_dir, parsed_npm.subpath, true) is .Some(npm_entry) {
+                                resolved_path = npm_entry
+                            }
+                        }
+                    } else if specifier.starts_with("#") {
+                        let hash_opt = resolve_hash_import(perms, from_path, specifier, true)
+                        if hash_opt is .Some(hash_resolved) {
+                            if hash_resolved.1 {
+                                builtin_spec = hash_resolved.0
+                            } else {
+                                resolved_path = hash_resolved.0
+                            }
+                        }
+                    } else if vaeljs.module_policy.is_path_specifier(specifier) {
+                        let joined_path = if specifier.starts_with("/") {
+                            std.path.normalize(specifier)
+                        } else {
+                            std.path.normalize(vaeljs.module_policy.resolve_relative_path(from_path, specifier))
+                        }
+                        if probe_js_file(perms, joined_path) is .Some(probed) {
+                            resolved_path = probed
+                        } else {
+                            resolved_path = joined_path
+                        }
+                    } else if vaeljs.npm.normalize_bare_node_builtin(specifier) is .Some(node_spec) {
+                        builtin_spec = node_spec
+                    } else {
+                        let bare_parsed = vaeljs.npm.parse_bare_package_specifier(specifier)
+                        if bare_parsed is .Some(bare_pair) {
+                            let bare_pkg_opt = find_pkg_dir_in_node_modules(perms, from_dir, bare_pair.0)
+                            if bare_pkg_opt is .Some(bare_pkg_dir) {
+                                if resolve_package_entry(perms, bare_pkg_dir, bare_pair.1, true) is .Some(bare_entry) {
+                                    resolved_path = bare_entry
+                                }
+                            }
+                        }
+                    }
+                    if !builtin_spec.is_empty() {
+                        let out_json = if resolve_only {
+                            "{\"kind\":\"resolved\",\"path\":${vaeljs.swc.js_string_literal(builtin_spec)}}"
+                        } else {
+                            "{\"kind\":\"builtin\",\"spec\":${vaeljs.swc.js_string_literal(builtin_spec)}}"
+                        }
+                        let r = info.new_string(out_json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if resolved_path.is_empty() {
+                        info.set_error("Cannot find module '$specifier'")
+                        return -1i32
+                    } else {
+                        let canon = canonicalize_path(resolved_path)
+                        resolved_path = canon.clone()
+                        if check_perm(perms, "read", canon) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if resolve_only {
+                            let out_json = "{\"kind\":\"resolved\",\"path\":${vaeljs.swc.js_string_literal(resolved_path)}}"
+                            let r = info.new_string(out_json)?
+                            defer r.close()
+                            info.set_return(r)
+                        } else {
+                            let raw_text = std.sys.Fs.read_text(resolved_path) catch {
+                                std.sys.IoError { .. } => { info.set_error("Cannot find module '$specifier'"); return -1i32 }
+                                std.Malformed { .. } => { info.set_error("module file is not valid UTF-8"); return -1i32 }
+                            }
+                            let clean_text = strip_bom_and_shebang(raw_text)
+                            let out_json = if resolved_path.ends_with(".json") {
+                                "{\"kind\":\"json\",\"path\":${vaeljs.swc.js_string_literal(resolved_path)},\"source\":${vaeljs.swc.js_string_literal(clean_text)}}"
+                            } else {
+                                let res_dir = dirname_of(resolved_path)
+                                "{\"kind\":\"cjs\",\"path\":${vaeljs.swc.js_string_literal(resolved_path)},\"dir\":${vaeljs.swc.js_string_literal(res_dir)},\"source\":${vaeljs.swc.js_string_literal(clean_text)}}"
+                            }
+                            let r = info.new_string(out_json)?
+                            defer r.close()
+                            info.set_return(r)
+                        }
+                    }
                 } else {
                     info.set_error("unknown host op id $op_id")
                     return -1i32

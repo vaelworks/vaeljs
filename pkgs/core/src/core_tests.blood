@@ -501,3 +501,97 @@ test "core supports >128KB writeFileSync with multi-byte UTF-8 and keeps setImme
         }
     }
 }
+
+test "core resolves transitive bare and subpath node_modules ESM, hash imports, and bare builtin alias" {
+    provide { std.sys.MemFs } {
+        provide { vaeljs.v8.Native, HostOps } {
+            std.sys.Fs.make_dir_all("/proj/node_modules/pkg-a/lib")?
+            std.sys.Fs.make_dir_all("/proj/node_modules/dep-b/lib")?
+            std.sys.write_text("/proj/package.json", "{\"name\":\"app\",\"type\":\"module\",\"imports\":{\"#util\":\"./node_modules/pkg-a/lib/util.js\",\"#fsalias\":\"fs\"}}")?
+            std.sys.write_text("/proj/node_modules/pkg-a/package.json", "{\"name\":\"pkg-a\",\"type\":\"module\",\"exports\":{\".\":\"./index.js\",\"./lib/util.js\":\"./lib/util.js\"}}")?
+            std.sys.write_text("/proj/node_modules/pkg-a/lib/util.js", "export const helper = 1;\nexport const thing = 1;\n")?
+            std.sys.write_text("/proj/node_modules/dep-b/package.json", "{\"name\":\"dep-b\",\"type\":\"module\",\"exports\":{\".\":\"./main.js\",\"./lib/extra.js\":\"./lib/extra.js\"}}")?
+            std.sys.write_text("/proj/node_modules/dep-b/main.js", "export const value = 40;\n")?
+            std.sys.write_text("/proj/node_modules/dep-b/lib/extra.js", "export const extra = 0;\n")?
+            std.sys.write_text(
+                "/proj/main.js",
+                """
+                import { out } from "pkg-a";
+                import { helper } from "#util";
+                import { extra } from "dep-b/lib/extra.js";
+                import * as fsAlias from "#fsalias";
+                export const result = out + ":" + helper + ":" + extra + ":" + typeof fsAlias.readFileSync;
+                """,
+            )?
+            // pkg-a is referenced by npm: below; write its index after main so the
+            // transitive bare import of dep-b and bare builtin alias are exercised
+            // from inside node_modules.
+            std.sys.write_text(
+                "/proj/node_modules/pkg-a/index.js",
+                """
+                import { value } from "dep-b";
+                import { helper } from "./lib/util.js";
+                import { thing } from "#util";
+                import * as fs from "fs";
+                import * as path from "path";
+                export const out = value + ":" + helper + ":" + thing + ":" + typeof fs.readFileSync + ":" + path.basename("/a/b.txt");
+                """,
+            )?
+
+            let rt = Runtime.with_manifest(vaeljs.module_policy.Permissions.allow_all(), vaeljs.manifest.Manifest.empty(), "/proj")?
+            defer rt.close()
+            let ns = rt.run_file("/proj/main.js")?
+            assert(ns == "{\"result\":\"40:1:1:function:b.txt:1:0:function\"}")
+        }
+    }
+}
+
+test "core executes real CommonJS require, circular require, json require, and named ESM re-exports" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, HostOps } {
+            let dir = "/tmp/vael_v33_cjs_core_${vaeljs.std.uuid_v4()?}"
+            std.sys.Fs.make_dir_all("$dir/node_modules/cjs-a")?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            std.sys.write_text("$dir/node_modules/cjs-a/package.json", "{\"name\":\"cjs-a\",\"type\":\"commonjs\",\"exports\":{\".\":\"./index.cjs\"}}")?
+            std.sys.write_text("$dir/node_modules/cjs-a/b.cjs", "const a = require('./index.cjs');\nexports.bVal = 10 + (a.aVal || 0);\nexports.bName = 'b';\n")?
+            std.sys.write_text("$dir/node_modules/cjs-a/data.json", "{\"n\":7}")?
+            std.sys.write_text(
+                "$dir/node_modules/cjs-a/index.cjs",
+                """
+                const b = require("./b.cjs");
+                const data = require("./data.json");
+                const path = require("node:path");
+                const fs = require("fs");
+                const mk = require("node:module").createRequire(__filename);
+                const bResolved = mk.resolve("./b.cjs");
+                exports.bVal = b.bVal;
+                exports.bName = b.bName;
+                exports.dataN = data.n;
+                exports.pathBase = path.basename("/x/y.txt");
+                exports.fsType = typeof fs.readFileSync;
+                exports.resolveOk = bResolved.endsWith("b.cjs");
+                exports.fileOk = __filename.endsWith("/node_modules/cjs-a/index.cjs");
+                exports.dirOk = __dirname.endsWith("/node_modules/cjs-a");
+                exports.processOk = typeof process === "object" && typeof process.platform === "string";
+                exports.bufferOk = Buffer.from("hi", "utf8").toString();
+                exports.aVal = 32;
+                exports.double = function(x) { return x * 2; };
+                module.exports.extra = "e";
+                """,
+            )?
+            std.sys.write_text(
+                "$dir/main.cjs-entry.mjs",
+                """
+                import cjsDefault, { bVal, dataN, pathBase, fsType, resolveOk, fileOk, dirOk, processOk, bufferOk, aVal, double } from "cjs-a";
+                const out = [bVal, aVal, dataN, pathBase, fsType, resolveOk, fileOk, dirOk, processOk, bufferOk, double(21), cjsDefault.extra, String(globalThis.process), String(globalThis.Buffer), String(globalThis.require)].join("|");
+                export const result = out;
+                """,
+            )?
+
+            let rt = Runtime.with_manifest(vaeljs.module_policy.Permissions.allow_all(), vaeljs.manifest.Manifest.empty(), dir)?
+            defer rt.close()
+            let ns = rt.run_file("$dir/main.cjs-entry.mjs")?
+            assert(ns == "{\"result\":\"10|32|7|y.txt|function|true|true|true|true|hi|42|e|undefined|undefined|undefined\"}")
+        }
+    }
+}

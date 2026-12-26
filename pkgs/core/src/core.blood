@@ -118,6 +118,342 @@ priv fn normalize_builtin_scheme(spec: str) -> str {
     out.to_str() ?? spec.clone()
 }
 
+/// Returns the parent directory of `p` (`"/"` for root-level paths, `"."` when no slash is present).
+priv fn dirname_of(p: str) -> str {
+    let idx: u64 = 0u64
+    let found = false
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            idx = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    if idx == 0u64 {
+        return "/"
+    }
+    slice_copy(p, 0u64, idx)
+}
+
+/// Returns `true` when `p` exists and is a regular file.
+priv fn is_file_path(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .File
+}
+
+/// Returns `true` when `p` exists and is a directory.
+priv fn is_dir_path(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .Dir
+}
+
+/// Returns `true` when read permission allows both `path` and its
+/// canonicalized form, so unauthorized (including symlinked-outside)
+/// paths are never stat/read during module resolution.
+priv fn can_read_path(perms: vaeljs.module_policy.Permissions, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        vaeljs.worker.check_op_permission(perms, "read", path)?
+        vaeljs.worker.check_op_permission(perms, "read", canonicalize_path(path))?
+        true
+    } catch {
+        vaeljs.worker.PermissionDenied { .. } => false,
+    }
+}
+
+/// Returns `true` when `p` is a real directory (not a symlink) via `lstat`.
+priv fn is_real_dir_nofollow(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(p) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .Dir
+}
+
+/// Returns `true` when any existing component of `p` is a symlink via `lstat`.
+priv fn has_symlink_component(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() {
+        return false
+    }
+    let norm = std.path.normalize(p)
+    let absolute = norm.starts_with("/")
+    let cur = ""
+    for seg in norm.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        cur = if cur.is_empty() {
+            if absolute { "/$seg" } else { seg.clone() }
+        } else if cur == "/" {
+            "/$seg"
+        } else {
+            "$cur/$seg"
+        }
+        let st = std.sys.Fs.lstat(cur) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if st.kind == .Symlink {
+            return true
+        }
+    }
+    false
+}
+
+/// Creates `dest` (and parents) refusing any symlink directory component.
+priv fn make_dir_all_checked(dest: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if has_symlink_component(dest) {
+        fail Error.Io { path: dest.clone(), detail: "symlink not permitted in directory path" }
+    }
+    std.sys.Fs.make_dir_all(dest) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: dest.clone(), detail: "failed to create package directory" },
+    }
+    if has_symlink_component(dest) {
+        fail Error.Io { path: dest.clone(), detail: "symlink not permitted in directory path" }
+    }
+    true
+}
+
+/// Returns `true` when `p` is inside a `node_modules` directory.
+priv fn is_inside_node_modules(p: str) -> bool {
+    p.contains("/node_modules/") || p.starts_with("node_modules/") || p.ends_with("/node_modules")
+}
+
+/// Strips a leading UTF-8 BOM and a leading `#!...` shebang line from `raw`.
+priv fn strip_bom_and_shebang(raw: str) -> str {
+    let clean = vaeljs.module_policy.strip_utf8_bom(raw)
+    if clean.starts_with("#!") {
+        for i in 0..clean.len() {
+            if clean.byte(i) == '\n' {
+                return slice_copy(clean, i + 1u64, clean.len())
+            }
+        }
+        return ""
+    }
+    clean
+}
+
+/// Probes `base_path` as a file, with common JS/JSON/TS extensions, or as a
+/// directory (via its `package.json` entry fields, then `index.*` files).
+priv fn probe_js_file(perms: vaeljs.module_policy.Permissions, base_path: str) -> Option<str> needs { std.sys.Fs } {
+    probe_js_file_depth(perms, base_path, 0u32)
+}
+
+/// Probes `base_path` with a recursion depth cap (fail closed past depth 8).
+priv fn probe_js_file_depth(perms: vaeljs.module_policy.Permissions, base_path: str, depth: u32) -> Option<str> needs { std.sys.Fs } {
+    if depth > 8u32 {
+        return .None
+    }
+    if can_read_path(perms, base_path) && is_file_path(base_path) {
+        return .Some(base_path.clone())
+    }
+    let exts: Vec<str> = [".js", ".mjs", ".cjs", ".json", ".ts", ".mts"]
+    for ext in exts.view_of() {
+        let cand = "${base_path}$ext"
+        if can_read_path(perms, cand) && is_file_path(cand) {
+            return .Some(cand)
+        }
+    }
+    if can_read_path(perms, base_path) && is_dir_path(base_path) {
+        let pj_path = std.path.join(base_path, "package.json")
+        if can_read_path(perms, pj_path) && is_file_path(pj_path) {
+            let pj = std.sys.Fs.read_text(pj_path) catch {
+                std.sys.IoError { .. } => return .None,
+                std.Malformed { .. } => return .None,
+            }
+            if vaeljs.npm.resolve_package_export(pj, .None) is .Some(target) {
+                if probe_js_file_depth(perms, std.path.normalize(std.path.join(base_path, target)), depth + 1u32) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            if vaeljs.npm.has_exports_field(pj) {
+                return .None
+            }
+            for entry in vaeljs.npm.parse_package_entry_fields(pj, true).view_of() {
+                let ep = std.path.normalize(std.path.join(base_path, entry))
+                if probe_js_file_depth(perms, ep, depth + 1u32) is .Some(found2) {
+                    return .Some(found2)
+                }
+            }
+        }
+        let index_names: Vec<str> = ["index.js", "index.mjs", "index.cjs", "index.json", "index.ts"]
+        for name in index_names.view_of() {
+            let cand2 = std.path.normalize(std.path.join(base_path, name))
+            if can_read_path(perms, cand2) && is_file_path(cand2) {
+                return .Some(cand2)
+            }
+        }
+    }
+    .None
+}
+
+/// Walks upward from `start_dir` (at most 64 steps) looking for
+/// `<dir>/node_modules/<pkg_name>` as a directory.
+priv fn find_pkg_dir_in_node_modules(perms: vaeljs.module_policy.Permissions, start_dir: str, pkg_name: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = if start_dir.is_empty() { "." } else { std.path.normalize(start_dir) }
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let cand = std.path.normalize(std.path.join(cur, "node_modules/$pkg_name"))
+        if can_read_path(perms, cand) && is_dir_path(cand) {
+            return .Some(cand)
+        }
+        let parent = dirname_of(cur)
+        if parent == cur {
+            break
+        }
+        cur = parent
+        steps += 1u64
+    }
+    .None
+}
+
+/// Walks upward from the directory containing `file_path` (at most 64 steps)
+/// looking for a `package.json`, returning `(directory, contents)`.
+priv fn find_nearest_package_json(perms: vaeljs.module_policy.Permissions, file_path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let cur = dirname_of(file_path)
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let pj_path = std.path.join(cur, "package.json")
+        if can_read_path(perms, pj_path) && is_file_path(pj_path) {
+            let content = std.sys.Fs.read_text(pj_path) catch {
+                std.sys.IoError { .. } => return .None,
+                std.Malformed { .. } => return .None,
+            }
+            return .Some((cur.clone(), content))
+        }
+        let parent = dirname_of(cur)
+        if parent == cur {
+            break
+        }
+        cur = parent
+        steps += 1u64
+    }
+    .None
+}
+
+/// Resolves the entry file of the package at `pkg_dir` for `subpath`,
+/// honouring conditional `"exports"`, direct subpaths, legacy
+/// `"module"`/`"main"` fields, and `index.*` fallbacks.
+priv fn resolve_package_entry(perms: vaeljs.module_policy.Permissions, pkg_dir: str, subpath: Option<str>, is_require: bool) -> Option<str> needs { std.sys.Fs } {
+    let pj_path = std.path.join(pkg_dir, "package.json")
+    let pj_opt: Option<str> = .None
+    if can_read_path(perms, pj_path) && is_file_path(pj_path) {
+        pj_opt = try {
+            let text = std.sys.Fs.read_text(pj_path)?
+            .Some(text)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+    }
+    let conditions: Vec<str> = if is_require {
+        ["node", "require", "default", "import"]
+    } else {
+        ["node", "import", "module", "default", "require"]
+    }
+    if pj_opt is .Some(pj_text) {
+        if vaeljs.npm.has_exports_field(pj_text) {
+            if vaeljs.npm.resolve_package_export_with_conditions(pj_text, subpath, conditions.view_of()) is .Some(target) {
+                if probe_js_file(perms, std.path.normalize(std.path.join(pkg_dir, target))) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            return .None
+        }
+        if vaeljs.npm.resolve_package_export_with_conditions(pj_text, subpath, conditions.view_of()) is .Some(target) {
+            if probe_js_file(perms, std.path.normalize(std.path.join(pkg_dir, target))) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    if subpath is .Some(sub) {
+        if probe_js_file(perms, std.path.normalize(std.path.join(pkg_dir, sub))) is .Some(found_sub) {
+            return .Some(found_sub)
+        }
+    }
+    if pj_opt is .Some(pj_text2) && subpath is .None {
+        for entry in vaeljs.npm.parse_package_entry_fields(pj_text2, !is_require).view_of() {
+            let ep = std.path.normalize(std.path.join(pkg_dir, entry))
+            if probe_js_file(perms, ep) is .Some(found_entry) {
+                return .Some(found_entry)
+            }
+        }
+    }
+    let index_names: Vec<str> = ["index.js", "index.mjs", "index.cjs", "index.json"]
+    for name in index_names.view_of() {
+        let cand = std.path.normalize(std.path.join(pkg_dir, name))
+        if can_read_path(perms, cand) && is_file_path(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Resolves a `#...` subpath import from the nearest applicable
+/// `package.json` `"imports"` field, returning `(resolved, is_builtin)`.
+priv fn resolve_hash_import(perms: vaeljs.module_policy.Permissions, current_path: str, spec: str, is_require: bool) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let conditions: Vec<str> = if is_require {
+        ["node", "require", "default", "import"]
+    } else {
+        ["node", "import", "module", "default", "require"]
+    }
+    let cur = dirname_of(current_path)
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let pj_path = std.path.join(cur, "package.json")
+        if can_read_path(perms, pj_path) && is_file_path(pj_path) {
+            let pj_opt: Option<str> = try {
+                let text = std.sys.Fs.read_text(pj_path)?
+                .Some(text)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if pj_opt is .Some(pj) {
+                if vaeljs.npm.resolve_package_import(pj, spec, conditions.view_of()) is .Some(target) {
+                    if target.starts_with("./") {
+                        if probe_js_file(perms, std.path.normalize(std.path.join(cur, target))) is .Some(resolved) {
+                            return .Some((resolved, false))
+                        }
+                        return .None
+                    }
+                    if target.starts_with("node:") {
+                        return .Some((target.clone(), true))
+                    }
+                    if vaeljs.npm.normalize_bare_node_builtin(target) is .Some(ns) {
+                        return .Some((ns, true))
+                    }
+                    let parsed_target = vaeljs.npm.parse_bare_package_specifier(target)
+                    if parsed_target is .Some(pair) {
+                        let target_pkg = pair.0
+                        let target_sub = pair.1
+                        if find_pkg_dir_in_node_modules(perms, cur, target_pkg) is .Some(found_pkg_dir) {
+                            if resolve_package_entry(perms, found_pkg_dir, target_sub, is_require) is .Some(resolved_pkg) {
+                                return .Some((resolved_pkg, false))
+                            }
+                        }
+                        return .None
+                    }
+                    return .None
+                }
+            }
+        }
+        let parent = dirname_of(cur)
+        if parent == cur {
+            break
+        }
+        cur = parent
+        steps += 1u64
+    }
+    .None
+}
+
 priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>, nmods: Vec<vaeljs.node_core.NodeModule>) -> str {
     let out = std.bytes.Bytes.with_capacity(16384)
     for i in 0..mods.len() {
@@ -571,6 +907,68 @@ const _permissions = _ObjectFreeze({
         }
     }
     out.push_str("if (_ObjectHasOwn(_reg, \"node:util\")) _reg[\"node:sys\"] = _reg[\"node:util\"];\n")
+    out.push_str("""
+const _cjsCache = _ObjectCreate(null);
+const _cjsProcess = _reg["node:process"];
+const _cjsBuffer = (_reg["node:buffer"] && _reg["node:buffer"].Buffer) || undefined;
+function _cjsGetBuiltin(spec) {
+  if (spec === "node:module") {
+    const outMod = _ObjectAssign(_ObjectCreate(null), _reg["node:module"] || {});
+    outMod.createRequire = function(filename) {
+      let fname = String(filename || "");
+      if (fname.startsWith("file://")) fname = fname.slice(7);
+      function req(s) { return _cjsRequire(fname, s); }
+      req.resolve = function(s) {
+        const res = _JSONParse(_rawVaelOp(46, String(fname || ""), String(s), true));
+        if (res.kind === "builtin") return res.spec;
+        return res.path;
+      };
+      req.cache = _cjsCache;
+      req.main = undefined;
+      req.extensions = {};
+      return req;
+    };
+    return outMod;
+  }
+  return _reg[spec];
+}
+function _cjsExec(filename, dirname, source) {
+  if (_ObjectHasOwn(_cjsCache, filename)) return _cjsCache[filename].exports;
+  const mod = { id: filename, filename, exports: {}, loaded: false, parent: null, children: [], paths: [] };
+  _cjsCache[filename] = mod;
+  function localRequire(s) { return _cjsRequire(filename, s); }
+  localRequire.resolve = function(s) {
+    const res = _JSONParse(_rawVaelOp(46, String(filename || ""), String(s), true));
+    if (res.kind === "builtin") return res.spec;
+    return res.path;
+  };
+  localRequire.cache = _cjsCache;
+  localRequire.main = undefined;
+  localRequire.extensions = {};
+  try {
+    new Function("exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "global", source + "\\n//# sourceURL=" + filename).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, _cjsProcess, _cjsBuffer, globalThis);
+  } catch (e) {
+    delete _cjsCache[filename];
+    throw e;
+  }
+  mod.loaded = true;
+  return mod.exports;
+}
+function _cjsRequire(fromPath, spec) {
+  const res = _JSONParse(_rawVaelOp(46, String(fromPath || ""), String(spec), false));
+  if (res.kind === "builtin") return _cjsGetBuiltin(res.spec);
+  if (res.kind === "json") {
+    if (_ObjectHasOwn(_cjsCache, res.path)) return _cjsCache[res.path].exports;
+    const mod = { id: res.path, filename: res.path, exports: _JSONParse(res.source), loaded: true, parent: null, children: [], paths: [] };
+    _cjsCache[res.path] = mod;
+    return mod.exports;
+  }
+  if (res.kind === "cjs") return _cjsExec(res.path, res.dir, res.source);
+  if (res.kind === "resolved") throw new _Error("Cannot find module '" + String(spec) + "'");
+  throw new _Error("Cannot find module '" + String(spec) + "'");
+}
+_ObjectDefineProperty(globalThis, "__vael_cjs_exec", { value: _cjsExec, enumerable: false, configurable: false, writable: false });
+""")
     out.push_str("for (const _k of [\"setImmediate\", \"clearImmediate\", \"process\", \"Buffer\", \"global\", \"require\", \"Channel\", \"TracingChannel\", \"Deno\"]) {\n")
     out.push_str("  if (_ObjectHasOwn(globalThis, _k)) {\n")
     out.push_str("    try { delete globalThis[_k]; } catch {}\n")
@@ -693,19 +1091,20 @@ priv fn load_and_prepare_attr_file(
     path: str,
     kind: vaeljs.module_policy.ImportAttrKind,
 ) -> str needs { std.sys.Fs } fails { Error } {
-    vaeljs.worker.check_op_permission(perms, "read", path) catch {
+    let canon = canonicalize_path(path)
+    vaeljs.worker.check_op_permission(perms, "read", canon) catch {
         vaeljs.worker.PermissionDenied { domain, target, .. } => {
             fail Error.Permission { domain, target }
         }
     }
-    let raw_bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read asset file" },
+    let raw_bytes = std.sys.Fs.read(canon) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: canon.clone(), detail: "failed to read asset file" },
     }
-    let cache_key = "${kind.as_str()}:$path"
+    let cache_key = "${kind.as_str()}:$canon"
     let key_lit = vaeljs.swc.js_string_literal(cache_key)
     match kind {
         .Json => {
-            vaeljs.module_policy.allow_json_body(path, .None) catch {
+            vaeljs.module_policy.allow_json_body(canon, .None) catch {
                 vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
             }
             let text = vaeljs.module_policy.require_utf8(raw_bytes.view_of()) catch {
@@ -738,106 +1137,581 @@ priv fn load_and_prepare_file(
     perms: vaeljs.module_policy.Permissions,
     path: str,
 ) -> str needs { std.sys.Fs } fails { Error } {
-    vaeljs.worker.check_op_permission(perms, "read", path) catch {
+    let canon = canonicalize_path(path)
+    vaeljs.worker.check_op_permission(perms, "read", canon) catch {
         vaeljs.worker.PermissionDenied { domain, target, .. } => {
             fail Error.Permission { domain, target }
         }
     }
-    let fmt = vaeljs.module_policy.module_format(path) catch {
+    let fmt = vaeljs.module_policy.module_format(canon) catch {
         vaeljs.module_policy.FormatError { reason } => {
-            fail Error.UnsupportedFormat { path: path.clone(), ext: reason }
+            fail Error.UnsupportedFormat { path: canon.clone(), ext: reason }
         }
     }
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read module file" },
-        std.Malformed { .. } => fail Error.Io { path: path.clone(), detail: "module file is not valid UTF-8" },
+    let raw = std.sys.Fs.read_text(canon) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: canon.clone(), detail: "failed to read module file" },
+        std.Malformed { .. } => fail Error.Io { path: canon.clone(), detail: "module file is not valid UTF-8" },
     }
     match fmt {
-        .TypeScript => vaeljs.swc.strip_typescript(path, raw) catch {
+        .TypeScript => vaeljs.swc.strip_typescript(canon, raw) catch {
             vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
         },
         .JavaScript => raw,
     }
 }
 
-priv fn wrap_cjs_as_esm(raw: str) -> str {
+/// Returns `true` when `name` is a valid, non-reserved JS identifier.
+priv fn is_valid_js_identifier(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first == '$'
+    if !first_ok {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+        if !ok {
+            return false
+        }
+    }
+    match name {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "let" | "static" | "enum" | "await" | "implements" | "package" | "protected" | "interface" | "private" | "public" | "eval" | "arguments" | "__vael_cjs_mod" => false,
+        _ => true,
+    }
+}
+
+/// Wraps CommonJS source as an ESM facade delegating execution to the real
+/// CJS runtime (`globalThis.__vael_cjs_exec`, host op 46), re-exporting any
+/// statically scanned named exports.
+priv fn wrap_cjs_as_esm(entry_path: str, raw: str) -> str {
     let scan = vaeljs.swc.scan_cjs_exports(raw)
-    let out = std.bytes.Bytes.with_capacity(raw.len() + 256)
-    out.push_str("const __module = { exports: {} };\nconst __exports = __module.exports;\n(function(exports, require, module) {\n")
-    out.push_str(raw)
-    out.push_str("\n})(__exports, () => { throw new Error('dynamic require unsupported in ESM CJS facade'); }, __module);\nconst __mod = __module.exports;\nexport default __mod;\n")
-    for name in scan.exports {
-        if name != "default" {
-            out.push_str("export const $name = __mod.$name;\n")
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 512)
+    let path_lit = vaeljs.swc.js_string_literal(entry_path)
+    let dir_lit = vaeljs.swc.js_string_literal(dirname_of(entry_path))
+    let raw_lit = vaeljs.swc.js_string_literal(raw)
+    out.push_str("const __vael_cjs_mod = globalThis.__vael_cjs_exec($path_lit, $dir_lit, $raw_lit);\nexport default __vael_cjs_mod;\n")
+    let seen = Set.new<str>()
+    for name in scan.exports.view_of() {
+        if name != "default" && name != "eval" && name != "arguments" && name != "__vael_cjs_mod" && is_valid_js_identifier(name) && !seen.contains(name) {
+            let _ = seen.insert(name.clone())
+            out.push_str("export const $name = (__vael_cjs_mod != null && (typeof __vael_cjs_mod === \"object\" || typeof __vael_cjs_mod === \"function\")) ? __vael_cjs_mod.$name : undefined;\n")
         }
     }
     out.to_str() ?? "export default {};\n"
 }
 
-priv fn extract_pkg_entry(pkg_json: str) -> Option<str> {
-    let keys: Vec<str> = ["\"module\":\"", "\"main\":\""]
-    for key in keys {
-        let idx = pkg_json.find(key) catch { NotFound { .. } => continue }
-        let start = idx + key.len()
-        let i = start
-        while i < pkg_json.len() && pkg_json.byte(i) != '"' { i += 1 }
-        if i > start {
-            let b = std.bytes.Bytes.with_capacity(i - start)
-            b.push_str(pkg_json[start..i])
-            return .Some(b.to_str() ?? "")
+/// Loads a resolved module file: inside `node_modules` it applies Node-style
+/// format detection (`.cjs`, TypeScript stripping, nearest `package.json`
+/// `"type"`, and JSON default-export facades); outside `node_modules` it
+/// preserves the strict `module_format` behaviour of `load_and_prepare_file`.
+priv fn load_resolved_file(
+    perms: vaeljs.module_policy.Permissions,
+    path: str,
+    inside_nm: bool,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let canon = canonicalize_path(path)
+    if !inside_nm {
+        return load_and_prepare_file(perms, canon)?
+    }
+    vaeljs.worker.check_op_permission(perms, "read", canon) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
         }
     }
-    .None
+    if canon.ends_with(".json") {
+        let raw_json = std.sys.Fs.read_text(canon) catch {
+            std.sys.IoError { .. } => fail Error.Io { path: canon.clone(), detail: "failed to read module file" },
+            std.Malformed { .. } => fail Error.Io { path: canon.clone(), detail: "module file is not valid UTF-8" },
+        }
+        let clean_json = vaeljs.module_policy.strip_utf8_bom(raw_json)
+        let json_lit = vaeljs.swc.js_string_literal(clean_json)
+        return "export default JSON.parse($json_lit);\n"
+    }
+    let raw = std.sys.Fs.read_text(canon) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: canon.clone(), detail: "failed to read module file" },
+        std.Malformed { .. } => fail Error.Io { path: canon.clone(), detail: "module file is not valid UTF-8" },
+    }
+    let clean = strip_bom_and_shebang(raw)
+    if canon.ends_with(".cjs") {
+        return wrap_cjs_as_esm(canon, clean)
+    }
+    if canon.ends_with(".ts") || canon.ends_with(".mts") {
+        return vaeljs.swc.strip_typescript(canon, clean) catch {
+            vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
+        }
+    }
+    if canon.ends_with(".mjs") {
+        return clean
+    }
+    let pkg_type = vaeljs.module_policy.PackageType.Unspecified
+    if find_nearest_package_json(perms, canon) is .Some(found_pj) {
+        pkg_type = vaeljs.npm.parse_package_type(found_pj.1)
+    }
+    if pkg_type != .Module && !vaeljs.swc.looks_like_esm_syntax(clean) {
+        return wrap_cjs_as_esm(canon, clean)
+    }
+    clean
+}
+
+
+/// A single remote-install job: package `name` at `version_req`, installed
+/// relative to `parent_dir` (the dependent package directory, or the project
+/// directory for seed dependencies).
+priv struct RemoteInstallJob {
+    name: str,
+    version_req: str,
+    parent_dir: str,
+}
+
+/// Percent-encodes `/` in a package name for use in a registry URL.
+priv fn url_encode_pkg_name(name: str) -> str {
+    name.replace("/", "%2F")
+}
+
+/// Returns a filesystem-safe metadata cache file stem for `name`.
+priv fn meta_safe_name(name: str) -> str {
+    name.replace("/", "+")
+}
+
+/// Returns the npm cache base directory (`$XDG_CACHE_HOME`, else
+/// `$HOME/.cache`, else `/tmp/vaeljs-cache`).
+priv fn remote_cache_base() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() {
+        return xdg
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        return "$home/.cache"
+    }
+    "/tmp/vaeljs-cache"
+}
+
+/// Extracts `(name, version-range)` pairs from a `package.json` document's
+/// `"dependencies"` object.
+priv fn deps_from_package_json_text(text: str) -> Vec<(str, str)> {
+    let deps: Vec<(str, str)> = []
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let cur = std.json.Cursor.new(b.view_of())
+    let dep_opt = cur.opt_field("dependencies") catch { std.json.Bad { .. } => return deps }
+    let .Some(deps_cur) = dep_opt else { return deps }
+    let deps_kind = deps_cur.kind() catch { std.json.Bad { .. } => return deps }
+    if deps_kind != .Object {
+        return deps
+    }
+    let scan = deps_cur
+    loop {
+        let field_opt = scan.next_field() catch { std.json.Bad { .. } => return deps }
+        let .Some(field) = field_opt else { break }
+        let dep_name = field.key_str() catch { std.json.Bad { .. } => continue }
+        let val_kind = field.value.kind() catch { std.json.Bad { .. } => continue }
+        if val_kind == .Str {
+            let dep_range = field.value.as_str() catch { std.json.Bad { .. } => continue }
+            deps.push((dep_name.clone(), dep_range.clone()))
+        }
+    }
+    deps
+}
+
+/// Enqueues a remote-install job unless an identical job is already queued.
+priv fn enqueue_remote_job(mut queue: Vec<RemoteInstallJob>, mut queued: Set<str>, move job: RemoteInstallJob) {
+    let key = "${job.name}@${job.version_req}@${job.parent_dir}"
+    if queued.contains(key) {
+        return
+    }
+    let _ = queued.insert(key)
+    queue.push(move job)
+}
+
+/// Returns `true` when the package at `dir` has a `package.json` `"version"`
+/// satisfying `req` (`"*"` matches any existing package).
+priv fn remote_existing_matches(perms: vaeljs.module_policy.Permissions, dir: str, req: str) -> bool needs { std.sys.Fs } {
+    if req == "*" || req.is_empty() {
+        return true
+    }
+    let pj_path = std.path.join(dir, "package.json")
+    if !can_read_path(perms, pj_path) || !is_file_path(pj_path) {
+        return false
+    }
+    let text = std.sys.Fs.read_text(pj_path) catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let cur = std.json.Cursor.new(b.view_of())
+    let ver_opt = cur.opt_str("version") catch { std.json.Bad { .. } => return false }
+    let version = match ver_opt {
+        .Some(v) => v.clone(),
+        .None => return false,
+    }
+    if version == req {
+        return true
+    }
+    vaeljs.npm.matches_version(version, req) catch {
+        vaeljs.npm.Error.InvalidSpecifier { .. } => false,
+    }
+}
+
+/// Recursively copies the regular files and directories of `src` into `dest`,
+/// refusing symlinks in source, destination, or any directory component.
+priv fn copy_tree_recursive(src: str, dest: str, depth: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    if depth > 32u32 {
+        fail Error.Io { path: src.clone(), detail: "package directory nesting is too deep" }
+    }
+    let src_st = std.sys.Fs.lstat(src) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: src.clone(), detail: "failed to stat package directory" },
+    }
+    if src_st.kind == .Symlink {
+        fail Error.Io { path: src.clone(), detail: "symlink not permitted in package directory" }
+    }
+    if src_st.kind != .Dir {
+        fail Error.Io { path: src.clone(), detail: "package source is not a directory" }
+    }
+    if has_symlink_component(src) || has_symlink_component(dest) {
+        fail Error.Io { path: dest.clone(), detail: "symlink not permitted in directory path" }
+    }
+    let _made = make_dir_all_checked(dest)?
+    let entries = std.sys.Fs.list(src) catch {
+        std.sys.IoError { .. } => fail Error.Io { path: src.clone(), detail: "failed to list package directory" },
+    }
+    for entry in entries.view_of() {
+        let child_src = std.path.join(src, entry.name)
+        let child_dest = std.path.join(dest, entry.name)
+        let st = std.sys.Fs.lstat(child_src) catch {
+            std.sys.IoError { .. } => fail Error.Io { path: child_src.clone(), detail: "failed to stat package file" },
+        }
+        match st.kind {
+            .Symlink => {
+                fail Error.Io { path: child_src.clone(), detail: "symlink not permitted in package directory" }
+            }
+            .Dir => {
+                let dest_st_opt: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(child_dest)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if dest_st_opt is .Some(dst) {
+                    if dst.kind == .Symlink {
+                        fail Error.Io { path: child_dest.clone(), detail: "symlink not permitted in directory path" }
+                    }
+                }
+                let _ = copy_tree_recursive(child_src, child_dest, depth + 1u32)?
+            }
+            .File => {
+                let dest_st_opt: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(child_dest)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if dest_st_opt is .Some(dst) {
+                    if dst.kind == .Symlink {
+                        fail Error.Io { path: child_dest.clone(), detail: "symlink not permitted in directory path" }
+                    }
+                    if dst.kind == .Dir {
+                        fail Error.Io { path: child_dest.clone(), detail: "package file destination is a directory" }
+                    }
+                }
+                let data = std.sys.Fs.read(child_src) catch {
+                    std.sys.IoError { .. } => fail Error.Io { path: child_src.clone(), detail: "failed to read package file" },
+                }
+                std.sys.Fs.write(child_dest, data) catch {
+                    std.sys.IoError { .. } => fail Error.Io { path: child_dest.clone(), detail: "failed to write package file" },
+                }
+            }
+            _ => {
+                fail Error.Io { path: child_src.clone(), detail: "unsupported special file in package directory" }
+            }
+        }
+    }
+    true
+}
+
+/// Installs any missing `npm:` (and `package.json` `"dependencies"`) packages
+/// referenced by `entry_file` from the npm registry into
+/// `<project>/node_modules`, caching packuments and tarballs under the user
+/// cache directory and BFS-installing transitive dependencies (hoisted to the
+/// root `node_modules`, or nested under the dependent on version conflict).
+pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry_file: str, manifest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } fails { Error } {
+    vaeljs.worker.check_op_permission(perms, "read", entry_file) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
+        }
+    }
+    vaeljs.worker.check_op_permission(perms, "read", canonicalize_path(entry_file)) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
+        }
+    }
+    let entry_opt: Option<str> = try {
+        let text = std.sys.Fs.read_text(entry_file)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let project_dir = dirname_of(canonicalize_path(entry_file))
+    let queue = Vec.new<RemoteInstallJob>()
+    let queued = Set.new<str>()
+    if entry_opt is .Some(entry_text) {
+        let tokens = vaeljs.swc.lex(entry_text) catch {
+            vaeljs.swc.LexError { .. } => return,
+        }
+        for tok in tokens.view_of() {
+            if tok.kind == .String {
+                let spec = unquote_js_string(vaeljs.swc.token_text(entry_text, tok))
+                if spec.starts_with("npm:") {
+                    let parsed_opt: Option<vaeljs.npm.NpmSpecifier> = try {
+                        let parsed = vaeljs.npm.parse_npm_specifier(spec)?
+                        .Some(parsed)
+                    } catch {
+                        vaeljs.npm.Error.InvalidSpecifier { .. } => .None,
+                    }
+                    if parsed_opt is .Some(parsed) {
+                        let req = match parsed.version_req {
+                            .Some(v) => v.clone(),
+                            .None => "*",
+                        }
+                        enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: parsed.name.clone(), version_req: req, parent_dir: project_dir.clone() })
+                    }
+                }
+            }
+        }
+    }
+    let seed_pj_candidates: Vec<str> = [std.path.join(project_dir, "package.json"), std.path.join(std.path.normalize(manifest_dir), "package.json")]
+    for pj_candidate in seed_pj_candidates.view_of() {
+        if can_read_path(perms, pj_candidate) && is_file_path(pj_candidate) {
+            vaeljs.worker.check_op_permission(perms, "read", pj_candidate) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            let pj_opt: Option<str> = try {
+                let text = std.sys.Fs.read_text(pj_candidate)?
+                .Some(text)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if pj_opt is .Some(pj_text) {
+                for dep in deps_from_package_json_text(pj_text).view_of() {
+                    enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: project_dir.clone() })
+                }
+            }
+        }
+    }
+    if queue.is_empty() {
+        return
+    }
+    let cache_base = remote_cache_base()
+    let cas_root = std.path.join(cache_base, "npm-cas")
+    let meta_root = std.path.join(cache_base, "npm-meta")
+    vaeljs.worker.check_op_permission(perms, "write", cas_root) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
+        }
+    }
+    vaeljs.worker.check_op_permission(perms, "write", meta_root) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
+        }
+    }
+    let _cas_made = make_dir_all_checked(cas_root)?
+    let _meta_made = make_dir_all_checked(meta_root)?
+    let root_nm = std.path.normalize(std.path.join(project_dir, "node_modules"))
+    let idx: u64 = 0u64
+    while idx < queue.len() {
+        let job_name = queue[idx].name.clone()
+        let job_req = queue[idx].version_req.clone()
+        let job_parent = queue[idx].parent_dir.clone()
+        idx += 1u64
+        let validated_job = vaeljs.npm.parse_npm_specifier("npm:${job_name}") catch {
+            vaeljs.npm.Error.InvalidSpecifier { reason, .. } => fail Error.Engine { detail: "invalid npm package name ${job_name}: $reason" },
+        }
+        let job_name_valid = validated_job.version_req is .None && validated_job.subpath is .None && validated_job.name == job_name
+        if !job_name_valid {
+            fail Error.Engine { detail: "invalid npm package name ${job_name}" }
+        }
+        job_name = validated_job.name.clone()
+        let root_target = std.path.normalize(std.path.join(root_nm, job_name))
+        if is_dir_path(root_target) && remote_existing_matches(perms, root_target, job_req) {
+            continue
+        }
+        let target_dir = ""
+        if !is_dir_path(root_target) {
+            target_dir = root_target.clone()
+        } else {
+            let nested_target = std.path.normalize(std.path.join(std.path.join(job_parent, "node_modules"), job_name))
+            if nested_target != root_target && !is_dir_path(nested_target) {
+                target_dir = nested_target
+            } else if nested_target != root_target && remote_existing_matches(perms, nested_target, job_req) {
+                continue
+            } else {
+                continue
+            }
+        }
+        let meta_path = std.path.join(meta_root, "${meta_safe_name(job_name)}.json")
+        vaeljs.worker.check_op_permission(perms, "read", meta_path) catch {
+            vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                fail Error.Permission { domain, target }
+            }
+        }
+        vaeljs.worker.check_op_permission(perms, "read", canonicalize_path(meta_path)) catch {
+            vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                fail Error.Permission { domain, target }
+            }
+        }
+        let packument_opt: Option<str> = .None
+        if can_read_path(perms, meta_path) && is_file_path(meta_path) {
+            packument_opt = try {
+                let text = std.sys.Fs.read_text(meta_path)?
+                .Some(text)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+        }
+        let packument_text = ""
+        if packument_opt is .Some(cached_packument) {
+            packument_text = cached_packument
+        } else {
+            let packument_url = "https://registry.npmjs.org/${url_encode_pkg_name(job_name)}"
+            let _packument_validated_host = vaeljs.remote.validate_remote_url(packument_url) catch {
+                e => fail Error.Engine { detail: std.text.show(e) },
+            }
+            let host_port = extract_url_host_port(packument_url)
+            vaeljs.worker.check_op_permission(perms, "net", host_port) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            let fetched = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                let req0 = http.ClientRequest.get(packument_url).with_max_response_bytes(32 * 1024 * 1024)
+                let req1 = req0.with_header("Accept", "application/vnd.npm.install-v1+json") catch {
+                    e => fail Error.Engine { detail: std.text.show(e) },
+                }
+                let resp = http.Client.execute(req1) catch {
+                    e => fail Error.Engine { detail: std.text.show(e) },
+                }
+                let status = resp.status
+                if status < 200u16 || status >= 300u16 {
+                    fail Error.Engine { detail: "failed to fetch npm packument for $job_name" }
+                }
+                resp.text() catch {
+                    e => fail Error.Engine { detail: std.text.show(e) },
+                }
+            }
+            packument_text = fetched
+            vaeljs.worker.check_op_permission(perms, "write", meta_path) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            if has_symlink_component(meta_path) {
+                fail Error.Io { path: meta_path.clone(), detail: "symlink not permitted in directory path" }
+            }
+            std.sys.write_text(meta_path, packument_text) catch {
+                std.sys.IoError { .. } => fail Error.Io { path: job_name.clone(), detail: "failed to write npm metadata cache" },
+            }
+        }
+        let pv_opt = vaeljs.npm.parse_packument_version(packument_text, .Some(job_req))
+        let .Some(pv) = pv_opt else {
+            fail Error.Engine { detail: "failed to resolve npm package $job_name" }
+        }
+        let pv_version = pv.version.clone()
+        let pv_tarball = pv.tarball_url.clone()
+        let pv_integrity = pv.integrity.clone()
+        let pv_deps = pv.dependencies.clone()
+        let cas_dir_name = vaeljs.npm.safe_cas_dir_name(job_name, pv_version) catch {
+            e => fail Error.Engine { detail: std.text.show(e) },
+        }
+        let cas_pkg_dir = std.path.join(cas_root, cas_dir_name)
+        if !is_real_dir_nofollow(cas_pkg_dir) {
+            if !pv_integrity.starts_with("sha256-") && !pv_integrity.starts_with("sha512-") {
+                fail Error.Engine { detail: "missing or unsupported SRI integrity for ${job_name}@${pv_version}" }
+            }
+            let _tarball_validated_host = vaeljs.remote.validate_remote_url(pv_tarball) catch {
+                e => fail Error.Engine { detail: std.text.show(e) },
+            }
+            let host_port = extract_url_host_port(pv_tarball)
+            vaeljs.worker.check_op_permission(perms, "net", host_port) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            vaeljs.worker.check_op_permission(perms, "write", cas_pkg_dir) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            let tgz_bytes: Vec<u8> = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                let req2 = http.ClientRequest.get(pv_tarball).with_max_response_bytes(64 * 1024 * 1024)
+                let resp2 = http.Client.execute(req2) catch {
+                    e => fail Error.Engine { detail: std.text.show(e) },
+                }
+                let status2 = resp2.status
+                if status2 < 200u16 || status2 >= 300u16 {
+                    fail Error.Engine { detail: "failed to download npm tarball for $job_name" }
+                }
+                let bytes_view = resp2.bytes()
+                let owned = std.bytes.Bytes.with_capacity(bytes_view.len())
+                owned.push_bytes(bytes_view)
+                std.bytes.Bytes.into_vec(move owned)
+            }
+            if !pv_integrity.starts_with("sha256-") && !pv_integrity.starts_with("sha512-") {
+                fail Error.Engine { detail: "missing or unsupported SRI integrity for ${job_name}@${pv_version}" }
+            }
+            let expected = pv_integrity.clone()
+            let _extracted = vaeljs.npm.extract_tarball_to_cas(cas_root, job_name, pv_version, tgz_bytes.view_of(), expected) catch {
+                e => fail Error.Engine { detail: std.text.show(e) },
+            }
+        }
+        vaeljs.worker.check_op_permission(perms, "write", target_dir) catch {
+            vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                fail Error.Permission { domain, target }
+            }
+        }
+        let _copied = copy_tree_recursive(cas_pkg_dir, target_dir, 0u32)?
+        for dep in pv_deps.view_of() {
+            enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: target_dir.clone() })
+        }
+    }
 }
 
 priv fn load_npm_module(
     perms: vaeljs.module_policy.Permissions,
+    from_dir: str,
     manifest_dir: str,
     spec: str,
 ) -> (str, str) needs { std.sys.Fs } fails { Error } {
     let parsed = vaeljs.npm.parse_npm_specifier(spec) catch {
         vaeljs.npm.Error.InvalidSpecifier { reason, .. } => fail Error.Engine { detail: reason },
     }
-    let pkg_dir = std.path.normalize(std.path.join(manifest_dir, "node_modules/${parsed.name}"))
-    let pkg_json_path = std.path.join(pkg_dir, "package.json")
-    let pkg_type = vaeljs.module_policy.PackageType.CommonJs
-    let main_rel = "index.js"
-    let has_pkg_json = std.sys.Fs.exists(pkg_json_path) catch { std.sys.IoError { .. } => false }
-    if has_pkg_json {
-        let pj = std.sys.Fs.read_text(pkg_json_path) catch {
-            std.sys.IoError { .. } => fail Error.Io { path: pkg_json_path.clone(), detail: "failed to read package.json" },
-            std.Malformed { .. } => fail Error.Io { path: pkg_json_path.clone(), detail: "package.json is not valid UTF-8" },
+    let pkg_dir_opt = find_pkg_dir_in_node_modules(perms, from_dir, parsed.name)
+    if pkg_dir_opt is .None {
+        pkg_dir_opt = find_pkg_dir_in_node_modules(perms, manifest_dir, parsed.name)
+    }
+    let pkg_dir = ""
+    match pkg_dir_opt {
+        .Some(found_dir) => { pkg_dir = found_dir },
+        .None => { pkg_dir = std.path.normalize(std.path.join(manifest_dir, "node_modules/${parsed.name}")) },
+    }
+    let entry_opt = resolve_package_entry(perms, pkg_dir, parsed.subpath, false)
+    let .Some(resolved_path) = entry_opt else {
+        fail Error.Io { path: pkg_dir.clone(), detail: "failed to resolve npm package entry" }
+    }
+    let canon = canonicalize_path(resolved_path)
+    vaeljs.worker.check_op_permission(perms, "read", canon) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
         }
-        pkg_type = vaeljs.npm.parse_package_type(pj)
-        if vaeljs.npm.resolve_package_export(pj, parsed.subpath) is .Some(exp_entry) {
-            main_rel = exp_entry
-        } else if extract_pkg_entry(pj) is .Some(entry) {
-            main_rel = entry
-        }
     }
-    let entry_path = if parsed.subpath is .Some(sub) {
-        std.path.normalize(std.path.join(pkg_dir, sub))
-    } else {
-        std.path.normalize(std.path.join(pkg_dir, main_rel))
-    }
-    vaeljs.worker.check_op_permission(perms, "read", entry_path) catch {
-        vaeljs.worker.PermissionDenied { domain, target, .. } => fail Error.Permission { domain, target },
-    }
-    let raw = std.sys.Fs.read_text(entry_path) catch {
-        std.sys.IoError { .. } => fail Error.Io { path: entry_path.clone(), detail: "failed to read npm module file" },
-        std.Malformed { .. } => fail Error.Io { path: entry_path.clone(), detail: "npm module file is not valid UTF-8" },
-    }
-    let is_cjs = entry_path.ends_with(".cjs") || (pkg_type == .CommonJs && !vaeljs.swc.looks_like_esm_syntax(raw))
-    if is_cjs {
-        return (entry_path, wrap_cjs_as_esm(raw))
-    }
-    if entry_path.ends_with(".ts") || entry_path.ends_with(".mts") {
-        let stripped = vaeljs.swc.strip_typescript(entry_path, raw) catch {
-            vaeljs.swc.StripError { message } => fail Error.Engine { detail: message },
-        }
-        return (entry_path, stripped)
-    }
-    (entry_path, raw)
+    let src = load_resolved_file(perms, canon, true)?
+    (canon, src)
 }
 
 priv struct SourceEdit {
@@ -1147,10 +2021,51 @@ priv fn process_static_edge(
     }
     if spec.starts_with("npm:") {
         if !visited.contains(spec) {
+            let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, spec)?
+            let canon = canonicalize_path(resolved_path)
+            vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
             let _ = visited.insert(spec.clone())
-            let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, spec)?
-            let dep_rewritten = rewrite_and_register_module(rt, entry_path, dep_src, mut visited, depth + 1u32)?
+            let dep_rewritten = rewrite_and_register_module(rt, canon, dep_src, mut visited, depth + 1u32)?
             rt.register_module(spec, dep_rewritten)?
+        }
+        return
+    }
+
+    if spec.starts_with("#") {
+        let hash_opt = resolve_hash_import(rt.permissions, current_path, spec, false)
+        if hash_opt is .Some(hash_resolved) {
+            let hash_path = hash_resolved.0
+            let hash_is_builtin = hash_resolved.1
+            if hash_is_builtin {
+                edits.push(SourceEdit {
+                    start: spec_tok.start,
+                    end: replace_end,
+                    replacement: vaeljs.swc.js_string_literal(hash_path),
+                })
+                return
+            }
+            let canon = canonicalize_path(hash_path)
+            vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            let hash_url = path_to_file_url(canon)
+            if !visited.contains(hash_url) {
+                let _ = visited.insert(hash_url.clone())
+                let hash_src = load_resolved_file(rt.permissions, canon, is_inside_node_modules(canon))?
+                let hash_rewritten = rewrite_and_register_module(rt, canon, hash_src, mut visited, depth + 1u32)?
+                rt.register_module(hash_url, hash_rewritten)?
+            }
+            edits.push(SourceEdit {
+                start: spec_tok.start,
+                end: replace_end,
+                replacement: vaeljs.swc.js_string_literal(hash_url),
+            })
         }
         return
     }
@@ -1161,9 +2076,15 @@ priv fn process_static_edge(
     } else if rt.manifest.resolve_import(spec) is .Some(mapped) {
         if mapped.starts_with("npm:") {
             if !visited.contains(spec) {
+                let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, mapped)?
+                let canon = canonicalize_path(resolved_path)
+                vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
+                    vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                        fail Error.Permission { domain, target }
+                    }
+                }
                 let _ = visited.insert(spec.clone())
-                let (entry_path, dep_src) = load_npm_module(rt.permissions, rt.manifest_dir, mapped)?
-                let dep_rewritten = rewrite_and_register_module(rt, entry_path, dep_src, mut visited, depth + 1u32)?
+                let dep_rewritten = rewrite_and_register_module(rt, canon, dep_src, mut visited, depth + 1u32)?
                 rt.register_module(spec, dep_rewritten)?
             }
             return
@@ -1174,7 +2095,62 @@ priv fn process_static_edge(
             return
         }
     } else {
+        if is_inside_node_modules(current_path) {
+            if vaeljs.npm.normalize_bare_node_builtin(spec) is .Some(node_spec) {
+                edits.push(SourceEdit {
+                    start: spec_tok.start,
+                    end: replace_end,
+                    replacement: vaeljs.swc.js_string_literal(node_spec),
+                })
+                return
+            }
+        }
+        let bare_parsed = vaeljs.npm.parse_bare_package_specifier(spec)
+        if bare_parsed is .Some(bare_pair) {
+            let bare_pkg_name = bare_pair.0
+            let bare_subpath = bare_pair.1
+            let bare_pkg_dir_opt = find_pkg_dir_in_node_modules(rt.permissions, dirname_of(current_path), bare_pkg_name)
+            if bare_pkg_dir_opt is .None {
+                bare_pkg_dir_opt = find_pkg_dir_in_node_modules(rt.permissions, rt.manifest_dir, bare_pkg_name)
+            }
+            if bare_pkg_dir_opt is .Some(bare_pkg_dir) {
+                let bare_entry_opt = resolve_package_entry(rt.permissions, bare_pkg_dir, bare_subpath, false)
+                if bare_entry_opt is .Some(bare_entry_path) {
+                    let canon = canonicalize_path(bare_entry_path)
+                    vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
+                        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                            fail Error.Permission { domain, target }
+                        }
+                    }
+                    let bare_url = path_to_file_url(canon)
+                    if !visited.contains(bare_url) {
+                        let _ = visited.insert(bare_url.clone())
+                        let bare_src = load_resolved_file(rt.permissions, canon, true)?
+                        let bare_rewritten = rewrite_and_register_module(rt, canon, bare_src, mut visited, depth + 1u32)?
+                        rt.register_module(bare_url, bare_rewritten)?
+                    }
+                    edits.push(SourceEdit {
+                        start: spec_tok.start,
+                        end: replace_end,
+                        replacement: vaeljs.swc.js_string_literal(bare_url),
+                    })
+                    return
+                }
+            }
+        }
         return
+    }
+
+    if attr_kind is .None && can_read_path(rt.permissions, dep_path) && (is_inside_node_modules(current_path) || !is_file_path(dep_path)) {
+        if probe_js_file(rt.permissions, dep_path) is .Some(probed_path) {
+            dep_path = probed_path
+        }
+    }
+    dep_path = canonicalize_path(dep_path)
+    vaeljs.worker.check_op_permission(rt.permissions, "read", dep_path) catch {
+        vaeljs.worker.PermissionDenied { domain, target, .. } => {
+            fail Error.Permission { domain, target }
+        }
     }
 
     if attr_kind is .Some(kind) {
@@ -1195,7 +2171,7 @@ priv fn process_static_edge(
     let dep_url = path_to_file_url(dep_path)
     if !visited.contains(dep_url) {
         let _ = visited.insert(dep_url.clone())
-        let dep_raw = load_and_prepare_file(rt.permissions, dep_path)?
+        let dep_raw = load_resolved_file(rt.permissions, dep_path, is_inside_node_modules(dep_path))?
         let dep_rewritten = rewrite_and_register_module(rt, dep_path, dep_raw, mut visited, depth + 1u32)?
         rt.register_module(dep_url, dep_rewritten)?
     }
