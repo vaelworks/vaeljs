@@ -427,3 +427,77 @@ test "core runtime loads npm: CommonJS packages via ESM facade and enforces remo
         }
     }
 }
+
+test "core supports >128KB writeFileSync with multi-byte UTF-8 and keeps setImmediate undefined" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, HostOps } {
+            let dir = "/tmp/vael_v32_big_core_${vaeljs.std.uuid_v4()?}"
+            std.sys.Fs.make_dir_all(dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+
+            let ns = rt.eval_module(
+                """
+                import { writeFileSync, readFileSync } from "node:fs";
+                import { writeTextFileSync, readTextFileSync } from "vael:fs";
+                import { strictEqual } from "node:assert";
+
+                strictEqual(globalThis.setImmediate, undefined);
+                strictEqual(globalThis.clearImmediate, undefined);
+
+                // >128 KB with multi-byte UTF-8 and surrogate pairs crossing chunk boundaries
+                const unit = "abc€😀12345";
+                const big = unit.repeat(20000);
+                const rawPath = "${dir}/raw.txt";
+                const vaelPath = "${dir}/vael.txt";
+                const fsPath = "${dir}/fs.txt";
+                globalThis.__vael_op(8, rawPath, big);
+                const rawBack = globalThis.__vael_op(7, rawPath);
+                strictEqual(rawBack.length, big.length);
+                strictEqual(rawBack, big);
+
+                writeTextFileSync(vaelPath, big);
+                const vaelBack = readTextFileSync(vaelPath);
+                strictEqual(vaelBack.length, big.length);
+                strictEqual(vaelBack, big);
+
+                const bmpBig = "abc€123456".repeat(20000);
+                writeFileSync(fsPath, bmpBig, "utf8");
+                const fsBack = readFileSync(fsPath, "utf8");
+                strictEqual(fsBack.length, bmpBig.length);
+                strictEqual(fsBack, bmpBig);
+
+                // Explicit append=true across the 16384 chunk boundary preserves existing prefix
+                const appendPath = "${dir}/append.txt";
+                globalThis.__vael_op(8, appendPath, "HEADER:");
+                globalThis.__vael_op(8, appendPath, big, true);
+                const appendBack = globalThis.__vael_op(7, appendPath);
+                strictEqual(appendBack.length, 7 + big.length);
+                strictEqual(appendBack, "HEADER:" + big);
+
+                // Mutated String.prototype.slice / charCodeAt must not break chunked op 8
+                const protoPath = "${dir}/proto.txt";
+                const origSlice = String.prototype.slice;
+                const origCharCodeAt = String.prototype.charCodeAt;
+                try {
+                    String.prototype.slice = () => { throw new Error("polluted slice"); };
+                    String.prototype.charCodeAt = () => { throw new Error("polluted charCodeAt"); };
+                    globalThis.__vael_op(8, protoPath, big);
+                } finally {
+                    String.prototype.slice = origSlice;
+                    String.prototype.charCodeAt = origCharCodeAt;
+                }
+                const protoBack = globalThis.__vael_op(7, protoPath);
+                strictEqual(protoBack.length, big.length);
+                strictEqual(protoBack, big);
+
+                export const ok = true;
+                """,
+                "big_write.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+        }
+    }
+}

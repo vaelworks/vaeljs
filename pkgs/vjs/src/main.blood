@@ -61,6 +61,188 @@ priv fn str_suffix_from(s: str, start: u64) -> str {
     b.to_str() ?? ""
 }
 
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn starts_with_ascii_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < lit.len() {
+        if s.byte(pos + j) != lit.byte(j) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn find_ascii_from(haystack: str, needle: str, from: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || from + nlen > hlen {
+        return .None
+    }
+    let i = from
+    while i + nlen <= hlen {
+        if starts_with_ascii_at(haystack, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a signed integer at `start` in `text` modulo 256, optionally
+/// requiring a trailing `"__"` sentinel (or otherwise rejecting trailing
+/// ASCII identifier characters).
+priv fn parse_exit_code_at(text: str, start: u64, require_trailing_dunder: bool) -> Option<u8> {
+    let n = text.len()
+    if start >= n {
+        return .None
+    }
+    let pos = start
+    let neg = false
+    let first = text.byte(pos)
+    if first == '-' {
+        neg = true
+        pos += 1u64
+    } else if first == '+' {
+        pos += 1u64
+    }
+    let digits: u64 = 0u64
+    let acc: i64 = 0i64
+    while pos < n {
+        let b = text.byte(pos)
+        if b >= '0' && b <= '9' {
+            acc = (acc * 10i64 + (b - '0').to_i64()) % 256i64
+            digits += 1u64
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    if require_trailing_dunder {
+        if pos + 1u64 >= n || text.byte(pos) != '_' || text.byte(pos + 1u64) != '_' {
+            return .None
+        }
+    } else if pos < n && is_ascii_ident_char(text.byte(pos)) {
+        return .None
+    }
+    let signed_val = if neg { -acc } else { acc }
+    let normalized = ((signed_val % 256i64) + 256i64) % 256i64
+    .Some(normalized.to_u8())
+}
+
+/// Extracts a `process.exit(code)` exit status from a runtime error message
+/// carrying `"__VAEL_PROCESS_EXIT_<int>__"` or `"__VAEL_EXIT__:<int>"`.
+priv fn extract_process_exit_code(err_text: str) -> Option<u8> {
+    let p1 = "__VAEL_PROCESS_EXIT_"
+    let off1: u64 = 0u64
+    while find_ascii_from(err_text, p1, off1) is .Some(idx) {
+        let val_start = idx + p1.len()
+        if parse_exit_code_at(err_text, val_start, true) is .Some(code) {
+            return .Some(code)
+        }
+        off1 = val_start
+    }
+    let p2 = "__VAEL_EXIT__:"
+    let off2: u64 = 0u64
+    while find_ascii_from(err_text, p2, off2) is .Some(idx) {
+        let val_start = idx + p2.len()
+        if parse_exit_code_at(err_text, val_start, false) is .Some(code) {
+            return .Some(code)
+        }
+        off2 = val_start
+    }
+    .None
+}
+
+/// Returns true if `code` contains ES module syntax (`import`/`export`
+/// statements, `import.meta`, or top-level `await`), using `vaeljs.swc`
+/// tokenization so strings, templates, comments, and regex literals never
+/// trigger false positives.
+priv fn looks_like_esm(code: str) -> bool {
+    if vaeljs.swc.looks_like_esm_syntax(code) {
+        return true
+    }
+    let tokens = vaeljs.swc.lex(code) catch {
+        vaeljs.swc.LexError { .. } => return false,
+    }
+    let n = tokens.len()
+    let i: u64 = 0u64
+    let brace_depth: u32 = 0u32
+    let paren_depth: u32 = 0u32
+    let in_async_arrow_expr = false
+    let async_arrow_paren_depth: u32 = 0u32
+    let pending_async = false
+    while i < n && tokens[i].kind != .Eof {
+        let tok = tokens[i]
+        if tok.kind == .LBrace {
+            brace_depth += 1u32
+            pending_async = false
+            i += 1u64
+            continue
+        }
+        if tok.kind == .RBrace {
+            if brace_depth > 0u32 { brace_depth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if tok.kind == .LParen {
+            paren_depth += 1u32
+            i += 1u64
+            continue
+        }
+        if tok.kind == .RParen {
+            if paren_depth > 0u32 { paren_depth -= 1u32 }
+            if in_async_arrow_expr && paren_depth < async_arrow_paren_depth {
+                in_async_arrow_expr = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_async_arrow_expr && brace_depth == 0u32 && paren_depth == async_arrow_paren_depth && (tok.kind == .Semi || tok.kind == .Comma) {
+            in_async_arrow_expr = false
+        }
+        if tok.kind == .Arrow {
+            if pending_async && brace_depth == 0u32 {
+                if i + 1u64 < n && tokens[i + 1u64].kind != .LBrace {
+                    in_async_arrow_expr = true
+                    async_arrow_paren_depth = paren_depth
+                }
+            }
+            pending_async = false
+            i += 1u64
+            continue
+        }
+        if tok.kind == .Ident {
+            let txt = vaeljs.swc.token_text(code, tok)
+            let is_member = i > 0u64 && (tokens[i - 1u64].kind == .Dot || tokens[i - 1u64].kind == .QuestionDot)
+            if !is_member && txt == "import" && i + 2u64 < n && tokens[i + 1u64].kind == .Dot && tokens[i + 2u64].kind == .Ident && vaeljs.swc.token_text(code, tokens[i + 2u64]) == "meta" {
+                return true
+            }
+            if brace_depth == 0u32 && !is_member {
+                if txt == "async" {
+                    pending_async = true
+                } else if txt == "await" && !in_async_arrow_expr {
+                    let is_label = i + 1u64 < n && tokens[i + 1u64].kind == .Colon
+                    if !is_label {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Aggregated counts extracted from a `vael:test` run summary, with
 /// `failed` already folding in pending, unhandled, and unsettled results.
 @derive(Copy, Eq, Show)
@@ -776,6 +958,8 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.ffi = false
         } else if a == "--module" || a == "-m" {
             as_module = true
+        } else if target.is_empty() && (a == "-e" || a == "--eval") {
+            is_eval = true
         } else if target.is_empty() {
             target = a
         }
@@ -805,10 +989,14 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     defer rt.close()
 
     if is_eval {
-        if as_module {
+        if as_module || looks_like_esm(target) {
             let ns = rt.eval_module(target, "<eval>") catch {
                 e => {
-                    std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")
+                    let msg = std.text.show(e)
+                    if extract_process_exit_code(msg) is .Some(code) {
+                        return code
+                    }
+                    std.sys.Stdio.eprintln("vjs: $msg")
                     return 1u8
                 }
             }
@@ -819,7 +1007,11 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         }
         let out = rt.eval_script(target, "<eval>") catch {
             e => {
-                std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")
+                let msg = std.text.show(e)
+                if extract_process_exit_code(msg) is .Some(code) {
+                    return code
+                }
+                std.sys.Stdio.eprintln("vjs: $msg")
                 return 1u8
             }
         }
@@ -831,7 +1023,11 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 
     let _ = rt.run_file(target) catch {
         e => {
-            std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")
+            let msg = std.text.show(e)
+            if extract_process_exit_code(msg) is .Some(code) {
+                return code
+            }
+            std.sys.Stdio.eprintln("vjs: $msg")
             return 1u8
         }
     }

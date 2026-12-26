@@ -26,6 +26,39 @@ pub fn engine_version() -> str needs { vaeljs.quickjs.Native } {
     vaeljs.quickjs.version()
 }
 
+priv const BOOTSTRAP_OP_CHUNK_JS: str = """
+(function() {
+  const _rawOp = globalThis.__vael_op;
+  const _ReflectApply = Reflect.apply;
+  const _strCharCodeAt = String.prototype.charCodeAt;
+  const _strSlice = String.prototype.slice;
+  const _CHUNK = 16384;
+  globalThis.__vael_op = function __vael_op(opId, a1, a2) {
+    if (opId === 8 && typeof a2 === "string" && a2.length > _CHUNK) {
+      const initialAppend = Boolean(arguments[3]);
+      const len = a2.length;
+      let offset = 0;
+      while (offset < len) {
+        let end = offset + _CHUNK;
+        if (end > len) {
+          end = len;
+        } else if (end < len) {
+          const code = _ReflectApply(_strCharCodeAt, a2, [end - 1]);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            end -= 1;
+          }
+        }
+        const chunk = _ReflectApply(_strSlice, a2, [offset, end]);
+        _rawOp(8, a1, chunk, initialAppend || offset > 0);
+        offset = end;
+      }
+      return undefined;
+    }
+    return _ReflectApply(_rawOp, this, arguments);
+  };
+})();
+"""
+
 priv const FALLBACK_NODE_PROCESS_JS: str = """
 import { platform as _plat, arch as _arch } from "vael:os";
 export const platform = _plat;
@@ -553,6 +586,11 @@ const _permissions = _ObjectFreeze({
         }
     }
     out.push_str("if (_ObjectHasOwn(_reg, \"node:util\")) _reg[\"node:sys\"] = _reg[\"node:util\"];\n")
+    out.push_str("for (const _k of [\"setImmediate\", \"clearImmediate\", \"process\", \"Buffer\", \"global\", \"require\", \"Channel\", \"TracingChannel\", \"Deno\"]) {\n")
+    out.push_str("  if (_ObjectHasOwn(globalThis, _k)) {\n")
+    out.push_str("    try { delete globalThis[_k]; } catch {}\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
     let eng_lit = vaeljs.swc.js_string_literal(engine)
     out.push_str("_ObjectDefineProperty(globalThis, \"Vael\", { value: _ObjectFreeze({\n")
     out.push_str("  engine: ${eng_lit},\n")
@@ -590,6 +628,7 @@ pub fn Runtime.with_manifest(
     let perm_slot = register_perm_slot(permissions)
     let boot_res = try {
         install_host_ops(ctx, perm_slot)?
+        let _ = ctx.eval(BOOTSTRAP_OP_CHUNK_JS, "<bootstrap:op-chunk>")?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
         let mods = vaeljs.builtins.all_builtin_modules()

@@ -255,3 +255,51 @@ test "vjs test runs .js, .mjs, .ts, .mts, and .vts files, reports failures, and 
         }
     }
 }
+
+test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
+    assert(extract_process_exit_code("Error: __VAEL_PROCESS_EXIT_7__") == .Some(7u8))
+    assert(extract_process_exit_code("Error: __VAEL_PROCESS_EXIT_0__") == .Some(0u8))
+    assert(extract_process_exit_code("Error: __VAEL_PROCESS_EXIT_-1__") == .Some(255u8))
+    assert(extract_process_exit_code("Error: __VAEL_PROCESS_EXIT_bad__ __VAEL_PROCESS_EXIT_7__") == .Some(7u8))
+    assert(extract_process_exit_code("Error: __VAEL_EXIT__:42") == .Some(42u8))
+    assert(extract_process_exit_code("Error: __VAEL_EXIT__:-1") == .Some(255u8))
+    assert(extract_process_exit_code("Error: __VAEL_EXIT__:12abc") == .None)
+    assert(extract_process_exit_code("Error: __VAEL_EXIT__:12abc __VAEL_EXIT__:9\n") == .Some(9u8))
+    assert(extract_process_exit_code("Error: ordinary boom") == .None)
+
+    assert(looks_like_esm("import { platform } from 'vael:os'; console.log(platform);"))
+    assert(looks_like_esm("import 'vael:console'; console.log(1);"))
+    assert(looks_like_esm("export const x = 1;"))
+    assert(looks_like_esm("console.log(import.meta.url)"))
+    assert(looks_like_esm("await Promise.resolve(7)"))
+    assert(looks_like_esm("const x = await Promise.resolve(1);"))
+    assert(!looks_like_esm("20 + 22"))
+    assert(!looks_like_esm("'await x'"))
+    assert(!looks_like_esm("\"import x from 'y'\""))
+    assert(!looks_like_esm("/await /"))
+    assert(!looks_like_esm("// await x\n20 + 22"))
+    assert(!looks_like_esm("async function f() { return await Promise.resolve(1); }"))
+    assert(!looks_like_esm("const f = async () => await Promise.resolve(1);"))
+
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from 'node:process'; process.exit(7);"])) == 7u8)
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from 'node:process'; process.exit(0);"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "import { platform } from 'vael:os'; console.log(platform);"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["--allow-all", "-e", "import { platform } from 'vael:os'; console.log(platform);"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "'await x'"])) == 0u8)
+            assert(run_cli(neotales.args.Args.from_vec(["-e", "await Promise.resolve(7)"])) == 0u8)
+        }
+    }
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+                std.sys.Fs.make_dir_all("/cli_e")?
+                std.sys.write_text("/cli_e/script.js", "export const ok = 1;\n")?
+                // Trailing `-e` after a script path must NOT flip `is_eval = true`
+                assert(run_cli(neotales.args.Args.from_vec(["/cli_e/script.js", "-e"])) == 0u8)
+            }
+        }
+    }
+}

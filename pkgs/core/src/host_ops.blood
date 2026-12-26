@@ -404,8 +404,27 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let p = a1.as_str()?
                     if check_perm(perms, "write", p) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let content = a2.as_str()?
-                    std.sys.write_text(p, content) catch {
-                        std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                    let append = if info.argc() >= 4u32 {
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        a3.as_bool()?
+                    } else {
+                        false
+                    }
+                    if append {
+                        let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
+                            std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                        }
+                        defer std.sys.Fs.close_quiet(move fd)
+                        let bytes = std.bytes.Bytes.with_capacity(content.len())
+                        bytes.push_str(content)
+                        std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+                            std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                        }
+                    } else {
+                        std.sys.write_text(p, content) catch {
+                            std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                        }
                     }
                 } else if op_id == 9 {
                     let a1 = info.arg(1u32)?
