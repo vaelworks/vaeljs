@@ -600,7 +600,6 @@ export function setImmediate(fn, ...args) {
     err.code = "ERR_OUT_OF_RANGE";
     throw err;
   }
-  _activeCount++;
   return new Timeout(fn, 0, args, false);
 }
 
@@ -6707,15 +6706,59 @@ export default {
 
 pub const MOD_NODE_MODULE_JS: str = """
 const _strStartsWith = String.prototype.startsWith;
+const _strEndsWith = String.prototype.endsWith;
 const _strIndexOf = String.prototype.indexOf;
 const _strSlice = String.prototype.slice;
 const _strLastIndexOf = String.prototype.lastIndexOf;
+const _strSplit = String.prototype.split;
+const _arrPush = Array.prototype.push;
+const _arrPop = Array.prototype.pop;
+const _arrJoin = Array.prototype.join;
+const _setForEach = Set.prototype.forEach;
+const _setAdd = Set.prototype.add;
 const _TypeError = TypeError;
 const _modRawOp = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectHasOwn = Object.prototype.hasOwnProperty;
 const _JSONParse = JSON.parse;
 const _Function = Function;
+
+const _hasLocalCjsRoot = (() => {
+  try {
+    const proc = globalThis.process;
+    if (proc && Array.isArray(proc.execArgv)) {
+      for (let i = 0; i < proc.execArgv.length; i++) {
+        const a = String(proc.execArgv[i]);
+        if (a === "--local-cjs-root" || _strStartsWith.call(a, "--local-cjs-root=")) return true;
+      }
+    }
+  } catch {}
+  try {
+    if (typeof _modRawOp === "function") {
+      const cmdline = _modRawOp(7, "/proc/self/cmdline");
+      if (typeof cmdline === "string" && cmdline.length > 0) {
+        let start = 0;
+        for (let i = 0; i <= cmdline.length; i++) {
+          if (i === cmdline.length || cmdline.charCodeAt(i) === 0) {
+            const arg = _strSlice.call(cmdline, start, i);
+            start = i + 1;
+            if (arg === "--") break;
+            if (arg === "--local-cjs-root" || _strStartsWith.call(arg, "--local-cjs-root=")) return true;
+          }
+        }
+      }
+    }
+  } catch {}
+  return false;
+})();
+
+function _isConfinedVmCaller() {
+  try {
+    const fn = globalThis[Symbol.for("__vael_vm_depth__")];
+    if (typeof fn === "function" && fn() > 0) return true;
+  } catch {}
+  return false;
+}
 
 function _err(Ctor, msg, code) {
   const e = new Ctor(msg);
@@ -6897,7 +6940,16 @@ export function wrap(script) {
   return wrapper[0] + script + wrapper[1];
 }
 
-export function syncBuiltinESMExports() {}
+export function syncBuiltinESMExports() {
+  try {
+    const hooks = globalThis[Symbol.for("__vael_esm_sync_hooks__")];
+    if (hooks && hooks instanceof Set) {
+      _setForEach.call(hooks, (fn) => {
+        if (typeof fn === "function") fn();
+      });
+    }
+  } catch {}
+}
 
 let _compileCacheDir = undefined;
 
@@ -7018,12 +7070,13 @@ export class SourceMap {
     if (lineNumber < 1 || columnNumber < 1) return {};
     const entry = this.findEntry(lineNumber - 1, columnNumber - 1);
     if (entry.originalSource === undefined) return {};
-    return {
-      name: entry.name,
+    const out = {
       fileName: entry.originalSource,
       lineNumber: entry.originalLine + 1,
       columnNumber: entry.originalColumn + 1,
     };
+    if (entry.name !== undefined) out.name = entry.name;
+    return out;
   }
 }
 
@@ -7068,12 +7121,14 @@ function _joinStr(a, b) {
 function _normalizeSimple(p) {
   const abs = _strStartsWith.call(p, "/");
   const out = [];
-  for (const seg of p.split("/")) {
+  const segs = _strSplit.call(p, "/");
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
     if (!seg || seg === ".") continue;
-    if (seg === "..") { if (out.length > 0) out.pop(); }
-    else out.push(seg);
+    if (seg === "..") { if (out.length > 0) _arrPop.call(out); }
+    else _arrPush.call(out, seg);
   }
-  return (abs ? "/" : "") + out.join("/");
+  return (abs ? "/" : "") + _arrJoin.call(out, "/");
 }
 
 function _walkForPkg(startDir) {
@@ -7093,7 +7148,7 @@ export function findPackageJSON(specifier, base) {
     throw _err(_TypeError, 'The "base" argument must be a string or URL', "ERR_INVALID_ARG_TYPE");
   }
   const specIsUrl = specifier instanceof URL;
-  const specStr = specIsUrl ? specifier.href : String(specifier);
+  const specStr = specIsUrl ? "" : String(specifier);
 
   let basePath = null;
   if (base !== undefined) {
@@ -7166,11 +7221,67 @@ function _modGetBuiltin(spec) {
   return undefined;
 }
 
+const _realCache = Object.create(null);
+const _emptyCache = Object.freeze(Object.create(null));
+const _confinedCjsFiles = new Set();
+let _hasConfinedCjs = false;
+const _cjsStrIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+const _cjsStrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+const _cjsSetForEach = Function.prototype.call.bind(Set.prototype.forEach);
+
+function _cjsStackMatchesFile(stk, file) {
+  const needle = file + ":";
+  let from = 0;
+  for (;;) {
+    const pos = _cjsStrIndexOf(stk, needle, from);
+    if (pos === -1) return false;
+    if (pos === 0) return true;
+    const prev = _cjsStrCharCodeAt(stk, pos - 1);
+    if (prev === 40 || prev === 32 || prev === 9 || prev === 10 || prev === 13) return true;
+    if (pos >= 7 && _cjsStrIndexOf(stk, "file://", pos - 7) === pos - 7) return true;
+    from = pos + 1;
+  }
+}
+
+function _isConfinedCjsStack(stk) {
+  if (!_hasConfinedCjs) return false;
+  if (typeof stk !== "string" || stk.length === 0) return true;
+  let lines = 0;
+  for (let i = 0; i < stk.length; i++) {
+    if (_cjsStrCharCodeAt(stk, i) === 10) {
+      lines++;
+      if (lines >= 64) return true;
+    }
+  }
+  let matched = false;
+  _cjsSetForEach(_confinedCjsFiles, (f) => {
+    if (!matched && _cjsStackMatchesFile(stk, f)) matched = true;
+  });
+  return matched;
+}
+
+try {
+  _ObjectDefineProperty(globalThis, Symbol.for("__vael_cjs_is_confined__"), {
+    value: _isConfinedCjsStack,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+} catch {}
+
+function _registerConfinedCjsFile(filename) {
+  try {
+    _setAdd.call(_confinedCjsFiles, filename);
+    _hasConfinedCjs = true;
+  } catch {}
+}
+
 function _modCjsExec(filename, dirname, source) {
-  if (_ObjectHasOwn.call(Module._cache, filename)) return Module._cache[filename].exports;
+  if (_ObjectHasOwn.call(_realCache, filename)) return _realCache[filename].exports;
+  _registerConfinedCjsFile(filename);
   const mod = { id: filename, filename, loaded: false, parent: null, children: [], paths: [] };
   _ObjectDefineProperty(mod, "exports", { __proto__: null, value: {}, writable: true, enumerable: true, configurable: true });
-  Module._cache[filename] = mod;
+  _realCache[filename] = mod;
   const localRequire = _makeOpRequire(filename);
   const cjsProcess = _modGetBuiltin("node:process");
   const cjsBufMod = _modGetBuiltin("node:buffer");
@@ -7181,7 +7292,7 @@ function _modCjsExec(filename, dirname, source) {
       source + "\\n//# sourceURL=" + filename
     ).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, cjsProcess, cjsBuffer, globalThis);
   } catch (e) {
-    delete Module._cache[filename];
+    delete _realCache[filename];
     throw e;
   }
   mod.loaded = true;
@@ -7200,17 +7311,21 @@ function _modResolveRaw(fromPath, spec, resolveOnly) {
 }
 
 function _modCjsRequire(fromPath, spec) {
-  const res = _modResolveRaw(fromPath, spec, false);
+  const specStr = String(spec);
+  if (_strEndsWith.call(specStr, ".node") && globalThis.Vael && globalThis.Vael.engine === "vael-lite") {
+    throw _err(Error, "Native addons (.node) are not supported on vael-lite", "ERR_NATIVE_UNSUPPORTED_ENGINE");
+  }
+  const res = _modResolveRaw(fromPath, specStr, false);
   if (res.kind === "builtin") return _modGetBuiltin(res.spec);
   if (res.kind === "json") {
-    if (_ObjectHasOwn.call(Module._cache, res.path)) return Module._cache[res.path].exports;
+    if (_ObjectHasOwn.call(_realCache, res.path)) return _realCache[res.path].exports;
     const mod = { id: res.path, filename: res.path, loaded: true, parent: null, children: [], paths: [] };
     _ObjectDefineProperty(mod, "exports", { __proto__: null, value: _JSONParse(res.source), writable: true, enumerable: true, configurable: true });
-    Module._cache[res.path] = mod;
+    _realCache[res.path] = mod;
     return mod.exports;
   }
   if (res.kind === "cjs") return _modCjsExec(res.path, res.dir, res.source);
-  throw _err(Error, "Cannot find module '" + String(spec) + "'", "MODULE_NOT_FOUND");
+  throw _err(Error, "Cannot find module '" + specStr + "'", "MODULE_NOT_FOUND");
 }
 
 function _makeOpRequire(fname) {
@@ -7218,17 +7333,32 @@ function _makeOpRequire(fname) {
     return _modCjsRequire(fname, spec);
   }
   req.resolve = function resolve(spec) {
-    const res = _modResolveRaw(fname, spec, true);
+    const specStr = String(spec);
+    if (isBuiltin(specStr)) return specStr;
+    const res = _modResolveRaw(fname, specStr, true);
     if (res.kind === "builtin") return res.spec;
     return res.path;
   };
-  req.cache = Module._cache;
+  req.resolve.paths = function paths(request) {
+    if (typeof request !== "string") {
+      throw _err(_TypeError, 'The "request" argument must be of type string', "ERR_INVALID_ARG_TYPE");
+    }
+    if (isBuiltin(request)) return null;
+    if (_strStartsWith.call(request, "./") || _strStartsWith.call(request, "../") || _strStartsWith.call(request, "/") || request === "." || request === "..") {
+      return [_dirnameStr(fname)];
+    }
+    return _nodeModulePaths(fname);
+  };
+  req.cache = _realCache;
   req.main = undefined;
   req.extensions = _extensions;
   return req;
 }
 
 export function createRequire(filename) {
+  if (_isConfinedVmCaller()) {
+    throw _err(Error, "createRequire is not supported in this context", "ERR_UNSUPPORTED");
+  }
   let hostFn = undefined;
   try {
     if (typeof host !== "undefined" && host && typeof host.createRequire === "function") {
@@ -7240,7 +7370,7 @@ export function createRequire(filename) {
     if (root && typeof root.createRequire === "function") hostFn = root.createRequire;
   }
   if (typeof hostFn === "function") return hostFn(filename);
-  if (typeof _modRawOp === "function") {
+  if (typeof _modRawOp === "function" && _hasLocalCjsRoot) {
     let fname;
     if (filename instanceof URL || (filename && typeof filename === "object" && typeof filename.href === "string" && typeof filename.protocol === "string")) {
       if (filename.protocol !== "file:") {
@@ -7255,6 +7385,9 @@ export function createRequire(filename) {
       }
     } else {
       throw _err(_TypeError, "The argument 'filename' must be a file URL object, file URL string, or absolute path string.", "ERR_INVALID_ARG_VALUE");
+    }
+    if (fname.length > 0 && fname[fname.length - 1] === "/") {
+      fname = fname + "__anchor__.js";
     }
     return _makeOpRequire(fname);
   }
@@ -7284,7 +7417,14 @@ Module.builtinModules = builtinModules;
 Module.isBuiltin = isBuiltin;
 Module.createRequire = createRequire;
 Module.syncBuiltinESMExports = syncBuiltinESMExports;
-Module._cache = Object.create(null);
+_ObjectDefineProperty(Module, "_cache", {
+  enumerable: true,
+  configurable: true,
+  get() {
+    if (_isConfinedVmCaller()) return _emptyCache;
+    return _realCache;
+  },
+});
 Module._extensions = _extensions;
 Module._findPath = _findPath;
 Module._nodeModulePaths = _nodeModulePaths;

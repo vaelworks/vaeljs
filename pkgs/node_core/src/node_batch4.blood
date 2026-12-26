@@ -3322,6 +3322,92 @@ export default { isatty, ReadStream, WriteStream };
 
 pub const MOD_NODE_DGRAM_JS: str = """
 import { EventEmitter } from "node:events";
+import { Buffer } from "node:buffer";
+import process from "node:process";
+
+const _ArrayIsArray = Array.isArray;
+const _ArrShift = Function.prototype.call.bind(Array.prototype.shift);
+const _JSONParse = JSON.parse;
+const _NumberIsInteger = Number.isInteger;
+const _NumberIsFinite = Number.isFinite;
+const _vaelOp = globalThis.__vael_op;
+const _StrIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+const _StrSlice = Function.prototype.call.bind(String.prototype.slice);
+const _StrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+const _BufferAllocUnsafe = Buffer.allocUnsafe;
+const _BufferAlloc = Buffer.alloc;
+const _BufferIsBuffer = Buffer.isBuffer;
+const _Uint8Array = Uint8Array;
+const _TextEncoder = TextEncoder;
+const _ArrayBufferIsView = ArrayBuffer.isView;
+const _MAX_SEND_QUEUE_COUNT = 2048;
+
+const _HEX = new Array(256);
+for (let i = 0; i < 256; i++) {
+  _HEX[i] = (i < 16 ? "0" : "") + i.toString(16);
+}
+
+function _bytesToHex(u8) {
+  let out = "";
+  for (let i = 0; i < u8.length; i++) {
+    out += _HEX[u8[i]];
+  }
+  return out;
+}
+
+function _encodeUdpSendPayload(u8) {
+  if (u8.byteLength === 0) return ["", "hex"];
+  if (u8.byteLength <= 32768) return [_bytesToHex(u8), "hex"];
+  let allAscii = true;
+  for (let i = 0; i < u8.byteLength; i++) {
+    if (u8[i] >= 128) { allAscii = false; break; }
+  }
+  if (allAscii) {
+    let out = "";
+    const CHUNK = 8192;
+    for (let off = 0; off < u8.byteLength; off += CHUNK) {
+      const end = off + CHUNK > u8.byteLength ? u8.byteLength : off + CHUNK;
+      let part = "";
+      for (let i = off; i < end; i++) part += String.fromCharCode(u8[i]);
+      out += part;
+    }
+    return [out, "utf8"];
+  }
+  return [_bytesToHex(u8), "hex"];
+}
+
+function _mapUdpHostError(e) {
+  const msg = e && e.message ? String(e.message) : String(e);
+  if (e instanceof Error && e.code) return e;
+  let code = "EIO";
+  if (_StrIndexOf(msg, "Message too long") !== -1 || _StrIndexOf(msg, "EMSGSIZE") !== -1 || _StrIndexOf(msg, "too large") !== -1 || _StrIndexOf(msg, "too long") !== -1) {
+    code = "EMSGSIZE";
+  } else if (_StrIndexOf(msg, "Address already in use") !== -1 || _StrIndexOf(msg, "EADDRINUSE") !== -1) {
+    code = "EADDRINUSE";
+  } else if (_StrIndexOf(msg, "Permission denied") !== -1 || _StrIndexOf(msg, "EACCES") !== -1) {
+    code = "EACCES";
+  }
+  return _dgramErr(code, msg);
+}
+
+function _hexNibble(c) {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 97 && c <= 102) return c - 87;
+  if (c >= 65 && c <= 70) return c - 55;
+  return 0;
+}
+
+function _hexToBuffer(hex) {
+  if (!hex || hex.length === 0) return _BufferAlloc(0);
+  const len = hex.length >> 1;
+  const buf = _BufferAllocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    const hi = _hexNibble(_StrCharCodeAt(hex, i * 2));
+    const lo = _hexNibble(_StrCharCodeAt(hex, i * 2 + 1));
+    buf[i] = (hi << 4) | lo;
+  }
+  return buf;
+}
 
 function _dgramErr(code, msg) {
   const err = new Error(msg);
@@ -3329,26 +3415,292 @@ function _dgramErr(code, msg) {
   return err;
 }
 
+function _stripIpv6Scope(addr) {
+  if (typeof addr !== "string") return "";
+  const idx = _StrIndexOf(addr, "%");
+  return idx >= 0 ? _StrSlice(addr, 0, idx) : addr;
+}
+
+function _isValidIpv4(s) {
+  if (typeof s !== "string" || s.length === 0) return false;
+  let parts = 0;
+  let start = 0;
+  for (;;) {
+    const dot = _StrIndexOf(s, ".", start);
+    const part = dot === -1 ? _StrSlice(s, start) : _StrSlice(s, start, dot);
+    if (part.length === 0 || part.length > 3) return false;
+    let val = 0;
+    for (let i = 0; i < part.length; i++) {
+      const ch = _StrCharCodeAt(part, i);
+      if (ch < 48 || ch > 57) return false;
+      val = val * 10 + (ch - 48);
+    }
+    if (val > 255) return false;
+    parts++;
+    if (dot === -1) break;
+    start = dot + 1;
+  }
+  return parts === 4;
+}
+
+function _isMulticastIpv4(s) {
+  if (!_isValidIpv4(s)) return false;
+  const dot = _StrIndexOf(s, ".");
+  const first = Number(_StrSlice(s, 0, dot));
+  return first >= 224 && first <= 239;
+}
+
+function _isBlocked(blockList, address, family) {
+  if (!blockList || typeof blockList.check !== "function") return false;
+  const clean = _stripIpv6Scope(address);
+  return Boolean(blockList.check(clean, family));
+}
+
+function _validateBufSize(size) {
+  if (typeof size !== "number" || !_NumberIsInteger(size) || size < 0 || size > 4294967295) {
+    throw _dgramErr("ERR_SOCKET_BAD_BUFFER_SIZE", "Buffer size must be a positive integer");
+  }
+  if (size > 2147483647) {
+    throw _dgramErr("ERR_SOCKET_BUFFER_SIZE", "Buffer size exceeds maximum");
+  }
+}
+
+function _encodeChunk(item) {
+  if (typeof item === "string") {
+    return new _TextEncoder().encode(item);
+  }
+  if (_BufferIsBuffer(item)) {
+    if (item.buffer && item.buffer.byteLength === 0) return new _Uint8Array(0);
+    return new _Uint8Array(item.buffer, item.byteOffset, item.byteLength);
+  }
+  if (_ArrayBufferIsView(item)) {
+    if (item.buffer && item.buffer.byteLength === 0) return new _Uint8Array(0);
+    return new _Uint8Array(item.buffer, item.byteOffset, item.byteLength);
+  }
+  if (item instanceof ArrayBuffer) {
+    return new _Uint8Array(item);
+  }
+  throw _dgramErr("ERR_INVALID_ARG_TYPE", "Buffer or string expected");
+}
+
+function _normalizePayload(msg, offset, length) {
+  if (_ArrayIsArray(msg)) {
+    const parts = [];
+    let total = 0;
+    for (let i = 0; i < msg.length; i++) {
+      const c = _encodeChunk(msg[i]);
+      parts[parts.length] = c;
+      total += c.byteLength;
+    }
+    const out = new _Uint8Array(total);
+    let pos = 0;
+    for (let i = 0; i < parts.length; i++) {
+      out.set(parts[i], pos);
+      pos += parts[i].byteLength;
+    }
+    return out;
+  }
+  const bytes = _encodeChunk(msg);
+  if (offset === undefined && length === undefined) return bytes;
+  const off = offset === undefined ? 0 : Number(offset);
+  const len = length === undefined ? (bytes.byteLength - off) : Number(length);
+  if (!_NumberIsInteger(off) || off < 0 || off > bytes.byteLength) {
+    throw _dgramErr("ERR_OUT_OF_RANGE", "Offset is out of range");
+  }
+  if (!_NumberIsInteger(len) || len < 0 || off + len > bytes.byteLength) {
+    throw _dgramErr("ERR_OUT_OF_RANGE", "Length is out of range");
+  }
+  return bytes.subarray(off, off + len);
+}
+
 export class Socket extends EventEmitter {
   constructor(typeOrOpts = "udp4", listener) {
     super();
-    const type = typeof typeOrOpts === "string" ? typeOrOpts : (typeOrOpts && typeOrOpts.type);
+    const isObj = typeOrOpts !== null && typeof typeOrOpts === "object";
+    const type = typeof typeOrOpts === "string" ? typeOrOpts : (isObj ? typeOrOpts.type : undefined);
     if (type !== "udp4" && type !== "udp6") {
       throw _dgramErr("ERR_SOCKET_BAD_TYPE", "Bad socket type specified. Valid types are: udp4, udp6");
     }
     this.type = type;
+    this._handle = null;
     this._bound = false;
     this._closed = false;
     this._address = null;
     this._remote = null;
     this._recvBufSize = 65536;
     this._sendBufSize = 65536;
+    this._reusePort = isObj ? Boolean(typeOrOpts.reusePort) : false;
+    this._receiveBlockList = isObj && typeOrOpts.receiveBlockList ? typeOrOpts.receiveBlockList : null;
+    this._sendBlockList = isObj && typeOrOpts.sendBlockList ? typeOrOpts.sendBlockList : null;
+    this._pollTimer = null;
+    this._pollDelay = 1;
+    this._refed = true;
+    this._sendQueue = [];
+    this._sendQueueBytes = 0;
+    this._drainTimer = null;
+    if (isObj && typeOrOpts.recvBufferSize !== undefined) {
+      _validateBufSize(typeOrOpts.recvBufferSize);
+      if (typeOrOpts.recvBufferSize > 0) this._recvBufSize = typeOrOpts.recvBufferSize;
+    }
+    if (isObj && typeOrOpts.sendBufferSize !== undefined) {
+      _validateBufSize(typeOrOpts.sendBufferSize);
+      if (typeOrOpts.sendBufferSize > 0) this._sendBufSize = typeOrOpts.sendBufferSize;
+    }
     if (typeof listener === "function") this.on("message", listener);
+  }
+  _family() {
+    return this.type === "udp6" ? "IPv6" : "IPv4";
+  }
+  _defaultBindHost() {
+    return this.type === "udp6" ? "::" : "0.0.0.0";
+  }
+  _defaultSendHost() {
+    return this.type === "udp6" ? "::1" : "127.0.0.1";
+  }
+  _maxPayloadBytes() {
+    return this.type === "udp6" ? 65527 : 65507;
+  }
+  _bindNative(host, port) {
+    const raw = _vaelOp(47, "bind", host, port);
+    const parsed = _JSONParse(raw);
+    this._handle = parsed.id;
+    this._bound = true;
+    this._address = {
+      address: host,
+      family: parsed.family || this._family(),
+      port: parsed.port,
+    };
+    this._startRecvLoop();
+  }
+  _ensureBound() {
+    if (this._bound && this._handle !== null) return;
+    this._bindNative(this._defaultBindHost(), 0);
+  }
+  _stopRecvLoop() {
+    if (this._pollTimer !== null) {
+      clearTimeout(this._pollTimer);
+      this._pollTimer = null;
+    }
+  }
+  _schedulePoll() {
+    if (this._closed || !this._bound || this._handle === null) return;
+    if (this._pollTimer !== null) return;
+    const t = setTimeout(() => {
+      this._pollTimer = null;
+      this._pollOnce();
+    }, this._pollDelay);
+    if (!this._refed && t && typeof t.unref === "function") t.unref();
+    this._pollTimer = t;
+  }
+  _startRecvLoop() {
+    this._pollDelay = 1;
+    this._schedulePoll();
+  }
+  _pollOnce() {
+    if (this._closed || !this._bound || this._handle === null) return;
+    let gotAny = false;
+    let failed = false;
+    try {
+      for (let i = 0; i < 64; i++) {
+        if (this._closed || !this._bound || this._handle === null) return;
+        let raw;
+        try {
+          raw = _vaelOp(47, "recv_nonblocking", this._handle, 65536);
+        } catch (err) {
+          failed = true;
+          if (!this._closed) this.emit("error", err);
+          return;
+        }
+        const parsed = _JSONParse(raw);
+        if (!parsed || !parsed.ready) break;
+        gotAny = true;
+        const rinfo = {
+          address: parsed.address || "",
+          family: parsed.family || this._family(),
+          port: parsed.port || 0,
+          size: parsed.size || 0,
+        };
+        if (_isBlocked(this._receiveBlockList, rinfo.address, rinfo.family)) {
+          continue;
+        }
+        const buf = parsed.size > 0 ? _hexToBuffer(parsed.hex || "") : _BufferAlloc(0);
+        try {
+          this.emit("message", buf, rinfo);
+        } catch (err) {
+          if (process && typeof process.listenerCount === "function" && process.listenerCount("uncaughtException") > 0) {
+            process.emit("uncaughtException", err);
+          } else {
+            setTimeout(() => { throw err; }, 0);
+          }
+        }
+      }
+      if (gotAny) {
+        this._pollDelay = 1;
+      } else if (this._pollDelay < 16) {
+        this._pollDelay = this._pollDelay * 2;
+      }
+    } finally {
+      if (!failed && !this._closed && this._bound && this._handle !== null) {
+        this._schedulePoll();
+      }
+    }
+  }
+  _scheduleDrain() {
+    if (this._drainTimer !== null || this._sendQueue.length === 0) return;
+    const t = setTimeout(() => {
+      this._drainTimer = null;
+      this._drainSendQueue();
+    }, 0);
+    if (!this._refed && t && typeof t.unref === "function") t.unref();
+    this._drainTimer = t;
+  }
+  _drainSendQueue() {
+    const batch = 64;
+    let processed = 0;
+    try {
+      while (processed < batch && this._sendQueue.length > 0) {
+        const item = _ArrShift(this._sendQueue);
+        this._sendQueueBytes -= item.len;
+        processed++;
+        if (this._closed) {
+          const err = _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+          if (typeof item.cb === "function") item.cb(err);
+          continue;
+        }
+        if (_isBlocked(this._sendBlockList, item.addr, this._family())) {
+          const err = _dgramErr("ERR_IP_BLOCKED", "IP address is blocked");
+          if (typeof item.cb === "function") item.cb(err);
+          else this.emit("error", err);
+          continue;
+        }
+        let sent = 0;
+        let sendErr = null;
+        try {
+          this._ensureBound();
+          const enc = _encodeUdpSendPayload(item.bytes);
+          sent = _vaelOp(47, "send", this._handle, item.addr, item.port, enc[0], enc[1]);
+          this._pollDelay = 1;
+        } catch (e) {
+          sendErr = _mapUdpHostError(e);
+        }
+        if (sendErr !== null) {
+          if (typeof item.cb === "function") item.cb(sendErr);
+          else this.emit("error", sendErr);
+        } else if (typeof item.cb === "function") {
+          item.cb(null, sent);
+        }
+      }
+    } finally {
+      if (this._sendQueue.length > 0 && !this._closed) {
+        this._scheduleDrain();
+      }
+    }
   }
   bind(port, address, callback) {
     if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    if (this._bound) throw _dgramErr("ERR_SOCKET_ALREADY_BOUND", "Socket is already bound");
     let p = 0;
-    let addr = this.type === "udp6" ? "::" : "0.0.0.0";
+    let addr = this._defaultBindHost();
     let cb = callback;
     if (typeof port === "function") { cb = port; p = 0; }
     else if (port && typeof port === "object") {
@@ -3361,19 +3713,130 @@ export class Socket extends EventEmitter {
       else if (typeof address === "string") addr = address;
     }
     if (typeof cb === "function") this.once("listening", cb);
-    const err = _dgramErr("ENOTSUP", "UDP socket bind requires native dgram host op");
-    queueMicrotask(() => this.emit("error", err));
+    if (this._reusePort && process.platform === "win32") {
+      const err = _dgramErr("ENOTSUP", "reusePort is not supported on Windows");
+      queueMicrotask(() => { if (!this._closed) this.emit("error", err); });
+      return this;
+    }
+    try {
+      this._bindNative(addr, p);
+      queueMicrotask(() => { if (!this._closed) this.emit("listening"); });
+    } catch (e) {
+      const err = e instanceof Error ? e : _dgramErr("EADDRINUSE", String(e));
+      queueMicrotask(() => { if (!this._closed) this.emit("error", err); });
+    }
     return this;
   }
-  send(_msg, _offset, _length, _port, _address, callback) {
-    const cb = typeof _offset === "function" ? _offset
-      : typeof _length === "function" ? _length
-      : typeof _port === "function" ? _port
-      : typeof _address === "function" ? _address
-      : callback;
-    const err = _dgramErr("ENOTSUP", "UDP socket send requires native dgram host op");
-    if (typeof cb === "function") queueMicrotask(() => cb(err));
-    else queueMicrotask(() => this.emit("error", err));
+  bindSync(options) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    if (this._bound) throw _dgramErr("ERR_SOCKET_ALREADY_BOUND", "Socket is already bound");
+    if (options !== undefined && (options === null || typeof options !== "object")) {
+      throw _dgramErr("ERR_INVALID_ARG_TYPE", "options must be an object");
+    }
+    const p = options && options.port !== undefined ? Number(options.port) : 0;
+    const addr = options && options.address ? String(options.address) : this._defaultBindHost();
+    this._bindNative(addr, p);
+    queueMicrotask(() => { if (!this._closed) this.emit("listening"); });
+    return this;
+  }
+  send(msg, offset, length, port, address, callback) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    let off;
+    let len;
+    let targetPort;
+    let targetAddr;
+    let cb;
+    if (this._remote !== null) {
+      if (typeof offset === "function") {
+        cb = offset;
+      } else if (offset !== undefined && typeof length === "number") {
+        off = offset;
+        len = length;
+        cb = typeof port === "function" ? port : callback;
+      } else if (offset !== undefined) {
+        cb = typeof length === "function" ? length : callback;
+      }
+      targetPort = this._remote.port;
+      targetAddr = this._remote.address;
+    } else if (typeof offset === "number" && typeof length === "number" && typeof port === "number") {
+      off = offset;
+      len = length;
+      targetPort = port;
+      if (typeof address === "function") {
+        cb = address;
+        targetAddr = this._defaultSendHost();
+      } else {
+        targetAddr = address || this._defaultSendHost();
+        cb = callback;
+      }
+    } else {
+      targetPort = offset;
+      if (typeof length === "function") {
+        cb = length;
+        targetAddr = this._defaultSendHost();
+      } else {
+        targetAddr = length || this._defaultSendHost();
+        cb = typeof port === "function" ? port : callback;
+      }
+    }
+    const p = Number(targetPort);
+    if (!_NumberIsInteger(p) || p < 1 || p > 65535) {
+      throw _dgramErr("ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
+    }
+    const bytes = _normalizePayload(msg, off, len);
+    if (bytes.byteLength > this._maxPayloadBytes()) {
+      throw _dgramErr("EMSGSIZE", "Datagram payload exceeds maximum UDP packet size");
+    }
+    if (this._sendQueue.length >= _MAX_SEND_QUEUE_COUNT) {
+      const err = _dgramErr("ENOBUFS", "UDP send queue full");
+      if (typeof cb === "function") queueMicrotask(() => cb(err));
+      else queueMicrotask(() => { if (!this._closed) this.emit("error", err); });
+      return;
+    }
+    this._sendQueue[this._sendQueue.length] = {
+      bytes,
+      len: bytes.byteLength,
+      port: p,
+      addr: String(targetAddr),
+      cb,
+    };
+    this._sendQueueBytes += bytes.byteLength;
+    this._scheduleDrain();
+  }
+  sendto(msg, offset, length, port, address) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    let off;
+    let len;
+    let targetPort;
+    let targetAddr;
+    if (typeof offset === "number" && typeof length === "number" && typeof port === "number") {
+      off = offset;
+      len = length;
+      targetPort = port;
+      targetAddr = address || this._defaultSendHost();
+    } else {
+      targetPort = offset;
+      targetAddr = length || this._defaultSendHost();
+    }
+    const p = Number(targetPort);
+    if (!_NumberIsInteger(p) || p < 1 || p > 65535) {
+      throw _dgramErr("ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
+    }
+    const bytes = _normalizePayload(msg, off, len);
+    if (bytes.byteLength > this._maxPayloadBytes()) {
+      throw _dgramErr("EMSGSIZE", "Datagram payload exceeds maximum UDP packet size");
+    }
+    const addrStr = String(targetAddr);
+    if (_isBlocked(this._sendBlockList, addrStr, this._family())) {
+      throw _dgramErr("ERR_IP_BLOCKED", "IP address is blocked");
+    }
+    this._ensureBound();
+    const enc = _encodeUdpSendPayload(bytes);
+    try {
+      return _vaelOp(47, "send", this._handle, addrStr, p, enc[0], enc[1]);
+    } catch (e) {
+      throw _mapUdpHostError(e);
+    }
   }
   address() {
     if (!this._bound || !this._address) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
@@ -3384,44 +3847,77 @@ export class Socket extends EventEmitter {
     return this._remote;
   }
   connect(port, address, callback) {
-    if (typeof address === "function") { callback = address; address = "127.0.0.1"; }
-    this._remote = { address: address || "127.0.0.1", port: Number(port), family: this.type === "udp6" ? "IPv6" : "IPv4" };
-    if (typeof callback === "function") queueMicrotask(() => callback());
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    if (typeof address === "function") { callback = address; address = undefined; }
+    const p = Number(port);
+    if (!_NumberIsInteger(p) || p < 1 || p > 65535) {
+      throw _dgramErr("ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
+    }
+    const addrStr = address ? String(address) : this._defaultSendHost();
+    if (_isBlocked(this._sendBlockList, addrStr, this._family())) {
+      const err = _dgramErr("ERR_IP_BLOCKED", "IP address is blocked");
+      if (typeof callback === "function") queueMicrotask(() => callback(err));
+      else queueMicrotask(() => { if (!this._closed) this.emit("error", err); });
+      return;
+    }
+    try {
+      this._ensureBound();
+      this._remote = { address: addrStr, port: p, family: this._family() };
+      queueMicrotask(() => {
+        if (!this._closed) {
+          if (typeof callback === "function") callback();
+          this.emit("connect");
+        }
+      });
+    } catch (e) {
+      const err = e instanceof Error ? e : _dgramErr("EIO", String(e));
+      if (typeof callback === "function") queueMicrotask(() => callback(err));
+      else queueMicrotask(() => { if (!this._closed) this.emit("error", err); });
+    }
+  }
+  connectSync(port, address) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    const p = Number(port);
+    if (!_NumberIsInteger(p) || p < 1 || p > 65535) {
+      throw _dgramErr("ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
+    }
+    const addrStr = address ? String(address) : this._defaultSendHost();
+    if (_isBlocked(this._sendBlockList, addrStr, this._family())) {
+      throw _dgramErr("ERR_IP_BLOCKED", "IP address is blocked");
+    }
+    this._ensureBound();
+    this._remote = { address: addrStr, port: p, family: this._family() };
+    queueMicrotask(() => { if (!this._closed) this.emit("connect"); });
   }
   disconnect() {
     if (!this._remote) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_CONNECTED", "Not connected");
     this._remote = null;
   }
-  bindSync(_port, _address) {
-    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
-    throw _dgramErr("ENOTSUP", "UDP socket bindSync requires native dgram host op");
-  }
-  connectSync(port, _address) {
-    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
-    const p = Number(port);
-    if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      throw _dgramErr("ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
-    }
-    throw _dgramErr("ENOTSUP", "UDP socket connectSync requires native dgram host op");
-  }
-  sendto(_msg, _offset, _length, _port, _address) {
-    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
-    throw _dgramErr("ENOTSUP", "UDP socket sendto requires native dgram host op");
-  }
   setBroadcast(_flag) {
     if (!this._bound) throw _dgramErr("EBADF", "setBroadcast EBADF");
   }
-  setTTL(_ttl) {
+  setTTL(ttl) {
     if (!this._bound) throw _dgramErr("EBADF", "setTTL EBADF");
+    if (typeof ttl !== "number") throw _dgramErr("ERR_INVALID_ARG_TYPE", "Argument must be a number");
+    if (!_NumberIsFinite(ttl) || ttl < 1 || ttl > 255) throw _dgramErr("EINVAL", "setTTL EINVAL");
+    return ttl;
   }
-  setMulticastTTL(_ttl) {
+  setMulticastTTL(ttl) {
     if (!this._bound) throw _dgramErr("EBADF", "setMulticastTTL EBADF");
+    if (typeof ttl !== "number") throw _dgramErr("ERR_INVALID_ARG_TYPE", "Argument must be a number");
+    if (!_NumberIsFinite(ttl) || ttl < 0 || ttl > 255) throw _dgramErr("EINVAL", "setMulticastTTL EINVAL");
+    return ttl;
   }
-  setMulticastLoopback(_flag) {
+  setMulticastLoopback(flag) {
     if (!this._bound) throw _dgramErr("EBADF", "setMulticastLoopback EBADF");
+    return flag;
   }
-  setMulticastInterface(_iface) {
+  setMulticastInterface(iface) {
     if (!this._bound) throw _dgramErr("EBADF", "setMulticastInterface EBADF");
+    if (typeof iface !== "string") throw _dgramErr("ERR_INVALID_ARG_TYPE", "multicastInterface must be a string");
+    if (this.type === "udp4" && !_isValidIpv4(iface)) {
+      throw _dgramErr("ERR_INVALID_ARG_TYPE", "Invalid IPv4 multicast interface");
+    }
   }
   addMembership(_addr, _iface) {
     if (!this._bound) throw _dgramErr("EBADF", "addMembership EBADF");
@@ -3429,29 +3925,76 @@ export class Socket extends EventEmitter {
   dropMembership(_addr, _iface) {
     if (!this._bound) throw _dgramErr("EBADF", "dropMembership EBADF");
   }
-  addSourceSpecificMembership(_src, _grp, _iface) {
-    if (!this._bound) throw _dgramErr("EBADF", "addSourceSpecificMembership EBADF");
+  addSourceSpecificMembership(src, grp, _iface) {
+    if (!this._bound) throw _dgramErr("EINVAL", "addSourceSpecificMembership EINVAL");
+    if (!_isMulticastIpv4(src) && !_isMulticastIpv4(grp)) {
+      throw _dgramErr("EINVAL", "Invalid multicast group address");
+    }
+    throw _dgramErr("ENOTSUP", "addSourceSpecificMembership ENOTSUP");
   }
-  dropSourceSpecificMembership(_src, _grp, _iface) {
-    if (!this._bound) throw _dgramErr("EBADF", "dropSourceSpecificMembership EBADF");
+  dropSourceSpecificMembership(src, grp, _iface) {
+    if (!this._bound) throw _dgramErr("EINVAL", "dropSourceSpecificMembership EINVAL");
+    if (!_isMulticastIpv4(src) && !_isMulticastIpv4(grp)) {
+      throw _dgramErr("EINVAL", "Invalid multicast group address");
+    }
+    throw _dgramErr("ENOTSUP", "dropSourceSpecificMembership ENOTSUP");
   }
   getRecvBufferSize() { return this._recvBufSize; }
   getSendBufferSize() { return this._sendBufSize; }
-  setRecvBufferSize(size) { this._recvBufSize = Number(size); }
-  setSendBufferSize(size) { this._sendBufSize = Number(size); }
-  getSendQueueSize() { return 0; }
-  getSendQueueCount() { return 0; }
-  ref() { return this; }
-  unref() { return this; }
+  setRecvBufferSize(size) {
+    _validateBufSize(size);
+    if (size === 0) return;
+    if (!this._bound) throw _dgramErr("EBADF", "setRecvBufferSize EBADF");
+    this._recvBufSize = size;
+  }
+  setSendBufferSize(size) {
+    _validateBufSize(size);
+    if (size === 0) return;
+    if (!this._bound) throw _dgramErr("EBADF", "setSendBufferSize EBADF");
+    this._sendBufSize = size;
+  }
+  getSendQueueSize() { return this._sendQueueBytes; }
+  getSendQueueCount() { return this._sendQueue.length; }
+  ref() {
+    this._refed = true;
+    if (this._pollTimer && typeof this._pollTimer.ref === "function") this._pollTimer.ref();
+    if (this._drainTimer && typeof this._drainTimer.ref === "function") this._drainTimer.ref();
+    return this;
+  }
+  unref() {
+    this._refed = false;
+    if (this._pollTimer && typeof this._pollTimer.unref === "function") this._pollTimer.unref();
+    if (this._drainTimer && typeof this._drainTimer.unref === "function") this._drainTimer.unref();
+    return this;
+  }
   close(cb) {
     if (this._closed) {
-      if (typeof cb === "function") queueMicrotask(cb);
+      if (typeof cb === "function") process.nextTick(cb);
       return this;
     }
     this._closed = true;
     this._bound = false;
+    this._stopRecvLoop();
+    if (this._drainTimer !== null) {
+      clearTimeout(this._drainTimer);
+      this._drainTimer = null;
+    }
+    while (this._sendQueue.length > 0) {
+      const item = _ArrShift(this._sendQueue);
+      this._sendQueueBytes -= item.len;
+      if (typeof item.cb === "function") {
+        const err = _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+        queueMicrotask(() => item.cb(err));
+      }
+    }
+    this._sendQueueBytes = 0;
+    if (this._handle !== null) {
+      const h = this._handle;
+      this._handle = null;
+      try { _vaelOp(47, "close", h); } catch {}
+    }
     if (typeof cb === "function") this.once("close", cb);
-    queueMicrotask(() => this.emit("close"));
+    process.nextTick(() => this.emit("close"));
     return this;
   }
   [Symbol.asyncDispose]() {
@@ -5880,6 +6423,27 @@ const _contextBridge = {
   set _store(v) { _currentContextHead = v; },
   get _enabled() { return _currentContextHead !== null; },
   set _enabled(_v) {},
+  _rawMicrotask(fn) {
+    const prevHead = _currentContextHead;
+    const saved = [];
+    const it = _setValues(_enabledStoresRegistry);
+    let step;
+    while (!(step = _setIterNext(it)).done) {
+      saved[saved.length] = step.value;
+    }
+    for (let i = 0; i < saved.length; i++) _setDelete(_enabledStoresRegistry, saved[i]);
+    _currentContextHead = null;
+    try {
+      if (_alsCleanResolved) _origPromiseThen.call(_alsCleanResolved, fn);
+      else if (_plainQueueMicrotask) _plainQueueMicrotask(fn);
+    } finally {
+      _currentContextHead = prevHead;
+      for (let i = 0; i < saved.length; i++) _setAdd(_enabledStoresRegistry, saved[i]);
+    }
+  },
+  _runWith(head, fn) {
+    return _runWithCapturedContext(head, null, null, fn, undefined, [], undefined, undefined);
+  },
 };
 try {
   globalThis[Symbol.for("vael.als.contextBridge")] = _contextBridge;
@@ -14020,6 +14584,7 @@ Object.defineProperties(DynamicLibrary.prototype, {
         }
         let hostArgsCsv = "";
         let argsJson = "[";
+        const touchedRanges = [];
         for (let i = 0; i < normArgs.length; i++) {
           if (i > 0) { hostArgsCsv += ","; argsJson += ","; }
           const ty = normArgs[i];
@@ -14027,6 +14592,11 @@ Object.defineProperties(DynamicLibrary.prototype, {
           if (ty === "pointer") {
             if (typeof val === "bigint") {
               if (val < 0n || val > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer out of 64-bit unsigned range");
+              const rng = _findTrackedRange(val);
+              if (rng) {
+                _syncRangeToNative(rng, 0, rng.byteLength);
+                touchedRanges[touchedRanges.length] = rng;
+              }
               hostArgsCsv += "pointer";
               argsJson += String(val);
             } else if (val === null) {
@@ -14084,6 +14654,9 @@ Object.defineProperties(DynamicLibrary.prototype, {
         }
         argsJson += "]";
         const raw = globalThis.__vael_op(23, libPath, name, hostRet, hostArgsCsv, argsJson);
+        for (let i = 0; i < touchedRanges.length; i++) {
+          _syncRangeFromNative(touchedRanges[i], 0, touchedRanges[i].byteLength);
+        }
         if (retType === "void") return undefined;
         if (retType === "int64" || retType === "uint64" || retType === "pointer") {
           return BigInt(_extractRawNumericValue(raw));
@@ -14217,140 +14790,454 @@ export function getCurrentEventLoop() {
   throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", "getCurrentEventLoop is not implemented");
 }
 
+const _ArrayBufferCtor = ArrayBuffer;
+const _ArrayBufferIsView = ArrayBuffer.isView;
+const _Uint8ArrayCtor = Uint8Array;
+const _DataViewCtor = DataView;
+const _BufferCtor = Buffer;
+const _BufferAlloc = Buffer.alloc;
+const _BufferAllocUnsafe = Buffer.allocUnsafe;
+const _BufferFrom = Buffer.from;
+const _NumberIsInteger = Number.isInteger;
+const _NumberIsSafeInteger = Number.isSafeInteger;
+const _ffiVaelOp = globalThis.__vael_op;
+const _StrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+const _TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const _TypedArrayByteLen = Object.getOwnPropertyDescriptor(_TypedArrayProto, "byteLength").get;
+const _TypedArrayByteOff = Object.getOwnPropertyDescriptor(_TypedArrayProto, "byteOffset").get;
+const _TypedArrayBuf = Object.getOwnPropertyDescriptor(_TypedArrayProto, "buffer").get;
+const _DataViewByteLen = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get;
+const _DataViewByteOff = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get;
+const _DataViewBuf = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get;
+const _ArrayBufByteLen = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const _MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+
+const _FFI_HEX = new Array(256);
+for (let i = 0; i < 256; i++) {
+  _FFI_HEX[i] = (i < 16 ? "0" : "") + i.toString(16);
+}
+
+function _ffiBytesToHex(u8) {
+  let out = "";
+  for (let i = 0; i < u8.length; i++) out += _FFI_HEX[u8[i]];
+  return out;
+}
+
+function _ffiHexNibble(c) {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 97 && c <= 102) return c - 87;
+  if (c >= 65 && c <= 70) return c - 55;
+  return 0;
+}
+
+function _ffiHexInto(hex, dst, dstOff) {
+  const len = hex.length >> 1;
+  for (let i = 0; i < len; i++) {
+    const hi = _ffiHexNibble(_StrCharCodeAt(hex, i * 2));
+    const lo = _ffiHexNibble(_StrCharCodeAt(hex, i * 2 + 1));
+    dst[dstOff + i] = (hi << 4) | lo;
+  }
+}
+
+const _abToRange = new WeakMap();
+const _trackedRanges = [];
+
+function _ptrOp(subOp, a, b, c) {
+  return _ffiVaelOp(23, "__ptr:" + subOp, a, b, c);
+}
+
+function _checkTrackedBounds(r, ptr, byteLen) {
+  const startBig = ptr - r.ptr;
+  if (startBig < 0n || startBig + BigInt(byteLen) > BigInt(r.byteLength)) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Pointer access exceeds tracked buffer bounds");
+  }
+  return Number(startBig);
+}
+
+function _findTrackedRange(ptr) {
+  for (let i = 0; i < _trackedRanges.length; i++) {
+    const r = _trackedRanges[i];
+    if (ptr >= r.ptr && ptr < r.end) return r;
+  }
+  return null;
+}
+
+const _PTR_CHUNK_BYTES = 16384;
+
+function _writeNativeBytes(ptr, baseOff, u8) {
+  const total = u8.byteLength;
+  let off = 0;
+  while (off < total) {
+    const n = total - off > _PTR_CHUNK_BYTES ? _PTR_CHUNK_BYTES : (total - off);
+    const hex = _ffiBytesToHex(u8.subarray(off, off + n));
+    _ptrOp("write_bytes", String(ptr), String(baseOff + off), hex);
+    off += n;
+  }
+}
+
+function _readNativeBytes(ptr, baseOff, total, dst, dstOff) {
+  let off = 0;
+  while (off < total) {
+    const n = total - off > _PTR_CHUNK_BYTES ? _PTR_CHUNK_BYTES : (total - off);
+    const raw = _ptrOp("read_bytes", String(ptr), String(baseOff + off), String(n));
+    const parsed = _JSONParse(raw);
+    if (parsed && typeof parsed.hex === "string") {
+      _ffiHexInto(parsed.hex, dst, dstOff + off);
+    }
+    off += n;
+  }
+}
+
+function _syncRangeToNative(r, off, len) {
+  if (!r || len <= 0) return;
+  const start = off < 0 ? 0 : off;
+  const end = start + len > r.byteLength ? r.byteLength : start + len;
+  if (end <= start) return;
+  _writeNativeBytes(r.ptr, start, r.view.subarray(start, end));
+}
+
+function _syncRangeFromNative(r, off, len) {
+  if (!r || len <= 0) return;
+  const start = off < 0 ? 0 : off;
+  const end = start + len > r.byteLength ? r.byteLength : start + len;
+  if (end <= start) return;
+  _readNativeBytes(r.ptr, start, end - start, r.view, start);
+}
+
+function _ensureAbRange(ab) {
+  const existing = _WeakMapGet(_abToRange, ab);
+  if (existing) return existing;
+  const byteLength = _ArrayBufByteLen.call(ab);
+  const raw = _ptrOp("alloc", String(byteLength), "", "");
+  const parsed = _JSONParse(raw);
+  const ptr = BigInt(parsed.ptr);
+  const view = new _Uint8ArrayCtor(ab);
+  const entry = { ptr, end: ptr + BigInt(byteLength), ab, byteLength, view };
+  _WeakMapSet(_abToRange, ab, entry);
+  _trackedRanges[_trackedRanges.length] = entry;
+  _syncRangeToNative(entry, 0, byteLength);
+  return entry;
+}
+
+function _getViewParts(v) {
+  if (v instanceof _DataViewCtor) {
+    return {
+      ab: _DataViewBuf.call(v),
+      byteOffset: _DataViewByteOff.call(v),
+      byteLength: _DataViewByteLen.call(v),
+    };
+  }
+  return {
+    ab: _TypedArrayBuf.call(v),
+    byteOffset: _TypedArrayByteOff.call(v),
+    byteLength: _TypedArrayByteLen.call(v),
+  };
+}
+
 function _validatePtr(ptr) {
   if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
   if (ptr === 0n) throw _ffiErr(Error, "ERR_FFI_INVALID_POINTER", "Null pointer");
   if (ptr < 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must be non-negative");
   if (ptr > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer exceeds 64-bit unsigned range");
 }
-function _validateOffset(off) {
+
+function _validateNullablePtr(ptr) {
+  if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
+  if (ptr < 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must be non-negative");
+  if (ptr > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer exceeds 64-bit unsigned range");
+}
+
+function _validateReadOffset(off) {
   if (off === undefined) return 0;
-  if (typeof off !== "number" || !Number.isInteger(off) || off < 0) {
+  if (typeof off !== "number" || !_NumberIsInteger(off) || off < 0) {
     throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "offset must be a non-negative integer");
   }
   return off;
 }
-function _needRawMem(name) {
-  throw _ffiErr(Error, "ERR_NOT_IMPLEMENTED", name + " requires native raw-memory host op");
+
+function _validateWriteOffset(off) {
+  if (typeof off !== "number" || !_NumberIsInteger(off) || off < 0) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "offset must be a non-negative integer");
+  }
+  return off;
+}
+
+function _validateSetInt(v, min, max, label) {
+  if (typeof v !== "number" || !_NumberIsInteger(v)) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Expected integer for " + label);
+  }
+  if (v < min || v > max) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", label + " out of range");
+  }
+  return String(v);
+}
+
+function _validateSetBigInt(v, min, max, label) {
+  let b;
+  if (typeof v === "bigint") b = v;
+  else if (typeof v === "number" && _NumberIsSafeInteger(v)) b = BigInt(v);
+  else throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Expected bigint for " + label);
+  if (b < min || b > max) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", label + " out of range");
+  }
+  return String(b);
+}
+
+function _validateSetFloat(v, label) {
+  if (typeof v !== "number") {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Expected number for " + label);
+  }
+  return String(v);
+}
+
+function _readPrim(subOp, size, ptr, off, asBigInt) {
+  _validatePtr(ptr);
+  const o = _validateReadOffset(off);
+  const eff = ptr + BigInt(o);
+  const r = _findTrackedRange(ptr) || _findTrackedRange(eff);
+  if (r) {
+    const start = _checkTrackedBounds(r, eff, size);
+    _syncRangeToNative(r, start, size);
+  }
+  const raw = _ptrOp(subOp, String(ptr), String(o), "");
+  const parsed = _JSONParse(raw);
+  if (asBigInt) return BigInt(parsed.value);
+  return parsed.value === null ? NaN : parsed.value;
+}
+
+function _writePrim(subOp, size, ptr, off, valStr) {
+  const eff = ptr + BigInt(off);
+  const r = _findTrackedRange(ptr) || _findTrackedRange(eff);
+  const start = r ? _checkTrackedBounds(r, eff, size) : 0;
+  _ptrOp(subOp, String(ptr), String(off), valStr);
+  if (r) _syncRangeFromNative(r, start, size);
 }
 
 export function getRawPointer(buf) {
-  if (!(buf instanceof ArrayBuffer) && !ArrayBuffer.isView(buf)) {
-    throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBuffer or ArrayBufferView");
+  if (buf instanceof _ArrayBufferCtor) {
+    const byteLength = _ArrayBufByteLen.call(buf);
+    if (byteLength === 0) return 0n;
+    const entry = _ensureAbRange(buf);
+    _syncRangeToNative(entry, 0, entry.byteLength);
+    return entry.ptr;
   }
-  _needRawMem("getRawPointer");
+  if (_ArrayBufferIsView(buf)) {
+    const parts = _getViewParts(buf);
+    if (parts.byteLength === 0) return 0n;
+    const entry = _ensureAbRange(parts.ab);
+    _syncRangeToNative(entry, parts.byteOffset, parts.byteLength);
+    return entry.ptr + BigInt(parts.byteOffset);
+  }
+  throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBuffer or ArrayBufferView");
 }
-export function getInt8(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt8"); }
-export function getUint8(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint8"); }
-export function getInt16(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt16"); }
-export function getUint16(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint16"); }
-export function getInt32(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt32"); }
-export function getUint32(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint32"); }
-export function getInt64(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getInt64"); }
-export function getUint64(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getUint64"); }
-export function getFloat32(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getFloat32"); }
-export function getFloat64(ptr, off) { _validatePtr(ptr); _validateOffset(off); _needRawMem("getFloat64"); }
-export function setInt8(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt8"); }
-export function setUint8(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint8"); }
-export function setInt16(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt16"); }
-export function setUint16(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint16"); }
-export function setInt32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt32"); }
-export function setUint32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint32"); }
-export function setInt64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setInt64"); }
-export function setUint64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint64"); }
-export function setFloat32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setFloat32"); }
-export function setFloat64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setFloat64"); }
+
+export function getInt8(ptr, off) { return _readPrim("read_i8", 1, ptr, off, false); }
+export function getUint8(ptr, off) { return _readPrim("read_u8", 1, ptr, off, false); }
+export function getInt16(ptr, off) { return _readPrim("read_i16", 2, ptr, off, false); }
+export function getUint16(ptr, off) { return _readPrim("read_u16", 2, ptr, off, false); }
+export function getInt32(ptr, off) { return _readPrim("read_i32", 4, ptr, off, false); }
+export function getUint32(ptr, off) { return _readPrim("read_u32", 4, ptr, off, false); }
+export function getInt64(ptr, off) { return _readPrim("read_i64", 8, ptr, off, true); }
+export function getUint64(ptr, off) { return _readPrim("read_u64", 8, ptr, off, true); }
+export function getFloat32(ptr, off) { return _readPrim("read_f32", 4, ptr, off, false); }
+export function getFloat64(ptr, off) { return _readPrim("read_f64", 8, ptr, off, false); }
+
+export function setInt8(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_i8", 1, ptr, o, _validateSetInt(v, -128, 127, "int8"));
+}
+export function setUint8(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_u8", 1, ptr, o, _validateSetInt(v, 0, 255, "uint8"));
+}
+export function setInt16(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_i16", 2, ptr, o, _validateSetInt(v, -32768, 32767, "int16"));
+}
+export function setUint16(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_u16", 2, ptr, o, _validateSetInt(v, 0, 65535, "uint16"));
+}
+export function setInt32(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_i32", 4, ptr, o, _validateSetInt(v, -2147483648, 2147483647, "int32"));
+}
+export function setUint32(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_u32", 4, ptr, o, _validateSetInt(v, 0, 4294967295, "uint32"));
+}
+export function setInt64(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_i64", 8, ptr, o, _validateSetBigInt(v, -9223372036854775808n, 9223372036854775807n, "int64"));
+}
+export function setUint64(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_u64", 8, ptr, o, _validateSetBigInt(v, 0n, 18446744073709551615n, "uint64"));
+}
+export function setFloat32(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_f32", 4, ptr, o, _validateSetFloat(v, "float32"));
+}
+export function setFloat64(ptr, off, v) {
+  _validatePtr(ptr);
+  const o = _validateWriteOffset(off);
+  _writePrim("write_f64", 8, ptr, o, _validateSetFloat(v, "float64"));
+}
+
+function _exportBytes(u8, ptr, maxLen) {
+  const len = u8.byteLength;
+  if (maxLen !== undefined) {
+    if (typeof maxLen !== "number" || !_NumberIsInteger(maxLen) || maxLen < 0) {
+      throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid maxLen");
+    }
+    if (len > maxLen) {
+      throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Source exceeds maxLen");
+    }
+  }
+  if (len === 0) {
+    _validateNullablePtr(ptr);
+    return 0;
+  }
+  _validatePtr(ptr);
+  if (len > _MAX_TRANSFER_BYTES) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Transfer size exceeds limit");
+  }
+  const r = _findTrackedRange(ptr);
+  const start = r ? _checkTrackedBounds(r, ptr, len) : 0;
+  _writeNativeBytes(ptr, 0, u8);
+  if (r) r.view.set(u8, start);
+  return len;
+}
+
 export function exportString(str, ptr, maxLen, _encoding) {
   if (typeof str !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected string");
   _validatePtr(ptr);
-  const te = new TextEncoder();
-  const bytes = te.encode(str);
-  const limit = maxLen === undefined ? (bytes.length + 1) : maxLen;
-  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0) {
-    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid maxLen");
+  const bytes = new TextEncoder().encode(str);
+  const needed = bytes.byteLength + 1;
+  if (needed > _MAX_TRANSFER_BYTES) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "String exceeds transfer limit");
   }
-  if (limit === 0) return 0;
-  const copyLen = Math.min(bytes.length, limit - 1);
-  const CHUNK = 4096;
-  let off = 0;
-  const td = new TextDecoder("utf-8");
-  while (off < copyLen) {
-    if (bytes[off] === 0) {
-      let zEnd = off + 1;
-      while (zEnd < copyLen && bytes[zEnd] === 0) zEnd++;
-      globalThis.__vael_op(23, "", "memset", "pointer", "pointer,i32,u64", "[" + String(ptr + BigInt(off)) + ",0," + String(zEnd - off) + "]");
-      off = zEnd;
-      continue;
+  if (maxLen !== undefined) {
+    if (typeof maxLen !== "number" || !_NumberIsInteger(maxLen) || maxLen < 0) {
+      throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid maxLen");
     }
-    const maxEnd = Math.min(copyLen, off + CHUNK);
-    let end = off;
-    while (end < maxEnd && bytes[end] !== 0) end++;
-    if (end < copyLen && bytes[end] !== 0) {
-      let safeEnd = end;
-      while (safeEnd > off && (bytes[safeEnd] & 0xc0) === 0x80) safeEnd--;
-      if (safeEnd > off) end = safeEnd;
+    if (needed > maxLen) {
+      throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "String exceeds maxLen");
     }
-    const chunkStr = td.decode(bytes.subarray(off, end));
-    const chunkBytes = Math.min(end - off, te.encode(chunkStr).length);
-    if (chunkBytes > 0) {
-      globalThis.__vael_op(23, "", "memcpy", "pointer", "pointer,string,u64", "[" + String(ptr + BigInt(off)) + "," + _JSONStringify(chunkStr) + "," + String(chunkBytes) + "]");
-    }
-    off = end;
   }
-  globalThis.__vael_op(23, "", "memset", "pointer", "pointer,i32,u64", "[" + String(ptr + BigInt(copyLen)) + ",0,1]");
-  return copyLen;
+  const r = _findTrackedRange(ptr);
+  const start = r ? _checkTrackedBounds(r, ptr, needed) : 0;
+  const out = new _Uint8ArrayCtor(needed);
+  out.set(bytes, 0);
+  out[bytes.byteLength] = 0;
+  _writeNativeBytes(ptr, 0, out);
+  if (r) r.view.set(out, start);
+  return bytes.byteLength;
 }
-export function exportBuffer(buf, ptr, _maxLen) {
+
+export function exportBuffer(buf, ptr, maxLen) {
   if (!_isBuffer(buf)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected Buffer");
-  _validatePtr(ptr);
-  _needRawMem("exportBuffer");
+  const parts = _getViewParts(buf);
+  return _exportBytes(new _Uint8ArrayCtor(parts.ab, parts.byteOffset, parts.byteLength), ptr, maxLen);
 }
-export function exportArrayBuffer(ab, ptr, _maxLen) {
-  if (!(ab instanceof ArrayBuffer)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBuffer");
-  _validatePtr(ptr);
-  _needRawMem("exportArrayBuffer");
+
+export function exportArrayBuffer(ab, ptr, maxLen) {
+  if (!(ab instanceof _ArrayBufferCtor)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBuffer");
+  const byteLength = _ArrayBufByteLen.call(ab);
+  return _exportBytes(new _Uint8ArrayCtor(ab, 0, byteLength), ptr, maxLen);
 }
-export function exportArrayBufferView(v, ptr, _maxLen) {
-  if (!ArrayBuffer.isView(v)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBufferView");
-  _validatePtr(ptr);
-  _needRawMem("exportArrayBufferView");
+
+export function exportArrayBufferView(v, ptr, maxLen) {
+  if (!_ArrayBufferIsView(v)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBufferView");
+  const parts = _getViewParts(v);
+  return _exportBytes(new _Uint8ArrayCtor(parts.ab, parts.byteOffset, parts.byteLength), ptr, maxLen);
 }
-export function toBuffer(ptr, len) {
+
+export function toBuffer(ptr, len, copy = true) {
+  if (typeof len !== "number" || !_NumberIsInteger(len) || len < 0) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
+  }
+  if (len > _MAX_TRANSFER_BYTES) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Length exceeds limit");
+  }
+  if (len === 0) {
+    _validateNullablePtr(ptr);
+    return _BufferAlloc(0);
+  }
   _validatePtr(ptr);
-  if (typeof len !== "number" || !Number.isInteger(len) || len < 0) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
-  if (len > 64 * 1024 * 1024) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Length exceeds limit");
-  _needRawMem("toBuffer");
+  const r = _findTrackedRange(ptr);
+  if (r) {
+    const start = _checkTrackedBounds(r, ptr, len);
+    if (copy === false) {
+      return _BufferFrom(r.ab, start, len);
+    }
+    _syncRangeToNative(r, start, len);
+  }
+  const out = _BufferAllocUnsafe(len);
+  _readNativeBytes(ptr, 0, len, out, 0);
+  return out;
 }
-export function toArrayBuffer(ptr, len) {
+
+export function toArrayBuffer(ptr, len, copy = true) {
+  if (typeof len !== "number" || !_NumberIsInteger(len) || len < 0) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
+  }
+  if (len > _MAX_TRANSFER_BYTES) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Length exceeds limit");
+  }
+  if (len === 0) {
+    _validateNullablePtr(ptr);
+    return new _ArrayBufferCtor(0);
+  }
   _validatePtr(ptr);
-  if (typeof len !== "number" || !Number.isInteger(len) || len < 0) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
-  if (len > 64 * 1024 * 1024) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "Length exceeds limit");
-  _needRawMem("toArrayBuffer");
+  const r = _findTrackedRange(ptr);
+  if (r) {
+    const start = _checkTrackedBounds(r, ptr, len);
+    if (copy === false && start === 0 && len === r.byteLength) {
+      return r.ab;
+    }
+    _syncRangeToNative(r, start, len);
+  }
+  const ab = new _ArrayBufferCtor(len);
+  _readNativeBytes(ptr, 0, len, new _Uint8ArrayCtor(ab), 0);
+  return ab;
 }
+
 export function toString(ptr) {
   if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
   if (ptr === 0n) return null;
   if (ptr < 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must be non-negative");
   if (ptr > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer exceeds 64-bit unsigned range");
-  const lenRaw = globalThis.__vael_op(23, "", "strlen", "u64", "pointer", "[" + String(ptr) + "]");
-  const totalLen = Number(BigInt(_extractRawNumericValue(lenRaw)));
-  if (totalLen === 0) return "";
-  let out = "";
-  let offset = 0;
-  const te = new TextEncoder();
-  while (offset < totalLen) {
-    const curPtr = String(ptr + BigInt(offset));
-    const chunkRaw = globalThis.__vael_op(23, "", "memmove", "string", "pointer,pointer,u64", "[" + curPtr + "," + curPtr + ",0]");
-    const chunk = _JSONParse(chunkRaw).value;
-    if (typeof chunk !== "string" || chunk.length === 0) break;
-    const byteLen = te.encode(chunk).length;
-    const remaining = totalLen - offset;
-    if (byteLen <= 0) break;
-    out += chunk;
-    if (byteLen >= remaining) break;
-    offset += byteLen;
+  const r = _findTrackedRange(ptr);
+  if (r) {
+    const start = Number(ptr - r.ptr);
+    let end = start;
+    while (end < r.byteLength && r.view[end] !== 0) end++;
+    const len = end - start;
+    if (len > _MAX_TRANSFER_BYTES) {
+      throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "String exceeds transfer limit");
+    }
+    if (len === 0) return "";
+    return new TextDecoder("utf-8").decode(r.view.subarray(start, end));
   }
-  return out;
+  const lenRaw = _ffiVaelOp(23, "", "strlen", "u64", "pointer", "[" + String(ptr) + "]");
+  const totalLen = Number(BigInt(_extractRawNumericValue(lenRaw)));
+  if (totalLen > _MAX_TRANSFER_BYTES) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "String exceeds transfer limit");
+  }
+  if (totalLen === 0) return "";
+  const out = new _Uint8ArrayCtor(totalLen);
+  _readNativeBytes(ptr, 0, totalLen, out, 0);
+  return new TextDecoder("utf-8").decode(out);
 }
 
 export default {
@@ -14417,6 +15304,17 @@ const _setHas = _rawCall.bind(Set.prototype.has);
 const _setForEach = _rawCall.bind(Set.prototype.forEach);
 const _jsonStr = JSON.stringify;
 const _jsonParse = JSON.parse;
+const _ErrorCtor = Error;
+const _errStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+const _errStackGet = _errStackDesc && typeof _errStackDesc.get === "function" ? _errStackDesc.get : null;
+const _MessageEventCtor = typeof globalThis.MessageEvent === "function" ? globalThis.MessageEvent : null;
+function _makeMsgEvent(data) {
+  const Ctor = _MessageEventCtor || (typeof globalThis.MessageEvent === "function" ? globalThis.MessageEvent : null);
+  if (Ctor) {
+    try { return new Ctor("message", { data }); } catch {}
+  }
+  return { data };
+}
 const _SharedArrayBufferCtor = typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : null;
 const _reSourceGet = Object.getOwnPropertyDescriptor(RegExp.prototype, "source") && Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
 const _reFlagGetters = [
@@ -14519,8 +15417,17 @@ const _wtCleanCtor = Object.create(null);
 _defineProp(_wtCleanCtor, Symbol.species, { value: _wtPromiseCtor, writable: false, enumerable: false, configurable: false });
 const _wtResolved = _wtPromiseResolve.call(_wtPromiseCtor, undefined);
 _defineProp(_wtResolved, "constructor", { value: _wtCleanCtor, writable: false, enumerable: false, configurable: false });
+const _wtPlainQueueMicrotask = typeof globalThis.queueMicrotask === "function" ? globalThis.queueMicrotask : null;
 function _wtMicrotask(fn) {
-  _wtPromiseThen.call(_wtResolved, fn);
+  try {
+    const b = globalThis[Symbol.for("vael.als.contextBridge")];
+    if (b && typeof b._rawMicrotask === "function") {
+      b._rawMicrotask(fn);
+      return;
+    }
+  } catch {}
+  if (_wtPlainQueueMicrotask) _wtPlainQueueMicrotask(fn);
+  else _wtPromiseThen.call(_wtResolved, fn);
 }
 const _wtHostSetTimeout = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
 
@@ -15438,6 +16345,9 @@ function _alsRunWith(snap, fn) {
   try { bridge = globalThis[_kAlsBridge]; } catch {}
   if (!bridge || typeof bridge !== "object") return fn();
   const targetHead = snap && snap.hasBridge ? snap.head : null;
+  if (typeof bridge._runWith === "function") {
+    return bridge._runWith(targetHead, fn);
+  }
   const prevHead = bridge._store;
   bridge._store = targetHead;
   try {
@@ -15474,7 +16384,7 @@ function _deliverOne(port) {
   port._delivering = true;
   try {
     _alsRunWith(port._alsSnap, () => {
-      if (typeof port._onmessage === "function") port._onmessage({ data: msg });
+      if (typeof port._onmessage === "function") port._onmessage(_makeMsgEvent(msg));
       _portSafeEmit(port, "message", msg);
     });
   } finally {
@@ -15641,7 +16551,7 @@ export class MessagePort extends EventEmitter {
       peer._delivering = true;
       try {
         _alsRunWith(peer._alsSnap, () => {
-          if (typeof peer._onmessage === "function") peer._onmessage({ data: delivered });
+          if (typeof peer._onmessage === "function") peer._onmessage(_makeMsgEvent(delivered));
           _portSafeEmit(peer, "message", delivered);
         });
       } finally {
@@ -15928,7 +16838,7 @@ export class BroadcastChannel extends EventEmitter {
     for (let i = 0; i < _workerInitialBcInbox.length; i++) {
       const entry = _workerInitialBcInbox[i];
       if (entry[0] === this.name) {
-        const ev = { data: entry[1] };
+        const ev = _makeMsgEvent(entry[1]);
         _alsRunWith(this._alsSnap, () => {
           if (typeof this._bcOnmessage === "function") {
             try { this._bcOnmessage(ev); } catch {}
@@ -15989,7 +16899,7 @@ export class BroadcastChannel extends EventEmitter {
           }
           _bcPendingBytes = Math.max(0, _bcPendingBytes - task.bytes);
           task.bytes = 0;
-          const ev = { data: task.data };
+          const ev = _makeMsgEvent(task.data);
           task.data = null;
           _alsRunWith(peer._alsSnap, () => {
             if (typeof peer._bcOnmessage === "function") {
@@ -16320,6 +17230,24 @@ function _prepareWorkerCode(code, isMod) {
 export class Worker extends EventEmitter {
   constructor(filename, options = {}) {
     super();
+    const isConfinedFn = globalThis[Symbol.for("__vael_cjs_is_confined__")];
+    if (typeof isConfinedFn === "function") {
+      let stk = "";
+      let stackFailed = false;
+      try {
+        const errObj = new _ErrorCtor();
+        const rawStk = _errStackGet ? _fnCall(_errStackGet, errObj) : errObj.stack;
+        if (typeof rawStk === "string" && rawStk.length > 0) stk = rawStk;
+        else stackFailed = true;
+      } catch {
+        stackFailed = true;
+      }
+      if (isConfinedFn(stackFailed ? "" : stk)) {
+        const err = new _ErrorCtor("Worker threads cannot be spawned from confined CommonJS modules");
+        err.code = "ERR_ACCESS_DENIED";
+        throw err;
+      }
+    }
     const curDepth = (_workerMeta && typeof _workerMeta.depth === "number") ? _workerMeta.depth : 0;
     if (curDepth >= _MAX_WORKER_DEPTH) {
       const err = new Error("Worker nesting depth limit exceeded");

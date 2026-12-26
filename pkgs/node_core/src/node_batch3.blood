@@ -2712,6 +2712,14 @@ function _vmValidateParam(param) {
 }
 
 let _vmRunDepth = 0;
+try {
+  Object.defineProperty(globalThis, Symbol.for("__vael_vm_depth__"), {
+    value: () => _vmRunDepth,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+} catch {}
 
 if (!globalThis.__vaelVmEvalConfined) {
   Object.defineProperty(globalThis, "__vaelVmEvalConfined", {
@@ -5035,6 +5043,11 @@ function _doLookupSync(hostname, opts) {
     const mapped = { address: "::ffff:" + res.address, family: 6 };
     return opts.all ? [mapped] : mapped;
   }
+  const order = opts.order || _defaultOrder;
+  if (host.toLowerCase() === "localhost" && order === "ipv4first" && opts.family !== 6 && res.family === 6) {
+    const v4 = { address: "127.0.0.1", family: 4 };
+    return opts.all ? [v4, res] : v4;
+  }
   return opts.all ? [res] : res;
 }
 
@@ -5714,11 +5727,29 @@ function _resolverServersCopy(st) {
   return out;
 }
 
+function _copyStrArray(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length; i++) out[i] = arr[i];
+  return out;
+}
+function _resolveSafe(resolve, val) {
+  if (val !== null && typeof val === "object" && !Object.prototype.hasOwnProperty.call(val, "then")) {
+    let hasPoison = false;
+    try { hasPoison = typeof val.then === "function"; } catch { hasPoison = true; }
+    if (hasPoison) {
+      Object.defineProperty(val, "then", { value: undefined, writable: true, enumerable: false, configurable: true });
+      try { resolve(val); } finally { delete val.then; }
+      return;
+    }
+  }
+  resolve(val);
+}
+
 export class Resolver {
   constructor(options) {
     const cfg = _validateResolverOpts(options);
     _resolverState.set(this, {
-      servers: _globalServers.slice(),
+      servers: _copyStrArray(_globalServers),
       timeout: cfg.timeout,
       tries: cfg.tries,
       maxTimeout: cfg.maxTimeout,
@@ -5802,7 +5833,7 @@ class _PromisesResolver {
   constructor(options) {
     const cfg = _validateResolverOpts(options);
     _resolverState.set(this, {
-      servers: _globalServers.slice(),
+      servers: _copyStrArray(_globalServers),
       timeout: cfg.timeout,
       tries: cfg.tries,
       maxTimeout: cfg.maxTimeout,
@@ -5835,19 +5866,19 @@ class _PromisesResolver {
     }
     const st = _resolverState.get(this);
     return new Promise((resolve, reject) => {
-      _queryWireCb(st, hostname, type, null, (err, result) => (err ? reject(err) : resolve(result)));
+      _queryWireCb(st, hostname, type, null, (err, result) => (err ? reject(err) : _resolveSafe(resolve, result)));
     });
   }
   resolve4(hostname, opts) {
     const st = _resolverState.get(this);
     return new Promise((resolve, reject) => {
-      _queryWireCb(st, hostname, "A", opts || {}, (err, result) => (err ? reject(err) : resolve(result)));
+      _queryWireCb(st, hostname, "A", opts || {}, (err, result) => (err ? reject(err) : _resolveSafe(resolve, result)));
     });
   }
   resolve6(hostname, opts) {
     const st = _resolverState.get(this);
     return new Promise((resolve, reject) => {
-      _queryWireCb(st, hostname, "AAAA", opts || {}, (err, result) => (err ? reject(err) : resolve(result)));
+      _queryWireCb(st, hostname, "AAAA", opts || {}, (err, result) => (err ? reject(err) : _resolveSafe(resolve, result)));
     });
   }
   resolveAny(hostname) { return this.resolve(hostname, "ANY"); }
@@ -5906,7 +5937,7 @@ export const promises = Object.assign({
   lookup(hostname, options) {
     const opts = _normalizeLookupOpts(options);
     return new Promise((resolve, reject) => {
-      try { resolve(_doLookupSync(hostname, opts)); }
+      try { _resolveSafe(resolve, _doLookupSync(hostname, opts)); }
       catch (err) {
         if (err && !err.code) err.code = NOTFOUND;
         reject(err);
@@ -5915,7 +5946,7 @@ export const promises = Object.assign({
   },
   lookupService(address, port) {
     return new Promise((resolve, reject) => {
-      try { resolve(_doLookupServiceSync(address, port)); }
+      try { _resolveSafe(resolve, _doLookupServiceSync(address, port)); }
       catch (err) { reject(err); }
     });
   },
@@ -6029,7 +6060,14 @@ export function isIPv6(input) {
   }
   const parts = str.split("::");
   if (parts.length > 2) return false;
-  const groups = parts.flatMap((side) => side ? side.split(":") : []);
+  const groups = [];
+  for (let pi = 0; pi < parts.length; pi++) {
+    const side = parts[pi];
+    if (side) {
+      const segs = side.split(":");
+      for (let si = 0; si < segs.length; si++) groups[groups.length] = segs[si];
+    }
+  }
   if (parts.length === 1 && groups.length !== 8) return false;
   if (parts.length === 2 && groups.length >= 8) return false;
   for (const g of groups) {

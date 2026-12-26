@@ -16,6 +16,7 @@ const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _ArrayIsArray = Array.isArray;
 const _String = String;
+const _strSliceP = String.prototype.slice;
 const _MAX_PATH_UTF8 = 4 * 1024 * 1024;
 
 function _errInvalidArgType(name, actual) {
@@ -92,7 +93,7 @@ export function normalize(p) {
   for (let i = 0; i <= p.length; i++) {
     if (i === p.length || p.charCodeAt(i) === 47) {
       if (i > start) {
-        const seg = p.slice(start, i);
+        const seg = _strSliceP.call(p, start, i);
         if (seg === ".") {
           // skip
         } else if (seg === "..") {
@@ -140,10 +141,10 @@ export function resolve(...args) {
   }
   const n = normalize(resolvedPath);
   if (resolvedAbsolute) {
-    return n.length > 1 && n.charCodeAt(n.length - 1) === 47 ? n.slice(0, -1) : n;
+    return n.length > 1 && n.charCodeAt(n.length - 1) === 47 ? _strSliceP.call(n, 0, -1) : n;
   }
   if (n === ".") return ".";
-  return n.length > 1 && n.charCodeAt(n.length - 1) === 47 ? n.slice(0, -1) : n;
+  return n.length > 1 && n.charCodeAt(n.length - 1) === 47 ? _strSliceP.call(n, 0, -1) : n;
 }
 
 export function isAbsolute(p) {

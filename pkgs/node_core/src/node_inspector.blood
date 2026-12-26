@@ -218,6 +218,7 @@ export default { open, close, url, waitForDebugger, console, Session };
 
 pub const MOD_NODE_QUIC_JS: str = """
 import { EventEmitter } from "node:events";
+import dgram from "node:dgram";
 import process from "node:process";
 
 const _emit = Function.prototype.call.bind(EventEmitter.prototype.emit);
@@ -849,6 +850,7 @@ export class QuicEndpoint extends EventEmitter {
     this._packetsReceived = 0;
     this._bytesSent = 0;
     this._bytesReceived = 0;
+    this._udpSock = null;
     _setAdd(_endpoints, this);
   }
 
@@ -876,7 +878,44 @@ export class QuicEndpoint extends EventEmitter {
     const parsed = typeof addrRaw === "string" ? _parseAddress(addrRaw) : null;
     const host = parsed && parsed.host ? parsed.host : "127.0.0.1";
     let port = parsed && parsed.port ? parsed.port : 0;
-    if (!port) port = _allocPort();
+    const bindHost = host === "localhost" ? "127.0.0.1" : host;
+    const isV6 = bindHost.indexOf(":") !== -1;
+    if (this._udpSock) {
+      const prev = this._udpSock;
+      this._udpSock = null;
+      try { prev.close(); } catch {}
+    }
+    let sock = null;
+    try {
+      sock = dgram.createSocket(isV6 ? "udp6" : "udp4");
+      sock.on("error", () => {});
+      sock.on("message", (msg, rinfo) => {
+        if (this.destroyed) return;
+        this._packetsReceived += 1;
+        this._bytesReceived += msg.length;
+        // Stateless QUIC Version Negotiation reply for unsupported long-header versions
+        if (msg.length >= 6 && (msg[0] & 0x80) !== 0) {
+          const ver = ((msg[1] << 24) | (msg[2] << 16) | (msg[3] << 8) | msg[4]) >>> 0;
+          if (ver !== 0 && ver !== 0x00000001 && ver !== 0x6b3343cf) {
+            const vn = new Uint8Array(11);
+            vn[0] = 0x80; // long header, version 0 (Version Negotiation)
+            vn[5] = 0;    // DCID len
+            vn[6] = 0;    // SCID len
+            vn[7] = 0; vn[8] = 0; vn[9] = 0; vn[10] = 1; // supported version 1
+            this._packetsSent += 1;
+            this._bytesSent += vn.length;
+            try { sock.send(vn, rinfo.port, rinfo.address, () => {}); } catch {}
+          }
+        }
+      });
+      sock.bindSync({ port, address: bindHost });
+      sock.unref();
+      port = sock.address().port;
+      this._udpSock = sock;
+    } catch {
+      if (sock) { try { sock.close(); } catch {} }
+      if (!port) port = _allocPort();
+    }
     this.address = host + ":" + port;
     _mapSet(_registry, _addrKey(host, port), this);
     this._isListening = true;
@@ -927,6 +966,11 @@ export class QuicEndpoint extends EventEmitter {
       if (parsed && _mapGet(_registry, _addrKey(parsed.host, parsed.port)) === this) {
         _mapDelete(_registry, _addrKey(parsed.host, parsed.port));
       }
+    }
+    if (this._udpSock) {
+      const s = this._udpSock;
+      this._udpSock = null;
+      try { s.close(); } catch {}
     }
     _setDelete(_endpoints, this);
     const sessions = this._sessions.slice();
