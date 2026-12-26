@@ -1023,6 +1023,7 @@ const _ArrayIsArray = Array.isArray;
 const _ArraySlice = Array.prototype.slice;
 const _FnApply = Function.prototype.apply;
 const _FnCall = Function.prototype.call;
+const _ObjectDefineProperty = Object.defineProperty;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _String = String;
 const _Error = Error;
@@ -1126,7 +1127,7 @@ if (typeof globalThis.EventTarget === "function" && globalThis.EventTarget.proto
         const key = _String(type);
         let list = map.get(key);
         if (!list) { list = []; map.set(key, list); }
-        if (!list.includes(listener)) list.push(listener);
+        if (!list.includes(listener)) _ObjectDefineProperty(list, list.length, { value: listener, writable: true, enumerable: true, configurable: true });
       }
       return _FnCall.call(_origAdd, this, type, listener, options);
     };
@@ -1799,6 +1800,19 @@ const _MapHas = Map.prototype.has;
 const _MapGet = Map.prototype.get;
 const _SetValuesFn = Set.prototype.values;
 const _MapEntriesFn = Map.prototype.entries;
+const _FnCallA = Function.prototype.call;
+const _taByteLengthGet = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get;
+const _dvByteLengthGet = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get;
+const _abByteLengthGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const _sabByteLengthGet = typeof SharedArrayBuffer !== "undefined" ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get : null;
+const _dvBufferGet = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get;
+const _dvByteOffsetGet = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get;
+function _byteLengthOf(v) {
+  if (v instanceof DataView) return _FnCallA.call(_dvByteLengthGet, v);
+  if (_ArrayBufferIsView(v)) return _FnCallA.call(_taByteLengthGet, v);
+  if (_sabByteLengthGet !== null && v instanceof SharedArrayBuffer) return _FnCallA.call(_sabByteLengthGet, v);
+  return _FnCallA.call(_abByteLengthGet, v);
+}
 function _setSizeOf(o) { return _SetSizeGet.call(o); }
 function _mapSizeOf(o) { return _MapSizeGet.call(o); }
 function _extraPropsEqual(a, b, strict, seen, skipProto) {
@@ -2072,7 +2086,7 @@ function _deepEqualIter(a0, b0, strict, skipProto, initialSeen) {
     const aIsSAB = typeof SharedArrayBuffer !== "undefined" && a instanceof SharedArrayBuffer;
     const bIsSAB = typeof SharedArrayBuffer !== "undefined" && b instanceof SharedArrayBuffer;
     if (aIsAB || bIsAB || aIsSAB || bIsSAB) {
-      if (aIsAB !== bIsAB || aIsSAB !== bIsSAB || a.byteLength !== b.byteLength) return false;
+      if (aIsAB !== bIsAB || aIsSAB !== bIsSAB || _byteLengthOf(a) !== _byteLengthOf(b)) return false;
       const ua = new Uint8Array(a);
       const ub = new Uint8Array(b);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
@@ -2081,11 +2095,11 @@ function _deepEqualIter(a0, b0, strict, skipProto, initialSeen) {
     }
     if (_ArrayBufferIsView(a) || _ArrayBufferIsView(b)) {
       if (!_ArrayBufferIsView(a) || !_ArrayBufferIsView(b)) return false;
-      if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
+      if (a.constructor !== b.constructor || _byteLengthOf(a) !== _byteLengthOf(b)) return false;
       if (a instanceof DataView || b instanceof DataView) {
         if (!(a instanceof DataView) || !(b instanceof DataView)) return false;
-        const dva = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-        const dvb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        const dva = new Uint8Array(_FnCallA.call(_dvBufferGet, a), _FnCallA.call(_dvByteOffsetGet, a), _byteLengthOf(a));
+        const dvb = new Uint8Array(_FnCallA.call(_dvBufferGet, b), _FnCallA.call(_dvByteOffsetGet, b), _byteLengthOf(b));
         for (let i = 0; i < dva.length; i++) if (dva[i] !== dvb[i]) return false;
         if (!enqueueOwnProps(a, b, strict)) return false;
         continue;
@@ -3034,7 +3048,16 @@ function _deliverCallbackUncaught(fn) {
         }
       } catch {}
       try {
-        const msg = err && typeof err.stack === "string" ? err.stack : _String(err);
+        let msg = _String(err);
+        try {
+          const stackText = _readErrorStack(err);
+          if (typeof stackText === "string" && stackText.length > 0) {
+            const errName = _safeErrorStringField(err, "name");
+            const errMessage = _safeErrorStringField(err, "message");
+            const header = errMessage ? (errName || "Error") + ": " + errMessage : (errName || "Error");
+            msg = _strIndexOf.call(stackText, header) === 0 ? stackText : header + _LF + stackText;
+          }
+        } catch {}
         if (_bootStderrWrite !== null) _bootStderrWrite.call(_bootStderr, msg + _LF);
       } catch {}
       if (_bootProcExit !== null) _bootProcExit.call(_procMod, 1);
@@ -4284,6 +4307,12 @@ const _tdDvLenGet = _ObjectGetOwnPropertyDescriptor(_DataView.prototype, "byteLe
 const _tdAbLenGet = _ObjectGetOwnPropertyDescriptor(_ArrayBuffer.prototype, "byteLength").get;
 const _tdSabCtor = typeof SharedArrayBuffer !== "undefined" ? SharedArrayBuffer : null;
 const _tdSabLenGet = _tdSabCtor ? _ObjectGetOwnPropertyDescriptor(_tdSabCtor.prototype, "byteLength").get : null;
+function _byteLengthOfU(v) {
+  if (v instanceof _DataView) return _tdDvLenGet.call(v);
+  if (_ArrayBufferIsView(v)) return _tdTaLenGet.call(v);
+  if (_tdSabCtor !== null && v instanceof _tdSabCtor) return _tdSabLenGet.call(v);
+  return _tdAbLenGet.call(v);
+}
 
 const _TD_LABELS = _ObjectCreate(null);
 {
@@ -5466,7 +5495,7 @@ function _deepStrictEqualIter(a0, b0, skipProto, initialSeen) {
     const aIsSAB = typeof SharedArrayBuffer !== "undefined" && a instanceof SharedArrayBuffer;
     const bIsSAB = typeof SharedArrayBuffer !== "undefined" && b instanceof SharedArrayBuffer;
     if (aIsAB || bIsAB || aIsSAB || bIsSAB) {
-      if (aIsAB !== bIsAB || aIsSAB !== bIsSAB || a.byteLength !== b.byteLength) return false;
+      if (aIsAB !== bIsAB || aIsSAB !== bIsSAB || _byteLengthOfU(a) !== _byteLengthOfU(b)) return false;
       const ua = new Uint8Array(a);
       const ub = new Uint8Array(b);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
@@ -5475,11 +5504,11 @@ function _deepStrictEqualIter(a0, b0, skipProto, initialSeen) {
     }
     if (_ArrayBufferIsView(a) || _ArrayBufferIsView(b)) {
       if (!_ArrayBufferIsView(a) || !_ArrayBufferIsView(b)) return false;
-      if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
+      if (a.constructor !== b.constructor || _byteLengthOfU(a) !== _byteLengthOfU(b)) return false;
       if (a instanceof DataView || b instanceof DataView) {
         if (!(a instanceof DataView) || !(b instanceof DataView)) return false;
-        const dva = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-        const dvb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        const dva = new Uint8Array(_tdDvBufGet.call(a), _tdDvOffGet.call(a), _byteLengthOfU(a));
+        const dvb = new Uint8Array(_tdDvBufGet.call(b), _tdDvOffGet.call(b), _byteLengthOfU(b));
         for (let i = 0; i < dva.length; i++) if (dva[i] !== dvb[i]) return false;
         if (!enqueueOwnProps(a, b)) return false;
         continue;

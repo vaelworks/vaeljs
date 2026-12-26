@@ -144,7 +144,7 @@ test "node_core perf_hooks child_process sqlite stream module net worker_threads
     assert(stream.contains("export function pipeline("))
 
     let stream_web = node_module_source("node:stream/web") ?? ""
-    assert(stream_web.contains("export class ReadableStreamBYOBRequest"))
+    assert(stream_web.contains("export const ReadableStreamBYOBRequest"))
     assert(stream_web.contains("export class ReadableByteStreamController"))
     assert(stream_web.contains("export class ByteLengthQueuingStrategy"))
     assert(stream_web.contains("export class CountQueuingStrategy"))

@@ -39,8 +39,12 @@ const _driverCanSleep = typeof globalThis.__vael_op === "function";
 const _PromiseCtor = Promise;
 const _PromiseResolve = Promise.resolve;
 const _PromiseThen = Promise.prototype.then;
+const _ObjectDefinePropertyT = Object.defineProperty;
+const _ObjectKeysT = Object.keys;
+const _setValuesT = Function.prototype.call.bind(Set.prototype.values);
+const _setIterNextT = Function.prototype.call.bind(Object.getPrototypeOf(new Set().values()).next);
 const _driverCleanCtor = Object.create(null);
-Object.defineProperty(_driverCleanCtor, Symbol.species, {
+_ObjectDefinePropertyT(_driverCleanCtor, Symbol.species, {
   __proto__: null,
   value: _PromiseCtor,
   writable: false,
@@ -48,7 +52,7 @@ Object.defineProperty(_driverCleanCtor, Symbol.species, {
   configurable: false,
 });
 const _driverResolved = _PromiseResolve.call(_PromiseCtor, undefined);
-Object.defineProperty(_driverResolved, "constructor", {
+_ObjectDefinePropertyT(_driverResolved, "constructor", {
   __proto__: null,
   value: _driverCleanCtor,
   writable: false,
@@ -60,10 +64,190 @@ function _driverEnqueueMicrotask(fn) {
   _PromiseThen.call(_driverResolved, fn);
 }
 
+// ALS context capture for timer callbacks. The driver invokes callbacks
+// from its own microtask, long after (and far away from) the scheduling
+// scope, so the scheduling-time AsyncLocalStorage state must be replayed
+// explicitly: snapshot the node:async_hooks bridge head plus every
+// enabled-store legacy triple at schedule time, install it while the
+// callback runs, and re-install it from a deferred microtask queued
+// ahead of the callback so promise continuations the callback releases
+// (e.g. `await new Promise(r => setTimeout(r, ms))`) resume under the
+// captured context instead of the ambient driver context.
+function _alsPushT(arr, v) {
+  _ObjectDefinePropertyT(arr, arr.length, {
+    value: v, writable: true, enumerable: true, configurable: true,
+  });
+}
+function _alsSnapshotT() {
+  const snap = { triples: [], bridge: null, hasBridge: false, head: null };
+  try {
+    const bridge = globalThis[Symbol.for("vael.als.contextBridge")];
+    if (bridge && typeof bridge === "object") {
+      snap.bridge = bridge;
+      snap.hasBridge = true;
+      snap.head = bridge._store;
+    }
+  } catch {}
+  // Legacy triples from the shared registry.
+  try {
+    const reg = globalThis[Symbol.for("vael.als.enabledStores")];
+    if (reg) {
+      try {
+        const regIter = _setValuesT(reg);
+        let regStep;
+        while (!(regStep = _setIterNextT(regIter)).done) {
+          try { _alsPushT(snap.triples, [regStep.value, regStep.value._store, regStep.value._enabled]); } catch {}
+        }
+      } catch {}
+    }
+  } catch {}
+  // Bridge-head triples win over registry triples: telemetry's timer
+  // patch clears the legacy fields while scheduling through the
+  // original timer, but never touches the linked-list head, so the
+  // head walk still yields the true scheduling-time stores.
+  if (snap.hasBridge && snap.head) {
+    let cell = snap.head;
+    let steps = 0;
+    const headTriples = [];
+    while (cell !== null && cell !== undefined && steps < 1024) {
+      steps++;
+      try {
+        const als = cell.als;
+        if (als !== null && als !== undefined) {
+          let seen = false;
+          for (let i = 0; i < headTriples.length; i++) {
+            if (headTriples[i][0] === als) { seen = true; break; }
+          }
+          if (!seen) _alsPushT(headTriples, cell.skip ? [als, undefined, false] : [als, cell.store, true]);
+        }
+      } catch {}
+      try { cell = cell.parent; } catch { break; }
+    }
+    if (headTriples.length > 0) {
+      const merged = [];
+      for (let i = 0; i < headTriples.length; i++) _alsPushT(merged, headTriples[i]);
+      for (let i = 0; i < snap.triples.length; i++) {
+        let seen = false;
+        for (let j = 0; j < merged.length; j++) {
+          if (merged[j][0] === snap.triples[i][0]) { seen = true; break; }
+        }
+        if (!seen) _alsPushT(merged, snap.triples[i]);
+      }
+      snap.triples = merged;
+    }
+  }
+  return snap;
+}
+function _alsInstallT(snap) {
+  if (!snap) return;
+  try {
+    if (snap.hasBridge && snap.bridge) snap.bridge._store = snap.head;
+  } catch {}
+  const triples = snap.triples || [];
+  for (let i = 0; i < triples.length; i++) {
+    try {
+      triples[i][0]._store = triples[i][1];
+      triples[i][0]._enabled = triples[i][2];
+    } catch {}
+  }
+}
+function _alsSnapHasContext(snap) {
+  if (!snap) return false;
+  if (snap.hasBridge && snap.head !== null && snap.head !== undefined) return true;
+  const triples = snap.triples || [];
+  for (let i = 0; i < triples.length; i++) {
+    if (triples[i][2] === true) return true;
+  }
+  return false;
+}
+function _alsRestoreT(snap, prev) {
+  // Deliberately no head/legacy replay here: the head and legacy
+  // fields are owned by async_hooks' own settle/restore machinery
+  // (and telemetry's alsRestoreIfCurrent), which restore the
+  // enclosing scope when the owning run settles. Replaying our
+  // fire-time ambient snapshot would clobber the values those
+  // restores just put back, because the ambient state at
+  // driver-step time is unrelated leftover state. Snap installs
+  // are left for those restores to unwind (their head-equality
+  // guards match exactly the snap head we installed).
+}
+function _alsRestoreFullT(snap, prev) {
+  _alsInstallT(prev);
+  if (!snap || !prev) return;
+  const snapTriples = snap.triples || [];
+  const prevTriples = prev.triples || [];
+  for (let i = 0; i < snapTriples.length; i++) {
+    let found = false;
+    for (let j = 0; j < prevTriples.length; j++) {
+      if (prevTriples[j][0] === snapTriples[i][0]) { found = true; break; }
+    }
+    if (!found) {
+      try {
+        snapTriples[i][0]._store = undefined;
+        snapTriples[i][0]._enabled = false;
+      } catch {}
+    }
+  }
+}
+function _alsScheduleReinstallT(snap, prev, cleanupHops, fullRestore) {
+  _driverEnqueueMicrotask(() => {
+    _alsInstallT(snap);
+    let hops = cleanupHops || 1;
+    const step = () => {
+      if (hops > 1) {
+        hops--;
+        // Re-install snap: the telemetry wrap around the previous
+        // job restored its entry-time ambient legacy snapshot on
+        // exit, which is unrelated leftover state for this timer;
+        // undo that write so the continuation released by the
+        // callback observes this timer's captured context.
+        _alsInstallT(snap);
+        _driverEnqueueMicrotask(step);
+        return;
+      }
+      try {
+        if (snap.hasBridge && snap.bridge && snap.bridge._store !== snap.head) return;
+      } catch {}
+      if (fullRestore) _alsRestoreFullT(snap, prev);
+      else _alsRestoreT(snap, prev);
+    };
+    _driverEnqueueMicrotask(step);
+  });
+}
+function _telTraceT() {
+  try {
+    const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+    if (tel && tel.trace && typeof tel.trace.activeContext === "function") return tel.trace;
+  } catch {}
+  return null;
+}
+function _telSnapshotT() {
+  const trace = _telTraceT();
+  if (!trace) return null;
+  try {
+    const ctx = typeof trace.activeContext === "function" ? trace.activeContext() : null;
+    let baggage = null;
+    let hasBaggage = false;
+    try {
+      if (typeof trace.getBaggage === "function") {
+        const b = trace.getBaggage();
+        if (b && typeof b === "object") {
+          baggage = b;
+          hasBaggage = _ObjectKeysT(b).length > 0;
+        }
+      }
+    } catch {}
+    if (ctx === null && !hasBaggage) return null;
+    return { trace: trace, ctx: ctx, baggage: baggage, hasBaggage: hasBaggage };
+  } catch {
+    return null;
+  }
+}
+
 function _driverSchedule(fn, delayMs) {
   const id = ++_driverSeq;
   const entry = { id: id, deadline: Date.now() + Math.max(0, delayMs), fn: fn, cancelled: false };
-  Object.defineProperty(_driverQueue, _driverQueue.length, {
+  _ObjectDefinePropertyT(_driverQueue, _driverQueue.length, {
     value: entry, writable: true, enumerable: true, configurable: true,
   });
   _driverById.set(id, entry);
@@ -97,14 +281,14 @@ function _driverStep() {
       const kept = [];
       for (let i = 0; i < _driverQueue.length; i++) {
         if (!_driverQueue[i].cancelled) {
-          Object.defineProperty(kept, kept.length, {
+          _ObjectDefinePropertyT(kept, kept.length, {
             value: _driverQueue[i], writable: true, enumerable: true, configurable: true,
           });
         }
       }
       _driverQueue.length = 0;
       for (let i = 0; i < kept.length; i++) {
-        Object.defineProperty(_driverQueue, i, {
+        _ObjectDefinePropertyT(_driverQueue, i, {
           value: kept[i], writable: true, enumerable: true, configurable: true,
         });
       }
@@ -185,6 +369,8 @@ class Timeout {
     this._nativeId = null;
     this._fired = false;
     this._counted = true;
+    this._alsSnap = _alsSnapshotT();
+    this._telSnap = _telSnapshotT();
     this._arm();
   }
   _arm() {
@@ -210,15 +396,77 @@ class Timeout {
       this._arm();
     }
     if (typeof cb === "function") {
-      try {
-        cb.apply(this, args || []);
-      } catch (err) {
-        const proc = _timersProc();
-        if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
-          proc.emit("uncaughtException", err);
-        } else {
-          throw err;
+      const snap = this._alsSnap;
+      const useAls = _alsSnapHasContext(snap);
+      const telSnap = this._telSnap;
+      let prevAls = null;
+      if (useAls) {
+        prevAls = _alsSnapshotT();
+        _alsInstallT(snap);
+      }
+      // Register the deferred context-reinstall job first, then the
+      // callback job itself. Registering the reinstall (a
+      // carrier-capturing job) ahead of the callback lets its
+      // deferred re-install land ahead of the promise continuation
+      // the callback releases: the callback job runs next, queues
+      // the continuation behind the reinstall's own queueing jobs,
+      // and by the time the continuation job runs the captured
+      // ALS/telemetry context is the installed ambient context.
+      // Registering both jobs inside the reconstructed telemetry
+      // scope makes the carrier capture this timer's context for
+      // both of them.
+      const launch = () => {
+        if (useAls) {
+          _alsScheduleReinstallT(snap, prevAls, 2);
+        } else if (telSnap) {
+          _driverEnqueueMicrotask(() => {});
         }
+        _driverEnqueueMicrotask(() => {
+          try {
+            cb.apply(this, args || []);
+          } catch (err) {
+            const proc = _timersProc();
+            if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+              proc.emit("uncaughtException", err);
+            } else {
+              throw err;
+            }
+          } finally {
+            if (useAls) _alsRestoreT(snap, prevAls);
+          }
+        });
+      };
+      if (!telSnap) {
+        // Timers without a telemetry context keep synchronous
+        // invocation: deferring the callback by a job turns the
+        // captured ALS head stale for async_hooks' deferred legacy
+        // reinstall, which then loses the store for overlapping
+        // runs. The wraps installed by async_hooks/telemetry on the
+        // promise chain carry the context across the await from here.
+        if (useAls) _alsScheduleReinstallT(snap, prevAls, 1, true);
+        try {
+          cb.apply(this, args || []);
+        } catch (err) {
+          const proc = _timersProc();
+          if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+            proc.emit("uncaughtException", err);
+          } else {
+            throw err;
+          }
+        } finally {
+          if (useAls) _alsRestoreFullT(snap, prevAls);
+        }
+      } else if (telSnap && telSnap.trace) {
+        const trace = telSnap.trace;
+        trace.withContext(telSnap.ctx, () => {
+          if (telSnap.hasBaggage) {
+            trace.withBaggage(telSnap.baggage, launch);
+          } else {
+            launch();
+          }
+        });
+      } else {
+        launch();
       }
     }
   }
@@ -288,6 +536,17 @@ setTimeout[_PROMISIFY_CUSTOM] = function(delay = 1, value = undefined) {
     setTimeout(() => resolve(value), delay);
   });
 };
+// This driver replays the scheduling-time ALS/telemetry context itself
+// (see _fire), so vael:trace's auxiliary patcher must not wrap this
+// function again: its wrapper clears the ALS state while scheduling
+// through the original timer, which would poison the capture above.
+// The marker is the same one mod_telemetry checks before patching
+// `globalThis.setTimeout`.
+try {
+  _ObjectDefinePropertyT(setTimeout, Symbol.for("vael.telemetry.setTimeoutPatched"), {
+    value: true, writable: true, enumerable: false, configurable: true,
+  });
+} catch {}
 
 export function clearTimeout(timer) {
   if (timer === null || timer === undefined) return;
@@ -583,7 +842,7 @@ function _clearAllTimersForWorkerExit() {
 }
 
 try {
-  Object.defineProperty(globalThis, Symbol.for("__vael_wt_clear_node_timers__"), {
+  _ObjectDefinePropertyT(globalThis, Symbol.for("__vael_wt_clear_node_timers__"), {
     __proto__: null,
     value: _clearAllTimersForWorkerExit,
     configurable: true,
@@ -605,6 +864,23 @@ try {
   if (typeof globalThis.clearImmediate === "function") globalThis.clearImmediate = clearImmediate;
 } catch {}
 try { globalThis.__vaelActiveTimerCount = function () { return _activeCount; }; } catch {}
+// Bootstrap may install ALS/telemetry timer wrappers over the unified
+// globals after this module loads (node:timers is preloaded by the
+// bootstrap before those wrappers). Re-assert the unified identity on a
+// deferred microtask so `globalThis.setTimeout === timers.setTimeout`
+// holds for user code; ALS/telemetry propagation for callbacks scheduled
+// through these globals is handled by the driver's own snapshot replay
+// above, and scope entry (vael:trace) re-patches as needed.
+try {
+  _driverEnqueueMicrotask(() => {
+    try { globalThis.setTimeout = setTimeout; } catch {}
+    try { globalThis.clearTimeout = clearTimeout; } catch {}
+    try { globalThis.setInterval = setInterval; } catch {}
+    try { globalThis.clearInterval = clearInterval; } catch {}
+    try { if (typeof globalThis.setImmediate === "function") globalThis.setImmediate = setImmediate; } catch {}
+    try { if (typeof globalThis.clearImmediate === "function") globalThis.clearImmediate = clearImmediate; } catch {}
+  });
+} catch {}
 try {
   const _ntReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
   _ntReg["node:timers"] = { setTimeout: setTimeout, clearTimeout: clearTimeout, setInterval: setInterval, clearInterval: clearInterval, setImmediate: setImmediate, clearImmediate: clearImmediate, promises: promises };
@@ -1877,6 +2153,30 @@ function _directKill(pid, sigNum) {
   } catch { return false; }
 }
 
+// Relay mode (st.relay, supervisor has traps + a cmdPidFile): the
+// public pid is the supervisor, whose death orphans the real
+// command, so a kill must target cmdPid only. Until cmdPid is read
+// the kill stays pending (never fall back to the supervisor pid);
+// _pollTick fires it once cmdPid is known. Non-relay spawns write
+// only pidFile (the command pid itself), so they kill immediately.
+function _killChildProcess(st, sigNum) {
+  const sig = sigNum === undefined ? 9 : sigNum;
+  if (st.relay) {
+    if (!st.cmdPid) _readPidFile(st);
+    if (st.cmdPid) {
+      st.pendingKill = false;
+      return _directKill(st.cmdPid, sig);
+    }
+    st.pendingKill = true;
+    st.requestedSignalNum = sig;
+    return false;
+  }
+  if (st.pid) return _directKill(st.cmdPid || st.pid, sig);
+  st.pendingKill = true;
+  st.requestedSignalNum = sig;
+  return false;
+}
+
 function _tmpBase() {
   try {
     const t = process.env && process.env.TMPDIR;
@@ -2108,6 +2408,7 @@ function _state(child) {
       closed: false, exited: false, unrefed: false,
       pollTimer: null, timeoutTimer: null, onAbort: null,
       killRequested: false, pendingKill: false, requestedSignal: null, requestedSignalNum: null,
+      cmdPid: null, cmdPidFile: null, relay: false,
       aborted: false, timedOut: false, maxBufferTripped: false,
       spawnEmitted: false, stdinEnded: false, isSelf: false,
       outOffset: 0, errOffset: 0, stdoutPipe: true, stderrPipe: true,
@@ -2185,11 +2486,7 @@ function _requestKill(child, st) {
     ? _SIGNALS[st.requestedSignal]
     : 15;
   st.requestedSignalNum = sigNum;
-  if (st.pid) {
-    _directKill(st.pid, sigNum);
-  } else {
-    st.pendingKill = true;
-  }
+  _killChildProcess(st, sigNum);
   if (st.dir && !st.closed) _schedulePoll(child);
 }
 
@@ -2235,11 +2532,19 @@ function _schedulePoll(child) {
 }
 
 function _readPidFile(st) {
-  if (st.pid || !st.pidFile) return;
-  const text = _readText(st.pidFile);
-  if (text !== null) {
-    const n = parseInt(text.trim(), 10);
-    if (Number.isFinite(n) && n > 0) st.pid = n;
+  if (!st.pid && st.pidFile) {
+    const text = _readText(st.pidFile);
+    if (text !== null) {
+      const n = parseInt(text.trim(), 10);
+      if (Number.isFinite(n) && n > 0) st.pid = n;
+    }
+  }
+  if (!st.cmdPid && st.cmdPidFile) {
+    const ctext = _readText(st.cmdPidFile);
+    if (ctext !== null) {
+      const cn = parseInt(ctext.trim(), 10);
+      if (Number.isFinite(cn) && cn > 0) st.cmdPid = cn;
+    }
   }
   if (st.pid && !st.feederPid && st.feederFile) {
     const ftext = _readText(st.feederFile);
@@ -2271,8 +2576,7 @@ function _pushSlice(child, st, which, stream, buf) {
   if (!st.maxBufferTripped && instantBuffered > st.maxBuffer) {
     st.maxBufferTripped = true;
     st.killRequested = true;
-    if (st.pid) _directKill(st.pid, 9);
-    else st.pendingKill = true;
+    _killChildProcess(st, 9);
     const err = _makeErr(Error, "spawn stdio buffer exceeded maxBuffer", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
     try { child.emit("error", err); } catch {}
   }
@@ -2357,7 +2661,9 @@ function _pollTick(child) {
       st.spawnEmitted = true;
       try { child.emit("spawn"); } catch {}
     }
-    if (st.pendingKill && st.pid) {
+    // Relay mode: defer a pending kill until cmdPid is known; killing
+    // the supervisor pid here would orphan the real command.
+    if (st.pendingKill && st.pid && !(st.relay && !st.cmdPid)) {
       st.pendingKill = false;
       // Honour the signal recorded when the kill was requested before the
       // pid was known; enforcement-only pending kills (maxBuffer, invalid
@@ -2365,7 +2671,7 @@ function _pollTick(child) {
       const pendingSigNum = st.requestedSignalNum !== null && st.requestedSignalNum !== undefined
         ? st.requestedSignalNum
         : (st.requestedSignal && _SIGNALS[st.requestedSignal] !== undefined ? _SIGNALS[st.requestedSignal] : 9);
-      _directKill(st.pid, pendingSigNum);
+      _directKill(st.cmdPid || st.pid, pendingSigNum);
     }
     if (st.stdinEnded && st.feederPid && !st.feederKilled && Date.now() - (st.stdinEndedAt || 0) >= 180) {
       st.feederKilled = true;
@@ -2523,46 +2829,114 @@ function _prepareLaunch(command, args, opts, modes) {
 }
 
 function _supervisorScript(cfg) {
-  const lines = [];
-  lines.push("#!/bin/sh");
-  if (typeof cfg.umaskValue === "number") lines.push("umask " + cfg.umaskValue.toString(8));
-  lines.push("(");
-  if (cfg.cwd) lines.push("cd " + _shQuote(cfg.cwd));
+  const relay = Boolean(cfg.sigFile) && Boolean(cfg.cmdPidFile);
+  const body = [];
+  if (cfg.cwd) body.push("cd " + _shQuote(cfg.cwd));
   if (cfg.feeder) {
     // Feeder: repeatedly publish newly appended stdin bytes to the fifo.
     // Reopen by name each poll (the JS-side append replaces the file
     // atomically, so a long-lived fd follower would see a stale inode).
-    lines.push("(");
-    lines.push("  off=0");
-    lines.push("  while :; do");
-    lines.push("    sz=$(( $(wc -c < " + _shQuote(cfg.inFile) + ") ))");
-    lines.push("    if [ \\"$$sz\\" -gt \\"$$off\\" ]; then");
-    lines.push("      dd if=" + _shQuote(cfg.inFile) + " bs=1 skip=$$off count=$$((sz-off)) 2>/dev/null");
-    lines.push("      off=$$sz");
-    lines.push("    fi");
-    lines.push("    sleep 0.05");
-    lines.push("  done");
-    lines.push(") > " + _shQuote(cfg.fifo) + " 2>/dev/null &");
-    lines.push("feederpid=$!");
-    lines.push("echo $$feederpid > " + _shQuote(cfg.feederFile));
+    body.push("(");
+    body.push("  off=0");
+    body.push("  while :; do");
+    body.push("    sz=$(( $(wc -c < " + _shQuote(cfg.inFile) + ") ))");
+    body.push("    if [ \\"$$sz\\" -gt \\"$$off\\" ]; then");
+    body.push("      dd if=" + _shQuote(cfg.inFile) + " bs=1 skip=$$off count=$$((sz-off)) 2>/dev/null");
+    body.push("      off=$$sz");
+    body.push("    fi");
+    body.push("    sleep 0.05");
+    body.push("  done");
+    body.push(") > " + _shQuote(cfg.fifo) + " 2>/dev/null &");
+    body.push("feederpid=$!");
+    body.push("echo $$feederpid > " + _shQuote(cfg.feederFile));
   }
-  lines.push(cfg.commandLine + " > " + cfg.stdoutRedir + " 2> " + cfg.stderrRedir + " < " + cfg.stdinRedir + " &");
-  lines.push("cmdpid=$!");
-  lines.push("echo $$cmdpid > " + _shQuote(cfg.pidFile));
-  lines.push("wait $$cmdpid");
-  lines.push("code=$?");
-  if (cfg.feeder) lines.push("kill $$feederpid 2>/dev/null");
-  lines.push("if [ -f " + _shQuote(cfg.errFile) + " ]; then");
-  lines.push("  m=$(grep -a -o '__VAEL_PROCESS_EXIT_[0-9][0-9]*__' " + _shQuote(cfg.errFile) + " | tail -n 1)");
-  lines.push("  if [ -n \\"$$m\\" ]; then");
-  lines.push("    code=$(printf '%s' \\"$$m\\" | sed 's/__VAEL_PROCESS_EXIT_//; s/__$$//')");
-  lines.push("    grep -a -v '__VAEL_PROCESS_EXIT_' " + _shQuote(cfg.errFile) + " > " + _shQuote(cfg.errFile + ".tmp"));
-  lines.push("    mv " + _shQuote(cfg.errFile + ".tmp") + " " + _shQuote(cfg.errFile));
+  if (relay) {
+    // Signal relay (self spawns with an injected signal directory):
+    // the command is launched asynchronously, so POSIX shells make
+    // it ignore SIGINT/SIGQUIT and a genuine OS signal sent to the
+    // command pid would be lost. The supervisor therefore traps the
+    // signals itself, records each one in the signal file (the
+    // child's process poller emits it to JS listeners, e.g.
+    // util.setTraceSigInt), and forwards it to the command pid —
+    // immediately for SIGINT (ignored by the async-launched command,
+    // so only the file record matters) and after a short grace
+    // delay otherwise, giving JS signal handlers registered via the
+    // poller a chance to run before the default action kills it.
+    body.push("__vael_relay() {");
+    body.push("  __sig=$$1");
+    body.push("  printf 'SIG%s\\n' \\"$$__sig\\" >> " + _shQuote(cfg.sigFile));
+    body.push("  case \\"$$__sig\\" in");
+    body.push("    INT) kill -INT $$cmdpid 2>/dev/null ;;");
+    body.push("    *) (sleep 0.05; kill -$$__sig $$cmdpid 2>/dev/null) & ;;");
+    body.push("  esac");
+    body.push("}");
+    body.push("trap '__vael_relay INT' INT");
+    body.push("trap '__vael_relay TERM' TERM");
+    body.push("trap '__vael_relay HUP' HUP");
+    body.push("trap '__vael_relay QUIT' QUIT");
+    body.push("trap '__vael_relay USR1' USR1");
+    body.push("trap '__vael_relay USR2' USR2");
+  }
+  body.push(cfg.commandLine + " > " + cfg.stdoutRedir + " 2> " + cfg.stderrRedir + " < " + cfg.stdinRedir + " &");
+  body.push("cmdpid=$!");
+  if (relay) {
+    // Public pid = supervisor pid (the process external signal
+    // senders target, and the one the relay traps run in); the real
+    // command pid goes to its own file for internal kills.
+    // cmdPidFile first: a reader that sees pidFile (supervisor) can
+    // rely on cmdPidFile already being written.
+    body.push("echo $$cmdpid > " + _shQuote(cfg.cmdPidFile));
+    body.push("echo $$$$ > " + _shQuote(cfg.pidFile));
+    body.push("code=0");
+    // Wait at least once before the kill -0 check so a command that
+    // exits immediately still yields its real exit code (a trapped
+    // signal makes wait return early; the loop then re-waits).
+    body.push("while :; do wait $$cmdpid; code=$?; kill -0 $$cmdpid 2>/dev/null || break; done");
+  } else {
+    body.push("echo $$cmdpid > " + _shQuote(cfg.pidFile));
+    body.push("wait $$cmdpid");
+    body.push("code=$?");
+  }
+  if (cfg.feeder) body.push("kill $$feederpid 2>/dev/null");
+  body.push("if [ -f " + _shQuote(cfg.errFile) + " ]; then");
+  body.push("  m=$(grep -a -o '__VAEL_PROCESS_EXIT_[0-9][0-9]*__' " + _shQuote(cfg.errFile) + " | tail -n 1)");
+  body.push("  if [ -n \\"$$m\\" ]; then");
+  body.push("    code=$(printf '%s' \\"$$m\\" | sed 's/__VAEL_PROCESS_EXIT_//; s/__$$//')");
+  body.push("    grep -a -v '__VAEL_PROCESS_EXIT_' " + _shQuote(cfg.errFile) + " > " + _shQuote(cfg.errFile + ".tmp"));
+  body.push("    mv " + _shQuote(cfg.errFile + ".tmp") + " " + _shQuote(cfg.errFile));
+  body.push("  fi");
+  body.push("fi");
+  body.push("if [ -f " + _shQuote(cfg.exitCodeFile) + " ]; then code=$(cat " + _shQuote(cfg.exitCodeFile) + "); fi");
+  body.push("echo $$code > " + _shQuote(cfg.codeFile));
+  const lines = [];
+  lines.push("#!/bin/sh");
+  if (typeof cfg.umaskValue === "number") lines.push("umask " + cfg.umaskValue.toString(8));
+  if (!relay) {
+    lines.push("(");
+    for (let i = 0; i < body.length; i++) lines.push(body[i]);
+    lines.push(") >/dev/null 2>/dev/null </dev/null &");
+    return lines.join(_LF) + _LF;
+  }
+  // Re-exec under a disposition resetter: this script is launched
+  // asynchronously (so the outer shell itself starts with SIGINT
+  // ignored, and POSIX shells refuse to trap signals that were
+  // ignored on entry). Perl resets the dispositions to DEFAULT and
+  // execs the inner supervisor, whose traps then work. Without perl
+  // the legacy background-subshell form below is used unchanged.
+  lines.push('if [ -z "$$__VAEL_SUP_INNER" ]; then');
+  lines.push('  if command -v perl >/dev/null 2>&1; then');
+  lines.push('    __VAEL_SUP_INNER=1; export __VAEL_SUP_INNER');
+  lines.push("    perl -e '$$SIG{INT}=\\"DEFAULT\\";$$SIG{TERM}=\\"DEFAULT\\";$$SIG{HUP}=\\"DEFAULT\\";$$SIG{QUIT}=\\"DEFAULT\\";$$SIG{USR1}=\\"DEFAULT\\";$$SIG{USR2}=\\"DEFAULT\\";exec \\"/bin/sh\\",$$ARGV[0]' -- \\"$$0\\" >/dev/null 2>/dev/null </dev/null &");
+  lines.push("    exit 0");
   lines.push("  fi");
   lines.push("fi");
-  lines.push("if [ -f " + _shQuote(cfg.exitCodeFile) + " ]; then code=$(cat " + _shQuote(cfg.exitCodeFile) + "); fi");
-  lines.push("echo $$code > " + _shQuote(cfg.codeFile));
+  lines.push('if [ -n "$$__VAEL_SUP_INNER" ]; then');
+  for (let i = 0; i < body.length; i++) lines.push(body[i]);
+  lines.push("else");
+  lines.push("(");
+  for (let i = 0; i < body.length; i++) lines.push(body[i]);
   lines.push(") >/dev/null 2>/dev/null </dev/null &");
+  lines.push("fi");
   return lines.join(_LF) + _LF;
 }
 
@@ -2583,6 +2957,8 @@ function _setupAsyncFiles(child, st, launch, modes) {
   st.inFile = dir + "/stdin-data";
   st.fifo = dir + "/stdin.fifo";
   st.pidFile = dir + "/pid";
+  st.cmdPidFile = dir + "/cmdpid";
+  st.relay = Boolean(launch.sigDir);
   st.codeFile = dir + "/code";
   st.exitCodeFile = dir + "/exitcode";
   st.feederFile = dir + "/feeder-pid";
@@ -2617,6 +2993,8 @@ function _launchAsync(child, st, launch, opts, modes) {
     fifo: st.fifo,
     feederFile: st.feederFile,
     pidFile: st.pidFile,
+    cmdPidFile: st.cmdPidFile,
+    sigFile: launch.sigDir ? launch.sigDir + "/signals" : null,
     codeFile: st.codeFile,
     exitCodeFile: st.exitCodeFile,
     errFile: st.errFile,
@@ -2743,16 +3121,14 @@ export function spawn(command, args = [], opts = {}) {
       signal.addEventListener("abort", onAbort, { once: true });
     } catch (e) {
       st.killRequested = true;
-      if (st.pid) _directKill(st.pid, 9);
-      else st.pendingKill = true;
+      _killChildProcess(st, 9);
       st.unrefed = false;
       _schedulePoll(child);
       throw e;
     }
   } else if (signal && typeof signal.addEventListener !== "function") {
     st.killRequested = true;
-    if (st.pid) _directKill(st.pid, 9);
-    else st.pendingKill = true;
+    _killChildProcess(st, 9);
     _schedulePoll(child);
     throw _makeErr(TypeError, "signal must be an AbortSignal", "ERR_INVALID_ARG_TYPE");
   }
