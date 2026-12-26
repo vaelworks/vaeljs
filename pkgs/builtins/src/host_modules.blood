@@ -98,6 +98,61 @@ export function validate(s) {
 pub const MOD_DOTENV_JS: str = """
 import * as _env from "vael:os/env";
 
+function _dotenvError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function _fixSurrogates(s) {
+  let hasLone = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= s.length) { hasLone = true; break; }
+      const n = s.charCodeAt(i + 1);
+      if (n < 0xdc00 || n > 0xdfff) { hasLone = true; break; }
+      i += 1;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      hasLone = true;
+      break;
+    }
+  }
+  if (!hasLone) return s;
+  let out = "";
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 < s.length) {
+        const n = s.charCodeAt(i + 1);
+        if (n >= 0xdc00 && n <= 0xdfff) {
+          out += s[i] + s[i + 1];
+          i += 1;
+          continue;
+        }
+      }
+      out += String.fromCharCode(0xfffd);
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      out += String.fromCharCode(0xfffd);
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
+function _isValidDotenvKey(k) {
+  return /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(k);
+}
+
+function _validateDotenvKey(k) {
+  const key = String(k);
+  if (!_isValidDotenvKey(key)) {
+    throw new TypeError("Invalid dotenv key: " + key);
+  }
+  return key;
+}
+
 function _unescapeQuoted(str, quote) {
   let out = "";
   for (let i = 0; i < str.length; i += 1) {
@@ -118,7 +173,7 @@ function _unescapeQuoted(str, quote) {
 }
 
 function _formatValue(val) {
-  const s = String(val);
+  const s = _fixSurrogates(String(val));
   if (s.includes("\\n") || s.includes("\\r") || s.includes("#") || s.includes('"') || s.includes("'") || s.startsWith(" ") || s.endsWith(" ")) {
     const escaped = s
       .replace(/\\\\/g, "\\\\\\\\")
@@ -140,7 +195,9 @@ function _renderVarLine(node, forceExport) {
 }
 
 function _parseNodes(source) {
-  const src = String(source);
+  let src = String(source);
+  if (src.length > 0 && src.charCodeAt(0) === 0xfeff) src = src.slice(1);
+  src = _fixSurrogates(src);
   const nodes = [];
   const len = src.length;
   let pos = 0;
@@ -160,7 +217,7 @@ function _parseNodes(source) {
 
     const trimmed = rawLine.trim();
     if (trimmed === "") {
-      nodes.push({ kind: "blank", raw: rawLine, span: { line: startLine, column: 1 } });
+      nodes.push({ kind: "blank", raw: rawLine, span: { line: startLine, column: 1, endLine: startLine, endColumn: rawLine.length + 1 } });
       pos = nextPos;
       line += 1;
       continue;
@@ -168,7 +225,7 @@ function _parseNodes(source) {
     if (trimmed.startsWith("#")) {
       let text = trimmed.slice(1);
       if (text.startsWith(" ")) text = text.slice(1);
-      nodes.push({ kind: "comment", text, raw: rawLine, span: { line: startLine, column: 1 } });
+      nodes.push({ kind: "comment", text, raw: rawLine, span: { line: startLine, column: 1, endLine: startLine, endColumn: rawLine.length + 1 } });
       pos = nextPos;
       line += 1;
       continue;
@@ -187,7 +244,7 @@ function _parseNodes(source) {
         kind: "invalid",
         raw: rawLine,
         message: "expected KEY=VALUE assignment",
-        span: { line: startLine, column: 1 },
+        span: { line: startLine, column: 1, endLine: startLine, endColumn: rawLine.length + 1 },
       });
       pos = nextPos;
       line += 1;
@@ -200,7 +257,7 @@ function _parseNodes(source) {
         kind: "invalid",
         raw: rawLine,
         message: "invalid environment variable name",
-        span: { line: startLine, column: 1 },
+        span: { line: startLine, column: 1, endLine: startLine, endColumn: rawLine.length + 1 },
       });
       pos = nextPos;
       line += 1;
@@ -239,11 +296,12 @@ function _parseNodes(source) {
         cur += 1;
       }
       if (!closed) {
+        const lastNl = src.lastIndexOf(String.fromCharCode(10), cur - 1);
         nodes.push({
           kind: "invalid",
           raw: src.slice(lineStart, cur),
           message: "unterminated quoted value",
-          span: { line: startLine, column: 1 },
+          span: { line: startLine, column: 1, endLine: curLine, endColumn: cur - lastNl },
         });
         pos = cur;
         line = curLine + 1;
@@ -263,6 +321,7 @@ function _parseNodes(source) {
       const value = quote === "'" ? valBody : _unescapeQuoted(valBody, quote);
       const rawEntry = src.slice(lineStart, tailEnd);
       const rawValue = quote + valBody + quote;
+      const varNl = src.lastIndexOf(String.fromCharCode(10), tailEnd - 1);
       nodes.push({
         kind: "variable",
         key,
@@ -272,7 +331,7 @@ function _parseNodes(source) {
         inlineComment,
         raw: rawEntry,
         rawValue,
-        span: { line: startLine, column: 1 },
+        span: { line: startLine, column: 1, endLine: curLine, endColumn: tailEnd - varNl },
       });
       pos = tailEnd;
       if (pos < len && src[pos] === "\\r") pos += 1;
@@ -303,7 +362,7 @@ function _parseNodes(source) {
       inlineComment,
       raw: rawLine,
       rawValue: value,
-      span: { line: startLine, column: 1 },
+      span: { line: startLine, column: 1, endLine: startLine, endColumn: rawLine.length + 1 },
     });
     pos = nextPos;
     line += 1;
@@ -312,8 +371,16 @@ function _parseNodes(source) {
   return { nodes, trailingNewline: src.endsWith("\\n") };
 }
 
+let _liveDotenvDocs = 0;
+const _MAX_LIVE_DOTENV_DOCS = 4096;
+
 export class DotenvDocument {
   constructor(source = "") {
+    if (_liveDotenvDocs >= _MAX_LIVE_DOTENV_DOCS) {
+      throw new RangeError("DotenvDocument handle limit exceeded");
+    }
+    _liveDotenvDocs += 1;
+    this._closed = false;
     const src = String(source);
     this._source = src;
     if (src.length > 0) {
@@ -330,24 +397,36 @@ export class DotenvDocument {
     return this._source;
   }
 
+  get closed() {
+    return this._closed;
+  }
+
+  _assertOpen() {
+    if (this._closed) throw new TypeError("DotenvDocument is closed");
+  }
+
   get length() {
     return this._nodes.length;
   }
 
   at(index) {
+    this._assertOpen();
     if (index < 0 || index >= this._nodes.length) return undefined;
     return this._nodes[index];
   }
 
   nodes() {
+    this._assertOpen();
     return this._nodes.slice();
   }
 
   toArray() {
+    this._assertOpen();
     return this._nodes.slice();
   }
 
   keys() {
+    this._assertOpen();
     const out = [];
     const seen = new Set();
     for (let i = 0; i < this._nodes.length; i += 1) {
@@ -361,6 +440,7 @@ export class DotenvDocument {
   }
 
   comments() {
+    this._assertOpen();
     const out = [];
     for (let i = 0; i < this._nodes.length; i += 1) {
       const n = this._nodes[i];
@@ -374,6 +454,7 @@ export class DotenvDocument {
   }
 
   has(key) {
+    this._assertOpen();
     const k = String(key);
     for (let i = 0; i < this._nodes.length; i += 1) {
       if (this._nodes[i].kind === "variable" && this._nodes[i].key === k) return true;
@@ -382,6 +463,7 @@ export class DotenvDocument {
   }
 
   get(key) {
+    this._assertOpen();
     const k = String(key);
     let found = undefined;
     for (let i = 0; i < this._nodes.length; i += 1) {
@@ -393,8 +475,9 @@ export class DotenvDocument {
   }
 
   set(key, value) {
-    const k = String(key);
-    const v = String(value);
+    this._assertOpen();
+    const k = _validateDotenvKey(key);
+    const v = _fixSurrogates(String(value));
     for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
       const n = this._nodes[i];
       if (n.kind === "variable" && n.key === k) {
@@ -408,6 +491,7 @@ export class DotenvDocument {
   }
 
   remove(key) {
+    this._assertOpen();
     const k = String(key);
     const before = this._nodes.length;
     this._nodes = this._nodes.filter((n) => !(n.kind === "variable" && n.key === k));
@@ -415,6 +499,7 @@ export class DotenvDocument {
   }
 
   firstInvalid() {
+    this._assertOpen();
     for (let i = 0; i < this._nodes.length; i += 1) {
       if (this._nodes[i].kind === "invalid") return this._nodes[i];
     }
@@ -422,24 +507,27 @@ export class DotenvDocument {
   }
 
   addBlank() {
-    this._nodes.push({ kind: "blank", raw: "", span: { line: this._nodes.length + 1, column: 1 } });
+    this._assertOpen();
+    this._nodes.push({ kind: "blank", raw: "", span: { line: this._nodes.length + 1, column: 1, endLine: this._nodes.length + 1, endColumn: 1 } });
     return this;
   }
 
   addComment(text) {
-    const t = String(text);
+    this._assertOpen();
+    const t = _fixSurrogates(String(text));
     this._nodes.push({
       kind: "comment",
       text: t,
       raw: "# " + t,
-      span: { line: this._nodes.length + 1, column: 1 },
+      span: { line: this._nodes.length + 1, column: 1, endLine: this._nodes.length + 1, endColumn: t.length + 3 },
     });
     return this;
   }
 
   addVariable(key, value) {
-    const k = String(key);
-    const v = String(value);
+    this._assertOpen();
+    const k = _validateDotenvKey(key);
+    const v = _fixSurrogates(String(value));
     const node = {
       kind: "variable",
       key: k,
@@ -449,16 +537,18 @@ export class DotenvDocument {
       inlineComment: null,
       rawValue: _formatValue(v),
       raw: "",
-      span: { line: this._nodes.length + 1, column: 1 },
+      span: { line: this._nodes.length + 1, column: 1, endLine: this._nodes.length + 1, endColumn: 1 },
     };
     node.raw = _renderVarLine(node, false);
+    node.span.endColumn = node.raw.length + 1;
     this._nodes.push(node);
     return this;
   }
 
   addExportedVariable(key, value) {
-    const k = String(key);
-    const v = String(value);
+    this._assertOpen();
+    const k = _validateDotenvKey(key);
+    const v = _fixSurrogates(String(value));
     const node = {
       kind: "variable",
       key: k,
@@ -468,14 +558,16 @@ export class DotenvDocument {
       inlineComment: null,
       rawValue: _formatValue(v),
       raw: "",
-      span: { line: this._nodes.length + 1, column: 1 },
+      span: { line: this._nodes.length + 1, column: 1, endLine: this._nodes.length + 1, endColumn: 1 },
     };
     node.raw = _renderVarLine(node, false);
+    node.span.endColumn = node.raw.length + 1;
     this._nodes.push(node);
     return this;
   }
 
   addInlineComment(text) {
+    this._assertOpen();
     const t = String(text);
     for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
       const n = this._nodes[i];
@@ -489,6 +581,7 @@ export class DotenvDocument {
   }
 
   merge(other) {
+    this._assertOpen();
     const entries = other instanceof DotenvDocument
       ? Object.entries(other.toObject())
       : Object.entries(other || {});
@@ -500,6 +593,7 @@ export class DotenvDocument {
   }
 
   toObject() {
+    this._assertOpen();
     const out = {};
     for (let i = 0; i < this._nodes.length; i += 1) {
       const n = this._nodes[i];
@@ -509,6 +603,7 @@ export class DotenvDocument {
   }
 
   _render(forceExport) {
+    this._assertOpen();
     const lines = [];
     for (let i = 0; i < this._nodes.length; i += 1) {
       const n = this._nodes[i];
@@ -534,7 +629,11 @@ export class DotenvDocument {
     return this._render(true);
   }
 
-  close() {}
+  close() {
+    if (this._closed) return;
+    this._closed = true;
+    _liveDotenvDocs -= 1;
+  }
 }
 
 if (typeof Symbol.dispose === "symbol") {
@@ -546,7 +645,12 @@ export function parseDocument(source) {
 }
 
 export function parse(source) {
-  return parseDocument(source).toObject();
+  const doc = parseDocument(source);
+  try {
+    return doc.toObject();
+  } finally {
+    doc.close();
+  }
 }
 
 export function stringifyDocument(doc) {
@@ -561,10 +665,15 @@ export function stringify(input) {
   if (input === null || typeof input !== "object") {
     throw new TypeError("stringify requires a DotenvDocument or object");
   }
+  const proto = Object.getPrototypeOf(input);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("stringify requires a plain object or DotenvDocument");
+  }
   const lines = [];
   const keys = Object.keys(input);
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
+    _validateDotenvKey(k);
     const v = input[k];
     if (v === undefined) continue;
     lines.push(k + "=" + _formatValue(v));
@@ -572,8 +681,22 @@ export function stringify(input) {
   return lines.join("\\n");
 }
 
-function _expandValue(raw, lookup, store, depth) {
+function _expandVarValue(varName, current, lookup, store, depth, stack) {
+  const activeStack = stack || new Set();
+  if (activeStack.has(varName)) {
+    throw _dotenvError("VAEL_DOTENV_EXPAND_CYCLE", "dotenv expansion cycle detected involving " + varName);
+  }
+  activeStack.add(varName);
+  try {
+    return _expandValue(current, lookup, store, depth, activeStack);
+  } finally {
+    activeStack.delete(varName);
+  }
+}
+
+function _expandValue(raw, lookup, store, depth, stack) {
   if (depth > 64) return raw;
+  const activeStack = stack || new Set();
   let out = "";
   let i = 0;
   const len = raw.length;
@@ -605,41 +728,41 @@ function _expandValue(raw, lookup, store, depth) {
             const isSet = current !== undefined;
             const isNonEmpty = current !== undefined && current !== "";
             if (op === "") {
-              out += isSet ? _expandValue(current, lookup, store, depth + 1) : "";
+              out += isSet ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack) : "";
             } else if (op === ":-") {
               out += isNonEmpty
-                ? _expandValue(current, lookup, store, depth + 1)
-                : _expandValue(arg, lookup, store, depth + 1);
+                ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack)
+                : _expandValue(arg, lookup, store, depth + 1, activeStack);
             } else if (op === "-") {
               out += isSet
-                ? _expandValue(current, lookup, store, depth + 1)
-                : _expandValue(arg, lookup, store, depth + 1);
+                ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack)
+                : _expandValue(arg, lookup, store, depth + 1, activeStack);
             } else if (op === ":=") {
               if (isNonEmpty) {
-                out += _expandValue(current, lookup, store, depth + 1);
+                out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack);
               } else {
-                const resolved = _expandValue(arg, lookup, store, depth + 1);
+                const resolved = _expandValue(arg, lookup, store, depth + 1, activeStack);
                 store(varName, resolved);
                 out += resolved;
               }
             } else if (op === "=") {
               if (isSet) {
-                out += _expandValue(current, lookup, store, depth + 1);
+                out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack);
               } else {
-                const resolved = _expandValue(arg, lookup, store, depth + 1);
+                const resolved = _expandValue(arg, lookup, store, depth + 1, activeStack);
                 store(varName, resolved);
                 out += resolved;
               }
             } else if (op === ":+") {
-              out += isNonEmpty ? _expandValue(arg, lookup, store, depth + 1) : "";
+              out += isNonEmpty ? _expandValue(arg, lookup, store, depth + 1, activeStack) : "";
             } else if (op === "+") {
-              out += isSet ? _expandValue(arg, lookup, store, depth + 1) : "";
+              out += isSet ? _expandValue(arg, lookup, store, depth + 1, activeStack) : "";
             } else if (op === ":?" || op === "?") {
               const ok = op === ":?" ? isNonEmpty : isSet;
               if (!ok) {
                 throw new Error(arg || (varName + " is not set"));
               }
-              out += _expandValue(current, lookup, store, depth + 1);
+              out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack);
             }
             i = j + 1;
             continue;
@@ -650,7 +773,7 @@ function _expandValue(raw, lookup, store, depth) {
         while (j < len && /[A-Za-z0-9_]/.test(raw[j])) j += 1;
         const varName = raw.slice(i + 1, j);
         const current = lookup(varName);
-        out += current !== undefined ? _expandValue(current, lookup, store, depth + 1) : "";
+        out += current !== undefined ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack) : "";
         i = j;
         continue;
       }
@@ -658,10 +781,19 @@ function _expandValue(raw, lookup, store, depth) {
     out += raw[i];
     i += 1;
   }
+  if (out.length > 1048576) {
+    const limitErr = new RangeError("dotenv expansion exceeds limit");
+    limitErr.code = "VAEL_DOTENV_LIMIT";
+    throw limitErr;
+  }
   return out;
 }
 
 export function expand(data, options = {}) {
+  const optsArg = options || {};
+  if (Object.prototype.hasOwnProperty.call(optsArg, "commands")) {
+    throw new TypeError("expand options.commands is not supported; use load with a command allowlist");
+  }
   const src = data instanceof DotenvDocument ? data.toObject() : data;
   if (src === null || typeof src !== "object") {
     throw new TypeError("expand requires an object or DotenvDocument");
@@ -683,33 +815,92 @@ export function expand(data, options = {}) {
     const k = keys[i];
     const v = src[k];
     if (v === undefined) continue;
-    out[k] = _expandValue(String(v), lookup, store, 0);
+    out[k] = _expandValue(String(v), lookup, store, 0, new Set([k]));
   }
   return out;
 }
 
 export function load(source, options = {}) {
   const shouldOverride = Boolean(options && options.override === true);
-  const shouldExpand = !(options && options.expand === false);
-  let rawObj;
+  const expandOpt = options ? options.expand : undefined;
+  const shouldExpand = expandOpt !== false;
+  const entries = [];
+  const invalids = [];
   if (typeof source === "string") {
-    rawObj = parse(source);
+    const parsed = _parseNodes(source);
+    for (let i = 0; i < parsed.nodes.length; i += 1) {
+      const n = parsed.nodes[i];
+      if (n.kind === "variable") entries.push({ key: n.key, value: n.value, quote: n.quote });
+      else if (n.kind === "invalid") invalids.push(n);
+    }
   } else if (source instanceof DotenvDocument) {
-    rawObj = source.toObject();
+    const nodes = source.nodes();
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (n.kind === "variable") entries.push({ key: n.key, value: n.value, quote: n.quote });
+      else if (n.kind === "invalid") invalids.push(n);
+    }
   } else if (source !== null && typeof source === "object") {
-    rawObj = {};
     const keys = Object.keys(source);
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i];
-      if (source[k] !== undefined) rawObj[k] = String(source[k]);
+      if (source[k] !== undefined) entries.push({ key: k, value: String(source[k]), quote: null });
     }
   } else {
     throw new TypeError("load requires a string, DotenvDocument, or object");
   }
-  const finalData = shouldExpand ? expand(rawObj) : rawObj;
-  const keys = Object.keys(finalData);
-  for (let i = 0; i < keys.length; i += 1) {
-    const k = keys[i];
+  if (options && options.strict === true && invalids.length > 0) {
+    throw _dotenvError("VAEL_DOTENV_SYNTAX", "invalid dotenv document: " + invalids[0].message);
+  }
+  if (options && typeof options.onInvalid === "function") {
+    for (let i = 0; i < invalids.length; i += 1) options.onInvalid(invalids[i]);
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    _validateDotenvKey(entries[i].key);
+  }
+  const denySet = new Set(["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"]);
+  if (options && Array.isArray(options.deny)) {
+    for (let i = 0; i < options.deny.length; i += 1) denySet.add(String(options.deny[i]));
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    if (denySet.has(entries[i].key)) {
+      throw _dotenvError("VAEL_DOTENV_KEY_REFUSED", "dotenv key refused: " + entries[i].key);
+    }
+  }
+  let commandsRequested = false;
+  let commandsAllowed = null;
+  if (expandOpt && typeof expandOpt === "object") {
+    if (expandOpt.commands === true) commandsRequested = true;
+    if (Array.isArray(expandOpt.allowedCommands)) commandsAllowed = expandOpt.allowedCommands;
+    else if (Array.isArray(expandOpt.allowCommands)) commandsAllowed = expandOpt.allowCommands;
+    else if (Array.isArray(expandOpt.allowed)) commandsAllowed = expandOpt.allowed;
+  }
+  if (commandsRequested && commandsAllowed === null) {
+    for (let i = 0; i < entries.length; i += 1) {
+      if (entries[i].quote !== "'" && entries[i].value.indexOf("$(") !== -1) {
+        throw _dotenvError("VAEL_DOTENV_COMMANDS_REQUIRE_ALLOWLIST", "dotenv command substitution requires an allowlist");
+      }
+    }
+  }
+  const expandable = {};
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entries[i].quote !== "'") expandable[entries[i].key] = entries[i].value;
+  }
+  const expanded = shouldExpand ? expand(expandable) : expandable;
+  const finalData = {};
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    finalData[e.key] = shouldExpand && e.quote !== "'" ? expanded[e.key] : e.value;
+  }
+  const finalKeys = Object.keys(finalData);
+  for (let i = 0; i < finalKeys.length; i += 1) {
+    const fv = finalData[finalKeys[i]];
+    if (typeof fv === "string" && fv.indexOf(String.fromCharCode(0)) !== -1) {
+      throw _dotenvError("VAEL_ENV_NUL_VALUE", "dotenv value contains NUL");
+    }
+  }
+  for (let i = 0; i < finalKeys.length; i += 1) {
+    const k = finalKeys[i];
     if (shouldOverride || !_env.has(k)) {
       _env.set(k, finalData[k]);
     }
@@ -1432,8 +1623,9 @@ export async function writeTextFile(path, data, options) {
 }
 
 export function writeJsonSync(path, data, options) {
-  const spaces = options && typeof options.spaces === "number" ? options.spaces : 2;
-  writeTextFileSync(path, JSON.stringify(data, null, spaces) + "\\n");
+  const spaces = options && options.spaces !== undefined ? options.spaces : undefined;
+  const text = spaces === undefined ? JSON.stringify(data) : JSON.stringify(data, null, spaces);
+  writeTextFileSync(path, text);
 }
 
 export async function writeJson(path, data, options) {
@@ -2526,6 +2718,44 @@ const _getOwnDesc = Object.getOwnPropertyDescriptor;
 const _hasOwn = Object.prototype.hasOwnProperty;
 const _freeze = Object.freeze;
 const _u8At = Uint8Array.prototype.at;
+const _getProto = Object.getPrototypeOf;
+const _getOwnSymbols = Object.getOwnPropertySymbols;
+const _isArray = Array.isArray;
+const _objToString = Object.prototype.toString;
+const _objectProto = Object.prototype;
+const _u8Subarray = typeof Uint8Array.prototype.subarray === "function" ? Uint8Array.prototype.subarray : null;
+const _taProto = _getProto(Uint8Array.prototype);
+const _taBufferDesc = _getOwnDesc(_taProto, "buffer");
+const _taBufferGet = _taBufferDesc && typeof _taBufferDesc.get === "function" ? _taBufferDesc.get : null;
+const _taByteLengthDesc = _getOwnDesc(_taProto, "byteLength");
+const _taByteLengthGet = _taByteLengthDesc && typeof _taByteLengthDesc.get === "function" ? _taByteLengthDesc.get : null;
+const _taByteOffsetDesc = _getOwnDesc(_taProto, "byteOffset");
+const _taByteOffsetGet = _taByteOffsetDesc && typeof _taByteOffsetDesc.get === "function" ? _taByteOffsetDesc.get : null;
+const _taTagDesc = _getOwnDesc(_taProto, Symbol.toStringTag);
+const _taTagGet = _taTagDesc && typeof _taTagDesc.get === "function" ? _taTagDesc.get : null;
+const _abByteLengthDesc = _getOwnDesc(ArrayBuffer.prototype, "byteLength");
+const _abByteLengthGet = _abByteLengthDesc && typeof _abByteLengthDesc.get === "function" ? _abByteLengthDesc.get : null;
+const _abDetachedDesc = _getOwnDesc(ArrayBuffer.prototype, "detached");
+const _abDetachedGet = _abDetachedDesc && typeof _abDetachedDesc.get === "function" ? _abDetachedDesc.get : null;
+let _sabByteLengthGet = null;
+if (typeof SharedArrayBuffer === "function") {
+  const _sabDesc = _getOwnDesc(SharedArrayBuffer.prototype, "byteLength");
+  if (_sabDesc && typeof _sabDesc.get === "function") _sabByteLengthGet = _sabDesc.get;
+}
+const _dvBufferDesc = _getOwnDesc(DataView.prototype, "buffer");
+const _dvBufferGet = _dvBufferDesc && typeof _dvBufferDesc.get === "function" ? _dvBufferDesc.get : null;
+const _weakMapHas = typeof WeakMap === "function" && WeakMap.prototype && typeof WeakMap.prototype.has === "function" ? WeakMap.prototype.has : null;
+const _weakSetHas = typeof WeakSet === "function" && WeakSet.prototype && typeof WeakSet.prototype.has === "function" ? WeakSet.prototype.has : null;
+const _mapHas = typeof Map === "function" && Map.prototype && typeof Map.prototype.has === "function" ? Map.prototype.has : null;
+const _setHas = typeof Set === "function" && Set.prototype && typeof Set.prototype.has === "function" ? Set.prototype.has : null;
+const _dateGetTime = typeof Date === "function" && Date.prototype && typeof Date.prototype.getTime === "function" ? Date.prototype.getTime : null;
+const _promiseThen = typeof Promise === "function" && Promise.prototype && typeof Promise.prototype.then === "function" ? Promise.prototype.then : null;
+const _structuredCloneFn = typeof structuredClone === "function" ? structuredClone : null;
+let _cloneRejectsExotics = false;
+if (_structuredCloneFn && typeof WeakMap === "function") {
+  try { _structuredCloneFn(Object.setPrototypeOf(new WeakMap(), _objectProto)); }
+  catch { _cloneRejectsExotics = true; }
+}
 
 function _utf8Encode(str) {
   const s = String(str);
@@ -2579,14 +2809,28 @@ function _checkU8(val, label, rejectSharedAs) {
   let byteOffset;
   let byteLength;
   try {
-    buf = val.buffer;
-    if (buf.detached) {
+    buf = _taBufferGet ? _taBufferGet.call(val) : val.buffer;
+    if (_abDetachedGet) {
+      let detached = false;
+      try { detached = _abDetachedGet.call(buf); } catch { detached = false; }
+      if (detached) {
+        throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " buffer is detached");
+      }
+    } else if (buf.detached) {
       throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " buffer is detached");
     }
     _u8At.call(val, 0);
-    byteLength = val.byteLength;
-    byteOffset = val.byteOffset;
-    if (byteOffset + byteLength > buf.byteLength) {
+    if (_u8Subarray) _u8Subarray.call(val, 0);
+    byteLength = _taByteLengthGet ? _taByteLengthGet.call(val) : val.byteLength;
+    byteOffset = _taByteOffsetGet ? _taByteOffsetGet.call(val) : val.byteOffset;
+    let bufByteLength;
+    if (_abByteLengthGet) {
+      try { bufByteLength = _abByteLengthGet.call(buf); }
+      catch { bufByteLength = _sabByteLengthGet ? _sabByteLengthGet.call(buf) : buf.byteLength; }
+    } else {
+      bufByteLength = buf.byteLength;
+    }
+    if (byteOffset + byteLength > bufByteLength) {
       throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " view is out of bounds");
     }
   } catch (e) {
@@ -2594,11 +2838,11 @@ function _checkU8(val, label, rejectSharedAs) {
     if (desc && desc.value === "VAEL_CRYPTO_DETACHED") throw e;
     throw _cryptoError("VAEL_CRYPTO_DETACHED", label + " buffer is detached or out of bounds");
   }
-  if (rejectSharedAs && _isSharedBuffer(buf)) {
+  if (_isSharedBuffer(buf)) {
     if (rejectSharedAs === "TypeError") {
       throw new TypeError(label + " must not be backed by a SharedArrayBuffer");
     }
-    throw _cryptoError(rejectSharedAs, label + " must not be backed by a SharedArrayBuffer");
+    throw _cryptoError(rejectSharedAs || "VAEL_CRYPTO_SHARED", label + " must not be backed by a SharedArrayBuffer");
   }
   const copy = new Uint8Array(byteLength);
   for (let i = 0; i < byteLength; i += 1) copy[i] = val[i];
@@ -2798,9 +3042,42 @@ function _sha512Family(msg, is384) {
   return out;
 }
 
-function _getHashSpec(alg) {
+function _sha1(msg) {
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(paddedLen - 8, Math.floor((msg.length * 8) / 0x100000000), false);
+  dv.setUint32(paddedLen - 4, (msg.length * 8) >>> 0, false);
+  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 80; i += 1) w[i] = _rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i += 1) {
+      let f, k;
+      if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const tmp = (_rotl32(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = _rotl32(b, 30); b = a; a = tmp;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+  const out = new Uint8Array(20);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, h0, false); ov.setUint32(4, h1, false); ov.setUint32(8, h2, false);
+  ov.setUint32(12, h3, false); ov.setUint32(16, h4, false);
+  return out;
+}
+
+function _getHashSpec(alg, allowSha1) {
   if (typeof alg !== "string") throw new TypeError("Hash algorithm must be a string");
   const a = alg.toLowerCase();
+  if (allowSha1 && (a === "sha1" || a === "sha-1")) return { fn: _sha1, blockSize: 64, digestLen: 20 };
   if (a === "sha256" || a === "sha-256") return { fn: _sha256, blockSize: 64, digestLen: 32 };
   if (a === "sha384" || a === "sha-384") return { fn: (m) => _sha512Family(m, true), blockSize: 128, digestLen: 48 };
   if (a === "sha512" || a === "sha-512") return { fn: (m) => _sha512Family(m, false), blockSize: 128, digestLen: 64 };
@@ -2893,7 +3170,7 @@ export function createHash(algorithm) {
 }
 
 export function createHmac(algorithm, key) {
-  const spec = _getHashSpec(algorithm);
+  const spec = _getHashSpec(algorithm, true);
   const keyBytes = _toInputBytes(key, "key", null);
   _allowHashCtor = true;
   let h;
@@ -3455,16 +3732,159 @@ function _scryptROMix(bytes, byteOffset, r, N) {
   for (let i = 0; i < words; i += 1) view.setUint32(i * 4, x[i], true);
 }
 
-export function scrypt(password, salt, keyLen, options = {}) {
-  const pwd = _toInputBytes(password, "password", null);
-  const slt = _toInputBytes(salt, "salt", null);
-  const N = Number(options && options.N !== undefined ? options.N : (options && options.cost !== undefined ? options.cost : 16384));
-  const r = Number(options && options.r !== undefined ? options.r : (options && options.blockSize !== undefined ? options.blockSize : 8));
-  const p = Number(options && options.p !== undefined ? options.p : (options && options.parallelization !== undefined ? options.parallelization : 1));
-  if (!Number.isInteger(N) || N <= 1 || (N & (N - 1)) !== 0) throw new RangeError("N must be a power of 2 > 1");
+function _cryptoTypeError(message) {
+  const err = new TypeError(message);
+  _defineProp(err, "code", { value: "VAEL_CRYPTO_TYPE", writable: true, enumerable: true, configurable: true });
+  return err;
+}
+
+function _cryptoIsProxy(value) {
+  try {
+    if (typeof globalThis.__vael_is_proxy === "function" && globalThis.__vael_is_proxy(value)) return true;
+  } catch { return false; }
+  try {
+    const tel = globalThis[Symbol.for("vael.telemetry.internal")];
+    if (tel && typeof tel.isProxy === "function" && tel.isProxy(value)) return true;
+  } catch { return false; }
+  return false;
+}
+
+function _brandCall(fn, receiver, arg) {
+  try { return { ok: true, value: fn.call(receiver, arg) }; }
+  catch { return { ok: false, value: undefined }; }
+}
+
+function _noopBrand() {}
+
+function _parseScryptOptions(options) {
+  if (options === undefined) return { N: 16384, r: 8, p: 1 };
+  if (options === null || typeof options !== "object" || _isArray(options) || _cryptoIsProxy(options)) {
+    throw _cryptoTypeError("scrypt options must be a plain object");
+  }
+  const proto = _getProto(options);
+  if (proto !== _objectProto && proto !== null) {
+    throw _cryptoTypeError("scrypt options must be a plain object");
+  }
+  const syms = _getOwnSymbols(options);
+  if (syms.length > 0) {
+    throw _cryptoTypeError("scrypt options must not define symbol properties");
+  }
+  const names = _getOwnNames(options);
+  let optN;
+  let optCost;
+  let optLogN;
+  let optMaxmem;
+  let optR;
+  let optBlockSize;
+  let optP;
+  let optParallelization;
+  let hasN = false;
+  let hasCost = false;
+  let hasLogN = false;
+  let hasMaxmem = false;
+  let hasR = false;
+  let hasBlockSize = false;
+  let hasP = false;
+  let hasParallelization = false;
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    const desc = _getOwnDesc(options, k);
+    if (!desc || !_hasOwn.call(desc, "value")) {
+      throw _cryptoTypeError("scrypt options must not define accessor properties");
+    }
+    const v = desc.value;
+    if (k === "N") { if (v !== undefined) { optN = v; hasN = true; } }
+    else if (k === "cost") { if (v !== undefined) { optCost = v; hasCost = true; } }
+    else if (k === "logN") { if (v !== undefined) { optLogN = v; hasLogN = true; } }
+    else if (k === "maxmem") { if (v !== undefined) { optMaxmem = v; hasMaxmem = true; } }
+    else if (k === "r") { if (v !== undefined) { optR = v; hasR = true; } }
+    else if (k === "blockSize") { if (v !== undefined) { optBlockSize = v; hasBlockSize = true; } }
+    else if (k === "p") { if (v !== undefined) { optP = v; hasP = true; } }
+    else if (k === "parallelization") { if (v !== undefined) { optParallelization = v; hasParallelization = true; } }
+    else { throw _cryptoTypeError("unknown scrypt option: " + k); }
+  }
+  const protoTagDesc = _getOwnDesc(_objectProto, Symbol.toStringTag);
+  const protoHasTag = protoTagDesc && ((_hasOwn.call(protoTagDesc, "value") && protoTagDesc.value !== undefined) || _hasOwn.call(protoTagDesc, "get"));
+  if (!protoHasTag) {
+    let tag = null;
+    try { tag = _objToString.call(options); } catch { tag = null; }
+    if (tag !== null && tag !== "[object Object]") {
+      throw _cryptoTypeError("scrypt options must be a plain object");
+    }
+  }
+  const brandProbe = {};
+  if (_weakMapHas && _brandCall(_weakMapHas, options, brandProbe).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_weakSetHas && _brandCall(_weakSetHas, options, brandProbe).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_mapHas && _brandCall(_mapHas, options, brandProbe).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_setHas && _brandCall(_setHas, options, brandProbe).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_dateGetTime && _brandCall(_dateGetTime, options, undefined).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_abByteLengthGet && _brandCall(_abByteLengthGet, options, undefined).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_sabByteLengthGet && _brandCall(_sabByteLengthGet, options, undefined).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_dvBufferGet && _brandCall(_dvBufferGet, options, undefined).ok) throw _cryptoTypeError("scrypt options must be a plain object");
+  if (_taTagGet) {
+    const taBrand = _brandCall(_taTagGet, options, undefined);
+    if (taBrand.ok && taBrand.value !== undefined) throw _cryptoTypeError("scrypt options must be a plain object");
+  }
+  if (_promiseThen) {
+    let isPromise = false;
+    try { _promiseThen.call(options, _noopBrand, _noopBrand); isPromise = true; } catch { isPromise = false; }
+    if (isPromise) throw _cryptoTypeError("scrypt options must be a plain object");
+  }
+  if (_structuredCloneFn) {
+    let cloneThrew = false;
+    try { _structuredCloneFn(options); } catch { cloneThrew = true; }
+    if (cloneThrew) {
+      const copy = {};
+      if (hasN) copy.N = optN;
+      if (hasCost) copy.cost = optCost;
+      if (hasLogN) copy.logN = optLogN;
+      if (hasMaxmem) copy.maxmem = optMaxmem;
+      if (hasR) copy.r = optR;
+      if (hasBlockSize) copy.blockSize = optBlockSize;
+      if (hasP) copy.p = optP;
+      if (hasParallelization) copy.parallelization = optParallelization;
+      let copyThrew = false;
+      try { _structuredCloneFn(copy); } catch { copyThrew = true; }
+      if (!copyThrew) throw _cryptoTypeError("scrypt options must be a plain object");
+    }
+  }
+  if (!_cloneRejectsExotics && names.length === 0) {
+    throw _cryptoTypeError("scrypt options must be a plain object");
+  }
+  let logNValue;
+  if (hasLogN) {
+    logNValue = Number(optLogN);
+    if (!Number.isInteger(logNValue) || logNValue < 1 || logNValue > 30) {
+      throw new RangeError("logN must be an integer between 1 and 30");
+    }
+  }
+  if (hasMaxmem) {
+    const maxmemValue = Number(optMaxmem);
+    if (!Number.isInteger(maxmemValue) || maxmemValue < 1 || maxmemValue > 67108864) {
+      throw _cryptoError("VAEL_CRYPTO_LIMIT", "maxmem out of range");
+    }
+  }
+  let N;
+  if (hasN) N = Number(optN);
+  else if (hasCost) N = Number(optCost);
+  else if (hasLogN) N = Math.pow(2, logNValue);
+  else N = 16384;
+  const r = hasR ? Number(optR) : (hasBlockSize ? Number(optBlockSize) : 8);
+  const p = hasP ? Number(optP) : (hasParallelization ? Number(optParallelization) : 1);
+  if (!Number.isInteger(N) || N <= 1 || N > 1073741824 || (N & (N - 1)) !== 0) throw new RangeError("N must be a power of 2 > 1");
   if (!Number.isInteger(r) || r < 1) throw new RangeError("r must be a positive integer");
   if (!Number.isInteger(p) || p < 1) throw new RangeError("p must be a positive integer");
+  return { N: N, r: r, p: p };
+}
+
+export function scrypt(password, salt, keyLen, options) {
+  const parsed = _parseScryptOptions(options);
+  const N = parsed.N;
+  const r = parsed.r;
+  const p = parsed.p;
   if (!Number.isInteger(keyLen) || keyLen < 1 || keyLen > 1024) throw new RangeError("keyLen out of range");
+  const pwd = _toInputBytes(password, "password", null);
+  const slt = _toInputBytes(salt, "salt", null);
   const blockBytes = 128 * r;
   const b = pbkdf2("sha256", pwd, slt, 1, p * blockBytes);
   for (let i = 0; i < p; i += 1) _scryptROMix(b, i * blockBytes, r, N);
@@ -4323,6 +4743,7 @@ export const EXE_EXT = WINDOWS ? ".exe" : "";
 """
 
 pub const MOD_EXEC_JS: str = """
+import _nodeProcess from "node:process";
 const _defineProp = Object.defineProperty;
 const _freeze = Object.freeze;
 const _op = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
@@ -4357,22 +4778,210 @@ function _execInvalidArg(msg) {
   return new CommandError(msg, "VAEL_EXEC_INVALID_ARGUMENT");
 }
 
+const _getOwnDescE = Object.getOwnPropertyDescriptor;
+const _getOwnNamesE = Object.getOwnPropertyNames;
+const _getOwnSymsE = Object.getOwnPropertySymbols;
+const _getProtoE = Object.getPrototypeOf;
+const _reflectApplyE = Reflect.apply;
+let _cachedSelfExe = null;
+
+function _isProxyE(v) {
+  try {
+    const hub = globalThis[Symbol.for("vael.telemetry.internal")];
+    return Boolean(hub && typeof hub.isProxy === "function" && hub.isProxy(v));
+  } catch {
+    return false;
+  }
+}
+
+function _snapshotOptions(options, allowed) {
+  const out = { __proto__: null };
+  if (options === undefined || options === null) return out;
+  if (typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (_isProxyE(options)) throw new TypeError("options must be a plain object");
+  const proto = _getProtoE(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (_getOwnSymsE(options).length > 0) {
+    throw new TypeError("options must not contain symbol keys");
+  }
+  const names = _getOwnNamesE(options);
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    const desc = _getOwnDescE(options, k);
+    if (!desc || !("value" in desc) || !desc.enumerable) {
+      throw new TypeError("Option '" + k + "' must be an enumerable data property");
+    }
+    if (allowed && allowed[k] !== 1) {
+      throw _execInvalidArg("Unknown option: " + k);
+    }
+    out[k] = desc.value;
+  }
+  return out;
+}
+
+function _optsIsDefault(o) {
+  if (o === undefined || o === null) return true;
+  if (typeof o !== "object" || Array.isArray(o)) return false;
+  if (_isProxyE(o)) return false;
+  try {
+    return _getOwnNamesE(o).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function _realAborted(signal) {
+  if (!signal || (typeof signal !== "object" && typeof signal !== "function")) return false;
+  let cur = null;
+  try { cur = _getProtoE(signal); } catch { cur = null; }
+  while (cur) {
+    let desc = null;
+    try { desc = _getOwnDescE(cur, "aborted"); } catch { desc = null; }
+    if (desc) {
+      if ("value" in desc) return Boolean(desc.value);
+      if (typeof desc.get === "function") {
+        try { return Boolean(_reflectApplyE(desc.get, signal, [])); } catch { return false; }
+      }
+      break;
+    }
+    try { cur = _getProtoE(cur); } catch { break; }
+  }
+  let own = null;
+  try { own = _getOwnDescE(signal, "aborted"); } catch {}
+  if (own && "value" in own) return Boolean(own.value);
+  try { return Boolean(signal.aborted); } catch { return false; }
+}
+
+function _realSignalMethod(signal, name) {
+  let cur = null;
+  try { cur = _getProtoE(signal); } catch { cur = null; }
+  while (cur) {
+    let desc = null;
+    try { desc = _getOwnDescE(cur, name); } catch { desc = null; }
+    if (desc) {
+      if ("value" in desc && typeof desc.value === "function") return desc.value;
+      if (typeof desc.get === "function") {
+        try {
+          const v = _reflectApplyE(desc.get, signal, []);
+          if (typeof v === "function") return v;
+        } catch {}
+      }
+      break;
+    }
+    try { cur = _getProtoE(cur); } catch { break; }
+  }
+  let own = null;
+  try { own = _getOwnDescE(signal, name); } catch {}
+  if (own && "value" in own && typeof own.value === "function") return own.value;
+  return null;
+}
+
+function _selfExePath() {
+  if (_cachedSelfExe) return _cachedSelfExe;
+  const candidates = [];
+  try {
+    const gp = globalThis.process;
+    if (gp && typeof gp.execPath === "string" && gp.execPath.length > 0) candidates.push(gp.execPath);
+    if (gp && Array.isArray(gp.argv) && gp.argv.length > 0 && typeof gp.argv[0] === "string" && gp.argv[0].length > 0) candidates.push(gp.argv[0]);
+  } catch {}
+  try {
+    if (_nodeProcess && typeof _nodeProcess.execPath === "string" && _nodeProcess.execPath.length > 0) candidates.push(_nodeProcess.execPath);
+    if (_nodeProcess && Array.isArray(_nodeProcess.argv) && _nodeProcess.argv.length > 0 && typeof _nodeProcess.argv[0] === "string" && _nodeProcess.argv[0].length > 0) candidates.push(_nodeProcess.argv[0]);
+  } catch {}
+  let procExe = null;
+  if (_op && !_isWin) {
+    try {
+      const raw = _op(37, "proc");
+      if (typeof raw === "string" && raw.length > 0) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.exe === "string" && parsed.exe.length > 0) procExe = parsed.exe;
+      }
+    } catch {}
+  }
+  for (let i = 0; i < candidates.length; i += 1) {
+    const c = candidates[i];
+    if (c === "/proc/self/exe") continue;
+    if (procExe && c !== procExe) {
+      try {
+        if (_isExistingFile(c)) { _cachedSelfExe = c; return c; }
+      } catch {}
+      continue;
+    }
+    _cachedSelfExe = c;
+    return c;
+  }
+  if (procExe) { _cachedSelfExe = procExe; return procExe; }
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (candidates[i] !== "/proc/self/exe") { _cachedSelfExe = candidates[i]; return candidates[i]; }
+  }
+  return _isWin ? "vjs.exe" : "/proc/self/exe";
+}
+
+const _BS = String.fromCharCode(92);
+
+function _normStr(s) {
+  if (typeof s === "string") return s;
+  if (s !== null && typeof s === "object" && s instanceof String) return String(s);
+  return s;
+}
+
+function _stripTrailingNul(s) {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function _hasNul(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) === 0) return true;
+  }
+  return false;
+}
+
 function _validateArgStr(s, label) {
-  if (typeof s !== "string" || s.indexOf("\\0") !== -1) {
+  const v = _normStr(s);
+  if (typeof v !== "string") {
     throw _execInvalidArg("Invalid " + label);
   }
-  return s;
+  const t = _stripTrailingNul(v);
+  if (_hasNul(t)) {
+    throw _execInvalidArg("Invalid " + label);
+  }
+  return t;
 }
 
 function _validateNonEmpty(s, label) {
-  if (typeof s !== "string" || s.length === 0 || s.indexOf("\\0") !== -1) {
+  const v = _normStr(s);
+  if (typeof v !== "string") {
     throw _execInvalidArg("Invalid " + label);
   }
-  return s;
+  const t = _stripTrailingNul(v);
+  if (t.length === 0 || _hasNul(t)) {
+    throw _execInvalidArg("Invalid " + label);
+  }
+  return t;
+}
+
+function _hasSep(s) {
+  return s.indexOf("/") !== -1 || s.indexOf(_BS) !== -1;
 }
 
 function _quoteCmdArg(s) {
-  return '"' + String(s).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"') + '"';
+  const str = String(s);
+  if (str.length > 0 && str.charCodeAt(str.length - 1) === 92) {
+    throw _execInvalidArg("Invalid arg: trailing backslash cannot be quoted");
+  }
+  let out = '"';
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '"') out += _BS + ch;
+    else out += ch;
+  }
+  return out + '"';
 }
 
 function _shQuote(s) {
@@ -4397,7 +5006,16 @@ function _isExistingFile(p) {
 }
 
 export function splitArgs(input) {
-  const s = String(input);
+  const s = _normStr(input);
+  if (typeof s !== "string") {
+    throw _execInvalidArg("splitArgs input must be a string");
+  }
+  if (s.length > 262144) {
+    throw _execInvalidArg("splitArgs input exceeds maximum length");
+  }
+  if (_hasNul(s)) {
+    throw _execInvalidArg("splitArgs input must not contain NUL");
+  }
   const out = [];
   let cur = "";
   let quote = null;
@@ -4437,12 +5055,17 @@ export function splitArgs(input) {
     cur += ch;
     hasToken = true;
   }
+  if (quote !== null) {
+    throw _execInvalidArg("splitArgs input has an unclosed quote");
+  }
   if (hasToken) out.push(cur);
+  if (out.length === 0) {
+    throw _execInvalidArg("empty command line");
+  }
   return out;
 }
 
-export function whichAllSync(name) {
-  const n = _validateNonEmpty(name, "executable name");
+function _whichAllSyncIn(name, pathEnv) {
   const results = [];
   const seen = new Set();
   const addIfFile = (candidate) => {
@@ -4451,17 +5074,16 @@ export function whichAllSync(name) {
       results.push(candidate);
     }
   };
-  if (n.indexOf("/") !== -1 || n.indexOf("\\\\") !== -1) {
-    addIfFile(n);
+  if (_hasSep(name)) {
+    addIfFile(name);
     return results;
   }
-  const pathEnv = _envGet("PATH") || "";
-  const dirs = pathEnv.split(_pathSep);
+  const dirs = String(pathEnv || "").split(_pathSep);
   const exts = _isWin ? ((_envGet("PATHEXT") || ".EXE;.CMD;.BAT;.COM").split(";")) : [""];
   for (let i = 0; i < dirs.length; i += 1) {
     const dir = dirs[i];
     if (!dir) continue;
-    const base = dir.endsWith("/") || dir.endsWith("\\\\") ? dir + n : dir + _dirSep + n;
+    const base = dir.endsWith("/") || dir.endsWith(_BS) ? dir + name : dir + _dirSep + name;
     if (_isWin) {
       addIfFile(base);
       for (let j = 0; j < exts.length; j += 1) {
@@ -4473,6 +5095,12 @@ export function whichAllSync(name) {
   }
   return results;
 }
+
+export function whichAllSync(name) {
+  const n = name === undefined ? _selfExePath() : _validateNonEmpty(name, "executable name");
+  return _whichAllSyncIn(n, _envGet("PATH") || "");
+}
+
 
 export function whichSync(name) {
   const all = whichAllSync(name);
@@ -4487,14 +5115,21 @@ export async function which(name) {
   return whichSync(name);
 }
 
+function _attachTrim(arr) {
+  try {
+    _defineProp(arr, "trim", { __proto__: null, value: function () { return _dec.decode(arr).trim(); }, writable: true, configurable: true, enumerable: false });
+  } catch {}
+  return arr;
+}
+
 export class Output {
   constructor(code, stdout, stderr, signal = null, timedOut = false) {
     this.code = Number(code);
     this.success = !timedOut && this.code === 0;
     this.signal = signal;
     this.timedOut = Boolean(timedOut);
-    this.stdout = stdout instanceof Uint8Array ? stdout : _enc.encode(String(stdout || ""));
-    this.stderr = stderr instanceof Uint8Array ? stderr : _enc.encode(String(stderr || ""));
+    this.stdout = _attachTrim(stdout instanceof Uint8Array ? stdout : _enc.encode(String(stdout || "")));
+    this.stderr = _attachTrim(stderr instanceof Uint8Array ? stderr : _enc.encode(String(stderr || "")));
   }
   text() {
     return _dec.decode(this.stdout);
@@ -4520,7 +5155,7 @@ export class Output {
     if (!this.success) {
       const msg = this.timedOut
         ? "Command timed out"
-        : ("Command exited with code " + this.code + (this.errorText().trim() ? ": " + this.errorText().trim() : ""));
+        : ("Command failed with exit code " + this.code + (this.errorText().trim() ? ": " + this.errorText().trim() : ""));
       throw new CommandError(msg, this.timedOut ? "VAEL_EXEC_TIMEOUT" : "VAEL_EXEC_FAILED", this);
     }
     return this;
@@ -4658,12 +5293,193 @@ function _fireLoggers(file, args, mode, optLogger, instLoggers) {
   }
 }
 
-function _resolveProgram(prog) {
-  const p = _validateNonEmpty(prog, "command");
-  const fromPf = pathFinder.findExeSync(p);
-  if (fromPf) return fromPf;
-  const fromPath = whichSync(p);
-  if (fromPath) return fromPath;
+function _validateStdinValue(v) {
+  if (v === undefined) return undefined;
+  if (typeof v === "string") {
+    if (v === "inherit" || v === "piped" || v === "null") return v;
+    throw _execInvalidArg("stdio mode must be 'inherit', 'piped', or 'null'; pass literal bytes as { data }");
+  }
+  if (v instanceof Uint8Array) return { data: v };
+  if (v && typeof v === "object") {
+    if (!("data" in v)) throw _execInvalidArg("stdin must be a mode or { data }");
+    const d = v.data;
+    if (typeof d === "string" || d instanceof Uint8Array) return { data: d };
+    throw _execInvalidArg("stdin data must be a string or Uint8Array");
+  }
+  throw _execInvalidArg("stdin must be a mode or { data }");
+}
+
+function _validateStdioMode(v, label) {
+  if (v === undefined) return undefined;
+  if (v === "inherit" || v === "piped" || v === "null") return v;
+  throw _execInvalidArg(label + " mode must be 'inherit', 'piped', or 'null'");
+}
+
+function _validateMaxOutputBytes(v) {
+  if (v === undefined) return undefined;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+    throw _execInvalidArg("maxOutputBytes must be a positive integer");
+  }
+  return v;
+}
+
+function _applyEnvEntry(cfg, key, val) {
+  const k = _validateNonEmpty(key, "env key");
+  if (k.indexOf("=") !== -1) throw _execInvalidArg("env key must not contain '='");
+  if (val === undefined) {
+    cfg.envSet.delete(k);
+    cfg.envRemove.add(k);
+  } else {
+    const v = _validateArgStr(String(val), "env value");
+    cfg.envRemove.delete(k);
+    cfg.envSet.set(k, v);
+  }
+}
+
+const _EXEC_ALLOWED_OPTS = { __proto__: null, cwd: 1, clearEnv: 1, envClear: 1, env: 1, envRemove: 1, stdin: 1, stdout: 1, stderr: 1, timeout: 1, timeoutMs: 1, killGrace: 1, killGraceMs: 1, killSignal: 1, maxOutputBytes: 1, signal: 1, log: 1 };
+
+function _applyExecOptions(cfg, options) {
+  if (options === undefined || options === null || Array.isArray(options)) return { __proto__: null };
+  const snap = _snapshotOptions(options, _EXEC_ALLOWED_OPTS);
+  if (snap.cwd !== undefined) cfg.cwd = snap.cwd;
+  if (snap.clearEnv === true || snap.envClear === true) {
+    cfg.envClear = true;
+    cfg.envSet.clear();
+    cfg.envRemove.clear();
+  }
+  if (snap.env !== undefined && snap.env !== null) {
+    const envObj = snap.env;
+    if (typeof envObj !== "object" || Array.isArray(envObj)) throw new TypeError("options.env must be a plain object");
+    if (_isProxyE(envObj)) throw new TypeError("options.env must be a plain object");
+    const envProto = _getProtoE(envObj);
+    if (envProto !== Object.prototype && envProto !== null) throw new TypeError("options.env must be a plain object");
+    if (_getOwnSymsE(envObj).length > 0) throw new TypeError("options.env must not contain symbol keys");
+    const ekeys = _getOwnNamesE(envObj);
+    for (let i = 0; i < ekeys.length; i += 1) {
+      const k = ekeys[i];
+      const desc = _getOwnDescE(envObj, k);
+      if (!desc || !("value" in desc) || !desc.enumerable) {
+        throw new TypeError("Option env '" + k + "' must be an enumerable data property");
+      }
+      _applyEnvEntry(cfg, k, desc.value);
+    }
+  }
+  if (snap.envRemove !== undefined) {
+    const list = Array.isArray(snap.envRemove) ? snap.envRemove : [snap.envRemove];
+    for (let i = 0; i < list.length; i += 1) {
+      _applyEnvEntry(cfg, list[i], undefined);
+    }
+  }
+  if (snap.stdin !== undefined) cfg.stdin = _validateStdinValue(snap.stdin);
+  if (snap.stdout !== undefined) cfg.stdoutMode = _validateStdioMode(snap.stdout, "stdout");
+  if (snap.stderr !== undefined) cfg.stderrMode = _validateStdioMode(snap.stderr, "stderr");
+  const t = snap.timeout !== undefined ? snap.timeout : snap.timeoutMs;
+  if (t !== undefined) cfg.timeout = t;
+  const kg = snap.killGrace !== undefined ? snap.killGrace : snap.killGraceMs;
+  if (kg !== undefined) cfg.killGrace = kg;
+  if (snap.killSignal !== undefined) cfg.killSignal = snap.killSignal;
+  if (snap.maxOutputBytes !== undefined) cfg.maxOutputBytes = _validateMaxOutputBytes(snap.maxOutputBytes);
+  if (snap.signal !== undefined && snap.signal !== null) cfg.signal = snap.signal;
+  return snap;
+}
+
+function _newCfg() {
+  return {
+    cwd: undefined,
+    envClear: false,
+    envSet: new Map(),
+    envRemove: new Set(),
+    stdin: undefined,
+    stdoutMode: undefined,
+    stderrMode: undefined,
+    timeout: undefined,
+    killGrace: undefined,
+    killSignal: undefined,
+    maxOutputBytes: undefined,
+    signal: undefined,
+  };
+}
+
+function _cfgFromCommand(command) {
+  const cfg = _newCfg();
+  cfg.cwd = command._cwd;
+  cfg.envClear = command._envClear;
+  cfg.envSet = new Map(command._envSet);
+  cfg.envRemove = new Set(command._envRemove);
+  cfg.stdin = command._stdin;
+  cfg.stdoutMode = command._stdoutMode;
+  cfg.stderrMode = command._stderrMode;
+  cfg.timeout = command._timeout;
+  cfg.killGrace = command._killGrace;
+  cfg.killSignal = command._killSignal;
+  cfg.maxOutputBytes = command._maxOutputBytes;
+  cfg.signal = command._signal;
+  return cfg;
+}
+
+function _envHasPath(setLike) {
+  for (const k of setLike) {
+    const ks = String(k);
+    if (ks === "PATH" || ks.toUpperCase() === "PATH") return true;
+  }
+  return false;
+}
+
+function _effectiveChildPath(cfg) {
+  if (!cfg) return { touched: false, value: undefined };
+  if (cfg.envSet) {
+    for (const entry of cfg.envSet.entries()) {
+      const ks = String(entry[0]);
+      if (ks === "PATH" || ks.toUpperCase() === "PATH") return { touched: true, value: entry[1] };
+    }
+  }
+  if (cfg.envRemove && _envHasPath(cfg.envRemove)) return { touched: true, value: undefined };
+  if (cfg.envClear) return { touched: true, value: undefined };
+  return { touched: false, value: undefined };
+}
+
+function _isVaelPermissionDenied(err) {
+  if (err === null || err === undefined) return false;
+  try {
+    if (err.code === "VAEL_PERMISSION_DENIED") return true;
+  } catch {}
+  try {
+    return String(err).indexOf("VAEL_PERMISSION_DENIED") !== -1;
+  } catch {
+    return false;
+  }
+}
+
+function _resolveProgram(prog, cfg) {
+  const p = prog === undefined ? _selfExePath() : _validateNonEmpty(prog, "command");
+  const eff = _effectiveChildPath(cfg);
+  if (eff.touched) {
+    if (_hasSep(p)) {
+      if (_isExistingFile(p)) return p;
+      throw new NotFoundOnPathError(p);
+    }
+    if (eff.value) {
+      const found = _whichAllSyncIn(p, eff.value);
+      if (found.length > 0) return found[0];
+    }
+    throw new NotFoundOnPathError(p);
+  }
+  try {
+    const fromPf = pathFinder.findExeSync(p);
+    if (fromPf) return fromPf;
+    const fromPath = whichSync(p);
+    if (fromPath) return fromPath;
+  } catch (err) {
+    // Granular permissions: PATH lookup (env) or stat of PATH dirs (read)
+    // may be denied even when `run` allows the program. Fall back to the
+    // bare program name and let __vael_op(17, ...) perform the `run`
+    // permission check (propagating its VAEL_PERMISSION_DENIED verbatim).
+    // Only when env is not cleared and no custom PATH env op is set;
+    // clearEnv / custom PATH above still throw NotFoundOnPathError.
+    const noCustomPathOp = !eff.touched && (!cfg || (!cfg.envClear && !cfg.clearEnv));
+    if (noCustomPathOp && _isVaelPermissionDenied(err)) return p;
+    throw err;
+  }
   throw new NotFoundOnPathError(p);
 }
 
@@ -4749,19 +5565,55 @@ function _runDirectOrWrapped(file, args, cfg) {
 
 export class Command {
   constructor(program, args = [], options = {}) {
-    this._program = _validateNonEmpty(program, "command");
-    this._args = [];
-    if (Array.isArray(args)) {
-      for (let i = 0; i < args.length; i += 1) this._args.push(_validateArgStr(args[i], "arg"));
+    let prog = program;
+    let initialArgs = [];
+    let opts = options;
+    if (Array.isArray(program)) {
+      if (program.length === 0) throw _execInvalidArg("Invalid command");
+      prog = program[0];
+      initialArgs = program.slice(1);
+      if (Array.isArray(args)) {
+        initialArgs = initialArgs.concat(args);
+      } else if (args && typeof args === "object") {
+        if (_optsIsDefault(opts)) opts = args;
+      }
+    } else if (program === undefined) {
+      prog = undefined;
+      if (Array.isArray(args)) {
+        initialArgs = args.slice();
+      } else if (args && typeof args === "object") {
+        if (_optsIsDefault(opts)) opts = args;
+      }
+    } else if (typeof _normStr(program) === "string" && !(Array.isArray(args) && args.length > 0)) {
+      const tokens = splitArgs(_normStr(program));
+      prog = tokens[0];
+      initialArgs = tokens.slice(1);
+      if (Array.isArray(args)) {
+        initialArgs = initialArgs.concat(args);
+      } else if (args && typeof args === "object") {
+        if (_optsIsDefault(opts)) opts = args;
+      }
+    } else if (Array.isArray(args)) {
+      initialArgs = args.slice();
     }
-    this._cwd = options && options.cwd !== undefined ? options.cwd : undefined;
-    this._envClear = false;
-    this._envSet = new Map();
-    this._envRemove = new Set();
-    this._stdin = options && options.stdin !== undefined ? options.stdin : undefined;
-    this._timeout = options && options.timeout !== undefined ? options.timeout : undefined;
-    this._killGrace = options && options.killGrace !== undefined ? options.killGrace : undefined;
-    this._optLog = options && typeof options.log === "function" ? options.log : null;
+    this._program = prog === undefined ? undefined : _validateNonEmpty(prog, "command");
+    this._args = [];
+    for (let i = 0; i < initialArgs.length; i += 1) this._args.push(_validateArgStr(initialArgs[i], "arg"));
+    const cfg = _newCfg();
+    const _snap = _applyExecOptions(cfg, opts);
+    this._cwd = cfg.cwd;
+    this._envClear = cfg.envClear;
+    this._envSet = cfg.envSet;
+    this._envRemove = cfg.envRemove;
+    this._stdin = cfg.stdin;
+    this._stdoutMode = cfg.stdoutMode;
+    this._stderrMode = cfg.stderrMode;
+    this._timeout = cfg.timeout;
+    this._killGrace = cfg.killGrace;
+    this._killSignal = cfg.killSignal;
+    this._maxOutputBytes = cfg.maxOutputBytes;
+    this._signal = cfg.signal;
+    this._optLog = _snap && typeof _snap.log === "function" ? _snap.log : null;
     this._loggers = [];
   }
   arg(value) {
@@ -4807,6 +5659,34 @@ export class Command {
     this._envRemove.clear();
     return this;
   }
+  stdin(modeOrData) {
+    this._stdin = _validateStdinValue(modeOrData);
+    return this;
+  }
+  stdout(mode) {
+    this._stdoutMode = _validateStdioMode(mode, "stdout");
+    return this;
+  }
+  stderr(mode) {
+    this._stderrMode = _validateStdioMode(mode, "stderr");
+    return this;
+  }
+  timeout(ms) {
+    this._timeout = ms;
+    return this;
+  }
+  maxOutputBytes(n) {
+    this._maxOutputBytes = _validateMaxOutputBytes(n);
+    return this;
+  }
+  killSignal(sig) {
+    this._killSignal = sig;
+    return this;
+  }
+  killGrace(ms) {
+    this._killGrace = ms;
+    return this;
+  }
   log(fn) {
     if (typeof fn !== "function") throw new TypeError("log must be a function");
     this.addLogger(fn);
@@ -4826,18 +5706,21 @@ export class Command {
     return [this._program, ...this._args];
   }
   _execute(mode, overrideOpts) {
-    const file = _resolveProgram(this._program);
+    const cfg = _cfgFromCommand(this);
+    if (overrideOpts && typeof overrideOpts === "object") _applyExecOptions(cfg, overrideOpts);
+    if (cfg.stdin === "piped") {
+      throw _execInvalidArg("stdin piped is not supported for one-shot exec; use spawn");
+    }
+    if (cfg.signal && _realAborted(cfg.signal)) {
+      throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+    }
+    const file = _resolveProgram(this._program, cfg);
     _fireLoggers(file, this._args, mode, this._optLog, this._loggers);
-    const cfg = {
-      cwd: overrideOpts && overrideOpts.cwd !== undefined ? overrideOpts.cwd : this._cwd,
-      envClear: this._envClear,
-      envSet: this._envSet,
-      envRemove: this._envRemove,
-      stdin: overrideOpts && overrideOpts.stdin !== undefined ? overrideOpts.stdin : this._stdin,
-      timeout: overrideOpts && overrideOpts.timeout !== undefined ? overrideOpts.timeout : this._timeout,
-      killGrace: overrideOpts && overrideOpts.killGrace !== undefined ? overrideOpts.killGrace : this._killGrace,
-    };
-    return _runDirectOrWrapped(file, this._args, cfg);
+    const out = _runDirectOrWrapped(file, this._args, cfg);
+    if (cfg.maxOutputBytes !== undefined && out.stdout.length + out.stderr.length > cfg.maxOutputBytes) {
+      throw new CommandError("Output exceeds maxOutputBytes", "VAEL_EXEC_OUTPUT_TOO_LARGE", out);
+    }
+    return out;
   }
   execSync(opts) { return this._execute("execSync", opts); }
   outputSync(opts) { return this._execute("execSync", opts); }
@@ -4868,33 +5751,34 @@ function _toCommand(input, options) {
     if (input.length === 0) throw _execInvalidArg("Command array must not be empty");
     return new Command(input[0], input.slice(1), options);
   }
+  if (typeof _normStr(input) === "string" || input === undefined) {
+    return new Command(input, options);
+  }
   throw _execInvalidArg("Expected Command, argv array, or command string");
 }
 
-export function execSync(commandInput, options) {
-  if (typeof commandInput === "string") {
-    const raw = JSON.parse(_op(17, commandInput));
-    return {
-      code: Number(raw.code),
-      stdout: String(raw.stdout || ""),
-      stderr: String(raw.stderr || ""),
-      success: Number(raw.code) === 0,
-      signal: null,
-      timedOut: false,
-    };
+export function execSync(commandInput, options, extraOptions) {
+  if (extraOptions !== undefined) {
+    return new Command(commandInput, options, extraOptions).execSync();
   }
   return _toCommand(commandInput, options).execSync(options);
 }
 
-export async function exec(commandInput, options) {
-  return execSync(commandInput, options);
+export async function exec(commandInput, options, extraOptions) {
+  return execSync(commandInput, options, extraOptions);
 }
 
-export function runSync(commandInput, options) {
+export function runSync(commandInput, options, extraOptions) {
+  if (extraOptions !== undefined) {
+    return new Command(commandInput, options, extraOptions).runSync();
+  }
   return _toCommand(commandInput, options).runSync(options);
 }
 
-export async function run(commandInput, options) {
+export async function run(commandInput, options, extraOptions) {
+  if (extraOptions !== undefined) {
+    return new Command(commandInput, options, extraOptions).run();
+  }
   return _toCommand(commandInput, options).run(options);
 }
 
@@ -4905,14 +5789,20 @@ export class ChildProcess {
   constructor(command, options) {
     this._command = command;
     this._options = options || {};
+    this._cfg = _cfgFromCommand(command);
+    _applyExecOptions(this._cfg, this._options);
     this.pid = _nextChildPid++;
     this._killed = false;
     this._killSignal = null;
     this._result = null;
+    this._disposed = false;
     this._stdoutOff = 0;
     this._stderrOff = 0;
-    this._file = _resolveProgram(command._program);
+    this._file = _resolveProgram(command._program, this._cfg);
     _fireLoggers(this._file, command._args, "spawn", command._optLog, command._loggers);
+  }
+  _disposedError() {
+    return new CommandError("child process handle is disposed", "VAEL_EXEC_INVALID_ARGUMENT");
   }
   _ensureOutput() {
     if (this._result) return this._result;
@@ -4920,33 +5810,84 @@ export class ChildProcess {
       this._result = new Output(-1, new Uint8Array(0), new Uint8Array(0), this._killSignal || "SIGKILL", false);
       return this._result;
     }
-    this._result = _runDirectOrWrapped(this._file, this._command._args, {
-      cwd: this._options.cwd !== undefined ? this._options.cwd : this._command._cwd,
-      envClear: this._command._envClear,
-      envSet: this._command._envSet,
-      envRemove: this._command._envRemove,
-      stdin: this._options.stdin !== undefined ? this._options.stdin : this._command._stdin,
-      timeout: this._options.timeout !== undefined ? this._options.timeout : this._command._timeout,
-      killGrace: this._options.killGrace !== undefined ? this._options.killGrace : this._command._killGrace,
-    });
+    this._result = _runDirectOrWrapped(this._file, this._command._args, this._cfg);
     return this._result;
   }
   kill(signal = "SIGTERM") {
+    if (this._disposed) throw this._disposedError();
     this._killed = true;
     this._killSignal = String(signal);
   }
-  async wait() {
-    const out = this._ensureOutput();
+  tryWait() {
+    if (this._disposed) throw this._disposedError();
+    if (this._result) {
+      return { success: this._result.success, code: this._result.code, signal: this._result.signal, timedOut: this._result.timedOut };
+    }
+    if (this._killed) {
+      return { success: false, code: -1, signal: this._killSignal || "SIGKILL", timedOut: false };
+    }
+    return null;
+  }
+  _waitWithSignal(options) {
+    if (this._disposed) throw this._disposedError();
+    const snap = _snapshotOptions(options, { __proto__: null, signal: 1 });
+    const signal = snap.signal;
+    if (signal === undefined || signal === null) {
+      return this._ensureOutput();
+    }
+    if (typeof signal !== "object" && typeof signal !== "function") {
+      throw new TypeError("options.signal must be an AbortSignal");
+    }
+    if (_realAborted(signal)) {
+      throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+    }
+    const realAdd = _realSignalMethod(signal, "addEventListener");
+    const realRemove = _realSignalMethod(signal, "removeEventListener");
+    let handler = null;
+    if (realAdd) {
+      handler = function () {};
+      try { _reflectApplyE(realAdd, signal, ["abort", handler, { once: true }]); } catch { handler = null; }
+    }
+    try {
+      if (_realAborted(signal)) {
+        throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+      }
+      const out = this._ensureOutput();
+      if (_realAborted(signal)) {
+        throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+      }
+      return out;
+    } finally {
+      if (handler && realRemove) {
+        try { _reflectApplyE(realRemove, signal, ["abort", handler]); } catch {}
+      }
+    }
+  }
+  async wait(options) {
+    if (this._disposed) throw this._disposedError();
+    const out = this._waitWithSignal(options);
     return { success: out.success, code: out.code, signal: out.signal, timedOut: out.timedOut };
   }
-  async waitWithOutput() {
-    return this._ensureOutput();
+  async waitWithOutput(options) {
+    return this._waitWithSignal(options);
+  }
+  async output(options) {
+    return this.waitWithOutput(options);
   }
   _readStream(which, maxBytes, options) {
-    const signal = options && options.signal ? options.signal : null;
-    if (signal && signal.aborted) {
+    if (this._disposed) return Promise.reject(this._disposedError());
+    let signal = null;
+    try {
+      const snap = _snapshotOptions(options, { __proto__: null, signal: 1 });
+      signal = snap.signal ? snap.signal : null;
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (signal && _realAborted(signal)) {
       return Promise.reject(new CommandError("Read aborted", "VAEL_EXEC_ABORTED"));
     }
+    const realAdd = signal ? _realSignalMethod(signal, "addEventListener") : null;
+    const realRemove = signal ? _realSignalMethod(signal, "removeEventListener") : null;
     return new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
@@ -4956,12 +5897,12 @@ export class ChildProcess {
         if (timer !== null) clearTimeout(timer);
         reject(new CommandError("Read aborted", "VAEL_EXEC_ABORTED"));
       };
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      if (signal && realAdd) { try { _reflectApplyE(realAdd, signal, ["abort", onAbort, { once: true }]); } catch {} }
       const delay = signal ? 100 : 0;
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        if (signal) signal.removeEventListener("abort", onAbort);
+        if (signal && realRemove) { try { _reflectApplyE(realRemove, signal, ["abort", onAbort]); } catch {} }
         const out = this._ensureOutput();
         const buf = which === "stdout" ? out.stdout : out.stderr;
         const off = which === "stdout" ? this._stdoutOff : this._stderrOff;
@@ -4980,6 +5921,17 @@ export class ChildProcess {
   readStderr(maxBytes, options) {
     return this._readStream("stderr", maxBytes, options);
   }
+}
+
+if (typeof Symbol.asyncDispose === "symbol") {
+  ChildProcess.prototype[Symbol.asyncDispose] = async function () {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (!this._result && !this._killed) {
+      this._killed = true;
+      this._killSignal = "SIGKILL";
+    }
+  };
 }
 
 export function spawn(commandInput, options) {
@@ -5007,6 +5959,10 @@ export class FileLock {
 
 if (typeof Symbol.dispose === "symbol") {
   FileLock.prototype[Symbol.dispose] = function () { this.unlock(); };
+}
+
+if (typeof Symbol.asyncDispose === "symbol") {
+  FileLock.prototype[Symbol.asyncDispose] = async function () { this.unlock(); };
 }
 
 export function lockFileSync(path, options = {}) {

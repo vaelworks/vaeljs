@@ -1,0 +1,804 @@
+/// Built-in `vael:cron` ES module (UTC five-field cron parser and scheduler).
+namespace vaeljs.builtins
+
+/// Built-in `vael:cron` ES module source.
+pub const MOD_CRON_JS: str = """
+// Engine-neutral vael:cron module (UTC five-field cron).
+const _Error = Error;
+const _TypeError = TypeError;
+const _RangeError = RangeError;
+const _Date = Date;
+const _PromiseCtor = Promise;
+const _freeze = Object.freeze;
+const _defineProperty = Object.defineProperty;
+const _objectKeys = Object.keys;
+const _isFinite = Number.isFinite;
+const _apply = Reflect.apply;
+const _charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+const _getTime = Function.prototype.call.bind(Date.prototype.getTime);
+const _promiseThen = Function.prototype.call.bind(Promise.prototype.then);
+const _dateNow = Date.now;
+const _disposeSymbol = typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
+
+const MAX_EXPRESSION_BYTES = 512;
+const MAX_JOBS = 1024;
+const MAX_DATE_MS = 8640000000000000;
+const MS_PER_MINUTE = 60000;
+const MS_PER_DAY = 86400000;
+const MAX_SEARCH_DAYS = 36600;
+const MAX_WAIT_SLICE_MS = 60000;
+const MAX_THENABLE_DEPTH = 16;
+
+let liveJobs = 0;
+
+export class CronError extends _Error {
+  constructor(code, message) {
+    super(message);
+    _defineProperty(this, "name", {
+      __proto__: null,
+      value: "CronError",
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    _defineProperty(this, "code", {
+      __proto__: null,
+      value: code,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+}
+
+function cronErr(code, message) {
+  return new CronError(code, message);
+}
+
+function utf8Exceeds(text, limit) {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = _charCodeAt(text, index);
+    let add;
+    if (code < 0x80) add = 1;
+    else if (code < 0x800) add = 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? _charCodeAt(text, index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        add = 4;
+        index += 1;
+      } else add = 3;
+    } else add = 3;
+    bytes += add;
+    if (bytes > limit) return true;
+  }
+  return false;
+}
+
+function requireExpression(expression) {
+  if (typeof expression !== "string") {
+    throw new _TypeError("cron expression must be a string");
+  }
+  if (utf8Exceeds(expression, MAX_EXPRESSION_BYTES)) {
+    throw cronErr(
+      "VAEL_CRON_EXPRESSION_LENGTH",
+      "the cron expression exceeds the " + MAX_EXPRESSION_BYTES + "-byte limit",
+    );
+  }
+}
+
+function parseAfter(after) {
+  if (after === undefined) return _dateNow();
+  if (typeof after === "number") {
+    if (!_isFinite(after)) {
+      throw new _RangeError("after must be a finite epoch millisecond number");
+    }
+    if (after > MAX_DATE_MS || after < -MAX_DATE_MS) {
+      throw new _RangeError("after must be within the JavaScript Date range");
+    }
+    return after;
+  }
+  if (after !== null && typeof after === "object") {
+    let time;
+    try {
+      time = _getTime(after);
+    } catch {
+      throw new _TypeError("after must be a Date or an epoch millisecond number");
+    }
+    if (!_isFinite(time)) {
+      throw new _RangeError("after is an invalid Date");
+    }
+    return time;
+  }
+  throw new _TypeError("after must be a Date or an epoch millisecond number");
+}
+
+// Field specs: minute hour day-of-month month day-of-week
+const FIELD_SPECS = [
+  { min: 0, max: 59, index: 1, name: "minute" },
+  { min: 0, max: 23, index: 2, name: "hour" },
+  { min: 1, max: 31, index: 3, name: "day-of-month" },
+  { min: 1, max: 12, index: 4, name: "month" },
+  { min: 0, max: 7, index: 5, name: "day-of-week" },
+];
+const MONTH_NAMES = [
+  ["JAN", "JANUARY", 1],
+  ["FEB", "FEBRUARY", 2],
+  ["MAR", "MARCH", 3],
+  ["APR", "APRIL", 4],
+  ["MAY", "MAY", 5],
+  ["JUN", "JUNE", 6],
+  ["JUL", "JULY", 7],
+  ["AUG", "AUGUST", 8],
+  ["SEP", "SEPTEMBER", 9],
+  ["OCT", "OCTOBER", 10],
+  ["NOV", "NOVEMBER", 11],
+  ["DEC", "DECEMBER", 12],
+];
+const WEEKDAY_NAMES = [
+  ["SUN", "SUNDAY", 0],
+  ["MON", "MONDAY", 1],
+  ["TUE", "TUESDAY", 2],
+  ["WED", "WEDNESDAY", 3],
+  ["THU", "THURSDAY", 4],
+  ["FRI", "FRIDAY", 5],
+  ["SAT", "SATURDAY", 6],
+];
+
+function fieldError(spec, message) {
+  return cronErr(
+    "VAEL_CRON_EXPRESSION",
+    "cron field " + spec.index + " (" + spec.name + "): " + message,
+  );
+}
+
+function parseNumber(text, min, max) {
+  let digits = text.length >= 1 && text.length <= 2;
+  if (digits) {
+    for (let i = 0; i < text.length; i += 1) {
+      const c = text.charCodeAt(i);
+      if (c < 48 || c > 57) digits = false;
+    }
+  }
+  if (!digits) {
+    throw cronErr(
+      "VAEL_CRON_EXPRESSION",
+      "value " + JSON.stringify(text) + " must be one or two decimal digits",
+    );
+  }
+  const value = Number(text);
+  if (value < min || value > max) {
+    throw cronErr(
+      "VAEL_CRON_EXPRESSION",
+      "value " + value + " is out of range " + min + "-" + max,
+    );
+  }
+  return value;
+}
+
+function lookupName(text, table) {
+  const upper = text.toUpperCase();
+  for (let i = 0; i < table.length; i += 1) {
+    if (upper === table[i][0] || upper === table[i][1]) return table[i][2];
+  }
+  return -1;
+}
+
+function parseValue(text, specIndex) {
+  const spec = FIELD_SPECS[specIndex];
+  if (text.length === 0) {
+    throw cronErr("VAEL_CRON_EXPRESSION", "a cron value cannot be empty");
+  }
+  if (specIndex === 3) {
+    const month = lookupName(text, MONTH_NAMES);
+    if (month >= 0) return month;
+  } else if (specIndex === 4) {
+    const weekday = lookupName(text, WEEKDAY_NAMES);
+    if (weekday >= 0) return weekday;
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "L" || ch === "W" || ch === "#" || ch === "?" || ch === "l" || ch === "w") {
+      throw cronErr(
+        "VAEL_CRON_EXPRESSION",
+        "extended cron syntax is not supported: " + JSON.stringify(text),
+      );
+    }
+  }
+  return parseNumber(text, spec.min, spec.max);
+}
+
+function parsePart(part, specIndex) {
+  const spec = FIELD_SPECS[specIndex];
+  const slash = part.indexOf("/");
+  let base = part;
+  let stepText = null;
+  if (slash >= 0) {
+    base = part.slice(0, slash);
+    stepText = part.slice(slash + 1);
+  }
+  if (base.length === 0) {
+    throw cronErr("VAEL_CRON_EXPRESSION", "a cron step must have a value or range before it");
+  }
+  let step = 1;
+  if (stepText !== null) step = parseNumber(stepText, 1, spec.max);
+  let start;
+  let end;
+  if (base === "*") {
+    start = spec.min;
+    end = spec.max;
+  } else if (base.indexOf("-") >= 0) {
+    const dash = base.indexOf("-");
+    start = parseValue(base.slice(0, dash), specIndex);
+    end = parseValue(base.slice(dash + 1), specIndex);
+  } else {
+    start = parseValue(base, specIndex);
+    end = stepText !== null ? spec.max : start;
+  }
+  if (start > end) {
+    throw cronErr(
+      "VAEL_CRON_EXPRESSION",
+      "a cron range must not wrap; start must not be greater than end",
+    );
+  }
+  const bits = new Uint8Array(64);
+  for (let value = start; value <= end; value += step) {
+    bits[value] = 1;
+  }
+  return bits;
+}
+
+function parseField(text, specIndex) {
+  const spec = FIELD_SPECS[specIndex];
+  if (text.length === 0) {
+    throw fieldError(spec, "a cron field cannot be empty");
+  }
+  const bits = new Uint8Array(64);
+  const parts = text.split(",");
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.length === 0) {
+      throw fieldError(spec, "a cron field cannot contain an empty list entry");
+    }
+    let partBits;
+    try {
+      partBits = parsePart(part, specIndex);
+    } catch (error) {
+      if (
+        error !== null &&
+        typeof error === "object" &&
+        error.code === "VAEL_CRON_EXPRESSION" &&
+        typeof error.message === "string" &&
+        error.message.indexOf("cron field ") !== 0
+      ) {
+        throw fieldError(spec, error.message);
+      }
+      throw error;
+    }
+    for (let value = 0; value < 64; value += 1) {
+      if (partBits[value] === 1) bits[value] = 1;
+    }
+  }
+  return bits;
+}
+
+function parseSchedule(expression) {
+  if (utf8Exceeds(expression, MAX_EXPRESSION_BYTES)) {
+    throw cronErr(
+      "VAEL_CRON_EXPRESSION_LENGTH",
+      "the cron expression exceeds the " + MAX_EXPRESSION_BYTES + "-byte limit",
+    );
+  }
+  const fields = expression.match(/\\S+/g) || [];
+  if (fields.length !== 5) {
+    throw cronErr("VAEL_CRON_EXPRESSION", "a cron expression must have exactly five fields");
+  }
+  const minutes = parseField(fields[0], 0);
+  const hours = parseField(fields[1], 1);
+  const dom = parseField(fields[2], 2);
+  const months = parseField(fields[3], 3);
+  const dowRaw = parseField(fields[4], 4);
+  const dow = new Uint8Array(64);
+  for (let value = 0; value < 7; value += 1) {
+    if (dowRaw[value] === 1) dow[value] = 1;
+  }
+  if (dowRaw[7] === 1) dow[0] = 1;
+  let domAny = true;
+  for (let day = 1; day <= 31; day += 1) {
+    if (dom[day] !== 1) domAny = false;
+  }
+  let dowAny = true;
+  for (let day = 0; day <= 6; day += 1) {
+    if (dow[day] !== 1) dowAny = false;
+  }
+  return { minutes: minutes, hours: hours, dom: dom, months: months, dow: dow, domAny: domAny, dowAny: dowAny };
+}
+
+function civilFromDays(daysInput) {
+  const z = daysInput + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365,
+  );
+  let year = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  if (month <= 2) year += 1;
+  return { year: year, month: month, day: day };
+}
+
+function weekdayFromDays(days) {
+  let w = (days + 4) % 7;
+  if (w < 0) w += 7;
+  return w;
+}
+
+function matchesDay(schedule, dayIndex) {
+  const civil = civilFromDays(dayIndex);
+  if (schedule.months[civil.month] !== 1) return false;
+  const monthMatches = schedule.dom[civil.day] === 1;
+  const weekdayMatches = schedule.dow[weekdayFromDays(dayIndex)] === 1;
+  if (schedule.domAny && schedule.dowAny) return true;
+  if (schedule.domAny) return weekdayMatches;
+  if (schedule.dowAny) return monthMatches;
+  return monthMatches || weekdayMatches;
+}
+
+function nextMinuteOfDay(schedule, from) {
+  const startHour = Math.floor(from / 60);
+  for (let hour = startHour; hour < 24; hour += 1) {
+    if (schedule.hours[hour] !== 1) continue;
+    const startMinute = hour === startHour ? from % 60 : 0;
+    for (let minute = startMinute; minute < 60; minute += 1) {
+      if (schedule.minutes[minute] === 1) return hour * 60 + minute;
+    }
+  }
+  return null;
+}
+
+function nextAfterMs(schedule, afterMs) {
+  let after = Math.floor(afterMs);
+  if (after > MAX_DATE_MS) after = MAX_DATE_MS;
+  if (after < -MAX_DATE_MS) after = -MAX_DATE_MS;
+  if (after === MAX_DATE_MS) return null;
+  const start = Math.floor(after / MS_PER_MINUTE) * MS_PER_MINUTE + MS_PER_MINUTE;
+  let end = after + MAX_SEARCH_DAYS * MS_PER_DAY;
+  if (end > MAX_DATE_MS) end = MAX_DATE_MS;
+  let day = Math.floor(start / MS_PER_DAY);
+  const lastDay = Math.floor(end / MS_PER_DAY);
+  let from = (start - day * MS_PER_DAY) / MS_PER_MINUTE;
+  while (day <= lastDay) {
+    if (matchesDay(schedule, day)) {
+      const minuteOfDay = nextMinuteOfDay(schedule, from);
+      if (minuteOfDay !== null) {
+        const candidate = day * MS_PER_DAY + minuteOfDay * MS_PER_MINUTE;
+        if (candidate >= start && candidate <= end) return candidate;
+      }
+    }
+    day += 1;
+    from = 0;
+  }
+  return null;
+}
+
+export function next(expression, after) {
+  requireExpression(expression);
+  if (arguments.length > 2) {
+    throw new _TypeError("next takes one or two arguments");
+  }
+  const at = parseAfter(after);
+  const schedule = parseSchedule(expression);
+  const value = nextAfterMs(schedule, at);
+  return value === null ? null : new _Date(value);
+}
+
+export function activeJobs() {
+  if (arguments.length !== 0) {
+    throw new _TypeError("activeJobs takes no arguments");
+  }
+  return liveJobs;
+}
+
+function getSetTimeout() {
+  const fn = globalThis.setTimeout;
+  return typeof fn === "function" ? fn : null;
+}
+
+function getClearTimeout() {
+  const fn = globalThis.clearTimeout;
+  return typeof fn === "function" ? fn : null;
+}
+
+function tryTimerUnref(timer) {
+  try {
+    if (timer !== null && (typeof timer === "object" || typeof timer === "function")) {
+      if (typeof timer.unref === "function") timer.unref();
+    }
+  } catch {}
+}
+
+function tryTimerRef(timer) {
+  try {
+    if (timer !== null && (typeof timer === "object" || typeof timer === "function")) {
+      if (typeof timer.ref === "function") timer.ref();
+    }
+  } catch {}
+}
+
+export function cron(expression, callback, options) {
+  requireExpression(expression);
+  if (typeof callback !== "function") {
+    throw new _TypeError("cron callback must be a function");
+  }
+  let observer = null;
+  if (options !== undefined) {
+    if (options === null || typeof options !== "object") {
+      throw new _TypeError("cron options must be an object");
+    }
+    const keys = _objectKeys(options);
+    for (let index = 0; index < keys.length; index += 1) {
+      if (keys[index] !== "onEvent") {
+        throw new _TypeError("unknown cron option: " + keys[index]);
+      }
+    }
+    const candidate = options.onEvent;
+    if (candidate !== undefined) {
+      if (typeof candidate !== "function") {
+        throw new _TypeError("cron option onEvent must be a function");
+      }
+      observer = candidate;
+    }
+  }
+  const schedule = parseSchedule(expression);
+  const firstNext = nextAfterMs(schedule, Math.floor(_dateNow()));
+  if (firstNext === null) {
+    throw cronErr(
+      "VAEL_CRON_NO_OCCURRENCE",
+      "the cron expression has no occurrence within the 100-year search window or the Date range",
+    );
+  }
+  if (liveJobs >= MAX_JOBS) {
+    throw cronErr(
+      "VAEL_CRON_LIMIT",
+      "the runtime already has the maximum of " + MAX_JOBS + " live cron jobs",
+    );
+  }
+  liveJobs += 1;
+  let counted = true;
+  let disposed = false;
+  let inFlight = false;
+  let unrefed = false;
+  let currentTimer = null;
+  let cancelCurrentWait = null;
+  let stopReason = "disposed";
+  let job = null;
+
+  function releaseCount() {
+    if (!counted) return;
+    counted = false;
+    liveJobs -= 1;
+  }
+
+  function assimilate(value, onFulfilled, onRejected, depth) {
+    if (depth > MAX_THENABLE_DEPTH) {
+      onRejected(new _TypeError("thenable assimilation exceeded the depth limit"));
+      return;
+    }
+    let settled = false;
+    const finish = function (fn, payload) {
+      if (settled) return;
+      settled = true;
+      fn(payload);
+    };
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+      finish(onFulfilled, value);
+      return;
+    }
+    let isNative = false;
+    try {
+      isNative = value instanceof _PromiseCtor;
+    } catch {
+      isNative = false;
+    }
+    if (isNative) {
+      try {
+        _promiseThen(
+          value,
+          function (fulfilled) {
+            finish(onFulfilled, fulfilled);
+          },
+          function (error) {
+            finish(onRejected, error);
+          },
+        );
+      } catch (error) {
+        finish(onRejected, error);
+      }
+      return;
+    }
+    let thenFn;
+    try {
+      thenFn = value.then;
+    } catch (error) {
+      finish(onRejected, error);
+      return;
+    }
+    if (typeof thenFn !== "function") {
+      finish(onFulfilled, value);
+      return;
+    }
+    try {
+      _apply(thenFn, value, [
+        function (fulfilled) {
+          if (settled) return;
+          settled = true;
+          assimilate(fulfilled, onFulfilled, onRejected, depth + 1);
+        },
+        function (error) {
+          finish(onRejected, error);
+        },
+      ]);
+    } catch (error) {
+      finish(onRejected, error);
+    }
+  }
+
+  function emit(event) {
+    if (observer === null) return;
+    let returned;
+    try {
+      returned = observer(_freeze(event));
+    } catch {
+      return;
+    }
+    assimilate(
+      returned,
+      function () {},
+      function () {},
+      0,
+    );
+  }
+
+  function describeError(error) {
+    try {
+      if (
+        error !== null &&
+        typeof error === "object" &&
+        typeof error.message === "string"
+      ) {
+        const name =
+          typeof error.name === "string" && error.name.length > 0
+            ? error.name
+            : "Error";
+        return name + ": " + error.message;
+      }
+      return String(error);
+    } catch {
+      return "unprintable error";
+    }
+  }
+
+  function reportError(error, fatal) {
+    if (observer !== null) {
+      emit({ type: "error", error: error, fatal: fatal });
+      return;
+    }
+    try {
+      const write = globalThis.__vael_write;
+      if (typeof write === "function") {
+        write(2, "cron callback error: " + describeError(error) + "\\n");
+      }
+    } catch {}
+  }
+
+  function disposeJob(reason) {
+    if (disposed) return;
+    disposed = true;
+    if (reason !== undefined) stopReason = reason;
+    releaseCount();
+    if (cancelCurrentWait !== null) {
+      const cancel = cancelCurrentWait;
+      cancelCurrentWait = null;
+      try {
+        cancel();
+      } catch {}
+    }
+    emit({ type: "stop", reason: stopReason });
+  }
+
+  function jobNext(after) {
+    if (arguments.length > 1) {
+      throw new _TypeError("job.next takes zero or one argument");
+    }
+    const at = parseAfter(after);
+    const value = nextAfterMs(schedule, at);
+    return value === null ? null : new _Date(value);
+  }
+
+  function unref() {
+    if (!disposed) {
+      unrefed = true;
+      if (currentTimer !== null) tryTimerUnref(currentTimer);
+    }
+    return job;
+  }
+
+  function ref() {
+    if (!disposed) {
+      unrefed = false;
+      if (currentTimer !== null) tryTimerRef(currentTimer);
+    }
+    return job;
+  }
+
+  function waitUntil(due) {
+    return new _PromiseCtor((resolve) => {
+      let settled = false;
+      const finish = function (value) {
+        if (settled) return;
+        settled = true;
+        cancelCurrentWait = null;
+        currentTimer = null;
+        resolve(value);
+      };
+      cancelCurrentWait = function () {
+        if (currentTimer !== null) {
+          const timer = currentTimer;
+          currentTimer = null;
+          const clear = getClearTimeout();
+          if (clear !== null) {
+            try {
+              clear(timer);
+            } catch {}
+          }
+        }
+        finish(-1);
+      };
+      const step = function () {
+        if (disposed) {
+          finish(-1);
+          return;
+        }
+        const now = _dateNow();
+        if (now >= due) {
+          finish(due);
+          return;
+        }
+        const setTimeoutFn = getSetTimeout();
+        if (setTimeoutFn === null) return;
+        let slice = due - now;
+        if (slice > MAX_WAIT_SLICE_MS) slice = MAX_WAIT_SLICE_MS;
+        slice = Math.ceil(slice);
+        if (slice < 1) slice = 1;
+        currentTimer = setTimeoutFn(step, slice);
+        if (unrefed) tryTimerUnref(currentTimer);
+      };
+      step();
+    });
+  }
+
+  try {
+    job = {
+      expression: expression,
+      dispose: disposeJob,
+      next: jobNext,
+      unref: unref,
+      ref: ref,
+    };
+    _defineProperty(job, "disposed", {
+      __proto__: null,
+      get() {
+        return disposed;
+      },
+      enumerable: true,
+      configurable: false,
+    });
+    _defineProperty(job, "active", {
+      __proto__: null,
+      get() {
+        return !disposed;
+      },
+      enumerable: true,
+      configurable: false,
+    });
+    if (_disposeSymbol !== null) {
+      _defineProperty(job, _disposeSymbol, {
+        __proto__: null,
+        value: disposeJob,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+    }
+    _freeze(job);
+    (async () => {
+      let due = firstNext;
+      try {
+        while (!disposed) {
+          const woke = await waitUntil(due);
+          if (disposed || woke === -1) break;
+          due = woke;
+          const now = _dateNow();
+          if (now < due) continue;
+          if (inFlight) {
+            emit({
+              type: "overlap",
+              scheduledTime: new _Date(due),
+              wokeAt: new _Date(now),
+            });
+            const nextDue = nextAfterMs(schedule, now);
+            if (nextDue === null) {
+              stopReason = "completed";
+              break;
+            }
+            due = nextDue;
+            continue;
+          }
+          const following = nextAfterMs(schedule, due);
+          if (following === null) stopReason = "completed";
+          if (following !== null && following <= now) {
+            emit({
+              type: "missed",
+              scheduledTime: new _Date(due),
+              wokeAt: new _Date(now),
+              skipped: 1,
+            });
+            if (following === now) {
+              due = following;
+            } else {
+              const nextDue = nextAfterMs(schedule, now);
+              if (nextDue === null) {
+                stopReason = "completed";
+                break;
+              }
+              due = nextDue;
+            }
+            continue;
+          }
+          inFlight = true;
+          try {
+            const result = callback();
+            assimilate(
+              result,
+              function () {
+                inFlight = false;
+              },
+              function (error) {
+                inFlight = false;
+                reportError(error, false);
+              },
+              0,
+            );
+          } catch (error) {
+            inFlight = false;
+            reportError(error, false);
+          }
+          const nextDue = nextAfterMs(schedule, due);
+          if (nextDue === null) {
+            stopReason = "completed";
+            break;
+          }
+          due = nextDue;
+        }
+      } catch (error) {
+        reportError(error, true);
+      } finally {
+        disposeJob();
+      }
+    })();
+    return job;
+  } catch (error) {
+    releaseCount();
+    if (cancelCurrentWait !== null) {
+      try {
+        cancelCurrentWait();
+      } catch {}
+      cancelCurrentWait = null;
+    }
+    throw error;
+  }
+}
+"""

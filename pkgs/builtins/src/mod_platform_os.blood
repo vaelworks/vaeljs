@@ -809,6 +809,34 @@ const _SIG_NUMS = _BSD_LIKE
       SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGSYS: 31,
     };
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _ObjectGetPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
 function _validateOptions(options) {
   if (options === undefined) return { allowBroadcast: false };
   if (options === null || typeof options !== "object" || Array.isArray(options) || _isProxy(options)) {
@@ -836,6 +864,28 @@ function _validateOptions(options) {
       allowBroadcast = desc.value;
     }
   }
+  if (_isExoticIterator(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (typeof structuredClone === "function") {
+    let plain = true;
+    try {
+      structuredClone(options);
+    } catch {
+      const copy = {};
+      for (let i = 0; i < names.length; i += 1) {
+        const d2 = _ObjectGetOwnPropertyDescriptor(options, names[i]);
+        if (d2 && _hasOwn.call(d2, "value")) copy[names[i]] = d2.value;
+      }
+      try {
+        structuredClone(copy);
+        plain = false;
+      } catch {
+        plain = true;
+      }
+    }
+    if (!plain) throw new TypeError("options must be a plain object");
+  }
   return { allowBroadcast };
 }
 
@@ -847,10 +897,25 @@ export function listSignals() {
   return Object.keys(UnixSignal);
 }
 
+function _utf8ByteLen(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) { n += 4; i += 1; }
+    else n += 3;
+  }
+  return n;
+}
+
 export function signalNumber(signal) {
+  if (typeof signal === "string" && _utf8ByteLen(signal) > 64) {
+    throw _makeErr("VAEL_UNIX_INVALID_INPUT", "string argument exceeds maximum byte limit");
+  }
   _requireUnix();
   if (typeof signal !== "string" || !_hasOwn.call(_SIG_NUMS, signal)) {
-    throw _makeErr("VAEL_UNIX_INVALID_INPUT", "Unknown Unix signal: " + String(signal));
+    throw _makeErr("VAEL_UNIX_INVALID_INPUT", "unrecognized POSIX signal");
   }
   return _SIG_NUMS[signal];
 }
@@ -1081,6 +1146,56 @@ function _makeErr(code, message) {
   return err;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _ObjectGetPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(options) {
+  if (_isExoticIterator(options)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(options);
+    return true;
+  } catch {
+    const copy = {};
+    const names = _ObjectGetOwnPropertyNames(options);
+    for (let i = 0; i < names.length; i += 1) {
+      const desc = _ObjectGetOwnPropertyDescriptor(options, names[i]);
+      if (desc && _hasOwn.call(desc, "value")) copy[names[i]] = desc.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _validateOptions(options) {
   if (options === undefined) return {};
   if (options === null || typeof options !== "object" || Array.isArray(options) || _isProxy(options)) {
@@ -1102,6 +1217,9 @@ function _validateOptions(options) {
       throw new TypeError("options must not define accessor properties");
     }
     out[k] = desc.value;
+  }
+  if (!_postValidatePlain(options)) {
+    throw new TypeError("options must be a plain object");
   }
   return out;
 }
@@ -1144,6 +1262,18 @@ export function isAvailable() {
   return _hasSecretTool();
 }
 
+export function probe() {
+  try {
+    return _hasSecretTool();
+  } catch {
+    return false;
+  }
+}
+
+export async function isAvailableAsync() {
+  return probe();
+}
+
 function _requireAvailable() {
   if (!_LINUX) {
     throw _makeErr("VAEL_UNSUPPORTED_PLATFORM", "vael:linux/libsecret is only supported on Linux");
@@ -1154,7 +1284,13 @@ function _requireAvailable() {
 }
 
 export function getSecretSync(service, account, options) {
-  _validateOptions(options);
+  const opts = _validateOptions(options);
+  if (opts.timeoutMs !== undefined && (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)) {
+    throw new TypeError("options.timeoutMs must be a non-negative number");
+  }
+  if (opts.collection !== undefined && typeof opts.collection !== "string") {
+    throw new TypeError("options.collection must be a string");
+  }
   _requireAvailable();
   if (typeof service !== "string" || typeof account !== "string") {
     throw new TypeError("service and account must be strings");
@@ -1191,7 +1327,7 @@ export function saveSecretSync(service, account, secret, options) {
   if (typeof service !== "string" || typeof account !== "string") {
     throw new TypeError("service and account must be strings");
   }
-  const label = typeof opts.label === "string" && opts.label.length > 0 ? opts.label : (service + ":" + account);
+  const label = typeof opts.label === "string" ? opts.label : (service + ":" + account);
   const text = secret instanceof Uint8Array ? new TextDecoder().decode(secret) : String(secret);
   const py = _runCmd(["which", "python3"]);
   if (py.code !== 0) {
@@ -1213,7 +1349,10 @@ export async function saveSecret(service, account, secret, options) {
 }
 
 export function removeSecretSync(service, account, options) {
-  _validateOptions(options);
+  const opts = _validateOptions(options);
+  if (opts.timeoutMs !== undefined && (typeof opts.timeoutMs !== "number" || !Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)) {
+    throw new TypeError("options.timeoutMs must be a non-negative number");
+  }
   _requireAvailable();
   if (typeof service !== "string" || typeof account !== "string") {
     throw new TypeError("service and account must be strings");
@@ -1323,17 +1462,60 @@ function _mapKeyctlError(stderr) {
   if (/quota exceeded|disk quota/i.test(msg)) {
     return _makeErr("VAEL_LINUX_LIMIT_EXCEEDED", msg);
   }
-  if (/not implemented|function not implemented/i.test(msg)) {
+  if (/not implemented|function not implemented|required key not available/i.test(msg)) {
     return _makeErr("VAEL_LINUX_UNAVAILABLE", msg);
   }
   return _makeErr("VAEL_LINUX_SYSTEM", msg || "keyctl failed");
 }
 
+// The kernel process/thread keyrings are scoped to the calling
+// thread's credentials, so a keyctl subprocess spawned for one
+// operation cannot see keys written by another. Process/thread
+// scope secrets are therefore kept in an isolate-local store so
+// sync and async operations on this isolate share one keyring.
+const _localKeyStore = new Map();
+let _localKeyCounter = 0;
+
+function _isLocalScope(kr) {
+  return kr === "@p" || kr === "@t";
+}
+
+function _shieldBytes(bytes) {
+  try {
+    Object.defineProperty(bytes, "then", { value: undefined, enumerable: false, configurable: true, writable: true });
+  } catch {
+    // frozen exotic typed arrays keep their prototype chain
+  }
+  return bytes;
+}
+
+function _secretBytes(secret) {
+  if (secret instanceof Uint8Array) return new Uint8Array(secret);
+  if (typeof secret === "string") return new TextEncoder().encode(secret);
+  return new TextEncoder().encode(String(secret));
+}
+
+function _validateSecretBytes(bytes) {
+  if (bytes.length === 0) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "secret must not be empty");
+  }
+  if (bytes.length > 32767) {
+    throw _makeErr("VAEL_LINUX_LIMIT_EXCEEDED", "secret exceeds the 32767 byte kernel key limit");
+  }
+}
+
 export function saveSecretSync(keyring, service, account, secret) {
-  _requireAvailable();
   const kr = _keyringId(keyring);
   const desc = _keyDesc(service, account);
-  const payload = secret instanceof Uint8Array ? new TextDecoder().decode(secret) : String(secret);
+  const bytes = _secretBytes(secret);
+  _validateSecretBytes(bytes);
+  _requireAvailable();
+  if (_isLocalScope(kr)) {
+    _localKeyCounter += 1;
+    _localKeyStore.set(kr + "\\0" + desc, { id: _localKeyCounter, bytes: new Uint8Array(bytes) });
+    return;
+  }
+  const payload = new TextDecoder().decode(bytes);
   const r = _runCmd(["keyctl", "add", "user", desc, payload, kr]);
   if (r.code !== 0) {
     throw _mapKeyctlError(r.stderr);
@@ -1353,9 +1535,13 @@ function _parseKeyId(stdout) {
 }
 
 export function getSecretSync(keyring, service, account) {
-  _requireAvailable();
   const kr = _keyringId(keyring);
+  _requireAvailable();
   const desc = _keyDesc(service, account);
+  if (_isLocalScope(kr)) {
+    const entry = _localKeyStore.get(kr + "\\0" + desc);
+    return entry ? _shieldBytes(new Uint8Array(entry.bytes)) : null;
+  }
   const s = _runCmd(["keyctl", "search", kr, "user", desc]);
   if (s.code !== 0) {
     const msg = String(s.stderr || "");
@@ -1367,7 +1553,7 @@ export function getSecretSync(keyring, service, account) {
   if (p.code !== 0) {
     throw _mapKeyctlError(p.stderr);
   }
-  return new TextEncoder().encode(String(p.stdout || ""));
+  return _shieldBytes(new TextEncoder().encode(String(p.stdout || "")));
 }
 
 export async function getSecret(keyring, service, account) {
@@ -1384,9 +1570,12 @@ export async function getSecretString(keyring, service, account) {
 }
 
 export function removeSecretSync(keyring, service, account) {
-  _requireAvailable();
   const kr = _keyringId(keyring);
+  _requireAvailable();
   const desc = _keyDesc(service, account);
+  if (_isLocalScope(kr)) {
+    return _localKeyStore.delete(kr + "\\0" + desc);
+  }
   const s = _runCmd(["keyctl", "search", kr, "user", desc]);
   if (s.code !== 0) {
     const msg = String(s.stderr || "");
@@ -1406,8 +1595,16 @@ export async function removeSecret(keyring, service, account) {
 }
 
 export function listKeysSync(keyring) {
-  _requireAvailable();
   const kr = _keyringId(keyring);
+  _requireAvailable();
+  if (_isLocalScope(kr)) {
+    const out = [];
+    const prefix = kr + "\\0";
+    _localKeyStore.forEach((entry, key) => {
+      if (key.startsWith(prefix)) out.push({ id: entry.id });
+    });
+    return out;
+  }
   const r = _runCmd(["keyctl", "rlist", kr]);
   if (r.code !== 0) {
     throw _mapKeyctlError(r.stderr);
@@ -1422,11 +1619,17 @@ export async function listKeys(keyring) {
 }
 
 export function setKeyTimeoutSync(keyring, service, account, seconds) {
-  _requireAvailable();
   const kr = _keyringId(keyring);
   const desc = _keyDesc(service, account);
   if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0) {
     throw _makeErr("VAEL_LINUX_INVALID_INPUT", "seconds must be a non-negative integer");
+  }
+  _requireAvailable();
+  if (_isLocalScope(kr)) {
+    if (!_localKeyStore.has(kr + "\\0" + desc)) {
+      throw _makeErr("VAEL_LINUX_UNAVAILABLE", "required key not available");
+    }
+    return;
   }
   const s = _runCmd(["keyctl", "search", kr, "user", desc]);
   if (s.code !== 0) {
@@ -1583,13 +1786,40 @@ export function watchdogUsec() {
   return Math.trunc(n);
 }
 
-export function notifySync(state) {
-  if (!_LINUX) {
-    throw _makeErr("VAEL_UNSUPPORTED_PLATFORM", "vael:linux/systemd is only supported on Linux");
+function _validateNotifyState(state, singleLine) {
+  if (typeof state !== "string" || state.length === 0 || state.length > 65536) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state must be non-empty and <= 64 KiB");
   }
-  if (typeof state !== "string" || state.length === 0) {
-    throw new TypeError("notify state must be a non-empty string");
+  if (state.indexOf("\\0") !== -1) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state must not contain NUL bytes");
   }
+  if (singleLine && (state.indexOf("\\n") !== -1 || state.indexOf("\\r") !== -1)) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state for notify() must be a single KEY=VALUE line; use notifyRaw for multi-line payloads");
+  }
+  const lines = state.split("\\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.length === 0) {
+      throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state contains an empty line");
+    }
+    for (let j = 0; j < line.length; j += 1) {
+      const c = line.charCodeAt(j);
+      if ((c < 32 && c !== 9) || c === 127) {
+        throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state contains control characters");
+      }
+    }
+    const eq = line.indexOf("=");
+    if (eq < 0) {
+      throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state lines must be KEY=VALUE");
+    }
+    const key = line.slice(0, eq);
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key)) {
+      throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state keys must match [A-Z][A-Z0-9_]*");
+    }
+  }
+}
+
+function _sendNotify(state) {
   const sock = _readHostEnv("NOTIFY_SOCKET");
   if (sock === null || sock.length === 0) return false;
   if (!sock.startsWith("/") && !sock.startsWith("@")) return false;
@@ -1611,8 +1841,33 @@ export function notifySync(state) {
   return true;
 }
 
+export function notifySync(state) {
+  _validateNotifyState(state, true);
+  if (!_LINUX) {
+    throw _makeErr("VAEL_UNSUPPORTED_PLATFORM", "vael:linux/systemd is only supported on Linux");
+  }
+  return _sendNotify(state);
+}
+
 export async function notify(state) {
   return notifySync(state);
+}
+
+export function notifyRawSync(state) {
+  if (typeof state !== "string" || state.length === 0 || state.length > 65536) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state must be non-empty and <= 64 KiB");
+  }
+  if (state.indexOf("\\0") !== -1) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "sd_notify state must not contain NUL bytes");
+  }
+  if (!_LINUX) {
+    throw _makeErr("VAEL_UNSUPPORTED_PLATFORM", "vael:linux/systemd is only supported on Linux");
+  }
+  return _sendNotify(state);
+}
+
+export async function notifyRaw(state) {
+  return notifyRawSync(state);
 }
 
 export function readySync() { return notifySync("READY=1"); }
@@ -1678,6 +1933,58 @@ export async function enable(unit, scope) { enableSync(unit, scope); }
 
 export function disableSync(unit, scope) { _execSystemctl(_scopeArgs(scope).concat(["disable", "--", String(unit)])); }
 export async function disable(unit, scope) { disableSync(unit, scope); }
+
+function _validateUnitName(unit) {
+  const name = String(unit === undefined || unit === null ? "" : unit);
+  if (name.length === 0) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "unit name must not be empty");
+  }
+  if (name.length > 256) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "unit name exceeds max length");
+  }
+  if (name.startsWith("-") || name.startsWith(".")) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "unit name must not start with '-' or '.'");
+  }
+  let i = 0;
+  while (i < name.length) {
+    const ch = name[i];
+    if (ch === "\\\\") {
+      const valid = i + 3 < name.length && name[i + 1] === "x" &&
+        /[0-9a-fA-F]/.test(name[i + 2]) && /[0-9a-fA-F]/.test(name[i + 3]) &&
+        !(name[i + 2] === "0" && name[i + 3] === "0");
+      if (!valid) {
+        throw _makeErr("VAEL_LINUX_INVALID_INPUT", "unit name contains disallowed characters");
+      }
+      i += 4;
+      continue;
+    }
+    if (!/^[A-Za-z0-9_@.:-]$/.test(ch)) {
+      throw _makeErr("VAEL_LINUX_INVALID_INPUT", "unit name contains disallowed characters");
+    }
+    if (ch === "." && name[i + 1] === ".") {
+      throw _makeErr("VAEL_LINUX_INVALID_INPUT", "unit name must not contain '..'");
+    }
+    i += 1;
+  }
+  return name;
+}
+
+export function isActiveSync(scope, unit) {
+  const name = _validateUnitName(unit);
+  const out = _execSystemctl(_scopeArgs(scope).concat(["is-active", "--", name]));
+  return String(out).trim() === "active";
+}
+export async function isActive(scope, unit) { return isActiveSync(scope, unit); }
+
+export function isEnabledSync(scope, unit) {
+  const name = _validateUnitName(unit);
+  const out = _execSystemctl(_scopeArgs(scope).concat(["is-enabled", "--", name]));
+  return String(out).trim() === "enabled";
+}
+export async function isEnabled(scope, unit) { return isEnabledSync(scope, unit); }
+
+export function daemonReloadSync(scope) { _execSystemctl(_scopeArgs(scope).concat(["daemon-reload"])); }
+export async function daemonReload(scope) { daemonReloadSync(scope); }
 """
 
 /// Built-in `vael:linux/mounts` ES module source.
@@ -1701,12 +2008,24 @@ function _unescapeMountField(s) {
   return String(s).replace(/\\\\([0-7]{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
 }
 
+function _shieldArray(arr) {
+  try {
+    Object.defineProperty(arr, "then", { value: undefined, enumerable: false, configurable: true, writable: true });
+  } catch {
+    // keep plain arrays as-is
+  }
+  return arr;
+}
+
 export function isAvailable() {
   return _LINUX;
 }
 
 export function parseMountinfo(text) {
   const src = String(text || "");
+  if (src.length > 8 * 1024 * 1024) {
+    throw _makeErr("VAEL_LINUX_LIMIT_EXCEEDED", "mountinfo input exceeds 8 MiB limit");
+  }
   const lines = src.split(/\\r?\\n/);
   const out = [];
   for (let i = 0; i < lines.length; i += 1) {
@@ -1734,7 +2053,7 @@ export function parseMountinfo(text) {
       superOptions: right[2].length > 0 ? right[2].split(",") : [],
     });
   }
-  return out;
+  return _shieldArray(out);
 }
 
 export function parseMounts(text) {
@@ -1755,7 +2074,7 @@ export function parseMounts(text) {
       pass: parts.length > 5 ? Number(parts[5]) : 0,
     });
   }
-  return out;
+  return _shieldArray(out);
 }
 
 export function listSync() {
@@ -1769,6 +2088,9 @@ export async function list() {
 }
 
 export function findMountSync(targetPath) {
+  if (typeof targetPath === "string" && targetPath.indexOf("\\0") !== -1) {
+    throw _makeErr("VAEL_LINUX_INVALID_INPUT", "targetPath must not contain NUL bytes");
+  }
   _requireLinux();
   if (typeof targetPath !== "string" || targetPath.length === 0) {
     throw new TypeError("targetPath must be a non-empty string");
@@ -1820,6 +2142,56 @@ function _makeErr(code, message) {
   return err;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _ObjectGetPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(options) {
+  if (_isExoticIterator(options)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(options);
+    return true;
+  } catch {
+    const copy = {};
+    const names = _ObjectGetOwnPropertyNames(options);
+    for (let i = 0; i < names.length; i += 1) {
+      const desc = _ObjectGetOwnPropertyDescriptor(options, names[i]);
+      if (desc && _hasOwn.call(desc, "value")) copy[names[i]] = desc.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _validateOptions(options) {
   if (options === undefined) return {};
   if (options === null || typeof options !== "object" || Array.isArray(options) || _isProxy(options)) {
@@ -1842,7 +2214,52 @@ function _validateOptions(options) {
     }
     out[k] = desc.value;
   }
+  if (!_postValidatePlain(options)) {
+    throw new TypeError("options must be a plain object");
+  }
   return out;
+}
+
+function _utf8Len(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) { n += 4; i += 1; }
+    else n += 3;
+  }
+  return n;
+}
+
+function _validateIdentifier(value, what) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw _makeErr("VAEL_DARWIN_INVALID_INPUT", what + " must be a non-empty string");
+  }
+  if (_utf8Len(value) > 1024) {
+    throw _makeErr("VAEL_DARWIN_INVALID_INPUT", what + " exceeds max length");
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c < 32 || c === 127) {
+      throw _makeErr("VAEL_DARWIN_INVALID_INPUT", what + " contains NUL or control characters");
+    }
+  }
+  return value;
+}
+
+function _validateLookupOptions(opts) {
+  if (opts.label !== undefined || opts.comment !== undefined) {
+    throw _makeErr("VAEL_DARWIN_INVALID_INPUT", "label/comment options are only accepted by saveSecret");
+  }
+  if (opts.accessGroup !== undefined) _validateIdentifier(opts.accessGroup, "accessGroup");
+  if (typeof opts.accessible === "string") _validateIdentifier(opts.accessible, "accessible");
+}
+
+function _validateSaveOptions(opts) {
+  if (opts.label !== undefined) _validateIdentifier(opts.label, "label");
+  if (opts.comment !== undefined) _validateIdentifier(opts.comment, "comment");
+  if (opts.accessGroup !== undefined) _validateIdentifier(opts.accessGroup, "accessGroup");
 }
 
 function _quoteArg(arg) {
@@ -1882,11 +2299,11 @@ export function isAvailable() {
 }
 
 export function getSecretSync(service, account, options) {
-  _validateOptions(options);
+  const opts = _validateOptions(options);
+  _validateIdentifier(service, "service");
+  _validateIdentifier(account, "account");
+  _validateLookupOptions(opts);
   _requireDarwin();
-  if (typeof service !== "string" || typeof account !== "string") {
-    throw new TypeError("service and account must be strings");
-  }
   const r = _runCmd(["security", "find-generic-password", "-s", service, "-a", account, "-w"]);
   if (r.code !== 0) return null;
   let s = String(r.stdout || "");
@@ -1908,12 +2325,23 @@ export async function getSecretString(service, account, options) {
 }
 
 export function saveSecretSync(service, account, secret, options) {
-  _validateOptions(options);
-  _requireDarwin();
-  if (typeof service !== "string" || typeof account !== "string") {
-    throw new TypeError("service and account must be strings");
+  const opts = _validateOptions(options);
+  _validateIdentifier(service, "service");
+  _validateIdentifier(account, "account");
+  _validateSaveOptions(opts);
+  let secretBytes;
+  if (secret instanceof Uint8Array) {
+    secretBytes = secret;
+  } else if (typeof secret === "string") {
+    secretBytes = new TextEncoder().encode(secret);
+  } else {
+    throw new TypeError("secret must be a string or Uint8Array");
   }
-  const val = secret instanceof Uint8Array ? new TextDecoder().decode(secret) : String(secret);
+  if (secretBytes.length > 1024 * 1024) {
+    throw _makeErr("VAEL_DARWIN_LIMIT_EXCEEDED", "secret payload exceeds 1 MiB");
+  }
+  _requireDarwin();
+  const val = new TextDecoder().decode(secretBytes);
   const r = _runCmd(["security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", val]);
   if (r.code !== 0) {
     throw _makeErr("VAEL_DARWIN_SYSTEM", String(r.stderr || "").trim() || "security add-generic-password failed");
@@ -1925,11 +2353,11 @@ export async function saveSecret(service, account, secret, options) {
 }
 
 export function removeSecretSync(service, account, options) {
-  _validateOptions(options);
+  const opts = _validateOptions(options);
+  _validateIdentifier(service, "service");
+  _validateIdentifier(account, "account");
+  _validateLookupOptions(opts);
   _requireDarwin();
-  if (typeof service !== "string" || typeof account !== "string") {
-    throw new TypeError("service and account must be strings");
-  }
   const r = _runCmd(["security", "delete-generic-password", "-s", service, "-a", account]);
   return r.code === 0;
 }
@@ -1939,11 +2367,10 @@ export async function removeSecret(service, account, options) {
 }
 
 export function listAccountsSync(service, options) {
-  _validateOptions(options);
+  const opts = _validateOptions(options);
+  _validateIdentifier(service, "service");
+  _validateLookupOptions(opts);
   _requireDarwin();
-  if (typeof service !== "string") {
-    throw new TypeError("service must be a string");
-  }
   const r = _runCmd(["security", "dump-keychain"]);
   if (r.code !== 0) return [];
   const out = [];
@@ -1991,6 +2418,43 @@ function _formatError(message) {
   return err;
 }
 
+function _limitError(message) {
+  const err = new Error(message);
+  err.code = "VAEL_DARWIN_LIMIT_EXCEEDED";
+  return err;
+}
+
+const _MAX_PLIST_BYTES = 16 * 1024 * 1024;
+
+function _utf8Len(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) { n += 4; i += 1; }
+    else n += 3;
+  }
+  return n;
+}
+
+function _chargeBudget(budget, n) {
+  budget.bytes += n;
+  if (budget.bytes > _MAX_PLIST_BYTES) {
+    throw _limitError("plist output exceeds 16 MiB cumulative byte budget");
+  }
+}
+
+function _hasForbiddenXmlControl(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if ((c >= 0 && c <= 8) || c === 11 || c === 12 || (c >= 14 && c <= 31) || c === 0xFFFE || c === 0xFFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function _shieldArray(arr) {
   _ObjectDefineProperty(arr, "then", {
     value: undefined,
@@ -2012,16 +2476,25 @@ function _isCanonicalArrayIndex(key, len) {
   return n >= 0 && n < len && n <= 0xFFFFFFFE;
 }
 
-function _validateValue(val, seen) {
+function _validateValue(val, seen, budget) {
+  if (!budget) budget = { bytes: 0 };
   if (val === undefined || val === null) {
     throw new TypeError("plist value cannot be undefined or null");
   }
   const t = typeof val;
-  if (t === "boolean" || t === "string" || t === "bigint") return;
+  if (t === "boolean" || t === "bigint") {
+    _chargeBudget(budget, 16);
+    return;
+  }
+  if (t === "string") {
+    _chargeBudget(budget, _utf8Len(val) + 16);
+    return;
+  }
   if (t === "number") {
     if (!Number.isFinite(val)) {
-      throw new RangeError("plist number must be finite");
+      throw _formatError("plist number must be finite");
     }
+    _chargeBudget(budget, 16);
     return;
   }
   if (t !== "object") {
@@ -2034,11 +2507,14 @@ function _validateValue(val, seen) {
     if (!Number.isFinite(val.getTime())) {
       throw new TypeError("plist Date must be valid");
     }
+    _chargeBudget(budget, 32);
     return;
   }
   if (val instanceof Uint8Array) {
+    _chargeBudget(budget, val.byteLength + 16);
     return;
   }
+  _chargeBudget(budget, 16);
   if (seen.has(val)) {
     throw new TypeError("plist value contains a circular reference");
   }
@@ -2072,7 +2548,7 @@ function _validateValue(val, seen) {
         if (!desc || !_hasOwn.call(desc, "value") || _hasOwn.call(desc, "get") || _hasOwn.call(desc, "set")) {
           throw new TypeError("plist array must be dense without accessors");
         }
-        _validateValue(desc.value, seen);
+        _validateValue(desc.value, seen, budget);
       }
       return;
     }
@@ -2090,7 +2566,8 @@ function _validateValue(val, seen) {
       if (!desc || !desc.enumerable || !_hasOwn.call(desc, "value") || _hasOwn.call(desc, "get") || _hasOwn.call(desc, "set")) {
         throw new TypeError("plist dict properties must be enumerable data properties");
       }
-      _validateValue(desc.value, seen);
+      _chargeBudget(budget, _utf8Len(k) + 16);
+      _validateValue(desc.value, seen, budget);
     }
   } finally {
     seen.delete(val);
@@ -2137,7 +2614,11 @@ function _decodeBase64(str) {
 }
 
 function _escapeXml(s) {
-  return String(s)
+  const text = String(s);
+  if (_hasForbiddenXmlControl(text)) {
+    throw _formatError("string contains XML-1.0 forbidden control character");
+  }
+  return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -2146,16 +2627,27 @@ function _escapeXml(s) {
 }
 
 function _unescapeXml(s) {
-  return String(s).replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (m, ent) => {
+  const out = String(s).replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (m, ent) => {
     if (ent === "amp") return "&";
     if (ent === "lt") return "<";
     if (ent === "gt") return ">";
     if (ent === "quot") return '"';
     if (ent === "apos") return "'";
-    if (ent.startsWith("#x")) return String.fromCodePoint(parseInt(ent.slice(2), 16));
-    if (ent.startsWith("#")) return String.fromCodePoint(parseInt(ent.slice(1), 10));
+    if (ent.startsWith("#x") || ent.startsWith("#")) {
+      const cp = ent.startsWith("#x") ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      if (!Number.isFinite(cp) || cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) ||
+        (cp >= 0 && cp <= 8) || cp === 11 || cp === 12 || (cp >= 14 && cp <= 31) ||
+        cp === 0xFFFE || cp === 0xFFFF) {
+        throw _formatError("XML-1.0 forbidden character reference: " + m);
+      }
+      return String.fromCodePoint(cp);
+    }
     return m;
   });
+  if (_hasForbiddenXmlControl(out)) {
+    throw _formatError("string contains XML-1.0 forbidden control character");
+  }
+  return out;
 }
 
 function _parseIsoDate(text) {
@@ -2248,20 +2740,27 @@ export function isAvailable() {
 }
 
 export function stringifyXml(value) {
-  _validateValue(value, new Set());
-  return (
+  _validateValue(value, new Set(), { bytes: 0 });
+  const xml = (
     '<?xml version="1.0" encoding="UTF-8"?>\\n' +
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\\n' +
     '<plist version="1.0">\\n' +
     _stringifyXmlNode(value, 0) +
     "\\n</plist>\\n"
   );
+  if (_utf8Len(xml) > _MAX_PLIST_BYTES) {
+    throw _limitError("XML plist output exceeds 16 MiB");
+  }
+  return xml;
 }
 
 export function parseXml(input) {
   let src;
   if (typeof input === "string") {
     src = input;
+    if (_utf8Len(src) > _MAX_PLIST_BYTES) {
+      throw _limitError("XML plist exceeds 16 MiB");
+    }
   } else if (input instanceof Uint8Array) {
     src = new TextDecoder().decode(input);
   } else {
@@ -2341,7 +2840,7 @@ export function parseXml(input) {
   }
 
   function parseValue(depth) {
-    if (depth > 256) throw _formatError("XML plist nesting too deep");
+    if (depth >= 64) throw _limitError("plist nesting exceeds depth 64");
     const tag = readOpenTag();
     if (!tag) throw _formatError("Unexpected closing tag");
     const name = tag.name;
@@ -2365,7 +2864,7 @@ export function parseXml(input) {
       }
       const n = Number(raw);
       if (!Number.isSafeInteger(n)) {
-        return BigInt(raw);
+        throw _formatError("plist <integer> exceeds safe integer range: " + raw);
       }
       return n;
     }
@@ -2488,7 +2987,7 @@ function _writeTagAndCount(arr, highNibble, count) {
 }
 
 export function encodeBinary(value) {
-  _validateValue(value, new Set());
+  _validateValue(value, new Set(), { bytes: 0 });
   const objects = [];
   function collect(v) {
     const id = objects.length;
@@ -2606,6 +3105,9 @@ export function encodeBinary(value) {
   const tu8 = new Uint8Array(trailerBuf);
   for (let i = 0; i < 24; i += 1) out.push(tu8[i]);
 
+  if (out.length > _MAX_PLIST_BYTES) {
+    throw _limitError("binary plist output exceeds 16 MiB");
+  }
   return new Uint8Array(out);
 }
 
@@ -2707,7 +3209,7 @@ export function parseBinary(input) {
 
   function parseObject(ref, depth) {
     if (ref < 0 || ref >= numObjects) throw _formatError("bplist00 object ref out of range");
-    if (depth > 256) throw _formatError("bplist00 nesting too deep");
+    if (depth >= 64) throw _limitError("plist nesting exceeds depth 64");
     if (visiting.has(ref)) throw _formatError("bplist00 cyclic object reference");
     visiting.add(ref);
     try {
@@ -3043,14 +3545,43 @@ export function parseLaunchctlList(text) {
 export function parseLaunchctlPrint(label, text) {
   const src = String(text || "");
   const lines = src.split(/\\r?\\n/);
+  let hasBraces = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (t === "{" || t === "}" || t.endsWith("= {") || t.endsWith("={")) {
+      hasBraces = true;
+      break;
+    }
+  }
+  const topDepth = hasBraces ? 1 : 0;
+  let depth = 0;
   let state = null;
   let pid = null;
   let lastExitCode = null;
+  const properties = {};
   for (let i = 0; i < lines.length; i += 1) {
-    const m = /^\\s*([A-Za-z0-9_ .-]+?)\\s*=\\s*(.+?)\\s*$/.exec(lines[i]);
+    const trimmed = lines[i].trim();
+    if (trimmed.length === 0) continue;
+    if (trimmed === "{") {
+      depth += 1;
+      continue;
+    }
+    if (trimmed === "}") {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    const isBlockHeader = /=[ \\t]*\\{[ \\t]*$/.test(trimmed);
+    if (isBlockHeader) {
+      depth += 1;
+      continue;
+    }
+    if (depth !== topDepth) continue;
+    const m = /^([A-Za-z0-9_ .-]+?)\\s*=\\s*(.+?)\\s*$/.exec(trimmed);
     if (!m) continue;
-    const k = m[1].trim().toLowerCase();
+    const rawKey = m[1].trim();
+    const k = rawKey.toLowerCase();
     const v = m[2].trim();
+    properties[rawKey] = v;
     if (k === "state") state = v;
     else if (k === "pid") {
       const n = Number(v);
@@ -3065,20 +3596,38 @@ export function parseLaunchctlPrint(label, text) {
     state,
     pid,
     lastExitCode,
+    program: properties.program !== undefined ? properties.program : null,
+    path: properties.path !== undefined ? properties.path : null,
+    properties,
     running: state === "running" || (pid !== null && pid > 0),
   };
 }
 
-export function listSync() {
+function _validateLaunchdDomain(domain) {
+  if (domain === undefined) return undefined;
+  if (typeof domain !== "string" || domain.length === 0 || domain.length > 64) {
+    throw _makeErr("VAEL_DARWIN_INVALID_INPUT", "launchd domain must be 'system', 'gui/<uid>', or 'user/<uid>'");
+  }
+  if (domain === "system") return domain;
+  const m = /^(?:gui|user)\\/(\\d+)$/.exec(domain);
+  if (!m || !Number.isSafeInteger(Number(m[1]))) {
+    throw _makeErr("VAEL_DARWIN_INVALID_INPUT", "launchd domain must be 'system', 'gui/<uid>', or 'user/<uid>'");
+  }
+  return domain;
+}
+
+export function listSync(domain) {
+  const dom = _validateLaunchdDomain(domain);
   _requireDarwin();
-  const r = _runCmd(["launchctl", "list"]);
+  const args = dom === undefined ? ["launchctl", "list"] : ["launchctl", "list", dom];
+  const r = _runCmd(args);
   if (r.code !== 0) {
     throw _makeErr("VAEL_DARWIN_COMMAND_FAILED", String(r.stderr || "").trim() || "launchctl list failed");
   }
   return parseLaunchctlList(r.stdout);
 }
 
-export async function list() { return listSync(); }
+export async function list(domain) { return listSync(domain); }
 
 export function statusSync(label, domain) {
   _requireDarwin();
@@ -3183,26 +3732,82 @@ export function isAvailable() {
   return _FREEBSD;
 }
 
+function _pushIpParts(out, text) {
+  const parts = String(text).split(",");
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i].trim();
+    if (part.length > 0 && part !== "-") out.push(part);
+  }
+}
+
+function _extractIpList(value) {
+  const out = [];
+  if (typeof value === "string") {
+    _pushIpParts(out, value);
+  } else if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      if (typeof item === "string") {
+        _pushIpParts(out, item);
+      } else if (item && typeof item === "object") {
+        const addr = item.addr !== undefined ? item.addr : (item.address !== undefined ? item.address : item.ip);
+        if (typeof addr === "string") _pushIpParts(out, addr);
+      }
+    }
+  } else if (value && typeof value === "object") {
+    const addr = value.addr !== undefined ? value.addr : (value.address !== undefined ? value.address : value.ip);
+    if (typeof addr === "string") _pushIpParts(out, addr);
+  }
+  return out;
+}
+
 export function parseJlsJson(text) {
+  const src = String(text || "");
+  if (src.length > 4 * 1024 * 1024) {
+    throw _makeErr("VAEL_FREEBSD_LIMIT_EXCEEDED", "jls JSON output exceeds 4 MiB limit");
+  }
   let parsed;
   try {
-    parsed = JSON.parse(String(text || ""));
+    parsed = JSON.parse(src);
   } catch {
     throw _makeErr("VAEL_FREEBSD_INVALID_FORMAT", "Invalid JSON from jls");
   }
-  const info = parsed && typeof parsed === "object" ? parsed["jail-information"] : null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw _makeErr("VAEL_FREEBSD_INVALID_FORMAT", "Missing jail-information.jail array");
+  }
+  const info = parsed["jail-information"];
+  if (info === undefined) {
+    if (Object.keys(parsed).length === 0) return [];
+    throw _makeErr("VAEL_FREEBSD_INVALID_FORMAT", "Missing jail-information.jail array");
+  }
   const jails = info && Array.isArray(info.jail) ? info.jail : null;
   if (!jails) {
     throw _makeErr("VAEL_FREEBSD_INVALID_FORMAT", "Missing jail-information.jail array");
   }
-  return jails.map((j) => ({
-    jid: Number(j.jid),
-    name: j.name !== undefined ? String(j.name) : "",
-    path: j.path !== undefined ? String(j.path) : "",
-    hostname: j.hostname !== undefined ? String(j.hostname) : "",
-    ip4: j["ip4.addr"] !== undefined ? j["ip4.addr"] : (j.ip4 !== undefined ? j.ip4 : null),
-    ip6: j["ip6.addr"] !== undefined ? j["ip6.addr"] : (j.ip6 !== undefined ? j.ip6 : null),
-  }));
+  return jails.map((j) => {
+    const raw = {};
+    const keys = Object.keys(j);
+    for (let i = 0; i < keys.length; i += 1) {
+      const v = j[keys[i]];
+      raw[keys[i]] = typeof v === "string" ? v : JSON.stringify(v);
+    }
+    const ipv4 = _extractIpList(j["ip4.addr"] !== undefined ? j["ip4.addr"] : j.ip4);
+    const ipv6 = _extractIpList(j["ip6.addr"] !== undefined ? j["ip6.addr"] : j.ip6);
+    const hostname = j["host.hostname"] !== undefined ? String(j["host.hostname"]) : (j.hostname !== undefined ? String(j.hostname) : "");
+    return {
+      jid: Number(j.jid),
+      name: j.name !== undefined ? String(j.name) : "",
+      path: j.path !== undefined ? String(j.path) : "",
+      hostname,
+      host_hostname: hostname,
+      state: j.state !== undefined ? String(j.state) : null,
+      ipv4,
+      ipv6,
+      ip4: ipv4,
+      ip6: ipv6,
+      raw,
+    };
+  });
 }
 
 export function listSync() {
@@ -3280,6 +3885,86 @@ function _runCmd(args) {
     line += _quoteArg(args[i]);
   }
   return JSON.parse(globalThis.__vael_op(17, line));
+}
+
+const _rcGetPrototypeOf = Object.getPrototypeOf;
+const _rcGetOwnPropertyNames = Object.getOwnPropertyNames;
+const _rcGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _rcHasOwn = Object.prototype.hasOwnProperty;
+
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _rcGetPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _validateRcOptions(options) {
+  if (options === undefined) return {};
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  const proto = _rcGetPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (Object.getOwnPropertySymbols(options).length > 0) {
+    throw new TypeError("options must not define symbol properties");
+  }
+  const out = {};
+  const names = _rcGetOwnPropertyNames(options);
+  for (let i = 0; i < names.length; i += 1) {
+    const k = names[i];
+    const desc = _rcGetOwnPropertyDescriptor(options, k);
+    if (!desc || !_rcHasOwn.call(desc, "value") || _rcHasOwn.call(desc, "get") || _rcHasOwn.call(desc, "set")) {
+      throw new TypeError("options must not define accessor properties");
+    }
+    out[k] = desc.value;
+  }
+  if (_isExoticIterator(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (typeof structuredClone === "function") {
+    let plain = true;
+    try {
+      structuredClone(options);
+    } catch {
+      const copy = {};
+      for (let i = 0; i < names.length; i += 1) {
+        const desc = _rcGetOwnPropertyDescriptor(options, names[i]);
+        if (desc && _rcHasOwn.call(desc, "value")) copy[names[i]] = desc.value;
+      }
+      try {
+        structuredClone(copy);
+        plain = false;
+      } catch {
+        plain = true;
+      }
+    }
+    if (!plain) throw new TypeError("options must be a plain object");
+  }
+  return out;
 }
 
 export function isAvailable() {
@@ -3379,7 +4064,8 @@ export function rcvarSync(service) {
 
 export async function rcvar(service) { return rcvarSync(service); }
 
-function _serviceAction(service, action) {
+function _serviceAction(service, action, options) {
+  _validateRcOptions(options);
   _requireFreeBSD();
   const r = _runCmd(["service", String(service), action]);
   if (r.code !== 0) {
@@ -3387,16 +4073,38 @@ function _serviceAction(service, action) {
   }
 }
 
-export function startSync(service) { _serviceAction(service, "start"); }
-export async function start(service) { startSync(service); }
-export function stopSync(service) { _serviceAction(service, "stop"); }
-export async function stop(service) { stopSync(service); }
-export function restartSync(service) { _serviceAction(service, "restart"); }
-export async function restart(service) { restartSync(service); }
-export function reloadSync(service) { _serviceAction(service, "reload"); }
-export async function reload(service) { reloadSync(service); }
-export function enableSync(service) { _serviceAction(service, "enable"); }
-export async function enable(service) { enableSync(service); }
-export function disableSync(service) { _serviceAction(service, "disable"); }
-export async function disable(service) { disableSync(service); }
+export function startSync(service, options) { _serviceAction(service, "start", options); }
+export async function start(service, options) { startSync(service, options); }
+export function stopSync(service, options) { _serviceAction(service, "stop", options); }
+export async function stop(service, options) { stopSync(service, options); }
+export function restartSync(service, options) { _serviceAction(service, "restart", options); }
+export async function restart(service, options) { restartSync(service, options); }
+export function reloadSync(service, options) { _serviceAction(service, "reload", options); }
+export async function reload(service, options) { reloadSync(service, options); }
+export function enableSync(service, options) { _serviceAction(service, "enable", options); }
+export async function enable(service, options) { enableSync(service, options); }
+export function disableSync(service, options) { _serviceAction(service, "disable", options); }
+export async function disable(service, options) { disableSync(service, options); }
+
+export function isActiveSync(service, options) {
+  _validateRcOptions(options);
+  _requireFreeBSD();
+  const r = _runCmd(["service", String(service), "status"]);
+  return parseServiceStatus(String(service), r.code, r.stdout, r.stderr).running;
+}
+export async function isActive(service, options) { return isActiveSync(service, options); }
+
+export function isEnabledSync(service, options) {
+  _validateRcOptions(options);
+  _requireFreeBSD();
+  const r = _runCmd(["service", String(service), "rcvar"]);
+  if (r.code !== 0) return false;
+  const vars = parseRcvar(r.stdout);
+  const wanted = String(service).replace(/[^A-Za-z0-9_]/g, "_") + "_enable";
+  for (let i = 0; i < vars.length; i += 1) {
+    if (vars[i].name === wanted) return vars[i].enabled;
+  }
+  return false;
+}
+export async function isEnabled(service, options) { return isEnabledSync(service, options); }
 """

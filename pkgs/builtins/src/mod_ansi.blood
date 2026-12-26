@@ -9,7 +9,7 @@ pub const MOD_ANSI_JS: str = """
 // `createAnsiCommon` takes bootstrap-captured string intrinsics so neither
 // factory re-reads mutable prototype methods. Both installers include this one
 // file, so `stripAnsi` and `stripAnsiCode` cannot drift apart.
-function createAnsiCommon(charCodeAt, codePointAt, strSlice) {
+function createAnsiCommon(charCodeAt, codePointAt, strSlice, createList, arrayPush, arrayJoin) {
     "use strict";
 
     function newScanState() {
@@ -206,7 +206,11 @@ function createAnsiCommon(charCodeAt, codePointAt, strSlice) {
      * unterminated introducer is kept as literal text.
      */
     function strip(input) {
-        let out = "";
+        // Accumulate kept slices in a parts list joined once: repeated
+        // `out += slice` is O(N^2) on flat-string engines when dropped
+        // controls are interleaved with kept text. The list is created
+        // lazily so the unchanged-input fast path stays allocation-free.
+        let parts = null;
         let last = 0;
         const scanState = newScanState();
         for (let i = 0; i < input.length; ) {
@@ -214,18 +218,27 @@ function createAnsiCommon(charCodeAt, codePointAt, strSlice) {
             if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
                 const matched = isAnsiOpenerCode(c) ? matchAnsiAt(input, i, scanState) : 0;
                 if (matched !== 0) {
-                    if (i > last) out += strSlice(input, last, i);
+                    if (i > last) {
+                        if (parts === null) parts = createList();
+                        arrayPush(parts, strSlice(input, last, i));
+                    }
                     i += matched > 0 ? matched : -matched;
                     last = i;
                     continue;
                 }
-                if (i > last) out += strSlice(input, last, i);
+                if (i > last) {
+                    if (parts === null) parts = createList();
+                    arrayPush(parts, strSlice(input, last, i));
+                }
                 i += c === 0x1b ? unterminatedDropLength(input, i, c) : 1;
                 last = i;
                 continue;
             }
             if (c < 0x20 && !isPreservedC0(c)) {
-                if (i > last) out += strSlice(input, last, i);
+                if (i > last) {
+                    if (parts === null) parts = createList();
+                    arrayPush(parts, strSlice(input, last, i));
+                }
                 i += 1;
                 last = i;
                 continue;
@@ -233,8 +246,9 @@ function createAnsiCommon(charCodeAt, codePointAt, strSlice) {
             i++;
         }
         if (last === 0) return input;
-        if (last < input.length) out += strSlice(input, last, input.length);
-        return out;
+        if (parts === null) parts = createList();
+        if (last < input.length) arrayPush(parts, strSlice(input, last, input.length));
+        return arrayJoin(parts, "");
     }
 
     function isZeroWidthCodePoint(cp) {
@@ -945,6 +959,8 @@ function installVaelAnsi(host) {
     const strIncludes = pick("strIncludes", () => bindCall(String.prototype.includes));
     const strRepeat = pick("strRepeat", () => bindCall(String.prototype.repeat));
     const strToLowerCase = pick("strToLowerCase", () => bindCall(String.prototype.toLowerCase));
+    const arrayPush = pick("arrayPush", () => bindCall(Array.prototype.push));
+    const arrayJoin = pick("arrayJoin", () => bindCall(Array.prototype.join));
     // Null-prototype integer-indexed lists avoid Array.prototype numeric
     // setters while keeping indexed reads and captured join calls generic.
     function newList() {
@@ -958,7 +974,7 @@ function installVaelAnsi(host) {
         list.length = index + 1;
     }
 
-    const common = createAnsiCommon(charCodeAt, codePointAt, strSlice);
+    const common = createAnsiCommon(charCodeAt, codePointAt, strSlice, newList, arrayPush, arrayJoin);
     const newAnsiScanState = common.newScanState;
     const matchAnsiAt = common.matchAnsiAt;
     const unterminatedDropLength = common.unterminatedDropLength;
@@ -1834,7 +1850,10 @@ function installVaelAnsi(host) {
     // unchanged when nothing was dropped so callers keep a true fast path.
     function dropAbortedControlStrings(input) {
         const scanState = newAnsiScanState();
-        let out = "";
+        // Parts list joined once (created lazily on the first drop): string
+        // concatenation per dropped introducer is O(N^2) on flat-string
+        // engines when drops are interleaved with kept text.
+        let parts = null;
         let chunkStart = 0;
         let changed = false;
         for (let i = 0; i < input.length; ) {
@@ -1848,7 +1867,10 @@ function installVaelAnsi(host) {
                 i += matched;
                 continue;
             }
-            if (i > chunkStart) out += strSlice(input, chunkStart, i);
+            if (i > chunkStart) {
+                if (parts === null) parts = newList();
+                arrayPush(parts, strSlice(input, chunkStart, i));
+            }
             changed = true;
             if (matched < 0) {
                 i += -matched;
@@ -1861,8 +1883,11 @@ function installVaelAnsi(host) {
             chunkStart = i;
         }
         if (!changed) return input;
-        if (chunkStart < input.length) out += strSlice(input, chunkStart, input.length);
-        return out;
+        if (parts === null) parts = newList();
+        if (chunkStart < input.length) {
+            arrayPush(parts, strSlice(input, chunkStart, input.length));
+        }
+        return arrayJoin(parts, "");
     }
 
     function visibleWidth(input) {
@@ -1881,13 +1906,17 @@ function installVaelAnsi(host) {
     const MAX_WRAP_OUTPUT_CHARS = 4 * 1024 * 1024;
 
     function sliceByVisibleWidth(str, maxWidth) {
-        let out = "";
+        // Parts lists joined once: per-cluster `out += slice` (and
+        // `pendingAnsi += seq` for ANSI runs preceding the cut) is O(N^2)
+        // on flat-string engines for wide slices / ANSI-heavy prefixes.
+        const outParts = newList();
         let width = 0;
         let sawSgr = false;
         const active = newSgrState();
         const scanState = newAnsiScanState();
         const pendingScanState = newAnsiScanState();
-        let pendingAnsi = "";
+        const pendingParts = newList();
+        let pendingLength = 0;
         const osc8 = newOsc8State();
         for (let i = 0; i < str.length; ) {
             const c = charCodeAt(str, i);
@@ -1902,7 +1931,8 @@ function installVaelAnsi(host) {
                     }
                     const seqLen = matched;
                     const seq = strSlice(str, i, i + seqLen);
-                    pendingAnsi += seq;
+                    arrayPush(pendingParts, seq);
+                    pendingLength += seqLen;
                     i += seqLen;
                     continue;
                 }
@@ -1913,8 +1943,11 @@ function installVaelAnsi(host) {
             if (maxWidth === 0 || width + cluster.width > maxWidth) {
                 break;
             }
-            if (pendingAnsi.length > 0) {
-                out += pendingAnsi;
+            if (pendingLength > 0) {
+                const pendingAnsi = arrayJoin(pendingParts, "");
+                pendingParts.length = 0;
+                pendingLength = 0;
+                arrayPush(outParts, pendingAnsi);
                 for (let p = 0; p < pendingAnsi.length; ) {
                     const pc = charCodeAt(pendingAnsi, p);
                     if (isAnsiOpenerCode(pc)) {
@@ -1934,14 +1967,13 @@ function installVaelAnsi(host) {
                     }
                     p++;
                 }
-                pendingAnsi = "";
             }
-            out += strSlice(str, i, cluster.end);
+            arrayPush(outParts, strSlice(str, i, cluster.end));
             width += cluster.width;
             i = cluster.end;
         }
         return {
-            text: out,
+            text: arrayJoin(outParts, ""),
             activeCount: hasActiveSgr(active) ? 1 : 0,
             sawSgr,
             osc8Open: osc8.open,
@@ -2016,9 +2048,17 @@ function installVaelAnsi(host) {
         const activeOsc8 = newOsc8State();
         let totalChars = 0;
         let lineCount = 0;
-        let output = "";
-        let outputChunk = "";
-        let curLine = "";
+        // Sealed lines accumulate in a parts list that is joined into a
+        // chunk once it reaches the chunk threshold; chunks accumulate in
+        // `outputParts` and are joined once at return. String concatenation
+        // per piece/line into a growing output string is O(N^2) on
+        // flat-string engines (e.g. wrapping ~1M tiny lines), and keeping
+        // every sealed line in one list would need millions of entries.
+        const outputParts = newList();
+        const sealedParts = newList();
+        let sealedChunkLength = 0;
+        const curLineParts = newList();
+        let curLineLength = 0;
         let curWidth = 0;
 
         function reserveChars(count) {
@@ -2039,21 +2079,36 @@ function installVaelAnsi(host) {
         function appendLine(piece) {
             if (piece.length === 0) return;
             reserveChars(piece.length);
-            curLine += piece;
+            arrayPush(curLineParts, piece);
+            curLineLength += piece.length;
+        }
+
+        function flushOutputChunk() {
+            if (sealedParts.length === 0) return;
+            arrayPush(outputParts, arrayJoin(sealedParts, ""));
+            sealedParts.length = 0;
+            sealedChunkLength = 0;
         }
 
         function sealLine() {
+            const lineText =
+                curLineLength > 0 ? arrayJoin(curLineParts, "") : "";
+            curLineParts.length = 0;
+            curLineLength = 0;
             if (lineCount > 0) {
                 reserveChars(1);
-                outputChunk += "\\n";
+                arrayPush(sealedParts, "\\n");
+                sealedChunkLength += 1;
             }
-            outputChunk += curLine;
-            if (outputChunk.length >= WRAP_OUTPUT_CHUNK_CHARS) {
-                output += outputChunk;
-                outputChunk = "";
+            if (lineText.length > 0) {
+                arrayPush(sealedParts, lineText);
+                sealedChunkLength += lineText.length;
             }
             lineCount++;
             curWidth = 0;
+            if (sealedChunkLength >= WRAP_OUTPUT_CHUNK_CHARS) {
+                flushOutputChunk();
+            }
         }
 
         function endLine() {
@@ -2065,7 +2120,6 @@ function installVaelAnsi(host) {
             }
             if (hasActiveSgr(activeSgr)) appendLine(RESET);
             sealLine();
-            curLine = "";
             curWidth = 0;
         }
 
@@ -2081,12 +2135,12 @@ function installVaelAnsi(host) {
         let paragraphStarted = false;
         let paragraphTokenCount = 0;
         let pendingSpace = false;
-        let spaceRaw = "";
+        const spaceParts = newList();
         let spaceWidth = 0;
-        let spaceAnsi = newList();
-        let wordKinds = newList();
-        let wordValues = newList();
-        let wordWidths = newList();
+        const spaceAnsi = newList();
+        const wordKinds = newList();
+        const wordValues = newList();
+        const wordWidths = newList();
         let wordPieceCount = 0;
         let wordWidth = 0;
 
@@ -2198,33 +2252,34 @@ function installVaelAnsi(host) {
 
         function finishWord() {
             if (pendingSpace) {
-                processSpaceRun(spaceRaw, spaceWidth, true, wordWidth);
+                processSpaceRun(arrayJoin(spaceParts, ""), spaceWidth, true, wordWidth);
                 pendingSpace = false;
-                spaceRaw = "";
+                spaceParts.length = 0;
                 spaceWidth = 0;
-                spaceAnsi = newList();
+                spaceAnsi.length = 0;
             }
             processWordRun();
-            wordKinds = newList();
-            wordValues = newList();
-            wordWidths = newList();
+            wordKinds.length = 0;
+            wordValues.length = 0;
+            wordWidths.length = 0;
             wordPieceCount = 0;
             wordWidth = 0;
             mode = 0;
         }
 
         function startSpaceRun(pieceValue, pieceWidth) {
-            spaceRaw = pieceValue;
+            spaceParts.length = 0;
+            arrayPush(spaceParts, pieceValue);
             spaceWidth = pieceWidth;
-            spaceAnsi = newList();
+            spaceAnsi.length = 0;
             mode = 1;
         }
 
         function finishTrailingSpace() {
-            processSpaceRun(spaceRaw, spaceWidth, false, 0);
-            spaceRaw = "";
+            processSpaceRun(arrayJoin(spaceParts, ""), spaceWidth, false, 0);
+            spaceParts.length = 0;
             spaceWidth = 0;
-            spaceAnsi = newList();
+            spaceAnsi.length = 0;
             mode = 0;
         }
 
@@ -2236,7 +2291,7 @@ function installVaelAnsi(host) {
                 updateSgrState(activeSgr, value);
                 updateOsc8State(activeOsc8, value);
             } else if (mode === 1) {
-                spaceRaw += value;
+                arrayPush(spaceParts, value);
                 listPush(spaceAnsi, value);
             } else {
                 addWordPiece(1, value, 0);
@@ -2250,7 +2305,7 @@ function installVaelAnsi(host) {
                 finishWord();
                 startSpaceRun(value, width);
             } else if (mode === 1) {
-                spaceRaw += value;
+                arrayPush(spaceParts, value);
                 spaceWidth += width;
             } else {
                 startSpaceRun(value, width);
@@ -2285,14 +2340,14 @@ function installVaelAnsi(host) {
             paragraphTokenCount = 0;
             pendingSpace = false;
             mode = 0;
-            wordKinds = newList();
-            wordValues = newList();
-            wordWidths = newList();
+            wordKinds.length = 0;
+            wordValues.length = 0;
+            wordWidths.length = 0;
             wordPieceCount = 0;
             wordWidth = 0;
-            spaceRaw = "";
+            spaceParts.length = 0;
             spaceWidth = 0;
-            spaceAnsi = newList();
+            spaceAnsi.length = 0;
         }
 
         const scanState = newAnsiScanState();
@@ -2321,7 +2376,7 @@ function installVaelAnsi(host) {
                     paragraphTokenCount === 0 &&
                     !hasActiveSgr(activeSgr) &&
                     !activeOsc8.open &&
-                    curLine.length === 0
+                    curLineLength === 0
                 ) {
                     let run = 0;
                     while (i < length && charCodeAt(input, i) === 0x0a) {
@@ -2332,19 +2387,8 @@ function installVaelAnsi(host) {
                     lineCount += run;
                     if (newlines > 0) {
                         reserveChars(newlines);
-                        let remainingNewlines = newlines;
-                        while (remainingNewlines > 0) {
-                            const take =
-                                remainingNewlines > WRAP_OUTPUT_CHUNK_CHARS
-                                    ? WRAP_OUTPUT_CHUNK_CHARS
-                                    : remainingNewlines;
-                            outputChunk += strRepeat("\\n", take);
-                            remainingNewlines -= take;
-                            if (outputChunk.length >= WRAP_OUTPUT_CHUNK_CHARS) {
-                                output += outputChunk;
-                                outputChunk = "";
-                            }
-                        }
+                        flushOutputChunk();
+                        arrayPush(outputParts, strRepeat("\\n", newlines));
                     }
                     continue;
                 }
@@ -2381,8 +2425,8 @@ function installVaelAnsi(host) {
             feedText(strSlice(input, start, i), width);
         }
         flushParagraph();
-        output += outputChunk;
-        return output;
+        flushOutputChunk();
+        return arrayJoin(outputParts, "");
     }
 
     const mod = create(null);

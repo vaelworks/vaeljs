@@ -1343,16 +1343,23 @@ function installVaelFmt(host) {
         // so styles never bleed past a clipped %s token. When `remaining` is
         // supplied, fail before the accumulated ANSI prefix can exceed it.
         const outputLimit = remaining === undefined ? MAX_PRINTF_OUTPUT_CHARS : remaining;
-        let out = "";
+        // Accumulate pieces in a list and join once at the end. Appending
+        // per code point with `out += piece` copies the whole prefix on
+        // engines without rope strings, which is quadratic for large
+        // precision clips (for example a 100k visible-character %s).
+        const outPieces = newList();
+        let outLength = 0;
         let visible = 0;
         const scanState = common.newScanState();
         const activeSgr = newSgrState();
         const osc8 = newOsc8State();
         function appendOut(piece) {
-            if (out.length + piece.length > outputLimit) {
+            if (piece.length === 0) return;
+            if (outLength + piece.length > outputLimit) {
                 throw new NativeRangeError("formatted output exceeds the maximum length");
             }
-            out += piece;
+            listPush(outPieces, piece);
+            outLength += piece.length;
         }
         for (let i = 0; i < input.length; ) {
             const c = charCodeAt(input, i);
@@ -1366,7 +1373,7 @@ function installVaelFmt(host) {
                         continue;
                     }
                     const seqLen = matched;
-                    if (out.length + seqLen > outputLimit) {
+                    if (outLength + seqLen > outputLimit) {
                         throw new NativeRangeError("formatted output exceeds the maximum length");
                     }
                     const seq = strSlice(input, i, i + seqLen);
@@ -1380,14 +1387,16 @@ function installVaelFmt(host) {
                 continue;
             }
             if (visible < maxCodePoints) {
-                const cp = codePointAt(input, i);
-                const cpLen = cp > 0xffff ? 2 : 1;
-                if (out.length + cpLen > outputLimit) {
-                    throw new NativeRangeError("formatted output exceeds the maximum length");
+                // Consume a whole plain run as one slice instead of one
+                // piece per code point.
+                const runStart = i;
+                while (i < input.length && visible < maxCodePoints) {
+                    if (isAnsiOpenerCode(charCodeAt(input, i))) break;
+                    const cp = codePointAt(input, i);
+                    i += cp > 0xffff ? 2 : 1;
+                    visible++;
                 }
-                appendOut(strSlice(input, i, i + cpLen));
-                visible++;
-                i += cpLen;
+                appendOut(strSlice(input, runStart, i));
                 continue;
             }
             // Past the visible limit, still consume any immediately following
@@ -1401,7 +1410,7 @@ function installVaelFmt(host) {
                 continue;
             }
             const seqLen = matched;
-            if (out.length + seqLen > outputLimit) {
+            if (outLength + seqLen > outputLimit) {
                 throw new NativeRangeError("formatted output exceeds the maximum length");
             }
             const seq = strSlice(input, i, i + seqLen);
@@ -1412,7 +1421,7 @@ function installVaelFmt(host) {
         }
         if (osc8.open) appendOut(OSC8_CLOSE);
         if (hasActiveSgr(activeSgr)) appendOut(ANSI_RESET);
-        return out;
+        return arrayJoin(outPieces, "");
     }
 
     // -------------------------------------------------------------------------
@@ -4704,9 +4713,9 @@ function installVaelFmt(host) {
         if (bytes === 0) return "0 B";
         const decimals = optionsOrDecimals === undefined ? 2 : optionsOrDecimals;
         const k = 1024;
-        const i = mathMin(mathFloor(Math.log(bytes) / Math.log(k)), COMPAT_BYTE_UNITS.length - 1);
-        const val = bytes / Math.pow(k, i);
-        return (i === 0 ? toNativeString(bytes) : val.toFixed(decimals)) + " " + COMPAT_BYTE_UNITS[i];
+        const i = mathMin(mathFloor(mathLog(bytes) / mathLog(k)), COMPAT_BYTE_UNITS.length - 1);
+        const val = bytes / mathPow(k, i);
+        return (i === 0 ? toNativeString(bytes) : numberToFixed(val, decimals)) + " " + COMPAT_BYTE_UNITS[i];
     }
     const fnFormatBytesCompat = freeze(formatBytesCompat);
 

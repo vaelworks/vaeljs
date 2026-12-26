@@ -15,6 +15,9 @@ const _hasOwn = Object.prototype.hasOwnProperty;
 const _compiledBrand = new WeakSet();
 const _setBrand = new WeakSet();
 const _SAFE_HTML_SYM = Symbol("vael.template.safeHtml");
+const _SAFE_URL_SYM = Symbol("vael.template.safeUrl");
+const _compiledRefs = [];
+const _WeakRefCtor = typeof WeakRef === "function" ? WeakRef : null;
 const _BREAK_SIG = { __break: true };
 const _CONT_SIG = { __continue: true };
 
@@ -215,7 +218,7 @@ export function escapeHtml(text) {
 
 function _tmplIsEmpty(v) {
   if (v === null || v === undefined || v === false || v === 0 || v === "") return true;
-  if (typeof v === "object" && v[_SAFE_HTML_SYM]) return v.value.length === 0;
+  if (typeof v === "object" && (v[_SAFE_HTML_SYM] || v[_SAFE_URL_SYM])) return v.value.length === 0;
   if (_arrayIsArray(v)) return v.length === 0;
   if (typeof v === "object") return _objectKeys(v).length === 0;
   return false;
@@ -223,7 +226,7 @@ function _tmplIsEmpty(v) {
 
 function _tmplStr(v) {
   if (v === null || v === undefined) return "";
-  if (typeof v === "object" && v[_SAFE_HTML_SYM]) return v.value;
+  if (typeof v === "object" && (v[_SAFE_HTML_SYM] || v[_SAFE_URL_SYM])) return v.value;
   if (typeof v === "string") return v;
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   if (_arrayIsArray(v)) return "[" + v.map(_tmplStr).join(" ") + "]";
@@ -287,6 +290,7 @@ function _makeSprigFuncs(opts) {
   };
   fns.escapeHtml = (s) => _escapeHtmlPure(_tmplStr(s));
   fns.safeHtml = (s) => ({ [_SAFE_HTML_SYM]: true, value: _tmplStr(s) });
+  fns.safeUrl = (s) => ({ [_SAFE_URL_SYM]: true, value: _tmplStr(s) });
 
   if (opts.sprig) {
     // Lists
@@ -2044,6 +2048,12 @@ export function compile(source, options) {
   _validateString(source, "template source");
   const opts = _validateOptions(options);
   const nodes = _prepareNodes(source, opts);
+  for (let i = _compiledRefs.length - 1; i >= 0; i--) {
+    if (_compiledRefs[i].deref() === undefined) _compiledRefs.splice(i, 1);
+  }
+  if (_compiledRefs.length >= 4096) {
+    throw _tmplError("LIMIT_EXCEEDED", "Compiled template handle limit exceeded (4096)");
+  }
   const obj = {};
   _defineProperty(obj, "render", {
     __proto__: null,
@@ -2059,6 +2069,7 @@ export function compile(source, options) {
     configurable: false,
   });
   _compiledBrand.add(obj);
+  _compiledRefs.push(_WeakRefCtor ? new _WeakRefCtor(obj) : { deref() { return obj; } });
   return _freeze(obj);
 }
 
@@ -2361,6 +2372,7 @@ function _buildTar(entries) {
 
 function _parseTar(bytes, limits) {
   const entries = [];
+  const seenPaths = new Set();
   let off = 0;
   let totalBytes = 0;
   while (off + 512 <= bytes.length) {
@@ -2371,6 +2383,12 @@ function _parseTar(bytes, limits) {
     while (nameEnd < off + 100 && bytes[nameEnd] !== 0) nameEnd++;
     const rawName = _textDecoder.decode(bytes.subarray(off, nameEnd));
     const safePath = _validateSafeEntryPath(rawName);
+    if (limits && limits.allowDuplicateEntries === false) {
+      if (seenPaths.has(safePath)) {
+        throw new ArchiveError("VAEL_ARCHIVE_DUPLICATE_ENTRY", "Duplicate archive entry: " + safePath);
+      }
+      seenPaths.add(safePath);
+    }
     const typeFlag = bytes[off + 156];
     const isDir = typeFlag === 0x35 || rawName.endsWith("/");
     let sizeEnd = off + 124;
@@ -2509,10 +2527,37 @@ function _normalizeInputEntries(rawEntries) {
   return out;
 }
 
+function _resolveAllowDuplicateEntries(options) {
+  if (!options || typeof options !== "object") return undefined;
+  const hasTop = _hasOwn.call(options, "allowDuplicateEntries") && options.allowDuplicateEntries !== undefined;
+  const limits = options.limits;
+  const hasLim = limits !== null && typeof limits === "object" && _hasOwn.call(limits, "allowDuplicateEntries") && limits.allowDuplicateEntries !== undefined;
+  if (hasTop && hasLim && Boolean(options.allowDuplicateEntries) !== Boolean(limits.allowDuplicateEntries)) {
+    throw new TypeError("Conflicting allowDuplicateEntries options");
+  }
+  if (hasTop) return Boolean(options.allowDuplicateEntries);
+  if (hasLim) return Boolean(limits.allowDuplicateEntries);
+  return undefined;
+}
+
+function _effectiveLimits(options) {
+  const allowDup = _resolveAllowDuplicateEntries(options);
+  const limits = options ? options.limits : undefined;
+  if (allowDup === undefined) return limits;
+  const out = {};
+  if (limits && typeof limits === "object") {
+    const keys = Object.keys(limits);
+    for (let i = 0; i < keys.length; i++) out[keys[i]] = limits[keys[i]];
+  }
+  out.allowDuplicateEntries = allowDup;
+  return out;
+}
+
 export function packBytesSync(rawEntries, options = {}) {
   const entries = _normalizeInputEntries(rawEntries);
   const format = _normalizeFormat(options && options.format ? options.format : "tar");
   _validateLevel(format, options ? options.level : undefined);
+  _effectiveLimits(options);
   const tarBytes = _buildTar(entries);
   if (format === "tar") return tarBytes;
   if (format === "tar.gz") {
@@ -2537,7 +2582,7 @@ export function unpackBytesSync(rawBytes, options = {}) {
   if (!(rawBytes instanceof Uint8Array)) throw new TypeError("Archive bytes must be a Uint8Array");
   const fmt = options && options.format ? _normalizeFormat(options.format) : _detectFormatFromBytes(rawBytes);
   if (!fmt) throw new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "Unable to detect archive format");
-  const limits = options ? options.limits : undefined;
+  const limits = _effectiveLimits(options);
   if (fmt === "tar") return _parseTar(rawBytes, limits);
   if (fmt === "tar.gz") return _parseTar(_unwrapFramed(4, rawBytes, limits), limits);
   if (fmt === "tar.zst") return _parseTar(_unwrapFramed(4, rawBytes, limits), limits);
@@ -2679,9 +2724,30 @@ const _SVG_TAGS = new Set([
 const _ATTR_NAME_RE = /^[^\\s"'<>\\/=]+$/;
 const _MAX_ALLOWED_BYTES = 64 * 1024 * 1024;
 const _DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+const _DEFAULT_MAX_DEPTH = 4096;
+const _MAX_ALLOWED_DEPTH = 4096;
+const _DEFAULT_MAX_NODES = 1000000;
+const _MAX_ALLOWED_NODES = 8000000;
+const _DEFAULT_MAX_QUERY_RESULTS = 1000000;
+
+const _HTML_ERROR_CODES = new Set([
+  "VAEL_HTML_DISPOSED",
+  "VAEL_HTML_INVALID_DOCUMENT",
+  "VAEL_HTML_INVALID_NODE",
+  "VAEL_HTML_INVALID_SELECTOR",
+  "VAEL_HTML_INVALID_URL",
+  "VAEL_HTML_INVALID_OPTION",
+  "VAEL_HTML_INVALID_ATTRIBUTE",
+  "VAEL_HTML_TOO_LARGE",
+  "VAEL_HTML_TOO_MANY_DOCUMENTS",
+  "VAEL_HTML_LIMIT_EXCEEDED",
+]);
 
 export class HtmlError extends Error {
   constructor(code, message) {
+    if (typeof code !== "string" || !_HTML_ERROR_CODES.has(code)) {
+      throw new TypeError("Unknown HtmlError code: " + String(code));
+    }
     super(message === undefined ? "" : String(message));
     this.name = "HtmlError";
     Object.defineProperty(this, "code", {
@@ -3230,10 +3296,93 @@ function _ensureLiveDoc(state) {
 
 function _wrapElement(docState, node) {
   if (!node) return null;
-  if (node.wrapper) return node.wrapper;
-  const el = new HtmlElement(_INTERNAL, docState, node);
-  node.wrapper = el;
-  return el;
+  return new HtmlElement(_INTERNAL, docState, node);
+}
+
+function _elementDepthOf(node) {
+  let depth = 0;
+  let cur = node;
+  while (cur) {
+    if (cur.type === "element") depth++;
+    cur = cur.parent;
+  }
+  return depth;
+}
+
+function _maxElementDepth(root) {
+  let max = 0;
+  const stack = [];
+  for (let i = 0; i < root.children.length; i++) {
+    const c = root.children[i];
+    stack.push({ node: c, depth: c.type === "element" ? 1 : 0 });
+  }
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.depth > max) max = item.depth;
+    for (let i = 0; i < item.node.children.length; i++) {
+      const c = item.node.children[i];
+      stack.push({ node: c, depth: c.type === "element" ? item.depth + 1 : item.depth });
+    }
+  }
+  return max;
+}
+
+function _countDescendants(root) {
+  let count = 0;
+  const stack = [];
+  for (let i = 0; i < root.children.length; i++) stack.push(root.children[i]);
+  while (stack.length > 0) {
+    const node = stack.pop();
+    count++;
+    for (let i = 0; i < node.children.length; i++) stack.push(node.children[i]);
+  }
+  return count;
+}
+
+function _countSubtree(node) {
+  let count = 0;
+  const stack = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    count++;
+    for (let i = 0; i < cur.children.length; i++) stack.push(cur.children[i]);
+  }
+  return count;
+}
+
+function _docMaxDepth(doc) {
+  return typeof doc.maxDepth === "number" ? doc.maxDepth : _DEFAULT_MAX_DEPTH;
+}
+
+function _docMaxNodes(doc) {
+  return typeof doc.maxNodes === "number" ? doc.maxNodes : _DEFAULT_MAX_NODES;
+}
+
+function _queryCap(doc) {
+  const md = typeof doc.maxQueryResults === "number" ? doc.maxQueryResults : _DEFAULT_MAX_QUERY_RESULTS;
+  return Math.min(md, _docMaxNodes(doc));
+}
+
+function _checkFragmentInsert(doc, node, frag, isReplace) {
+  const height = _maxElementDepth(frag);
+  let total;
+  if (isReplace) {
+    const parent = node.parent;
+    const parentDepth = parent && parent.type === "element" ? _elementDepthOf(parent) : 0;
+    total = parentDepth + height;
+  } else {
+    total = _elementDepthOf(node) + height;
+  }
+  if (total > _docMaxDepth(doc)) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML insertion exceeds maxDepth");
+  }
+  return _countDescendants(frag);
+}
+
+function _checkProjectedNodes(doc, projected) {
+  if (projected > _docMaxNodes(doc)) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML document exceeds maxNodes");
+  }
 }
 
 function _requireDocState(self) {
@@ -3474,6 +3623,9 @@ export class HtmlElement {
     for (let i = 0; i < node.children.length; i++) {
       if (node.children[i].type === "element") out.push(_wrapElement(doc, node.children[i]));
     }
+    if (out.length > _queryCap(doc)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Child list exceeds maxQueryResults");
+    }
     return out;
   }
   get firstElementChild() {
@@ -3551,6 +3703,9 @@ export class HtmlElement {
     _walkElements(node, (el) => {
       if (_matchSelectorList(el, groups)) out.push(_wrapElement(doc, el));
     });
+    if (out.length > _queryCap(doc)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Query results exceed maxQueryResults");
+    }
     return out;
   }
   matches(selector) {
@@ -3575,6 +3730,9 @@ export class HtmlElement {
     _walkElements(node, (el) => {
       if (target === "*" || el.tag.toLowerCase() === target) out.push(_wrapElement(doc, el));
     });
+    if (out.length > _queryCap(doc)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Query results exceed maxQueryResults");
+    }
     return out;
   }
   getElementsByClassName(names) {
@@ -3586,6 +3744,9 @@ export class HtmlElement {
       const toks = _getTokens(el);
       if (wanted.every((w) => toks.includes(w))) out.push(_wrapElement(doc, el));
     });
+    if (out.length > _queryCap(doc)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Query results exceed maxQueryResults");
+    }
     return out;
   }
   resolveUrl() {
@@ -3601,11 +3762,32 @@ export class HtmlElement {
       return null;
     }
   }
+  resolveSafeUrl() {
+    const resolved = arguments.length > 0 && arguments[0] !== undefined ? this.resolveUrl(String(arguments[0])) : this.resolveUrl();
+    if (resolved === null) return null;
+    let scheme;
+    try {
+      scheme = new URL(resolved).protocol;
+    } catch {
+      return null;
+    }
+    return scheme === "http:" || scheme === "https:" || scheme === "mailto:" || scheme === "tel:" ? resolved : null;
+  }
+  isSameNode(other) {
+    const { node } = _requireElState(this);
+    if (!other || (typeof other !== "object" && typeof other !== "function")) return false;
+    const ost = _elState.get(other);
+    if (!ost) return false;
+    return ost.node === node;
+  }
   append(html) {
     const { doc, node } = _requireElState(this);
     const src = String(html);
-    _chargeMutationBytes(doc, src);
     const frag = _parseNodes(src, node.isSvg);
+    const fragCount = _checkFragmentInsert(doc, node, frag, false);
+    _checkProjectedNodes(doc, (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + fragCount);
+    _chargeMutationBytes(doc, src);
+    doc.nodeCount = (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + fragCount;
     for (let i = 0; i < frag.children.length; i++) {
       frag.children[i].parent = node;
       node.children.push(frag.children[i]);
@@ -3614,19 +3796,79 @@ export class HtmlElement {
   prepend(html) {
     const { doc, node } = _requireElState(this);
     const src = String(html);
-    _chargeMutationBytes(doc, src);
     const frag = _parseNodes(src, node.isSvg);
+    const fragCount = _checkFragmentInsert(doc, node, frag, false);
+    _checkProjectedNodes(doc, (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + fragCount);
+    _chargeMutationBytes(doc, src);
+    doc.nodeCount = (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + fragCount;
     for (let i = frag.children.length - 1; i >= 0; i--) {
       frag.children[i].parent = node;
       node.children.unshift(frag.children[i]);
     }
   }
+  appendText(text) {
+    const { doc, node } = _requireElState(this);
+    const s = text === null || text === undefined ? "" : String(text);
+    if (s.length === 0) return;
+    if (_elementDepthOf(node) + 1 > _docMaxDepth(doc)) {
+      throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML insertion exceeds maxDepth");
+    }
+    _checkProjectedNodes(doc, (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + 1);
+    _chargeMutationBytes(doc, s);
+    doc.nodeCount = (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + 1;
+    const tnode = _makeNode("text", "", false);
+    tnode.text = s;
+    tnode.parent = node;
+    node.children.push(tnode);
+  }
+  prependText(text) {
+    const { doc, node } = _requireElState(this);
+    const s = text === null || text === undefined ? "" : String(text);
+    if (s.length === 0) return;
+    if (_elementDepthOf(node) + 1 > _docMaxDepth(doc)) {
+      throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML insertion exceeds maxDepth");
+    }
+    _checkProjectedNodes(doc, (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + 1);
+    _chargeMutationBytes(doc, s);
+    doc.nodeCount = (typeof doc.nodeCount === "number" ? doc.nodeCount : 0) + 1;
+    const tnode = _makeNode("text", "", false);
+    tnode.text = s;
+    tnode.parent = node;
+    node.children.unshift(tnode);
+  }
+  setTextContent(text) {
+    const { doc, node } = _requireElState(this);
+    const s = text === null || text === undefined ? "" : String(text);
+    if (s.length > 0 && _elementDepthOf(node) + 1 > _docMaxDepth(doc)) {
+      throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML insertion exceeds maxDepth");
+    }
+    let removedCount = 0;
+    for (let i = 0; i < node.children.length; i++) removedCount += _countSubtree(node.children[i]);
+    const currentCount = typeof doc.nodeCount === "number" ? doc.nodeCount : 0;
+    _checkProjectedNodes(doc, currentCount - removedCount + (s.length > 0 ? 1 : 0));
+    _chargeMutationBytes(doc, s);
+    doc.nodeCount = currentCount - removedCount + (s.length > 0 ? 1 : 0);
+    for (let i = 0; i < node.children.length; i++) node.children[i].parent = null;
+    if (s.length === 0) {
+      node.children = [];
+      return;
+    }
+    const tnode = _makeNode("text", "", false);
+    tnode.text = s;
+    tnode.parent = node;
+    node.children = [tnode];
+  }
   replaceWith(html) {
     const { doc, node } = _requireElState(this);
     if (!node.parent) return;
     const src = String(html);
-    _chargeMutationBytes(doc, src);
     const frag = _parseNodes(src, node.parent.isSvg);
+    const fragCount = _checkFragmentInsert(doc, node, frag, true);
+    const removedCount = _countSubtree(node);
+    const currentCount = typeof doc.nodeCount === "number" ? doc.nodeCount : 0;
+    _checkProjectedNodes(doc, currentCount - removedCount + fragCount);
+    _chargeMutationBytes(doc, src);
+    doc.nodeCount = currentCount - removedCount + fragCount;
     const idx = node.parent.children.indexOf(node);
     if (idx === -1) return;
     for (let i = 0; i < frag.children.length; i++) {
@@ -3636,10 +3878,11 @@ export class HtmlElement {
     node.parent = null;
   }
   remove() {
-    const { node } = _requireElState(this);
+    const { doc, node } = _requireElState(this);
     if (!node.parent) return;
     const idx = node.parent.children.indexOf(node);
     if (idx !== -1) node.parent.children.splice(idx, 1);
+    if (typeof doc.nodeCount === "number") doc.nodeCount -= _countSubtree(node);
     node.parent = null;
   }
 }
@@ -3752,6 +3995,9 @@ export class HtmlDocument {
     _walkElements(st.root, (el) => {
       if (_matchSelectorList(el, groups)) out.push(_wrapElement(st, el));
     });
+    if (out.length > _queryCap(st)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Query results exceed maxQueryResults");
+    }
     return out;
   }
   getElementsByTagName(tag) {
@@ -3762,6 +4008,9 @@ export class HtmlDocument {
     _walkElements(st.root, (el) => {
       if (target === "*" || el.tag.toLowerCase() === target) out.push(_wrapElement(st, el));
     });
+    if (out.length > _queryCap(st)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Query results exceed maxQueryResults");
+    }
     return out;
   }
   getElementsByClassName(names) {
@@ -3774,6 +4023,9 @@ export class HtmlDocument {
       const toks = _getTokens(el);
       if (wanted.every((w) => toks.includes(w))) out.push(_wrapElement(st, el));
     });
+    if (out.length > _queryCap(st)) {
+      throw new HtmlError("VAEL_HTML_LIMIT_EXCEEDED", "Query results exceed maxQueryResults");
+    }
     return out;
   }
 }
@@ -3797,7 +4049,10 @@ function _isHtmlProxy(v) {
 function _validateParseOptions(options) {
   let baseUrl = null;
   let maxBytes = _DEFAULT_MAX_BYTES;
-  if (options === undefined) return { baseUrl, maxBytes };
+  let maxDepth = _DEFAULT_MAX_DEPTH;
+  let maxNodes = _DEFAULT_MAX_NODES;
+  let maxQueryResults = _DEFAULT_MAX_QUERY_RESULTS;
+  if (options === undefined) return { baseUrl, maxBytes, maxDepth, maxNodes, maxQueryResults };
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw new TypeError("options must be a plain object");
   }
@@ -3814,7 +4069,7 @@ function _validateParseOptions(options) {
   const keys = Object.keys(options);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    if (k !== "baseUrl" && k !== "maxBytes") {
+    if (k !== "baseUrl" && k !== "maxBytes" && k !== "maxDepth" && k !== "maxNodes" && k !== "maxQueryResults") {
       throw new TypeError("Unknown HTML parse option: " + k);
     }
     const desc = Object.getOwnPropertyDescriptor(options, k);
@@ -3835,9 +4090,24 @@ function _validateParseOptions(options) {
         throw new HtmlError("VAEL_HTML_INVALID_OPTION", "maxBytes must be an integer between 1 and " + _MAX_ALLOWED_BYTES);
       }
       maxBytes = v;
+    } else if (k === "maxDepth") {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > _MAX_ALLOWED_DEPTH) {
+        throw new HtmlError("VAEL_HTML_INVALID_OPTION", "maxDepth must be an integer between 1 and " + _MAX_ALLOWED_DEPTH);
+      }
+      maxDepth = v;
+    } else if (k === "maxNodes") {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > _MAX_ALLOWED_NODES) {
+        throw new HtmlError("VAEL_HTML_INVALID_OPTION", "maxNodes must be an integer between 1 and " + _MAX_ALLOWED_NODES);
+      }
+      maxNodes = v;
+    } else if (k === "maxQueryResults") {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > _DEFAULT_MAX_QUERY_RESULTS) {
+        throw new HtmlError("VAEL_HTML_INVALID_OPTION", "maxQueryResults must be an integer between 1 and " + _DEFAULT_MAX_QUERY_RESULTS);
+      }
+      maxQueryResults = v;
     }
   }
-  return { baseUrl, maxBytes };
+  return { baseUrl, maxBytes, maxDepth, maxNodes, maxQueryResults };
 }
 
 export function parse(html) {
@@ -3848,6 +4118,13 @@ export function parse(html) {
     throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML input exceeds maxBytes");
   }
   const built = _buildFullDocument(src);
+  if (_maxElementDepth(built.root) > opts.maxDepth) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML input exceeds maxDepth");
+  }
+  const nodeCount = _countDescendants(built.root);
+  if (nodeCount > opts.maxNodes) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML input exceeds maxNodes");
+  }
   return new HtmlDocument(_INTERNAL, {
     root: built.root,
     htmlEl: built.htmlEl,
@@ -3856,6 +4133,10 @@ export function parse(html) {
     isFragment: false,
     baseUrl: opts.baseUrl,
     maxBytes: opts.maxBytes,
+    maxDepth: opts.maxDepth,
+    maxNodes: opts.maxNodes,
+    maxQueryResults: opts.maxQueryResults,
+    nodeCount,
     usedBytes: byteLen,
     disposed: false,
   });
@@ -3869,6 +4150,13 @@ export function parseFragment(html) {
     throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML fragment exceeds maxBytes");
   }
   const root = _parseNodes(src, false);
+  if (_maxElementDepth(root) > opts.maxDepth) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML fragment exceeds maxDepth");
+  }
+  const nodeCount = _countDescendants(root);
+  if (nodeCount > opts.maxNodes) {
+    throw new HtmlError("VAEL_HTML_TOO_LARGE", "HTML fragment exceeds maxNodes");
+  }
   return new HtmlDocument(_INTERNAL, {
     root,
     htmlEl: null,
@@ -3877,6 +4165,10 @@ export function parseFragment(html) {
     isFragment: true,
     baseUrl: opts.baseUrl,
     maxBytes: opts.maxBytes,
+    maxDepth: opts.maxDepth,
+    maxNodes: opts.maxNodes,
+    maxQueryResults: opts.maxQueryResults,
+    nodeCount,
     usedBytes: byteLen,
     disposed: false,
   });
@@ -4085,7 +4377,7 @@ export function setPath(value) { set(_PATH_KEY, String(value)); }
 export function splitPath(raw) {
   const s = arguments.length === 0 || raw === undefined ? getPath() : String(raw);
   if (s === "") return [];
-  return s.split(_PATH_SEP).filter((p) => p.length > 0);
+  return s.split(_PATH_SEP);
 }
 
 export function joinPath(parts) {
@@ -4097,7 +4389,7 @@ export function joinPath(parts) {
     if (!_hasOwn.call(parts, i)) throw new TypeError("joinPath does not allow sparse arrays");
     const item = parts[i];
     if (typeof item !== "string") throw new TypeError("joinPath entries must be strings");
-    if (item.length > 0) out.push(item);
+    out.push(item);
   }
   return out.join(_PATH_SEP);
 }
@@ -4304,6 +4596,18 @@ function _runCommandSub(rawCmd, cmdCfg) {
   return out.replace(/(\\r?\\n)+$/, "");
 }
 
+function _expandBudgetOf(opts) {
+  const rawMax = _readOwn(opts, "maxOutputSize");
+  if (rawMax !== undefined) {
+    return { budget: _validateRange(rawMax, 1, 67108864, 16777216, "maxOutputSize"), code: "VAEL_ENV_OUTPUT_TOO_LARGE" };
+  }
+  const rawBudget = _readOwn(opts, "byteBudget");
+  if (rawBudget !== undefined) {
+    return { budget: _validateRange(rawBudget, 1, 67108864, 16777216, "byteBudget"), code: "VAEL_ENV_EXPAND_LIMIT" };
+  }
+  return { budget: 16777216, code: "VAEL_ENV_OUTPUT_TOO_LARGE" };
+}
+
 function _normalizeExpandOpts(optsOrVars) {
   if (optsOrVars === undefined) {
     return {
@@ -4313,6 +4617,8 @@ function _normalizeExpandOpts(optsOrVars) {
       windowsVariables: false,
       cmdCfg: _validateCommandsOpt(undefined),
       protocolHandler: null,
+      maxOutputSize: 16777216,
+      outputCode: "VAEL_ENV_OUTPUT_TOO_LARGE",
     };
   }
   if (typeof optsOrVars === "string") {
@@ -4324,6 +4630,8 @@ function _normalizeExpandOpts(optsOrVars) {
       windowsVariables: false,
       cmdCfg: _validateCommandsOpt(undefined),
       protocolHandler: null,
+      maxOutputSize: 16777216,
+      outputCode: "VAEL_ENV_OUTPUT_TOO_LARGE",
     };
   }
   const isOpts =
@@ -4332,7 +4640,9 @@ function _normalizeExpandOpts(optsOrVars) {
     _hasOwn.call(optsOrVars, "unixAssignment") ||
     _hasOwn.call(optsOrVars, "windowsVariables") ||
     _hasOwn.call(optsOrVars, "commands") ||
-    _hasOwn.call(optsOrVars, "protocolHandler");
+    _hasOwn.call(optsOrVars, "protocolHandler") ||
+    _hasOwn.call(optsOrVars, "maxOutputSize") ||
+    _hasOwn.call(optsOrVars, "byteBudget");
   if (!isOpts) {
     return {
       getFn: (k) => (_hasOwn.call(optsOrVars, k) ? optsOrVars[k] : undefined),
@@ -4341,10 +4651,13 @@ function _normalizeExpandOpts(optsOrVars) {
       windowsVariables: false,
       cmdCfg: _validateCommandsOpt(undefined),
       protocolHandler: null,
+      maxOutputSize: 16777216,
+      outputCode: "VAEL_ENV_OUTPUT_TOO_LARGE",
     };
   }
   const g = _readOwn(optsOrVars, "get");
   const s = _readOwn(optsOrVars, "set");
+  const budgetInfo = _expandBudgetOf(optsOrVars);
   return {
     getFn: typeof g === "function" ? g : get,
     setFn: typeof s === "function" ? s : set,
@@ -4352,6 +4665,8 @@ function _normalizeExpandOpts(optsOrVars) {
     windowsVariables: _readOwn(optsOrVars, "windowsVariables") === true,
     cmdCfg: _validateCommandsOpt(_readOwn(optsOrVars, "commands")),
     protocolHandler: typeof _readOwn(optsOrVars, "protocolHandler") === "function" ? _readOwn(optsOrVars, "protocolHandler") : null,
+    maxOutputSize: budgetInfo.budget,
+    outputCode: budgetInfo.code,
   };
 }
 
@@ -4420,9 +4735,15 @@ function _expandImpl(template, cfg, isAsync) {
     }
     if (str[i] === "$" && str[i + 1] === "{") {
       const end = _findMatchingBrace(str, i + 2);
-      if (end !== -1) {
+      if (end === -1) {
+        throw _envError("VAEL_ENV_SYNTAX", "Unclosed parameter expansion");
+      }
+      if (true) {
         const body = str.slice(i + 2, end);
         const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+?=@])([\\s\\S]*))?$/.exec(body);
+        if (!m) {
+          throw _envError("VAEL_ENV_SYNTAX", "Unsupported parameter expansion: " + String.fromCharCode(36) + "{" + body + "}");
+        }
         if (m) {
           const varName = m[1];
           const op = m[2];
@@ -4441,6 +4762,11 @@ function _expandImpl(template, cfg, isAsync) {
         continue;
       }
     }
+    if (cfg.windowsVariables && str[i] === "%" && str[i + 1] === "%") {
+      parts.push("%");
+      i += 2;
+      continue;
+    }
     if (cfg.windowsVariables && str[i] === "%") {
       const end = str.indexOf("%", i + 1);
       if (end > i + 1) {
@@ -4456,11 +4782,38 @@ function _expandImpl(template, cfg, isAsync) {
     i++;
   }
 
+  const budgetLimit = typeof cfg.maxOutputSize === "number" ? cfg.maxOutputSize : 16777216;
+  const budgetCode = cfg.outputCode || "VAEL_ENV_OUTPUT_TOO_LARGE";
+  const utf8Len = (text) => new TextEncoder().encode(text).length;
+  const budgetError = () => {
+    const err = new RangeError("expansion output exceeded maximum size");
+    _defineProperty(err, "code", { __proto__: null, value: budgetCode, enumerable: true, writable: false, configurable: true });
+    return err;
+  };
+  const checkChunkBudget = (currentBytes, currentText, chunk) => {
+    let chunkBytes = utf8Len(chunk);
+    if (currentText.length > 0 && chunk.length > 0) {
+      const lastCode = currentText.charCodeAt(currentText.length - 1);
+      const firstCode = chunk.charCodeAt(0);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && firstCode >= 0xdc00 && firstCode <= 0xdfff) chunkBytes -= 2;
+    }
+    const next = currentBytes + chunkBytes;
+    if (next > budgetLimit) throw budgetError();
+    return next;
+  };
+  const checkStandaloneBudget = (text) => {
+    if (utf8Len(text) > budgetLimit) throw budgetError();
+  };
+
   const evalVar = (token, val) => {
     const isUnset = val === undefined;
     const isEmpty = isUnset || val === "";
     if (!token.op) return isUnset ? "" : String(val);
-    const expandWord = () => _expandSync(token.word, cfg);
+    const expandWord = () => {
+      const word = _expandSync(token.word, cfg);
+      checkStandaloneBudget(word);
+      return word;
+    };
     switch (token.op) {
       case ":-": return isEmpty ? expandWord() : String(val);
       case "-": return isUnset ? expandWord() : String(val);
@@ -4490,20 +4843,24 @@ function _expandImpl(template, cfg, isAsync) {
 
   if (!isAsync) {
     let out = "";
+    let outBytes = 0;
     for (let k = 0; k < parts.length; k++) {
       const p = parts[k];
-      if (typeof p === "string") out += p;
-      else out += evalVar(p, resolveVar(p.varName));
+      const chunk = typeof p === "string" ? p : evalVar(p, resolveVar(p.varName));
+      outBytes = checkChunkBudget(outBytes, out, chunk);
+      out += chunk;
     }
     return out;
   }
 
   return (async () => {
     let out = "";
+    let outBytes = 0;
     for (let k = 0; k < parts.length; k++) {
       const p = parts[k];
-      if (typeof p === "string") out += p;
-      else out += evalVar(p, await resolveVar(p.varName));
+      const chunk = typeof p === "string" ? p : evalVar(p, await resolveVar(p.varName));
+      outBytes = checkChunkBudget(outBytes, out, chunk);
+      out += chunk;
     }
     return out;
   })();
@@ -6626,6 +6983,9 @@ function _validateConnectArgs(args) {
   if ((!hasHostKey && !hasKnownHosts) || (hasHostKey && hasKnownHosts)) {
     throw _sshError("VAEL_SSH_HOST_KEY_REQUIRED", "Exactly one of hostKey or knownHosts must be provided");
   }
+  if (hasHostKey && typeof opts.hostKey === "string" && /[\\r\\n\\0]/.test(opts.hostKey)) {
+    throw _sshError("VAEL_SSH_HOST_KEY", "Invalid SSH host key: line break not allowed");
+  }
   if (hasHostKey && !_validateHostKeyBlob(opts.hostKey)) {
     throw _sshError("VAEL_SSH_HOST_KEY", "Invalid SSH host key wire blob");
   }
@@ -6679,6 +7039,10 @@ export function parsePubkey(line) {
 """
 
 pub const MOD_S3_JS: str = """
+import { request as _httpRequest } from "node:http";
+import { spawnSync as _spawnSyncS3 } from "node:child_process";
+import _processS3 from "node:process";
+
 export function presignUrl(spec) {
   const specJson = typeof spec === "string" ? spec : JSON.stringify(spec ?? {});
   return globalThis.__vael_op(41, "s3", "presign_url", specJson);
@@ -6806,6 +7170,153 @@ function _toBytes(body) {
 
 function _encodeKeyPath(key) {
   return String(key).split("/").map(encodeURIComponent).join("/");
+}
+
+function _bytesToB64(bytes) {
+  let bin = "";
+  const chunk = 8192;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+  }
+  return btoa(bin);
+}
+
+function _b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function _httpResponseAdapter(statusCode, headers, bodyStream) {
+  const hdrs = {};
+  if (headers && typeof headers === "object") {
+    for (const k of Object.keys(headers)) hdrs[String(k).toLowerCase()] = headers[k];
+  }
+  const adapter = {
+    status: statusCode,
+    ok: statusCode >= 200 && statusCode < 300,
+    headers: {
+      get(name) {
+        const v = hdrs[String(name).toLowerCase()];
+        if (v === undefined) return null;
+        return Array.isArray(v) ? v.join(", ") : String(v);
+      },
+    },
+    body: bodyStream || null,
+    _collected: null,
+  };
+  adapter.arrayBuffer = async () => {
+    if (!adapter._collected) {
+      adapter._collected = (async () => {
+        if (!bodyStream) return new ArrayBuffer(0);
+        const reader = bodyStream.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+          const step = await reader.read();
+          if (step.done) break;
+          const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value);
+          chunks.push(chunk);
+          total += chunk.length;
+        }
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (let i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+        return out.buffer;
+      })();
+    }
+    return adapter._collected;
+  };
+  adapter.text = async () => _textDecoder.decode(new Uint8Array(await adapter.arrayBuffer()));
+  return adapter;
+}
+
+function _httpRequestAdapter(method, url, headers, body, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    let settled = false;
+    const req = _httpRequest(url, { method, headers, signal }, (res) => {
+      settled = true;
+      const stream = new ReadableStream({
+        start(controller) {
+          res.on("data", (chunk) => {
+            try { controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)); } catch {}
+          });
+          res.on("end", () => { try { controller.close(); } catch {} });
+          res.on("error", (err) => { try { controller.error(err); } catch {} });
+        },
+        cancel() {
+          try { req.destroy(); } catch {}
+        },
+      });
+      resolve(_httpResponseAdapter(res.statusCode || 0, res.headers || {}, stream));
+    });
+    req.on("error", (err) => {
+      if (!settled) reject(err);
+    });
+    if (body && body.length > 0) req.write(body);
+    req.end();
+  });
+}
+
+async function _rawRequestAsync(method, url, headers, body, signal) {
+  let protocol = "";
+  try { protocol = new URL(url).protocol; } catch {}
+  if (protocol === "http:") {
+    return _httpRequestAdapter(method, url, headers, body, signal);
+  }
+  return fetch(url, { method, headers, body, signal });
+}
+
+const _S3_WORKER_SCRIPT = [
+  "import http from 'node:http';",
+  "import process from 'node:process';",
+  "import { Buffer } from 'node:buffer';",
+  "const spec = JSON.parse(Buffer.from(process.argv[process.argv.length - 1], 'base64').toString('utf8'));",
+  "const u = new URL(spec.url);",
+  "const headers = Object.assign({}, spec.headers || {});",
+  "let bodyBuf = null;",
+  "if (spec.bodyB64) { bodyBuf = Buffer.from(spec.bodyB64, 'base64'); headers['content-length'] = String(bodyBuf.length); }",
+  "const req = http.request({ protocol: u.protocol, hostname: u.hostname, port: u.port ? Number(u.port) : 80, path: u.pathname + u.search, method: spec.method, headers }, (res) => {",
+  "  const chunks = [];",
+  "  res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));",
+  "  res.on('end', () => { process.stdout.write(JSON.stringify({ status: res.statusCode, headers: res.headers, bodyB64: Buffer.concat(chunks).toString('base64') })); });",
+  "});",
+  "req.on('error', (err) => { process.stderr.write(String(err && err.message || err)); process.exitCode = 3; });",
+  "if (bodyBuf) req.write(bodyBuf);",
+  "req.end();",
+].join("\\n");
+
+function _httpRequestSyncViaWorker(method, url, headers, bodyBytes) {
+  const spec = {
+    method,
+    url,
+    headers: headers || {},
+    bodyB64: bodyBytes && bodyBytes.length > 0 ? _bytesToB64(bodyBytes) : "",
+  };
+  const specB64 = _bytesToB64(_textEncoder.encode(JSON.stringify(spec)));
+  const execPath = (_processS3 && _processS3.execPath) || "vjs";
+  // "-e" must stay first (the CLI treats a leading -e as eval mode);
+  // "--module" after the script makes the worker's top-level import()
+  // statements legal (plain -e is evaluated as a classic script).
+  const result = _spawnSyncS3(execPath, ["-e", _S3_WORKER_SCRIPT, "--module", specB64], { encoding: "utf8", maxBuffer: 67108864 });
+  if (!result || result.error) {
+    throw new Error("S3 sync HTTP worker failed: " + String(result && result.error && result.error.message ? result.error.message : "spawn failed"));
+  }
+  const stdout = typeof result.stdout === "string" ? result.stdout : _textDecoder.decode(result.stdout || new Uint8Array(0));
+  if (result.status !== 0) {
+    throw new Error("S3 sync HTTP worker failed: " + String(result.stderr || stdout || "").slice(0, 200));
+  }
+  const stdoutLines = String(stdout).split("\\n").filter((l) => l.trim().length > 0);
+  const parsed = JSON.parse(stdoutLines.length > 0 ? stdoutLines[stdoutLines.length - 1] : "{}");
+  const body = parsed.bodyB64 ? _b64ToBytes(parsed.bodyB64) : new Uint8Array(0);
+  return { status: Number(parsed.status || 0), headers: parsed.headers || {}, body, text: _textDecoder.decode(body) };
 }
 
 function _parseEmbeddedError(xml, status, bucket, key) {
@@ -7189,7 +7700,7 @@ export class S3Client {
       throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
     }
     try {
-      const res = await fetch(url, { method, headers, signal: effSignal });
+      const res = await _rawRequestAsync(method, url, headers, undefined, effSignal);
       if (!res.ok) {
         const text = await res.text();
         const emb = _parseEmbeddedError(text, res.status, this._bucket, key);
@@ -7214,7 +7725,7 @@ export class S3Client {
     if (creds.sessionToken) headers["x-amz-security-token"] = creds.sessionToken;
     if (signal && signal.aborted) throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
     try {
-      const res = await fetch(url, { method, headers, body, signal });
+      const res = await _rawRequestAsync(method, url, headers, body, signal);
       const buf = new Uint8Array(await res.arrayBuffer());
       if (!res.ok) {
         const text = _textDecoder.decode(buf);
@@ -7238,15 +7749,28 @@ export class S3Client {
     const url = this._buildUrl(key, query);
     const headers = Object.assign({}, extraHeaders || {});
     if (creds.sessionToken) headers["x-amz-security-token"] = creds.sessionToken;
-    const raw = JSON.parse(globalThis.__vael_op(22, url, method, typeof body === "string" ? body : ""));
-    if (raw.status === 404) throw new S3Error("VAEL_S3_NOT_FOUND", "Object not found", { status: 404, s3Code: "NoSuchKey", bucket: this._bucket, key });
-    if (raw.status === 412) throw new S3Error("VAEL_S3_PRECONDITION", "Precondition failed", { status: 412, bucket: this._bucket, key });
+    const bodyBytes = body === undefined || body === null ? new Uint8Array(0) : (body instanceof Uint8Array ? body : _textEncoder.encode(String(body)));
+    let raw;
+    let protocol = "";
+    try { protocol = new URL(url).protocol; } catch {}
+    if (protocol === "http:" && typeof _spawnSyncS3 === "function" && _processS3 && _processS3.execPath) {
+      try {
+        raw = _httpRequestSyncViaWorker(method, url, headers, bodyBytes);
+      } catch (err) {
+        throw new S3Error("VAEL_S3_SERVICE", String(err && err.message ? err.message : err), { bucket: this._bucket, key });
+      }
+    } else {
+      const parsed = JSON.parse(globalThis.__vael_op(22, url, method, _textDecoder.decode(bodyBytes)));
+      raw = { status: Number(parsed.status || 0), headers: parsed.headers || {}, body: _textEncoder.encode(parsed.body || ""), text: String(parsed.body || "") };
+    }
     if (raw.status >= 400) {
-      const emb = _parseEmbeddedError(raw.body, raw.status, this._bucket, key);
+      const emb = _parseEmbeddedError(raw.text, raw.status, this._bucket, key);
       if (emb) throw emb;
+      if (raw.status === 404) throw new S3Error("VAEL_S3_NOT_FOUND", "Object not found", { status: 404, s3Code: "NoSuchKey", bucket: this._bucket, key });
+      if (raw.status === 412) throw new S3Error("VAEL_S3_PRECONDITION", "Precondition failed", { status: 412, bucket: this._bucket, key });
       throw new S3Error("VAEL_S3_SERVICE", "S3 HTTP " + raw.status, { status: raw.status, bucket: this._bucket, key });
     }
-    return { status: raw.status, body: _textEncoder.encode(raw.body || ""), text: raw.body || "" };
+    return { status: raw.status, headers: raw.headers, body: raw.body, text: raw.text };
   }
   file(key) {
     return new S3File(this, String(key), undefined, undefined);
@@ -7310,7 +7834,11 @@ export class S3Client {
   writeSync(key, body, rawOpts) {
     const opts = _readPlainOptions(rawOpts, "writeSync options");
     const bytes = _toBytes(body);
-    this._requestSync("PUT", String(key), {}, {}, _textDecoder.decode(bytes));
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    if (opts.ifNoneMatch) headers["if-none-match"] = opts.ifNoneMatch;
+    this._requestSync("PUT", String(key), {}, headers, bytes);
     return { size: bytes.length };
   }
   async bytes(key, rawOpts) {
@@ -7327,7 +7855,16 @@ export class S3Client {
       }
     }
     const res = await this._fetchRaw("GET", String(key), opts, opts.signal);
-    const buf = new Uint8Array(await res.arrayBuffer());
+    let buf;
+    try {
+      buf = new Uint8Array(await res.arrayBuffer());
+    } catch (err) {
+      if (err instanceof S3Error) throw err;
+      if ((opts.signal && opts.signal.aborted) || (err && err.name === "AbortError")) {
+        throw new S3Error("VAEL_S3_ABORTED", "Request aborted");
+      }
+      throw new S3Error("VAEL_S3_SERVICE", String(err && err.message ? err.message : err));
+    }
     if (buf.length > maxBytes) throw new S3Error("VAEL_S3_BODY_TOO_LARGE", "Object body exceeds maxReadBytes");
     return buf;
   }
@@ -7345,7 +7882,14 @@ export class S3Client {
       }
     }
     const query = opts.versionId ? { versionId: opts.versionId } : {};
-    const res = this._requestSync("GET", String(key), query, {}, "");
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    if (opts.ifMatch) headers["if-match"] = opts.ifMatch;
+    if (opts.ifNoneMatch) headers["if-none-match"] = opts.ifNoneMatch;
+    if (opts.ifModifiedSince) headers["if-modified-since"] = opts.ifModifiedSince;
+    if (opts.ifUnmodifiedSince) headers["if-unmodified-since"] = opts.ifUnmodifiedSince;
+    const res = this._requestSync("GET", String(key), query, headers, "");
     let buf = res.body;
     if (opts._sliceStart !== undefined || opts._sliceEnd !== undefined) {
       buf = buf.slice(opts._sliceStart ?? 0, opts._sliceEnd);
@@ -7377,8 +7921,18 @@ export class S3Client {
     const opts = _readPlainOptions(rawOpts, "statSync options");
     _checkControlChars(opts.versionId, "versionId");
     const query = opts.versionId ? { versionId: opts.versionId } : {};
-    const res = this._requestSync("GET", String(key), query, {}, "");
-    return { key: String(key), size: res.body.length, etag: "" };
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    if (opts.ifMatch) headers["if-match"] = opts.ifMatch;
+    if (opts.ifNoneMatch) headers["if-none-match"] = opts.ifNoneMatch;
+    const res = this._requestSync("HEAD", String(key), query, headers, "");
+    const hdrs = res.headers || {};
+    if (hdrs["content-length"] !== undefined) {
+      return { key: String(key), size: Number(hdrs["content-length"] || 0), etag: hdrs.etag || "", contentType: hdrs["content-type"] || undefined };
+    }
+    const got = this._requestSync("GET", String(key), query, headers, "");
+    return { key: String(key), size: got.body.length, etag: (got.headers && got.headers.etag) || "" };
   }
   async exists(key, opts) {
     try { await this.stat(key, opts); return true; } catch (e) {
@@ -7405,7 +7959,10 @@ export class S3Client {
     const opts = _readPlainOptions(rawOpts, "deleteSync options");
     _checkControlChars(opts.versionId, "versionId");
     const query = opts.versionId ? { versionId: opts.versionId } : {};
-    this._requestSync("DELETE", String(key), query, {}, "");
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    this._requestSync("DELETE", String(key), query, headers, "");
   }
   async list(rawOpts) {
     const opts = _readPlainOptions(rawOpts, "list options");
@@ -7424,7 +7981,13 @@ export class S3Client {
     const opts = _readPlainOptions(rawOpts, "listSync options");
     const query = { "list-type": "2" };
     if (opts.prefix !== undefined) query.prefix = opts.prefix;
-    const res = this._requestSync("GET", "", query, {}, "");
+    if (opts.delimiter !== undefined) query.delimiter = opts.delimiter;
+    if (opts.maxKeys !== undefined) query["max-keys"] = String(opts.maxKeys);
+    if (opts.continuationToken !== undefined) query["continuation-token"] = opts.continuationToken;
+    const headers = {};
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    const res = this._requestSync("GET", "", query, headers, "");
     return parseListXml(res.text);
   }
   async deleteMany(items, rawOpts) {
@@ -7463,7 +8026,7 @@ export class S3Client {
       for (const item of items) {
         const k = typeof item === "string" ? item : item.key;
         const vid = typeof item === "string" ? undefined : item.versionId;
-        this.deleteSync(k, { versionId: vid });
+        this.deleteSync(k, { versionId: vid, requestPayer: opts.requestPayer });
         deleted.push({ key: k, versionId: vid });
       }
       return { deleted, errors: [] };
@@ -7478,7 +8041,10 @@ export class S3Client {
       deleted.push({ key: k, versionId: vid });
     }
     xml += "</Delete>";
-    this._requestSync("POST", "", { delete: "" }, { "content-type": "application/xml" }, xml);
+    const delHeaders = { "content-type": "application/xml" };
+    const delPayer = opts.requestPayer || this._requestPayer;
+    if (delPayer) delHeaders["x-amz-request-payer"] = delPayer;
+    this._requestSync("POST", "", { delete: "" }, delHeaders, xml);
     return { deleted, errors: [] };
   }
   async copyObject(src, dst, rawOpts) {
@@ -7495,9 +8061,16 @@ export class S3Client {
     return { etag: _xmlTag(text, "ETag") || '"copied"' };
   }
   copyObjectSync(src, dst, rawOpts) {
-    const data = this.bytesSync(src.key, rawOpts);
-    this.writeSync(dst.key, data, rawOpts);
-    return { etag: '"copied"' };
+    const opts = _readPlainOptions(rawOpts, "copyObjectSync options");
+    const headers = {
+      "x-amz-copy-source": "/" + encodeURIComponent(src.bucket) + "/" + _encodeKeyPath(src.key),
+    };
+    const payer = opts.requestPayer || this._requestPayer;
+    if (payer) headers["x-amz-request-payer"] = payer;
+    const res = this._requestSync("PUT", String(dst.key), {}, headers, "");
+    const emb = _parseEmbeddedError(res.text, res.status, dst.bucket, dst.key);
+    if (emb) throw emb;
+    return { etag: _xmlTag(res.text, "ETag") || '"copied"' };
   }
   close() {
     this._closed = true;
@@ -8264,6 +8837,25 @@ export class Database {
       return _promiseReject(err);
     }
   }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  _defineProperty(Database.prototype, Symbol.dispose, {
+    __proto__: null,
+    value: function () { this.close(); },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+if (typeof Symbol.asyncDispose === "symbol") {
+  _defineProperty(Database.prototype, Symbol.asyncDispose, {
+    __proto__: null,
+    value: function () { this.close(); return _PromiseCtor.resolve(undefined); },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
 }
 
 export function create(options) {

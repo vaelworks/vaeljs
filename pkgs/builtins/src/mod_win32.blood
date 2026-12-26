@@ -39,6 +39,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _requirePlainObject(v, label) {
   if (v === null || v === undefined || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
     throw new _TypeError((label || "options") + " must be a plain object");
@@ -53,6 +103,9 @@ function _requirePlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -256,6 +309,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _requirePlainObject(v, label) {
   if (v === null || v === undefined || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
     throw new _TypeError((label || "options") + " must be a plain object");
@@ -270,6 +373,9 @@ function _requirePlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -396,6 +502,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _optionalPlainObject(v, label) {
   if (v === undefined) return undefined;
   if (v === null || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
@@ -411,6 +567,9 @@ function _optionalPlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -619,6 +778,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _optionalPlainObject(v, label) {
   if (v === undefined) return undefined;
   if (v === null || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
@@ -634,6 +843,9 @@ function _optionalPlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -1156,6 +1368,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _requirePlainObject(v, label) {
   if (v === null || v === undefined || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
     throw new _TypeError((label || "options") + " must be a plain object");
@@ -1170,6 +1432,9 @@ function _requirePlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -1456,6 +1721,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _requirePlainObject(v, label) {
   if (v === null || v === undefined || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
     throw new _TypeError((label || "options") + " must be a plain object");
@@ -1470,6 +1785,9 @@ function _requirePlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -1916,6 +2234,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _requirePlainObject(v, label) {
   if (v === null || v === undefined || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
     throw new _TypeError((label || "options") + " must be a plain object");
@@ -1930,6 +2298,9 @@ function _requirePlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
@@ -2121,6 +2492,56 @@ function _isProxy(v) {
   return false;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
+function _postValidatePlain(v) {
+  if (_isExoticIterator(v)) return false;
+  if (typeof structuredClone !== "function") return true;
+  try {
+    structuredClone(v);
+    return true;
+  } catch {
+    const copy = {};
+    const names = Object.getOwnPropertyNames(v);
+    for (let i = 0; i < names.length; i += 1) {
+      const d2 = _getOwnPropertyDescriptor(v, names[i]);
+      if (d2 && "value" in d2) copy[names[i]] = d2.value;
+    }
+    try {
+      structuredClone(copy);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 function _requirePlainObject(v, label) {
   if (v === null || v === undefined || typeof v !== "object" || _arrayIsArray(v) || _isProxy(v)) {
     throw new _TypeError((label || "options") + " must be a plain object");
@@ -2135,6 +2556,9 @@ function _requirePlainObject(v, label) {
     if (!desc || !("value" in desc)) {
       throw new _TypeError((label || "options") + " must not contain accessor properties");
     }
+  }
+  if (!_postValidatePlain(v)) {
+    throw new _TypeError((label || "options") + " must be a plain object");
   }
   return v;
 }
