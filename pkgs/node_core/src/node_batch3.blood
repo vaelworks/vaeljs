@@ -1724,7 +1724,7 @@ export class Server extends net.Server {
             sock.destroy();
           }
         }, this.headersTimeout);
-        if (hdrTimer && typeof hdrTimer.unref === "function") hdrTimer.unref();
+        // Refed: the open server socket is the pinning resource here.
       }
     };
     const failParse = (code, message) => {
@@ -1753,7 +1753,7 @@ export class Server extends net.Server {
           const err = _makeErr("aborted", "ECONNRESET");
           req.destroy(err);
         }, this.requestTimeout);
-        if (reqTimer && typeof reqTimer.unref === "function") reqTimer.unref();
+        // Refed: see armHdrTimer.
       }
     };
     const onClose = () => {
@@ -6375,6 +6375,10 @@ export class Socket extends EventEmitter {
       ended: false,
       pendingEnd: false,
       drainScheduled: false,
+      readableEnded: false,
+      writableEnded: false,
+      finishEmitted: false,
+      eofReadableEmitted: false,
     });
   }
   _scheduleDrain() {
@@ -6389,17 +6393,82 @@ export class Socket extends EventEmitter {
         this.emit("data", st.recvQueue.shift());
       }
       if (st.pendingEnd && st.recvQueue.length === 0 && !st.paused && !this.destroyed && !st.ended) {
-        st.pendingEnd = false;
-        st.ended = true;
-        this.readyState = "writeOnly";
-        this.emit("end");
-        this.destroy();
+        this._completeEnd();
       }
     });
+  }
+  get readableEnded() {
+    const st = _socketState.get(this);
+    return st ? st.readableEnded === true : false;
+  }
+  get writableEnded() {
+    const st = _socketState.get(this);
+    return st ? st.writableEnded === true : false;
+  }
+  isPaused() {
+    const st = _socketState.get(this);
+    return st ? st.paused === true : false;
+  }
+  _emitFinish() {
+    const st = _socketState.get(this);
+    if (!st || st.finishEmitted) return;
+    st.finishEmitted = true;
+    st.writableEnded = true;
+    this.emit("finish");
+  }
+  // Terminal EOF path shared by _deliverEnd/resume/read: readable end,
+  // then writable finish (allowHalfOpen=false closes the writable
+  // side too), then destroy/close. Guarded by st.ended so end/finish
+  // fire exactly once.
+  _completeEnd() {
+    const st = _socketState.get(this);
+    if (!st || st.ended || this.destroyed) return;
+    st.pendingEnd = false;
+    st.ended = true;
+    st.readableEnded = true;
+    this.readyState = "writeOnly";
+    this.emit("end");
+    this._emitFinish();
+    this.destroy();
+  }
+  _emitReadableEof() {
+    const st = _socketState.get(this);
+    if (!st || st.eofReadableEmitted || st.ended || this.destroyed) return false;
+    if (!st.pendingEnd || st.recvQueue.length > 0) return false;
+    if (this.listenerCount("readable") === 0) return false;
+    st.eofReadableEmitted = true;
+    this.emit("readable");
+    return true;
+  }
+  read(_size) {
+    const st = _socketState.get(this);
+    if (!st || this.destroyed || st.readableEnded) return null;
+    if (st.recvQueue.length > 0) {
+      const first = st.recvQueue.shift();
+      // Last chunk with EOF pending: return it WITHOUT completing
+      // EOF synchronously ('end'/'finish'/destroy must not fire
+      // before the caller receives the data). EOF completes on the
+      // subsequent read() returning null (the pendingEnd branch
+      // below), matching paused-stream semantics.
+      return first;
+    }
+    if (st.pendingEnd) {
+      this._completeEnd();
+      return null;
+    }
+    return null;
   }
   on(event, fn) {
     super.on(event, fn);
     if (event === "data") this._scheduleDrain();
+    else if (event === "readable") {
+      const st = _socketState.get(this);
+      if (st && st.pendingEnd && st.recvQueue.length === 0 && !st.ended && !this.destroyed) {
+        globalThis.queueMicrotask(() => {
+          if (this._emitReadableEof()) this._completeEnd();
+        });
+      }
+    }
     return this;
   }
   addListener(event, fn) {
@@ -6408,6 +6477,14 @@ export class Socket extends EventEmitter {
   once(event, fn) {
     super.once(event, fn);
     if (event === "data") this._scheduleDrain();
+    else if (event === "readable") {
+      const st = _socketState.get(this);
+      if (st && st.pendingEnd && st.recvQueue.length === 0 && !st.ended && !this.destroyed) {
+        globalThis.queueMicrotask(() => {
+          if (this._emitReadableEof()) this._completeEnd();
+        });
+      }
+    }
     return this;
   }
   get bufferSize() {
@@ -6426,7 +6503,10 @@ export class Socket extends EventEmitter {
       st.timer = setTimeout(() => {
         if (!this.destroyed) this.emit("timeout");
       }, st.timeout);
-      if (st.timer && typeof st.timer.unref === "function") st.timer.unref();
+      // Deliberately refed: an open socket pins the loop in Node, and
+      // this timer is the in-process socket's only pinning resource.
+      // Unrefing it would let the timer driver stop and the timeout
+      // would never fire while the socket is awaited.
     }
   }
   _deliver(buf) {
@@ -6437,6 +6517,7 @@ export class Socket extends EventEmitter {
     const payload = st.encoding ? buf.toString(st.encoding) : buf;
     if (st.paused || this.listenerCount("data") === 0) {
       st.recvQueue[st.recvQueue.length] = payload;
+      if (st.paused && this.listenerCount("readable") > 0) this.emit("readable");
     } else {
       this.emit("data", payload);
     }
@@ -6446,12 +6527,15 @@ export class Socket extends EventEmitter {
     if (this.destroyed || st.ended) return;
     if (st.paused || st.recvQueue.length > 0) {
       st.pendingEnd = true;
+      // Empty EOF with a 'readable' listener: 'readable' fires first
+      // (end has not happened inside its handlers), then the stream
+      // ends as soon as those handlers return.
+      if (st.recvQueue.length === 0 && this._emitReadableEof()) {
+        if (st.pendingEnd && st.recvQueue.length === 0 && !st.ended && !this.destroyed) this._completeEnd();
+      }
       return;
     }
-    st.ended = true;
-    this.readyState = "writeOnly";
-    this.emit("end");
-    this.destroy();
+    this._completeEnd();
   }
   connect(portOrOpts, host, cb) {
     if (this.connecting || this.readyState === "open" || this.readyState === "opening") {
@@ -6664,7 +6748,10 @@ export class Socket extends EventEmitter {
     if (data !== undefined && data !== null) this.write(data, encoding);
     const st = _socketState.get(this);
     this.readyState = "readOnly";
-    this.emit("finish");
+    st.writableEnded = true;
+    // 'finish' is async: listeners attached later in the same turn
+    // (e.g. a server 'connection' handler stack) must still observe it.
+    globalThis.queueMicrotask(() => { this._emitFinish(); });
     const peer = st.peer;
     if (peer && !peer.destroyed) {
       globalThis.queueMicrotask(() => {
@@ -6731,11 +6818,7 @@ export class Socket extends EventEmitter {
       this.emit("data", st.recvQueue.shift());
     }
     if (st.pendingEnd && st.recvQueue.length === 0 && !st.paused && !this.destroyed && !st.ended) {
-      st.pendingEnd = false;
-      st.ended = true;
-      this.readyState = "writeOnly";
-      this.emit("end");
-      this.destroy();
+      this._completeEnd();
     }
     return this;
   }
@@ -7877,7 +7960,17 @@ export class Server extends net.Server {
         try {
           this.emit("secureConnection", tlsSock);
         } catch (err) {
-          Promise.reject(err);
+          // A throwing secureConnection listener must not wedge the
+          // accept loop or surface as an unhandled rejection. Route
+          // the error like Timeout._fire does: to uncaughtException
+          // when a handler is registered, otherwise destroy the
+          // socket (its data/end/close wiring above still runs).
+          const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
+          if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+            proc.emit("uncaughtException", err);
+          } else if (!tlsSock.destroyed) {
+            tlsSock.destroy();
+          }
         }
       }, 0);
     });

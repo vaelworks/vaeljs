@@ -697,6 +697,7 @@ export class QuicSession extends EventEmitter {
     this._bytesReceived = 0;
     this._openedSettled = false;
     this._closePromise = null;
+    this._refed = true;
     this.opened = new Promise((resolve, reject) => {
       this._resolveOpened = resolve;
       this._rejectOpened = reject;
@@ -704,8 +705,8 @@ export class QuicSession extends EventEmitter {
     this.opened.catch(() => {});
   }
 
-  ref() { return this; }
-  unref() { return this; }
+  ref() { this._refed = true; return this; }
+  unref() { this._refed = false; return this; }
 
   _settleOpenedOk() {
     if (this._openedSettled) return;
@@ -851,11 +852,24 @@ export class QuicEndpoint extends EventEmitter {
     this._bytesSent = 0;
     this._bytesReceived = 0;
     this._udpSock = null;
+    this._refed = true;
     _setAdd(_endpoints, this);
   }
 
-  ref() { return this; }
-  unref() { return this; }
+  // The endpoint's only loop-pinning resource is its UDP socket; ref/
+  // unref must reach it so an unref'd endpoint does not keep the
+  // process alive (the socket remains bound and polls whenever the
+  // loop runs for other refed work).
+  ref() {
+    this._refed = true;
+    if (this._udpSock && typeof this._udpSock.ref === "function") { try { this._udpSock.ref(); } catch {} }
+    return this;
+  }
+  unref() {
+    this._refed = false;
+    if (this._udpSock && typeof this._udpSock.unref === "function") { try { this._udpSock.unref(); } catch {} }
+    return this;
+  }
 
   async listen(handler, opts) {
     if (handler !== null && typeof handler === "object") {
@@ -909,7 +923,7 @@ export class QuicEndpoint extends EventEmitter {
         }
       });
       sock.bindSync({ port, address: bindHost });
-      sock.unref();
+      if (!this._refed) sock.unref();
       port = sock.address().port;
       this._udpSock = sock;
     } catch {

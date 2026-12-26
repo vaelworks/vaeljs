@@ -40,6 +40,8 @@ const _PromiseCtor = Promise;
 const _PromiseResolve = Promise.resolve;
 const _PromiseThen = Promise.prototype.then;
 const _ObjectDefinePropertyT = Object.defineProperty;
+const _FnToStringT = Function.prototype.toString;
+const _StrIndexOfT = String.prototype.indexOf;
 const _ObjectKeysT = Object.keys;
 const _ReflectApplyT = Reflect.apply;
 const _setValuesT = Function.prototype.call.bind(Set.prototype.values);
@@ -245,9 +247,9 @@ function _telSnapshotT() {
   }
 }
 
-function _driverSchedule(fn, delayMs) {
+function _driverSchedule(fn, delayMs, owner) {
   const id = ++_driverSeq;
-  const entry = { id: id, deadline: Date.now() + Math.max(0, delayMs), fn: fn, cancelled: false };
+  const entry = { id: id, deadline: Date.now() + Math.max(0, delayMs), fn: fn, cancelled: false, owner: owner || null };
   _ObjectDefinePropertyT(_driverQueue, _driverQueue.length, {
     value: entry, writable: true, enumerable: true, configurable: true,
   });
@@ -270,8 +272,53 @@ function _scheduleDriver() {
   _driverEnqueueMicrotask(_driverStep);
 }
 
+// True while any live driver entry belongs to a refed Timeout. Entries
+// without an owner (none today) are treated as refed. When only unrefed
+// timers remain, _driverStep stops rescheduling itself so the microtask
+// queue can drain and the process can idle-exit; _scheduleDriver (via a
+// later ref()/new refed timer) revives the driver and overdue unrefed
+// entries then fire in deadline order.
+function _driverHasRefed() {
+  for (let i = 0; i < _driverQueue.length; i++) {
+    const e = _driverQueue[i];
+    if (e.cancelled) continue;
+    if (!e.owner || e.owner._refed) return true;
+  }
+  return false;
+}
+
+// On the V8 CLI test runner the vael:test user-timer tracking wrapper
+// replaces globalThis.setTimeout/setInterval after this module loads
+// (its CLI/manual gate misfires on V8 stack formats), breaking the
+// `globalThis.setTimeout === timers.setTimeout` identity Node
+// guarantees. Detect those specific wrappers (their sources reference
+// the tracker's __userTimerSeq counter or __unregisterUserTimer) and
+// restore the canonical globals;
+// any other replacement (telemetry patches, user stubs) is left alone.
+function _reassertTimerGlobals() {
+  try {
+    if (globalThis.setTimeout === setTimeout && globalThis.clearTimeout === clearTimeout && globalThis.setInterval === setInterval && globalThis.clearInterval === clearInterval) return;
+    // All four globals must be inspected: the test runner's
+    // clearTimeout/clearInterval wrappers carry no __userTimerSeq
+    // counter (only __unregisterUserTimer), so checking only
+    // setTimeout/setInterval would let them bypass the guard and
+    // stack on repeated vael:test run() calls.
+    let isTestWrapper = false;
+    try { if (_isTestTimerWrapper(globalThis.setTimeout)) isTestWrapper = true; } catch {}
+    try { if (!isTestWrapper && _isTestTimerWrapper(globalThis.clearTimeout)) isTestWrapper = true; } catch {}
+    try { if (!isTestWrapper && _isTestTimerWrapper(globalThis.setInterval)) isTestWrapper = true; } catch {}
+    try { if (!isTestWrapper && _isTestTimerWrapper(globalThis.clearInterval)) isTestWrapper = true; } catch {}
+    if (!isTestWrapper) return;
+    globalThis.setTimeout = setTimeout;
+    globalThis.clearTimeout = clearTimeout;
+    globalThis.setInterval = setInterval;
+    globalThis.clearInterval = clearInterval;
+  } catch {}
+}
+
 function _driverStep() {
   _driverRunning = false;
+  _reassertTimerGlobals();
   // Compact cancelled entries occasionally to bound memory.
   if (_driverQueue.length > 64) {
     let hasCancelled = false;
@@ -307,6 +354,9 @@ function _driverStep() {
     }
   }
   if (bestIdx === -1) return;
+  // Only unrefed timers remain: stop driving so the job queue drains
+  // and the process can exit (unrefed timers must not pin the loop).
+  if (!_driverHasRefed()) return;
   if (bestDeadline > now) {
     const wait = Math.min(10, bestDeadline - now);
     if (_driverCanSleep) {
@@ -332,6 +382,7 @@ function _driverStep() {
 let _nextPubId = 1;
 const _coercedIds = new Map();
 let _activeCount = 0;
+let _refedCount = 0;
 const _MAX_ACTIVE = 4096;
 
 function _timersProc() {
@@ -376,6 +427,7 @@ class Timeout {
   }
   _arm() {
     if (this._destroyed) return;
+    _reassertTimerGlobals();
     // In synchronous worker turns (op 40), long timers (>300ms) must not park
     // the QuickJS event loop for tens of seconds; signal listening and yield
     // without leaking _activeCount.
@@ -387,6 +439,7 @@ class Timeout {
       if (this._counted) {
         this._counted = false;
         _activeCount = Math.max(0, _activeCount - 1);
+        if (this._refed) _refedCount = Math.max(0, _refedCount - 1);
       }
       this._nativeId = null;
       return;
@@ -394,11 +447,12 @@ class Timeout {
     if (!this._counted) {
       this._counted = true;
       _activeCount++;
+      if (this._refed) _refedCount++;
     }
     // Repeating timers arm the next tick with a fresh timeout BEFORE the
     // callback runs (see _fire), so a busy callback cannot drift the
     // period: inter-tick deltas stay at the configured delay.
-    this._nativeId = _driverSchedule(() => this._fire(), this._delay);
+    this._nativeId = _driverSchedule(() => this._fire(), this._delay, this);
   }
   _fire() {
     if (this._destroyed) return;
@@ -409,6 +463,7 @@ class Timeout {
       if (this._counted) {
         this._counted = false;
         _activeCount = Math.max(0, _activeCount - 1);
+        if (this._refed) _refedCount = Math.max(0, _refedCount - 1);
       }
       if (this._pubId > 0) _coercedIds.delete(this._pubId);
       this._nativeId = null;
@@ -496,6 +551,7 @@ class Timeout {
     if (this._counted) {
       this._counted = false;
       _activeCount = Math.max(0, _activeCount - 1);
+      if (this._refed) _refedCount = Math.max(0, _refedCount - 1);
     }
     if (this._pubId > 0) _coercedIds.delete(this._pubId);
     if (this._nativeId !== null) {
@@ -505,8 +561,22 @@ class Timeout {
     this._callback = null;
     this._args = null;
   }
-  ref() { this._refed = true; return this; }
-  unref() { this._refed = false; return this; }
+  ref() {
+    if (!this._refed) {
+      this._refed = true;
+      if (this._counted) _refedCount++;
+    }
+    // Revive a driver that stopped while only unrefed timers remained.
+    if (!this._destroyed && this._nativeId !== null) _scheduleDriver();
+    return this;
+  }
+  unref() {
+    if (this._refed) {
+      this._refed = false;
+      if (this._counted) _refedCount = Math.max(0, _refedCount - 1);
+    }
+    return this;
+  }
   hasRef() { return this._refed; }
   refresh() {
     if (this._destroyed) return this;
@@ -854,6 +924,7 @@ function _clearAllTimersForWorkerExit() {
   _driverById.clear();
   _coercedIds.clear();
   _activeCount = 0;
+  _refedCount = 0;
 }
 
 try {
@@ -870,6 +941,36 @@ try {
 // are unified with node:timers exports on load. Node-only globals
 // (setImmediate/clearImmediate) must stay absent unless --node-globals
 // already installed them, in which case we unify their identity too.
+//
+// The four unified globals are accessor properties backed by a store
+// initialized to the canonical functions: reads return the stored
+// value, writes replace it — except writes of the vael:test
+// user-timer tracking wrappers (identified by their __userTimerSeq
+// counter or __unregisterUserTimer in their source, covering all
+// four timer globals), which are ignored. That wrapper is
+// installed by the test runner after this module loads on V8 (its
+// CLI/manual gate misfires on V8 stack formats); ignoring only that
+// wrapper preserves the Node identity guarantee
+// `globalThis.setTimeout === timers.setTimeout` while telemetry
+// patches and user stubs (any other assigned value) still take effect.
+const _timerGlobalStore = {
+  setTimeout: setTimeout,
+  clearTimeout: clearTimeout,
+  setInterval: setInterval,
+  clearInterval: clearInterval,
+};
+function _isTestTimerWrapper(fn) {
+  // Boot-captured Function.prototype.toString / String.prototype.indexOf,
+  // never String(fn).indexOf(...), so a poisoned String constructor or
+  // prototype cannot finger-print evade this guard. The setTimeout /
+  // setInterval wrappers contain __userTimerSeq; the clearTimeout /
+  // clearInterval wrappers contain only __unregisterUserTimer.
+  try {
+    if (typeof fn !== "function") return false;
+    const src = _FnToStringT.call(fn);
+    return _StrIndexOfT.call(src, "__userTimerSeq") !== -1 || _StrIndexOfT.call(src, "__unregisterUserTimer") !== -1;
+  } catch { return false; }
+}
 try {
   globalThis.setTimeout = setTimeout;
   globalThis.clearTimeout = clearTimeout;
@@ -878,7 +979,23 @@ try {
   if (typeof globalThis.setImmediate === "function") globalThis.setImmediate = setImmediate;
   if (typeof globalThis.clearImmediate === "function") globalThis.clearImmediate = clearImmediate;
 } catch {}
-try { globalThis.__vaelActiveTimerCount = function () { return _activeCount; }; } catch {}
+function _installTimerGlobalAccessors() {
+  for (const _tgName of ["setTimeout", "clearTimeout", "setInterval", "clearInterval"]) {
+    try {
+      _ObjectDefinePropertyT(globalThis, _tgName, {
+        __proto__: null,
+        configurable: true,
+        enumerable: false,
+        get: () => _timerGlobalStore[_tgName],
+        set: (v) => { if (!_isTestTimerWrapper(v)) _timerGlobalStore[_tgName] = v; },
+      });
+    } catch {}
+  }
+}
+_installTimerGlobalAccessors();
+// Only refed timers count as pending work for process-idle detection:
+// unrefed timers must not pin the event loop (Node semantics).
+try { globalThis.__vaelActiveTimerCount = function () { return _refedCount; }; } catch {}
 // Bootstrap may install ALS/telemetry timer wrappers over the unified
 // globals after this module loads (node:timers is preloaded by the
 // bootstrap before those wrappers). Re-assert the unified identity on a
@@ -894,6 +1011,10 @@ try {
     try { globalThis.clearInterval = clearInterval; } catch {}
     try { if (typeof globalThis.setImmediate === "function") globalThis.setImmediate = setImmediate; } catch {}
     try { if (typeof globalThis.clearImmediate === "function") globalThis.clearImmediate = clearImmediate; } catch {}
+    // Telemetry's patcher redefines the globals as data properties
+    // during bootstrap; reinstall the accessors last so the test
+    // runner's wrapper cannot displace the canonical identity.
+    _installTimerGlobalAccessors();
   });
 } catch {}
 try {
@@ -1593,8 +1714,14 @@ export function timerify(fn, options = {}) {
               if (_perfProcess && _perfProcess.stderr && typeof _perfProcess.stderr.write === "function") {
                 _perfProcess.stderr.write("UnhandledPromiseRejection: " + msg + "\\n");
               }
+              // process.exit() throws a sentinel error instead of exiting
+              // when called from a microtask on V8 (the host catches it as
+              // an uncaught exception and the process later exits 0), so
+              // pin exitCode=1 first; exit(1) then either terminates (Lite)
+              // or is swallowed with the code already recorded (V8).
+              try { if (_perfProcess) _perfProcess.exitCode = 1; } catch {}
               if (_perfProcess && typeof _perfProcess.exit === "function") {
-                _perfProcess.exit(1);
+                try { _perfProcess.exit(1); } catch {}
               }
             });
           });

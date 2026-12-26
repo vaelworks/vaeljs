@@ -15308,10 +15308,19 @@ const _ErrorCtor = Error;
 const _errStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
 const _errStackGet = _errStackDesc && typeof _errStackDesc.get === "function" ? _errStackDesc.get : null;
 const _MessageEventCtor = typeof globalThis.MessageEvent === "function" ? globalThis.MessageEvent : null;
+const _objCreate = Object.create;
 function _makeMsgEvent(data) {
   const Ctor = _MessageEventCtor || (typeof globalThis.MessageEvent === "function" ? globalThis.MessageEvent : null);
   if (Ctor) {
-    try { return new Ctor("message", { data }); } catch {}
+    // Null-prototype init: an object literal inherits Object.prototype,
+    // so a polluted Object.prototype (e.g. a planted `ports` accessor
+    // that throws) would make the MessageEvent constructor throw and
+    // silently degrade events to plain objects.
+    try {
+      const init = _objCreate(null);
+      init.data = data;
+      return new Ctor("message", init);
+    } catch {}
   }
   return { data };
 }

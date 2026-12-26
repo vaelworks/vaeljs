@@ -3044,7 +3044,16 @@ const _PromiseThen = Promise.prototype.then;
 const _promiseMarkerSym = Symbol.for("vael.util.promiseTrackerInstalled");
 const _NativePromise = (_PromiseCtor && _PromiseCtor[_promiseMarkerSym]) ? _ObjectGetPrototypeOf(_PromiseCtor) : _PromiseCtor;
 const _utilCleanSpeciesCtor = _ObjectCreate(null);
-if (typeof Symbol !== "undefined" && Symbol.species) _utilCleanSpeciesCtor[Symbol.species] = _PromiseCtor;
+if (typeof Symbol !== "undefined" && Symbol.species) {
+  Object.defineProperty(_utilCleanSpeciesCtor, Symbol.species, {
+    __proto__: null,
+    value: _PromiseCtor,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+}
+Object.freeze(_utilCleanSpeciesCtor);
 const _utilCleanResolved = _PromiseCtor.resolve();
 _defData(_utilCleanResolved, "constructor", _utilCleanSpeciesCtor, false, false, false);
 const _bootProcExit = _procMod && typeof _procMod.exit === "function" ? _procMod.exit : null;
@@ -3253,6 +3262,35 @@ function _finishPromiseRecord(record, state, value) {
     }
   }
 }
+// Promise.prototype.then consults @@species on the receiver's
+// constructor; a throwing species getter (poisoned Promise species)
+// must not break internal observation of genuine promises. Retry with
+// a temporary own `constructor` pointing at the boot clean-species
+// carrier, restoring the original shape afterwards. Frozen values
+// cannot be shadowed and rethrow the original error.
+function _safePromiseThen(value, onFulfilled, onRejected) {
+  try {
+    return _PromiseThen.call(value, onFulfilled, onRejected);
+  } catch (e) {
+    let ownDesc = null;
+    try { ownDesc = _ObjectGetOwnPropertyDescriptor(value, "constructor"); } catch {}
+    // A throwing/revoked Proxy must not replace the original error e:
+    // guard the extensibility probe and rethrow e on failure.
+    let _valueIsExtensible = false;
+    try { _valueIsExtensible = _ObjectIsExtensible(value); } catch { throw e; }
+    const canShadow = (ownDesc === undefined && _valueIsExtensible) || (ownDesc !== null && ownDesc !== undefined && ownDesc.configurable === true);
+    if (!canShadow) throw e;
+    try { _defData(value, "constructor", _utilCleanSpeciesCtor, true, false, true); } catch { throw e; }
+    try {
+      return _PromiseThen.call(value, onFulfilled, onRejected);
+    } finally {
+      try {
+        if (ownDesc === undefined) delete value.constructor;
+        else _ObjectDefineProperty(value, "constructor", ownDesc);
+      } catch {}
+    }
+  }
+}
 function _observePromise(value, onFulfilled, onRejected) {
   let rec = null;
   try { rec = _promiseStates.get(value); } catch {}
@@ -3270,7 +3308,7 @@ function _observePromise(value, onFulfilled, onRejected) {
     return;
   }
   if (value instanceof _PromiseCtor) {
-    _PromiseThen.call(value, onFulfilled, onRejected);
+    _safePromiseThen(value, onFulfilled, onRejected);
     return;
   }
   if (value !== null && (typeof value === "object" || typeof value === "function")) {
@@ -3310,8 +3348,8 @@ function _promiseRecordSettle(record, state, value) {
     try { thenFn = value.then; } catch (e) { _finishPromiseRecord(record, "rejected", e); return; }
     if (typeof thenFn === "function") {
       try {
-        _PromiseThen.call(
-          _PromiseCtor.resolve(value),
+        _observePromise(
+          value,
           (v) => _finishPromiseRecord(record, "fulfilled", v),
           (e) => _finishPromiseRecord(record, "rejected", e),
         );
@@ -3388,6 +3426,24 @@ try {
       const C = this;
       return new C((_, reject) => reject(reason));
     };
+    // Lock `reject` against later redefinition (writable so user code
+    // and generated compatibility shims can still assign to it, but
+    // non-configurable so defineProperty-based wrappers cannot
+    // replace it). The test runner's unhandled-rejection tracker
+    // otherwise wraps reject() and returns a fake thenable around the
+    // genuine tracked promise; that fake carries no inspect record
+    // and its adoption consults Promise[Symbol.species], breaking
+    // util.inspect and callbackify/debounce/throttle under a poisoned
+    // species getter on V8.
+    try {
+      Object.defineProperty(_TrackedPromiseCtor, "reject", {
+        __proto__: null,
+        value: _TrackedPromiseCtor.reject,
+        writable: true,
+        enumerable: false,
+        configurable: false,
+      });
+    } catch {}
     try { Object.defineProperty(_TrackedPromiseCtor, _promiseMarker, { value: true, enumerable: false }); } catch {}
     globalThis.Promise = _TrackedPromiseCtor;
   }
@@ -5899,11 +5955,56 @@ function _deferred() {
   return { promise, resolve: resolveFn, reject: rejectFn };
 }
 function _resolveDeferred(d, result) {
+  // Self-resolution cycle: a deferred cannot adopt itself.
+  if (result === d.promise) { d.reject(new _TypeError("Chaining cycle detected for promise")); return; }
   let rec = null;
   try { rec = _promiseStates.get(result); } catch {}
   if (rec) {
     _observePromise(result, (v) => _resolveDeferred(d, v), (e) => d.reject(e));
     return;
+  }
+  // Untracked thenables must not go through native adoption:
+  // resolving a deferred with them calls their .then internally,
+  // whose derived-promise creation consults Promise[Symbol.species]
+  // and can throw a poisoned-species error instead of delivering
+  // the real settlement. Frozen Promise subclass instances are the
+  // sharp case: they carry no tracked state and cannot be shadowed
+  // with the clean-species constructor carrier, so _safePromiseThen
+  // rethrows the original error for them rather than adopting.
+  // Genuine (untracked) promises are therefore observed via
+  // _safePromiseThen, whose callbacks are always async; other
+  // thenables are invoked species-safely through a deferred
+  // microtask (PromiseResolveThenableJob shape) using the single
+  // .then read below, so thenFn is never read twice and never
+  // invoked synchronously before d.promise has been returned to
+  // the caller (leading-edge debounce/throttle call sites resolve
+  // before returning d.promise). Plain values fulfill directly.
+  if (result !== null && (typeof result === "object" || typeof result === "function")) {
+    let thenFn = null;
+    try { thenFn = result.then; } catch (e) { d.reject(e); return; }
+    if (typeof thenFn === "function") {
+      try {
+        if (result instanceof _PromiseCtor) {
+          _safePromiseThen(result, (v) => _resolveDeferred(d, v), (e) => d.reject(e));
+        } else {
+          _scheduleMicro(() => {
+            let called = false;
+            try {
+              thenFn.call(
+                result,
+                (v) => { if (!called) { called = true; _resolveDeferred(d, v); } },
+                (e) => { if (!called) { called = true; d.reject(e); } },
+              );
+            } catch (e) {
+              if (!called) { called = true; d.reject(e); }
+            }
+          });
+        }
+      } catch (e) {
+        d.reject(e);
+      }
+      return;
+    }
   }
   d.resolve(result);
 }
@@ -6355,44 +6456,75 @@ export function transferableAbortSignal(signal) {
   return signal;
 }
 
+// Module-level handler factory for aborted(): the returned closures
+// capture only `state` (signal/resolve/token/registry), never
+// `resource`. If they were nested inside aborted(), V8 would co-locate
+// them in a shared function context that also holds `resource`, and
+// the abort listener reachable from `signal` would then keep
+// `resource` alive forever, so the FinalizationRegistry could never
+// fire when the caller drops it.
+function _abortedMakeHandlers(state) {
+  const onAbort = () => {
+    if (state.settled) return;
+    state.settled = true;
+    try { state.signal.removeEventListener("abort", state.onAbort); } catch {}
+    if (state.registry !== null) { try { state.registry.unregister(state.token); } catch {} }
+    state.resolve();
+  };
+  const cleanup = () => {
+    if (state.settled) return;
+    state.settled = true;
+    try { state.signal.removeEventListener("abort", state.onAbort); } catch {}
+  };
+  state.onAbort = onAbort;
+  state.cleanup = cleanup;
+  return state;
+}
+
 export function aborted(signal, resource) {
   if (!_isGenuineAbortSignal(signal)) return _PromiseCtor.reject(_signalArgTypeErr(signal));
   if (resource === undefined || resource === null || (typeof resource !== "object" && typeof resource !== "function")) {
     return _PromiseCtor.reject(_errInvalidArgType("resource", "an object", resource));
   }
   if (signal.aborted) return _PromiseCtor.resolve();
-  return new _PromiseCtor((resolve) => {
-    let settled = false;
-    let registry = null;
-    const token = {};
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      try { signal.removeEventListener("abort", onAbort); } catch {}
-      if (registry !== null) { try { registry.unregister(token); } catch {} }
-      resolve();
-    };
-    const cleanup = () => {
-      if (settled) return;
-      settled = true;
-      try { signal.removeEventListener("abort", onAbort); } catch {}
-    };
+  const state = _abortedMakeHandlers({
+    settled: false,
+    registry: null,
+    token: {},
+    signal,
+    resolve: null,
+    onAbort: null,
+    cleanup: null,
+  });
+  // The executor must not reference `resource`: V8 retains the
+  // executor (via the tracked-promise wrapper) for the life of the
+  // pending promise, and any closure over `resource` would keep it
+  // alive through the promise the caller still holds. Registration
+  // therefore happens here in aborted()'s body, outside every closure
+  // that escapes, leaving `resource` reachable only as the
+  // FinalizationRegistry ephemeron key.
+  let addFailed = false;
+  const promise = new _PromiseCtor((resolve) => {
+    state.resolve = resolve;
     try {
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal.addEventListener("abort", state.onAbort, { once: true });
     } catch (e) {
+      addFailed = true;
       resolve();
-      return;
     }
+  });
+  if (!addFailed && !state.settled) {
     if (_FinalizationRegistry !== null) {
       try {
-        registry = new _FinalizationRegistry((held) => { try { held(); } catch {} });
-        registry.register(resource, cleanup, token);
+        state.registry = new _FinalizationRegistry((held) => { try { held(); } catch {} });
+        state.registry.register(resource, state.cleanup, state.token);
       } catch (e) {
-        registry = null;
+        state.registry = null;
       }
     }
-    if (signal.aborted) onAbort();
-  });
+    if (signal.aborted) state.onAbort();
+  }
+  return promise;
 }
 
 function _debuglogMatch(pattern, text) {
