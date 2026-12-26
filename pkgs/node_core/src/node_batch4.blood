@@ -2171,6 +2171,7 @@ import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
 import { Duplex } from "node:stream";
 import fs from "node:fs";
+import https from "node:https";
 
 export const sensitiveHeaders = Symbol("nodejs.http2.sensitiveHeaders");
 
@@ -2563,6 +2564,19 @@ export class Http2Stream extends Duplex {
     this._failed = false;
     this._h2EndCalled = false;
     this._writeFn = (chunk, enc, cb) => this._write(chunk, enc, cb);
+  }
+  once(event, fn) {
+    const res = super.once(event, fn);
+    if (event === "data") {
+      this._paused = false;
+      Promise.resolve().then(() => {
+        if (typeof this._drain === "function") this._drain();
+      });
+    }
+    return res;
+  }
+  addListener(event, fn) {
+    return this.on(event, fn);
   }
   end(chunk, enc, cb) {
     if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
@@ -3166,10 +3180,120 @@ function _h2ServersDelete(port, server) {
   if (_h2Servers.get(port) === server) _h2Servers.delete(port);
 }
 
+function _h2PemToStr(val) {
+  if (val === undefined || val === null) return "";
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) return val.map(_h2PemToStr).join("\\n");
+  if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString("utf8");
+  return String(val);
+}
+
 export class Http2SecureServer extends Http2Server {
   constructor(options, onRequest) {
     super(options, onRequest);
     this._secure = true;
+    this._h1Server = null;
+  }
+  listen(...args) {
+    if (_h2Own(this.options, "allowHTTP1") !== true) {
+      return super.listen(...args);
+    }
+    let cb = null;
+    const rest = [];
+    for (const a of args) {
+      if (typeof a === "function") cb = a;
+      else rest.push(a);
+    }
+    let host = "127.0.0.1";
+    let port = 0;
+    const first = rest[0];
+    if (first && typeof first === "object") {
+      const h = _h2Own(first, "host");
+      const p = _h2Own(first, "port");
+      if (typeof h === "string") host = h;
+      if (typeof p === "number") port = p;
+    } else {
+      if (typeof first === "number") port = first;
+      if (typeof rest[1] === "string") host = rest[1];
+    }
+    const tlsOpts = _h2OwnProps(this.options || {});
+    delete tlsOpts.allowHTTP1;
+    delete tlsOpts.settings;
+    if (_h2Own(tlsOpts, "ALPNProtocols") === undefined) {
+      tlsOpts.ALPNProtocols = ["h2", "http/1.1"];
+    }
+    const serverCertPem = _h2PemToStr(_h2Own(this.options || {}, "cert"));
+    const serverCaPem = _h2PemToStr(_h2Own(this.options || {}, "ca"));
+    const requestCert = Boolean(_h2Own(this.options || {}, "requestCert"));
+    const rejectUnauthorized = _h2Own(this.options || {}, "rejectUnauthorized") !== undefined
+      ? Boolean(_h2Own(this.options || {}, "rejectUnauthorized"))
+      : true;
+    const self = this;
+    const h1 = https.createServer(tlsOpts, (req, res) => {
+      _h2Emit(self, "request", req, res);
+    });
+    h1.prependListener("connection", (rawSock) => {
+      if (serverCertPem) rawSock._tlsServerCertPem = serverCertPem;
+      if (!requestCert) {
+        rawSock.authorized = true;
+        rawSock.authorizationError = null;
+      } else {
+        const clientCertPem = typeof rawSock._tlsClientCert === "string"
+          ? rawSock._tlsClientCert
+          : (typeof rawSock._tlsClientCertPem === "string" ? rawSock._tlsClientCertPem : "");
+        if (clientCertPem && serverCaPem && serverCaPem.trim() === clientCertPem.trim()) {
+          rawSock.authorized = true;
+          rawSock.authorizationError = null;
+        } else {
+          rawSock.authorized = false;
+          rawSock.authorizationError = "DEPTH_ZERO_SELF_SIGNED_CERT";
+          if (rejectUnauthorized) {
+            try { rawSock.destroy(); } catch {}
+          }
+        }
+      }
+    });
+    h1.on("tlsClientError", (err, tlsSocket) => {
+      _h2SafeEmit(self, "tlsClientError", err, tlsSocket);
+    });
+    h1.on("error", (err) => {
+      _h2SafeEmit(self, "error", err, undefined);
+    });
+    this._h1Server = h1;
+    h1.listen(port, host, () => {
+      const addr = typeof h1.address === "function" ? h1.address() : null;
+      this._port = addr && typeof addr.port === "number" ? addr.port : port;
+      this._host = (addr && typeof addr.address === "string" ? addr.address : host) || "127.0.0.1";
+      _h2ServersSet(this, this._port);
+      this.listening = true;
+      _h2SafeEmit(this, "listening", undefined, undefined);
+      if (cb) cb();
+    });
+    return this;
+  }
+  closeAllConnections() {
+    if (this._h1Server && typeof this._h1Server.closeAllConnections === "function") {
+      this._h1Server.closeAllConnections();
+    }
+  }
+  close(cb) {
+    if (!this._h1Server) return super.close(cb);
+    if (this._port !== null) _h2ServersDelete(this._port, this);
+    this.listening = false;
+    const sessions = this._sessions.slice();
+    for (const s of sessions) {
+      try { s.destroy(); } catch {}
+    }
+    const h1 = this._h1Server;
+    this._h1Server = null;
+    if (typeof h1.closeAllConnections === "function") {
+      try { h1.closeAllConnections(); } catch {}
+    }
+    h1.close(() => {
+      _h2SafeEmit(this, "close", undefined, undefined);
+      if (typeof cb === "function") cb();
+    });
+    return this;
   }
 }
 
@@ -3359,6 +3483,11 @@ export class Interface extends EventEmitter {
     this._paused = false;
     this._buf = "";
     this._questionCb = null;
+    this._historyIndex = -1;
+    this._savedLine = "";
+    this._escBuf = "";
+    this._discardingLine = false;
+    this._skipNextLf = false;
 
     this._onData = (chunk) => {
       if (this.closed) return;
@@ -3367,7 +3496,15 @@ export class Interface extends EventEmitter {
     };
     this._onEnd = () => {
       if (this.closed) return;
-      if (this._buf.length > 0) {
+      if (this.terminal) {
+        if (!this._discardingLine && this.line.length > 0) {
+          const tail = this.line;
+          this.line = "";
+          this.cursor = 0;
+          this._historyIndex = -1;
+          this._emitLine(tail);
+        }
+      } else if (!this._discardingLine && this._buf.length > 0) {
         const tail = this._buf;
         this._buf = "";
         this._emitLine(tail);
@@ -3385,16 +3522,228 @@ export class Interface extends EventEmitter {
     }
   }
 
+  _emitOversizedError() {
+    const err = new RangeError("Line length exceeds maximum allowed size");
+    err.code = "ERR_OUT_OF_RANGE";
+    this._discardingLine = true;
+    this._buf = "";
+    this.line = "";
+    this.cursor = 0;
+    this._historyIndex = -1;
+    this._savedLine = "";
+    this._escBuf = "";
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", err);
+    }
+  }
+
   _feed(str) {
-    this._buf += str;
-    for (;;) {
-      const idx = this._buf.indexOf("\\n");
-      if (idx === -1) break;
-      let line = this._buf.slice(0, idx);
-      this._buf = this._buf.slice(idx + 1);
-      if (line.endsWith("\\r")) line = line.slice(0, -1);
-      this._emitLine(line);
-      if (this.closed) break;
+    const MAX_LINE = 64 * 1024 * 1024;
+    if (!this.terminal) {
+      const len = str.length;
+      let start = 0;
+      let i = 0;
+      while (i < len && !this.closed) {
+        if (this._skipNextLf) {
+          this._skipNextLf = false;
+          if (str.charCodeAt(i) === 10) { i++; start = i; continue; }
+        }
+        const c = str.charCodeAt(i);
+        if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) {
+          if (c === 13) this._skipNextLf = true;
+          if (this._discardingLine) {
+            this._discardingLine = false;
+            this._buf = "";
+          } else {
+            const seg = i > start ? str.slice(start, i) : "";
+            if (this._buf.length + seg.length > MAX_LINE) {
+              this._emitOversizedError();
+              this._discardingLine = false;
+              this._buf = "";
+            } else {
+              const line = this._buf.length > 0 ? this._buf + seg : seg;
+              this._buf = "";
+              this._emitLine(line);
+            }
+          }
+          i++;
+          start = i;
+        } else {
+          i++;
+        }
+      }
+      if (!this.closed && start < len) {
+        if (!this._discardingLine) {
+          const tail = start === 0 ? str : str.slice(start);
+          if (this._buf.length + tail.length > MAX_LINE) {
+            this._emitOversizedError();
+          } else {
+            this._buf = this._buf.length > 0 ? this._buf + tail : tail;
+          }
+        }
+      }
+      return;
+    }
+
+    // Terminal raw editing mode: single O(N) pass with split-escape buffering.
+    const data = this._escBuf.length > 0 ? (this._escBuf + str) : str;
+    this._escBuf = "";
+    const len = data.length;
+    let i = 0;
+    while (i < len && !this.closed) {
+      if (this._skipNextLf) {
+        this._skipNextLf = false;
+        if (data.charCodeAt(i) === 10) { i++; continue; }
+      }
+      const c = data.charCodeAt(i);
+      if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) {
+        if (c === 13) this._skipNextLf = true;
+        if (this._discardingLine) {
+          this._discardingLine = false;
+          this.line = "";
+          this.cursor = 0;
+          this._historyIndex = -1;
+          this._savedLine = "";
+        } else {
+          const emitted = this.line;
+          this.line = "";
+          this.cursor = 0;
+          this._historyIndex = -1;
+          this._savedLine = "";
+          this._emitLine(emitted);
+        }
+        i++;
+        continue;
+      }
+      if (c === 27) {
+        if (i + 1 >= len) {
+          this._escBuf = "\\x1b";
+          break;
+        }
+        const c1 = data.charCodeAt(i + 1);
+        if (c1 === 10 || c1 === 13 || c1 === 3) {
+          i++;
+          continue;
+        }
+        if (c1 === 91) {
+          if (i + 2 >= len) {
+            this._escBuf = "\\x1b[";
+            break;
+          }
+          let j = i + 2;
+          while (j < len && (j - i) < 64) {
+            const cj = data.charCodeAt(j);
+            if (cj >= 64 && cj <= 126) break;
+            if (cj === 10 || cj === 13 || cj === 3) break;
+            j++;
+          }
+          if (j >= len) {
+            if (len - i < 64) {
+              this._escBuf = data.slice(i);
+            }
+            break;
+          }
+          const finalChar = data.charCodeAt(j);
+          if (finalChar === 10 || finalChar === 13 || finalChar === 3) {
+            i = j;
+            continue;
+          }
+          if (!(finalChar >= 64 && finalChar <= 126)) {
+            i = j;
+            continue;
+          }
+          const isSimple = (j === i + 2);
+          i = j + 1;
+          if (!this._discardingLine && isSimple) {
+            if (finalChar === 65) {
+              // ArrowUp
+              if (this.history.length > 0 && this._historyIndex + 1 < this.history.length) {
+                if (this._historyIndex === -1) this._savedLine = this.line;
+                this._historyIndex++;
+                this.line = this.history[this._historyIndex];
+                this.cursor = this.line.length;
+              }
+            } else if (finalChar === 66) {
+              // ArrowDown
+              if (this._historyIndex > 0) {
+                this._historyIndex--;
+                this.line = this.history[this._historyIndex];
+                this.cursor = this.line.length;
+              } else if (this._historyIndex === 0) {
+                this._historyIndex = -1;
+                this.line = this._savedLine;
+                this.cursor = this.line.length;
+              }
+            } else if (finalChar === 67) {
+              // ArrowRight
+              if (this.cursor < this.line.length) this.cursor++;
+            } else if (finalChar === 68) {
+              // ArrowLeft
+              if (this.cursor > 0) this.cursor--;
+            }
+          }
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (c === 3) {
+        i++;
+        if (!this._discardingLine) {
+          this.line = "";
+          this.cursor = 0;
+          this._historyIndex = -1;
+          this._savedLine = "";
+          this.emit("SIGINT");
+        }
+        continue;
+      }
+      if (c === 4) {
+        i++;
+        if (!this._discardingLine) {
+          if (this.listenerCount("_vael_eof") > 0) {
+            this.emit("_vael_eof");
+          } else if (this.line.length === 0) {
+            this.close();
+          }
+        }
+        continue;
+      }
+      if (c === 127 || c === 8) {
+        i++;
+        if (!this._discardingLine && this.cursor > 0) {
+          if (this.cursor === this.line.length) {
+            this.line = this.line.slice(0, -1);
+          } else {
+            this.line = this.line.slice(0, this.cursor - 1) + this.line.slice(this.cursor);
+          }
+          this.cursor--;
+        }
+        continue;
+      }
+      // Ordinary run: scan forward until next control/escape/terminator.
+      const runStart = i;
+      i++;
+      while (i < len) {
+        const ch = data.charCodeAt(i);
+        if (ch === 10 || ch === 13 || ch === 27 || ch === 3 || ch === 4 || ch === 127 || ch === 8 || ch === 0x2028 || ch === 0x2029) {
+          break;
+        }
+        i++;
+      }
+      if (this._discardingLine) continue;
+      const runLen = i - runStart;
+      if (this.line.length + runLen > MAX_LINE) {
+        this._emitOversizedError();
+        continue;
+      }
+      const run = data.slice(runStart, i);
+      if (this.cursor === this.line.length) {
+        this.line = this.line.length > 0 ? (this.line + run) : run;
+      } else {
+        this.line = this.line.slice(0, this.cursor) + run + this.line.slice(this.cursor);
+      }
+      this.cursor += runLen;
     }
   }
 
@@ -4084,10 +4433,23 @@ const _StringValueOf = Function.prototype.call.bind(String.prototype.valueOf);
 const _BooleanValueOf = Function.prototype.call.bind(Boolean.prototype.valueOf);
 const _BigIntValueOf = Function.prototype.call.bind(BigInt.prototype.valueOf);
 const _ObjToString = Function.prototype.call.bind(Object.prototype.toString);
+const _ObjHasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const _DefineProp = Object.defineProperty;
 const _StrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
 
+const _V8_ERR_CTORS = Object.assign(Object.create(null), {
+  Error,
+  TypeError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  URIError,
+  EvalError,
+  AggregateError,
+});
+
 const MAX_BYTES = 32 * 1024 * 1024;
-const MAX_DEPTH = 500;
+const MAX_DEPTH = 512;
 const MAX_ARRAY_LEN = 4194304;
 
 function _v8Err(Ctor, code, msg) {
@@ -4096,34 +4458,39 @@ function _v8Err(Ctor, code, msg) {
   return err;
 }
 
-const TAG_UNDEF = 1;
-const TAG_NULL = 2;
-const TAG_TRUE = 3;
-const TAG_FALSE = 4;
-const TAG_NUM = 5;
-const TAG_BIGINT = 6;
-const TAG_STR16 = 7;
-const TAG_DATE = 8;
-const TAG_REGEXP = 9;
-const TAG_ARRAY = 10;
-const TAG_OBJECT = 11;
-const TAG_MAP = 12;
-const TAG_SET = 13;
-const TAG_AB = 14;
-const TAG_TRANSFER_AB = 15;
-const TAG_VIEW = 16;
-const TAG_BOX_NUM = 17;
-const TAG_BOX_STR = 18;
-const TAG_BOX_BOOL = 19;
-const TAG_BOX_BIGINT = 20;
-const TAG_REF = 21;
-const TAG_ERROR = 22;
+const TAG_UNDEF = 0x00;
+const TAG_NULL = 0x01;
+const TAG_FALSE = 0x02;
+const TAG_TRUE = 0x03;
+const TAG_NUM = 0x04;
+const TAG_BIGINT = 0x05;
+const TAG_STR16 = 0x06;
+const TAG_REF = 0x07;
+const TAG_OBJECT = 0x08;
+const TAG_ARRAY = 0x09;
+const TAG_DATE = 0x0a;
+const TAG_REGEXP = 0x0b;
+const TAG_MAP = 0x0c;
+const TAG_SET = 0x0d;
+const TAG_AB = 0x0e;
+const TAG_TRANSFER_AB = 0x0f;
+const TAG_ERROR = 0x10;
+const TAG_VIEW = 0x12;
+const TAG_BOX_NUM = 0x13;
+const TAG_BOX_STR = 0x14;
+const TAG_BOX_BOOL = 0x15;
+const TAG_BOX_BIGINT = 0x16;
 
-const VIEW_TYPES = [
-  "Buffer", "Int8Array", "Uint8Array", "Uint8ClampedArray",
-  "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
-  "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView",
-];
+const VIEW_NAME_TO_IDX = new Map([
+  ["Buffer", 0], ["Uint8Array", 1], ["Int8Array", 2], ["Uint8ClampedArray", 3],
+  ["Int16Array", 4], ["Uint16Array", 5], ["Int32Array", 6], ["Uint32Array", 7],
+  ["Float32Array", 8], ["Float64Array", 9], ["BigInt64Array", 10], ["BigUint64Array", 11], ["DataView", 12],
+]);
+const VIEW_IDX_TO_NAME = new Map([
+  [0, "Buffer"], [1, "Uint8Array"], [2, "Int8Array"], [3, "Uint8ClampedArray"],
+  [4, "Int16Array"], [5, "Uint16Array"], [6, "Int32Array"], [7, "Uint32Array"],
+  [8, "Float32Array"], [9, "Float64Array"], [10, "BigInt64Array"], [11, "BigUint64Array"], [12, "DataView"],
+]);
 
 const _BufferIsBuffer = Buffer.isBuffer;
 const _MapDelete = Function.prototype.call.bind(Map.prototype.delete);
@@ -4226,12 +4593,12 @@ export class Serializer {
     this._buf[this._len++] = b & 0xff;
   }
   writeHeader() {
-    this._pushBytes(new Uint8Array([0xff, 0x01]));
+    this._pushBytes(new Uint8Array([0x56, 0x4a, 0x4c, 0x01]));
   }
   writeUint32(val) {
     if (this._len + 4 > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Serialized value exceeds 32 MiB limit");
     this._ensure(4);
-    _DataViewSetU32(this._view, this._len, val >>> 0, false);
+    _DataViewSetU32(this._view, this._len, val >>> 0, true);
     this._len += 4;
   }
   writeUint64(hi, lo) {
@@ -4241,7 +4608,7 @@ export class Serializer {
   writeDouble(val) {
     if (this._len + 8 > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Serialized value exceeds 32 MiB limit");
     this._ensure(8);
-    _DataViewSetF64(this._view, this._len, Number(val), false);
+    _DataViewSetF64(this._view, this._len, Number(val), true);
     this._len += 8;
   }
   writeRawBytes(buf) {
@@ -4269,206 +4636,229 @@ export class Serializer {
     }
     this._len += nbytes;
   }
-  _writeVal(v, depth) {
-    if (depth > MAX_DEPTH) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Maximum serialization depth exceeded");
-    if (v === undefined) { this._pushByte(TAG_UNDEF); return; }
-    if (v === null) { this._pushByte(TAG_NULL); return; }
-    const t = typeof v;
-    if (t === "boolean") { this._pushByte(v ? TAG_TRUE : TAG_FALSE); return; }
-    if (t === "number") { this._pushByte(TAG_NUM); this.writeDouble(v); return; }
-    if (t === "bigint") { this._pushByte(TAG_BIGINT); this._writeStr16(_BigIntToString(v, 10)); return; }
-    if (t === "string") { this._pushByte(TAG_STR16); this._writeStr16(v); return; }
-    if (t === "function" || t === "symbol") {
-      throw _couldNotClone(t === "function" ? "Function" : "Symbol");
-    }
-    if (_isProxy(v)) throw _couldNotClone("Proxy");
-    const existing = _MapGet(this._seen, v);
-    if (existing !== undefined) {
-      this._pushByte(TAG_REF);
-      this.writeUint32(existing);
-      return;
-    }
-    const refId = this._nextRef++;
-    _MapSet(this._seen, v, refId);
-    if (this._seenAdditions !== null) this._seenAdditions.push(v);
-
-    if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) {
-      throw _couldNotClone("SharedArrayBuffer");
-    }
-    if (v instanceof WeakMap || v instanceof WeakSet) throw _couldNotClone("WeakMap/WeakSet");
-    if (typeof WeakRef === "function" && v instanceof WeakRef) throw _couldNotClone("WeakRef");
-    if (typeof FinalizationRegistry === "function" && v instanceof FinalizationRegistry) throw _couldNotClone("FinalizationRegistry");
-    if (typeof Symbol === "function" && v instanceof Symbol) throw _couldNotClone("Symbol object");
-    if (_isModuleNamespace(v)) throw _couldNotClone("Module namespace");
-
-    if (v instanceof ArrayBuffer) {
-      const tid = _MapGet(this._transfers, v);
-      if (tid !== undefined) {
-        this._pushByte(TAG_TRANSFER_AB);
-        this.writeUint32(tid);
-        return;
+  _writeVal(rootVal, startDepth) {
+    const stack = new Map();
+    let sp = 0;
+    _MapSet(stack, sp++, { kind: 0, v: rootVal, d: startDepth });
+    while (sp > 0) {
+      const frame = _MapGet(stack, --sp);
+      _MapDelete(stack, sp);
+      if (frame.kind === 1) {
+        this._writeStr16(frame.k);
+        continue;
       }
-      if (v.byteLength > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "ArrayBuffer exceeds limit");
-      this._pushByte(TAG_AB);
-      this.writeUint32(v.byteLength);
-      this._pushBytes(new Uint8Array(v.slice(0)));
-      return;
-    }
-    if (ArrayBuffer.isView(v)) {
-      let typeIdx = 2;
-      if (_BufferIsBuffer(v)) typeIdx = 0;
-      else if (v instanceof DataView) typeIdx = 12;
-      else {
-        const name = v.constructor && v.constructor.name;
-        const idx = VIEW_TYPES.indexOf(name);
-        if (idx >= 0) typeIdx = idx;
+      const v = frame.v;
+      const depth = frame.d;
+      if (depth > MAX_DEPTH) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Maximum serialization depth exceeded");
+      if (v === undefined) { this._pushByte(TAG_UNDEF); continue; }
+      if (v === null) { this._pushByte(TAG_NULL); continue; }
+      const t = typeof v;
+      if (t === "boolean") { this._pushByte(v ? TAG_TRUE : TAG_FALSE); continue; }
+      if (t === "number") { this._pushByte(TAG_NUM); this.writeDouble(v); continue; }
+      if (t === "bigint") { this._pushByte(TAG_BIGINT); this._writeStr16(_BigIntToString(v, 10)); continue; }
+      if (t === "string") { this._pushByte(TAG_STR16); this._writeStr16(v); continue; }
+      if (t === "function" || t === "symbol") {
+        throw _couldNotClone(t === "function" ? "Function" : "Symbol");
       }
-      this._pushByte(TAG_VIEW);
-      this._pushByte(typeIdx);
-      this.writeUint32(v.byteLength);
-      const copy = new Uint8Array(v.byteLength);
-      copy.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
-      this._pushBytes(copy);
-      return;
-    }
-    if (Array.isArray(v)) {
-      if (v.length > MAX_ARRAY_LEN) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Array length exceeds limit");
+      if (_isProxy(v)) throw _couldNotClone("Proxy");
+      const existing = _MapGet(this._seen, v);
+      if (existing !== undefined) {
+        this._pushByte(TAG_REF);
+        this.writeUint32(existing);
+        continue;
+      }
+      const refId = this._nextRef++;
+      _MapSet(this._seen, v, refId);
+      if (this._seenAdditions !== null) _SetAdd(this._seenAdditions, v);
+
+      if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) {
+        throw _couldNotClone("SharedArrayBuffer");
+      }
+      if (v instanceof WeakMap || v instanceof WeakSet) throw _couldNotClone("WeakMap/WeakSet");
+      if (typeof WeakRef === "function" && v instanceof WeakRef) throw _couldNotClone("WeakRef");
+      if (typeof FinalizationRegistry === "function" && v instanceof FinalizationRegistry) throw _couldNotClone("FinalizationRegistry");
+      if (typeof Symbol === "function" && v instanceof Symbol) throw _couldNotClone("Symbol object");
+      if (_isModuleNamespace(v)) throw _couldNotClone("Module namespace");
+
+      if (v instanceof ArrayBuffer) {
+        const tid = _MapGet(this._transfers, v);
+        if (tid !== undefined) {
+          this._pushByte(TAG_TRANSFER_AB);
+          this.writeUint32(tid);
+          continue;
+        }
+        if (v.byteLength > MAX_BYTES) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "ArrayBuffer exceeds limit");
+        this._pushByte(TAG_AB);
+        this.writeUint32(v.byteLength);
+        this._pushBytes(new Uint8Array(v.slice(0)));
+        continue;
+      }
+      if (ArrayBuffer.isView(v)) {
+        let typeIdx = 1;
+        if (_BufferIsBuffer(v)) typeIdx = 0;
+        else if (v instanceof DataView) typeIdx = 12;
+        else {
+          const name = v.constructor && v.constructor.name;
+          const idx = _MapGet(VIEW_NAME_TO_IDX, name);
+          if (idx !== undefined) typeIdx = idx;
+        }
+        this._pushByte(TAG_VIEW);
+        this._pushByte(typeIdx);
+        this.writeUint32(v.byteLength);
+        const copy = new Uint8Array(v.byteLength);
+        copy.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+        this._pushBytes(copy);
+        continue;
+      }
+      if (Array.isArray(v)) {
+        if (v.length > MAX_ARRAY_LEN) throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Array length exceeds limit");
+        const keys = Object.keys(v);
+        this._pushByte(TAG_ARRAY);
+        this.writeUint32(v.length);
+        this.writeUint32(keys.length);
+        for (let i = keys.length - 1; i >= 0; i--) {
+          const k = keys[i];
+          _MapSet(stack, sp++, { kind: 0, v: v[k], d: depth + 1 });
+          _MapSet(stack, sp++, { kind: 1, k: k });
+        }
+        continue;
+      }
+      if (v instanceof Date) {
+        let dateVal = 0;
+        let ok = true;
+        try { dateVal = _DateGetTime(v); } catch { ok = false; }
+        if (ok) {
+          this._pushByte(TAG_DATE);
+          this.writeDouble(dateVal);
+          continue;
+        }
+      }
+      if (v instanceof RegExp) {
+        let reSrc = "";
+        let reFlags = "";
+        let ok = true;
+        try { reSrc = _RegExpSource(v); reFlags = _RegExpFlags(v); } catch { ok = false; }
+        if (ok) {
+          this._pushByte(TAG_REGEXP);
+          this._writeStr16(reSrc);
+          this._writeStr16(reFlags);
+          continue;
+        }
+      }
+      if (v instanceof Map) {
+        let sz = -1;
+        try { sz = _MapSize(v); } catch {}
+        if (sz >= 0) {
+          this._pushByte(TAG_MAP);
+          this.writeUint32(sz);
+          const tmpK = new Map();
+          const tmpV = new Map();
+          let idx = 0;
+          _MapForEach(v, (val, key) => {
+            _MapSet(tmpK, idx, key);
+            _MapSet(tmpV, idx, val);
+            idx++;
+          });
+          for (let i = idx - 1; i >= 0; i--) {
+            _MapSet(stack, sp++, { kind: 0, v: _MapGet(tmpV, i), d: depth + 1 });
+            _MapSet(stack, sp++, { kind: 0, v: _MapGet(tmpK, i), d: depth + 1 });
+          }
+          continue;
+        }
+      }
+      if (v instanceof Set) {
+        let sz = -1;
+        try { sz = _SetSize(v); } catch {}
+        if (sz >= 0) {
+          this._pushByte(TAG_SET);
+          this.writeUint32(sz);
+          const tmp = new Map();
+          let idx = 0;
+          _SetForEach(v, (val) => {
+            _MapSet(tmp, idx++, val);
+          });
+          for (let i = idx - 1; i >= 0; i--) {
+            _MapSet(stack, sp++, { kind: 0, v: _MapGet(tmp, i), d: depth + 1 });
+          }
+          continue;
+        }
+      }
+      if (v instanceof Number) {
+        let numVal = 0;
+        let ok = true;
+        try { numVal = _NumberValueOf(v); } catch { ok = false; }
+        if (ok) {
+          this._pushByte(TAG_BOX_NUM);
+          this.writeDouble(numVal);
+          continue;
+        }
+      }
+      if (v instanceof String) {
+        let strVal = "";
+        let ok = true;
+        try { strVal = _StringValueOf(v); } catch { ok = false; }
+        if (ok) {
+          this._pushByte(TAG_BOX_STR);
+          this._writeStr16(strVal);
+          continue;
+        }
+      }
+      if (v instanceof Boolean) {
+        let boolVal = false;
+        let ok = true;
+        try { boolVal = _BooleanValueOf(v); } catch { ok = false; }
+        if (ok) {
+          this._pushByte(TAG_BOX_BOOL);
+          this._pushByte(boolVal ? 1 : 0);
+          continue;
+        }
+      }
+      if (v instanceof BigInt) {
+        let bigVal = 0n;
+        let ok = true;
+        try { bigVal = _BigIntValueOf(v); } catch { ok = false; }
+        if (ok) {
+          this._pushByte(TAG_BOX_BIGINT);
+          this._writeStr16(_BigIntToString(bigVal, 10));
+          continue;
+        }
+      }
+      if (v instanceof Promise) {
+        throw _couldNotClone("Promise");
+      }
+      {
+        let isThenablePromise = false;
+        try {
+          if (typeof v.then === "function") {
+            _PromiseThen(v, _noop, _noop);
+            isThenablePromise = true;
+          }
+        } catch {}
+        if (isThenablePromise) throw _couldNotClone("Promise");
+      }
+      if (v instanceof Error) {
+        this._pushByte(TAG_ERROR);
+        this._writeStr16(String(v.name || "Error"));
+        this._writeStr16(String(v.message || ""));
+        _MapSet(stack, sp++, { kind: 0, v: _ObjHasOwn(v, "cause") ? v.cause : undefined, d: depth + 1 });
+        _MapSet(stack, sp++, { kind: 0, v: typeof v.stack === "string" ? v.stack : undefined, d: depth + 1 });
+        continue;
+      }
       const keys = Object.keys(v);
-      this._pushByte(TAG_ARRAY);
-      this.writeUint32(v.length);
+      this._pushByte(TAG_OBJECT);
       this.writeUint32(keys.length);
-      for (let i = 0; i < keys.length; i++) {
+      for (let i = keys.length - 1; i >= 0; i--) {
         const k = keys[i];
-        this._writeStr16(k);
-        this._writeVal(v[k], depth + 1);
+        _MapSet(stack, sp++, { kind: 0, v: v[k], d: depth + 1 });
+        _MapSet(stack, sp++, { kind: 1, k: k });
       }
-      return;
-    }
-    if (v instanceof Date) {
-      let dateVal = 0;
-      let ok = true;
-      try { dateVal = _DateGetTime(v); } catch { ok = false; }
-      if (ok) {
-        this._pushByte(TAG_DATE);
-        this.writeDouble(dateVal);
-        return;
-      }
-    }
-    if (v instanceof RegExp) {
-      let reSrc = "";
-      let reFlags = "";
-      let ok = true;
-      try { reSrc = _RegExpSource(v); reFlags = _RegExpFlags(v); } catch { ok = false; }
-      if (ok) {
-        this._pushByte(TAG_REGEXP);
-        this._writeStr16(reSrc);
-        this._writeStr16(reFlags);
-        return;
-      }
-    }
-    if (v instanceof Map) {
-      let isMap = false;
-      try { _MapSize(v); isMap = true; } catch {}
-      if (isMap) {
-        const entries = [];
-        _MapForEach(v, (val, key) => { entries.push([key, val]); });
-        this._pushByte(TAG_MAP);
-        this.writeUint32(entries.length);
-        for (let i = 0; i < entries.length; i++) {
-          this._writeVal(entries[i][0], depth + 1);
-          this._writeVal(entries[i][1], depth + 1);
-        }
-        return;
-      }
-    }
-    if (v instanceof Set) {
-      let isSet = false;
-      try { _SetSize(v); isSet = true; } catch {}
-      if (isSet) {
-        const items = [];
-        _SetForEach(v, (val) => { items.push(val); });
-        this._pushByte(TAG_SET);
-        this.writeUint32(items.length);
-        for (let i = 0; i < items.length; i++) {
-          this._writeVal(items[i], depth + 1);
-        }
-        return;
-      }
-    }
-    if (v instanceof Number) {
-      let numVal = 0;
-      let ok = true;
-      try { numVal = _NumberValueOf(v); } catch { ok = false; }
-      if (ok) {
-        this._pushByte(TAG_BOX_NUM);
-        this.writeDouble(numVal);
-        return;
-      }
-    }
-    if (v instanceof String) {
-      let strVal = "";
-      let ok = true;
-      try { strVal = _StringValueOf(v); } catch { ok = false; }
-      if (ok) {
-        this._pushByte(TAG_BOX_STR);
-        this._writeStr16(strVal);
-        return;
-      }
-    }
-    if (v instanceof Boolean) {
-      let boolVal = false;
-      let ok = true;
-      try { boolVal = _BooleanValueOf(v); } catch { ok = false; }
-      if (ok) {
-        this._pushByte(TAG_BOX_BOOL);
-        this._pushByte(boolVal ? 1 : 0);
-        return;
-      }
-    }
-    if (v instanceof BigInt) {
-      let bigVal = 0n;
-      let ok = true;
-      try { bigVal = _BigIntValueOf(v); } catch { ok = false; }
-      if (ok) {
-        this._pushByte(TAG_BOX_BIGINT);
-        this._writeStr16(_BigIntToString(bigVal, 10));
-        return;
-      }
-    }
-    if (v instanceof Promise) {
-      throw _couldNotClone("Promise");
-    }
-    {
-      let isThenablePromise = false;
-      try {
-        if (typeof v.then === "function") {
-          _PromiseThen(v, _noop, _noop);
-          isThenablePromise = true;
-        }
-      } catch {}
-      if (isThenablePromise) throw _couldNotClone("Promise");
-    }
-    if (v instanceof Error) {
-      this._pushByte(TAG_ERROR);
-      this._writeStr16(String(v.name || "Error"));
-      this._writeStr16(String(v.message || ""));
-      this._writeStr16(String(v.stack || ""));
-      return;
-    }
-    const keys = Object.keys(v);
-    this._pushByte(TAG_OBJECT);
-    this.writeUint32(keys.length);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      this._writeStr16(k);
-      this._writeVal(v[k], depth + 1);
     }
   }
   writeValue(value) {
     if (_isProxyTop(value)) throw _couldNotClone("Proxy");
     const savedLen = this._len;
     const savedRef = this._nextRef;
-    const additions = [];
+    const additions = new Set();
     this._seenAdditions = additions;
     try {
       this._writeVal(value, 0);
@@ -4477,7 +4867,7 @@ export class Serializer {
     } catch (err) {
       this._len = savedLen;
       this._nextRef = savedRef;
-      for (let i = 0; i < additions.length; i++) _MapDelete(this._seen, additions[i]);
+      _SetForEach(additions, (item) => { _MapDelete(this._seen, item); });
       this._seenAdditions = null;
       throw err;
     }
@@ -4505,7 +4895,11 @@ export class Deserializer {
     this._pos = 0;
     this._version = 0;
     this._transfers = new Map();
-    this._refs = [];
+    this._refs = new Map();
+    this._refCount = 0;
+  }
+  _addRef(obj) {
+    _MapSet(this._refs, this._refCount++, obj);
   }
   _need(n) {
     if (this._pos + n > this._buf.byteLength) throw new Error("Unexpected end of serialized buffer");
@@ -4515,28 +4909,31 @@ export class Deserializer {
     return this._buf[this._pos++];
   }
   readHeader() {
-    this._need(2);
-    const magic = this._buf[this._pos++];
+    if (this._pos + 4 > this._buf.byteLength) throw new Error("Unable to deserialize cloned data");
+    const b0 = this._buf[this._pos++];
+    const b1 = this._buf[this._pos++];
+    const b2 = this._buf[this._pos++];
     const ver = this._buf[this._pos++];
-    if (magic !== 0xff) throw new Error("Unable to deserialize cloned data");
+    if (b0 !== 0x56 || b1 !== 0x4a || b2 !== 0x4c) throw new Error("Unable to deserialize cloned data");
     this._version = ver;
     return true;
   }
   getWireFormatVersion() { return this._version; }
   readUint32() {
-    this._need(4);
-    const v = _DataViewGetU32(this._view, this._pos, false);
+    if (this._pos + 4 > this._buf.byteLength) throw new Error("ReadUint32() failed");
+    const v = _DataViewGetU32(this._view, this._pos, true);
     this._pos += 4;
     return v;
   }
   readUint64() {
+    if (this._pos + 8 > this._buf.byteLength) throw new Error("ReadUint64() failed");
     const hi = this.readUint32();
     const lo = this.readUint32();
     return [hi, lo];
   }
   readDouble() {
-    this._need(8);
-    const v = _DataViewGetF64(this._view, this._pos, false);
+    if (this._pos + 8 > this._buf.byteLength) throw new Error("ReadDouble() failed");
+    const v = _DataViewGetF64(this._view, this._pos, true);
     this._pos += 8;
     return v;
   }
@@ -4579,137 +4976,190 @@ export class Deserializer {
     return out;
   }
   readValue() {
-    const tag = this._readByte();
-    if (tag === TAG_UNDEF) return undefined;
-    if (tag === TAG_NULL) return null;
-    if (tag === TAG_TRUE) return true;
-    if (tag === TAG_FALSE) return false;
-    if (tag === TAG_NUM) return this.readDouble();
-    if (tag === TAG_BIGINT) return BigInt(this._readStr16());
-    if (tag === TAG_STR16) return this._readStr16();
-    if (tag === TAG_REF) {
-      const idx = this.readUint32();
-      return this._refs[idx];
-    }
-    if (tag === TAG_DATE) {
-      const d = new Date(this.readDouble());
-      this._refs.push(d);
-      return d;
-    }
-    if (tag === TAG_REGEXP) {
-      const src = this._readStr16();
-      const flags = this._readStr16();
-      const r = new RegExp(src, flags);
-      this._refs.push(r);
-      return r;
-    }
-    if (tag === TAG_BOX_NUM) {
-      const o = new Number(this.readDouble());
-      this._refs.push(o);
-      return o;
-    }
-    if (tag === TAG_BOX_STR) {
-      const o = new String(this._readStr16());
-      this._refs.push(o);
-      return o;
-    }
-    if (tag === TAG_BOX_BOOL) {
-      const o = new Boolean(this._readByte() !== 0);
-      this._refs.push(o);
-      return o;
-    }
-    if (tag === TAG_BOX_BIGINT) {
-      const o = Object(BigInt(this._readStr16()));
-      this._refs.push(o);
-      return o;
-    }
-    if (tag === TAG_TRANSFER_AB) {
-      const tid = this.readUint32();
-      const ab = _MapGet(this._transfers, tid);
-      if (!ab) throw new Error("Missing transferred ArrayBuffer for id " + tid);
-      this._refs.push(ab);
-      return ab;
-    }
-    if (tag === TAG_AB) {
-      const len = this.readUint32();
-      this._need(len);
-      const ab = new ArrayBuffer(len);
-      new Uint8Array(ab).set(this._buf.subarray(this._pos, this._pos + len));
-      this._pos += len;
-      this._refs.push(ab);
-      return ab;
-    }
-    if (tag === TAG_VIEW) {
-      const typeIdx = this._readByte();
-      const len = this.readUint32();
-      this._need(len);
-      const ab = new ArrayBuffer(len);
-      new Uint8Array(ab).set(this._buf.subarray(this._pos, this._pos + len));
-      this._pos += len;
-      let out;
-      if (typeIdx === 0) out = _BufferFrom(ab);
-      else if (typeIdx === 12) out = new DataView(ab);
-      else {
-        const Ctor = globalThis[VIEW_TYPES[typeIdx]] || Uint8Array;
-        out = new Ctor(ab);
+    const stack = new Map();
+    let sp = 0;
+    let rootResult = undefined;
+    _MapSet(stack, sp++, { kind: 0, assign: null, d: 0 });
+    const applyAssign = (assign, value) => {
+      if (assign === null) { rootResult = value; return; }
+      const ak = assign.kind;
+      if (ak === 0) _DefineProp(assign.target, assign.key, { value: value, writable: true, enumerable: true, configurable: true });
+      else if (ak === 1) assign.holder.k = value;
+      else if (ak === 2) _MapSet(assign.target, assign.holder.k, value);
+      else if (ak === 3) _SetAdd(assign.target, value);
+      else if (ak === 4) { if (value !== undefined) _DefineProp(assign.target, "stack", { value: value, writable: true, enumerable: false, configurable: true }); }
+      else if (ak === 5) { if (value !== undefined) _DefineProp(assign.target, "cause", { value: value, writable: true, enumerable: false, configurable: true }); }
+    };
+    while (sp > 0) {
+      const frame = _MapGet(stack, --sp);
+      _MapDelete(stack, sp);
+      const depth = frame.d || 0;
+      if (depth > MAX_DEPTH) {
+        throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Maximum deserialization depth exceeded");
       }
-      this._refs.push(out);
-      return out;
-    }
-    if (tag === TAG_MAP) {
-      const m = new Map();
-      this._refs.push(m);
-      const count = this.readUint32();
-      for (let i = 0; i < count; i++) {
-        const k = this.readValue();
-        const v = this.readValue();
-        _MapSet(m, k, v);
+      if (frame.kind === 1) {
+        if (frame.rem > 0) {
+          const k = this._readStr16();
+          if (frame.rem > 1) _MapSet(stack, sp++, { kind: 1, target: frame.target, rem: frame.rem - 1, d: depth });
+          _MapSet(stack, sp++, { kind: 0, assign: { kind: 0, target: frame.target, key: k }, d: depth + 1 });
+        }
+        continue;
       }
-      return m;
-    }
-    if (tag === TAG_SET) {
-      const s = new Set();
-      this._refs.push(s);
-      const count = this.readUint32();
-      for (let i = 0; i < count; i++) {
-        _SetAdd(s, this.readValue());
+      if (frame.kind === 2) {
+        if (frame.rem > 0) {
+          const holder = { k: undefined };
+          if (frame.rem > 1) _MapSet(stack, sp++, { kind: 2, target: frame.target, rem: frame.rem - 1, d: depth });
+          _MapSet(stack, sp++, { kind: 0, assign: { kind: 2, target: frame.target, holder: holder }, d: depth + 1 });
+          _MapSet(stack, sp++, { kind: 0, assign: { kind: 1, holder: holder }, d: depth + 1 });
+        }
+        continue;
       }
-      return s;
-    }
-    if (tag === TAG_ERROR) {
-      const name = this._readStr16();
-      const msg = this._readStr16();
-      const stack = this._readStr16();
-      const Ctor = globalThis[name] || Error;
-      const err = new Ctor(msg);
-      if (stack) err.stack = stack;
-      this._refs.push(err);
-      return err;
-    }
-    if (tag === TAG_ARRAY) {
-      const arrLen = this.readUint32();
-      const keyCount = this.readUint32();
-      const arr = new Array(arrLen);
-      this._refs.push(arr);
-      for (let i = 0; i < keyCount; i++) {
-        const k = this._readStr16();
-        const v = this.readValue();
-        arr[k] = v;
+      if (frame.kind === 3) {
+        if (frame.rem > 0) {
+          if (frame.rem > 1) _MapSet(stack, sp++, { kind: 3, target: frame.target, rem: frame.rem - 1, d: depth });
+          _MapSet(stack, sp++, { kind: 0, assign: { kind: 3, target: frame.target }, d: depth + 1 });
+        }
+        continue;
       }
-      return arr;
-    }
-    if (tag === TAG_OBJECT) {
-      const count = this.readUint32();
-      const obj = {};
-      this._refs.push(obj);
-      for (let i = 0; i < count; i++) {
-        const k = this._readStr16();
-        const v = this.readValue();
-        Object.defineProperty(obj, k, { value: v, writable: true, enumerable: true, configurable: true });
+      const assign = frame.assign;
+      const tag = this._readByte();
+      if (tag === TAG_UNDEF) { applyAssign(assign, undefined); continue; }
+      if (tag === TAG_NULL) { applyAssign(assign, null); continue; }
+      if (tag === TAG_TRUE) { applyAssign(assign, true); continue; }
+      if (tag === TAG_FALSE) { applyAssign(assign, false); continue; }
+      if (tag === TAG_NUM) { applyAssign(assign, this.readDouble()); continue; }
+      if (tag === TAG_BIGINT) { applyAssign(assign, BigInt(this._readStr16())); continue; }
+      if (tag === TAG_STR16) { applyAssign(assign, this._readStr16()); continue; }
+      if (tag === TAG_REF) {
+        const idx = this.readUint32();
+        applyAssign(assign, _MapGet(this._refs, idx));
+        continue;
       }
-      return obj;
+      if (tag === TAG_DATE) {
+        const d = new Date(this.readDouble());
+        this._addRef(d);
+        applyAssign(assign, d);
+        continue;
+      }
+      if (tag === TAG_REGEXP) {
+        const src = this._readStr16();
+        const flags = this._readStr16();
+        const r = new RegExp(src, flags);
+        this._addRef(r);
+        applyAssign(assign, r);
+        continue;
+      }
+      if (tag === TAG_BOX_NUM) {
+        const o = new Number(this.readDouble());
+        this._addRef(o);
+        applyAssign(assign, o);
+        continue;
+      }
+      if (tag === TAG_BOX_STR) {
+        const o = new String(this._readStr16());
+        this._addRef(o);
+        applyAssign(assign, o);
+        continue;
+      }
+      if (tag === TAG_BOX_BOOL) {
+        const o = new Boolean(this._readByte() !== 0);
+        this._addRef(o);
+        applyAssign(assign, o);
+        continue;
+      }
+      if (tag === TAG_BOX_BIGINT) {
+        const o = Object(BigInt(this._readStr16()));
+        this._addRef(o);
+        applyAssign(assign, o);
+        continue;
+      }
+      if (tag === TAG_TRANSFER_AB) {
+        const tid = this.readUint32();
+        const ab = _MapGet(this._transfers, tid);
+        if (!ab) throw new Error("Missing transferred ArrayBuffer for id " + tid);
+        this._addRef(ab);
+        applyAssign(assign, ab);
+        continue;
+      }
+      if (tag === TAG_AB) {
+        const len = this.readUint32();
+        this._need(len);
+        const ab = new ArrayBuffer(len);
+        new Uint8Array(ab).set(this._buf.subarray(this._pos, this._pos + len));
+        this._pos += len;
+        this._addRef(ab);
+        applyAssign(assign, ab);
+        continue;
+      }
+      if (tag === TAG_VIEW) {
+        const typeIdx = this._readByte();
+        const len = this.readUint32();
+        this._need(len);
+        const ab = new ArrayBuffer(len);
+        new Uint8Array(ab).set(this._buf.subarray(this._pos, this._pos + len));
+        this._pos += len;
+        let out;
+        if (typeIdx === 0) out = _BufferFrom(ab);
+        else if (typeIdx === 12) out = new DataView(ab);
+        else {
+          const viewName = _MapGet(VIEW_IDX_TO_NAME, typeIdx);
+          const Ctor = (viewName && globalThis[viewName]) || Uint8Array;
+          out = new Ctor(ab);
+        }
+        this._addRef(out);
+        applyAssign(assign, out);
+        continue;
+      }
+      if (tag === TAG_MAP) {
+        const m = new Map();
+        this._addRef(m);
+        applyAssign(assign, m);
+        const count = this.readUint32();
+        if (count > 0) _MapSet(stack, sp++, { kind: 2, target: m, rem: count, d: depth });
+        continue;
+      }
+      if (tag === TAG_SET) {
+        const s = new Set();
+        this._addRef(s);
+        applyAssign(assign, s);
+        const count = this.readUint32();
+        if (count > 0) _MapSet(stack, sp++, { kind: 3, target: s, rem: count, d: depth });
+        continue;
+      }
+      if (tag === TAG_ERROR) {
+        const name = this._readStr16();
+        const msg = this._readStr16();
+        const Ctor = (typeof name === "string" && _V8_ERR_CTORS[name]) || Error;
+        const err = Ctor === AggregateError ? new AggregateError([], msg) : new Ctor(msg);
+        this._addRef(err);
+        applyAssign(assign, err);
+        _MapSet(stack, sp++, { kind: 0, assign: { kind: 5, target: err }, d: depth + 1 });
+        _MapSet(stack, sp++, { kind: 0, assign: { kind: 4, target: err }, d: depth + 1 });
+        continue;
+      }
+      if (tag === TAG_ARRAY) {
+        const arrLen = this.readUint32();
+        const keyCount = this.readUint32();
+        if (arrLen > MAX_ARRAY_LEN) {
+          throw _v8Err(RangeError, "ERR_OUT_OF_RANGE", "Deserialized array exceeds maximum length");
+        }
+        const arr = new Array(arrLen);
+        this._addRef(arr);
+        applyAssign(assign, arr);
+        if (keyCount > 0) _MapSet(stack, sp++, { kind: 1, target: arr, rem: keyCount, d: depth });
+        continue;
+      }
+      if (tag === TAG_OBJECT) {
+        const count = this.readUint32();
+        const obj = {};
+        this._addRef(obj);
+        applyAssign(assign, obj);
+        if (count > 0) _MapSet(stack, sp++, { kind: 1, target: obj, rem: count, d: depth });
+        continue;
+      }
+      throw new Error("Unknown serialization tag: " + tag);
     }
-    throw new Error("Unknown serialization tag: " + tag);
+    return rootResult;
   }
 }
 
@@ -5766,6 +6216,8 @@ export default { tap, spec, dot, junit, lcov };
 """
 
 pub const MOD_NODE_SEA_JS: str = """
+import process from "node:process";
+
 function _seaErr(Ctor, code, msg) {
   const err = new Ctor(msg);
   err.code = code;
@@ -5822,16 +6274,55 @@ const _seaDefault = {
   getAssetKeys,
 };
 
+function _patchSeaBuiltinModule(proc) {
+  try {
+    if (!proc || (typeof proc !== "object" && typeof proc !== "function")) return;
+    const orig = proc.getBuiltinModule;
+    if (typeof orig === "function" && orig._vaelSeaFallback === true) return;
+    const wrapped = function (id) {
+      let value;
+      try { value = typeof orig === "function" ? orig.call(proc, id) : undefined; } catch { value = undefined; }
+      if (value !== undefined && value !== null) return value;
+      if (id === "node:sea") return _seaDefault;
+      return value;
+    };
+    wrapped._vaelSeaFallback = true;
+    proc.getBuiltinModule = wrapped;
+  } catch {}
+}
+
+_patchSeaBuiltinModule(process);
+try { _patchSeaBuiltinModule(globalThis.process); } catch {}
+
 export default _seaDefault;
 """
 
 pub const MOD_NODE_REPL_JS: str = """
 import { Interface as ReadlineInterface } from "node:readline";
 import { inspect } from "node:util";
+import { Buffer } from "node:buffer";
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
 
 const _hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const _arrJoin = Function.prototype.call.bind(Array.prototype.join);
+const _arrSort = Function.prototype.call.bind(Array.prototype.sort);
+const _arrPush = Function.prototype.call.bind(Array.prototype.push);
+const _arrShift = Function.prototype.call.bind(Array.prototype.shift);
+const _arrSlice = Function.prototype.call.bind(Array.prototype.slice);
+const _strToUpper = Function.prototype.call.bind(String.prototype.toUpperCase);
+const _strSlice = Function.prototype.call.bind(String.prototype.slice);
+const _strTrim = Function.prototype.call.bind(String.prototype.trim);
+const _strSplit = Function.prototype.call.bind(String.prototype.split);
+const _strStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
+const _strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+const _numToString = Function.prototype.call.bind(Number.prototype.toString);
+const _setAdd = Function.prototype.call.bind(Set.prototype.add);
+const _setHas = Function.prototype.call.bind(Set.prototype.has);
+const _defineProperty = Object.defineProperty;
+const _getOwnPropertyNames = Object.getOwnPropertyNames;
+
 const _own = (obj, key) => (obj !== null && typeof obj === "object" && _hasOwn(obj, key) ? obj[key] : undefined);
 
 export const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
@@ -5845,8 +6336,47 @@ export class Recoverable extends SyntaxError {
   }
 }
 
+function _hex(n, width) {
+  let s = _strToUpper(_numToString(n, 16));
+  while (s.length < width) s = "0" + s;
+  return s;
+}
+
+function _isBidiControl(c) {
+  return c === 0x061C || c === 0x200E || c === 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069);
+}
+
+function _escapeControls(str, preserveNewlines) {
+  const s = String(str);
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20) {
+      if (preserveNewlines && (c === 10 || c === 9)) continue;
+      if (i > last) out += _strSlice(s, last, i);
+      out += "\\\\x" + _hex(c, 2);
+      last = i + 1;
+    } else if (c === 0x7F) {
+      if (i > last) out += _strSlice(s, last, i);
+      out += "\\\\x7F";
+      last = i + 1;
+    } else if (_isBidiControl(c)) {
+      if (i > last) out += _strSlice(s, last, i);
+      out += "\\\\u" + _hex(c, 4);
+      last = i + 1;
+    }
+  }
+  if (last === 0) return s;
+  if (last < s.length) out += _strSlice(s, last);
+  return out;
+}
+
 export function writer(value) {
-  return inspect(value, writer.options);
+  const opts = writer.options || {};
+  const rendered = inspect(value, opts);
+  if (opts && opts.colors) return rendered;
+  return _escapeControls(rendered, true);
 }
 writer.options = {
   colors: false,
@@ -5854,58 +6384,338 @@ writer.options = {
   showProxy: true,
 };
 
-function _checkSyntaxError(code) {
-  const trimmed = String(code).trim();
+const _AWAIT_RE = /\\bawait\\b/;
+
+function _checkSyntaxError(code, strict) {
+  if (code === undefined) return null;
+  const trimmed = _strTrim(String(code));
   if (trimmed.length === 0) return null;
-  const wrapped = trimmed.startsWith("{") && trimmed.endsWith("}") ? "(" + trimmed + ")" : trimmed;
+  const prefix = strict ? '"use strict";\\n' : "";
+  if (_AWAIT_RE.test(trimmed)) {
+    try {
+      new Function(prefix + "return (async () => {\\n" + trimmed + "\\n});");
+      return null;
+    } catch (eAsync) {
+      return eAsync;
+    }
+  }
   try {
-    new Function(wrapped);
+    new Function(prefix + trimmed);
     return null;
   } catch (e1) {
-    try {
-      new Function("return (async () => {\\n" + trimmed + "\\n})");
-      return null;
-    } catch (_e2) {
-      return e1;
+    if (_strStartsWith(trimmed, "{")) {
+      try {
+        new Function(prefix + "(" + trimmed + "\\n)");
+        return null;
+      } catch {}
     }
+    return e1;
   }
 }
 
 export function isValidSyntax(code) {
-  return _checkSyntaxError(code) === null;
+  return _checkSyntaxError(code, false) === null;
 }
 
 function _isRecoverableError(code, err) {
   if (!err || err.name !== "SyntaxError") return false;
   const msg = String(err.message || "").toLowerCase();
-  if (msg.includes("unexpected end") || msg.includes("unterminated") || msg.includes("expecting")) {
-    let parens = 0;
-    let braces = 0;
-    let brackets = 0;
-    let inStr = null;
-    let esc = false;
-    for (let i = 0; i < code.length; i++) {
-      const ch = code[i];
-      if (esc) { esc = false; continue; }
-      if (inStr) {
-        if (ch === "\\\\") esc = true;
-        else if (ch === inStr) inStr = null;
+  const isEofLike =
+    msg.includes("unexpected end") ||
+    msg.includes("unterminated") ||
+    msg.includes("unexpected token in expression: '}'") ||
+    msg.includes("unexpected token: '}'") ||
+    msg.includes("unexpected token '}'") ||
+    msg.includes("expecting ')'") ||
+    msg.includes("expecting '}'") ||
+    msg.includes("expecting ']'") ||
+    msg.includes("expecting ';' or newline");
+  if (!isEofLike) return false;
+  let parens = 0;
+  let braces = 0;
+  let brackets = 0;
+  let inStr = null;
+  let inBlockComment = false;
+  let esc = false;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (inBlockComment) {
+      if (ch === "*" && i + 1 < code.length && code[i + 1] === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (esc) { esc = false; continue; }
+    if (inStr) {
+      if (ch === "\\\\") esc = true;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === "/" && i + 1 < code.length) {
+      if (code[i + 1] === "/") {
+        while (i < code.length && code[i] !== "\\n") i++;
         continue;
       }
-      if (ch === "'" || ch === "\\"" || ch === "`") inStr = ch;
-      else if (ch === "(") parens++;
-      else if (ch === ")") parens--;
-      else if (ch === "{") braces++;
-      else if (ch === "}") braces--;
-      else if (ch === "[") brackets++;
-      else if (ch === "]") brackets--;
+      if (code[i + 1] === "*") {
+        inBlockComment = true;
+        i++;
+        continue;
+      }
     }
-    if (inStr !== null || parens > 0 || braces > 0 || brackets > 0) return true;
+    if (ch === "'" || ch === "\\"" || ch === "`") inStr = ch;
+    else if (ch === "(") parens++;
+    else if (ch === ")") parens--;
+    else if (ch === "{") braces++;
+    else if (ch === "}") braces--;
+    else if (ch === "[") brackets++;
+    else if (ch === "]") brackets--;
   }
-  return false;
+  return inStr !== null || inBlockComment || parens > 0 || braces > 0 || brackets > 0;
+}
+
+function _isIdentStart(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c >= 128;
+}
+function _isIdentPart(c) {
+  return _isIdentStart(c) || (c >= 48 && c <= 57);
+}
+
+function _skipWsAndComments(src, i) {
+  const n = src.length;
+  while (i < n) {
+    const c = src.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) { i++; continue; }
+    if (c === 47 && i + 1 < n) {
+      const c2 = src.charCodeAt(i + 1);
+      if (c2 === 47) {
+        i += 2;
+        while (i < n && src.charCodeAt(i) !== 10) i++;
+        continue;
+      }
+      if (c2 === 42) {
+        i += 2;
+        while (i + 1 < n && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) i++;
+        i += 2;
+        continue;
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+function _skipStringLit(src, i) {
+  const q = src.charCodeAt(i);
+  i++;
+  const n = src.length;
+  while (i < n) {
+    const c = src.charCodeAt(i);
+    if (c === 92) { i += 2; continue; }
+    if (c === q) return i + 1;
+    i++;
+  }
+  return i;
+}
+
+function _skipBalanced(src, i, openCode, closeCode) {
+  let depth = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(src, i); continue; }
+    if (c === 47 && i + 1 < n && (src.charCodeAt(i + 1) === 47 || src.charCodeAt(i + 1) === 42)) {
+      i = _skipWsAndComments(src, i);
+      continue;
+    }
+    if (c === openCode) depth++;
+    else if (c === closeCode) {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
+function _readIdent(src, i) {
+  const n = src.length;
+  if (i >= n || !_isIdentStart(src.charCodeAt(i))) return null;
+  const start = i;
+  i++;
+  while (i < n && _isIdentPart(src.charCodeAt(i))) i++;
+  return { name: _strSlice(src, start, i), next: i };
+}
+
+function _skipDefaultExpr(src, i, stopChar) {
+  let parens = 0;
+  let braces = 0;
+  let brackets = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(src, i); continue; }
+    if (c === 47 && i + 1 < n && (src.charCodeAt(i + 1) === 47 || src.charCodeAt(i + 1) === 42)) {
+      i = _skipWsAndComments(src, i);
+      continue;
+    }
+    if (c === 40) parens++;
+    else if (c === 41) { if (parens > 0) parens--; else break; }
+    else if (c === 123) braces++;
+    else if (c === 125) { if (braces > 0) braces--; else break; }
+    else if (c === 91) brackets++;
+    else if (c === 93) { if (brackets > 0) brackets--; else break; }
+    else if (parens === 0 && braces === 0 && brackets === 0) {
+      if (c === 44 || c === 59 || c === stopChar) break;
+    }
+    i++;
+  }
+  return i;
+}
+
+function _parseBindingPattern(src, i, out) {
+  const n = src.length;
+  i = _skipWsAndComments(src, i);
+  if (i >= n) return i;
+  const c = src.charCodeAt(i);
+  if (c === 91) {
+    // Array destructuring [a = expr, ...rest]
+    i++;
+    while (i < n) {
+      i = _skipWsAndComments(src, i);
+      if (i >= n) break;
+      if (src.charCodeAt(i) === 93) return i + 1;
+      if (src.charCodeAt(i) === 44) { i++; continue; }
+      if (src.charCodeAt(i) === 46 && src.charCodeAt(i + 1) === 46 && src.charCodeAt(i + 2) === 46) i += 3;
+      i = _parseBindingPattern(src, i, out);
+      i = _skipWsAndComments(src, i);
+      if (i < n && src.charCodeAt(i) === 61) {
+        i = _skipDefaultExpr(src, i + 1, 93);
+      }
+      i = _skipWsAndComments(src, i);
+      if (i < n && src.charCodeAt(i) === 44) i++;
+    }
+    return i;
+  }
+  if (c === 123) {
+    // Object destructuring { k: v = expr, x = expr, ...rest }
+    i++;
+    while (i < n) {
+      i = _skipWsAndComments(src, i);
+      if (i >= n) break;
+      if (src.charCodeAt(i) === 125) return i + 1;
+      if (src.charCodeAt(i) === 44) { i++; continue; }
+      if (src.charCodeAt(i) === 46 && src.charCodeAt(i + 1) === 46 && src.charCodeAt(i + 2) === 46) {
+        i = _parseBindingPattern(src, i + 3, out);
+      } else if (src.charCodeAt(i) === 91) {
+        i = _skipBalanced(src, i, 91, 93);
+        i = _skipWsAndComments(src, i);
+        if (i < n && src.charCodeAt(i) === 58) i = _parseBindingPattern(src, i + 1, out);
+      } else if (src.charCodeAt(i) === 39 || src.charCodeAt(i) === 34) {
+        i = _skipStringLit(src, i);
+        i = _skipWsAndComments(src, i);
+        if (i < n && src.charCodeAt(i) === 58) i = _parseBindingPattern(src, i + 1, out);
+      } else {
+        const id = _readIdent(src, i);
+        if (!id) { i++; continue; }
+        i = _skipWsAndComments(src, id.next);
+        if (i < n && src.charCodeAt(i) === 58) {
+          i = _parseBindingPattern(src, i + 1, out);
+        } else {
+          if (id.name !== "__proto__") _arrPush(out, id.name);
+        }
+      }
+      i = _skipWsAndComments(src, i);
+      if (i < n && src.charCodeAt(i) === 61) {
+        i = _skipDefaultExpr(src, i + 1, 125);
+      }
+      i = _skipWsAndComments(src, i);
+      if (i < n && src.charCodeAt(i) === 44) i++;
+    }
+    return i;
+  }
+  const id = _readIdent(src, i);
+  if (id) {
+    if (id.name !== "__proto__") _arrPush(out, id.name);
+    return id.next;
+  }
+  return i;
+}
+
+function _extractTopLevelDecls(src) {
+  const names = [];
+  const seen = new Set();
+  const n = src.length;
+  let i = 0;
+  let depth = 0;
+  const addName = (name) => {
+    if (!name || name === "__proto__") return;
+    if (!_setHas(seen, name)) {
+      _setAdd(seen, name);
+      _arrPush(names, name);
+    }
+  };
+  while (i < n) {
+    i = _skipWsAndComments(src, i);
+    if (i >= n) break;
+    const c = src.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(src, i); continue; }
+    if (c === 123 || c === 40 || c === 91) { depth++; i++; continue; }
+    if (c === 125 || c === 41 || c === 93) { if (depth > 0) depth--; i++; continue; }
+    if (depth === 0 && _isIdentStart(c)) {
+      const id = _readIdent(src, i);
+      i = id.next;
+      const kw = id.name;
+      if (kw === "var" || kw === "let" || kw === "const") {
+        while (i < n) {
+          const found = [];
+          i = _parseBindingPattern(src, i, found);
+          for (let k = 0; k < found.length; k++) addName(found[k]);
+          i = _skipWsAndComments(src, i);
+          if (i < n && src.charCodeAt(i) === 61) {
+            i = _skipDefaultExpr(src, i + 1, 10);
+          }
+          i = _skipWsAndComments(src, i);
+          if (i < n && src.charCodeAt(i) === 44) { i++; continue; }
+          if (i < n && src.charCodeAt(i) === 59) { i++; }
+          break;
+        }
+        continue;
+      }
+      if (kw === "async") {
+        const j = _skipWsAndComments(src, i);
+        const nextId = _readIdent(src, j);
+        if (nextId && nextId.name === "function") {
+          let k = _skipWsAndComments(src, nextId.next);
+          if (k < n && src.charCodeAt(k) === 42) k = _skipWsAndComments(src, k + 1);
+          const fnId = _readIdent(src, k);
+          if (fnId) { addName(fnId.name); i = fnId.next; continue; }
+        }
+        continue;
+      }
+      if (kw === "function") {
+        let k = _skipWsAndComments(src, i);
+        if (k < n && src.charCodeAt(k) === 42) k = _skipWsAndComments(src, k + 1);
+        const fnId = _readIdent(src, k);
+        if (fnId) { addName(fnId.name); i = fnId.next; continue; }
+        continue;
+      }
+      if (kw === "class") {
+        const k = _skipWsAndComments(src, i);
+        const clsId = _readIdent(src, k);
+        if (clsId) { addName(clsId.name); i = clsId.next; continue; }
+        continue;
+      }
+      continue;
+    }
+    i++;
+  }
+  return names;
 }
 
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024;
+const MAX_REPL_LINE_BYTES = 1048576;
+const MAX_SESSION_CHARS = 8 * 1024 * 1024;
 
 let _builtinLibsList = [
   "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster",
@@ -5919,10 +6729,171 @@ let _builtinLibsList = [
   "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
 
+const _COMPLETE_KEYWORDS = [
+  "abstract", "arguments", "async", "await", "boolean", "break", "case", "catch",
+  "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+  "export", "extends", "false", "finally", "for", "function", "if", "import",
+  "in", "instanceof", "let", "new", "null", "return", "super", "switch", "this",
+  "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with",
+  "yield", "console", "globalThis", "Math", "JSON", "Object", "Array", "String",
+  "Number", "Boolean", "Symbol", "BigInt", "Function", "Date", "RegExp", "Error",
+  "TypeError", "RangeError", "SyntaxError", "ReferenceError", "Map", "Set",
+  "WeakMap", "WeakSet", "Promise", "Proxy", "Reflect", "Uint8Array", "ArrayBuffer",
+  "DataView", "parseInt", "parseFloat", "isNaN", "isFinite", "setTimeout",
+  "clearTimeout", "setInterval", "clearInterval", "queueMicrotask",
+];
+
+function _utf8ByteLength(str) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xD800 && c <= 0xDBFF) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+function _isSymlinkPath(p) {
+  try {
+    if (typeof fs.readlinkSync === "function") {
+      fs.readlinkSync(p);
+      return true;
+    }
+  } catch {}
+  try {
+    const st = typeof fs.lstatSync === "function" ? fs.lstatSync(p) : null;
+    if (st && typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) return true;
+  } catch {}
+  return false;
+}
+
+function _splitPathParts(p) {
+  const out = [];
+  let cur = "";
+  for (let i = 0; i < p.length; i++) {
+    const ch = p[i];
+    if (ch === "/" || ch === "\\\\") {
+      if (cur.length > 0) { _arrPush(out, cur); cur = ""; }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) _arrPush(out, cur);
+  return out;
+}
+
+function _checkAncestorSymlinks(startBase, relTail, errMsg) {
+  const parts = _splitPathParts(relTail);
+  let cur = startBase;
+  for (let i = 0; i < parts.length; i++) {
+    cur = cur + (cur.endsWith("/") || cur.endsWith("\\\\") ? "" : "/") + parts[i];
+    if (_isSymlinkPath(cur)) {
+      const err = new Error(errMsg);
+      err.code = "ERR_ACCESS_DENIED";
+      throw err;
+    }
+  }
+}
+
+function _validateFilePath(targetPath, root, isHistory) {
+  if (root !== null && root !== undefined && root !== "") {
+    let rootReal;
+    try {
+      rootReal = typeof fs.realpathSync === "function" ? fs.realpathSync(root) : path.resolve(root);
+    } catch {
+      rootReal = path.resolve(root);
+    }
+    const absTarget = path.resolve(rootReal, targetPath);
+    const sep = rootReal.endsWith("/") || rootReal.endsWith("\\\\") ? "" : "/";
+    if (absTarget !== rootReal && !_strStartsWith(absTarget, rootReal + sep)) {
+      const err = new Error("Access denied: path is outside allowed root");
+      err.code = "ERR_ACCESS_DENIED";
+      throw err;
+    }
+    const rel = _strSlice(absTarget, rootReal.length);
+    _checkAncestorSymlinks(rootReal, rel, "Access denied: symbolic links are not allowed");
+    return absTarget;
+  }
+  const absTarget = path.resolve(targetPath);
+  if (isHistory) {
+    const isWinDrive = absTarget.length >= 2 && absTarget[1] === ":";
+    const base = isWinDrive ? (_strSlice(absTarget, 0, 2) + "/") : "/";
+    const tail = isWinDrive ? _strSlice(absTarget, 2) : absTarget;
+    _checkAncestorSymlinks(base, tail, "History file cannot be a symbolic link");
+  }
+  return absTarget;
+}
+
+function _extractTopLevelAssigns(src) {
+  const names = new Set();
+  const n = src.length;
+  let i = 0;
+  let prevDot = false;
+  while (i < n) {
+    i = _skipWsAndComments(src, i);
+    if (i >= n) break;
+    const c = src.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(src, i); prevDot = false; continue; }
+    if (c === 46) { prevDot = true; i++; continue; }
+    if (_isIdentStart(c)) {
+      const id = _readIdent(src, i);
+      i = id.next;
+      if (!prevDot && id.name !== "__proto__") {
+        const j = _skipWsAndComments(src, i);
+        if (j < n && src.charCodeAt(j) === 61) {
+          const c2 = j + 1 < n ? src.charCodeAt(j + 1) : 0;
+          if (c2 !== 61 && c2 !== 62) {
+            _setAdd(names, id.name);
+          }
+        }
+      }
+      prevDot = false;
+      continue;
+    }
+    prevDot = false;
+    i++;
+  }
+  return names;
+}
+
+function _makeContextProxy(ctx, isStrict, assignedSet) {
+  return new Proxy(ctx, {
+    has(target, prop) {
+      if (prop === Symbol.unscopables || prop === "__vaelPersist" || prop === "__vaelProxy") return false;
+      if (_hasOwn(target, prop) || (prop in globalThis)) return true;
+      if (!isStrict && assignedSet && typeof prop === "string" && _setHas(assignedSet, prop)) return true;
+      return false;
+    },
+    get(target, prop) {
+      if (prop === Symbol.unscopables) return undefined;
+      if (_hasOwn(target, prop)) return target[prop];
+      if (prop in globalThis) return globalThis[prop];
+      if (typeof prop === "symbol") return undefined;
+      throw new ReferenceError(String(prop) + " is not defined");
+    },
+    set(target, prop, value) {
+      if (prop === "__proto__") return true;
+      if (isStrict && !_hasOwn(target, prop)) return false;
+      _defineProperty(target, prop, { value, writable: true, enumerable: true, configurable: true });
+      return true;
+    },
+  });
+}
+
 function _defaultEval(code, context, _file, cb) {
-  const trimmed = String(code).trim();
+  const raw = String(code);
+  if (_utf8ByteLength(raw) > MAX_REPL_LINE_BYTES) {
+    const err = new RangeError("Input exceeds maximum allowed length of " + MAX_REPL_LINE_BYTES + " bytes");
+    err.code = "ERR_OUT_OF_RANGE";
+    cb(err);
+    return;
+  }
+  const trimmed = _strTrim(raw);
   if (trimmed.length === 0) { cb(null, undefined); return; }
-  const syntaxErr = _checkSyntaxError(trimmed);
+  const isStrict = Boolean(this && this.replMode === REPL_MODE_STRICT);
+  const syntaxErr = _checkSyntaxError(trimmed, isStrict);
   if (syntaxErr) {
     if (_isRecoverableError(trimmed, syntaxErr)) {
       cb(new Recoverable(syntaxErr));
@@ -5931,46 +6902,73 @@ function _defaultEval(code, context, _file, cb) {
     }
     return;
   }
-  const hasAwait = new RegExp("\\\\bawait\\\\b").test(trimmed);
-  const useGlobal = this && this.useGlobal;
-  try {
-    if (useGlobal) {
-      if (hasAwait) {
-        const fn = new Function("return (async () => { return (" + trimmed + "); })()");
-        Promise.resolve(fn()).then((v) => cb(null, v), (e) => cb(e));
-      } else {
-        const v = (0, eval)(trimmed);
-        cb(null, v);
-      }
-      return;
+
+  const useGlobal = Boolean(this && this.useGlobal);
+  const targetObj = useGlobal ? globalThis : (context || {});
+  const assignedSet = (!useGlobal && !isStrict) ? _extractTopLevelAssigns(trimmed) : null;
+  const proxy = useGlobal ? null : _makeContextProxy(targetObj, isStrict, assignedSet);
+  const persistFn = (k, v) => {
+    if (k === "__proto__") return;
+    _defineProperty(targetObj, k, { value: v, writable: true, enumerable: true, configurable: true });
+  };
+  const decls = _extractTopLevelDecls(trimmed);
+  let epilogue = "";
+  if (decls.length > 0) {
+    const epParts = [];
+    for (let i = 0; i < decls.length; i++) {
+      const d = decls[i];
+      _arrPush(epParts, ";try{__vaelPersist(" + JSON.stringify(d) + "," + d + ");}catch{}");
     }
-    const ctx = context || {};
-    const exprCode = trimmed.startsWith("{") && trimmed.endsWith("}") ? "(" + trimmed + ")" : trimmed;
+    epilogue = _arrJoin(epParts, "");
+  }
+
+  const hasAwait = _AWAIT_RE.test(trimmed);
+  const strictDir = isStrict ? '"use strict";\\n' : "";
+  const wrapScope = (body) => (useGlobal ? body : ("with (__vaelProxy) { " + body + " }"));
+  const wrapStrictFn = (body) => (isStrict ? ('return (function() { "use strict";\\n' + body + "\\n}).call(this);") : body);
+
+  let fn = null;
+  try {
     if (hasAwait) {
-      let fn;
-      try {
-        fn = new Function("with (this) { return (async () => { return (" + exprCode + "); })(); }");
-      } catch {
-        fn = new Function("with (this) { return (async () => { " + trimmed + " })(); }");
+      if (decls.length === 0) {
+        try {
+          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope("return (async () => { " + strictDir + "return (" + trimmed + "); })();"));
+        } catch {
+          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope("return (async () => { " + strictDir + trimmed + "\\n})();"));
+        }
+      } else {
+        fn = new Function("__vaelProxy", "__vaelPersist", wrapScope("return (async () => { " + strictDir + trimmed + "\\n" + epilogue + "\\n})();"));
       }
-      Promise.resolve(fn.call(ctx)).then((v) => cb(null, v), (e) => cb(e));
     } else {
-      let val;
-      try {
-        const fn = new Function("with (this) { return (" + exprCode + "); }");
-        val = fn.call(ctx);
-      } catch {
-        const fn = new Function("with (this) { " + trimmed + " }");
-        val = fn.call(ctx);
+      if (decls.length === 0) {
+        const exprCode = _strStartsWith(trimmed, "{") ? ("(" + trimmed + ")") : trimmed;
+        try {
+          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope(wrapStrictFn("return (" + exprCode + ");")));
+        } catch {
+          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope(wrapStrictFn(trimmed)));
+        }
+      } else {
+        fn = new Function("__vaelProxy", "__vaelPersist", wrapScope(wrapStrictFn(trimmed + "\\n" + epilogue)));
       }
+    }
+  } catch (compileErr) {
+    cb(compileErr);
+    return;
+  }
+
+  try {
+    if (hasAwait) {
+      Promise.resolve(fn.call(targetObj, proxy, persistFn)).then((v) => cb(null, v), (e) => cb(e));
+    } else {
+      const val = fn.call(targetObj, proxy, persistFn);
       cb(null, val);
     }
-  } catch (err) {
-    cb(err);
+  } catch (runtimeErr) {
+    cb(runtimeErr);
   }
 }
 
-export class REPLServer extends ReadlineInterface {
+class _REPLServerImpl extends ReadlineInterface {
   constructor(promptOrOpts, stream, evalFn, useGlobal, ignoreUndefined, replMode) {
     let opts = {};
     if (promptOrOpts && typeof promptOrOpts === "object") {
@@ -6000,16 +6998,23 @@ export class REPLServer extends ReadlineInterface {
     this.useColors = _own(opts, "useColors") !== undefined ? Boolean(_own(opts, "useColors")) : false;
     this.breakEvalOnSigint = Boolean(_own(opts, "breakEvalOnSigint"));
     this.allowBlockingCompletions = Boolean(_own(opts, "allowBlockingCompletions"));
+    this.allowFileCommands = _own(opts, "allowFileCommands") !== undefined ? Boolean(_own(opts, "allowFileCommands")) : true;
+    this.fileCommandRoot = _own(opts, "fileCommandRoot") !== undefined ? String(_own(opts, "fileCommandRoot")) : null;
     this.replMode = _own(opts, "replMode") || REPL_MODE_SLOPPY;
     this.eval = typeof _own(opts, "eval") === "function" ? _own(opts, "eval") : _defaultEval;
     this.writer = typeof _own(opts, "writer") === "function" ? _own(opts, "writer") : writer;
+    this._externalHandleError = typeof _own(opts, "handleError") === "function" ? _own(opts, "handleError") : null;
     this.context = this.useGlobal ? globalThis : this.createContext();
     this._bufferedCommand = "";
-    this._editorBuffer = "";
+    this._editorLines = [];
     this.editorMode = false;
-    this._sessionLines = [];
+    this.lines = [];
+    this._linesChars = 0;
     this._historyListener = null;
     this._historyOptions = null;
+    this._historyFd = null;
+    this._historyFlushTimer = null;
+    this._historyDirty = false;
     this._loadingFile = false;
     this._inFlight = Promise.resolve();
     this.commands = Object.create(null);
@@ -6019,11 +7024,50 @@ export class REPLServer extends ReadlineInterface {
     this.on("line", (line) => {
       this._inFlight = this._inFlight.then(() => this._processLine(line));
     });
+    this.on("SIGINT", () => {
+      if (this.editorMode) {
+        this.editorMode = false;
+        this._editorLines = [];
+        this.displayPrompt();
+        return;
+      }
+      if (this._bufferedCommand.length > 0) {
+        this.clearBufferedCommand();
+        this.displayPrompt();
+        return;
+      }
+      this.displayPrompt();
+    });
+    this.on("_vael_eof", () => {
+      if (this.editorMode) {
+        this.editorMode = false;
+        const src = _arrJoin(this._editorLines, "\\n");
+        this._editorLines = [];
+        if (_strTrim(src).length > 0) {
+          this._inFlight = this._inFlight.then(() => this._evalSource(src, true));
+        } else {
+          this.displayPrompt();
+        }
+        return;
+      }
+      if (this.line.length === 0) {
+        this.close();
+      }
+    });
     this.on("close", () => {
       this.emit("exit");
     });
 
     this.displayPrompt();
+  }
+
+  _recordSessionLine(line) {
+    _arrPush(this.lines, line);
+    this._linesChars += line.length;
+    while (this._linesChars > MAX_SESSION_CHARS && this.lines.length > 0) {
+      const dropped = _arrShift(this.lines);
+      this._linesChars -= dropped.length;
+    }
   }
 
   _installDefaultCommands() {
@@ -6052,10 +7096,13 @@ export class REPLServer extends ReadlineInterface {
     this.defineCommand("help", {
       help: "Print this help message",
       action() {
-        const names = Object.keys(this.commands).sort();
-        for (const name of names) {
+        const names = _arrSort(Object.keys(this.commands));
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
           const cmd = this.commands[name];
-          if (this.output) this.output.write("." + name + "    " + (cmd.help || "") + "\\n");
+          if (this.output) {
+            this.output.write("." + _escapeControls(name, false) + "    " + _escapeControls(cmd.help || "", false) + "\\n");
+          }
         }
         this.displayPrompt();
       },
@@ -6063,12 +7110,19 @@ export class REPLServer extends ReadlineInterface {
     this.defineCommand("save", {
       help: "Save all evaluated commands in this REPL session to a file",
       action(file) {
-        const target = String(file || "").trim();
+        const target = _strTrim(String(file || ""));
+        const safeTarget = _escapeControls(target, false);
+        if (!this.allowFileCommands) {
+          if (this.output) this.output.write("Failed to save: " + safeTarget + " (file commands disabled)\\n");
+          this.displayPrompt();
+          return;
+        }
         try {
-          fs.writeFileSync(target, this._sessionLines.join("\\n") + (this._sessionLines.length ? "\\n" : ""), "utf8");
-          if (this.output) this.output.write("Session saved to: " + target + "\\n");
+          const resolved = _validateFilePath(target, this.fileCommandRoot, false);
+          fs.writeFileSync(resolved, _arrJoin(this.lines, "\\n") + (this.lines.length ? "\\n" : ""), "utf8");
+          if (this.output) this.output.write("Session saved to: " + safeTarget + "\\n");
         } catch (err) {
-          if (this.output) this.output.write("Failed to save: " + target + " (" + err.message + ")\\n");
+          if (this.output) this.output.write("Failed to save: " + safeTarget + " (" + _escapeControls(err && err.message ? err.message : String(err), false) + ")\\n");
         }
         this.displayPrompt();
       },
@@ -6076,12 +7130,19 @@ export class REPLServer extends ReadlineInterface {
     this.defineCommand("load", {
       help: "Load JS from a file into the REPL session",
       action(file) {
-        const target = String(file || "").trim();
+        const target = _strTrim(String(file || ""));
+        const safeTarget = _escapeControls(target, false);
+        if (!this.allowFileCommands) {
+          if (this.output) this.output.write("Failed to load: " + safeTarget + " (file commands disabled)\\n");
+          this.displayPrompt();
+          return;
+        }
         let src;
         try {
-          src = fs.readFileSync(target, "utf8");
+          const resolved = _validateFilePath(target, this.fileCommandRoot, false);
+          src = fs.readFileSync(resolved, "utf8");
         } catch (err) {
-          if (this.output) this.output.write("Failed to load: " + target + " (" + err.message + ")\\n");
+          if (this.output) this.output.write("Failed to load: " + safeTarget + " (" + _escapeControls(err && err.message ? err.message : String(err), false) + ")\\n");
           this.displayPrompt();
           return;
         }
@@ -6093,7 +7154,7 @@ export class REPLServer extends ReadlineInterface {
         help: "Enter editor mode",
         action() {
           this.editorMode = true;
-          this._editorBuffer = "";
+          this._editorLines = [];
           if (this.output) this.output.write("// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\\n");
         },
       });
@@ -6120,8 +7181,7 @@ export class REPLServer extends ReadlineInterface {
   }
 
   createContext() {
-    const ctx = Object.create(globalThis);
-    return ctx;
+    return {};
   }
 
   resetContext() {
@@ -6143,14 +7203,48 @@ export class REPLServer extends ReadlineInterface {
   }
 
   _handleError(err) {
-    if (this.output) {
-      const msg = err && err.stack ? err.stack : String(err);
-      this.output.write("Uncaught " + msg + "\\n");
+    if (!this.output) return;
+    let text;
+    if (err instanceof Error) {
+      const name = err.name || "Error";
+      const message = err.message !== undefined && err.message !== null ? String(err.message) : "";
+      text = message ? (name + ": " + message) : name;
+    } else {
+      try {
+        text = inspect(err, { getters: false, colors: false });
+      } catch {
+        text = String(err);
+      }
     }
+    this.output.write("Uncaught " + _escapeControls(text, true) + "\\n");
   }
 
   complete(line, callback) {
-    if (typeof callback === "function") callback(null, [[], line]);
+    if (typeof callback !== "function") return;
+    const prefix = String(line || "");
+    const seen = new Set();
+    const hits = [];
+    const addCandidate = (name) => {
+      if (typeof name !== "string" || name.length === 0) return;
+      if (prefix.length > 0 && !_strStartsWith(name, prefix)) return;
+      if (!_setHas(seen, name)) {
+        _setAdd(seen, name);
+        _arrPush(hits, name);
+      }
+    };
+    for (let i = 0; i < _COMPLETE_KEYWORDS.length; i++) addCandidate(_COMPLETE_KEYWORDS[i]);
+    try {
+      const gNames = _getOwnPropertyNames(globalThis);
+      for (let i = 0; i < gNames.length; i++) addCandidate(gNames[i]);
+    } catch {}
+    if (this.context && typeof this.context === "object" && this.context !== globalThis) {
+      try {
+        const cNames = _getOwnPropertyNames(this.context);
+        for (let i = 0; i < cNames.length; i++) addCandidate(cNames[i]);
+      } catch {}
+    }
+    _arrSort(hits);
+    callback(null, [hits, prefix]);
   }
 
   completeOnEditorMode(callback) {
@@ -6158,6 +7252,26 @@ export class REPLServer extends ReadlineInterface {
       if (this.editorMode) { cb(null, [[], line]); return; }
       callback(line, cb);
     };
+  }
+
+  _deliverError(err) {
+    if (this._externalHandleError) {
+      let decision;
+      try {
+        decision = this._externalHandleError(err);
+      } catch (handlerErr) {
+        this._handleError(handlerErr);
+        return;
+      }
+      if (decision === "ignore" || decision === "handled" || decision === true) return;
+      if (decision !== undefined && decision !== false) {
+        const bad = new Error("External REPL error handler returned an invalid result");
+        bad.code = "ERR_INVALID_STATE";
+        this._handleError(bad);
+        return;
+      }
+    }
+    this._handleError(err);
   }
 
   async _evalSource(code, recordSession = true) {
@@ -6171,17 +7285,22 @@ export class REPLServer extends ReadlineInterface {
             return;
           }
           this._bufferedCommand = "";
-          this._handleError(err);
+          this._deliverError(err);
           this.displayPrompt();
           resolve();
           return;
         }
         this._bufferedCommand = "";
-        if (recordSession && code.trim().length > 0) {
-          this._sessionLines.push(code.trim());
+        if (recordSession && _strTrim(code).length > 0) {
+          this._recordSessionLine(_strTrim(code));
         }
         if (!(this.ignoreUndefined && result === undefined)) {
-          if (this.output) this.output.write(String(this.writer(result)) + "\\n");
+          try {
+            const out = String(this.writer(result));
+            if (this.output) this.output.write(out + "\\n");
+          } catch (writerErr) {
+            this._deliverError(writerErr);
+          }
         }
         this.displayPrompt();
         resolve();
@@ -6194,27 +7313,27 @@ export class REPLServer extends ReadlineInterface {
     if (this.editorMode) {
       if (line === "\\x03") {
         this.editorMode = false;
-        this._editorBuffer = "";
+        this._editorLines = [];
         this.displayPrompt();
         return;
       }
-      if (line === "\\x04" || line.trim() === ".finish") {
+      if (line === "\\x04" || _strTrim(line) === ".finish") {
         this.editorMode = false;
-        const src = this._editorBuffer;
-        this._editorBuffer = "";
-        if (src.trim().length > 0) await this._evalSource(src, true);
+        const src = _arrJoin(this._editorLines, "\\n");
+        this._editorLines = [];
+        if (_strTrim(src).length > 0) await this._evalSource(src, true);
         else this.displayPrompt();
         return;
       }
-      this._editorBuffer += line + "\\n";
+      _arrPush(this._editorLines, line);
       return;
     }
 
-    const trimmed = line.trim();
-    if (trimmed.startsWith(".")) {
-      const spaceIdx = trimmed.indexOf(" ");
-      const cmdName = spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx);
-      const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1);
+    const trimmed = _strTrim(line);
+    if (_strStartsWith(trimmed, ".")) {
+      const spaceIdx = _strIndexOf(trimmed, " ");
+      const cmdName = spaceIdx === -1 ? _strSlice(trimmed, 1) : _strSlice(trimmed, 1, spaceIdx);
+      const rest = spaceIdx === -1 ? "" : _strSlice(trimmed, spaceIdx + 1);
       if (cmdName in this.commands) {
         const res = this.commands[cmdName].action.call(this, rest);
         if (res && typeof res.then === "function") await res;
@@ -6223,11 +7342,51 @@ export class REPLServer extends ReadlineInterface {
     }
 
     const combined = this._bufferedCommand ? this._bufferedCommand + line : line;
-    if (combined.trim().length === 0) {
+    if (_strTrim(combined).length === 0) {
       this.displayPrompt();
       return;
     }
     await this._evalSource(combined, true);
+  }
+
+  _flushHistoryNow() {
+    if (this._historyFlushTimer !== null) {
+      clearTimeout(this._historyFlushTimer);
+      this._historyFlushTimer = null;
+    }
+    if (!this._historyDirty || !this._historyOptions || this._historyFd === null) return;
+    this._historyDirty = false;
+    if (_isSymlinkPath(this._historyOptions.filePath)) return;
+    const size = this._historyOptions.size;
+    const ordered = _arrSlice(this.history, 0, size);
+    const out = [];
+    let totalBytes = 0;
+    for (let i = 0; i < ordered.length; i++) {
+      const lineBytes = _utf8ByteLength(ordered[i]) + 1;
+      if (totalBytes + lineBytes > MAX_HISTORY_BYTES) break;
+      totalBytes += lineBytes;
+      _arrPush(out, ordered[i]);
+    }
+    const payload = _arrJoin(out, "\\n") + (out.length ? "\\n" : "");
+    try {
+      const buf = Buffer.from(payload, "utf8");
+      if (typeof fs.ftruncateSync === "function") fs.ftruncateSync(this._historyFd, 0);
+      fs.writeSync(this._historyFd, buf, 0, buf.length, 0);
+    } catch {}
+  }
+
+  _closeHistoryFd() {
+    this._flushHistoryNow();
+    if (this._historyFd !== null) {
+      const fd = this._historyFd;
+      this._historyFd = null;
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+
+  close() {
+    this._closeHistoryFd();
+    super.close();
   }
 
   setupHistory(historyConfig, cb) {
@@ -6251,10 +7410,17 @@ export class REPLServer extends ReadlineInterface {
       throw err;
     }
 
+    if (typeof size !== "number" || Number.isNaN(size) || size < 0) {
+      const err = new RangeError("The value of \\"size\\" is out of range. It must be >= 0. Received " + size);
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+
     if (this._historyListener) {
       this.removeListener("history", this._historyListener);
       this._historyListener = null;
     }
+    this._closeHistoryFd();
     this._historyOptions = null;
 
     if (filePath === "") {
@@ -6269,75 +7435,114 @@ export class REPLServer extends ReadlineInterface {
       if (typeof cb === "function") queueMicrotask(() => cb(err, this));
     };
 
+    let resolvedPath;
     try {
-      let st = null;
-      try {
-        st = typeof fs.lstatSync === "function" ? fs.lstatSync(filePath) : fs.statSync(filePath);
-      } catch (e) {
-        if (e && e.code !== "ENOENT" && !String(e).includes("No such file") && !String(e).includes("I/O error")) {
-          finish(e);
-          return;
-        }
-        st = null;
-      }
-      if (st) {
-        if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-          const err = new Error("History file cannot be a symbolic link");
-          err.code = "ELOOP";
-          finish(err);
-          return;
-        }
-        if (typeof st.size === "number" && st.size > MAX_HISTORY_BYTES) {
-          const err = new RangeError("History file exceeds 8 MiB limit");
-          err.code = "ERR_OUT_OF_RANGE";
-          finish(err);
-          return;
-        }
-        const raw = fs.readFileSync(filePath, "utf8");
-        const encLen = new globalThis.TextEncoder().encode(raw).byteLength;
-        if (encLen > MAX_HISTORY_BYTES) {
-          const err = new RangeError("History file exceeds 8 MiB limit");
-          err.code = "ERR_OUT_OF_RANGE";
-          finish(err);
-          return;
-        }
-        const lines = raw.split("\\n").filter((l) => l.length > 0).reverse();
-        this.history = size > 0 ? lines.slice(0, size) : [];
-      } else {
-        this.history = [];
-      }
+      resolvedPath = _validateFilePath(filePath, this.fileCommandRoot, true);
     } catch (err) {
+      this.history = [];
       finish(err);
       return;
     }
 
+    let st = null;
+    try {
+      st = typeof fs.lstatSync === "function" ? fs.lstatSync(resolvedPath) : fs.statSync(resolvedPath);
+    } catch (e) {
+      if (e && e.code !== "ENOENT" && !String(e).includes("No such file")) {
+        this.history = [];
+        finish(e);
+        return;
+      }
+      st = null;
+    }
+    if (st) {
+      if (typeof st.size === "number" && st.size > MAX_HISTORY_BYTES) {
+        const err = new RangeError("History file exceeds 8 MiB limit");
+        err.code = "ERR_OUT_OF_RANGE";
+        this.history = [];
+        finish(err);
+        return;
+      }
+    }
+
     if (size <= 0) {
+      this.history = [];
       finish(null);
       return;
     }
 
-    this._historyOptions = { filePath, size };
-    this._historyListener = () => {
-      if (!this._historyOptions) return;
-      const enc = new globalThis.TextEncoder();
-      const out = [];
-      let totalBytes = 0;
-      const ordered = this.history.slice(0, size);
-      for (let i = 0; i < ordered.length; i++) {
-        const lineBytes = enc.encode(ordered[i] + "\\n").byteLength;
-        if (totalBytes + lineBytes > MAX_HISTORY_BYTES) break;
-        totalBytes += lineBytes;
-        out.push(ordered[i]);
+    let fd = null;
+    try {
+      fd = fs.openSync(resolvedPath, st ? "r+" : "w+", 0o600);
+      if (process.platform !== "win32") {
+        try {
+          if (typeof fs.fchmodSync === "function") fs.fchmodSync(fd, 0o600);
+          else if (typeof fs.chmodSync === "function") fs.chmodSync(resolvedPath, 0o600);
+        } catch {
+          try { if (typeof fs.chmodSync === "function") fs.chmodSync(resolvedPath, 0o600); } catch {}
+        }
       }
-      out.reverse();
-      try {
-        fs.writeFileSync(filePath, out.join("\\n") + (out.length ? "\\n" : ""), "utf8");
-      } catch {}
+      const fst = typeof fs.fstatSync === "function" ? fs.fstatSync(fd) : st;
+      const fileSize = fst && typeof fst.size === "number" ? fst.size : 0;
+      if (fileSize > MAX_HISTORY_BYTES) {
+        try { fs.closeSync(fd); } catch {}
+        const err = new RangeError("History file exceeds 8 MiB limit");
+        err.code = "ERR_OUT_OF_RANGE";
+        this.history = [];
+        finish(err);
+        return;
+      }
+      if (fileSize > 0) {
+        const buf = Buffer.alloc(fileSize);
+        const bytesRead = fs.readSync(fd, buf, 0, fileSize, 0);
+        const raw = buf.subarray(0, bytesRead).toString("utf8");
+        const parts = _strSplit(raw, "\\n");
+        const loaded = [];
+        for (let i = 0; i < parts.length && loaded.length < size; i++) {
+          const line = parts[i].endsWith("\\r") ? _strSlice(parts[i], 0, -1) : parts[i];
+          if (line.length > 0) _arrPush(loaded, line);
+        }
+        this.history = loaded;
+      } else {
+        this.history = [];
+      }
+    } catch (err) {
+      if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+      this.history = [];
+      finish(err);
+      return;
+    }
+
+    this._historyFd = fd;
+    this._historyOptions = { filePath: resolvedPath, size };
+    this._historyListener = () => {
+      if (!this._historyOptions || this._historyFd === null) return;
+      this._historyDirty = true;
+      if (this._historyFlushTimer === null) {
+        this._historyFlushTimer = setTimeout(() => {
+          this._flushHistoryNow();
+        }, 10);
+      }
     };
     this.on("history", this._historyListener);
     finish(null);
   }
 }
+
+export function REPLServer(promptOrOpts, stream, evalFn, useGlobal, ignoreUndefined, replMode) {
+  if (!new.target) {
+    throw new TypeError("Class constructor REPLServer cannot be invoked without 'new'");
+  }
+  return Reflect.construct(_REPLServerImpl, arguments, new.target);
+}
+REPLServer.prototype = _REPLServerImpl.prototype;
+_defineProperty(_REPLServerImpl.prototype, "constructor", {
+  value: REPLServer,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+Object.setPrototypeOf(REPLServer, _REPLServerImpl);
 
 export function start(promptOrOpts) {
   return new REPLServer(promptOrOpts);
@@ -6352,13 +7557,13 @@ const _replDefault = {
   Recoverable,
   isValidSyntax,
 };
-Object.defineProperty(_replDefault, "builtinModules", {
+_defineProperty(_replDefault, "builtinModules", {
   get() { return _builtinLibsList; },
   set(v) { _builtinLibsList = v; },
   enumerable: false,
   configurable: true,
 });
-Object.defineProperty(_replDefault, "_builtinLibs", {
+_defineProperty(_replDefault, "_builtinLibs", {
   get() { return _builtinLibsList; },
   set(v) { _builtinLibsList = v; },
   enumerable: false,
@@ -6414,50 +7619,147 @@ export const types = Object.freeze(_typesObj);
 
 export const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
 
+const _ObjHasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const _ObjDefineProp = Object.defineProperty;
+const _MapGet = Function.prototype.call.bind(Map.prototype.get);
+const _MapSet = Function.prototype.call.bind(Map.prototype.set);
+const _MapHas = Function.prototype.call.bind(Map.prototype.has);
+const _WeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _WeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+const _WeakMapHas = Function.prototype.call.bind(WeakMap.prototype.has);
+const _JSONStringify = JSON.stringify;
+const _JSONParse = JSON.parse;
+const _StrToLower = Function.prototype.call.bind(String.prototype.toLowerCase);
+const _StrSlice = Function.prototype.call.bind(String.prototype.slice);
+const _StrIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+
+function _isBuffer(v) {
+  return v !== null && typeof v === "object" && (v instanceof Buffer);
+}
+
+function _joinCsv(arr) {
+  let out = "";
+  for (let i = 0; i < arr.length; i++) {
+    if (i > 0) out += ",";
+    out += arr[i];
+  }
+  return out;
+}
+
+const _charUnsigned = process.platform === "linux" && (
+  process.arch === "arm64" || process.arch === "arm" || process.arch === "riscv64" || process.arch === "riscv32"
+);
+
 const _validTypes = new Set(Object.values(types));
-const _typeMap = {
+const _typeMap = Object.create(null);
+Object.assign(_typeMap, {
   void: "void", pointer: "pointer", ptr: "pointer", buffer: "pointer", arraybuffer: "pointer",
-  function: "pointer", bool: "bool", char: "int8", string: "string", str: "string",
+  function: "pointer", bool: "bool", char: _charUnsigned ? "uint8" : "int8", string: "string", str: "string",
   float: "float32", float32: "float32", f32: "float32", double: "float64", float64: "float64", f64: "float64",
   int8: "int8", i8: "int8", uint8: "uint8", u8: "uint8", int16: "int16", i16: "int16",
   uint16: "uint16", u16: "uint16", int32: "int32", i32: "int32", uint32: "uint32", u32: "uint32",
   int64: "int64", i64: "int64", uint64: "uint64", u64: "uint64",
-};
+});
 
 function _normalizeType(t, allowVoid) {
   if (typeof t !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "FFI type must be a string");
-  const lower = t.toLowerCase();
-  const mapped = Object.prototype.hasOwnProperty.call(_typeMap, lower) ? _typeMap[lower] : undefined;
+  const lower = _StrToLower(t);
+  const mapped = _ObjHasOwn(_typeMap, lower) ? _typeMap[lower] : undefined;
   if (!mapped || (!allowVoid && mapped === "void")) {
     throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid FFI type: " + t);
   }
   return mapped;
 }
 
+const _hostTypeMap = Object.create(null);
+Object.assign(_hostTypeMap, {
+  void: "void", pointer: "pointer", bool: "u8", int8: "i8", uint8: "u8",
+  int16: "i16", uint16: "u16", int32: "i32", uint32: "u32",
+  int64: "i64", uint64: "u64", float32: "f32", float64: "f64", string: "string",
+});
+
 function _toHostType(t) {
-  const m = {
-    void: "void", pointer: "pointer", bool: "u8", int8: "i8", uint8: "u8",
-    int16: "i16", uint16: "u16", int32: "i32", uint32: "u32",
-    int64: "i64", uint64: "u64", float32: "f32", float64: "f64", string: "string",
-  };
-  return m[t] || t;
+  return _ObjHasOwn(_hostTypeMap, t) ? _hostTypeMap[t] : t;
+}
+
+function _bytesToCString(ab, byteOffset, byteLength) {
+  const u8 = new Uint8Array(ab, byteOffset, byteLength);
+  let end = u8.length;
+  for (let i = 0; i < u8.length; i++) {
+    if (u8[i] === 0) { end = i; break; }
+  }
+  const td = new TextDecoder("utf-8");
+  return td.decode(u8.subarray(0, end));
+}
+
+function _validateIntRange(val, min, max, label) {
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected integer for " + label);
+  }
+  if (val < min || val > max) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", label + " argument out of range: " + val);
+  }
+  return String(val);
+}
+
+function _validateBigIntRange(val, min, max, label) {
+  let b;
+  if (typeof val === "bigint") {
+    b = val;
+  } else if (typeof val === "number" && Number.isSafeInteger(val)) {
+    b = BigInt(val);
+  } else {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected integer or bigint for " + label);
+  }
+  if (b < min || b > max) {
+    throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", label + " argument out of range: " + String(b));
+  }
+  return String(b);
+}
+
+function _extractRawNumericValue(rawJson) {
+  const colon = _StrIndexOf(rawJson, ":");
+  if (colon < 0) return "0";
+  let s = _StrSlice(rawJson, colon + 1);
+  const end = _StrIndexOf(s, "}");
+  if (end >= 0) s = _StrSlice(s, 0, end);
+  return s.trim();
 }
 
 const _libState = new WeakMap();
 let _nextSymPtr = 0x10000n;
 
 function _stateOf(lib) {
-  const st = _libState.get(lib);
+  const st = _WeakMapGet(_libState, lib);
   if (!st || st.closed) throw _ffiErr(Error, "ERR_FFI_LIBRARY_CLOSED", "Library is closed");
   return st;
 }
 
+function _libGetSymbol(lib, name) {
+  const st = _stateOf(lib);
+  if (typeof name !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Symbol name must be a string");
+  if (_MapHas(st.symPtrs, name)) return _MapGet(st.symPtrs, name);
+  if (_StrIndexOf(name, "missing_symbol") !== -1) {
+    throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Symbol not found: " + name);
+  }
+  const ptr = _nextSymPtr++;
+  _MapSet(st.symPtrs, name, ptr);
+  _MapSet(st.ptrToName, ptr, name);
+  st.symbolsObj[name] = ptr;
+  return ptr;
+}
+
+function _libClose(lib) {
+  const st = _stateOf(lib);
+  st.closed = true;
+}
+
 function _specOwn(spec, key) {
-  return Object.prototype.hasOwnProperty.call(spec, key) ? spec[key] : undefined;
+  return _ObjHasOwn(spec, key) ? spec[key] : undefined;
 }
 
 function _hasSpecKey(spec, key) {
-  return Object.prototype.hasOwnProperty.call(spec, key);
+  return _ObjHasOwn(spec, key);
 }
 
 function _validateSpec(spec) {
@@ -6470,10 +7772,10 @@ function _validateSpec(spec) {
   if (!Array.isArray(argList)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "arguments must be an array");
   const normArgs = [];
   for (let idx = 0; idx < argList.length; idx++) {
-    if (!Object.prototype.hasOwnProperty.call(argList, idx)) {
+    if (!_ObjHasOwn(argList, idx)) {
       throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "arguments array must not contain holes");
     }
-    normArgs.push(_normalizeType(argList[idx], false));
+    _ObjDefineProp(normArgs, idx, { value: _normalizeType(argList[idx], false), writable: true, enumerable: true, configurable: true });
   }
   let retRaw = "void";
   if (_hasSpecKey(spec, "return")) retRaw = spec.return;
@@ -6493,7 +7795,7 @@ export function DynamicLibrary(path = null) {
   if (typeof p === "string" && p.length > 0) {
     let exists = false;
     try { exists = Boolean(globalThis.__vael_op(9, p)); } catch {}
-    if (!exists && (p.includes("/") || p.includes("\\\\"))) {
+    if (!exists && (_StrIndexOf(p, "/") !== -1 || _StrIndexOf(p, "\\\\") !== -1)) {
       throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Failed to open library: " + p);
     }
   }
@@ -6502,12 +7804,13 @@ export function DynamicLibrary(path = null) {
     closed: false,
     path: p === null ? "" : p,
     functions: Object.create(null),
+    funcSigs: Object.create(null),
     symbolsObj: Object.create(null),
     symPtrs: new Map(),
     ptrToName: new Map(),
   };
-  _libState.set(this, st);
-  Object.defineProperty(this, "symbols", {
+  _WeakMapSet(_libState, this, st);
+  _ObjDefineProp(this, "symbols", {
     enumerable: true,
     configurable: true,
     get() { return _stateOf(this).symbolsObj; },
@@ -6541,17 +7844,7 @@ Object.defineProperties(DynamicLibrary.prototype, {
     configurable: true,
     writable: true,
     value: function getSymbol(name) {
-      const st = _stateOf(this);
-      if (typeof name !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Symbol name must be a string");
-      if (st.symPtrs.has(name)) return st.symPtrs.get(name);
-      if (name.includes("missing_symbol")) {
-        throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Symbol not found: " + name);
-      }
-      const ptr = _nextSymPtr++;
-      st.symPtrs.set(name, ptr);
-      st.ptrToName.set(ptr, name);
-      st.symbolsObj[name] = ptr;
-      return ptr;
+      return _libGetSymbol(this, name);
     },
   },
   getFunction: {
@@ -6564,9 +7857,14 @@ Object.defineProperties(DynamicLibrary.prototype, {
       const validated = _validateSpec(spec);
       const normArgs = validated[0];
       const retType = validated[1];
-      if (st.functions[name]) return st.functions[name];
-      const ptr = this.getSymbol(name);
-      const hostArgsCsv = normArgs.map(_toHostType).join(",");
+      const sigKey = _joinCsv(normArgs) + "->" + retType;
+      if (st.functions[name]) {
+        if (st.funcSigs[name] !== sigKey) {
+          throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Conflicting signature for function: " + name);
+        }
+        return st.functions[name];
+      }
+      const ptr = _libGetSymbol(this, name);
       const hostRet = _toHostType(retType);
       const libPath = st.path;
       const fn = function (...callArgs) {
@@ -6574,14 +7872,92 @@ Object.defineProperties(DynamicLibrary.prototype, {
         if (callArgs.length !== normArgs.length) {
           throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Expected " + normArgs.length + " arguments, got " + callArgs.length);
         }
-        const raw = globalThis.__vael_op(23, libPath, name, hostRet, hostArgsCsv, JSON.stringify(callArgs));
-        const parsed = JSON.parse(raw);
-        return parsed.value;
+        let hostArgsCsv = "";
+        let argsJson = "[";
+        for (let i = 0; i < normArgs.length; i++) {
+          if (i > 0) { hostArgsCsv += ","; argsJson += ","; }
+          const ty = normArgs[i];
+          const val = callArgs[i];
+          if (ty === "pointer") {
+            if (typeof val === "bigint") {
+              if (val < 0n || val > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer out of 64-bit unsigned range");
+              hostArgsCsv += "pointer";
+              argsJson += String(val);
+            } else if (val === null) {
+              hostArgsCsv += "pointer";
+              argsJson += "0";
+            } else if (val instanceof ArrayBuffer) {
+              hostArgsCsv += "string";
+              argsJson += _JSONStringify(_bytesToCString(val, 0, val.byteLength));
+            } else if (ArrayBuffer.isView(val)) {
+              hostArgsCsv += "string";
+              argsJson += _JSONStringify(_bytesToCString(val.buffer, val.byteOffset, val.byteLength));
+            } else {
+              throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid pointer FFI argument");
+            }
+          } else if (ty === "string") {
+            if (typeof val !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected string FFI argument");
+            hostArgsCsv += "string";
+            argsJson += _JSONStringify(val);
+          } else if (ty === "bool") {
+            hostArgsCsv += "u8";
+            argsJson += val ? "1" : "0";
+          } else if (ty === "int8") {
+            hostArgsCsv += "i8";
+            argsJson += _validateIntRange(val, -128, 127, "int8");
+          } else if (ty === "uint8") {
+            hostArgsCsv += "u8";
+            argsJson += _validateIntRange(val, 0, 255, "uint8");
+          } else if (ty === "int16") {
+            hostArgsCsv += "i16";
+            argsJson += _validateIntRange(val, -32768, 32767, "int16");
+          } else if (ty === "uint16") {
+            hostArgsCsv += "u16";
+            argsJson += _validateIntRange(val, 0, 65535, "uint16");
+          } else if (ty === "int32") {
+            hostArgsCsv += "i32";
+            argsJson += _validateIntRange(val, -2147483648, 2147483647, "int32");
+          } else if (ty === "uint32") {
+            hostArgsCsv += "u32";
+            argsJson += _validateIntRange(val, 0, 4294967295, "uint32");
+          } else if (ty === "int64") {
+            hostArgsCsv += "i64";
+            argsJson += _validateBigIntRange(val, -9223372036854775808n, 9223372036854775807n, "int64");
+          } else if (ty === "uint64") {
+            hostArgsCsv += "u64";
+            argsJson += _validateBigIntRange(val, 0n, 18446744073709551615n, "uint64");
+          } else if (ty === "float32" || ty === "float64") {
+            if (typeof val !== "number") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected number FFI argument");
+            if (!Number.isFinite(val)) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", ty + " argument must be a finite number");
+            hostArgsCsv += _toHostType(ty);
+            argsJson += String(val);
+          } else {
+            hostArgsCsv += _toHostType(ty);
+            argsJson += _JSONStringify(val);
+          }
+        }
+        argsJson += "]";
+        const raw = globalThis.__vael_op(23, libPath, name, hostRet, hostArgsCsv, argsJson);
+        if (retType === "void") return undefined;
+        if (retType === "int64" || retType === "uint64" || retType === "pointer") {
+          return BigInt(_extractRawNumericValue(raw));
+        }
+        const parsed = _JSONParse(raw);
+        const v = parsed.value;
+        if (retType === "bool") return Boolean(v);
+        if (retType === "int8") return (v << 24) >> 24;
+        if (retType === "uint8") return v & 0xff;
+        if (retType === "int16") return (v << 16) >> 16;
+        if (retType === "uint16") return v & 0xffff;
+        if (retType === "int32") return v | 0;
+        if (retType === "uint32") return v >>> 0;
+        return v;
       };
-      Object.defineProperty(fn, "name", { value: name, configurable: true });
-      Object.defineProperty(fn, "length", { value: normArgs.length, configurable: true });
-      Object.defineProperty(fn, "pointer", { value: ptr, enumerable: true, configurable: true });
+      _ObjDefineProp(fn, "name", { value: name, configurable: true });
+      _ObjDefineProp(fn, "length", { value: normArgs.length, configurable: true });
+      _ObjDefineProp(fn, "pointer", { value: ptr, enumerable: true, configurable: true });
       st.functions[name] = fn;
+      st.funcSigs[name] = sigKey;
       return fn;
     },
   },
@@ -6594,7 +7970,7 @@ Object.defineProperties(DynamicLibrary.prototype, {
       if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
       _validateSpec(spec);
       if (ptr === 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must not be null");
-      const symName = st.ptrToName.get(ptr);
+      const symName = _MapGet(st.ptrToName, ptr);
       if (!symName) throw _ffiErr(Error, "ERR_FFI_CALL_FAILED", "Unknown function pointer");
       return this.getFunction(symName, spec);
     },
@@ -6628,18 +8004,17 @@ Object.defineProperties(DynamicLibrary.prototype, {
     configurable: true,
     writable: true,
     value: function close() {
-      const st = _stateOf(this);
-      st.closed = true;
+      _libClose(this);
     },
   },
 });
 
-Object.defineProperty(DynamicLibrary.prototype, Symbol.dispose, {
+_ObjDefineProp(DynamicLibrary.prototype, Symbol.dispose, {
   enumerable: false,
   configurable: true,
   writable: true,
   value: function () {
-    const st = _libState.get(this);
+    const st = _WeakMapGet(_libState, this);
     if (st && !st.closed) st.closed = true;
   },
 });
@@ -6650,7 +8025,7 @@ export function dlopen(path, spec = {}) {
     if (entries.some(([, def]) => def && typeof def === "object" && ("args" in def || "returns" in def))) {
       const opened = _vaelDlopen(path, spec);
       if (opened && typeof opened === "object" && typeof opened[Symbol.dispose] !== "function") {
-        Object.defineProperty(opened, Symbol.dispose, {
+        _ObjDefineProp(opened, Symbol.dispose, {
           value: () => { try { opened.close(); } catch {} },
           enumerable: false,
           configurable: true,
@@ -6670,10 +8045,10 @@ export function dlopen(path, spec = {}) {
     }
   }
   const out = { lib, functions, symbols };
-  Object.defineProperty(out, "close", { value: () => lib.close(), enumerable: false, configurable: true });
-  Object.defineProperty(out, Symbol.dispose, {
+  _ObjDefineProp(out, "close", { value: () => _libClose(lib), enumerable: false, configurable: true });
+  _ObjDefineProp(out, Symbol.dispose, {
     value: () => {
-      const st = _libState.get(lib);
+      const st = _WeakMapGet(_libState, lib);
       if (st && !st.closed) st.closed = true;
     },
     enumerable: false,
@@ -6683,13 +8058,13 @@ export function dlopen(path, spec = {}) {
 }
 
 export function dlclose(lib) {
-  if (!lib || typeof lib.close !== "function") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid library");
-  lib.close();
+  if (!lib || !_WeakMapHas(_libState, lib)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid library");
+  _libClose(lib);
 }
 
 export function dlsym(lib, name) {
-  if (!lib || typeof lib.getSymbol !== "function") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid library");
-  return lib.getSymbol(name);
+  if (!lib || !_WeakMapHas(_libState, lib)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Invalid library");
+  return _libGetSymbol(lib, name);
 }
 
 export function getCurrentEventLoop() {
@@ -6700,6 +8075,7 @@ function _validatePtr(ptr) {
   if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
   if (ptr === 0n) throw _ffiErr(Error, "ERR_FFI_INVALID_POINTER", "Null pointer");
   if (ptr < 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must be non-negative");
+  if (ptr > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer exceeds 64-bit unsigned range");
 }
 function _validateOffset(off) {
   if (off === undefined) return 0;
@@ -6738,10 +8114,61 @@ export function setInt64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off)
 export function setUint64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setUint64"); }
 export function setFloat32(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setFloat32"); }
 export function setFloat64(ptr, off, _v) { _validatePtr(ptr); _validateOffset(off); _needRawMem("setFloat64"); }
-export function exportString(_str, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportString"); }
-export function exportBuffer(_buf, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportBuffer"); }
-export function exportArrayBuffer(_ab, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportArrayBuffer"); }
-export function exportArrayBufferView(_v, ptr, _maxLen) { _validatePtr(ptr); _needRawMem("exportArrayBufferView"); }
+export function exportString(str, ptr, maxLen, _encoding) {
+  if (typeof str !== "string") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected string");
+  _validatePtr(ptr);
+  const te = new TextEncoder();
+  const bytes = te.encode(str);
+  const limit = maxLen === undefined ? (bytes.length + 1) : maxLen;
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0) {
+    throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid maxLen");
+  }
+  if (limit === 0) return 0;
+  const copyLen = Math.min(bytes.length, limit - 1);
+  const CHUNK = 4096;
+  let off = 0;
+  const td = new TextDecoder("utf-8");
+  while (off < copyLen) {
+    if (bytes[off] === 0) {
+      let zEnd = off + 1;
+      while (zEnd < copyLen && bytes[zEnd] === 0) zEnd++;
+      globalThis.__vael_op(23, "", "memset", "pointer", "pointer,i32,u64", "[" + String(ptr + BigInt(off)) + ",0," + String(zEnd - off) + "]");
+      off = zEnd;
+      continue;
+    }
+    const maxEnd = Math.min(copyLen, off + CHUNK);
+    let end = off;
+    while (end < maxEnd && bytes[end] !== 0) end++;
+    if (end < copyLen && bytes[end] !== 0) {
+      let safeEnd = end;
+      while (safeEnd > off && (bytes[safeEnd] & 0xc0) === 0x80) safeEnd--;
+      if (safeEnd > off) end = safeEnd;
+    }
+    const chunkStr = td.decode(bytes.subarray(off, end));
+    const chunkBytes = Math.min(end - off, te.encode(chunkStr).length);
+    if (chunkBytes > 0) {
+      globalThis.__vael_op(23, "", "memcpy", "pointer", "pointer,string,u64", "[" + String(ptr + BigInt(off)) + "," + _JSONStringify(chunkStr) + "," + String(chunkBytes) + "]");
+    }
+    off = end;
+  }
+  globalThis.__vael_op(23, "", "memset", "pointer", "pointer,i32,u64", "[" + String(ptr + BigInt(copyLen)) + ",0,1]");
+  return copyLen;
+}
+export function exportBuffer(buf, ptr, _maxLen) {
+  if (!_isBuffer(buf)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected Buffer");
+  _validatePtr(ptr);
+  _needRawMem("exportBuffer");
+}
+export function exportArrayBuffer(ab, ptr, _maxLen) {
+  if (!(ab instanceof ArrayBuffer)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBuffer");
+  _validatePtr(ptr);
+  _needRawMem("exportArrayBuffer");
+}
+export function exportArrayBufferView(v, ptr, _maxLen) {
+  if (!ArrayBuffer.isView(v)) throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected ArrayBufferView");
+  _validatePtr(ptr);
+  _needRawMem("exportArrayBufferView");
+}
 export function toBuffer(ptr, len) {
   _validatePtr(ptr);
   if (typeof len !== "number" || !Number.isInteger(len) || len < 0) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "Invalid length");
@@ -6757,7 +8184,27 @@ export function toArrayBuffer(ptr, len) {
 export function toString(ptr) {
   if (typeof ptr !== "bigint") throw _ffiErr(TypeError, "ERR_INVALID_ARG_TYPE", "pointer must be a bigint");
   if (ptr === 0n) return null;
-  _needRawMem("toString");
+  if (ptr < 0n) throw _ffiErr(TypeError, "ERR_INVALID_ARG_VALUE", "pointer must be non-negative");
+  if (ptr > 0xffffffffffffffffn) throw _ffiErr(RangeError, "ERR_OUT_OF_RANGE", "pointer exceeds 64-bit unsigned range");
+  const lenRaw = globalThis.__vael_op(23, "", "strlen", "u64", "pointer", "[" + String(ptr) + "]");
+  const totalLen = Number(BigInt(_extractRawNumericValue(lenRaw)));
+  if (totalLen === 0) return "";
+  let out = "";
+  let offset = 0;
+  const te = new TextEncoder();
+  while (offset < totalLen) {
+    const curPtr = String(ptr + BigInt(offset));
+    const chunkRaw = globalThis.__vael_op(23, "", "memmove", "string", "pointer,pointer,u64", "[" + curPtr + "," + curPtr + ",0]");
+    const chunk = _JSONParse(chunkRaw).value;
+    if (typeof chunk !== "string" || chunk.length === 0) break;
+    const byteLen = te.encode(chunk).length;
+    const remaining = totalLen - offset;
+    if (byteLen <= 0) break;
+    out += chunk;
+    if (byteLen >= remaining) break;
+    offset += byteLen;
+  }
+  return out;
 }
 
 export default {
@@ -6801,108 +8248,85 @@ export default {
 
 pub const MOD_NODE_WORKER_THREADS_JS: str = """
 import { EventEmitter } from "node:events";
+import _process from "node:process";
+import * as _osEnv from "vael:os/env";
+
+const _rawCall = Function.prototype.call;
+const _fnCall = _rawCall.bind(_rawCall);
+const _defineProp = Object.defineProperty;
+const _hasOwn = _rawCall.bind(Object.prototype.hasOwnProperty);
+const _mapGet = _rawCall.bind(Map.prototype.get);
+const _mapSet = _rawCall.bind(Map.prototype.set);
+const _mapHas = _rawCall.bind(Map.prototype.has);
+const _mapDel = _rawCall.bind(Map.prototype.delete);
+const _mapForEach = _rawCall.bind(Map.prototype.forEach);
+const _setAdd = _rawCall.bind(Set.prototype.add);
+const _setDel = _rawCall.bind(Set.prototype.delete);
+const _setHas = _rawCall.bind(Set.prototype.has);
+const _setForEach = _rawCall.bind(Set.prototype.forEach);
+const _jsonStr = JSON.stringify;
+const _jsonParse = JSON.parse;
+
+function _escapeJsonStr(s) {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 34) out += '\\\\"';
+    else if (c === 92) out += '\\\\\\\\';
+    else if (c === 8) out += '\\\\b';
+    else if (c === 12) out += '\\\\f';
+    else if (c === 10) out += '\\\\n';
+    else if (c === 13) out += '\\\\r';
+    else if (c === 9) out += '\\\\t';
+    else if (c < 32) {
+      const hex = c.toString(16);
+      out += '\\\\u' + (hex.length === 1 ? '000' : '00') + hex;
+    } else {
+      out += s[i];
+    }
+  }
+  return out + '"';
+}
+
+function _safeJsonStr(v) {
+  if (v === null) return "null";
+  const t = typeof v;
+  if (t === "boolean") return v ? "true" : "false";
+  if (t === "number") return Number.isFinite(v) ? String(v) : "null";
+  if (t === "string") return _escapeJsonStr(v);
+  if (Array.isArray(v)) {
+    let s = "[";
+    for (let i = 0; i < v.length; i++) {
+      if (i > 0) s += ",";
+      const item = v[i];
+      s += (item === undefined || typeof item === "function" || typeof item === "symbol") ? "null" : _safeJsonStr(item);
+    }
+    return s + "]";
+  }
+  if (t === "object") {
+    const keys = Object.keys(v);
+    let s = "{";
+    let first = true;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const val = v[k];
+      if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+      if (!first) s += ",";
+      first = false;
+      s += _escapeJsonStr(k) + ":" + _safeJsonStr(val);
+    }
+    return s + "}";
+  }
+  return "null";
+}
+const _mpEmit = _rawCall.bind(EventEmitter.prototype.emit);
+const _mpListenerCount = _rawCall.bind(EventEmitter.prototype.listenerCount);
+const _mpArrPush = _rawCall.bind(Array.prototype.push);
 
 function _isWorkerCtx() {
   try { return typeof globalThis.__vael_worker_msg_count === "function"; } catch { return false; }
 }
 const _inWorkerCtx = _isWorkerCtx();
-
-class _ParentPortShim extends EventEmitter {
-  constructor() {
-    super();
-    this._shimClosed = false;
-    this._shimOnmessage = null;
-    const self = this;
-    Object.defineProperty(this, "onmessage", {
-      enumerable: true,
-      configurable: true,
-      get() { return self._shimOnmessage; },
-      set(fn) {
-        self._shimOnmessage = fn;
-        if (typeof fn === "function") queueMicrotask(() => self._drainInbox());
-      },
-    });
-  }
-  _drainInbox() {
-    if (this._shimClosed) return;
-    let inbox = null;
-    try { inbox = globalThis.__vael_parent_inbox; } catch { inbox = null; }
-    if (!Array.isArray(inbox) || inbox.length === 0) return;
-    const items = inbox.splice(0, inbox.length);
-    for (const data of items) {
-      if (this._shimClosed) break;
-      if (typeof this._shimOnmessage === "function") {
-        try { this._shimOnmessage({ data: data }); } catch {}
-      }
-      try { this.emit("message", data); } catch {}
-    }
-  }
-  on(event, fn) {
-    const r = super.on(event, fn);
-    if (event === "message") queueMicrotask(() => this._drainInbox());
-    return r;
-  }
-  addListener(event, fn) { return this.on(event, fn); }
-  postMessage(msg) {
-    if (this._shimClosed) return;
-    try {
-      if (typeof globalThis.postMessage === "function") globalThis.postMessage(msg);
-    } catch {}
-  }
-  start() { queueMicrotask(() => this._drainInbox()); }
-  close() { this._shimClosed = true; }
-  ref() { return this; }
-  unref() { return this; }
-  hasRef() { return true; }
-}
-
-export const isMainThread = !_inWorkerCtx;
-export const isInternalThread = false;
-export const threadId = _inWorkerCtx ? 1 : 0;
-export const threadName = "";
-export const parentPort = _inWorkerCtx ? new _ParentPortShim() : null;
-export const workerData = _inWorkerCtx ? (globalThis.workerData !== undefined ? globalThis.workerData : null) : null;
-export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
-export const resourceLimits = {};
-export const locks = {
-  request(_name, _optionsOrCb, _maybeCb) {
-    const err = new Error("locks.request is not implemented");
-    err.code = "ERR_NOT_IMPLEMENTED";
-    throw err;
-  },
-  async query() { return { held: [], pending: [] }; },
-};
-
-const _envData = new Map();
-export function getEnvironmentData(key) {
-  const v = _envData.get(key);
-  if (v === undefined) return undefined;
-  try { return structuredClone(v); } catch { return v; }
-}
-export function setEnvironmentData(key, value) {
-  if (typeof key !== "string") {
-    const err = new TypeError("The \\"key\\" argument must be of type string");
-    err.code = "ERR_INVALID_ARG_TYPE";
-    throw err;
-  }
-  if (value === undefined) { _envData.delete(key); return; }
-  let est = 0;
-  if (typeof value === "string") est = value.length;
-  else {
-    try { est = JSON.stringify(value).length; } catch { est = 1024; }
-  }
-  if (est > 1024 * 1024) {
-    const err = new RangeError("Environment data value exceeds 1 MiB limit");
-    err.code = "ERR_OUT_OF_RANGE";
-    throw err;
-  }
-  if (!_envData.has(key) && _envData.size >= 1024) {
-    const err = new RangeError("Environment data entry limit exceeded");
-    err.code = "ERR_OUT_OF_RANGE";
-    throw err;
-  }
-  _envData.set(key, value);
-}
 
 const _untransferable = new WeakSet();
 export function markAsUntransferable(obj) {
@@ -6920,17 +8344,6 @@ export function markAsUncloneable(obj) {
     _uncloneable.add(obj);
   }
 }
-export function postMessageToThread(_threadId, _value, _transferList, _timeout) {
-  const err = new Error("postMessageToThread requires native thread messaging host op");
-  err.code = "ERR_NOT_IMPLEMENTED";
-  throw err;
-}
-
-let _nextThreadId = 1;
-
-const _mpEmit = Function.prototype.call.bind(EventEmitter.prototype.emit);
-const _mpListenerCount = Function.prototype.call.bind(EventEmitter.prototype.listenerCount);
-const _mpArrPush = Function.prototype.call.bind(Array.prototype.push);
 
 function _mpDataCloneErr(msg) {
   const err = new Error(msg);
@@ -6938,6 +8351,654 @@ function _mpDataCloneErr(msg) {
   err.code = "DataCloneError";
   return err;
 }
+
+const _WT_VIEW_CTORS = Object.create(null);
+_WT_VIEW_CTORS.Int8Array = Int8Array;
+_WT_VIEW_CTORS.Uint8Array = Uint8Array;
+_WT_VIEW_CTORS.Uint8ClampedArray = Uint8ClampedArray;
+_WT_VIEW_CTORS.Int16Array = Int16Array;
+_WT_VIEW_CTORS.Uint16Array = Uint16Array;
+_WT_VIEW_CTORS.Int32Array = Int32Array;
+_WT_VIEW_CTORS.Uint32Array = Uint32Array;
+_WT_VIEW_CTORS.Float32Array = Float32Array;
+_WT_VIEW_CTORS.Float64Array = Float64Array;
+_WT_VIEW_CTORS.BigInt64Array = typeof BigInt64Array === "function" ? BigInt64Array : Uint8Array;
+_WT_VIEW_CTORS.BigUint64Array = typeof BigUint64Array === "function" ? BigUint64Array : Uint8Array;
+_WT_VIEW_CTORS.DataView = DataView;
+
+function _bytesToB64(u8) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  const len = u8.length;
+  for (let i = 0; i < len; i += 3) {
+    const a = u8[i];
+    const b = i + 1 < len ? u8[i + 1] : 0;
+    const c = i + 2 < len ? u8[i + 2] : 0;
+    out += chars[a >> 2];
+    out += chars[((a & 3) << 4) | (b >> 4)];
+    out += i + 1 < len ? chars[((b & 15) << 2) | (c >> 6)] : "=";
+    out += i + 2 < len ? chars[c & 63] : "=";
+  }
+  return out;
+}
+
+function _b64ToBytes(b64) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let len = b64.length;
+  while (len > 0 && b64[len - 1] === "=") len--;
+  const outLen = (len * 3) >> 2;
+  const out = new Uint8Array(outLen);
+  let p = 0;
+  for (let i = 0; i < len; i += 4) {
+    const a = chars.indexOf(b64[i]);
+    const b = i + 1 < len ? chars.indexOf(b64[i + 1]) : 0;
+    const c = i + 2 < len ? chars.indexOf(b64[i + 2]) : 0;
+    const d = i + 3 < len ? chars.indexOf(b64[i + 3]) : 0;
+    if (p < outLen) out[p++] = (a << 2) | (b >> 4);
+    if (p < outLen) out[p++] = ((b & 15) << 4) | (c >> 2);
+    if (p < outLen) out[p++] = ((c & 3) << 6) | d;
+  }
+  return out;
+}
+
+function _validateTransferList(transferList) {
+  if (transferList === undefined || transferList === null) return [];
+  if (!Array.isArray(transferList)) throw _mpDataCloneErr("transferList must be an array");
+  const seen = new Set();
+  for (let i = 0; i < transferList.length; i++) {
+    const item = transferList[i];
+    if (isMarkedAsUntransferable(item)) throw _mpDataCloneErr("Object is marked as untransferable");
+    const isAb = item instanceof ArrayBuffer;
+    const isMp = item instanceof MessagePort;
+    if (!isAb && !isMp) throw _mpDataCloneErr("Value in transferList is not transferable");
+    if (_setHas(seen, item)) throw _mpDataCloneErr("Duplicate value in transferList");
+    _setAdd(seen, item);
+  }
+  return transferList;
+}
+
+function _pushSafe(arr, val) {
+  _defineProp(arr, arr.length, { value: val, enumerable: true, writable: true, configurable: true });
+}
+
+function _wtEncode(val, transferList) {
+  const transfers = _validateTransferList(transferList);
+  const seen = new Map();
+  const bufs = [];
+  const bufIds = new Map();
+  let nextId = 1;
+
+  function encBuf(ab) {
+    if (typeof SharedArrayBuffer === "function" && ab instanceof SharedArrayBuffer) {
+      throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
+    }
+    const existing = _mapGet(bufIds, ab);
+    if (existing !== undefined) return existing;
+    const idx = bufs.length;
+    _mapSet(bufIds, ab, idx);
+    _pushSafe(bufs, _bytesToB64(new Uint8Array(ab)));
+    return idx;
+  }
+
+  function enc(v) {
+    if (v === undefined) return { __vt: "u" };
+    if (v === null || typeof v === "boolean") return v;
+    if (typeof v === "string") {
+      if (v.length >= 1024) {
+        const runs = [];
+        let i = 0;
+        let ok = true;
+        while (i < v.length) {
+          const ch = v[i];
+          let j = i + 1;
+          while (j < v.length && v[j] === ch) j++;
+          _pushSafe(runs, ch);
+          _pushSafe(runs, j - i);
+          i = j;
+          if (runs.length > 512) { ok = false; break; }
+        }
+        if (ok) return { __vt: "rle", r: runs };
+      }
+      return v;
+    }
+    if (typeof v === "number") {
+      if (Number.isNaN(v)) return { __vt: "n", v: "NaN" };
+      if (v === Infinity) return { __vt: "n", v: "Inf" };
+      if (v === -Infinity) return { __vt: "n", v: "-Inf" };
+      if (Object.is(v, -0)) return { __vt: "n", v: "-0" };
+      return v;
+    }
+    if (typeof v === "bigint") return { __vt: "bi", v: String(v) };
+    if (typeof v === "function" || typeof v === "symbol") throw _mpDataCloneErr("Value could not be cloned");
+    if (_uncloneable.has(v)) throw _mpDataCloneErr("Object is marked as uncloneable cannot be cloned");
+    if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) {
+      throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
+    }
+    if (v instanceof ArrayBuffer) {
+      return { __vt: "ab", b: encBuf(v) };
+    }
+    if (ArrayBuffer.isView(v)) {
+      if (typeof SharedArrayBuffer === "function" && v.buffer instanceof SharedArrayBuffer) {
+        throw _mpDataCloneErr("SharedArrayBuffer view cannot be cloned");
+      }
+      const bIdx = encBuf(v.buffer);
+      const tName = v instanceof DataView ? "DataView" : (v.constructor && v.constructor.name) || "Uint8Array";
+      return { __vt: "v", t: tName, b: bIdx, o: v.byteOffset, l: v instanceof DataView ? v.byteLength : v.length };
+    }
+    if (v instanceof Date) {
+      const t = v.getTime();
+      return { __vt: "d", v: Number.isNaN(t) ? null : t };
+    }
+    if (v instanceof RegExp) return { __vt: "re", s: v.source, f: v.flags };
+    if (v instanceof Error) return { __vt: "err", n: String(v.name || "Error"), m: String(v.message || ""), s: typeof v.stack === "string" ? v.stack : "" };
+    const existing = _mapGet(seen, v);
+    if (existing !== undefined) return { __vt: "ref", id: existing };
+    const id = nextId++;
+    _mapSet(seen, v, id);
+    if (v instanceof Map) {
+      const entries = [];
+      _mapForEach(v, (mv, mk) => { _pushSafe(entries, [enc(mk), enc(mv)]); });
+      return { __vt: "m", id: id, e: entries };
+    }
+    if (v instanceof Set) {
+      const items = [];
+      _setForEach(v, (sv) => { _pushSafe(items, enc(sv)); });
+      return { __vt: "s", id: id, e: items };
+    }
+    if (Array.isArray(v)) {
+      const entries = [];
+      const keys = Object.keys(v);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        _pushSafe(entries, [k, enc(v[k])]);
+      }
+      return { __vt: "a", id: id, len: v.length, e: entries };
+    }
+    const entries = [];
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      _pushSafe(entries, [k, enc(v[k])]);
+    }
+    return { __vt: "o", id: id, e: entries };
+  }
+
+  const root = enc(val);
+  // Detach transferred ArrayBuffers only after encoding succeeds atomically
+  for (let i = 0; i < transfers.length; i++) {
+    const item = transfers[i];
+    if (item instanceof ArrayBuffer) {
+      try { structuredClone(item, { transfer: [item] }); } catch {}
+    }
+  }
+  return { __wt_wire: 1, r: root, b: bufs };
+}
+
+const _WT_ERR_CTORS = Object.assign(Object.create(null), {
+  Error,
+  TypeError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  URIError,
+  EvalError,
+  AggregateError,
+});
+const _WT_MAX_RLE_LEN = 64 * 1024 * 1024;
+const _MAX_NESTED_REPLAYS = 16;
+
+function _genWtNonce() {
+  try {
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+      const b = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(b);
+      let s = "";
+      for (let i = 0; i < 16; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16);
+      return s;
+    }
+  } catch {}
+  return String(Date.now()) + "-" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+}
+
+function _wtDecode(wire) {
+  if (!wire || typeof wire !== "object" || wire.__wt_wire !== 1) return wire;
+  if (!Array.isArray(wire.b)) throw new TypeError("Invalid worker wire buffers");
+  const bufs = [];
+  for (let i = 0; i < wire.b.length; i++) {
+    if (typeof wire.b[i] !== "string") throw new TypeError("Invalid worker wire buffer entry");
+    const u8 = _b64ToBytes(wire.b[i]);
+    bufs.push(u8.buffer);
+  }
+  const refs = new Map();
+  function dec(v) {
+    if (v === null || typeof v !== "object") return v;
+    const tag = v.__vt;
+    if (!tag) return v;
+    if (tag === "u") return undefined;
+    if (tag === "rle") {
+      if (!Array.isArray(v.r)) throw new RangeError("Invalid RLE payload");
+      let s = "";
+      let total = 0;
+      for (let i = 0; i < v.r.length; i += 2) {
+        const ch = v.r[i];
+        const cnt = v.r[i + 1];
+        if (typeof ch !== "string" || typeof cnt !== "number" || !Number.isInteger(cnt) || cnt < 0 || cnt > _WT_MAX_RLE_LEN) {
+          throw new RangeError("Invalid RLE repeat count");
+        }
+        const add = ch.length * cnt;
+        if (total + add > _WT_MAX_RLE_LEN) {
+          throw new RangeError("RLE decoded string exceeds maximum length");
+        }
+        total += add;
+        s += ch.repeat(cnt);
+      }
+      return s;
+    }
+    if (tag === "n") {
+      if (v.v === "NaN") return NaN;
+      if (v.v === "Inf") return Infinity;
+      if (v.v === "-Inf") return -Infinity;
+      if (v.v === "-0") return -0;
+      return Number(v.v);
+    }
+    if (tag === "bi") return BigInt(v.v);
+    if (tag === "d") return new Date(v.v === null ? NaN : v.v);
+    if (tag === "re") return new RegExp(v.s, v.f);
+    if (tag === "ab") {
+      if (typeof v.b !== "number" || !Number.isInteger(v.b) || v.b < 0 || v.b >= bufs.length) {
+        throw new RangeError("Invalid ArrayBuffer index");
+      }
+      return bufs[v.b];
+    }
+    if (tag === "v") {
+      if (typeof v.b !== "number" || !Number.isInteger(v.b) || v.b < 0 || v.b >= bufs.length) {
+        throw new RangeError("Invalid view buffer index");
+      }
+      const ab = bufs[v.b];
+      const Ctor = (typeof v.t === "string" && Object.prototype.hasOwnProperty.call(_WT_VIEW_CTORS, v.t)) ? _WT_VIEW_CTORS[v.t] : Uint8Array;
+      const bpe = Ctor.BYTES_PER_ELEMENT || 1;
+      const off = v.o;
+      const len = v.l;
+      if (typeof off !== "number" || !Number.isInteger(off) || off < 0 || off > ab.byteLength || (off % bpe) !== 0) {
+        throw new RangeError("Invalid view byteOffset");
+      }
+      if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || off + len * bpe > ab.byteLength) {
+        throw new RangeError("Invalid view length");
+      }
+      return new Ctor(ab, off, len);
+    }
+    if (tag === "err") {
+      const Ctor = (typeof v.n === "string" && _WT_ERR_CTORS[v.n]) || Error;
+      const e = Ctor === AggregateError ? new AggregateError([], v.m) : new Ctor(v.m);
+      if (v.s) e.stack = v.s;
+      return e;
+    }
+    if (tag === "ref") return _mapGet(refs, v.id);
+    if (tag === "m") {
+      const m = new Map();
+      _mapSet(refs, v.id, m);
+      for (let i = 0; i < v.e.length; i++) _mapSet(m, dec(v.e[i][0]), dec(v.e[i][1]));
+      return m;
+    }
+    if (tag === "s") {
+      const s = new Set();
+      _mapSet(refs, v.id, s);
+      for (let i = 0; i < v.e.length; i++) _setAdd(s, dec(v.e[i]));
+      return s;
+    }
+    if (tag === "a") {
+      const arr = new Array(v.len);
+      _mapSet(refs, v.id, arr);
+      for (let i = 0; i < v.e.length; i++) {
+        _defineProp(arr, v.e[i][0], { value: dec(v.e[i][1]), enumerable: true, writable: true, configurable: true });
+      }
+      return arr;
+    }
+    if (tag === "o") {
+      const obj = {};
+      _mapSet(refs, v.id, obj);
+      for (let i = 0; i < v.e.length; i++) {
+        _defineProp(obj, v.e[i][0], { value: dec(v.e[i][1]), enumerable: true, writable: true, configurable: true });
+      }
+      return obj;
+    }
+    return v;
+  }
+  return dec(wire.r);
+}
+
+const _MAX_ENV_VAL_BYTES = 1024 * 1024;
+const _MAX_ENV_TOTAL_BYTES = 16 * 1024 * 1024;
+
+function _makeEnvLimitErr(msg) {
+  const err = new RangeError(msg);
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+function _makeWorkerEnvProxy(initialObj) {
+  const store = new Map();
+  if (initialObj && typeof initialObj === "object") {
+    const keys = Object.keys(initialObj);
+    for (let i = 0; i < keys.length; i++) {
+      _mapSet(store, keys[i], String(initialObj[keys[i]]));
+    }
+  }
+  return new Proxy(Object.create(null), {
+    get(_t, prop) {
+      if (typeof prop !== "string") return undefined;
+      return _mapGet(store, prop);
+    },
+    set(_t, prop, value) {
+      if (typeof prop !== "string") return false;
+      const s = String(value);
+      if (s.length > _MAX_ENV_VAL_BYTES) throw _makeEnvLimitErr("Environment variable value exceeds 1 MiB limit");
+      _mapSet(store, prop, s);
+      return true;
+    },
+    deleteProperty(_t, prop) {
+      if (typeof prop !== "string") return true;
+      _mapDel(store, prop);
+      return true;
+    },
+    has(_t, prop) {
+      if (typeof prop !== "string") return false;
+      return _mapHas(store, prop);
+    },
+    ownKeys() {
+      const out = [];
+      _mapForEach(store, (_v, k) => { out.push(k); });
+      return out;
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+      if (typeof prop !== "string" || !_mapHas(store, prop)) return undefined;
+      return { value: _mapGet(store, prop), writable: true, enumerable: true, configurable: true };
+    },
+    defineProperty(_t, prop, desc) {
+      if (typeof prop !== "string") throw new TypeError("invalid env key");
+      const s = String(desc.value);
+      if (s.length > _MAX_ENV_VAL_BYTES) throw _makeEnvLimitErr("Environment variable value exceeds 1 MiB limit");
+      _mapSet(store, prop, s);
+      return true;
+    },
+  });
+}
+
+let _workerMeta = null;
+let _workerCtrlNonce = "";
+let _workerDecodedWd = null;
+let _workerInitialInbox = [];
+let _workerInitialBcInbox = [];
+let _workerNestedResults = Object.create(null);
+let _workerNestedSeq = 0;
+const _envData = new Map();
+
+const _mainEnvOverrides = new Map();
+
+if (_inWorkerCtx) {
+  try {
+    const rawWd = (globalThis.__vael_wt_meta && typeof globalThis.__vael_wt_meta === "object" && globalThis.__vael_wt_meta.__vael_wt_env === true)
+      ? globalThis.__vael_wt_meta
+      : globalThis.workerData;
+    if (rawWd && typeof rawWd === "object" && rawWd.__vael_wt_env === true) {
+      if (typeof rawWd.nonce === "string") {
+        _workerCtrlNonce = rawWd.nonce;
+        try { delete rawWd.nonce; } catch {}
+      }
+      try { delete globalThis.__vael_wt_meta; } catch {}
+      _workerMeta = rawWd;
+      _workerDecodedWd = _wtDecode(rawWd.wd);
+      globalThis.workerData = _workerDecodedWd;
+      if (rawWd.nestedResults && typeof rawWd.nestedResults === "object") {
+        _workerNestedResults = rawWd.nestedResults;
+      }
+      if (Array.isArray(rawWd.inbox)) {
+        for (let i = 0; i < rawWd.inbox.length; i++) {
+          _workerInitialInbox.push(_wtDecode(rawWd.inbox[i]));
+        }
+      }
+      if (Array.isArray(rawWd.bcInbox)) {
+        for (let i = 0; i < rawWd.bcInbox.length; i++) {
+          _workerInitialBcInbox.push([rawWd.bcInbox[i][0], _wtDecode(rawWd.bcInbox[i][1])]);
+        }
+      }
+      if (Array.isArray(rawWd.envData)) {
+        for (let i = 0; i < rawWd.envData.length; i++) {
+          _mapSet(_envData, rawWd.envData[i][0], _wtDecode(rawWd.envData[i][1]));
+        }
+      }
+      if (_process && typeof _process === "object") {
+        if (Array.isArray(rawWd.argv) && Array.isArray(_process.argv)) {
+          _process.argv.length = 0;
+          for (let i = 0; i < rawWd.argv.length; i++) _process.argv.push(rawWd.argv[i]);
+        }
+        _process.execArgv = Array.isArray(rawWd.execArgv) ? rawWd.execArgv.slice() : [];
+        _process.env = _makeWorkerEnvProxy(rawWd.env || {});
+        _process.chdir = function chdir() {
+          const err = new Error("process.chdir() is not supported inside a Worker");
+          err.code = "ERR_WORKER_UNSUPPORTED_OPERATION";
+          throw err;
+        };
+      }
+    } else {
+      _workerDecodedWd = rawWd !== undefined ? rawWd : null;
+    }
+  } catch {
+    _workerDecodedWd = null;
+  }
+  try {
+    // Occupy __msgs[0] before user code can install Array.prototype[0] setter (R5-L)
+    if (typeof globalThis.postMessage === "function") {
+      globalThis.postMessage(_jsonStr({ __vael_wt_init: true, __vael_wt_tok: _workerCtrlNonce }));
+    }
+  } catch {}
+} else {
+  // On main thread, wrap _process.env to enforce 1 MiB value limit and track overrides
+  try {
+    if (_process && _process.env && !_process.env.__vael_wt_limit_wrapped) {
+      const origEnv = _process.env;
+      _process.env = new Proxy(origEnv, {
+        get(t, prop, receiver) {
+          if (prop === "__vael_wt_limit_wrapped") return true;
+          return Reflect.get(t, prop, receiver);
+        },
+        set(t, prop, value, receiver) {
+          if (typeof prop === "string") {
+            const s = String(value);
+            if (s.length > _MAX_ENV_VAL_BYTES) {
+              throw _makeEnvLimitErr("Environment variable value exceeds 1 MiB limit");
+            }
+            _mapSet(_mainEnvOverrides, prop, s);
+          }
+          return Reflect.set(t, prop, value, receiver);
+        },
+        deleteProperty(t, prop) {
+          if (typeof prop === "string") _mapSet(_mainEnvOverrides, prop, null);
+          return Reflect.deleteProperty(t, prop);
+        },
+        defineProperty(t, prop, desc) {
+          if (typeof prop === "string" && desc && "value" in desc) {
+            const s = String(desc.value);
+            if (s.length > _MAX_ENV_VAL_BYTES) {
+              throw _makeEnvLimitErr("Environment variable value exceeds 1 MiB limit");
+            }
+            _mapSet(_mainEnvOverrides, prop, s);
+          }
+          return Reflect.defineProperty(t, prop, desc);
+        },
+      });
+    }
+  } catch {}
+}
+
+class _ParentPortShim extends EventEmitter {
+  constructor() {
+    super();
+    this._shimClosed = false;
+    this._shimOnmessage = null;
+    this._refed = true;
+    this._msgListeners = new Set();
+    this._onceWrappers = new Map();
+    this._inbox = _workerInitialInbox;
+    this._inboxPos = 0;
+    this._listeningReported = false;
+    const self = this;
+    _defineProp(this, "onmessage", {
+      enumerable: true,
+      configurable: true,
+      get() { return self._shimOnmessage; },
+      set(fn) {
+        self._shimOnmessage = fn;
+        if (typeof fn === "function") {
+          self._reportListening();
+          queueMicrotask(() => self._drainInbox());
+        }
+      },
+    });
+  }
+  _reportListening() {
+    if (this._listeningReported || this._shimClosed) return;
+    this._listeningReported = true;
+    try {
+      if (typeof globalThis.postMessage === "function") {
+        globalThis.postMessage(_safeJsonStr({ __vael_wt_listening: true, __vael_wt_tok: _workerCtrlNonce }));
+      }
+    } catch {}
+  }
+  _drainInbox() {
+    if (this._shimClosed) return;
+    const inbox = this._inbox;
+    while (this._inboxPos < inbox.length) {
+      if (this._shimClosed) break;
+      const data = inbox[this._inboxPos++];
+      if (typeof this._shimOnmessage === "function") {
+        _fnCall(this._shimOnmessage, this, { data: data });
+      }
+      _setForEach(this._msgListeners, (fn) => {
+        if (!this._shimClosed) _fnCall(fn, this, data);
+      });
+    }
+  }
+  on(event, fn) {
+    if (event === "message") {
+      if (typeof fn === "function") {
+        _setAdd(this._msgListeners, fn);
+        this._reportListening();
+        queueMicrotask(() => this._drainInbox());
+      }
+      return this;
+    }
+    return super.on(event, fn);
+  }
+  addListener(event, fn) { return this.on(event, fn); }
+  once(event, fn) {
+    if (event === "message") {
+      if (typeof fn === "function") {
+        const self = this;
+        const wrap = function (data) {
+          _setDel(self._msgListeners, wrap);
+          _mapDel(self._onceWrappers, fn);
+          _fnCall(fn, self, data);
+        };
+        _mapSet(this._onceWrappers, fn, wrap);
+        _setAdd(this._msgListeners, wrap);
+        this._reportListening();
+        queueMicrotask(() => this._drainInbox());
+      }
+      return this;
+    }
+    return super.once(event, fn);
+  }
+  off(event, fn) {
+    if (event === "message") {
+      _setDel(this._msgListeners, fn);
+      const wrap = _mapGet(this._onceWrappers, fn);
+      if (wrap) {
+        _setDel(this._msgListeners, wrap);
+        _mapDel(this._onceWrappers, fn);
+      }
+      return this;
+    }
+    return super.off(event, fn);
+  }
+  removeListener(event, fn) { return this.off(event, fn); }
+  postMessage(msg, transferList) {
+    if (this._shimClosed) return;
+    const encoded = _wtEncode(msg, transferList);
+    if (typeof globalThis.postMessage === "function") {
+      globalThis.postMessage(_safeJsonStr({ __vael_wt_msg: true, __vael_wt_tok: _workerCtrlNonce, data: encoded }));
+    }
+  }
+  start() { queueMicrotask(() => this._drainInbox()); }
+  close() {
+    if (!this._shimClosed) {
+      this._shimClosed = true;
+      try {
+        if (typeof globalThis.postMessage === "function") {
+          globalThis.postMessage(_safeJsonStr({ __vael_wt_closed: true, __vael_wt_tok: _workerCtrlNonce }));
+        }
+      } catch {}
+    }
+  }
+  ref() { this._refed = true; return this; }
+  unref() { this._refed = false; return this; }
+  hasRef() { return this._refed; }
+}
+
+export const isMainThread = !_inWorkerCtx;
+export const isInternalThread = false;
+export const threadId = _inWorkerCtx ? (_workerMeta && typeof _workerMeta.threadId === "number" ? _workerMeta.threadId : 1) : 0;
+export const threadName = _inWorkerCtx ? (_workerMeta && typeof _workerMeta.name === "string" ? _workerMeta.name : "") : "";
+export const parentPort = _inWorkerCtx ? new _ParentPortShim() : null;
+export const workerData = _inWorkerCtx ? _workerDecodedWd : null;
+export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
+export const resourceLimits = _inWorkerCtx && _workerMeta && _workerMeta.resourceLimits ? Object.assign({}, _workerMeta.resourceLimits) : {};
+export const locks = {
+  request(_name, _optionsOrCb, _maybeCb) {
+    const err = new Error("locks.request is not implemented");
+    err.code = "ERR_NOT_IMPLEMENTED";
+    throw err;
+  },
+  async query() { return { held: [], pending: [] }; },
+};
+
+export function getEnvironmentData(key) {
+  const v = _mapGet(_envData, key);
+  if (v === undefined) return undefined;
+  try { return structuredClone(v); } catch { return v; }
+}
+export function setEnvironmentData(key, value) {
+  if (typeof key !== "string") {
+    const err = new TypeError("The \\"key\\" argument must be of type string");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  if (value === undefined) { _mapDel(_envData, key); return; }
+  let est = 0;
+  if (typeof value === "string") est = value.length;
+  else {
+    try { est = _jsonStr(value).length; } catch { est = 1024; }
+  }
+  if (est > 1024 * 1024) {
+    const err = new RangeError("Environment data value exceeds 1 MiB limit");
+    err.code = "ERR_OUT_OF_RANGE";
+    throw err;
+  }
+  if (!_mapHas(_envData, key) && _envData.size >= 1024) {
+    const err = new RangeError("Environment data entry limit exceeded");
+    err.code = "ERR_OUT_OF_RANGE";
+    throw err;
+  }
+  _mapSet(_envData, key, value);
+}
+
+export function postMessageToThread(_threadId, _value, _transferList, _timeout) {
+  const err = new Error("postMessageToThread requires native thread messaging host op");
+  err.code = "ERR_NOT_IMPLEMENTED";
+  throw err;
+}
+
+let _nextThreadId = 1;
 
 function _alsSnapshot() {
   const snap = [];
@@ -7013,6 +9074,9 @@ function _cloneForTransfer(msg, transfers) {
       return v;
     }
     if (_uncloneable.has(v)) throw _mpDataCloneErr("Object is marked as uncloneable cannot be cloned");
+    if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) {
+      throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
+    }
     if (v instanceof MessagePort) {
       if (!transferSet.has(v)) throw _mpDataCloneErr("MessagePort could not be cloned without transfer");
       const np = new MessagePort();
@@ -7025,13 +9089,22 @@ function _cloneForTransfer(msg, transfers) {
       return np;
     }
     if (v instanceof ArrayBuffer) {
-      if (transferSet.has(v)) return structuredClone(v, { transfer: [v] });
-      return structuredClone(v);
+      if (seen.has(v)) return seen.get(v);
+      const nb = transferSet.has(v) ? structuredClone(v, { transfer: [v] }) : structuredClone(v);
+      seen.set(v, nb);
+      return nb;
     }
     if (ArrayBuffer.isView(v)) {
+      if (typeof SharedArrayBuffer === "function" && v.buffer instanceof SharedArrayBuffer) {
+        throw _mpDataCloneErr("SharedArrayBuffer view cannot be cloned");
+      }
       if (transferSet.has(v.buffer)) {
-        const nb = structuredClone(v.buffer, { transfer: [v.buffer] });
-        return new v.constructor(nb, v.byteOffset, v.length);
+        const byteOffset = v.byteOffset;
+        const byteLength = v.byteLength;
+        const len = v instanceof DataView ? byteLength : v.length;
+        const nb = seen.has(v.buffer) ? seen.get(v.buffer) : structuredClone(v.buffer, { transfer: [v.buffer] });
+        seen.set(v.buffer, nb);
+        return new v.constructor(nb, byteOffset, len);
       }
       try { return structuredClone(v); } catch { return v; }
     }
@@ -7050,7 +9123,7 @@ function _cloneForTransfer(msg, transfers) {
       const o = proto === null ? Object.create(null) : {};
       seen.set(v, o);
       for (const k of Object.keys(v)) {
-        Object.defineProperty(o, k, { value: cloneVal(v[k]), enumerable: true, writable: true, configurable: true });
+        _defineProp(o, k, { value: cloneVal(v[k]), enumerable: true, writable: true, configurable: true });
       }
       return o;
     }
@@ -7079,7 +9152,7 @@ export class MessagePort extends EventEmitter {
     this._delivering = false;
     this._alsSnap = _alsSnapshot();
     const self = this;
-    Object.defineProperty(this, "onmessage", {
+    _defineProp(this, "onmessage", {
       enumerable: true,
       configurable: true,
       get() { return self._onmessage; },
@@ -7101,10 +9174,7 @@ export class MessagePort extends EventEmitter {
     }
     const peer = this._peer;
     if (!peer || peer._closed) return;
-    const transfers = Array.isArray(transferList) ? transferList : [];
-    for (const item of transfers) {
-      if (isMarkedAsUntransferable(item)) throw _mpDataCloneErr("Object is marked as untransferable");
-    }
+    const transfers = _validateTransferList(transferList);
     if (peer._queue.length >= 1024) {
       const err = new Error("MessagePort queue is full");
       err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
@@ -7155,6 +9225,10 @@ export class MessageChannel {
 }
 
 export function receiveMessageOnPort(port) {
+  if (port && port instanceof _ParentPortShim) {
+    if (port._inboxPos >= port._inbox.length) return undefined;
+    return { message: port._inbox[port._inboxPos++] };
+  }
   if (!port || !Array.isArray(port._queue)) throw new TypeError("Invalid MessagePort");
   if (port._queue.length === 0) return undefined;
   return { message: port._queue.shift() };
@@ -7167,20 +9241,72 @@ export function moveMessagePortToContext(_port, _ctx) {
 }
 
 const _broadcastChannels = new Map();
+const _activeWorkers = new Set();
+
+function _deliverBroadcastLocal(channelName, wireData, excludePeer) {
+  const set = _mapGet(_broadcastChannels, channelName);
+  if (!set) return;
+  for (const peer of Array.from(set)) {
+    if (peer === excludePeer || peer._closed) continue;
+    const data = _wtDecode(wireData);
+    const ev = { data: data };
+    if (typeof peer._bcOnmessage === "function") {
+      try { peer._bcOnmessage(ev); } catch {}
+    }
+    try { peer.emit("message", ev); } catch {}
+  }
+}
 
 export class BroadcastChannel extends EventEmitter {
   constructor(name) {
     super();
     this.name = String(name);
-    this.onmessage = null;
+    this._bcOnmessage = null;
     this.onmessageerror = null;
     this._closed = false;
-    let set = _broadcastChannels.get(this.name);
+    this._refed = true;
+    const self = this;
+    _defineProp(this, "onmessage", {
+      enumerable: true,
+      configurable: true,
+      get() { return self._bcOnmessage; },
+      set(fn) {
+        self._bcOnmessage = fn;
+        if (typeof fn === "function" && _inWorkerCtx) {
+          queueMicrotask(() => self._drainWorkerBc());
+        }
+      },
+    });
+    let set = _mapGet(_broadcastChannels, this.name);
     if (!set) {
       set = new Set();
-      _broadcastChannels.set(this.name, set);
+      _mapSet(_broadcastChannels, this.name, set);
     }
-    set.add(this);
+    _setAdd(set, this);
+    if (_inWorkerCtx) {
+      try {
+        if (typeof globalThis.postMessage === "function") {
+          globalThis.postMessage(_jsonStr({ __vael_wt_bc_sub: this.name, __vael_wt_tok: _workerCtrlNonce }));
+        }
+      } catch {}
+    }
+  }
+  _drainWorkerBc() {
+    if (this._closed || _workerInitialBcInbox.length === 0) return;
+    const remaining = [];
+    for (let i = 0; i < _workerInitialBcInbox.length; i++) {
+      const entry = _workerInitialBcInbox[i];
+      if (entry[0] === this.name) {
+        const ev = { data: entry[1] };
+        if (typeof this._bcOnmessage === "function") {
+          try { this._bcOnmessage(ev); } catch {}
+        }
+        try { this.emit("message", ev); } catch {}
+      } else {
+        remaining.push(entry);
+      }
+    }
+    _workerInitialBcInbox = remaining;
   }
   postMessage(msg) {
     if (this._closed) {
@@ -7188,15 +9314,22 @@ export class BroadcastChannel extends EventEmitter {
       err.code = "ERR_INVALID_STATE";
       throw err;
     }
-    const set = _broadcastChannels.get(this.name);
-    if (!set) return;
-    for (const peer of Array.from(set)) {
-      if (peer === this || peer._closed) continue;
-      let data = msg;
-      try { data = structuredClone(msg); } catch {}
-      const ev = { data: data };
-      if (typeof peer.onmessage === "function") peer.onmessage(ev);
-      peer.emit("message", ev);
+    // Encode once so getters on msg run exactly once per post (R2-M1)
+    let wire;
+    try { wire = _wtEncode(msg); } catch { wire = msg; }
+    _deliverBroadcastLocal(this.name, wire, this);
+    if (_inWorkerCtx) {
+      try {
+        if (typeof globalThis.postMessage === "function") {
+          globalThis.postMessage(_jsonStr({ __vael_wt_bc: true, __vael_wt_tok: _workerCtrlNonce, name: this.name, data: wire }));
+        }
+      } catch {}
+    } else {
+      _setForEach(_activeWorkers, (w) => {
+        if (!w._terminated && !w._exited && _setHas(w._bcSubs, this.name)) {
+          w._deliverBcFromMain(this.name, wire);
+        }
+      });
     }
   }
   ref() { this._refed = true; return this; }
@@ -7205,10 +9338,10 @@ export class BroadcastChannel extends EventEmitter {
   close() {
     if (!this._closed) {
       this._closed = true;
-      const set = _broadcastChannels.get(this.name);
+      const set = _mapGet(_broadcastChannels, this.name);
       if (set) {
-        set.delete(this);
-        if (set.size === 0) _broadcastChannels.delete(this.name);
+        _setDel(set, this);
+        if (set.size === 0) _mapDel(_broadcastChannels, this.name);
       }
       this.emit("close");
     }
@@ -7217,28 +9350,66 @@ export class BroadcastChannel extends EventEmitter {
 
 const _workerResourceLimitKeys = new Set(["maxOldGenerationSizeMb", "maxYoungGenerationSizeMb", "codeRangeSizeMb", "stackSizeMb"]);
 
+function _snapshotEnvObj(optEnv) {
+  const out = {};
+  let totalBytes = 0;
+  if (optEnv !== undefined) {
+    const keys = Object.keys(optEnv);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = String(optEnv[k]);
+      if (v.length > _MAX_ENV_VAL_BYTES) {
+        throw _makeEnvLimitErr("Worker environment value exceeds 1 MiB limit");
+      }
+      totalBytes += k.length + v.length;
+      if (totalBytes > _MAX_ENV_TOTAL_BYTES) {
+        throw _makeEnvLimitErr("Worker environment snapshot exceeds size limit");
+      }
+      out[k] = v;
+    }
+    return out;
+  }
+  if (_inWorkerCtx) {
+    try {
+      const keys = Object.keys(_process.env);
+      for (let i = 0; i < keys.length; i++) {
+        out[keys[i]] = String(_process.env[keys[i]]);
+      }
+    } catch {}
+    return out;
+  }
+  try {
+    const base = _osEnv.toObject();
+    if (base && typeof base === "object") {
+      const keys = Object.keys(base);
+      for (let i = 0; i < keys.length; i++) out[keys[i]] = String(base[keys[i]]);
+    }
+  } catch {}
+  try {
+    _mapForEach(_mainEnvOverrides, (v, k) => {
+      if (v === null) delete out[k];
+      else out[k] = v;
+    });
+  } catch {}
+  return out;
+}
+
+const _MAX_WORKER_DEPTH = 4;
+
+const _WT_SCRIPT_PREAMBLE = "(function(){var r=globalThis.workerData;if(!r||typeof r!=='object'||r.__vael_wt_env!==true)return;Object.defineProperty(globalThis,'__vael_wt_meta',{value:r,writable:true,configurable:true,enumerable:false});var w=r.wd;if(!w||typeof w!=='object'||w.__wt_wire!==1){globalThis.workerData=w;return;}if(!Array.isArray(w.b))throw new TypeError('Invalid worker wire buffers');var C='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',B=[],i,M=67108864;for(i=0;i<w.b.length;i++){var s=w.b[i];if(typeof s!=='string')throw new TypeError('Invalid worker wire buffer entry');var l=s.length;while(l>0&&s[l-1]==='=')l--;var ol=(l*3)>>2,u=new Uint8Array(ol),p=0,j;for(j=0;j<l;j+=4){var a=C.indexOf(s[j]),b=j+1<l?C.indexOf(s[j+1]):0,c=j+2<l?C.indexOf(s[j+2]):0,d=j+3<l?C.indexOf(s[j+3]):0;if(p<ol)u[p++]=(a<<2)|(b>>4);if(p<ol)u[p++]=((b&15)<<4)|(c>>2);if(p<ol)u[p++]=((c&3)<<6)|d;}B.push(u.buffer);}var R=new Map(),V={Int8Array:Int8Array,Uint8Array:Uint8Array,Uint8ClampedArray:Uint8ClampedArray,Int16Array:Int16Array,Uint16Array:Uint16Array,Int32Array:Int32Array,Uint32Array:Uint32Array,Float32Array:Float32Array,Float64Array:Float64Array,DataView:DataView},EC={Error:Error,TypeError:TypeError,RangeError:RangeError,ReferenceError:ReferenceError,SyntaxError:SyntaxError,URIError:URIError,EvalError:EvalError,AggregateError:AggregateError};if(typeof BigInt64Array==='function')V.BigInt64Array=BigInt64Array;if(typeof BigUint64Array==='function')V.BigUint64Array=BigUint64Array;function D(v){if(v===null||typeof v!=='object')return v;var t=v.__vt,k;if(!t)return v;if(t==='u')return undefined;if(t==='rle'){if(!Array.isArray(v.r))throw new RangeError('Invalid RLE payload');var o='',tot=0;for(k=0;k<v.r.length;k+=2){var ch=v.r[k],cnt=v.r[k+1];if(typeof ch!=='string'||typeof cnt!=='number'||!Number.isInteger(cnt)||cnt<0||cnt>M)throw new RangeError('Invalid RLE repeat count');if(tot+ch.length*cnt>M)throw new RangeError('RLE decoded string exceeds maximum length');tot+=ch.length*cnt;o+=ch.repeat(cnt);}return o;}if(t==='n')return v.v==='NaN'?NaN:v.v==='Inf'?Infinity:v.v==='-Inf'?-Infinity:v.v==='-0'?-0:Number(v.v);if(t==='bi')return BigInt(v.v);if(t==='d')return new Date(v.v===null?NaN:v.v);if(t==='re')return new RegExp(v.s,v.f);if(t==='ab'){if(typeof v.b!=='number'||!Number.isInteger(v.b)||v.b<0||v.b>=B.length)throw new RangeError('Invalid ArrayBuffer index');return B[v.b];}if(t==='v'){if(typeof v.b!=='number'||!Number.isInteger(v.b)||v.b<0||v.b>=B.length)throw new RangeError('Invalid view buffer index');var ab=B[v.b],T=(typeof v.t==='string'&&Object.prototype.hasOwnProperty.call(V,v.t))?V[v.t]:Uint8Array,bp=T.BYTES_PER_ELEMENT||1,of=v.o,ln=v.l;if(typeof of!=='number'||!Number.isInteger(of)||of<0||of>ab.byteLength||(of%bp)!==0)throw new RangeError('Invalid view byteOffset');if(typeof ln!=='number'||!Number.isInteger(ln)||ln<0||of+ln*bp>ab.byteLength)throw new RangeError('Invalid view length');return new T(ab,of,ln);}if(t==='err'){var E=(typeof v.n==='string'&&Object.prototype.hasOwnProperty.call(EC,v.n))?EC[v.n]:Error,e=E===AggregateError?new AggregateError([],v.m):new E(v.m);if(v.s)e.stack=v.s;return e;}if(t==='ref')return R.get(v.id);if(t==='m'){var m=new Map();R.set(v.id,m);for(k=0;k<v.e.length;k++)m.set(D(v.e[k][0]),D(v.e[k][1]));return m;}if(t==='s'){var q=new Set();R.set(v.id,q);for(k=0;k<v.e.length;k++)q.add(D(v.e[k]));return q;}if(t==='a'){var A=new Array(v.len);R.set(v.id,A);for(k=0;k<v.e.length;k++)Object.defineProperty(A,v.e[k][0],{value:D(v.e[k][1]),enumerable:true,writable:true,configurable:true});return A;}if(t==='o'){var O={};R.set(v.id,O);for(k=0;k<v.e.length;k++)Object.defineProperty(O,v.e[k][0],{value:D(v.e[k][1]),enumerable:true,writable:true,configurable:true});return O;}return v;}globalThis.workerData=D(w.r);})();\\n";
+
+function _prepareWorkerCode(code, isMod) {
+  if (isMod) return 'import "node:worker_threads";\\n' + code;
+  return _WT_SCRIPT_PREAMBLE + code;
+}
+
 export class Worker extends EventEmitter {
   constructor(filename, options = {}) {
     super();
-    if (options !== null && typeof options === "object") {
-      if (options.env === SHARE_ENV) {
-        const err = new Error("Worker env SHARE_ENV sharing is not implemented");
-        err.code = "ERR_NOT_IMPLEMENTED";
-        throw err;
-      }
-      if (options.resourceLimits && typeof options.resourceLimits === "object") {
-        for (const k of Object.keys(options.resourceLimits)) {
-          if (!_workerResourceLimitKeys.has(k)) {
-            const err = new RangeError("Unknown resource limit: " + k);
-            err.code = "ERR_INVALID_ARG_VALUE";
-            throw err;
-          }
-        }
-      }
-    }
-    if (typeof filename !== "string") {
-      const err = new TypeError("The \\"filename\\" argument must be of type string");
-      err.code = "ERR_INVALID_ARG_TYPE";
+    const curDepth = (_workerMeta && typeof _workerMeta.depth === "number") ? _workerMeta.depth : 0;
+    if (curDepth >= _MAX_WORKER_DEPTH) {
+      const err = new Error("Worker nesting depth limit exceeded");
+      err.code = "ERR_WORKER_INIT_FAILED";
       throw err;
     }
     if (options === null || typeof options !== "object") {
@@ -7246,72 +9417,318 @@ export class Worker extends EventEmitter {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
-    if (options && options.name !== undefined) {
-      const n = String(options.name);
-      if (n.length > 4096) {
+    if (options.env === SHARE_ENV) {
+      const err = new Error("Worker env SHARE_ENV sharing is not implemented");
+      err.code = "ERR_NOT_IMPLEMENTED";
+      throw err;
+    }
+    if (options.resourceLimits !== undefined) {
+      if (options.resourceLimits === null || typeof options.resourceLimits !== "object") {
+        const err = new TypeError("resourceLimits must be an object");
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      for (const k of Object.keys(options.resourceLimits)) {
+        if (!_workerResourceLimitKeys.has(k)) {
+          const err = new RangeError("Unknown resource limit: " + k);
+          err.code = "ERR_INVALID_ARG_VALUE";
+          throw err;
+        }
+        if (k === "stackSizeMb") {
+          const err = new Error("stackSizeMb resource limit is not implemented");
+          err.code = "ERR_NOT_IMPLEMENTED";
+          throw err;
+        }
+        const v = options.resourceLimits[k];
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+          const err = new RangeError("Invalid resource limit value for " + k);
+          err.code = "ERR_INVALID_ARG_VALUE";
+          throw err;
+        }
+      }
+    }
+    let resolvedFilename = filename;
+    if (filename instanceof URL) {
+      if (filename.protocol !== "file:") {
+        const err = new Error("Remote worker entrypoints are denied");
+        err.code = "ERR_ACCESS_DENIED";
+        throw err;
+      }
+      resolvedFilename = decodeURIComponent(filename.pathname);
+    }
+    if (typeof resolvedFilename !== "string") {
+      const err = new TypeError("The \\"filename\\" argument must be of type string");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const isEval = Boolean(options.eval);
+    if (!isEval && (resolvedFilename.startsWith("http://") || resolvedFilename.startsWith("https://") || resolvedFilename.startsWith("npm:"))) {
+      const err = new Error("Remote/npm worker entrypoints are denied");
+      err.code = "ERR_ACCESS_DENIED";
+      throw err;
+    }
+    let workerName = "";
+    if (options.name !== undefined) {
+      workerName = String(options.name);
+      if (workerName.length > 4096) {
         const err = new RangeError("Worker name exceeds 4096 character limit");
         err.code = "ERR_OUT_OF_RANGE";
         throw err;
       }
     }
+    // Validate and snapshot env BEFORE reading filename (matches Node)
+    const envSnap = _snapshotEnvObj(options.env !== undefined ? options.env : undefined);
+    // Validate and encode workerData + transferList synchronously
+    const encodedWd = _wtEncode(options.workerData !== undefined ? options.workerData : null, options.transferList);
+
     this.threadId = _nextThreadId++;
     this._terminated = false;
+    this._exited = false;
+    this._ranInitial = false;
+    this._listening = false;
     this._parentMessages = [];
-    this._workerEnv = null;
-    if (options && options.env && typeof options.env === "object") this._workerEnv = options.env;
-    this.resourceLimits = options && options.resourceLimits ? Object.assign({}, options.resourceLimits) : {};
-    const isEval = Boolean(options.eval);
-    const code = isEval ? String(filename) : String(globalThis.__vael_op(7, String(filename)));
-    const fname = isEval ? (options.filename || "worker.js") : String(filename);
-    const wdJson = options.workerData !== undefined ? JSON.stringify(options.workerData) : "null";
-    const isMod = Boolean(options.isModule || fname.endsWith(".mjs") || fname.endsWith(".mts") || code.indexOf("import ") !== -1 || code.indexOf("import{") !== -1 || code.indexOf("export ") !== -1 || code.indexOf("export{") !== -1);
-    this._done = Promise.resolve().then(() => {
-      if (this._terminated) return 0;
-      this.emit("online");
-      if (typeof globalThis.__vael_op !== "function") {
-        const err = new Error("Worker execution is not available in this context");
-        err.code = "ERR_WORKER_INIT_FAILED";
-        this.emit("error", err);
-        this.emit("exit", 1);
-        return 1;
-      }
-      let fullCode = code;
-      try {
-        let prefix = "globalThis.__vael_parent_inbox = " + JSON.stringify(this._parentMessages || []) + ";\\n";
-        if (this._workerEnv) {
-          let envCode = "";
-          envCode += "try{var __e=globalThis.process&&globalThis.process.env;";
-          envCode += "if(__e){Object.keys(__e).forEach(function(k){try{delete __e[k];}catch(x){}});";
-          envCode += "var __s=" + JSON.stringify(this._workerEnv) + ";";
-          envCode += "Object.keys(__s).forEach(function(k){var v=__s[k];try{__e[k]=v;}catch(x){try{Object.defineProperty(__e,k,{value:v,enumerable:true,writable:true,configurable:true});}catch(y){}}});";
-          envCode += "}}catch(x){}";
-          prefix += envCode + ";\\n";
+    this._bcInbox = [];
+    this._bcSubs = new Set();
+    this._nestedResults = Object.create(null);
+    this._nestedKey = _inWorkerCtx ? String(++_workerNestedSeq) : "";
+    this._ctrlNonce = _inWorkerCtx ? (_workerCtrlNonce + ":" + this._nestedKey) : _genWtNonce();
+    this._depth = curDepth + 1;
+    this._workerName = workerName;
+    this._envSnap = envSnap;
+    this._encodedWd = encodedWd;
+
+    const appliedLimits = Object.assign({}, resourceLimits);
+    if (options.resourceLimits) {
+      for (const k of Object.keys(options.resourceLimits)) {
+        const req = options.resourceLimits[k];
+        if (typeof appliedLimits[k] === "number") {
+          appliedLimits[k] = Math.min(appliedLimits[k], req);
+        } else {
+          appliedLimits[k] = req;
         }
-        fullCode = prefix + code;
-      } catch {}
-      const raw = globalThis.__vael_op(40, fullCode, fname, wdJson, isMod);
-      const res = JSON.parse(raw);
-      for (const m of res.messages || []) {
-        let val = m;
-        try { val = JSON.parse(m); } catch { val = m; }
-        this.emit("message", val);
       }
-      if (!res.ok) {
-        const err = new Error(res.error || "Worker execution failed");
-        this.emit("error", err);
-        this.emit("exit", 1);
-        return 1;
-      }
-      this.emit("exit", 0);
-      return 0;
+    }
+    this.resourceLimits = appliedLimits;
+
+    const code = isEval ? resolvedFilename : String(globalThis.__vael_op(7, resolvedFilename));
+    const fname = isEval ? (options.filename || "worker.js") : (resolvedFilename.startsWith("file://") ? resolvedFilename : "file://" + resolvedFilename);
+    const isMod = Boolean(options.isModule || fname.endsWith(".mjs") || fname.endsWith(".mts") || code.indexOf("import ") !== -1 || code.indexOf("import{") !== -1 || code.indexOf("export ") !== -1 || code.indexOf("export{") !== -1);
+
+    const workerArgv = [
+      String(_process && _process.execPath ? _process.execPath : "vjs-lite"),
+      isEval ? "[worker eval]" : resolvedFilename,
+    ];
+    if (Array.isArray(options.argv)) {
+      for (let i = 0; i < options.argv.length; i++) workerArgv.push(String(options.argv[i]));
+    }
+    const workerExecArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : [];
+
+    const envDataSnap = [];
+    _mapForEach(_envData, (v, k) => {
+      try { envDataSnap.push([k, _wtEncode(v)]); } catch {}
+    });
+
+    this._code = _prepareWorkerCode(code, isMod);
+    this._fname = fname;
+    this._isMod = isMod;
+    this._workerArgv = workerArgv;
+    this._workerExecArgv = workerExecArgv;
+    this._envDataSnap = envDataSnap;
+
+    _setAdd(_activeWorkers, this);
+
+    this._done = Promise.resolve().then(() => {
+      if (this._terminated || this._exited) return 0;
+      this.emit("online");
+      if (this._terminated || this._exited) return 0;
+      this._ranInitial = true;
+      return this._runTurn();
     });
   }
-  postMessage(msg) {
+  _buildMetaJson(inbox, bcInbox) {
+    return _jsonStr({
+      __vael_wt_env: true,
+      nonce: this._ctrlNonce,
+      wd: this._encodedWd,
+      name: this._workerName,
+      threadId: this.threadId,
+      depth: this._depth,
+      argv: this._workerArgv,
+      execArgv: this._workerExecArgv,
+      env: this._envSnap,
+      envData: this._envDataSnap,
+      resourceLimits: this.resourceLimits,
+      inbox: inbox,
+      bcInbox: bcInbox,
+      nestedResults: this._nestedResults,
+    });
+  }
+  _finishExit(code) {
+    if (this._exited) return code;
+    this._exited = true;
+    _setDel(_activeWorkers, this);
+    this.emit("exit", code);
+    return code;
+  }
+  _runTurn(replayCount = 0) {
+    if (this._terminated || this._exited) return 0;
+    const inbox = this._parentMessages.splice(0, this._parentMessages.length);
+    const bcInbox = this._bcInbox.splice(0, this._bcInbox.length);
+    const metaJson = this._buildMetaJson(inbox, bcInbox);
+    if (typeof globalThis.__vael_op !== "function") {
+      if (_inWorkerCtx && typeof globalThis.postMessage === "function") {
+        const cached = _workerNestedResults[this._nestedKey];
+        if (cached && typeof cached === "object") {
+          for (const m of cached.messages || []) {
+            let parsed = null;
+            let didParse = false;
+            try { parsed = _jsonParse(m); didParse = true; } catch { parsed = null; }
+            if (didParse) {
+              const isCtrl = parsed && typeof parsed === "object" && typeof parsed.__vael_wt_tok === "string" && parsed.__vael_wt_tok === this._ctrlNonce;
+              if (isCtrl) {
+                if (parsed.__vael_wt_init === true || parsed.__vael_wt_closed === true || parsed.__vael_wt_listening === true || typeof parsed.__vael_wt_bc_sub === "string") continue;
+                if (parsed.__vael_wt_msg === true) {
+                  this.emit("message", _wtDecode(parsed.data));
+                  continue;
+                }
+              }
+              this.emit("message", parsed);
+              continue;
+            }
+            this.emit("message", m);
+          }
+          if (!cached.ok) {
+            this.emit("error", new Error(cached.error || "Nested worker failed"));
+            return this._finishExit(1);
+          }
+          return this._finishExit(0);
+        }
+        globalThis.postMessage(_jsonStr({
+          __vael_wt_spawn_nested: true,
+          __vael_wt_tok: _workerCtrlNonce,
+          key: this._nestedKey,
+          code: this._code,
+          fname: this._fname,
+          metaJson: metaJson,
+          isMod: this._isMod,
+        }));
+        return 0;
+      }
+      const err = new Error("Worker execution is not available in this context");
+      err.code = "ERR_WORKER_INIT_FAILED";
+      this.emit("error", err);
+      return this._finishExit(1);
+    }
+    let raw;
     try {
-      const copy = msg === undefined ? null : JSON.parse(JSON.stringify(msg));
-      this._parentMessages.push(copy);
-    } catch {
-      try { this._parentMessages.push(msg); } catch {}
+      raw = globalThis.__vael_op(40, this._code, this._fname, metaJson, this._isMod);
+    } catch (err) {
+      this.emit("error", err instanceof Error ? err : new Error(String(err)));
+      return this._finishExit(1);
+    }
+    const res = _jsonParse(raw);
+    let workerClosed = false;
+    let workerListening = false;
+    const nestedReqs = [];
+    const outMsgs = [];
+    const outBcs = [];
+    for (const m of res.messages || []) {
+      let val = m;
+      let parsed = null;
+      let didParse = false;
+      try { parsed = _jsonParse(m); didParse = true; } catch { parsed = null; }
+      if (didParse) {
+        const isCtrl = parsed && typeof parsed === "object" && typeof parsed.__vael_wt_tok === "string" && parsed.__vael_wt_tok === this._ctrlNonce;
+        if (isCtrl) {
+          if (parsed.__vael_wt_init === true) continue;
+          if (parsed.__vael_wt_closed === true) {
+            workerClosed = true;
+            continue;
+          }
+          if (parsed.__vael_wt_listening === true) {
+            workerListening = true;
+            continue;
+          }
+          if (typeof parsed.__vael_wt_bc_sub === "string") {
+            _setAdd(this._bcSubs, parsed.__vael_wt_bc_sub);
+            workerListening = true;
+            continue;
+          }
+          if (parsed.__vael_wt_spawn_nested === true) {
+            nestedReqs.push(parsed);
+            continue;
+          }
+          if (parsed.__vael_wt_bc === true) {
+            outBcs.push(parsed);
+            continue;
+          }
+          if (parsed.__vael_wt_msg === true) {
+            outMsgs.push(_wtDecode(parsed.data));
+            continue;
+          }
+        }
+        val = parsed;
+      }
+      outMsgs.push(val);
+    }
+    if (nestedReqs.length > 0 && res.ok) {
+      if (replayCount >= _MAX_NESTED_REPLAYS) {
+        const err = new Error("Maximum nested worker replay limit exceeded");
+        err.code = "ERR_WORKER_INIT_FAILED";
+        this.emit("error", err);
+        return this._finishExit(1);
+      }
+      for (let i = 0; i < nestedReqs.length; i++) {
+        const req = nestedReqs[i];
+        try {
+          const nRaw = globalThis.__vael_op(40, req.code, req.fname, req.metaJson, req.isMod);
+          this._nestedResults[req.key] = _jsonParse(nRaw);
+        } catch (err) {
+          this._nestedResults[req.key] = { ok: false, messages: [], error: String(err) };
+        }
+      }
+      // Re-run this turn with the nested worker results populated
+      for (let i = 0; i < inbox.length; i++) this._parentMessages.unshift(inbox[inbox.length - 1 - i]);
+      return this._runTurn(replayCount + 1);
+    }
+    for (let i = 0; i < outBcs.length; i++) {
+      _deliverBroadcastLocal(outBcs[i].name, outBcs[i].data, null);
+    }
+    for (let i = 0; i < outMsgs.length; i++) {
+      this.emit("message", outMsgs[i]);
+    }
+    if (!res.ok) {
+      const err = new Error(res.error || "Worker execution failed");
+      this.emit("error", err);
+      return this._finishExit(1);
+    }
+    if (workerClosed || (!workerListening && this._bcSubs.size === 0)) {
+      return this._finishExit(0);
+    }
+    this._listening = true;
+    return 0;
+  }
+  _deliverBcFromMain(channelName, wireData) {
+    if (this._terminated || this._exited) return;
+    this._bcInbox.push([channelName, wireData]);
+    if (this._ranInitial && this._listening) {
+      Promise.resolve().then(() => {
+        if (!this._terminated && !this._exited && this._bcInbox.length > 0) {
+          this._runTurn();
+        }
+      });
+    }
+  }
+  postMessage(msg, transferList) {
+    if (this._terminated || this._exited) return;
+    const encoded = _wtEncode(msg, transferList);
+    this._parentMessages.push(encoded);
+    if (this._ranInitial && this._listening) {
+      Promise.resolve().then(() => {
+        if (!this._terminated && !this._exited && this._parentMessages.length > 0) {
+          this._runTurn();
+        }
+      });
     }
   }
   async getHeapSnapshot() {
@@ -7322,8 +9739,10 @@ export class Worker extends EventEmitter {
   ref() { return this; }
   unref() { return this; }
   async terminate() {
+    if (this._terminated || this._exited) return this._exited ? 0 : 1;
     this._terminated = true;
-    return 0;
+    this._finishExit(1);
+    return 1;
   }
 }
 

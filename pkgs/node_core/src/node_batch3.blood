@@ -19,8 +19,103 @@ const _arrPush = Array.prototype.push;
 const _mathMin = Math.min;
 const _objKeys = Object.keys;
 const _strCharCodeAt = String.prototype.charCodeAt;
+const _fromCharCode = String.fromCharCode;
+const _numToString = Number.prototype.toString;
+const _u8Set = Uint8Array.prototype.set;
+const _Uint8Array = Uint8Array;
+const _setPrototypeOf = Object.setPrototypeOf;
+const _BufProto = Buffer.prototype;
 const _arrConcat = Array.prototype.concat;
 const _decodeURIComponent = globalThis.decodeURIComponent;
+
+function _allocBuf(n) {
+  return _setPrototypeOf(new _Uint8Array(n), _BufProto);
+}
+
+const _origBufToString = Buffer.prototype.toString;
+if (typeof _origBufToString === "function" && !_origBufToString.__vaelSafe) {
+  const _safeBufToString = function toString(encoding, start, end) {
+    if (String.prototype.toLowerCase !== _strLower || Array.prototype.join !== _arrJoin || Math.min !== _mathMin) {
+      const savedLower = String.prototype.toLowerCase;
+      const savedJoin = Array.prototype.join;
+      const savedMin = Math.min;
+      String.prototype.toLowerCase = _strLower;
+      Array.prototype.join = _arrJoin;
+      Math.min = _mathMin;
+      try {
+        return _origBufToString.call(this, encoding, start, end);
+      } finally {
+        String.prototype.toLowerCase = savedLower;
+        Array.prototype.join = savedJoin;
+        Math.min = savedMin;
+      }
+    }
+    return _origBufToString.call(this, encoding, start, end);
+  };
+  _safeBufToString.__vaelSafe = true;
+  Object.defineProperty(Buffer.prototype, "toString", {
+    value: _safeBufToString,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+function _latin1ToBuf(s) {
+  const out = _allocBuf(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = _strCharCodeAt.call(s, i) & 0xff;
+  return out;
+}
+function _utf8ToBuf(s) {
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = _strCharCodeAt.call(s, i);
+    if (c < 0x80) {
+      bytes[bytes.length] = c;
+    } else if (c < 0x800) {
+      bytes[bytes.length] = 0xc0 | (c >> 6);
+      bytes[bytes.length] = 0x80 | (c & 0x3f);
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const c2 = _strCharCodeAt.call(s, i + 1);
+      if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+        i++;
+        const cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+        bytes[bytes.length] = 0xf0 | (cp >> 18);
+        bytes[bytes.length] = 0x80 | ((cp >> 12) & 0x3f);
+        bytes[bytes.length] = 0x80 | ((cp >> 6) & 0x3f);
+        bytes[bytes.length] = 0x80 | (cp & 0x3f);
+      } else {
+        bytes[bytes.length] = 0xef;
+        bytes[bytes.length] = 0xbf;
+        bytes[bytes.length] = 0xbd;
+      }
+    } else {
+      bytes[bytes.length] = 0xe0 | (c >> 12);
+      bytes[bytes.length] = 0x80 | ((c >> 6) & 0x3f);
+      bytes[bytes.length] = 0x80 | (c & 0x3f);
+    }
+  }
+  const out = _allocBuf(bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[i] = bytes[i];
+  return out;
+}
+function _strToBuf(data, encoding) {
+  if (Buffer.isBuffer(data)) return data;
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const s = String(data);
+  const enc = encoding ? _lower(encoding) : "utf8";
+  if (enc === "latin1" || enc === "binary") return _latin1ToBuf(s);
+  if (enc === "utf8" || enc === "utf-8") return _utf8ToBuf(s);
+  return Buffer.from(s, enc);
+}
+function _bufToLatin1(buf) {
+  let out = "";
+  for (let off = 0; off < buf.length; off += 8192) {
+    const end = _mathMin(off + 8192, buf.length);
+    out += _fromCharCode.apply(null, buf.subarray(off, end));
+  }
+  return out;
+}
 
 function _ownVal(obj, key) {
   if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
@@ -67,11 +162,11 @@ function _strictTrimOws(s) {
 function _concatBuffers(list) {
   let total = 0;
   for (let i = 0; i < list.length; i++) total += list[i].length;
-  const out = Buffer.alloc(total);
+  const out = _allocBuf(total);
   let off = 0;
   for (let i = 0; i < list.length; i++) {
     const part = list[i];
-    for (let j = 0; j < part.length; j++) out[off + j] = part[j];
+    _u8Set.call(out, part, off);
     off += part.length;
   }
   return out;
@@ -502,7 +597,7 @@ export class ServerResponse extends OutgoingMessage {
   write(chunk, encoding, cb) {
     if (typeof encoding === "function") { cb = encoding; encoding = "utf8"; }
     if (this.writableEnded || this.destroyed) return false;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), encoding || "utf8");
+    const buf = _strToBuf(chunk, encoding || "utf8");
     if (this.strictContentLength && this.hasHeader("content-length")) {
       const declared = _parseDigitsStrict(_strictTrimOws(String(this.getHeader("content-length"))));
       if (declared >= 0 && this._bodyBytesWritten + buf.length > declared) {
@@ -515,7 +610,7 @@ export class ServerResponse extends OutgoingMessage {
     if (this.socket && !this.socket.destroyed) {
       if (this._chunked) {
         if (buf.length > 0) {
-          this.socket.write(_concatBuffers([Buffer.from(buf.length.toString(16) + "\\r\\n", "latin1"), buf, Buffer.from("\\r\\n", "latin1")]), undefined, cb);
+          this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(buf.length, 16) + "\\r\\n"), buf, _latin1ToBuf("\\r\\n")]), undefined, cb);
         } else if (typeof cb === "function") {
           globalThis.queueMicrotask(() => cb(null));
         }
@@ -535,7 +630,7 @@ export class ServerResponse extends OutgoingMessage {
       return this;
     }
     const buf = data !== undefined && data !== null
-      ? (Buffer.isBuffer(data) ? data : Buffer.from(String(data), encoding || "utf8"))
+      ? _strToBuf(data, encoding || "utf8")
       : null;
     if (this.strictContentLength && this.hasHeader("content-length")) {
       const declared = _parseDigitsStrict(_strictTrimOws(String(this.getHeader("content-length"))));
@@ -549,7 +644,7 @@ export class ServerResponse extends OutgoingMessage {
       if (this._trailers.length > 0) {
         this._sendHead(null);
         if (buf && buf.length > 0 && this.socket && !this.socket.destroyed) {
-          this.socket.write(_concatBuffers([Buffer.from(buf.length.toString(16) + "\\r\\n", "latin1"), buf, Buffer.from("\\r\\n", "latin1")]));
+          this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(buf.length, 16) + "\\r\\n"), buf, _latin1ToBuf("\\r\\n")]));
         }
       } else {
         this._sendHead(buf ? buf.length : 0);
@@ -559,7 +654,7 @@ export class ServerResponse extends OutgoingMessage {
       }
     } else if (buf && buf.length > 0 && this.socket && !this.socket.destroyed) {
       if (this._chunked) {
-        this.socket.write(_concatBuffers([Buffer.from(buf.length.toString(16) + "\\r\\n", "latin1"), buf, Buffer.from("\\r\\n", "latin1")]));
+        this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(buf.length, 16) + "\\r\\n"), buf, _latin1ToBuf("\\r\\n")]));
       } else {
         this.socket.write(buf);
       }
@@ -747,7 +842,7 @@ function _parseChunkedBody(buf, maxTrailerBytes) {
     if (scanned.error) return { error: true, code: "HPE_INVALID_CHUNK_SIZE" };
     if (scanned.end === -1) return { done: false, chunks, consumed: off, trailers: null };
     const lineEnd = scanned.end;
-    const sizeLine = buf.subarray(off, lineEnd).toString("latin1");
+    const sizeLine = _bufToLatin1(buf.subarray(off, lineEnd));
     const size = _validateChunkSizeLine(sizeLine);
     if (size < 0) return { error: true, code: "HPE_INVALID_CHUNK_SIZE" };
     off = lineEnd + 2;
@@ -765,7 +860,7 @@ function _parseChunkedBody(buf, maxTrailerBytes) {
         }
         trailerBytes += (tlEnd - off) + 2;
         if (trailerBytes > limit) return { error: true, code: "HPE_HEADER_OVERFLOW" };
-        const tline = buf.subarray(off, tlEnd).toString("latin1");
+        const tline = _bufToLatin1(buf.subarray(off, tlEnd));
         const colon = _strIndexOf.call(tline, ":");
         if (colon <= 0) return { error: true, code: "HPE_INVALID_HEADER_TOKEN" };
         const tname = _strSlice.call(tline, 0, colon);
@@ -1061,7 +1156,10 @@ function _normalizeRequestArgs(url, options, cb, defaultProtocol, defaultPort, d
   if (agent && agent.protocol && agent.protocol !== expectedProto) {
     throw _makeErr("Protocol \\"" + expectedProto + "\\" not supported. Expected \\"" + agent.protocol + "\\"", "ERR_INVALID_PROTOCOL", TypeError);
   }
-  const host = _ownVal(opts, "hostname") || _ownVal(opts, "host") || "localhost";
+  let host = String(_ownVal(opts, "hostname") || _ownVal(opts, "host") || "localhost");
+  if (host.length >= 2 && _strCharCodeAt.call(host, 0) === 91 && _strCharCodeAt.call(host, host.length - 1) === 93) {
+    host = _strSlice.call(host, 1, host.length - 1);
+  }
   const portRaw = _ownVal(opts, "port");
   const port = portRaw !== undefined ? Number(portRaw) : defaultPort;
   const methodRaw = _ownVal(opts, "method");
@@ -1070,7 +1168,7 @@ function _normalizeRequestArgs(url, options, cb, defaultProtocol, defaultPort, d
   const path = pathRaw ? String(pathRaw) : "/";
   const authOpt = _ownVal(opts, "auth");
   if (typeof authOpt === "string" && authOpt) auth = authOpt;
-  return { opts, agent, host: String(host), port, method, path, cb, auth };
+  return { opts, agent, host, port, method, path, cb, auth };
 }
 
 export class ClientRequest extends OutgoingMessage {
@@ -1255,13 +1353,13 @@ export class ClientRequest extends OutgoingMessage {
     };
     const onData = (chunk) => {
       if (done) return;
-      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const b = _strToBuf(chunk, "utf8");
       rawBuf = rawBuf.length === 0 ? b : _concatBuffers([rawBuf, b]);
       while (!done && !this.destroyed) {
         if (!activeRes) {
           const headEnd = _findHeaderEnd(rawBuf);
           if (headEnd === -1) return;
-          const headStr = rawBuf.subarray(0, headEnd).toString("latin1");
+          const headStr = _bufToLatin1(rawBuf.subarray(0, headEnd));
           rawBuf = rawBuf.subarray(headEnd + 4);
           const parsed = _parseHeaderBlock(headStr);
           if (parsed.error) { abortResponse(parsed.code || "HPE_INVALID_HEADER_TOKEN"); return; }
@@ -1463,11 +1561,11 @@ export class ClientRequest extends OutgoingMessage {
     if (this._chunkedOut) {
       this.socket.write(head, "latin1");
       if (body.length > 0) {
-        this.socket.write(_concatBuffers([Buffer.from(body.length.toString(16) + "\\r\\n", "latin1"), body, Buffer.from("\\r\\n", "latin1")]));
+        this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(body.length, 16) + "\\r\\n"), body, _latin1ToBuf("\\r\\n")]));
       }
       this.socket.write(this._chunkedTerminator(), "latin1");
     } else if (body.length > 0) {
-      this.socket.write(_concatBuffers([Buffer.from(head, "latin1"), body]));
+      this.socket.write(_concatBuffers([_latin1ToBuf(head), body]));
     } else {
       this.socket.write(head, "latin1");
     }
@@ -1495,7 +1593,7 @@ export class ClientRequest extends OutgoingMessage {
       const buf = chunks[i];
       if (buf.length === 0) continue;
       if (this._chunkedOut) {
-        this.socket.write(_concatBuffers([Buffer.from(buf.length.toString(16) + "\\r\\n", "latin1"), buf, Buffer.from("\\r\\n", "latin1")]));
+        this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(buf.length, 16) + "\\r\\n"), buf, _latin1ToBuf("\\r\\n")]));
       } else {
         this.socket.write(buf);
       }
@@ -1513,10 +1611,10 @@ export class ClientRequest extends OutgoingMessage {
   write(chunk, encoding, cb) {
     if (typeof encoding === "function") { cb = encoding; encoding = "utf8"; }
     if (this._ended || this.destroyed) return false;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), encoding || "utf8");
+    const buf = _strToBuf(chunk, encoding || "utf8");
     if (this.headersSent && this.socket && !this.socket.destroyed) {
       if (this._chunkedOut) {
-        if (buf.length > 0) this.socket.write(_concatBuffers([Buffer.from(buf.length.toString(16) + "\\r\\n", "latin1"), buf, Buffer.from("\\r\\n", "latin1")]));
+        if (buf.length > 0) this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(buf.length, 16) + "\\r\\n"), buf, _latin1ToBuf("\\r\\n")]));
       } else if (buf.length > 0) {
         this.socket.write(buf);
       }
@@ -1665,7 +1763,7 @@ export class Server extends net.Server {
     armHdrTimer();
     const onData = (chunk) => {
       if (detached || sock.destroyed) return;
-      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const b = _strToBuf(chunk, "utf8");
       rawBuf = rawBuf.length === 0 ? b : _concatBuffers([rawBuf, b]);
       while (!detached && !sock.destroyed) {
         if (!activeReq) {
@@ -1678,7 +1776,7 @@ export class Server extends net.Server {
           if (headEnd + 4 > _effectiveMaxHeaderSize(this.maxHeaderSize)) { failParse("HPE_HEADER_OVERFLOW", "Header overflow"); return; }
           clearHdrTimer();
           this._idleSockets.delete(sock);
-          const headStr = rawBuf.subarray(0, headEnd).toString("latin1");
+          const headStr = _bufToLatin1(rawBuf.subarray(0, headEnd));
           rawBuf = rawBuf.subarray(headEnd + 4);
           const parsed = _parseHeaderBlock(headStr);
           if (parsed.error) { failParse(parsed.code || "HPE_INVALID_HEADER_TOKEN", "Invalid header token"); return; }
@@ -1906,6 +2004,7 @@ export default {
 pub const MOD_NODE_HTTPS_JS: str = """
 import { Agent as HttpAgent, ClientRequest, Server as HttpServer } from "node:http";
 import tls from "node:tls";
+import crypto from "node:crypto";
 
 const _httpsKeys = Object.keys;
 function _httpsOwn(obj, key) {
@@ -2030,6 +2129,24 @@ export class Server extends HttpServer {
     super(options, requestListener);
     this._tlsOptions = _httpsOwnCopy(options, true);
     this._sniContexts = new Map();
+    const ticketOpt = _httpsOwn(options, "ticketKeys");
+    if (ticketOpt !== undefined) {
+      if (!ArrayBuffer.isView(ticketOpt) || ticketOpt.byteLength !== 48) {
+        const err = new RangeError("Ticket keys must be a 48-byte Buffer");
+        err.code = "ERR_OUT_OF_RANGE";
+        throw err;
+      }
+      const tb = new Uint8Array(ticketOpt.buffer, ticketOpt.byteOffset, ticketOpt.byteLength);
+      this._ticketKeys = Buffer.alloc(48);
+      for (let i = 0; i < 48; i++) this._ticketKeys[i] = tb[i];
+    } else {
+      this._ticketKeys = crypto.randomBytes(48);
+    }
+    const handleTls = tls.Server && tls.Server.prototype && tls.Server.prototype[Symbol.for("vael.tls.serverConnect")];
+    this.on("connection", (sock) => {
+      if (typeof handleTls === "function") handleTls.call(this, sock);
+      this.emit("secureConnection", sock);
+    });
   }
   listen(portOrOpts, host, backlog, cb) {
     const isPath = typeof portOrOpts === "string" || (portOrOpts && typeof portOrOpts === "object" && _httpsOwn(portOrOpts, "path") !== undefined);
@@ -2293,18 +2410,286 @@ function _transformForTimeout(code) {
   return out;
 }
 
+function _rejectDynamicImport(_specifier) {
+  return Promise.reject(_makeErr("A dynamic import callback was not specified.", "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING", TypeError));
+}
+if (!Object.prototype.hasOwnProperty.call(globalThis, "__vaelVmRejectImport")) {
+  Object.defineProperty(globalThis, "__vaelVmRejectImport", {
+    value: _rejectDynamicImport,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+}
+
+const _VM_EXPR_KEYWORDS = new Set([
+  "return", "case", "throw", "in", "of", "instanceof", "typeof", "void",
+  "delete", "new", "yield", "await", "export", "default",
+]);
+const _VM_STMT_COND_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const _VM_BLOCK_KEYWORDS = new Set(["else", "do", "try", "finally"]);
+
+function _vmScanBody(code, rewriteImport, isParam) {
+  const isIdentStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const isIdentChar = (c) => isIdentStart(c) || (c >= 48 && c <= 57);
+  let i = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  const templateBraceStack = [];
+  const parenStack = [];
+  const braceIsExprStack = [];
+  const pendingExprBodyStack = [];
+  let prevTok = "start";
+  let out = "";
+  let lastCopied = 0;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) { i++; continue; }
+    if (c === 47 && i + 1 < code.length && code.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < code.length && code.charCodeAt(i) !== 10) i++;
+      continue;
+    }
+    if (c === 47 && i + 1 < code.length && code.charCodeAt(i + 1) === 42) {
+      i += 2;
+      while (i + 1 < code.length && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+      if (i + 1 >= code.length) throw new SyntaxError(isParam ? "Unterminated comment in parameter" : "Unterminated comment");
+      i += 2;
+      continue;
+    }
+    if (c === 39 || c === 34) {
+      const q = c;
+      i++;
+      let closed = false;
+      while (i < code.length) {
+        const sc = code.charCodeAt(i);
+        if (sc === 92) { i += 2; continue; }
+        if (sc === q) { i++; closed = true; break; }
+        i++;
+      }
+      if (isParam && !closed) throw new SyntaxError("Unterminated string in parameter");
+      prevTok = "val";
+      continue;
+    }
+    if (c === 96) {
+      i++;
+      let closed = false;
+      while (i < code.length) {
+        const tc = code.charCodeAt(i);
+        if (tc === 92) { i += 2; continue; }
+        if (tc === 96) { i++; closed = true; prevTok = "val"; break; }
+        if (tc === 36 && i + 1 < code.length && code.charCodeAt(i + 1) === 123) {
+          templateBraceStack.push(braceDepth);
+          braceIsExprStack.push(true);
+          braceDepth++;
+          i += 2;
+          closed = true;
+          prevTok = "exprOp";
+          break;
+        }
+        i++;
+      }
+      if (isParam && !closed) throw new SyntaxError("Unterminated template literal in parameter");
+      continue;
+    }
+    if (c === 47 && (prevTok === "start" || prevTok === "exprOp")) {
+      i++;
+      let inClass = false;
+      let closed = false;
+      while (i < code.length) {
+        const rc = code.charCodeAt(i);
+        if (rc === 92) { i += 2; continue; }
+        if (rc === 91) { inClass = true; i++; continue; }
+        if (rc === 93) { inClass = false; i++; continue; }
+        if (rc === 47 && !inClass) {
+          i++;
+          closed = true;
+          while (i < code.length && isIdentChar(code.charCodeAt(i))) i++;
+          break;
+        }
+        if (rc === 10 || rc === 13) break;
+        i++;
+      }
+      if (isParam && !closed) throw new SyntaxError("Unterminated regular expression in parameter");
+      prevTok = "val";
+      continue;
+    }
+    if (c === 123) {
+      const isExpr = prevTok === "exprOp";
+      let isFnOrClassBody = false;
+      if (pendingExprBodyStack.length > 0) {
+        const top = pendingExprBodyStack[pendingExprBodyStack.length - 1];
+        if (top.b === braceDepth && top.p === parenStack.length && top.k === bracketDepth) {
+          isFnOrClassBody = true;
+          pendingExprBodyStack.pop();
+        }
+      }
+      braceIsExprStack.push(isExpr || isFnOrClassBody);
+      braceDepth++;
+      i++;
+      prevTok = isExpr ? "exprOp" : "start";
+      continue;
+    }
+    if (c === 125) {
+      if (braceDepth === 0) {
+        throw new SyntaxError(isParam ? "Invalid parameter name" : "Unexpected token '}'");
+      }
+      braceDepth--;
+      while (pendingExprBodyStack.length > 0 && pendingExprBodyStack[pendingExprBodyStack.length - 1].b > braceDepth) {
+        pendingExprBodyStack.pop();
+      }
+      const wasExpr = braceIsExprStack.length > 0 ? braceIsExprStack.pop() : false;
+      i++;
+      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
+        templateBraceStack.pop();
+        let closed = false;
+        while (i < code.length) {
+          const tc = code.charCodeAt(i);
+          if (tc === 92) { i += 2; continue; }
+          if (tc === 96) { i++; closed = true; prevTok = "val"; break; }
+          if (tc === 36 && i + 1 < code.length && code.charCodeAt(i + 1) === 123) {
+            templateBraceStack.push(braceDepth);
+            braceIsExprStack.push(true);
+            braceDepth++;
+            i += 2;
+            closed = true;
+            prevTok = "exprOp";
+            break;
+          }
+          i++;
+        }
+        if (isParam && !closed) throw new SyntaxError("Unterminated template literal in parameter");
+        continue;
+      }
+      prevTok = wasExpr ? "val" : "start";
+      continue;
+    }
+    if (isIdentStart(c)) {
+      let j = i + 1;
+      while (j < code.length && isIdentChar(code.charCodeAt(j))) j++;
+      const word = code.slice(i, j);
+      if (isParam && (word === "__vaelVmRejectImport" || word === "__vaelVmDeadline")) {
+        throw new SyntaxError("Invalid parameter name");
+      }
+      if (rewriteImport && word === "import" && prevTok !== "dot") {
+        const nextIdx = _vmSkipWsComments(code, j);
+        if (nextIdx < code.length && code.charCodeAt(nextIdx) === 40) {
+          out += code.slice(lastCopied, i) + "__vaelVmRejectImport";
+          lastCopied = j;
+        }
+      }
+      const wasExprOp = prevTok === "exprOp";
+      if ((word === "function" || word === "class") && wasExprOp) {
+        const nextIdx = _vmSkipWsComments(code, j);
+        const nc = nextIdx < code.length ? code.charCodeAt(nextIdx) : 0;
+        if (nc !== 58 && nc !== 44 && nc !== 125 && nc !== 41 && nc !== 59) {
+          pendingExprBodyStack.push({ b: braceDepth, p: parenStack.length, k: bracketDepth });
+        }
+      }
+      if (prevTok === "dot") prevTok = "val";
+      else if (word === "async" && wasExprOp) {
+        const nextIdx = _vmSkipWsComments(code, j);
+        if (code.slice(nextIdx, nextIdx + 8) === "function" && (nextIdx + 8 >= code.length || !isIdentChar(code.charCodeAt(nextIdx + 8)))) {
+          prevTok = "exprOp";
+        } else {
+          prevTok = "val";
+        }
+      }
+      else if (_VM_STMT_COND_KEYWORDS.has(word)) prevTok = "stmtKw";
+      else if (_VM_BLOCK_KEYWORDS.has(word)) prevTok = "start";
+      else if (_VM_EXPR_KEYWORDS.has(word)) prevTok = "exprOp";
+      else prevTok = "val";
+      i = j;
+      continue;
+    }
+    if (c >= 48 && c <= 57) {
+      i++;
+      while (i < code.length && (isIdentChar(code.charCodeAt(i)) || code.charCodeAt(i) === 46)) i++;
+      prevTok = "val";
+      continue;
+    }
+    if (c === 46) {
+      prevTok = "dot";
+      i++;
+      continue;
+    }
+    if (c === 40) {
+      parenStack.push(prevTok === "stmtKw");
+      prevTok = "exprOp";
+      i++;
+      continue;
+    }
+    if (c === 41) {
+      if (isParam && parenStack.length === 0) throw new SyntaxError("Invalid parameter name");
+      const wasStmtCond = parenStack.length > 0 ? parenStack.pop() : false;
+      prevTok = wasStmtCond ? "start" : "val";
+      i++;
+      continue;
+    }
+    if (c === 91) {
+      bracketDepth++;
+      prevTok = "exprOp";
+      i++;
+      continue;
+    }
+    if (c === 93) {
+      if (isParam && bracketDepth === 0) throw new SyntaxError("Invalid parameter name");
+      if (bracketDepth > 0) bracketDepth--;
+      prevTok = "val";
+      i++;
+      continue;
+    }
+    if (c === 59) {
+      while (pendingExprBodyStack.length > 0) {
+        const top = pendingExprBodyStack[pendingExprBodyStack.length - 1];
+        if (top.b === braceDepth && top.p === parenStack.length && top.k === bracketDepth) {
+          pendingExprBodyStack.pop();
+        } else {
+          break;
+        }
+      }
+      prevTok = "start";
+      i++;
+      continue;
+    }
+    if ((c === 43 || c === 45) && i + 1 < code.length && code.charCodeAt(i + 1) === c) {
+      prevTok = prevTok === "val" ? "val" : "exprOp";
+      i += 2;
+      continue;
+    }
+    prevTok = "exprOp";
+    i++;
+  }
+  if (isParam) {
+    if (parenStack.length !== 0 || braceDepth !== 0 || bracketDepth !== 0 || templateBraceStack.length !== 0) {
+      throw new SyntaxError("Invalid parameter name");
+    }
+  } else if (braceDepth !== 0 || templateBraceStack.length !== 0) {
+    throw new SyntaxError("Unexpected end of input");
+  }
+  if (rewriteImport && lastCopied > 0) {
+    return out + code.slice(lastCopied);
+  }
+  return code;
+}
+
+function _vmValidateParam(param) {
+  _vmScanBody(param, false, true);
+}
+
 export function runInThisContext(code, options) {
   const opts = _validateOptions(options, true);
   const filename = _getDataOption(opts, "filename") || "evalmachine.<anonymous>";
   const displayErrors = _getDataOption(opts, "displayErrors");
   const timeout = _getDataOption(opts, "timeout");
   try {
+    const src = _vmScanBody(String(code), true);
     if (timeout !== undefined) {
-      const transformed = _transformForTimeout(String(code));
+      const transformed = _transformForTimeout(src);
       const deadline = Date.now() + timeout;
       return (function (__vaelVmDeadline) { return eval(transformed); })(deadline);
     }
-    return (0, eval)(String(code));
+    return (0, eval)(src);
   } catch (err) {
     throw _attachLocation(err, filename, displayErrors);
   }
@@ -2330,30 +2715,31 @@ export function runInContext(code, contextifiedObject, options) {
     }
   }
   for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === "__vaelVmRejectImport" || keys[i] === "__vaelVmDeadline") continue;
     paramNames.push(keys[i]);
     paramVals.push(contextifiedObject[keys[i]]);
   }
-  const src = String(code);
-  const ctxTimeout = _getDataOption(opts, "timeout");
-  let fn;
-  let callVals = paramVals;
-  if (ctxTimeout !== undefined) {
-    const transformed = _transformForTimeout(src);
-    const names2 = paramNames.concat(["__vaelVmDeadline"]);
-    try {
-      fn = new Function(...names2, "return (" + transformed + ");");
-    } catch (_exprErr) {
-      fn = new Function(...names2, transformed);
-    }
-    callVals = paramVals.concat([Date.now() + ctxTimeout]);
-  } else {
-    try {
-      fn = new Function(...paramNames, "return (" + src + ");");
-    } catch (_exprErr) {
-      fn = new Function(...paramNames, src);
-    }
-  }
   try {
+    const src = _vmScanBody(String(code), true);
+    const ctxTimeout = _getDataOption(opts, "timeout");
+    let fn;
+    let callVals = paramVals;
+    if (ctxTimeout !== undefined) {
+      const transformed = _transformForTimeout(src);
+      const names2 = paramNames.concat(["__vaelVmDeadline"]);
+      try {
+        fn = new Function(...names2, "return (" + transformed + ");");
+      } catch (_exprErr) {
+        fn = new Function(...names2, transformed);
+      }
+      callVals = paramVals.concat([Date.now() + ctxTimeout]);
+    } else {
+      try {
+        fn = new Function(...paramNames, "return (" + src + ");");
+      } catch (_exprErr) {
+        fn = new Function(...paramNames, src);
+      }
+    }
     return fn.apply(contextifiedObject, callVals);
   } catch (err) {
     if (err && typeof err === "object" && meta && meta.name && typeof err.stack === "string" && !err.stack.includes(meta.name)) {
@@ -2404,7 +2790,13 @@ export function compileFunction(code, params = [], options = {}) {
     }
   }
   // Validate syntax directly as a FunctionBody (prevents wrapper breakouts!)
-  const directFn = new Function(...params, code);
+  const safeParams = [];
+  for (let i = 0; i < params.length; i++) {
+    _vmValidateParam(params[i]);
+    safeParams.push(_vmScanBody(params[i], true));
+  }
+  const safeCode = _vmScanBody(code, true);
+  const directFn = new Function(...safeParams, safeCode);
   if (!parsingContext && extObjs.length === 0) {
     return directFn;
   }
@@ -2416,6 +2808,7 @@ export function compileFunction(code, params = [], options = {}) {
       scopeVals.push(undefined);
     }
     for (const k of Object.keys(parsingContext)) {
+      if (k === "__vaelVmRejectImport" || k === "__vaelVmDeadline") continue;
       if (!params.includes(k)) {
         scopeKeys.push(k);
         scopeVals.push(parsingContext[k]);
@@ -2424,13 +2817,14 @@ export function compileFunction(code, params = [], options = {}) {
   }
   for (let i = 0; i < extObjs.length; i++) {
     for (const k of Object.keys(extObjs[i])) {
+      if (k === "__vaelVmRejectImport" || k === "__vaelVmDeadline") continue;
       if (!params.includes(k) && !scopeKeys.includes(k)) {
         scopeKeys.push(k);
         scopeVals.push(extObjs[i][k]);
       }
     }
   }
-  const bound = new Function(...scopeKeys, ...params, code);
+  const bound = new Function(...scopeKeys, ...safeParams, safeCode);
   return function (...args) {
     return bound.apply(this, scopeVals.concat(args));
   };
@@ -5490,6 +5884,62 @@ export class BlockList {
   }
 }
 
+const _netStrLower = String.prototype.toLowerCase;
+const _netStrCharCodeAt = String.prototype.charCodeAt;
+const _netUint8Array = Uint8Array;
+const _netSetProto = Object.setPrototypeOf;
+const _netBufProto = Buffer.prototype;
+
+function _netAllocBuf(n) {
+  return _netSetProto(new _netUint8Array(n), _netBufProto);
+}
+
+function _netToBuf(data, encoding) {
+  if (Buffer.isBuffer(data)) return data;
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const s = String(data);
+  const enc = encoding ? _netStrLower.call(String(encoding)) : "utf8";
+  if (enc === "latin1" || enc === "binary") {
+    const out = _netAllocBuf(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = _netStrCharCodeAt.call(s, i) & 0xff;
+    return out;
+  }
+  if (enc === "utf8" || enc === "utf-8") {
+    const bytes = [];
+    for (let i = 0; i < s.length; i++) {
+      const c = _netStrCharCodeAt.call(s, i);
+      if (c < 0x80) {
+        bytes[bytes.length] = c;
+      } else if (c < 0x800) {
+        bytes[bytes.length] = 0xc0 | (c >> 6);
+        bytes[bytes.length] = 0x80 | (c & 0x3f);
+      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const c2 = _netStrCharCodeAt.call(s, i + 1);
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+          i++;
+          const cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+          bytes[bytes.length] = 0xf0 | (cp >> 18);
+          bytes[bytes.length] = 0x80 | ((cp >> 12) & 0x3f);
+          bytes[bytes.length] = 0x80 | ((cp >> 6) & 0x3f);
+          bytes[bytes.length] = 0x80 | (cp & 0x3f);
+        } else {
+          bytes[bytes.length] = 0xef;
+          bytes[bytes.length] = 0xbf;
+          bytes[bytes.length] = 0xbd;
+        }
+      } else {
+        bytes[bytes.length] = 0xe0 | (c >> 12);
+        bytes[bytes.length] = 0x80 | ((c >> 6) & 0x3f);
+        bytes[bytes.length] = 0x80 | (c & 0x3f);
+      }
+    }
+    const out = _netAllocBuf(bytes.length);
+    for (let i = 0; i < bytes.length; i++) out[i] = bytes[i];
+    return out;
+  }
+  return Buffer.from(s, enc);
+}
+
 // In-process loopback socket fabric
 const _listeningServers = new Set();
 let _nextEphemeralPort = 49152;
@@ -5565,7 +6015,42 @@ export class Socket extends EventEmitter {
       recvQueue: [],
       pendingWrites: [],
       ended: false,
+      pendingEnd: false,
+      drainScheduled: false,
     });
+  }
+  _scheduleDrain() {
+    const st = _socketState.get(this);
+    if (!st || st.drainScheduled || st.paused || this.destroyed) return;
+    if (st.recvQueue.length === 0 && !st.pendingEnd) return;
+    st.drainScheduled = true;
+    globalThis.queueMicrotask(() => {
+      st.drainScheduled = false;
+      if (st.paused || this.destroyed) return;
+      while (st.recvQueue.length > 0 && !st.paused && !this.destroyed && this.listenerCount("data") > 0) {
+        this.emit("data", st.recvQueue.shift());
+      }
+      if (st.pendingEnd && st.recvQueue.length === 0 && !st.paused && !this.destroyed && !st.ended) {
+        st.pendingEnd = false;
+        st.ended = true;
+        this.readyState = "writeOnly";
+        this.emit("end");
+        this.destroy();
+      }
+    });
+  }
+  on(event, fn) {
+    super.on(event, fn);
+    if (event === "data") this._scheduleDrain();
+    return this;
+  }
+  addListener(event, fn) {
+    return this.on(event, fn);
+  }
+  once(event, fn) {
+    super.once(event, fn);
+    if (event === "data") this._scheduleDrain();
+    return this;
   }
   get bufferSize() {
     const st = _socketState.get(this);
@@ -5592,8 +6077,8 @@ export class Socket extends EventEmitter {
     this._armTimer();
     this.bytesRead += buf.length;
     const payload = st.encoding ? buf.toString(st.encoding) : buf;
-    if (st.paused) {
-      st.recvQueue.push(payload);
+    if (st.paused || this.listenerCount("data") === 0) {
+      st.recvQueue[st.recvQueue.length] = payload;
     } else {
       this.emit("data", payload);
     }
@@ -5601,6 +6086,10 @@ export class Socket extends EventEmitter {
   _deliverEnd() {
     const st = _socketState.get(this);
     if (this.destroyed || st.ended) return;
+    if (st.paused || st.recvQueue.length > 0) {
+      st.pendingEnd = true;
+      return;
+    }
     st.ended = true;
     this.readyState = "writeOnly";
     this.emit("end");
@@ -5638,7 +6127,7 @@ export class Socket extends EventEmitter {
         }
       }
       const targetPort = Number(opts.port || 0);
-      if (!opts.path && resolvedHost) this.autoSelectFamilyAttemptedAddresses.push(String(resolvedHost) + ":" + targetPort);
+      if (!opts.path && resolvedHost) this.autoSelectFamilyAttemptedAddresses[this.autoSelectFamilyAttemptedAddresses.length] = String(resolvedHost) + ":" + targetPort;
       const srv = _findServer(targetPort, resolvedHost, opts.path);
       if (!srv) {
         if (isAttempt && addressList && addressIndex + 1 < addressList.length) {
@@ -5713,12 +6202,21 @@ export class Socket extends EventEmitter {
       }
       if (this.destroyed || serverSock.destroyed) return;
       srv._connections += 1;
-      serverSock.once("close", () => { srv._connections = Math.max(0, srv._connections - 1); });
+      if (srv._netSockets) srv._netSockets.add(serverSock);
+      serverSock.once("close", () => {
+        srv._connections = Math.max(0, srv._connections - 1);
+        if (srv._netSockets) srv._netSockets.delete(serverSock);
+      });
       srv.emit("connection", serverSock);
+      if (serverSock._tlsServerCertPem !== undefined) {
+        this._tlsServerCertPem = serverSock._tlsServerCertPem;
+        delete serverSock._tlsServerCertPem;
+      }
       if (this.destroyed) return;
       this.emit("connect");
       // Flush any writes queued while connecting
-      const queued = clientSt.pendingWrites.splice(0);
+      const queued = clientSt.pendingWrites;
+      clientSt.pendingWrites = [];
       for (let i = 0; i < queued.length; i++) {
         const item = queued[i];
         if (this.destroyed) {
@@ -5730,18 +6228,13 @@ export class Socket extends EventEmitter {
         }
       }
     };
-    globalThis.queueMicrotask(() => {
-      if (this.destroyed) return;
-      if (opts.path) {
-        finishConnect(opts.path, 4);
-        return;
-      }
+    if (!opts.path && typeof opts.lookup === "function") {
       const targetHost = opts.host || "localhost";
-      if (typeof opts.lookup === "function") {
-        const useAuto = opts.autoSelectFamily !== false && _defaultAutoSelectFamily;
-        const lookupOpts = { hints: opts.hints || 0, family: opts.family || 0, all: useAuto, verbatim: useAuto };
-        try {
-          opts.lookup(targetHost, lookupOpts, (err, addr, fam) => {
+      const useAuto = opts.autoSelectFamily !== false && _defaultAutoSelectFamily;
+      const lookupOpts = { hints: opts.hints || 0, family: opts.family || 0, all: useAuto, verbatim: useAuto };
+      try {
+        opts.lookup(targetHost, lookupOpts, (err, addr, fam) => {
+          globalThis.queueMicrotask(() => {
             if (this.destroyed) return;
             if (err) { this.destroy(err); return; }
             if (Array.isArray(addr)) {
@@ -5759,11 +6252,19 @@ export class Socket extends EventEmitter {
               finishConnect(addr, fam || 4);
             }
           });
-        } catch (lookupErr) {
-          this.destroy(lookupErr);
-        }
+        });
+      } catch (lookupErr) {
+        globalThis.queueMicrotask(() => { if (!this.destroyed) this.destroy(lookupErr); });
+      }
+      return this;
+    }
+    globalThis.queueMicrotask(() => {
+      if (this.destroyed) return;
+      if (opts.path) {
+        finishConnect(opts.path, 4);
         return;
       }
+      const targetHost = opts.host || "localhost";
       const resolved = targetHost === "localhost" ? "127.0.0.1" : targetHost;
       finishConnect(resolved, isIPv6(resolved) ? 6 : 4);
     });
@@ -5776,9 +6277,9 @@ export class Socket extends EventEmitter {
       if (typeof cb === "function") globalThis.queueMicrotask(() => cb(_netErr("Stream destroyed", "ERR_STREAM_DESTROYED")));
       return false;
     }
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), encoding || "utf8");
+    const buf = _netToBuf(data, encoding || "utf8");
     if (this.connecting) {
-      st.pendingWrites.push({ buf, cb });
+      st.pendingWrites[st.pendingWrites.length] = { buf, cb };
       return true;
     }
     this._armTimer();
@@ -5787,7 +6288,7 @@ export class Socket extends EventEmitter {
     if (peer && !peer.destroyed) {
       const peerSt = _socketState.get(peer);
       if (peerSt && peerSt.paused && buf.length >= 65536) {
-        st.pendingWrites.push({ buf, cb });
+        st.pendingWrites[st.pendingWrites.length] = { buf, cb };
         return false;
       }
       globalThis.queueMicrotask(() => {
@@ -5824,7 +6325,8 @@ export class Socket extends EventEmitter {
       this.readyState = "closed";
       const st = _socketState.get(this);
       if (st.timer) { clearTimeout(st.timer); st.timer = null; }
-      const queued = st.pendingWrites.splice(0);
+      const queued = st.pendingWrites;
+      st.pendingWrites = [];
       for (let i = 0; i < queued.length; i++) {
         if (queued[i].cb) {
           const fn = queued[i].cb;
@@ -5870,6 +6372,13 @@ export class Socket extends EventEmitter {
     while (st.recvQueue.length > 0 && !st.paused && !this.destroyed) {
       this.emit("data", st.recvQueue.shift());
     }
+    if (st.pendingEnd && st.recvQueue.length === 0 && !st.paused && !this.destroyed && !st.ended) {
+      st.pendingEnd = false;
+      st.ended = true;
+      this.readyState = "writeOnly";
+      this.emit("end");
+      this.destroy();
+    }
     return this;
   }
   setEncoding(enc) { _socketState.get(this).encoding = enc || null; return this; }
@@ -5901,6 +6410,7 @@ export class Server extends EventEmitter {
     this.maxConnections = undefined;
     this.connections = undefined;
     this._connections = 0;
+    this._netSockets = new Set();
     this._address = null;
     this._unixPath = null;
     this._ipv6Only = false;
@@ -6003,6 +6513,14 @@ export class Server extends EventEmitter {
     if (typeof cb === "function") globalThis.queueMicrotask(() => cb(null, this._connections));
     return this;
   }
+  closeAllConnections() {
+    if (this._netSockets) {
+      for (const s of Array.from(this._netSockets)) {
+        try { s.destroy(); } catch { /* ignore */ }
+      }
+      this._netSockets.clear();
+    }
+  }
   ref() { return this; }
   unref() { return this; }
 }
@@ -6040,6 +6558,7 @@ export default {
 
 pub const MOD_NODE_TLS_JS: str = """
 import net from "node:net";
+import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { Duplex } from "node:stream";
 
@@ -6110,6 +6629,212 @@ function _pemRawBytes(pem) {
   }
   if (clean.length === 0) return null;
   try { return Buffer.from(clean, "base64"); } catch { return null; }
+}
+const _X509_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function _hexByteUpper(b) {
+  let h = _numToString.call(b & 0xff, 16);
+  if (h.length === 1) h = "0" + h;
+  return _upperAscii(h);
+}
+function _formatFingerprint(algo, raw) {
+  try {
+    const digest = crypto.createHash(algo).update(raw).digest();
+    let out = "";
+    for (let i = 0; i < digest.length; i++) {
+      if (i > 0) out += ":";
+      out += _hexByteUpper(digest[i]);
+    }
+    return out;
+  } catch {
+    return "";
+  }
+}
+function _readDerElem(bytes, pos, limit) {
+  if (pos >= limit) return null;
+  const tag = bytes[pos++];
+  if (pos >= limit) return null;
+  const first = bytes[pos++];
+  let len = 0;
+  if ((first & 0x80) === 0) {
+    len = first;
+  } else {
+    const n = first & 0x7f;
+    if (n === 0 || n > 4 || pos + n > limit) return null;
+    for (let i = 0; i < n; i++) len = len * 256 + bytes[pos++];
+  }
+  if (len > limit - pos) return null;
+  const end = pos + len;
+  if (end < pos || end > limit) return null;
+  return { tag, start: pos, end, next: end };
+}
+function _parseX509Name(bytes, start, end) {
+  const out = {};
+  let pos = start;
+  while (pos < end) {
+    const rdn = _readDerElem(bytes, pos, end);
+    if (!rdn) break;
+    let rPos = rdn.start;
+    while (rPos < rdn.end) {
+      const atv = _readDerElem(bytes, rPos, rdn.end);
+      if (!atv) break;
+      const oid = _readDerElem(bytes, atv.start, atv.end);
+      const val = oid ? _readDerElem(bytes, oid.next, atv.end) : null;
+      if (oid && val && oid.tag === 0x06) {
+        const olen = oid.end - oid.start;
+        let key = null;
+        if (olen === 3 && bytes[oid.start] === 0x55 && bytes[oid.start + 1] === 0x04) {
+          const attr = bytes[oid.start + 2];
+          if (attr === 3) key = "CN";
+          else if (attr === 6) key = "C";
+          else if (attr === 7) key = "L";
+          else if (attr === 8) key = "ST";
+          else if (attr === 10) key = "O";
+          else if (attr === 11) key = "OU";
+        }
+        if (key) out[key] = _bytesToLatin1(bytes.subarray(val.start, val.end));
+      }
+      rPos = atv.next;
+    }
+    pos = rdn.next;
+  }
+  return out;
+}
+function _parseDigits2(s, i) {
+  return (_tlsStrCharCodeAt.call(s, i) - 48) * 10 + (_tlsStrCharCodeAt.call(s, i + 1) - 48);
+}
+function _formatX509Time(bytes, start, end, tag) {
+  const s = _bytesToLatin1(bytes.subarray(start, end));
+  let year;
+  let off;
+  if (tag === 0x17 && s.length >= 12) {
+    const yy = _parseDigits2(s, 0);
+    year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    off = 2;
+  } else if (tag === 0x18 && s.length >= 14) {
+    year = _parseDigits2(s, 0) * 100 + _parseDigits2(s, 2);
+    off = 4;
+  } else {
+    return "Jan  1 00:00:00 1970 GMT";
+  }
+  const mon = _parseDigits2(s, off);
+  const dd = _parseDigits2(s, off + 2);
+  const hh = _tlsStrSlice.call(s, off + 4, off + 6);
+  const mm = _tlsStrSlice.call(s, off + 6, off + 8);
+  const ss = _tlsStrSlice.call(s, off + 8, off + 10);
+  const monStr = (mon >= 1 && mon <= 12) ? _X509_MONTHS[mon - 1] : "Jan";
+  const ddStr = dd < 10 ? " " + dd : "" + dd;
+  return monStr + " " + ddStr + " " + hh + ":" + mm + ":" + ss + " " + year + " GMT";
+}
+function _parseX509San(bytes, start, end) {
+  const seq = _readDerElem(bytes, start, end);
+  if (!seq || seq.tag !== 0x30) return "";
+  let out = "";
+  let pos = seq.start;
+  while (pos < seq.end) {
+    const e = _readDerElem(bytes, pos, seq.end);
+    if (!e) break;
+    let item = "";
+    if (e.tag === 0x81) {
+      item = "email:" + _bytesToLatin1(bytes.subarray(e.start, e.end));
+    } else if (e.tag === 0x82) {
+      item = "DNS:" + _bytesToLatin1(bytes.subarray(e.start, e.end));
+    } else if (e.tag === 0x86) {
+      item = "URI:" + _bytesToLatin1(bytes.subarray(e.start, e.end));
+    } else if (e.tag === 0x87) {
+      const n = e.end - e.start;
+      if (n === 4) {
+        item = "IP Address:" + bytes[e.start] + "." + bytes[e.start + 1] + "." + bytes[e.start + 2] + "." + bytes[e.start + 3];
+      } else if (n === 16) {
+        let ip6 = "";
+        for (let i = 0; i < 16; i += 2) {
+          if (i > 0) ip6 += ":";
+          ip6 += _numToString.call((bytes[e.start + i] << 8) | bytes[e.start + i + 1], 16);
+        }
+        item = "IP Address:" + ip6;
+      }
+    }
+    if (item) out += (out.length > 0 ? ", " : "") + item;
+    pos = e.next;
+  }
+  return out;
+}
+function _parseX509Cert(pem) {
+  const raw = _pemRawBytes(pem);
+  if (!raw || raw.length === 0) return {};
+  const cert = {
+    subject: {},
+    issuer: {},
+    raw: Buffer.from(raw),
+    fingerprint: _formatFingerprint("sha1", raw),
+    fingerprint256: _formatFingerprint("sha256", raw),
+    fingerprint512: _formatFingerprint("sha512", raw),
+  };
+  const outer = _readDerElem(raw, 0, raw.length);
+  if (!outer || outer.tag !== 0x30) return cert;
+  const tbs = _readDerElem(raw, outer.start, outer.end);
+  if (!tbs || tbs.tag !== 0x30) return cert;
+  let pos = tbs.start;
+  let elem = _readDerElem(raw, pos, tbs.end);
+  if (elem && elem.tag === 0xa0) {
+    pos = elem.next;
+    elem = _readDerElem(raw, pos, tbs.end);
+  }
+  if (elem && elem.tag === 0x02) {
+    let sStart = elem.start;
+    if (elem.end - sStart > 1 && raw[sStart] === 0) sStart++;
+    let serial = "";
+    for (let i = sStart; i < elem.end; i++) serial += _hexByteUpper(raw[i]);
+    cert.serialNumber = serial;
+    pos = elem.next;
+  }
+  const sigAlg = _readDerElem(raw, pos, tbs.end);
+  if (sigAlg) pos = sigAlg.next;
+  const issuerEl = _readDerElem(raw, pos, tbs.end);
+  if (issuerEl && issuerEl.tag === 0x30) {
+    cert.issuer = _parseX509Name(raw, issuerEl.start, issuerEl.end);
+    pos = issuerEl.next;
+  }
+  const validityEl = _readDerElem(raw, pos, tbs.end);
+  if (validityEl && validityEl.tag === 0x30) {
+    const nb = _readDerElem(raw, validityEl.start, validityEl.end);
+    const na = nb ? _readDerElem(raw, nb.next, validityEl.end) : null;
+    if (nb) cert.valid_from = _formatX509Time(raw, nb.start, nb.end, nb.tag);
+    if (na) cert.valid_to = _formatX509Time(raw, na.start, na.end, na.tag);
+    pos = validityEl.next;
+  }
+  const subjectEl = _readDerElem(raw, pos, tbs.end);
+  if (subjectEl && subjectEl.tag === 0x30) {
+    cert.subject = _parseX509Name(raw, subjectEl.start, subjectEl.end);
+    pos = subjectEl.next;
+  }
+  const spkiEl = _readDerElem(raw, pos, tbs.end);
+  if (spkiEl) pos = spkiEl.next;
+  while (pos < tbs.end) {
+    const extWrap = _readDerElem(raw, pos, tbs.end);
+    if (!extWrap) break;
+    if (extWrap.tag === 0xa3) {
+      const extSeq = _readDerElem(raw, extWrap.start, extWrap.end);
+      if (extSeq && extSeq.tag === 0x30) {
+        let ePos = extSeq.start;
+        while (ePos < extSeq.end) {
+          const ext = _readDerElem(raw, ePos, extSeq.end);
+          if (!ext) break;
+          const oid = _readDerElem(raw, ext.start, ext.end);
+          if (oid && oid.tag === 0x06 && oid.end - oid.start === 3 && raw[oid.start] === 0x55 && raw[oid.start + 1] === 0x1d && raw[oid.start + 2] === 0x11) {
+            let vEl = _readDerElem(raw, oid.next, ext.end);
+            if (vEl && vEl.tag === 0x01) vEl = _readDerElem(raw, vEl.next, ext.end);
+            if (vEl && vEl.tag === 0x04) {
+              const san = _parseX509San(raw, vEl.start, vEl.end);
+              if (san) cert.subjectaltname = san;
+            }
+          }
+          ePos = ext.next;
+        }
+      }
+    }
+    pos = extWrap.next;
+  }
+  return cert;
 }
 function _upperAscii(s) {
   let out = "";
@@ -6662,13 +7387,14 @@ export class Server extends net.Server {
       stored[k] = cleanAll[k];
     }
     this._tlsOptions = stored;
-    this._ticketKeys = Buffer.alloc(48);
+    this._ticketKeys = crypto.randomBytes(48);
     const ticketOpt = _tlsOwn(rawOpts, "ticketKeys");
     if (ticketOpt !== undefined) {
       if (!ArrayBuffer.isView(ticketOpt) || ticketOpt.byteLength !== 48) {
         throw _tlsErr("Ticket keys must be a 48-byte Buffer", "ERR_OUT_OF_RANGE", RangeError);
       }
       const tb = new Uint8Array(ticketOpt.buffer, ticketOpt.byteOffset, ticketOpt.byteLength);
+      this._ticketKeys = Buffer.alloc(48);
       for (let i = 0; i < 48; i++) this._ticketKeys[i] = tb[i];
     }
     this._allSockets = new Set();
@@ -6683,24 +7409,27 @@ export class Server extends net.Server {
     this.on("connection", (rawSock) => {
       const serverOpts = this._tlsOptions;
       const tlsSock = new TLSSocket(rawSock, serverOpts);
+      tlsSock.localAddress = rawSock.localAddress;
+      tlsSock.localPort = rawSock.localPort;
+      tlsSock.localFamily = rawSock.localFamily;
+      tlsSock.remoteAddress = rawSock.remoteAddress;
+      tlsSock.remotePort = rawSock.remotePort;
+      tlsSock.remoteFamily = rawSock.remoteFamily;
       const st = _tlsSocketState.get(tlsSock);
       st.connected = true;
       if (rawSock._tlsServername !== undefined) tlsSock.servername = rawSock._tlsServername;
       try { st.cipher = _cipherInfo(_selectCipher(_tlsOwn(serverOpts, "ciphers")), _tlsOwn(serverOpts, "maxVersion") || DEFAULT_MAX_VERSION); } catch { /* validated at listen */ }
       const clientCertPem = typeof rawSock._tlsClientCert === "string" ? rawSock._tlsClientCert : "";
       if (clientCertPem) {
-        const raw = _pemRawBytes(clientCertPem);
-        st.peerCert = { subject: { CN: "localhost" }, issuer: { CN: "localhost" }, subjectaltname: "DNS:localhost, IP Address:127.0.0.1" };
-        if (raw) st.peerCert.raw = raw;
+        st.peerCert = _parseX509Cert(clientCertPem);
       } else {
         st.peerCert = {};
       }
       const serverCertRaw = _tlsOwn(serverOpts, "cert");
       if (serverCertRaw !== undefined) {
         const serverCertPem = _pemToString(serverCertRaw);
-        const raw = _pemRawBytes(serverCertPem);
-        st.localCert = { subject: { CN: "localhost" }, issuer: { CN: "localhost" }, subjectaltname: "DNS:localhost, IP Address:127.0.0.1" };
-        if (raw) st.localCert.raw = raw;
+        rawSock._tlsServerCertPem = serverCertPem;
+        st.localCert = _parseX509Cert(serverCertPem);
       }
       const requestCert = Boolean(_tlsOwn(serverOpts, "requestCert"));
       const sessionKey = typeof rawSock._tlsSessionKey === "string" ? rawSock._tlsSessionKey : "";
@@ -6758,15 +7487,30 @@ export class Server extends net.Server {
       }
       if (!negotiated) tlsSock.alpnProtocol = false;
       this._allSockets.add(tlsSock);
-      rawSock.on("data", (d) => tlsSock.emit("data", d));
-      rawSock.on("end", () => tlsSock.emit("end"));
-      rawSock.on("close", () => { this._allSockets.delete(tlsSock); tlsSock.destroy(); });
+      let tlsSockActivity = false;
+      let clientErrEmitted = false;
+      const maybeEmitClientError = () => {
+        if (clientErrEmitted || tlsSockActivity || rawSock._tlsSessionKey) return;
+        clientErrEmitted = true;
+        if (this.listenerCount("tlsClientError") > 0) {
+          this.emit("tlsClientError", _tlsErr("Client network socket disconnected before secure TLS connection was established", "ECONNRESET"), tlsSock);
+        }
+      };
+      rawSock.on("data", (d) => { tlsSockActivity = true; tlsSock.emit("data", d); });
+      rawSock.on("end", () => { maybeEmitClientError(); tlsSock.emit("end"); });
+      rawSock.on("close", () => { maybeEmitClientError(); this._allSockets.delete(tlsSock); tlsSock.destroy(); });
       rawSock.on("error", (e) => { if (tlsSock.listenerCount("error") > 0) tlsSock.emit("error", e); });
-      tlsSock.write = (data, enc, cb) => rawSock.write(data, enc, cb);
-      tlsSock.end = (data, enc, cb) => rawSock.end(data, enc, cb);
+      tlsSock.write = (data, enc, cb) => { tlsSockActivity = true; return rawSock.write(data, enc, cb); };
+      tlsSock.end = (data, enc, cb) => { tlsSockActivity = true; return rawSock.end(data, enc, cb); };
       const origDestroy = tlsSock.destroy.bind(tlsSock);
       tlsSock.destroy = (err) => { rawSock.destroy(); return origDestroy(err); };
-      this.emit("secureConnection", tlsSock);
+      globalThis.queueMicrotask(() => {
+        try {
+          this.emit("secureConnection", tlsSock);
+        } catch (err) {
+          Promise.reject(err);
+        }
+      });
     });
   }
   listen(portOrOpts, host, backlog, cb) {
@@ -6832,6 +7576,56 @@ export class Server extends net.Server {
   }
 }
 
+Object.defineProperty(Server.prototype, Symbol.for("vael.tls.serverConnect"), {
+  enumerable: false,
+  configurable: false,
+  writable: false,
+  value: function (rawSock) {
+    if (!this || !this._tlsOptions || typeof this._tlsOptions !== "object") return;
+    const serverOpts = this._tlsOptions;
+    const sessionKey = typeof rawSock._tlsSessionKey === "string" ? rawSock._tlsSessionKey : "";
+    if (!sessionKey) return;
+    if (!this._ticketKeys || !ArrayBuffer.isView(this._ticketKeys) || this._ticketKeys.byteLength !== 48) {
+      this._ticketKeys = crypto.randomBytes(48);
+    }
+    const presented = rawSock._tlsSessionPresented === "1";
+    const fingerprint = _ticketFingerprint(this._ticketKeys);
+    const existing = _tlsSessionRegistry.get(sessionKey);
+    if (presented && existing && existing.fingerprint === fingerprint) {
+      existing.reused = true;
+      rawSock.authorized = existing.authorized;
+      rawSock.authorizationError = existing.authorizationError;
+      return;
+    }
+    const requestCert = Boolean(_tlsOwn(serverOpts, "requestCert"));
+    let authorized = true;
+    let authorizationError = null;
+    if (requestCert) {
+      const clientCertPem = typeof rawSock._tlsClientCert === "string"
+        ? rawSock._tlsClientCert
+        : (typeof rawSock._tlsClientCertPem === "string" ? rawSock._tlsClientCertPem : "");
+      if (clientCertPem) {
+        const caRaw2 = _tlsOwn(serverOpts, "ca");
+        const serverCaPem = caRaw2 === undefined ? "" : _pemToString(caRaw2);
+        const trusted = Boolean(serverCaPem) && _trimSpaceString(serverCaPem) === _trimSpaceString(clientCertPem);
+        authorized = trusted;
+        authorizationError = trusted ? null : "DEPTH_ZERO_SELF_SIGNED_CERT";
+      } else {
+        authorized = false;
+        authorizationError = "DEPTH_ZERO_SELF_SIGNED_CERT";
+      }
+    }
+    rawSock.authorized = authorized;
+    rawSock.authorizationError = authorizationError;
+    _mapSetTls.call(_tlsSessionRegistry, sessionKey, {
+      fingerprint,
+      authorized,
+      authorizationError,
+      reused: false,
+    });
+  },
+});
+
 export function createServer(options, secureConnectionListener) {
   return new Server(options, secureConnectionListener);
 }
@@ -6875,7 +7669,8 @@ export function connect(portOrOpts, host, options, cb) {
   if (sessionRaw !== undefined && !ArrayBuffer.isView(sessionRaw)) {
     throw _tlsErr("The session option must be a Buffer", "ERR_INVALID_ARG_TYPE", TypeError);
   }
-  const sock = new TLSSocket(null, opts);
+  const existingSocket = _tlsOwn(opts, "socket");
+  const sock = new TLSSocket(existingSocket || null, opts);
   if (typeof cb === "function") sock.once("secureConnect", cb);
   if (_tlsOwn(opts, "path") !== undefined) {
     globalThis.queueMicrotask(() => sock.destroy(_tlsErr("TLS over Unix domain sockets is not implemented", "ERR_NOT_IMPLEMENTED")));
@@ -6907,6 +7702,9 @@ export function connect(portOrOpts, host, options, cb) {
   let sessionKey = "";
   let sessionPresented = false;
   const initialState = _tlsSocketState.get(sock);
+  if (clientCertPem) {
+    initialState.localCert = _parseX509Cert(clientCertPem);
+  }
   if (sessionRaw !== undefined && sessionRaw.byteLength > 0) {
     sessionPresented = true;
     sessionKey = _pemToString(sessionRaw);
@@ -6919,15 +7717,17 @@ export function connect(portOrOpts, host, options, cb) {
     sessionKey = "vael-tls-session-" + _tlsSessionCounter;
     initialState.session = Buffer.from(sessionKey, "utf8");
   }
-  sock.once("connect", () => {
+  const completeHandshake = (peerCertSource) => {
+    if (sock.destroyed) return;
     const st = _tlsSocketState.get(sock);
     const proto = _tlsOwn(opts, "maxVersion") || DEFAULT_MAX_VERSION;
     st.protocol = proto;
     const chosen = selectedCipher || (proto === "TLSv1.2" ? "ECDHE-RSA-AES128-GCM-SHA256" : "TLS_AES_256_GCM_SHA384");
     st.cipher = _cipherInfo(chosen, proto);
-    st.peerCert = { subject: { CN: "localhost" }, issuer: { CN: "localhost" }, subjectaltname: "DNS:localhost, IP Address:127.0.0.1" };
-    const caRawBytes = _pemRawBytes(caPem);
-    if (caRawBytes) st.peerCert.raw = caRawBytes;
+    const serverPem = (peerCertSource && typeof peerCertSource._tlsServerCertPem === "string") ? peerCertSource._tlsServerCertPem : "";
+    if (peerCertSource && peerCertSource._tlsServerCertPem !== undefined) delete peerCertSource._tlsServerCertPem;
+    const certPemToParse = serverPem || caPem;
+    st.peerCert = certPemToParse ? _parseX509Cert(certPemToParse) : { subject: { CN: "localhost" }, issuer: { CN: "localhost" }, subjectaltname: "DNS:localhost, IP Address:127.0.0.1" };
     st.connected = true;
     sock.alpnProtocol = alpnList.length > 0 ? alpnList[0] : false;
     const caTrim = _trimSpaceString(caPem);
@@ -6965,9 +7765,42 @@ export function connect(portOrOpts, host, options, cb) {
     const entry = _tlsSessionRegistry.get(sessionKey);
     st.sessionReused = Boolean(sessionPresented && entry && entry.reused);
     sock.emit("secureConnect");
-  });
+  };
   const timeoutRaw = _tlsOwn(opts, "timeout");
   if (timeoutRaw !== undefined) sock.setTimeout(Number(timeoutRaw));
+  if (existingSocket && typeof existingSocket === "object" && typeof existingSocket.on === "function" && typeof existingSocket.write === "function") {
+    sock.localAddress = existingSocket.localAddress;
+    sock.localPort = existingSocket.localPort;
+    sock.localFamily = existingSocket.localFamily;
+    sock.remoteAddress = existingSocket.remoteAddress;
+    sock.remotePort = existingSocket.remotePort;
+    sock.remoteFamily = existingSocket.remoteFamily;
+    sock.connecting = false;
+    sock.pending = false;
+    sock.readyState = "open";
+    sock.write = (data, enc, cb2) => existingSocket.write(data, enc, cb2);
+    sock.end = (data, enc, cb2) => existingSocket.end(data, enc, cb2);
+    const origSockDestroy = sock.destroy.bind(sock);
+    sock.destroy = (err) => {
+      try { existingSocket.destroy(); } catch { /* ignore */ }
+      return origSockDestroy(err);
+    };
+    const startUpgrade = () => {
+      completeHandshake(existingSocket);
+      if (sock.destroyed) return;
+      existingSocket.on("data", (d) => sock.emit("data", d));
+      existingSocket.on("end", () => sock.emit("end"));
+      existingSocket.on("close", () => { if (!sock.destroyed) origSockDestroy(); });
+      existingSocket.on("error", (e) => { if (!sock.destroyed) origSockDestroy(e); });
+    };
+    if (existingSocket.connecting) {
+      existingSocket.once("connect", startUpgrade);
+    } else {
+      globalThis.queueMicrotask(startUpgrade);
+    }
+    return sock;
+  }
+  sock.once("connect", () => completeHandshake(sock));
   let alpnJoined = "";
   for (let i = 0; i < alpnList.length; i++) alpnJoined += (i > 0 ? "," : "") + alpnList[i];
   sock.connect({
