@@ -2207,6 +2207,12 @@ export default { Agent, Server, globalAgent, createServer, request, get };
 
 pub const MOD_NODE_VM_JS: str = """
 const _contexts = new WeakMap();
+const _MAX_VM_CONTEXTS = 128;
+let _contextCount = 0;
+const _origEval = globalThis.eval;
+const _origFunction = globalThis.Function;
+const _vmIsLite = !globalThis.Vael || globalThis.Vael.engine === "vael-lite";
+const _strIncludes = String.prototype.includes;
 
 export const constants = Object.freeze({
   USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol("vm_dynamic_import_default_context_loader"),
@@ -2287,6 +2293,13 @@ export function createContext(contextObject = {}, options) {
       throw _makeErr("microtaskMode afterEvaluate is not implemented", "ERR_NOT_IMPLEMENTED");
     }
   }
+  if (_contexts.has(contextObject)) {
+    return contextObject;
+  }
+  if (_contextCount >= _MAX_VM_CONTEXTS) {
+    throw _makeErr("VM context limit reached", "ERR_VM_CONTEXT_LIMIT", RangeError);
+  }
+  _contextCount++;
   const name = options ? (_getDataOption(options, "name") || "VM Context") : "VM Context";
   _contexts.set(contextObject, { name: String(name) });
   return contextObject;
@@ -2431,8 +2444,8 @@ function _transformForTimeout(code) {
   return out;
 }
 
-function _rejectDynamicImport(_specifier) {
-  return Promise.reject(_makeErr("A dynamic import callback was not specified.", "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING", TypeError));
+async function _rejectDynamicImport(_specifier) {
+  throw _makeErr("A dynamic import callback was not specified.", "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING", TypeError);
 }
 if (!Object.prototype.hasOwnProperty.call(globalThis, "__vaelVmRejectImport")) {
   Object.defineProperty(globalThis, "__vaelVmRejectImport", {
@@ -2698,21 +2711,108 @@ function _vmValidateParam(param) {
   _vmScanBody(param, false, true);
 }
 
+let _vmRunDepth = 0;
+
+if (!globalThis.__vaelVmEvalConfined) {
+  Object.defineProperty(globalThis, "__vaelVmEvalConfined", {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  function _confinedEval(code) {
+    if (typeof code !== "string") return code;
+    const src = (_vmIsLite || _vmRunDepth > 0) && _strIncludes.call(code, "import") ? _vmScanBody(code, true) : code;
+    return _origEval(src);
+  }
+  try {
+    Object.defineProperty(globalThis, "eval", {
+      value: _confinedEval,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {}
+  function _wrapFnCtor(OrigCtor) {
+    function WrappedCtor(...args) {
+      if (args.length > 0) {
+        if (_vmIsLite || _vmRunDepth > 0) {
+          const next = new Array(args.length);
+          const lastIdx = args.length - 1;
+          for (let i = 0; i < args.length; i++) {
+            const s = String(args[i]);
+            if (i < lastIdx) {
+              next[i] = _vmScanBody(s, true, true);
+            } else {
+              next[i] = _strIncludes.call(s, "import") ? _vmScanBody(s, true) : s;
+            }
+          }
+          return OrigCtor(...next);
+        }
+        return OrigCtor(...args);
+      }
+      return OrigCtor();
+    }
+    WrappedCtor.prototype = OrigCtor.prototype;
+    try { Object.defineProperty(WrappedCtor, "name", { value: OrigCtor.name, configurable: true }); } catch {}
+    try { Object.defineProperty(WrappedCtor, "length", { value: 1, configurable: true }); } catch {}
+    return WrappedCtor;
+  }
+  const _confinedFunction = _wrapFnCtor(_origFunction);
+  try {
+    Object.defineProperty(globalThis, "Function", {
+      value: _confinedFunction,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(_origFunction.prototype, "constructor", {
+      value: _confinedFunction,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {}
+  const _asyncProto = Object.getPrototypeOf(async function () {});
+  const _genProto = Object.getPrototypeOf(function* () {});
+  const _asyncGenProto = Object.getPrototypeOf(async function* () {});
+  for (const proto of [_asyncProto, _genProto, _asyncGenProto]) {
+    if (proto && typeof proto.constructor === "function") {
+      try {
+        Object.defineProperty(proto, "constructor", {
+          value: _wrapFnCtor(proto.constructor),
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
+      } catch {}
+    }
+  }
+}
+
 export function runInThisContext(code, options) {
   const opts = _validateOptions(options, true);
   const filename = _getDataOption(opts, "filename") || "evalmachine.<anonymous>";
   const displayErrors = _getDataOption(opts, "displayErrors");
   const timeout = _getDataOption(opts, "timeout");
+  _vmRunDepth++;
   try {
     const src = _vmScanBody(String(code), true);
     if (timeout !== undefined) {
       const transformed = _transformForTimeout(src);
-      const deadline = Date.now() + timeout;
-      return (function (__vaelVmDeadline) { return eval(transformed); })(deadline);
+      let fn;
+      try {
+        fn = new _origFunction("__vaelVmDl", "const __vaelVmDeadline = __vaelVmDl; return (" + transformed + ");");
+      } catch (_exprErr) {
+        fn = new _origFunction("__vaelVmDl", "const __vaelVmDeadline = __vaelVmDl;\\n" + transformed);
+      }
+      return fn.call(globalThis, Date.now() + timeout);
     }
-    return (0, eval)(src);
+    return _origEval(src);
   } catch (err) {
     throw _attachLocation(err, filename, displayErrors);
+  } finally {
+    _vmRunDepth--;
   }
 }
 
@@ -2740,6 +2840,7 @@ export function runInContext(code, contextifiedObject, options) {
     paramNames.push(keys[i]);
     paramVals.push(contextifiedObject[keys[i]]);
   }
+  _vmRunDepth++;
   try {
     const src = _vmScanBody(String(code), true);
     const ctxTimeout = _getDataOption(opts, "timeout");
@@ -2763,10 +2864,12 @@ export function runInContext(code, contextifiedObject, options) {
     }
     return fn.apply(contextifiedObject, callVals);
   } catch (err) {
-    if (err && typeof err === "object" && meta && meta.name && typeof err.stack === "string" && !err.stack.includes(meta.name)) {
+    if (err && typeof err === "object" && meta && meta.name && typeof err.stack === "string" && !_strIncludes.call(err.stack, meta.name)) {
       err.stack = err.stack + "\\n    at " + meta.name + ":1:1";
     }
     throw _attachLocation(err, filename, displayErrors);
+  } finally {
+    _vmRunDepth--;
   }
 }
 
@@ -2814,12 +2917,19 @@ export function compileFunction(code, params = [], options = {}) {
   const safeParams = [];
   for (let i = 0; i < params.length; i++) {
     _vmValidateParam(params[i]);
-    safeParams.push(_vmScanBody(params[i], true));
+    safeParams.push(_vmScanBody(params[i], true, true));
   }
   const safeCode = _vmScanBody(code, true);
   const directFn = new Function(...safeParams, safeCode);
   if (!parsingContext && extObjs.length === 0) {
-    return directFn;
+    return function (...args) {
+      _vmRunDepth++;
+      try {
+        return directFn.apply(this, args);
+      } finally {
+        _vmRunDepth--;
+      }
+    };
   }
   const scopeKeys = [];
   const scopeVals = [];
@@ -2847,12 +2957,17 @@ export function compileFunction(code, params = [], options = {}) {
   }
   const bound = new Function(...scopeKeys, ...safeParams, safeCode);
   return function (...args) {
-    return bound.apply(this, scopeVals.concat(args));
+    _vmRunDepth++;
+    try {
+      return bound.apply(this, scopeVals.concat(args));
+    } finally {
+      _vmRunDepth--;
+    }
   };
 }
 
-export function measureMemory(_options) {
-  return Promise.reject(_makeErr("vm.measureMemory is not implemented", "ERR_NOT_IMPLEMENTED"));
+export async function measureMemory(_options) {
+  throw _makeErr("vm.measureMemory is not implemented", "ERR_NOT_IMPLEMENTED");
 }
 
 export class Script {

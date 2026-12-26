@@ -2132,107 +2132,54 @@ export default { arrayBuffer, blob, buffer, bytes, json, text };
 pub const MOD_NODE_DNS_PROMISES_JS: str = """
 import { promises as dnsPromises } from "node:dns";
 
-let _servers = [];
-let _defaultResultOrder = "verbatim";
+export const lookup = dnsPromises.lookup;
+export const lookupService = dnsPromises.lookupService;
+export const resolve = dnsPromises.resolve;
+export const resolve4 = dnsPromises.resolve4;
+export const resolve6 = dnsPromises.resolve6;
+export const resolveAny = dnsPromises.resolveAny;
+export const resolveCaa = dnsPromises.resolveCaa;
+export const resolveCname = dnsPromises.resolveCname;
+export const resolveMx = dnsPromises.resolveMx;
+export const resolveNaptr = dnsPromises.resolveNaptr;
+export const resolveNs = dnsPromises.resolveNs;
+export const resolvePtr = dnsPromises.resolvePtr;
+export const resolveSoa = dnsPromises.resolveSoa;
+export const resolveSrv = dnsPromises.resolveSrv;
+export const resolveTlsa = dnsPromises.resolveTlsa;
+export const resolveTxt = dnsPromises.resolveTxt;
+export const reverse = dnsPromises.reverse;
+export const getServers = dnsPromises.getServers;
+export const setServers = dnsPromises.setServers;
+export const setDefaultResultOrder = dnsPromises.setDefaultResultOrder;
+export const getDefaultResultOrder = dnsPromises.getDefaultResultOrder;
+export const Resolver = dnsPromises.Resolver;
+export const NODATA = dnsPromises.NODATA;
+export const FORMERR = dnsPromises.FORMERR;
+export const SERVFAIL = dnsPromises.SERVFAIL;
+export const NOTFOUND = dnsPromises.NOTFOUND;
+export const NOTIMP = dnsPromises.NOTIMP;
+export const REFUSED = dnsPromises.REFUSED;
+export const BADQUERY = dnsPromises.BADQUERY;
+export const BADNAME = dnsPromises.BADNAME;
+export const BADFAMILY = dnsPromises.BADFAMILY;
+export const BADRESP = dnsPromises.BADRESP;
+export const CONNREFUSED = dnsPromises.CONNREFUSED;
+export const TIMEOUT = dnsPromises.TIMEOUT;
+export const EOF = dnsPromises.EOF;
+export const FILE = dnsPromises.FILE;
+export const NOMEM = dnsPromises.NOMEM;
+export const DESTRUCTION = dnsPromises.DESTRUCTION;
+export const BADSTR = dnsPromises.BADSTR;
+export const BADFLAGS = dnsPromises.BADFLAGS;
+export const NONAME = dnsPromises.NONAME;
+export const BADHINTS = dnsPromises.BADHINTS;
+export const NOTINITIALIZED = dnsPromises.NOTINITIALIZED;
+export const LOADIPHLPAPI = dnsPromises.LOADIPHLPAPI;
+export const ADDRGETNETWORKPARAMS = dnsPromises.ADDRGETNETWORKPARAMS;
+export const CANCELLED = dnsPromises.CANCELLED;
 
-function _notImpl(name) {
-  const err = new Error("dns.promises." + name + " is not implemented in lite host");
-  err.code = "ENOTIMP";
-  return Promise.reject(err);
-}
-
-export const lookup = (...args) => dnsPromises.lookup(...args);
-export const lookupService = dnsPromises.lookupService || ((_addr, _port) => _notImpl("lookupService"));
-export const resolve = dnsPromises.resolve || ((host, rrtype) => {
-  if (!rrtype || rrtype === "A") return resolve4(host);
-  if (rrtype === "AAAA") return resolve6(host);
-  return _notImpl("resolve");
-});
-export const resolve4 = dnsPromises.resolve4 || (async (host, opts) => {
-  const res = await dnsPromises.lookup(host);
-  return opts && opts.ttl ? [{ address: res.address, ttl: 0 }] : [res.address];
-});
-export const resolve6 = dnsPromises.resolve6 || ((_host) => _notImpl("resolve6"));
-export const resolveAny = dnsPromises.resolveAny || ((_host) => _notImpl("resolveAny"));
-export const resolveCaa = dnsPromises.resolveCaa || ((_host) => _notImpl("resolveCaa"));
-export const resolveCname = dnsPromises.resolveCname || ((_host) => _notImpl("resolveCname"));
-export const resolveMx = dnsPromises.resolveMx || ((_host) => _notImpl("resolveMx"));
-export const resolveNaptr = dnsPromises.resolveNaptr || ((_host) => _notImpl("resolveNaptr"));
-export const resolveNs = dnsPromises.resolveNs || ((_host) => _notImpl("resolveNs"));
-export const resolvePtr = dnsPromises.resolvePtr || ((_host) => _notImpl("resolvePtr"));
-export const resolveSoa = dnsPromises.resolveSoa || ((_host) => _notImpl("resolveSoa"));
-export const resolveSrv = dnsPromises.resolveSrv || ((_host) => _notImpl("resolveSrv"));
-export const resolveTlsa = dnsPromises.resolveTlsa || ((_host) => _notImpl("resolveTlsa"));
-export const resolveTxt = dnsPromises.resolveTxt || ((_host) => _notImpl("resolveTxt"));
-export const reverse = dnsPromises.reverse || ((_ip) => _notImpl("reverse"));
-export function getServers() { return _servers.slice(); }
-export function setServers(servers) {
-  if (!Array.isArray(servers)) throw new TypeError("servers must be an array");
-  _servers = servers.map(String);
-}
-export function setDefaultResultOrder(order) {
-  if (order !== "ipv4first" && order !== "verbatim" && order !== "ipv6first") {
-    const err = new TypeError("Invalid result order: " + String(order));
-    err.code = "ERR_INVALID_ARG_VALUE";
-    throw err;
-  }
-  _defaultResultOrder = order;
-}
-export function getDefaultResultOrder() { return _defaultResultOrder; }
-
-export class Resolver {
-  constructor(options = {}) {
-    this._servers = _servers.slice();
-    this._timeout = options && options.timeout !== undefined ? options.timeout : -1;
-    this._tries = options && options.tries !== undefined ? options.tries : 4;
-  }
-  getServers() { return this._servers.slice(); }
-  setServers(servers) {
-    if (!Array.isArray(servers)) throw new TypeError("servers must be an array");
-    this._servers = servers.map(String);
-  }
-  cancel() {}
-  resolve(host, rrtype) { return resolve(host, rrtype); }
-  resolve4(host, opts) { return resolve4(host, opts); }
-  resolve6(host, opts) { return resolve6(host, opts); }
-  resolveAny(host) { return resolveAny(host); }
-  resolveCaa(host) { return resolveCaa(host); }
-  resolveCname(host) { return resolveCname(host); }
-  resolveMx(host) { return resolveMx(host); }
-  resolveNaptr(host) { return resolveNaptr(host); }
-  resolveNs(host) { return resolveNs(host); }
-  resolvePtr(host) { return resolvePtr(host); }
-  resolveSoa(host) { return resolveSoa(host); }
-  resolveSrv(host) { return resolveSrv(host); }
-  resolveTlsa(host) { return resolveTlsa(host); }
-  resolveTxt(host) { return resolveTxt(host); }
-  reverse(ip) { return reverse(ip); }
-}
-
-export default {
-  lookup,
-  lookupService,
-  resolve,
-  resolve4,
-  resolve6,
-  resolveAny,
-  resolveCaa,
-  resolveCname,
-  resolveMx,
-  resolveNaptr,
-  resolveNs,
-  resolvePtr,
-  resolveSoa,
-  resolveSrv,
-  resolveTlsa,
-  resolveTxt,
-  reverse,
-  getServers,
-  setServers,
-  setDefaultResultOrder,
-  getDefaultResultOrder,
-  Resolver,
-};
+export default dnsPromises;
 """
 
 pub const MOD_NODE_CONSOLE_JS: str = """
@@ -3445,15 +3392,49 @@ export class Socket extends EventEmitter {
     if (!this._remote) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_CONNECTED", "Not connected");
     this._remote = null;
   }
-  setBroadcast(_flag) {}
-  setTTL(_ttl) {}
-  setMulticastTTL(_ttl) {}
-  setMulticastLoopback(_flag) {}
-  setMulticastInterface(_iface) {}
-  addMembership(_addr, _iface) {}
-  dropMembership(_addr, _iface) {}
-  addSourceSpecificMembership(_src, _grp, _iface) {}
-  dropSourceSpecificMembership(_src, _grp, _iface) {}
+  bindSync(_port, _address) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    throw _dgramErr("ENOTSUP", "UDP socket bindSync requires native dgram host op");
+  }
+  connectSync(port, _address) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    const p = Number(port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      throw _dgramErr("ERR_SOCKET_BAD_PORT", "Port should be > 0 and < 65536");
+    }
+    throw _dgramErr("ENOTSUP", "UDP socket connectSync requires native dgram host op");
+  }
+  sendto(_msg, _offset, _length, _port, _address) {
+    if (this._closed) throw _dgramErr("ERR_SOCKET_DGRAM_NOT_RUNNING", "Not running");
+    throw _dgramErr("ENOTSUP", "UDP socket sendto requires native dgram host op");
+  }
+  setBroadcast(_flag) {
+    if (!this._bound) throw _dgramErr("EBADF", "setBroadcast EBADF");
+  }
+  setTTL(_ttl) {
+    if (!this._bound) throw _dgramErr("EBADF", "setTTL EBADF");
+  }
+  setMulticastTTL(_ttl) {
+    if (!this._bound) throw _dgramErr("EBADF", "setMulticastTTL EBADF");
+  }
+  setMulticastLoopback(_flag) {
+    if (!this._bound) throw _dgramErr("EBADF", "setMulticastLoopback EBADF");
+  }
+  setMulticastInterface(_iface) {
+    if (!this._bound) throw _dgramErr("EBADF", "setMulticastInterface EBADF");
+  }
+  addMembership(_addr, _iface) {
+    if (!this._bound) throw _dgramErr("EBADF", "addMembership EBADF");
+  }
+  dropMembership(_addr, _iface) {
+    if (!this._bound) throw _dgramErr("EBADF", "dropMembership EBADF");
+  }
+  addSourceSpecificMembership(_src, _grp, _iface) {
+    if (!this._bound) throw _dgramErr("EBADF", "addSourceSpecificMembership EBADF");
+  }
+  dropSourceSpecificMembership(_src, _grp, _iface) {
+    if (!this._bound) throw _dgramErr("EBADF", "dropSourceSpecificMembership EBADF");
+  }
   getRecvBufferSize() { return this._recvBufSize; }
   getSendBufferSize() { return this._sendBufSize; }
   setRecvBufferSize(size) { this._recvBufSize = Number(size); }
@@ -12682,10 +12663,217 @@ function _extractTopLevelAssigns(src) {
   return names;
 }
 
+const _vaelSignalFile = (() => {
+  try {
+    if (typeof globalThis.__vael_op === "function" && globalThis.__vael_op(12, "VAEL_SIGNAL_DIR")) {
+      const dir = String(globalThis.__vael_op(11, "VAEL_SIGNAL_DIR"));
+      if (dir) return dir + "/signals";
+    }
+  } catch {}
+  return null;
+})();
+
+function _readSignalFileText() {
+  if (!_vaelSignalFile) return "";
+  try { return String(globalThis.__vael_op(7, _vaelSignalFile) || ""); } catch { return ""; }
+}
+
+function _replPrevNonWsIdx(code, idx) {
+  let p = idx - 1;
+  while (p >= 0) {
+    const c = code.charCodeAt(p);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) { p--; continue; }
+    return p;
+  }
+  return -1;
+}
+
+function _replPrevNonWs(code, idx) {
+  const p = _replPrevNonWsIdx(code, idx);
+  return p >= 0 ? code.charCodeAt(p) : 0;
+}
+
+function _replCanStartRegex(code, slashIdx) {
+  const p = _replPrevNonWsIdx(code, slashIdx);
+  if (p < 0) return true;
+  const c = code.charCodeAt(p);
+  if (c === 40 || c === 91 || c === 123 || c === 44 || c === 59 || c === 58 || c === 63 || c === 33 || c === 126 || c === 61 || c === 42 || c === 37 || c === 38 || c === 124 || c === 94 || c === 60 || c === 62) {
+    return true;
+  }
+  if (c === 43 || c === 45) {
+    return !(p > 0 && code.charCodeAt(p - 1) === c);
+  }
+  if (_isIdentPart(c)) {
+    let s = p;
+    while (s > 0 && _isIdentPart(code.charCodeAt(s - 1))) s--;
+    const w = _strSlice(code, s, p + 1);
+    return w === "return" || w === "case" || w === "throw" || w === "in" || w === "instanceof" || w === "typeof" || w === "void" || w === "delete" || w === "new" || w === "of" || w === "else" || w === "do" || w === "yield" || w === "await";
+  }
+  return false;
+}
+
+function _replSkipRegex(code, i) {
+  const n = code.length;
+  let j = i + 1;
+  let inClass = false;
+  while (j < n) {
+    const ch = code.charCodeAt(j);
+    if (ch === 92) { j += 2; continue; }
+    if (ch === 10 || ch === 13) return i + 1;
+    if (ch === 91) { inClass = true; j++; continue; }
+    if (ch === 93) { inClass = false; j++; continue; }
+    if (ch === 47 && !inClass) {
+      j++;
+      while (j < n && _isIdentPart(code.charCodeAt(j))) j++;
+      return j;
+    }
+    j++;
+  }
+  return i + 1;
+}
+
+function _replFindParen(code, openIdx) {
+  let depth = 0;
+  let i = openIdx;
+  const n = code.length;
+  while (i < n) {
+    const c = code.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(code, i); continue; }
+    if (c === 47 && i + 1 < n && (code.charCodeAt(i + 1) === 47 || code.charCodeAt(i + 1) === 42)) {
+      i = _skipWsAndComments(code, i);
+      continue;
+    }
+    if (c === 47 && _replCanStartRegex(code, i)) { i = _replSkipRegex(code, i); continue; }
+    if (c === 40) depth++;
+    else if (c === 41) { depth--; if (depth === 0) return i; }
+    i++;
+  }
+  return -1;
+}
+
+function _replFindStmtEnd(code, start) {
+  const n = code.length;
+  const s = _skipWsAndComments(code, start);
+  if (s >= n) return -1;
+  if (_strSlice(code, s, s + 2) === "if" && (s + 2 >= n || !_isIdentPart(code.charCodeAt(s + 2)))) {
+    const open = _skipWsAndComments(code, s + 2);
+    if (open < n && code.charCodeAt(open) === 40) {
+      const close = _replFindParen(code, open);
+      if (close !== -1) {
+        const thenAt = _skipWsAndComments(code, close + 1);
+        const thenEnd = thenAt < n && code.charCodeAt(thenAt) === 59 ? thenAt : _replFindStmtEnd(code, thenAt);
+        if (thenEnd !== -1) {
+          const nextAt = _skipWsAndComments(code, thenEnd + 1);
+          if (_strSlice(code, nextAt, nextAt + 4) === "else" && (nextAt + 4 >= n || !_isIdentPart(code.charCodeAt(nextAt + 4)))) {
+            const elseAt = _skipWsAndComments(code, nextAt + 4);
+            if (elseAt < n) {
+              return code.charCodeAt(elseAt) === 59 ? elseAt : _replFindStmtEnd(code, elseAt);
+            }
+          }
+          return thenEnd;
+        }
+      }
+    }
+  }
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let i = s;
+  while (i < n) {
+    const c = code.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(code, i); continue; }
+    if (c === 47 && i + 1 < n && (code.charCodeAt(i + 1) === 47 || code.charCodeAt(i + 1) === 42)) {
+      i = _skipWsAndComments(code, i);
+      continue;
+    }
+    if (c === 47 && _replCanStartRegex(code, i)) { i = _replSkipRegex(code, i); continue; }
+    if (c === 40) paren++;
+    else if (c === 41) paren--;
+    else if (c === 91) bracket++;
+    else if (c === 93) bracket--;
+    else if (c === 123) brace++;
+    else if (c === 125) {
+      if (brace === 0) return -1;
+      brace--;
+      if (brace === 0 && paren === 0 && bracket === 0) return i;
+    } else if (c === 59 && paren === 0 && bracket === 0 && brace === 0) return i;
+    i++;
+  }
+  if (paren === 0 && bracket === 0 && brace === 0) return n - 1;
+  return -1;
+}
+
+function _transformForSigint(code) {
+  const CHECK = "__vaelCheckSigint();";
+  const insertions = [];
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const c = code.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _skipStringLit(code, i); continue; }
+    if (c === 47 && i + 1 < n && (code.charCodeAt(i + 1) === 47 || code.charCodeAt(i + 1) === 42)) {
+      i = _skipWsAndComments(code, i);
+      continue;
+    }
+    if (c === 47 && _replCanStartRegex(code, i)) { i = _replSkipRegex(code, i); continue; }
+    if (!_isIdentStart(c)) { i++; continue; }
+    let j = i + 1;
+    while (j < n && _isIdentPart(code.charCodeAt(j))) j++;
+    const word = _strSlice(code, i, j);
+    if (word === "for" || word === "while") {
+      const prev = _replPrevNonWs(code, i);
+      if (prev !== 46) {
+        const open = _skipWsAndComments(code, j);
+        if (open < n && code.charCodeAt(open) === 40) {
+          const close = _replFindParen(code, open);
+          if (close !== -1) {
+            const bodyAt = _skipWsAndComments(code, close + 1);
+            if (bodyAt < n && code.charCodeAt(bodyAt) === 123) _arrPush(insertions, { index: bodyAt + 1, text: CHECK });
+            else if (bodyAt < n && code.charCodeAt(bodyAt) === 59) {
+              if (!(word === "while" && prev === 125)) _arrPush(insertions, { index: bodyAt, text: "{" + CHECK + "}" });
+            } else if (bodyAt < n && !(word === "while" && prev === 125)) {
+              const end = _replFindStmtEnd(code, bodyAt);
+              if (end !== -1) {
+                _arrPush(insertions, { index: bodyAt, text: "{" + CHECK });
+                _arrPush(insertions, { index: end + 1, text: "}" });
+              }
+            }
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+    } else if (word === "do") {
+      const prev = _replPrevNonWs(code, i);
+      const bodyAt = _skipWsAndComments(code, j);
+      if (prev !== 46 && bodyAt < n && code.charCodeAt(bodyAt) !== 58) {
+        if (code.charCodeAt(bodyAt) === 123) _arrPush(insertions, { index: bodyAt + 1, text: CHECK });
+        else if (code.charCodeAt(bodyAt) === 59) _arrPush(insertions, { index: bodyAt, text: "{" + CHECK + "}" });
+        else {
+          const end = _replFindStmtEnd(code, bodyAt);
+          if (end !== -1) {
+            _arrPush(insertions, { index: bodyAt, text: "{" + CHECK });
+            _arrPush(insertions, { index: end + 1, text: "}" });
+          }
+        }
+      }
+    }
+    i = j;
+  }
+  if (insertions.length === 0) return code;
+  _arrSort(insertions, (a, b) => b.index - a.index);
+  let out = code;
+  for (let k = 0; k < insertions.length; k++) {
+    const ins = insertions[k];
+    out = _strSlice(out, 0, ins.index) + ins.text + _strSlice(out, ins.index);
+  }
+  return out;
+}
+
 function _makeContextProxy(ctx, isStrict, assignedSet) {
   return new Proxy(ctx, {
     has(target, prop) {
-      if (prop === Symbol.unscopables || prop === "__vaelPersist" || prop === "__vaelProxy") return false;
+      if (prop === Symbol.unscopables || prop === "__vaelPersist" || prop === "__vaelProxy" || prop === "__vaelCheckSigint") return false;
       if (_hasOwn(target, prop) || (prop in globalThis)) return true;
       if (!isStrict && assignedSet && typeof prop === "string" && _setHas(assignedSet, prop)) return true;
       return false;
@@ -12728,6 +12916,7 @@ function _defaultEval(code, context, _file, cb) {
   }
 
   const useGlobal = Boolean(this && this.useGlobal);
+  const breakOnSigint = Boolean(this && this.breakEvalOnSigint);
   const targetObj = useGlobal ? globalThis : (context || {});
   const assignedSet = (!useGlobal && !isStrict) ? _extractTopLevelAssigns(trimmed) : null;
   const proxy = useGlobal ? null : _makeContextProxy(targetObj, isStrict, assignedSet);
@@ -12735,6 +12924,31 @@ function _defaultEval(code, context, _file, cb) {
     if (k === "__proto__") return;
     _defineProperty(targetObj, k, { value: v, writable: true, enumerable: true, configurable: true });
   };
+  let checkSigint = () => {};
+  let evalCode = trimmed;
+  if (breakOnSigint && _vaelSignalFile) {
+    evalCode = _transformForSigint(trimmed);
+    let sigBaseLen = _readSignalFileText().length;
+    let sigIter = 0;
+    let sigLastMs = Date.now();
+    checkSigint = () => {
+      if ((++sigIter & 2047) !== 0) return;
+      const now = Date.now();
+      if (now - sigLastMs < 10) return;
+      sigLastMs = now;
+      const cur = _readSignalFileText();
+      if (cur.length < sigBaseLen) sigBaseLen = 0;
+      if (cur.length > sigBaseLen) {
+        const fresh = _strSlice(cur, sigBaseLen);
+        sigBaseLen = cur.length;
+        if (_strIndexOf(fresh, "SIGINT") !== -1) {
+          const err = new Error("Script execution was interrupted by `SIGINT`");
+          err.code = "ERR_SCRIPT_EXECUTION_INTERRUPTED";
+          throw err;
+        }
+      }
+    };
+  }
   const decls = _extractTopLevelDecls(trimmed);
   let epilogue = "";
   if (decls.length > 0) {
@@ -12748,7 +12962,7 @@ function _defaultEval(code, context, _file, cb) {
 
   const hasAwait = _AWAIT_RE.test(trimmed);
   const strictDir = isStrict ? '"use strict";\\n' : "";
-  const wrapScope = (body) => (useGlobal ? body : ("with (__vaelProxy) { " + body + " }"));
+  const wrapScope = (body) => (useGlobal ? body : ("with (__vaelProxy) {\\n" + body + "\\n}"));
   const wrapStrictFn = (body) => (isStrict ? ('return (function() { "use strict";\\n' + body + "\\n}).call(this);") : body);
 
   let fn = null;
@@ -12756,23 +12970,23 @@ function _defaultEval(code, context, _file, cb) {
     if (hasAwait) {
       if (decls.length === 0) {
         try {
-          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope("return (async () => { " + strictDir + "return (" + trimmed + "); })();"));
+          fn = new Function("__vaelProxy", "__vaelPersist", "__vaelCheckSigint", wrapScope("return (async () => { " + strictDir + "return (" + evalCode + "\\n); })();"));
         } catch {
-          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope("return (async () => { " + strictDir + trimmed + "\\n})();"));
+          fn = new Function("__vaelProxy", "__vaelPersist", "__vaelCheckSigint", wrapScope("return (async () => { " + strictDir + evalCode + "\\n})();"));
         }
       } else {
-        fn = new Function("__vaelProxy", "__vaelPersist", wrapScope("return (async () => { " + strictDir + trimmed + "\\n" + epilogue + "\\n})();"));
+        fn = new Function("__vaelProxy", "__vaelPersist", "__vaelCheckSigint", wrapScope("return (async () => { " + strictDir + evalCode + "\\n" + epilogue + "\\n})();"));
       }
     } else {
       if (decls.length === 0) {
-        const exprCode = _strStartsWith(trimmed, "{") ? ("(" + trimmed + ")") : trimmed;
+        const exprCode = _strStartsWith(evalCode, "{") ? ("(" + evalCode + "\\n)") : evalCode;
         try {
-          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope(wrapStrictFn("return (" + exprCode + ");")));
+          fn = new Function("__vaelProxy", "__vaelPersist", "__vaelCheckSigint", wrapScope(wrapStrictFn("return (" + exprCode + "\\n);")));
         } catch {
-          fn = new Function("__vaelProxy", "__vaelPersist", wrapScope(wrapStrictFn(trimmed)));
+          fn = new Function("__vaelProxy", "__vaelPersist", "__vaelCheckSigint", wrapScope(wrapStrictFn(evalCode)));
         }
       } else {
-        fn = new Function("__vaelProxy", "__vaelPersist", wrapScope(wrapStrictFn(trimmed + "\\n" + epilogue)));
+        fn = new Function("__vaelProxy", "__vaelPersist", "__vaelCheckSigint", wrapScope(wrapStrictFn(evalCode + "\\n" + epilogue)));
       }
     }
   } catch (compileErr) {
@@ -12782,9 +12996,9 @@ function _defaultEval(code, context, _file, cb) {
 
   try {
     if (hasAwait) {
-      Promise.resolve(fn.call(targetObj, proxy, persistFn)).then((v) => cb(null, v), (e) => cb(e));
+      Promise.resolve(fn.call(targetObj, proxy, persistFn, checkSigint)).then((v) => cb(null, v), (e) => cb(e));
     } else {
-      const val = fn.call(targetObj, proxy, persistFn);
+      const val = fn.call(targetObj, proxy, persistFn, checkSigint);
       cb(null, val);
     }
   } catch (runtimeErr) {
@@ -12840,13 +13054,14 @@ class _REPLServerImpl extends ReadlineInterface {
     this._historyFlushTimer = null;
     this._historyDirty = false;
     this._loadingFile = false;
-    this._inFlight = Promise.resolve();
+    this._taskQueue = [];
+    this._draining = false;
     this.commands = Object.create(null);
 
     this._installDefaultCommands();
 
     this.on("line", (line) => {
-      this._inFlight = this._inFlight.then(() => this._processLine(line));
+      this._enqueueTask((done) => this._processLine(line, done));
     });
     this.on("SIGINT", () => {
       if (this.editorMode) {
@@ -12868,7 +13083,7 @@ class _REPLServerImpl extends ReadlineInterface {
         const src = _arrJoin(this._editorLines, "\\n");
         this._editorLines = [];
         if (_strTrim(src).length > 0) {
-          this._inFlight = this._inFlight.then(() => this._evalSource(src, true));
+          this._enqueueTask((done) => this._evalSource(src, true, done));
         } else {
           this.displayPrompt();
         }
@@ -13125,79 +13340,159 @@ class _REPLServerImpl extends ReadlineInterface {
     this._handleError(err);
   }
 
-  async _evalSource(code, recordSession = true) {
-    return new Promise((resolve) => {
+  _enqueueTask(taskFn) {
+    _arrPush(this._taskQueue, taskFn);
+    if (!this._draining) this._drainQueue();
+  }
+
+  _drainQueue() {
+    if (this._draining) return;
+    this._draining = true;
+    while (this._taskQueue.length > 0) {
+      if (this.closed) {
+        this._taskQueue.length = 0;
+        break;
+      }
+      const task = _arrShift(this._taskQueue);
+      let syncDone = false;
+      let pendingAsync = false;
+      const done = () => {
+        if (syncDone) return;
+        syncDone = true;
+        if (pendingAsync) {
+          this._draining = false;
+          this._drainQueue();
+        }
+      };
+      try {
+        task(done);
+      } catch (err) {
+        this._deliverError(err);
+        this.displayPrompt();
+        done();
+      }
+      if (!syncDone) {
+        pendingAsync = true;
+        return;
+      }
+    }
+    this._draining = false;
+  }
+
+  _evalSource(code, recordSession = true, onDone = null) {
+    let syncDone = false;
+    let resolver = null;
+    const finish = () => {
+      if (syncDone) return;
+      syncDone = true;
+      if (typeof onDone === "function") onDone();
+      if (resolver) resolver();
+    };
+    let evalCallbackCalled = false;
+    try {
       this.eval(code, this.context, "REPL", (err, result) => {
-        if (err) {
-          if (err instanceof Recoverable) {
-            this._bufferedCommand = code + "\\n";
+        evalCallbackCalled = true;
+        try {
+          if (err) {
+            if (err instanceof Recoverable) {
+              this._bufferedCommand = code + "\\n";
+              this.displayPrompt();
+              return;
+            }
+            this._bufferedCommand = "";
+            this._deliverError(err);
             this.displayPrompt();
-            resolve();
             return;
           }
           this._bufferedCommand = "";
-          this._deliverError(err);
-          this.displayPrompt();
-          resolve();
-          return;
-        }
-        this._bufferedCommand = "";
-        if (recordSession && _strTrim(code).length > 0) {
-          this._recordSessionLine(_strTrim(code));
-        }
-        if (!(this.ignoreUndefined && result === undefined)) {
-          try {
-            const out = String(this.writer(result));
-            if (this.output) this.output.write(out + "\\n");
-          } catch (writerErr) {
-            this._deliverError(writerErr);
+          if (recordSession && _strTrim(code).length > 0) {
+            this._recordSessionLine(_strTrim(code));
           }
+          if (!(this.ignoreUndefined && result === undefined)) {
+            try {
+              const out = String(this.writer(result));
+              if (this.output) this.output.write(out + "\\n");
+            } catch (writerErr) {
+              this._deliverError(writerErr);
+            }
+          }
+          this.displayPrompt();
+        } finally {
+          finish();
         }
-        this.displayPrompt();
-        resolve();
       });
+    } catch (syncEvalErr) {
+      if (!evalCallbackCalled) {
+        try { this._deliverError(syncEvalErr); } catch {}
+        try { this.displayPrompt(); } catch {}
+        finish();
+      }
+    }
+    if (onDone !== null) return;
+    if (syncDone) return undefined;
+    return new Promise((resolve) => {
+      if (syncDone) resolve();
+      else resolver = resolve;
     });
   }
 
-  async _processLine(line) {
-    if (this.closed) return;
-    if (this.editorMode) {
-      if (line === "\\x03") {
-        this.editorMode = false;
-        this._editorLines = [];
+  _processLine(line, done) {
+    let handedOff = false;
+    try {
+      if (this.closed) return;
+      if (this.editorMode) {
+        if (line === "\\x03") {
+          this.editorMode = false;
+          this._editorLines = [];
+          this.displayPrompt();
+          return;
+        }
+        if (line === "\\x04" || _strTrim(line) === ".finish") {
+          this.editorMode = false;
+          const src = _arrJoin(this._editorLines, "\\n");
+          this._editorLines = [];
+          if (_strTrim(src).length > 0) {
+            handedOff = true;
+            this._evalSource(src, true, done);
+          } else {
+            this.displayPrompt();
+          }
+          return;
+        }
+        _arrPush(this._editorLines, line);
+        return;
+      }
+
+      const trimmed = _strTrim(line);
+      if (_strStartsWith(trimmed, ".")) {
+        const spaceIdx = _strIndexOf(trimmed, " ");
+        const cmdName = spaceIdx === -1 ? _strSlice(trimmed, 1) : _strSlice(trimmed, 1, spaceIdx);
+        const rest = spaceIdx === -1 ? "" : _strSlice(trimmed, spaceIdx + 1);
+        if (cmdName in this.commands) {
+          const res = this.commands[cmdName].action.call(this, rest);
+          if (res && typeof res.then === "function") {
+            handedOff = true;
+            res.then(
+              () => { done(); },
+              (err) => {
+                try { this._deliverError(err); this.displayPrompt(); } finally { done(); }
+              }
+            );
+          }
+          return;
+        }
+      }
+
+      const combined = this._bufferedCommand ? this._bufferedCommand + line : line;
+      if (_strTrim(combined).length === 0) {
         this.displayPrompt();
         return;
       }
-      if (line === "\\x04" || _strTrim(line) === ".finish") {
-        this.editorMode = false;
-        const src = _arrJoin(this._editorLines, "\\n");
-        this._editorLines = [];
-        if (_strTrim(src).length > 0) await this._evalSource(src, true);
-        else this.displayPrompt();
-        return;
-      }
-      _arrPush(this._editorLines, line);
-      return;
+      handedOff = true;
+      this._evalSource(combined, true, done);
+    } finally {
+      if (!handedOff) done();
     }
-
-    const trimmed = _strTrim(line);
-    if (_strStartsWith(trimmed, ".")) {
-      const spaceIdx = _strIndexOf(trimmed, " ");
-      const cmdName = spaceIdx === -1 ? _strSlice(trimmed, 1) : _strSlice(trimmed, 1, spaceIdx);
-      const rest = spaceIdx === -1 ? "" : _strSlice(trimmed, spaceIdx + 1);
-      if (cmdName in this.commands) {
-        const res = this.commands[cmdName].action.call(this, rest);
-        if (res && typeof res.then === "function") await res;
-        return;
-      }
-    }
-
-    const combined = this._bufferedCommand ? this._bufferedCommand + line : line;
-    if (_strTrim(combined).length === 0) {
-      this.displayPrompt();
-      return;
-    }
-    await this._evalSource(combined, true);
   }
 
   _flushHistoryNow() {
@@ -14104,7 +14399,12 @@ import * as _osEnv from "vael:os/env";
 
 const _rawCall = Function.prototype.call;
 const _fnCall = _rawCall.bind(_rawCall);
+const _ReflectApply = Reflect.apply;
 const _defineProp = Object.defineProperty;
+const _origWorkerPostMessage = typeof globalThis.postMessage === "function" ? globalThis.postMessage : null;
+function _sendWorkerCtrl(payload) {
+  if (_origWorkerPostMessage) _fnCall(_origWorkerPostMessage, globalThis, payload);
+}
 const _hasOwn = _rawCall.bind(Object.prototype.hasOwnProperty);
 const _mapGet = _rawCall.bind(Map.prototype.get);
 const _mapSet = _rawCall.bind(Map.prototype.set);
@@ -14117,6 +14417,45 @@ const _setHas = _rawCall.bind(Set.prototype.has);
 const _setForEach = _rawCall.bind(Set.prototype.forEach);
 const _jsonStr = JSON.stringify;
 const _jsonParse = JSON.parse;
+const _SharedArrayBufferCtor = typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : null;
+const _reSourceGet = Object.getOwnPropertyDescriptor(RegExp.prototype, "source") && Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
+const _reFlagGetters = [
+  ["d", "hasIndices"], ["g", "global"], ["i", "ignoreCase"], ["m", "multiline"],
+  ["s", "dotAll"], ["u", "unicode"], ["v", "unicodeSets"], ["y", "sticky"],
+].map(([ch, name]) => {
+  const d = Object.getOwnPropertyDescriptor(RegExp.prototype, name);
+  return [ch, d && typeof d.get === "function" ? d.get : null];
+});
+function _safeRegExpSource(re) {
+  return _reSourceGet ? _fnCall(_reSourceGet, re) : re.source;
+}
+function _safeRegExpFlags(re) {
+  let out = "";
+  for (let i = 0; i < _reFlagGetters.length; i++) {
+    const g = _reFlagGetters[i][1];
+    if (g && _fnCall(g, re)) out += _reFlagGetters[i][0];
+  }
+  return out;
+}
+const _MAX_WIRE_JSON_BYTES = 16 * 1024 * 1024;
+const _MAX_CLONE_ARRAY_LEN = 262144;
+function _checkStrWireBudget(s) {
+  if (s.length < 262144) return;
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdfff) bytes += 6;
+    else if (c < 32 || c === 34 || c === 92) bytes += 6;
+    else if (c < 128) bytes += 1;
+    else if (c < 2048) bytes += 2;
+    else bytes += 3;
+    if (bytes > _MAX_WIRE_JSON_BYTES) {
+      throw _mpDataCloneErr("Serialized payload exceeds 16 MiB wire budget");
+    }
+  }
+}
+const _transferredPorts = new Map();
+let _nextPortBridgeId = 1;
 
 function _escapeJsonStr(s) {
   let out = '"';
@@ -14173,6 +14512,17 @@ function _safeJsonStr(v) {
 const _mpEmit = _rawCall.bind(EventEmitter.prototype.emit);
 const _mpListenerCount = _rawCall.bind(EventEmitter.prototype.listenerCount);
 const _mpArrPush = _rawCall.bind(Array.prototype.push);
+const _wtPromiseCtor = Promise;
+const _wtPromiseResolve = Promise.resolve;
+const _wtPromiseThen = Promise.prototype.then;
+const _wtCleanCtor = Object.create(null);
+_defineProp(_wtCleanCtor, Symbol.species, { value: _wtPromiseCtor, writable: false, enumerable: false, configurable: false });
+const _wtResolved = _wtPromiseResolve.call(_wtPromiseCtor, undefined);
+_defineProp(_wtResolved, "constructor", { value: _wtCleanCtor, writable: false, enumerable: false, configurable: false });
+function _wtMicrotask(fn) {
+  _wtPromiseThen.call(_wtResolved, fn);
+}
+const _wtHostSetTimeout = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
 
 function _isWorkerCtx() {
   try { return typeof globalThis.__vael_worker_msg_count === "function"; } catch { return false; }
@@ -14256,6 +14606,7 @@ function _validateTransferList(transferList) {
   if (transferList === undefined || transferList === null) return [];
   if (!Array.isArray(transferList)) throw _mpDataCloneErr("transferList must be an array");
   const seen = new Set();
+  const staged = [];
   for (let i = 0; i < transferList.length; i++) {
     const item = transferList[i];
     if (isMarkedAsUntransferable(item)) throw _mpDataCloneErr("Object is marked as untransferable");
@@ -14264,23 +14615,28 @@ function _validateTransferList(transferList) {
     if (!isAb && !isMp) throw _mpDataCloneErr("Value in transferList is not transferable");
     if (_setHas(seen, item)) throw _mpDataCloneErr("Duplicate value in transferList");
     _setAdd(seen, item);
+    _pushSafe(staged, item);
   }
-  return transferList;
+  return staged;
 }
 
 function _pushSafe(arr, val) {
   _defineProp(arr, arr.length, { value: val, enumerable: true, writable: true, configurable: true });
 }
 
-function _wtEncode(val, transferList) {
+function _wtEncode(val, transferList, portRegistry = null) {
   const transfers = _validateTransferList(transferList);
+  const transferSet = new Set();
+  for (let i = 0; i < transfers.length; i++) _setAdd(transferSet, transfers[i]);
   const seen = new Map();
   const bufs = [];
   const bufIds = new Map();
+  const stagedPorts = [];
+  const claimedPorts = new Set();
   let nextId = 1;
 
   function encBuf(ab) {
-    if (typeof SharedArrayBuffer === "function" && ab instanceof SharedArrayBuffer) {
+    if (_SharedArrayBufferCtor && ab instanceof _SharedArrayBufferCtor) {
       throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
     }
     const existing = _mapGet(bufIds, ab);
@@ -14295,6 +14651,7 @@ function _wtEncode(val, transferList) {
     if (v === undefined) return { __vt: "u" };
     if (v === null || typeof v === "boolean") return v;
     if (typeof v === "string") {
+      _checkStrWireBudget(v);
       if (v.length >= 1024) {
         const runs = [];
         let i = 0;
@@ -14322,14 +14679,21 @@ function _wtEncode(val, transferList) {
     if (typeof v === "bigint") return { __vt: "bi", v: String(v) };
     if (typeof v === "function" || typeof v === "symbol") throw _mpDataCloneErr("Value could not be cloned");
     if (_uncloneable.has(v)) throw _mpDataCloneErr("Object is marked as uncloneable cannot be cloned");
-    if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) {
+    if (_SharedArrayBufferCtor && v instanceof _SharedArrayBufferCtor) {
       throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
+    }
+    if (v instanceof MessagePort) {
+      if (!_setHas(transferSet, v)) throw _mpDataCloneErr("MessagePort could not be cloned without transfer");
+      _setAdd(claimedPorts, v);
+      const pid = _nextPortBridgeId++;
+      _pushSafe(stagedPorts, [pid, v]);
+      return { __vt: "mp", id: pid };
     }
     if (v instanceof ArrayBuffer) {
       return { __vt: "ab", b: encBuf(v) };
     }
     if (ArrayBuffer.isView(v)) {
-      if (typeof SharedArrayBuffer === "function" && v.buffer instanceof SharedArrayBuffer) {
+      if (_SharedArrayBufferCtor && v.buffer instanceof _SharedArrayBufferCtor) {
         throw _mpDataCloneErr("SharedArrayBuffer view cannot be cloned");
       }
       const bIdx = encBuf(v.buffer);
@@ -14340,7 +14704,7 @@ function _wtEncode(val, transferList) {
       const t = v.getTime();
       return { __vt: "d", v: Number.isNaN(t) ? null : t };
     }
-    if (v instanceof RegExp) return { __vt: "re", s: v.source, f: v.flags };
+    if (v instanceof RegExp) return { __vt: "re", s: _safeRegExpSource(v), f: _safeRegExpFlags(v) };
     if (v instanceof Error) return { __vt: "err", n: String(v.name || "Error"), m: String(v.message || ""), s: typeof v.stack === "string" ? v.stack : "" };
     const existing = _mapGet(seen, v);
     if (existing !== undefined) return { __vt: "ref", id: existing };
@@ -14357,6 +14721,7 @@ function _wtEncode(val, transferList) {
       return { __vt: "s", id: id, e: items };
     }
     if (Array.isArray(v)) {
+      if (v.length > _MAX_CLONE_ARRAY_LEN) throw _mpDataCloneErr("Array length exceeds clone limit");
       const entries = [];
       const keys = Object.keys(v);
       for (let i = 0; i < keys.length; i++) {
@@ -14375,11 +14740,23 @@ function _wtEncode(val, transferList) {
   }
 
   const root = enc(val);
-  // Detach transferred ArrayBuffers only after encoding succeeds atomically
+  // Register transferred MessagePorts and detach transferred ArrayBuffers/MessagePorts atomically
+  for (let i = 0; i < stagedPorts.length; i++) {
+    const pid = stagedPorts[i][0];
+    const p = stagedPorts[i][1];
+    if (p._peer) _mapSet(portRegistry || _transferredPorts, pid, p._peer);
+  }
   for (let i = 0; i < transfers.length; i++) {
     const item = transfers[i];
     if (item instanceof ArrayBuffer) {
       try { structuredClone(item, { transfer: [item] }); } catch {}
+    } else if (item instanceof MessagePort) {
+      if (!_setHas(claimedPorts, item) && item._peer) {
+        try { item._peer.close(); } catch {}
+      }
+      item._detached = true;
+      item._peer = null;
+      item._queue = [];
     }
   }
   return { __wt_wire: 1, r: root, b: bufs };
@@ -14483,6 +14860,11 @@ function _wtDecode(wire) {
       const e = Ctor === AggregateError ? new AggregateError([], v.m) : new Ctor(v.m);
       if (v.s) e.stack = v.s;
       return e;
+    }
+    if (tag === "mp") {
+      const mp = new MessagePort(_kMessagePortCtor);
+      mp._bridgeId = typeof v.id === "number" ? v.id : 0;
+      return mp;
     }
     if (tag === "ref") return _mapGet(refs, v.id);
     if (tag === "m") {
@@ -14598,15 +14980,8 @@ if (_inWorkerCtx) {
       }
       try { delete globalThis.__vael_wt_meta; } catch {}
       _workerMeta = rawWd;
-      _workerDecodedWd = _wtDecode(rawWd.wd);
-      globalThis.workerData = _workerDecodedWd;
       if (rawWd.nestedResults && typeof rawWd.nestedResults === "object") {
         _workerNestedResults = rawWd.nestedResults;
-      }
-      if (Array.isArray(rawWd.inbox)) {
-        for (let i = 0; i < rawWd.inbox.length; i++) {
-          _workerInitialInbox.push(_wtDecode(rawWd.inbox[i]));
-        }
       }
       if (Array.isArray(rawWd.bcInbox)) {
         for (let i = 0; i < rawWd.bcInbox.length; i++) {
@@ -14665,9 +15040,56 @@ if (_inWorkerCtx) {
   }
   try {
     // Track worker timers so process.exit() terminates cleanly even with live intervals (NPROC-12)
+    // and park long timers (>300ms) so synchronous op(40) turns do not block for 60s.
     const _workerTimers = new Set();
     let _workerExiting = false;
     let _workerExitEmitted = false;
+    let _workerParkedReported = false;
+    let _workerParkedSeq = 1000000;
+    const _workerReportParked = () => {
+      if (_workerParkedReported || _workerExiting) return;
+      _workerParkedReported = true;
+      try {
+        _sendWorkerCtrl(_safeJsonStr({ __vael_wt_listening: true, __vael_wt_tok: _workerCtrlNonce }));
+      } catch {}
+    };
+    try {
+      _defineProp(globalThis, Symbol.for("__vael_wt_report_parked_timer__"), {
+        value: _workerReportParked,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
+      _defineProp(globalThis, Symbol.for("__vael_wt_fs_bridge__"), {
+        value: function (op, a, b) {
+          _sendWorkerCtrl(_safeJsonStr({ __vael_wt_fs_op: op, __vael_wt_tok: _workerCtrlNonce, a: a, b: b }));
+        },
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
+    } catch {}
+    let _wtLoopCnt = 0;
+    const _wtLoopDeadline = Date.now() + 200;
+    const _wtLoopTick = () => {
+      if ((++_wtLoopCnt & 1023) === 0 && Date.now() >= _wtLoopDeadline) {
+        _workerReportParked();
+        try {
+          _sendWorkerCtrl(_safeJsonStr({ __vael_wt_yield: true, __vael_wt_tok: _workerCtrlNonce }));
+        } catch {}
+        const err = new Error("__VAEL_WT_YIELD__");
+        err.__vaelWtYield = true;
+        throw err;
+      }
+    };
+    try {
+      _defineProp(globalThis, "__vael_wt_tick", {
+        value: _wtLoopTick,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
+    } catch {}
     const _origSetTimeout = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
     const _origClearTimeout = typeof globalThis.clearTimeout === "function" ? globalThis.clearTimeout : null;
     const _origSetInterval = typeof globalThis.setInterval === "function" ? globalThis.setInterval : null;
@@ -14675,6 +15097,11 @@ if (_inWorkerCtx) {
     if (_origSetTimeout && _origClearTimeout) {
       globalThis.setTimeout = function setTimeout(fn, ms, ...args) {
         if (_workerExiting) return 0;
+        const delayMs = Number(ms);
+        if (Number.isFinite(delayMs) && delayMs > 300) {
+          _workerReportParked();
+          return ++_workerParkedSeq;
+        }
         let id = 0;
         let done = false;
         const wrapped = typeof fn === "function"
@@ -14682,7 +15109,7 @@ if (_inWorkerCtx) {
               done = true;
               if (id !== 0) _setDel(_workerTimers, id);
               if (_workerExiting) return;
-              return fn.apply(this, arguments);
+              return _ReflectApply(fn, this, arguments);
             }
           : fn;
         id = _origSetTimeout(wrapped, ms, ...args);
@@ -14697,10 +15124,15 @@ if (_inWorkerCtx) {
     if (_origSetInterval && _origClearInterval) {
       globalThis.setInterval = function setInterval(fn, ms, ...args) {
         if (_workerExiting) return 0;
+        const delayMs = Number(ms);
+        if (Number.isFinite(delayMs) && delayMs > 300) {
+          _workerReportParked();
+          return ++_workerParkedSeq;
+        }
         const wrapped = typeof fn === "function"
           ? function () {
               if (_workerExiting) return;
-              return fn.apply(this, arguments);
+              return _ReflectApply(fn, this, arguments);
             }
           : fn;
         const id = _origSetInterval(wrapped, ms, ...args);
@@ -14752,9 +15184,7 @@ if (_inWorkerCtx) {
           : codeVal;
         _workerClearAllTimers();
         try {
-          if (typeof globalThis.postMessage === "function") {
-            globalThis.postMessage(_safeJsonStr({ __vael_wt_exit: true, __vael_wt_tok: _workerCtrlNonce, code: finalCode }));
-          }
+          _sendWorkerCtrl(_safeJsonStr({ __vael_wt_exit: true, __vael_wt_tok: _workerCtrlNonce, code: finalCode }));
         } catch {}
         const err = new Error("__VAEL_WORKER_EXIT_" + finalCode + "__");
         err.code = "ERR_WORKER_EXIT";
@@ -14775,9 +15205,7 @@ if (_inWorkerCtx) {
   } catch {}
   try {
     // Occupy __msgs[0] before user code can install Array.prototype[0] setter (R5-L)
-    if (typeof globalThis.postMessage === "function") {
-      globalThis.postMessage(_jsonStr({ __vael_wt_init: true, __vael_wt_tok: _workerCtrlNonce }));
-    }
+    _sendWorkerCtrl(_safeJsonStr({ __vael_wt_init: true, __vael_wt_tok: _workerCtrlNonce }));
   } catch {}
 } else {
   // On main thread, wrap _process.env to enforce 1 MiB value limit and track overrides
@@ -14828,6 +15256,7 @@ class _ParentPortShim extends EventEmitter {
     this._onceWrappers = new Map();
     this._inbox = _workerInitialInbox;
     this._inboxPos = 0;
+    this._sentCount = 0;
     this._listeningReported = false;
     const self = this;
     _defineProp(this, "onmessage", {
@@ -14838,7 +15267,7 @@ class _ParentPortShim extends EventEmitter {
         self._shimOnmessage = fn;
         if (typeof fn === "function") {
           self._reportListening();
-          queueMicrotask(() => self._drainInbox());
+          _wtMicrotask(() => self._drainInbox());
         }
       },
     });
@@ -14847,9 +15276,7 @@ class _ParentPortShim extends EventEmitter {
     if (this._listeningReported || this._shimClosed) return;
     this._listeningReported = true;
     try {
-      if (typeof globalThis.postMessage === "function") {
-        globalThis.postMessage(_safeJsonStr({ __vael_wt_listening: true, __vael_wt_tok: _workerCtrlNonce }));
-      }
+      _sendWorkerCtrl(_safeJsonStr({ __vael_wt_listening: true, __vael_wt_tok: _workerCtrlNonce }));
     } catch {}
   }
   _drainInbox() {
@@ -14858,12 +15285,17 @@ class _ParentPortShim extends EventEmitter {
     while (this._inboxPos < inbox.length) {
       if (this._shimClosed) break;
       const data = inbox[this._inboxPos++];
-      if (typeof this._shimOnmessage === "function") {
-        _fnCall(this._shimOnmessage, this, { data: data });
+      try {
+        if (typeof this._shimOnmessage === "function") {
+          _fnCall(this._shimOnmessage, this, { data: data });
+        }
+        _setForEach(this._msgListeners, (fn) => {
+          if (!this._shimClosed) _fnCall(fn, this, data);
+        });
+      } catch (err) {
+        if (err && err.__vaelWtYield === true) return;
+        throw err;
       }
-      _setForEach(this._msgListeners, (fn) => {
-        if (!this._shimClosed) _fnCall(fn, this, data);
-      });
     }
   }
   on(event, fn) {
@@ -14871,7 +15303,7 @@ class _ParentPortShim extends EventEmitter {
       if (typeof fn === "function") {
         _setAdd(this._msgListeners, fn);
         this._reportListening();
-        queueMicrotask(() => this._drainInbox());
+        _wtMicrotask(() => this._drainInbox());
       }
       return this;
     }
@@ -14890,7 +15322,7 @@ class _ParentPortShim extends EventEmitter {
         _mapSet(this._onceWrappers, fn, wrap);
         _setAdd(this._msgListeners, wrap);
         this._reportListening();
-        queueMicrotask(() => this._drainInbox());
+        _wtMicrotask(() => this._drainInbox());
       }
       return this;
     }
@@ -14911,19 +15343,21 @@ class _ParentPortShim extends EventEmitter {
   removeListener(event, fn) { return this.off(event, fn); }
   postMessage(msg, transferList) {
     if (this._shimClosed) return;
-    const encoded = _wtEncode(msg, transferList);
-    if (typeof globalThis.postMessage === "function") {
-      globalThis.postMessage(_safeJsonStr({ __vael_wt_msg: true, __vael_wt_tok: _workerCtrlNonce, data: encoded }));
+    if (this._sentCount >= 1024) {
+      const err = new Error("MessagePort queue is full");
+      err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+      throw err;
     }
+    const encoded = _wtEncode(msg, transferList);
+    this._sentCount++;
+    _sendWorkerCtrl(_safeJsonStr({ __vael_wt_msg: true, __vael_wt_tok: _workerCtrlNonce, data: encoded }));
   }
-  start() { queueMicrotask(() => this._drainInbox()); }
+  start() { _wtMicrotask(() => this._drainInbox()); }
   close() {
     if (!this._shimClosed) {
       this._shimClosed = true;
       try {
-        if (typeof globalThis.postMessage === "function") {
-          globalThis.postMessage(_safeJsonStr({ __vael_wt_closed: true, __vael_wt_tok: _workerCtrlNonce }));
-        }
+        _sendWorkerCtrl(_safeJsonStr({ __vael_wt_closed: true, __vael_wt_tok: _workerCtrlNonce }));
       } catch {}
     }
   }
@@ -14937,7 +15371,7 @@ export const isInternalThread = false;
 export const threadId = _inWorkerCtx ? (_workerMeta && typeof _workerMeta.threadId === "number" ? _workerMeta.threadId : 1) : 0;
 export const threadName = _inWorkerCtx ? (_workerMeta && typeof _workerMeta.name === "string" ? _workerMeta.name : "") : "";
 export const parentPort = _inWorkerCtx ? new _ParentPortShim() : null;
-export const workerData = _inWorkerCtx ? _workerDecodedWd : null;
+export let workerData = _inWorkerCtx ? _workerDecodedWd : null;
 export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
 export const resourceLimits = _inWorkerCtx && _workerMeta && _workerMeta.resourceLimits ? Object.assign({}, _workerMeta.resourceLimits) : {};
 export const locks = {
@@ -15026,7 +15460,7 @@ function _portDeliverable(port) {
 function _schedulePump(port) {
   if (port._pumpScheduled || port._closed || port._detached) return;
   port._pumpScheduled = true;
-  queueMicrotask(() => {
+  _wtMicrotask(() => {
     port._pumpScheduled = false;
     _deliverOne(port);
   });
@@ -15052,19 +15486,23 @@ function _deliverOne(port) {
 const _kMessagePortCtor = Symbol("MessagePort");
 
 function _cloneForTransfer(msg, transfers) {
-  const transferSet = new Set(transfers);
+  const transferSet = new Set();
+  for (let i = 0; i < transfers.length; i++) _setAdd(transferSet, transfers[i]);
+  const claimedPorts = new Set();
   const seen = new Map();
   const cloneVal = (v) => {
     if (v === null || typeof v !== "object") {
       if (typeof v === "function" || typeof v === "symbol") throw _mpDataCloneErr("Value could not be cloned");
+      if (typeof v === "string") _checkStrWireBudget(v);
       return v;
     }
     if (_uncloneable.has(v)) throw _mpDataCloneErr("Object is marked as uncloneable cannot be cloned");
-    if (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer) {
+    if (_SharedArrayBufferCtor && v instanceof _SharedArrayBufferCtor) {
       throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
     }
     if (v instanceof MessagePort) {
-      if (!transferSet.has(v)) throw _mpDataCloneErr("MessagePort could not be cloned without transfer");
+      if (!_setHas(transferSet, v)) throw _mpDataCloneErr("MessagePort could not be cloned without transfer");
+      _setAdd(claimedPorts, v);
       const np = new MessagePort(_kMessagePortCtor);
       np._peer = v._peer;
       if (v._peer) v._peer._peer = np;
@@ -15076,15 +15514,15 @@ function _cloneForTransfer(msg, transfers) {
     }
     if (v instanceof ArrayBuffer) {
       if (seen.has(v)) return seen.get(v);
-      const nb = transferSet.has(v) ? structuredClone(v, { transfer: [v] }) : structuredClone(v);
+      const nb = _setHas(transferSet, v) ? structuredClone(v, { transfer: [v] }) : structuredClone(v);
       seen.set(v, nb);
       return nb;
     }
     if (ArrayBuffer.isView(v)) {
-      if (typeof SharedArrayBuffer === "function" && v.buffer instanceof SharedArrayBuffer) {
+      if (_SharedArrayBufferCtor && v.buffer instanceof _SharedArrayBufferCtor) {
         throw _mpDataCloneErr("SharedArrayBuffer view cannot be cloned");
       }
-      if (transferSet.has(v.buffer)) {
+      if (_setHas(transferSet, v.buffer)) {
         const byteOffset = v.byteOffset;
         const byteLength = v.byteLength;
         const len = v instanceof DataView ? byteLength : v.length;
@@ -15097,10 +15535,14 @@ function _cloneForTransfer(msg, transfers) {
     if (v instanceof Date) return new Date(v.getTime());
     if (seen.has(v)) return seen.get(v);
     if (Array.isArray(v)) {
+      if (v.length > _MAX_CLONE_ARRAY_LEN) throw _mpDataCloneErr("Array length exceeds clone limit");
       const arr = [];
       seen.set(v, arr);
-      for (let idx = 0; idx < v.length; idx++) {
-        if (idx in v) arr[idx] = cloneVal(v[idx]);
+      const keys = Object.keys(v);
+      arr.length = v.length;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        _defineProp(arr, k, { value: cloneVal(v[k]), enumerable: true, writable: true, configurable: true });
       }
       return arr;
     }
@@ -15121,7 +15563,19 @@ function _cloneForTransfer(msg, transfers) {
       throw _mpDataCloneErr("Value could not be cloned");
     }
   };
-  return cloneVal(msg);
+  const res = cloneVal(msg);
+  for (let i = 0; i < transfers.length; i++) {
+    const item = transfers[i];
+    if (item instanceof MessagePort && !_setHas(claimedPorts, item)) {
+      if (item._peer) {
+        try { item._peer.close(); } catch {}
+      }
+      item._detached = true;
+      item._peer = null;
+      item._queue = [];
+    }
+  }
+  return res;
 }
 
 export class MessagePort extends EventEmitter {
@@ -15131,6 +15585,7 @@ export class MessagePort extends EventEmitter {
     }
     super();
     this._peer = null;
+    this._bridgeId = 0;
     this._queue = [];
     this._closed = false;
     this._detached = false;
@@ -15161,6 +15616,16 @@ export class MessagePort extends EventEmitter {
       err.code = "ERR_CLOSED_MESSAGE_PORT";
       throw err;
     }
+    if (this._bridgeId > 0) {
+      if (_inWorkerCtx) {
+        const encoded = _wtEncode(msg, transferList);
+        _sendWorkerCtrl(_safeJsonStr({ __vael_wt_port_msg: true, __vael_wt_tok: _workerCtrlNonce, id: this._bridgeId, data: encoded }));
+        return;
+      }
+      const err = new Error("Worker-to-main MessagePort back-channel is not implemented");
+      err.code = "ERR_NOT_IMPLEMENTED";
+      throw err;
+    }
     const peer = this._peer;
     if (!peer || peer._closed) return;
     const transfers = _validateTransferList(transferList);
@@ -15185,7 +15650,7 @@ export class MessagePort extends EventEmitter {
       if (peer._queue.length > 0) _schedulePump(peer);
       return;
     }
-    _mpArrPush(peer._queue, delivered);
+    _pushSafe(peer._queue, delivered);
     _schedulePump(peer);
   }
   start() {
@@ -15199,6 +15664,11 @@ export class MessagePort extends EventEmitter {
     if (!this._closed) {
       this._closed = true;
       this._queue.length = 0;
+      if (this._bridgeId > 0 && _inWorkerCtx) {
+        try {
+          _sendWorkerCtrl(_safeJsonStr({ __vael_wt_port_close: true, __vael_wt_tok: _workerCtrlNonce, id: this._bridgeId }));
+        } catch {}
+      }
       _portSafeEmit(this, "close", undefined);
     }
   }
@@ -15210,6 +15680,22 @@ export class MessageChannel {
     this.port2 = new MessagePort(_kMessagePortCtor);
     this.port1._peer = this.port2;
     this.port2._peer = this.port1;
+  }
+}
+
+if (_inWorkerCtx && _workerMeta && _workerMeta.__vael_wt_env === true) {
+  try {
+    _workerDecodedWd = _wtDecode(_workerMeta.wd);
+    workerData = _workerDecodedWd;
+    globalThis.workerData = _workerDecodedWd;
+    if (Array.isArray(_workerMeta.inbox)) {
+      for (let i = 0; i < _workerMeta.inbox.length; i++) {
+        _pushSafe(_workerInitialInbox, _wtDecode(_workerMeta.inbox[i]));
+      }
+    }
+  } catch {
+    _workerDecodedWd = null;
+    workerData = null;
   }
 }
 
@@ -15232,18 +15718,147 @@ export function moveMessagePortToContext(_port, _ctx) {
 const _broadcastChannels = new Map();
 const _activeWorkers = new Set();
 
+const _BC_MAX_SUBS_PER_NAME = 256;
+const _BC_MAX_DISTINCT_NAMES = 1024;
+const _BC_MAX_TOTAL_OPEN = 4096;
+const _BC_MAX_NAME_BYTES = 16 * 1024 * 1024;
+const _BC_MAX_PENDING_BYTES = 16 * 1024 * 1024;
+const _BC_MAX_PENDING_TASKS = 1024;
+let _bcTotalOpen = 0;
+let _bcStoredNameBytes = 0;
+let _bcPendingBytes = 0;
+let _bcPendingTasks = 0;
+
+const _BC_MAX_CLONE_DEPTH = 128;
+
+function _bcFastClone(val, budgetOut) {
+  const seen = new Map();
+  let bytes = 0;
+  function addBytes(n) {
+    bytes += n;
+    if (bytes > _BC_MAX_PENDING_BYTES) {
+      const err = new Error("BroadcastChannel pending byte limit exceeded");
+      err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+      throw err;
+    }
+  }
+  function clone(v, depth) {
+    if (depth > _BC_MAX_CLONE_DEPTH) {
+      throw _mpDataCloneErr("Maximum clone depth exceeded");
+    }
+    const tv = typeof v;
+    if (tv === "function" || tv === "symbol") {
+      throw _mpDataCloneErr("Value could not be cloned");
+    }
+    if (v === null || tv !== "object") {
+      if (tv === "string") addBytes(v.length * 2);
+      else addBytes(8);
+      return v;
+    }
+    if (v instanceof MessagePort) {
+      throw _mpDataCloneErr("MessagePort could not be cloned");
+    }
+    if (_uncloneable.has(v)) throw _mpDataCloneErr("Object is marked as uncloneable cannot be cloned");
+    if (_SharedArrayBufferCtor && v instanceof _SharedArrayBufferCtor) {
+      throw _mpDataCloneErr("SharedArrayBuffer cannot be cloned");
+    }
+    const existing = _mapGet(seen, v);
+    if (existing !== undefined) return existing;
+    if (v instanceof ArrayBuffer) {
+      addBytes(v.byteLength + 16);
+      const nb = new ArrayBuffer(v.byteLength);
+      if (v.byteLength > 0) new Uint8Array(nb).set(new Uint8Array(v));
+      _mapSet(seen, v, nb);
+      return nb;
+    }
+    if (ArrayBuffer.isView(v)) {
+      if (_SharedArrayBufferCtor && v.buffer instanceof _SharedArrayBufferCtor) {
+        throw _mpDataCloneErr("SharedArrayBuffer view cannot be cloned");
+      }
+      addBytes(v.byteLength + 16);
+      const nb = new ArrayBuffer(v.byteLength);
+      if (v.byteLength > 0) new Uint8Array(nb).set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+      const out = v instanceof DataView
+        ? new DataView(nb, 0, v.byteLength)
+        : new ((v.constructor && _hasOwn(_WT_VIEW_CTORS, v.constructor.name)) ? _WT_VIEW_CTORS[v.constructor.name] : Uint8Array)(nb, 0, v.length);
+      _mapSet(seen, v, out);
+      return out;
+    }
+    if (v instanceof Date) { addBytes(16); return new Date(v.getTime()); }
+    if (v instanceof RegExp) {
+      const src = _safeRegExpSource(v);
+      const flg = _safeRegExpFlags(v);
+      addBytes(16 + (src.length + flg.length) * 2);
+      return new RegExp(src, flg);
+    }
+    if (v instanceof Map) {
+      addBytes(16);
+      const m = new Map();
+      _mapSet(seen, v, m);
+      _mapForEach(v, (mv, mk) => {
+        addBytes(16);
+        _mapSet(m, clone(mk, depth + 1), clone(mv, depth + 1));
+      });
+      return m;
+    }
+    if (v instanceof Set) {
+      addBytes(16);
+      const s = new Set();
+      _mapSet(seen, v, s);
+      _setForEach(v, (sv) => {
+        addBytes(16);
+        _setAdd(s, clone(sv, depth + 1));
+      });
+      return s;
+    }
+    if (Array.isArray(v)) {
+      if (v.length > _MAX_CLONE_ARRAY_LEN) throw _mpDataCloneErr("Array length exceeds clone limit");
+      addBytes(16);
+      const arr = new Array(v.length);
+      _mapSet(seen, v, arr);
+      const keys = Object.keys(v);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        addBytes(16);
+        _defineProp(arr, k, { value: clone(v[k], depth + 1), enumerable: true, writable: true, configurable: true });
+      }
+      return arr;
+    }
+    addBytes(16);
+    const obj = {};
+    _mapSet(seen, v, obj);
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      addBytes(16 + k.length * 2);
+      _defineProp(obj, k, { value: clone(v[k], depth + 1), enumerable: true, writable: true, configurable: true });
+    }
+    return obj;
+  }
+  const cloned = clone(val, 0);
+  if (budgetOut) budgetOut.bytes = bytes;
+  return cloned;
+}
+
 function _deliverBroadcastLocal(channelName, wireData, excludePeer) {
   const set = _mapGet(_broadcastChannels, channelName);
   if (!set) return;
-  for (const peer of Array.from(set)) {
-    if (peer === excludePeer || peer._closed) continue;
+  const peers = [];
+  _setForEach(set, (peer) => {
+    if (peer !== excludePeer && !peer._closed) _pushSafe(peers, peer);
+  });
+  for (let i = 0; i < peers.length; i++) {
+    const peer = peers[i];
     const data = _wtDecode(wireData);
-    const ev = { data: data };
-    _alsRunWith(peer._alsSnap, () => {
-      if (typeof peer._bcOnmessage === "function") {
-        try { peer._bcOnmessage(ev); } catch {}
-      }
-      try { peer.emit("message", ev); } catch {}
+    _wtMicrotask(() => {
+      if (peer._closed) return;
+      const ev = { data: data };
+      _alsRunWith(peer._alsSnap, () => {
+        if (typeof peer._bcOnmessage === "function") {
+          try { peer._bcOnmessage(ev); } catch {}
+        }
+        try { peer.emit("message", ev); } catch {}
+      });
     });
   }
 }
@@ -15251,11 +15866,36 @@ function _deliverBroadcastLocal(channelName, wireData, excludePeer) {
 export class BroadcastChannel extends EventEmitter {
   constructor(name) {
     super();
-    this.name = String(name);
+    const chName = String(name);
+    let set = _mapGet(_broadcastChannels, chName);
+    if (!set) {
+      if (_broadcastChannels.size >= _BC_MAX_DISTINCT_NAMES) {
+        const err = new Error("BroadcastChannel distinct name limit exceeded");
+        err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+        throw err;
+      }
+      const nameBytes = chName.length * 2;
+      if (_bcStoredNameBytes + nameBytes > _BC_MAX_NAME_BYTES) {
+        const err = new Error("BroadcastChannel stored name byte limit exceeded");
+        err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+        throw err;
+      }
+    } else if (set.size >= _BC_MAX_SUBS_PER_NAME) {
+      const err = new Error("BroadcastChannel subscriber limit exceeded");
+      err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+      throw err;
+    }
+    if (_bcTotalOpen >= _BC_MAX_TOTAL_OPEN) {
+      const err = new Error("BroadcastChannel total open limit exceeded");
+      err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+      throw err;
+    }
+    _defineProp(this, "name", { value: chName, writable: false, enumerable: true, configurable: true });
     this._bcOnmessage = null;
-    this.onmessageerror = null;
+    _defineProp(this, "onmessageerror", { value: null, writable: true, enumerable: true, configurable: true });
     this._closed = false;
     this._refed = true;
+    this._pendingTasks = new Set();
     this._alsSnap = _alsSnapshot();
     const self = this;
     _defineProp(this, "onmessage", {
@@ -15265,21 +15905,20 @@ export class BroadcastChannel extends EventEmitter {
       set(fn) {
         self._bcOnmessage = fn;
         if (typeof fn === "function" && _inWorkerCtx) {
-          queueMicrotask(() => self._drainWorkerBc());
+          _wtMicrotask(() => self._drainWorkerBc());
         }
       },
     });
-    let set = _mapGet(_broadcastChannels, this.name);
     if (!set) {
       set = new Set();
-      _mapSet(_broadcastChannels, this.name, set);
+      _mapSet(_broadcastChannels, chName, set);
+      _bcStoredNameBytes += chName.length * 2;
     }
     _setAdd(set, this);
+    _bcTotalOpen++;
     if (_inWorkerCtx) {
       try {
-        if (typeof globalThis.postMessage === "function") {
-          globalThis.postMessage(_jsonStr({ __vael_wt_bc_sub: this.name, __vael_wt_tok: _workerCtrlNonce }));
-        }
+        _sendWorkerCtrl(_safeJsonStr({ __vael_wt_bc_sub: chName, __vael_wt_tok: _workerCtrlNonce }));
       } catch {}
     }
   }
@@ -15308,19 +15947,71 @@ export class BroadcastChannel extends EventEmitter {
       err.code = "ERR_INVALID_STATE";
       throw err;
     }
-    // Encode once so getters on msg run exactly once per post (R2-M1)
-    let wire;
-    try { wire = _wtEncode(msg); } catch { wire = msg; }
-    _deliverBroadcastLocal(this.name, wire, this);
+    const set = _mapGet(_broadcastChannels, this.name);
+    const recipients = [];
+    if (set) {
+      _setForEach(set, (peer) => {
+        if (peer !== this && !peer._closed) _pushSafe(recipients, peer);
+      });
+    }
+    const budget = { bytes: 0 };
+    const snap = _bcFastClone(msg, budget);
+    const msgBytes = budget.bytes;
+    if (recipients.length > 0) {
+      if (_bcPendingTasks + recipients.length > _BC_MAX_PENDING_TASKS) {
+        const err = new Error("BroadcastChannel pending task limit exceeded");
+        err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+        throw err;
+      }
+      if (_bcPendingBytes + msgBytes * recipients.length > _BC_MAX_PENDING_BYTES) {
+        const err = new Error("BroadcastChannel pending byte limit exceeded");
+        err.code = "ERR_WORKER_MESSAGE_QUEUE_FULL";
+        throw err;
+      }
+      for (let i = 0; i < recipients.length; i++) {
+        const peer = recipients[i];
+        const copy = i === 0 && recipients.length === 1 ? snap : _bcFastClone(snap, null);
+        const task = { peer: peer, data: copy, bytes: msgBytes, cancelled: false };
+        _bcPendingTasks++;
+        _bcPendingBytes += msgBytes;
+        _setAdd(peer._pendingTasks, task);
+        _wtMicrotask(() => {
+          _setDel(peer._pendingTasks, task);
+          _bcPendingTasks = Math.max(0, _bcPendingTasks - 1);
+          if (task.cancelled || peer._closed) {
+            if (!task.cancelled) {
+              task.cancelled = true;
+              _bcPendingBytes = Math.max(0, _bcPendingBytes - task.bytes);
+              task.bytes = 0;
+              task.data = null;
+            }
+            return;
+          }
+          _bcPendingBytes = Math.max(0, _bcPendingBytes - task.bytes);
+          task.bytes = 0;
+          const ev = { data: task.data };
+          task.data = null;
+          _alsRunWith(peer._alsSnap, () => {
+            if (typeof peer._bcOnmessage === "function") {
+              try { peer._bcOnmessage(ev); } catch {}
+            }
+            try { peer.emit("message", ev); } catch {}
+          });
+        });
+      }
+    }
     if (_inWorkerCtx) {
       try {
-        if (typeof globalThis.postMessage === "function") {
-          globalThis.postMessage(_jsonStr({ __vael_wt_bc: true, __vael_wt_tok: _workerCtrlNonce, name: this.name, data: wire }));
-        }
+        const wire = _wtEncode(snap);
+        _sendWorkerCtrl(_safeJsonStr({ __vael_wt_bc: true, __vael_wt_tok: _workerCtrlNonce, name: this.name, data: wire }));
       } catch {}
-    } else {
+    } else if (_activeWorkers.size > 0) {
+      let wire = null;
       _setForEach(_activeWorkers, (w) => {
         if (!w._terminated && !w._exited && _setHas(w._bcSubs, this.name)) {
+          if (wire === null) {
+            try { wire = _wtEncode(snap); } catch { wire = snap; }
+          }
           w._deliverBcFromMain(this.name, wire);
         }
       });
@@ -15332,10 +16023,23 @@ export class BroadcastChannel extends EventEmitter {
   close() {
     if (!this._closed) {
       this._closed = true;
+      _setForEach(this._pendingTasks, (task) => {
+        if (!task.cancelled) {
+          task.cancelled = true;
+          _bcPendingBytes = Math.max(0, _bcPendingBytes - task.bytes);
+          task.bytes = 0;
+          task.data = null;
+        }
+      });
+      this._pendingTasks.clear();
       const set = _mapGet(_broadcastChannels, this.name);
       if (set) {
+        if (_setHas(set, this)) _bcTotalOpen = Math.max(0, _bcTotalOpen - 1);
         _setDel(set, this);
-        if (set.size === 0) _mapDel(_broadcastChannels, this.name);
+        if (set.size === 0) {
+          _mapDel(_broadcastChannels, this.name);
+          _bcStoredNameBytes = Math.max(0, _bcStoredNameBytes - this.name.length * 2);
+        }
       }
       this.emit("close");
     }
@@ -15389,12 +16093,228 @@ function _snapshotEnvObj(optEnv) {
 }
 
 const _MAX_WORKER_DEPTH = 4;
+const _MAX_ACTIVE_WORKERS = 16;
 
-const _WT_SCRIPT_PREAMBLE = "(function(){var r=globalThis.workerData;if(!r||typeof r!=='object'||r.__vael_wt_env!==true)return;Object.defineProperty(globalThis,'__vael_wt_meta',{value:r,writable:true,configurable:true,enumerable:false});var w=r.wd;if(!w||typeof w!=='object'||w.__wt_wire!==1){globalThis.workerData=w;return;}if(!Array.isArray(w.b))throw new TypeError('Invalid worker wire buffers');var C='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',B=[],i,M=67108864;for(i=0;i<w.b.length;i++){var s=w.b[i];if(typeof s!=='string')throw new TypeError('Invalid worker wire buffer entry');var l=s.length;while(l>0&&s[l-1]==='=')l--;var ol=(l*3)>>2,u=new Uint8Array(ol),p=0,j;for(j=0;j<l;j+=4){var a=C.indexOf(s[j]),b=j+1<l?C.indexOf(s[j+1]):0,c=j+2<l?C.indexOf(s[j+2]):0,d=j+3<l?C.indexOf(s[j+3]):0;if(p<ol)u[p++]=(a<<2)|(b>>4);if(p<ol)u[p++]=((b&15)<<4)|(c>>2);if(p<ol)u[p++]=((c&3)<<6)|d;}B.push(u.buffer);}var R=new Map(),V={Int8Array:Int8Array,Uint8Array:Uint8Array,Uint8ClampedArray:Uint8ClampedArray,Int16Array:Int16Array,Uint16Array:Uint16Array,Int32Array:Int32Array,Uint32Array:Uint32Array,Float32Array:Float32Array,Float64Array:Float64Array,DataView:DataView},EC={Error:Error,TypeError:TypeError,RangeError:RangeError,ReferenceError:ReferenceError,SyntaxError:SyntaxError,URIError:URIError,EvalError:EvalError,AggregateError:AggregateError};if(typeof BigInt64Array==='function')V.BigInt64Array=BigInt64Array;if(typeof BigUint64Array==='function')V.BigUint64Array=BigUint64Array;function D(v){if(v===null||typeof v!=='object')return v;var t=v.__vt,k;if(!t)return v;if(t==='u')return undefined;if(t==='rle'){if(!Array.isArray(v.r))throw new RangeError('Invalid RLE payload');var o='',tot=0;for(k=0;k<v.r.length;k+=2){var ch=v.r[k],cnt=v.r[k+1];if(typeof ch!=='string'||typeof cnt!=='number'||!Number.isInteger(cnt)||cnt<0||cnt>M)throw new RangeError('Invalid RLE repeat count');if(tot+ch.length*cnt>M)throw new RangeError('RLE decoded string exceeds maximum length');tot+=ch.length*cnt;o+=ch.repeat(cnt);}return o;}if(t==='n')return v.v==='NaN'?NaN:v.v==='Inf'?Infinity:v.v==='-Inf'?-Infinity:v.v==='-0'?-0:Number(v.v);if(t==='bi')return BigInt(v.v);if(t==='d')return new Date(v.v===null?NaN:v.v);if(t==='re')return new RegExp(v.s,v.f);if(t==='ab'){if(typeof v.b!=='number'||!Number.isInteger(v.b)||v.b<0||v.b>=B.length)throw new RangeError('Invalid ArrayBuffer index');return B[v.b];}if(t==='v'){if(typeof v.b!=='number'||!Number.isInteger(v.b)||v.b<0||v.b>=B.length)throw new RangeError('Invalid view buffer index');var ab=B[v.b],T=(typeof v.t==='string'&&Object.prototype.hasOwnProperty.call(V,v.t))?V[v.t]:Uint8Array,bp=T.BYTES_PER_ELEMENT||1,of=v.o,ln=v.l;if(typeof of!=='number'||!Number.isInteger(of)||of<0||of>ab.byteLength||(of%bp)!==0)throw new RangeError('Invalid view byteOffset');if(typeof ln!=='number'||!Number.isInteger(ln)||ln<0||of+ln*bp>ab.byteLength)throw new RangeError('Invalid view length');return new T(ab,of,ln);}if(t==='err'){var E=(typeof v.n==='string'&&Object.prototype.hasOwnProperty.call(EC,v.n))?EC[v.n]:Error,e=E===AggregateError?new AggregateError([],v.m):new E(v.m);if(v.s)e.stack=v.s;return e;}if(t==='ref')return R.get(v.id);if(t==='m'){var m=new Map();R.set(v.id,m);for(k=0;k<v.e.length;k++)m.set(D(v.e[k][0]),D(v.e[k][1]));return m;}if(t==='s'){var q=new Set();R.set(v.id,q);for(k=0;k<v.e.length;k++)q.add(D(v.e[k]));return q;}if(t==='a'){var A=new Array(v.len);R.set(v.id,A);for(k=0;k<v.e.length;k++)Object.defineProperty(A,v.e[k][0],{value:D(v.e[k][1]),enumerable:true,writable:true,configurable:true});return A;}if(t==='o'){var O={};R.set(v.id,O);for(k=0;k<v.e.length;k++)Object.defineProperty(O,v.e[k][0],{value:D(v.e[k][1]),enumerable:true,writable:true,configurable:true});return O;}return v;}globalThis.workerData=D(w.r);})();\\n";
+const _WT_SCRIPT_PREAMBLE = "(function(){var r=globalThis.workerData;if(!r||typeof r!=='object'||r.__vael_wt_env!==true)return;Object.defineProperty(globalThis,'__vael_wt_meta',{value:r,writable:true,configurable:true,enumerable:false});var tok=typeof r.nonce==='string'?r.nonce:'',opm=typeof globalThis.postMessage==='function'?globalThis.postMessage:null,ra=Reflect.apply,js=JSON.stringify,prk=false,pseq=1000000;function send(o){if(opm)try{ra(opm,globalThis,[js(o)]);}catch(e){}}function rep(){if(prk)return;prk=true;send({__vael_wt_listening:true,__vael_wt_tok:tok});}try{Object.defineProperty(globalThis,Symbol.for('__vael_wt_report_parked_timer__'),{value:rep,writable:false,enumerable:false,configurable:false});}catch(e){}try{Object.defineProperty(globalThis,Symbol.for('__vael_wt_fs_bridge__'),{value:function(op,a,b){send({__vael_wt_fs_op:op,__vael_wt_tok:tok,a:a,b:b});},writable:false,enumerable:false,configurable:false});}catch(e){}var lc=0,dl=Date.now()+200;function tick(){if((++lc&1023)===0&&Date.now()>=dl){rep();send({__vael_wt_yield:true,__vael_wt_tok:tok});var e=new Error('__VAEL_WT_YIELD__');e.__vaelWtYield=true;throw e;}}try{Object.defineProperty(globalThis,'__vael_wt_tick',{value:tick,writable:false,enumerable:false,configurable:false});}catch(e){}var ost=globalThis.setTimeout,oct=globalThis.clearTimeout,osi=globalThis.setInterval,oci=globalThis.clearInterval,pks=new Set(),sa=Set.prototype.add,sd=Set.prototype.delete;if(typeof ost==='function'){globalThis.setTimeout=function setTimeout(fn,ms){var d=Number(ms);if(Number.isFinite(d)&&d>300){rep();var pid=++pseq;ra(sa,pks,[pid]);return pid;}return ra(ost,this,arguments);};}if(typeof oct==='function'){globalThis.clearTimeout=function clearTimeout(id){if(ra(sd,pks,[id]))return;return ra(oct,this,arguments);};}if(typeof osi==='function'){globalThis.setInterval=function setInterval(fn,ms){var d=Number(ms);if(Number.isFinite(d)&&d>300){rep();var pid=++pseq;ra(sa,pks,[pid]);return pid;}return ra(osi,this,arguments);};}if(typeof oci==='function'){globalThis.clearInterval=function clearInterval(id){if(ra(sd,pks,[id]))return;return ra(oci,this,arguments);};}var w=r.wd;if(!w||typeof w!=='object'||w.__wt_wire!==1){globalThis.workerData=w;return;}if(!Array.isArray(w.b))throw new TypeError('Invalid worker wire buffers');var C='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',B=[],i,M=67108864;for(i=0;i<w.b.length;i++){var s=w.b[i];if(typeof s!=='string')throw new TypeError('Invalid worker wire buffer entry');var l=s.length;while(l>0&&s[l-1]==='=')l--;var ol=(l*3)>>2,u=new Uint8Array(ol),p=0,j;for(j=0;j<l;j+=4){var a=C.indexOf(s[j]),b=j+1<l?C.indexOf(s[j+1]):0,c=j+2<l?C.indexOf(s[j+2]):0,d=j+3<l?C.indexOf(s[j+3]):0;if(p<ol)u[p++]=(a<<2)|(b>>4);if(p<ol)u[p++]=((b&15)<<4)|(c>>2);if(p<ol)u[p++]=((c&3)<<6)|d;}B.push(u.buffer);}var R=new Map(),V={Int8Array:Int8Array,Uint8Array:Uint8Array,Uint8ClampedArray:Uint8ClampedArray,Int16Array:Int16Array,Uint16Array:Uint16Array,Int32Array:Int32Array,Uint32Array:Uint32Array,Float32Array:Float32Array,Float64Array:Float64Array,DataView:DataView},EC={Error:Error,TypeError:TypeError,RangeError:RangeError,ReferenceError:ReferenceError,SyntaxError:SyntaxError,URIError:URIError,EvalError:EvalError,AggregateError:AggregateError};if(typeof BigInt64Array==='function')V.BigInt64Array=BigInt64Array;if(typeof BigUint64Array==='function')V.BigUint64Array=BigUint64Array;function D(v){if(v===null||typeof v!=='object')return v;var t=v.__vt,k;if(!t)return v;if(t==='u')return undefined;if(t==='rle'){if(!Array.isArray(v.r))throw new RangeError('Invalid RLE payload');var o='',tot=0;for(k=0;k<v.r.length;k+=2){var ch=v.r[k],cnt=v.r[k+1];if(typeof ch!=='string'||typeof cnt!=='number'||!Number.isInteger(cnt)||cnt<0||cnt>M)throw new RangeError('Invalid RLE repeat count');if(tot+ch.length*cnt>M)throw new RangeError('RLE decoded string exceeds maximum length');tot+=ch.length*cnt;o+=ch.repeat(cnt);}return o;}if(t==='n')return v.v==='NaN'?NaN:v.v==='Inf'?Infinity:v.v==='-Inf'?-Infinity:v.v==='-0'?-0:Number(v.v);if(t==='bi')return BigInt(v.v);if(t==='d')return new Date(v.v===null?NaN:v.v);if(t==='re')return new RegExp(v.s,v.f);if(t==='ab'){if(typeof v.b!=='number'||!Number.isInteger(v.b)||v.b<0||v.b>=B.length)throw new RangeError('Invalid ArrayBuffer index');return B[v.b];}if(t==='v'){if(typeof v.b!=='number'||!Number.isInteger(v.b)||v.b<0||v.b>=B.length)throw new RangeError('Invalid view buffer index');var ab=B[v.b],T=(typeof v.t==='string'&&Object.prototype.hasOwnProperty.call(V,v.t))?V[v.t]:Uint8Array,bp=T.BYTES_PER_ELEMENT||1,of=v.o,ln=v.l;if(typeof of!=='number'||!Number.isInteger(of)||of<0||of>ab.byteLength||(of%bp)!==0)throw new RangeError('Invalid view byteOffset');if(typeof ln!=='number'||!Number.isInteger(ln)||ln<0||of+ln*bp>ab.byteLength)throw new RangeError('Invalid view length');return new T(ab,of,ln);}if(t==='err'){var E=(typeof v.n==='string'&&Object.prototype.hasOwnProperty.call(EC,v.n))?EC[v.n]:Error,e=E===AggregateError?new AggregateError([],v.m):new E(v.m);if(v.s)e.stack=v.s;return e;}if(t==='ref')return R.get(v.id);if(t==='m'){var m=new Map();R.set(v.id,m);for(k=0;k<v.e.length;k++)m.set(D(v.e[k][0]),D(v.e[k][1]));return m;}if(t==='s'){var q=new Set();R.set(v.id,q);for(k=0;k<v.e.length;k++)q.add(D(v.e[k]));return q;}if(t==='a'){var A=new Array(v.len);R.set(v.id,A);for(k=0;k<v.e.length;k++)Object.defineProperty(A,v.e[k][0],{value:D(v.e[k][1]),enumerable:true,writable:true,configurable:true});return A;}if(t==='o'){var O={};R.set(v.id,O);for(k=0;k<v.e.length;k++)Object.defineProperty(O,v.e[k][0],{value:D(v.e[k][1]),enumerable:true,writable:true,configurable:true});return O;}return v;}globalThis.workerData=D(w.r);})();\\n";
+
+function _wtSkipString(code, i) {
+  const quote = code.charCodeAt(i);
+  i++;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 92) { i += 2; continue; }
+    if (c === quote) return i + 1;
+    i++;
+  }
+  return i;
+}
+function _wtSkipWsComments(code, i) {
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) { i++; continue; }
+    if (c === 47 && i + 1 < code.length && code.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < code.length && code.charCodeAt(i) !== 10) i++;
+      continue;
+    }
+    if (c === 47 && i + 1 < code.length && code.charCodeAt(i + 1) === 42) {
+      i += 2;
+      while (i + 1 < code.length && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+function _wtIsIdentStart(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+function _wtIsIdentChar(c) {
+  return _wtIsIdentStart(c) || (c >= 48 && c <= 57);
+}
+function _wtPrevNonWsIdx(code, idx) {
+  let p = idx - 1;
+  while (p >= 0) {
+    const c = code.charCodeAt(p);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) { p--; continue; }
+    return p;
+  }
+  return -1;
+}
+function _wtCanStartRegex(code, slashIdx) {
+  const p = _wtPrevNonWsIdx(code, slashIdx);
+  if (p < 0) return true;
+  const c = code.charCodeAt(p);
+  if (c === 40 || c === 91 || c === 123 || c === 44 || c === 59 || c === 58 || c === 63 || c === 33 || c === 126 || c === 61 || c === 42 || c === 37 || c === 38 || c === 124 || c === 94 || c === 60 || c === 62) {
+    return true;
+  }
+  if (c === 43 || c === 45) {
+    return !(p > 0 && code.charCodeAt(p - 1) === c);
+  }
+  if (_wtIsIdentChar(c)) {
+    let s = p;
+    while (s > 0 && _wtIsIdentChar(code.charCodeAt(s - 1))) s--;
+    const w = code.slice(s, p + 1);
+    return w === "return" || w === "case" || w === "throw" || w === "in" || w === "instanceof" || w === "typeof" || w === "void" || w === "delete" || w === "new" || w === "of" || w === "else" || w === "do" || w === "yield" || w === "await";
+  }
+  return false;
+}
+function _wtSkipRegex(code, i) {
+  let j = i + 1;
+  let inClass = false;
+  while (j < code.length) {
+    const ch = code.charCodeAt(j);
+    if (ch === 92) { j += 2; continue; }
+    if (ch === 10 || ch === 13) return i + 1;
+    if (ch === 91) { inClass = true; j++; continue; }
+    if (ch === 93) { inClass = false; j++; continue; }
+    if (ch === 47 && !inClass) {
+      j++;
+      while (j < code.length && _wtIsIdentChar(code.charCodeAt(j))) j++;
+      return j;
+    }
+    j++;
+  }
+  return i + 1;
+}
+function _wtFindParen(code, openIdx) {
+  let depth = 0;
+  let i = openIdx;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _wtSkipString(code, i); continue; }
+    if (c === 47 && i + 1 < code.length && (code.charCodeAt(i + 1) === 47 || code.charCodeAt(i + 1) === 42)) { i = _wtSkipWsComments(code, i); continue; }
+    if (c === 47 && _wtCanStartRegex(code, i)) { i = _wtSkipRegex(code, i); continue; }
+    if (c === 40) depth++;
+    else if (c === 41) { depth--; if (depth === 0) return i; }
+    i++;
+  }
+  return -1;
+}
+function _wtFindStmtEnd(code, start) {
+  const s = _wtSkipWsComments(code, start);
+  if (s >= code.length) return -1;
+  if (code.slice(s, s + 2) === "if" && (s + 2 >= code.length || !_wtIsIdentChar(code.charCodeAt(s + 2)))) {
+    const open = _wtSkipWsComments(code, s + 2);
+    if (open < code.length && code.charCodeAt(open) === 40) {
+      const close = _wtFindParen(code, open);
+      if (close !== -1) {
+        const thenAt = _wtSkipWsComments(code, close + 1);
+        const thenEnd = thenAt < code.length && code.charCodeAt(thenAt) === 59 ? thenAt : _wtFindStmtEnd(code, thenAt);
+        if (thenEnd !== -1) {
+          const nextAt = _wtSkipWsComments(code, thenEnd + 1);
+          if (code.slice(nextAt, nextAt + 4) === "else" && (nextAt + 4 >= code.length || !_wtIsIdentChar(code.charCodeAt(nextAt + 4)))) {
+            const elseAt = _wtSkipWsComments(code, nextAt + 4);
+            if (elseAt < code.length) {
+              return code.charCodeAt(elseAt) === 59 ? elseAt : _wtFindStmtEnd(code, elseAt);
+            }
+          }
+          return thenEnd;
+        }
+      }
+    }
+  }
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let i = s;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _wtSkipString(code, i); continue; }
+    if (c === 47 && i + 1 < code.length && (code.charCodeAt(i + 1) === 47 || code.charCodeAt(i + 1) === 42)) { i = _wtSkipWsComments(code, i); continue; }
+    if (c === 47 && _wtCanStartRegex(code, i)) { i = _wtSkipRegex(code, i); continue; }
+    if (c === 40) paren++;
+    else if (c === 41) paren--;
+    else if (c === 91) bracket++;
+    else if (c === 93) bracket--;
+    else if (c === 123) brace++;
+    else if (c === 125) {
+      if (brace === 0) return -1;
+      brace--;
+      if (brace === 0 && paren === 0 && bracket === 0) return i;
+    } else if (c === 59 && paren === 0 && bracket === 0 && brace === 0) return i;
+    i++;
+  }
+  if (paren === 0 && bracket === 0 && brace === 0) return code.length - 1;
+  return -1;
+}
+function _wtPrevNonWs(code, idx) {
+  const p = _wtPrevNonWsIdx(code, idx);
+  return p >= 0 ? code.charCodeAt(p) : 0;
+}
+function _instrumentWorkerLoops(code) {
+  const CHECK = 'if(typeof globalThis.__vael_wt_tick==="function")globalThis.__vael_wt_tick();';
+  const insertions = [];
+  let i = 0;
+  while (i < code.length) {
+    const c = code.charCodeAt(i);
+    if (c === 39 || c === 34 || c === 96) { i = _wtSkipString(code, i); continue; }
+    if (c === 47 && i + 1 < code.length && (code.charCodeAt(i + 1) === 47 || code.charCodeAt(i + 1) === 42)) { i = _wtSkipWsComments(code, i); continue; }
+    if (c === 47 && _wtCanStartRegex(code, i)) { i = _wtSkipRegex(code, i); continue; }
+    if (!_wtIsIdentStart(c)) { i++; continue; }
+    let j = i + 1;
+    while (j < code.length && _wtIsIdentChar(code.charCodeAt(j))) j++;
+    const word = code.slice(i, j);
+    if (word === "for" || word === "while") {
+      const prev = _wtPrevNonWs(code, i);
+      if (prev !== 46) {
+        const open = _wtSkipWsComments(code, j);
+        if (open < code.length && code.charCodeAt(open) === 40) {
+          const close = _wtFindParen(code, open);
+          if (close !== -1) {
+            const bodyAt = _wtSkipWsComments(code, close + 1);
+            if (bodyAt < code.length && code.charCodeAt(bodyAt) === 123) {
+              insertions.push({ index: bodyAt + 1, text: CHECK });
+            } else if (bodyAt < code.length && code.charCodeAt(bodyAt) === 59) {
+              if (!(word === "while" && prev === 125)) {
+                insertions.push({ index: bodyAt, text: "{" + CHECK + "}" });
+              }
+            } else if (bodyAt < code.length && !(word === "while" && prev === 125)) {
+              const end = _wtFindStmtEnd(code, bodyAt);
+              if (end !== -1) {
+                insertions.push({ index: bodyAt, text: "{" + CHECK });
+                insertions.push({ index: end + 1, text: "}" });
+              }
+            }
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+    } else if (word === "do") {
+      const prev = _wtPrevNonWs(code, i);
+      const bodyAt = _wtSkipWsComments(code, j);
+      if (prev !== 46 && bodyAt < code.length && code.charCodeAt(bodyAt) !== 58) {
+        if (code.charCodeAt(bodyAt) === 123) {
+          insertions.push({ index: bodyAt + 1, text: CHECK });
+        } else if (code.charCodeAt(bodyAt) === 59) {
+          insertions.push({ index: bodyAt, text: "{" + CHECK + "}" });
+        } else {
+          const end = _wtFindStmtEnd(code, bodyAt);
+          if (end !== -1) {
+            insertions.push({ index: bodyAt, text: "{" + CHECK });
+            insertions.push({ index: end + 1, text: "}" });
+          }
+        }
+      }
+    }
+    i = j;
+  }
+  if (insertions.length === 0) return code;
+  insertions.sort((a, b) => b.index - a.index);
+  let out = code;
+  for (let k = 0; k < insertions.length; k++) {
+    const ins = insertions[k];
+    out = out.slice(0, ins.index) + ins.text + out.slice(ins.index);
+  }
+  return out;
+}
 
 function _prepareWorkerCode(code, isMod) {
-  if (isMod) return 'import "node:worker_threads";\\n' + code;
-  return _WT_SCRIPT_PREAMBLE + code;
+  const instrumented = _instrumentWorkerLoops(code);
+  if (isMod) return 'import "node:worker_threads";\\n' + instrumented;
+  return _WT_SCRIPT_PREAMBLE + instrumented;
 }
 
 export class Worker extends EventEmitter {
@@ -15403,6 +16323,11 @@ export class Worker extends EventEmitter {
     const curDepth = (_workerMeta && typeof _workerMeta.depth === "number") ? _workerMeta.depth : 0;
     if (curDepth >= _MAX_WORKER_DEPTH) {
       const err = new Error("Worker nesting depth limit exceeded");
+      err.code = "ERR_WORKER_INIT_FAILED";
+      throw err;
+    }
+    if (!_inWorkerCtx && _activeWorkers.size >= _MAX_ACTIVE_WORKERS) {
+      const err = new Error("Active worker thread limit exceeded");
       err.code = "ERR_WORKER_INIT_FAILED";
       throw err;
     }
@@ -15473,14 +16398,17 @@ export class Worker extends EventEmitter {
     // Validate and snapshot env BEFORE reading filename (matches Node)
     const envSnap = _snapshotEnvObj(options.env !== undefined ? options.env : undefined);
     // Validate and encode workerData + transferList synchronously
-    const encodedWd = _wtEncode(options.workerData !== undefined ? options.workerData : null, options.transferList);
+    const transferredPorts = new Map();
+    const encodedWd = _wtEncode(options.workerData !== undefined ? options.workerData : null, options.transferList, transferredPorts);
 
     this.threadId = _nextThreadId++;
+    this._transferredPorts = transferredPorts;
     this._terminated = false;
     this._exited = false;
     this._ranInitial = false;
     this._listening = false;
     this._parentMessages = [];
+    this._pendingOutMsgs = [];
     this._bcInbox = [];
     this._bcSubs = new Set();
     this._nestedResults = Object.create(null);
@@ -15513,16 +16441,17 @@ export class Worker extends EventEmitter {
       isEval ? "[worker eval]" : resolvedFilename,
     ];
     if (Array.isArray(options.argv)) {
-      for (let i = 0; i < options.argv.length; i++) workerArgv.push(String(options.argv[i]));
+      for (let i = 0; i < options.argv.length; i++) _pushSafe(workerArgv, String(options.argv[i]));
     }
     const workerExecArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : [];
 
     const envDataSnap = [];
     _mapForEach(_envData, (v, k) => {
-      try { envDataSnap.push([k, _wtEncode(v)]); } catch {}
+      try { _pushSafe(envDataSnap, [k, _wtEncode(v)]); } catch {}
     });
 
     this._code = _prepareWorkerCode(code, isMod);
+    this._isNoop = _wtSkipWsComments(code, 0) >= code.length;
     this._fname = fname;
     this._isMod = isMod;
     this._workerArgv = workerArgv;
@@ -15531,16 +16460,50 @@ export class Worker extends EventEmitter {
 
     _setAdd(_activeWorkers, this);
 
-    this._done = Promise.resolve().then(() => {
+    this._done = _wtPromiseThen.call(_wtResolved, () => {
       if (this._terminated || this._exited) return 0;
       this.emit("online");
       if (this._terminated || this._exited) return 0;
-      this._ranInitial = true;
-      return this._runTurn();
+      if (this._isNoop) {
+        this._ranInitial = true;
+        return this._finishExit(0);
+      }
+      const launchTurn = () => {
+        if (this._terminated || this._exited) return;
+        this._ranInitial = true;
+        this._runTurn();
+      };
+      if (!_inWorkerCtx && _wtHostSetTimeout) {
+        _wtHostSetTimeout(launchTurn, 1);
+      } else {
+        launchTurn();
+      }
+      return 0;
     });
   }
+  _flushPendingOut() {
+    while (this._pendingOutMsgs.length > 0 && _mpListenerCount(this, "message") > 0) {
+      const next = this._pendingOutMsgs.shift();
+      this.emit("message", next);
+    }
+  }
+  on(event, fn) {
+    const res = super.on(event, fn);
+    if (event === "message" && this._pendingOutMsgs.length > 0) {
+      _wtMicrotask(() => this._flushPendingOut());
+    }
+    return res;
+  }
+  addListener(event, fn) { return this.on(event, fn); }
+  once(event, fn) {
+    const res = super.once(event, fn);
+    if (event === "message" && this._pendingOutMsgs.length > 0) {
+      _wtMicrotask(() => this._flushPendingOut());
+    }
+    return res;
+  }
   _buildMetaJson(inbox, bcInbox) {
-    return _jsonStr({
+    return _safeJsonStr({
       __vael_wt_env: true,
       nonce: this._ctrlNonce,
       wd: this._encodedWd,
@@ -15567,6 +16530,9 @@ export class Worker extends EventEmitter {
   _finishExit(code) {
     if (this._exited) return code;
     this._exited = true;
+    if (this._transferredPorts) {
+      this._transferredPorts.clear();
+    }
     _setDel(_activeWorkers, this);
     this.emit("exit", code);
     return code;
@@ -15577,7 +16543,7 @@ export class Worker extends EventEmitter {
     const bcInbox = this._bcInbox.splice(0, this._bcInbox.length);
     const metaJson = this._buildMetaJson(inbox, bcInbox);
     if (typeof globalThis.__vael_op !== "function") {
-      if (_inWorkerCtx && typeof globalThis.postMessage === "function") {
+      if (_inWorkerCtx && _origWorkerPostMessage) {
         const cached = _workerNestedResults[this._nestedKey];
         if (cached && typeof cached === "object") {
           let nestedExitCode = null;
@@ -15612,7 +16578,7 @@ export class Worker extends EventEmitter {
           }
           return this._finishExit(0);
         }
-        globalThis.postMessage(_jsonStr({
+        _sendWorkerCtrl(_safeJsonStr({
           __vael_wt_spawn_nested: true,
           __vael_wt_tok: _workerCtrlNonce,
           key: this._nestedKey,
@@ -15638,6 +16604,7 @@ export class Worker extends EventEmitter {
     const res = _jsonParse(raw);
     let workerClosed = false;
     let workerListening = false;
+    let workerYielded = false;
     let workerExitCode = null;
     const nestedReqs = [];
     const outMsgs = [];
@@ -15663,6 +16630,11 @@ export class Worker extends EventEmitter {
             workerListening = true;
             continue;
           }
+          if (parsed.__vael_wt_yield === true) {
+            workerYielded = true;
+            workerListening = true;
+            continue;
+          }
           if (typeof parsed.__vael_wt_bc_sub === "string") {
             _setAdd(this._bcSubs, parsed.__vael_wt_bc_sub);
             workerListening = true;
@@ -15670,6 +16642,31 @@ export class Worker extends EventEmitter {
           }
           if (parsed.__vael_wt_spawn_nested === true) {
             nestedReqs.push(parsed);
+            continue;
+          }
+          if (typeof parsed.__vael_wt_fs_op === "string") {
+            try {
+              if (parsed.__vael_wt_fs_op === "writeFile") {
+                globalThis.__vael_op(8, String(parsed.a), String(parsed.b));
+              } else if (parsed.__vael_wt_fs_op === "rename") {
+                globalThis.__vael_op(39, "rename", String(parsed.a), String(parsed.b));
+              }
+            } catch (fsErr) {
+              this.emit("error", fsErr instanceof Error ? fsErr : new Error(String(fsErr)));
+            }
+            continue;
+          }
+          if (parsed.__vael_wt_port_msg === true) {
+            const peer = _mapGet(this._transferredPorts, parsed.id);
+            if (peer && !peer._closed && !peer._detached) {
+              const decoded = _wtDecode(parsed.data);
+              _pushSafe(peer._queue, decoded);
+              _schedulePump(peer);
+            }
+            continue;
+          }
+          if (parsed.__vael_wt_port_close === true) {
+            _mapDel(this._transferredPorts, parsed.id);
             continue;
           }
           if (parsed.__vael_wt_bc === true) {
@@ -15692,14 +16689,70 @@ export class Worker extends EventEmitter {
         this.emit("error", err);
         return this._finishExit(1);
       }
-      for (let i = 0; i < nestedReqs.length; i++) {
-        const req = nestedReqs[i];
+      const execNested = (req, depth) => {
+        if (depth >= _MAX_NESTED_REPLAYS) {
+          return { ok: false, messages: [], error: "Maximum nested worker replay depth exceeded" };
+        }
+        let nRes;
         try {
           const nRaw = globalThis.__vael_op(40, req.code, req.fname, req.metaJson, req.isMod);
-          this._nestedResults[req.key] = _jsonParse(nRaw);
+          nRes = _jsonParse(nRaw);
         } catch (err) {
-          this._nestedResults[req.key] = { ok: false, messages: [], error: String(err) };
+          return { ok: false, messages: [], error: String(err) };
         }
+        if (!nRes || !nRes.ok) return nRes;
+        let reqMeta = null;
+        try { reqMeta = _jsonParse(req.metaJson); } catch { reqMeta = null; }
+        const reqTok = reqMeta && typeof reqMeta.nonce === "string" ? reqMeta.nonce : "";
+        const childReqs = [];
+        if (typeof reqTok === "string" && reqTok.length > 0) {
+          for (const cm of nRes.messages || []) {
+            let cp = null;
+            try { cp = _jsonParse(cm); } catch { cp = null; }
+            if (cp && typeof cp === "object" && typeof cp.__vael_wt_tok === "string" && cp.__vael_wt_tok === reqTok && cp.__vael_wt_spawn_nested === true) {
+              childReqs.push(cp);
+            }
+          }
+        }
+        if (childReqs.length === 0 || !reqMeta) return nRes;
+        const nextNestedResults = Object.create(null);
+        if (reqMeta.nestedResults && typeof reqMeta.nestedResults === "object") {
+          const prevKeys = Object.keys(reqMeta.nestedResults);
+          for (let pk = 0; pk < prevKeys.length; pk++) {
+            const k = prevKeys[pk];
+            _defineProp(nextNestedResults, k, {
+              value: reqMeta.nestedResults[k],
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
+        }
+        reqMeta.nestedResults = nextNestedResults;
+        for (let ci = 0; ci < childReqs.length; ci++) {
+          const creq = childReqs[ci];
+          _defineProp(reqMeta.nestedResults, String(creq.key), {
+            value: execNested(creq, depth + 1),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        return execNested({
+          code: req.code,
+          fname: req.fname,
+          metaJson: _safeJsonStr(reqMeta),
+          isMod: req.isMod,
+        }, depth + 1);
+      };
+      for (let i = 0; i < nestedReqs.length; i++) {
+        const req = nestedReqs[i];
+        _defineProp(this._nestedResults, String(req.key), {
+          value: execNested(req, replayCount + 1),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
       // Re-run this turn with the nested worker results populated
       for (let i = 0; i < inbox.length; i++) this._parentMessages.unshift(inbox[inbox.length - 1 - i]);
@@ -15709,12 +16762,17 @@ export class Worker extends EventEmitter {
       _deliverBroadcastLocal(outBcs[i].name, outBcs[i].data, null);
     }
     for (let i = 0; i < outMsgs.length; i++) {
-      this.emit("message", outMsgs[i]);
+      if (_mpListenerCount(this, "message") > 0) {
+        this.emit("message", outMsgs[i]);
+      } else if (this._pendingOutMsgs.length < 1024) {
+        _pushSafe(this._pendingOutMsgs, outMsgs[i]);
+      }
     }
     if (workerExitCode !== null) {
       return this._finishExit(workerExitCode);
     }
-    if (!res.ok) {
+    const isYieldErr = workerYielded && typeof res.error === "string" && res.error.indexOf("__VAEL_WT_YIELD__") !== -1;
+    if (!res.ok && !isYieldErr) {
       const err = new Error(res.error || "Worker execution failed");
       this.emit("error", err);
       return this._finishExit(1);
@@ -15727,9 +16785,9 @@ export class Worker extends EventEmitter {
   }
   _deliverBcFromMain(channelName, wireData) {
     if (this._terminated || this._exited) return;
-    this._bcInbox.push([channelName, wireData]);
+    _pushSafe(this._bcInbox, [channelName, wireData]);
     if (this._ranInitial && this._listening) {
-      Promise.resolve().then(() => {
+      _wtMicrotask(() => {
         if (!this._terminated && !this._exited && this._bcInbox.length > 0) {
           this._runTurn();
         }
@@ -15738,10 +16796,10 @@ export class Worker extends EventEmitter {
   }
   postMessage(msg, transferList) {
     if (this._terminated || this._exited) return;
-    const encoded = _wtEncode(msg, transferList);
-    this._parentMessages.push(encoded);
+    const encoded = _wtEncode(msg, transferList, this._transferredPorts);
+    _pushSafe(this._parentMessages, encoded);
     if (this._ranInitial && this._listening) {
-      Promise.resolve().then(() => {
+      _wtMicrotask(() => {
         if (!this._terminated && !this._exited && this._parentMessages.length > 0) {
           this._runTurn();
         }
