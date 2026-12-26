@@ -5,8 +5,6 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi {}
     deps: [
-        Dep { name: "neotales.args" }
-        Dep { name: "neotales.exec", caps: [.Process] }
         Dep { name: "vaeljs.v8", allow_ffi: true }
         Dep { name: "vaeljs.core", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
@@ -16,5 +14,7 @@ Package {
         Dep { name: "vaeljs.lsp", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.npm", caps: [.Fs] }
+        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/args" } }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/exec" }, caps: [.Process] }
     ]
 }

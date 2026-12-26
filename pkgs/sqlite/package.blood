@@ -4,7 +4,7 @@ Package {
     name: "vaeljs.sqlite"
     caps: [.Clock, .Fs, .Stdio]
     deps: [
-        Dep { name: "neotales.db" }
-        Dep { name: "neotales.db.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/db/api" } }
+        Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

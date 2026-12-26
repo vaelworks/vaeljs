@@ -1,6 +1,6 @@
 /// `vaeljs.ecosystem`: VaelJS ecosystem backends facade.
 ///
-/// Directly wires workspace `vendor/blood` packages (`neotales.crypto`,
+/// Directly wires `github:neotales/blood@v0.0.0` packages (`neotales.crypto`,
 /// `neotales.os.env`, `neotales.dotenv`) and provides pure-Blood
 /// implementations for template rendering, OS directories, HTML parsing and
 /// CSS selection, tar/gzip/zip archives, age/X.509/AES-GCM crypto extensions,
@@ -9,8 +9,8 @@ Package {
     name: "vaeljs.ecosystem"
     caps: [.Env, .Random]
     deps: [
-        Dep { name: "neotales.crypto" }
-        Dep { name: "neotales.os.env", caps: [.Env] }
-        Dep { name: "neotales.dotenv" }
+        Dep { name: "neotales.crypto", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/crypto" } }
+        Dep { name: "neotales.os.env", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/os/env" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.0", path: "lib/dotenv" } }
     ]
 }

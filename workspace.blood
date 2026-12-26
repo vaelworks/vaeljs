@@ -1,21 +1,11 @@
 Workspace {
     members: [
         "pkgs/**",
-        "vendor/blood/lib/args",
-        "vendor/blood/lib/crypto",
-        "vendor/blood/lib/dotenv",
-        "vendor/blood/lib/os/env",
-        "vendor/blood/lib/exec",
-        "vendor/blood/lib/uuid",
-        "vendor/blood/lib/db/api",
-        "vendor/blood/lib/db/sqlite",
-        "vendor/blood/lib/amqp",
-        "vendor/blood/lib/nats",
-        "vendor/blood/lib/test_containers_lite",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]
 }
