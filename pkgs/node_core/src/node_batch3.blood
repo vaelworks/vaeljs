@@ -2223,10 +2223,24 @@ function _isPlainObj(v) {
   return v !== null && typeof v === "object";
 }
 
+const _MAX_OPTION_PROTO_DEPTH = 64;
+
 function _getDataOption(opts, key) {
   if (!_isPlainObj(opts)) return undefined;
   let cur = opts;
+  let depth = 0;
+  const seen = [];
   while (cur && cur !== Object.prototype) {
+    for (let i = 0; i < seen.length; i++) {
+      if (seen[i] === cur) {
+        throw _makeErr("Cyclic prototype chain in options", "ERR_INVALID_ARG_VALUE", TypeError);
+      }
+    }
+    if (depth >= _MAX_OPTION_PROTO_DEPTH) {
+      throw _makeErr("Prototype chain too deep in options", "ERR_INVALID_ARG_VALUE", TypeError);
+    }
+    seen[seen.length] = cur;
+    depth++;
     const desc = Object.getOwnPropertyDescriptor(cur, key);
     if (desc) {
       if ("value" in desc) return desc.value;
