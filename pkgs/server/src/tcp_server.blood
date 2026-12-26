@@ -12,7 +12,18 @@ pub struct AcceptedHttpRequest {
     /// Raw OS file descriptor for the accepted client TCP connection.
     pub conn_fd: i32,
     /// Parsed HTTP/1.1 request received from the client.
+    ///
+    /// `req.body` is a lossy UTF-8 rendering of the exact request body
+    /// bytes; see `body_bytes` for the binary-safe payload.
     pub req: HttpRequest,
+    /// Exact raw request body bytes (binary-safe, no UTF-8 validation).
+    pub body_bytes: std.bytes.Bytes,
+}
+
+/// Internal parsed request pairing the lossy text view with exact body bytes.
+priv struct ParsedHttpRequest {
+    req: HttpRequest,
+    body_bytes: std.bytes.Bytes,
 }
 
 /// Linear handle to a bound TCP listener socket.
@@ -118,12 +129,35 @@ pub fn TcpServer.bind(host: str, port: u16) -> TcpServer needs { std.sys.Net } f
     }
 }
 
+/// Returns `true` if a TCP listener is accepting connections on `host:port`.
+pub fn tcp_probe(host: str, port: u16) -> bool needs { std.sys.Net } {
+    if port == 0u16 {
+        return false
+    }
+    let addr = parse_bind_addr(host, port) catch {
+        Error.MalformedRequestLine { .. } => return false,
+        Error.MalformedHeader { .. } => return false,
+        Error.HeadersTooLarge { .. } => return false,
+        Error.BodyTooLarge { .. } => return false,
+        Error.InvalidContentLength { .. } => return false,
+        Error.IncompleteBody { .. } => return false,
+        Error.InvalidHost { .. } => return false,
+        Error.Network { .. } => return false,
+        Error.TimerLimitExceeded { .. } => return false,
+    }
+    let conn = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    std.sys.Net.close_quiet(move conn)
+    true
+}
+
 /// Returns the actual bound TCP port of this server.
 pub fn TcpServer.local_port(s: TcpServer) -> u16 {
     s.port
 }
 
-priv fn read_http_request(conn: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { Error } {
+priv fn read_http_request_full(conn: std.os.Fd) -> ParsedHttpRequest needs { std.sys.Net } fails { Error } {
     let buf = std.bytes.Bytes.with_capacity(1024u64)
     let header_end: Option<u64> = .None
 
@@ -174,6 +208,7 @@ priv fn read_http_request(conn: std.os.Fd) -> HttpRequest needs { std.sys.Net } 
     }
 
     let body_start = hdr_end + 4u64
+    let body_bytes = std.bytes.Bytes.with_capacity(64u64)
     let body = match parsed_head.content_length {
         .Some(content_len) => {
             let total_needed = body_start + content_len
@@ -192,23 +227,32 @@ priv fn read_http_request(conn: std.os.Fd) -> HttpRequest needs { std.sys.Net } 
             if content_len == 0u64 {
                 ""
             } else {
-                buf.to_str_range(body_start, total_needed) catch {
-                    std.Malformed { .. } => {
-                        let _ = send_error_response(conn, 400u16, "Bad Request")
-                        fail Error.MalformedRequestLine { detail: "non-UTF-8 HTTP body" }
-                    },
-                }
+                // Binary-safe: keep exact bytes, and derive the text body
+                // lossily from a copy (into_str_lossy consumes its input).
+                body_bytes.push_bytes(buf.view_range(body_start, total_needed))
+                let copy = std.bytes.Bytes.with_capacity(content_len)
+                copy.push_bytes(body_bytes.view_of())
+                std.bytes.Bytes.into_str_lossy(move copy)
             }
         },
         .None => "",
     }
 
-    HttpRequest {
-        method: move parsed_head.method,
-        path: move parsed_head.path,
-        headers: move parsed_head.headers,
-        body: move body,
+    ParsedHttpRequest {
+        req: HttpRequest {
+            method: move parsed_head.method,
+            path: move parsed_head.path,
+            headers: move parsed_head.headers,
+            body: move body,
+        },
+        body_bytes: move body_bytes,
     }
+}
+
+priv fn read_http_request(conn: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { Error } {
+    let full = read_http_request_full(conn)?
+    let ParsedHttpRequest { req, body_bytes: _ } = move full
+    req
 }
 
 priv fn send_http_response(conn: std.os.Fd, resp: HttpResponse) needs { std.sys.Net } fails { Error } {
@@ -275,15 +319,17 @@ pub fn TcpServer.accept_http_timeout(
                         fail Error.Network { detail: io_error_detail(e) }
                     },
                 }
-                let req = read_http_request(conn) catch {
+                let full = read_http_request_full(conn) catch {
                     e => {
                         std.sys.Net.close_quiet(move conn)
                         fail e
                     },
                 }
+                let ParsedHttpRequest { req, body_bytes } = move full
                 return .Some(AcceptedHttpRequest {
                     conn_fd: std.os.into_raw(move conn),
                     req: move req,
+                    body_bytes: move body_bytes,
                 })
             },
             .Err(e) => {
@@ -311,6 +357,573 @@ pub fn respond_http_conn(raw_conn_fd: i32, resp: HttpResponse) needs { std.sys.N
     let conn = std.os.from_raw(raw_conn_fd)
     defer std.sys.Net.close_quiet(move conn)
     send_http_response(conn, resp)?
+}
+
+/// Formats a binary-safe HTTP/1.1 response and writes it to a raw accepted
+/// TCP connection descriptor, half-closes the write side, and closes the
+/// descriptor.
+///
+/// The `body` bytes are sent verbatim (no UTF-8 validation).
+pub fn respond_http_conn_bytes(
+    raw_conn_fd: i32,
+    status: u16,
+    headers: Map<str, str>,
+    body: [u8],
+) needs { std.sys.Net } fails { Error } {
+    if raw_conn_fd < 0i32 {
+        fail Error.Network { detail: "invalid connection descriptor" }
+    }
+    let conn = std.os.from_raw(raw_conn_fd)
+    defer std.sys.Net.close_quiet(move conn)
+    let wire = format_http_response_bytes(status, headers, body)
+    std.sys.Net.send(conn, wire.view_of()) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    std.sys.Net.shutdown_write(conn) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+}
+
+priv fn contains_ci(s: str, needle_lower: str) -> bool {
+    let lower = to_ascii_lower(s)
+    lower.contains(needle_lower)
+}
+
+/// Reads more socket data until `buf` holds at least `need` bytes.
+///
+/// Returns `false` on EOF before `need` bytes have arrived.
+priv fn ensure_buffered(conn: std.os.Fd, mut buf: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Net } fails { Error } {
+    while buf.len() < need {
+        let remaining = need - buf.len()
+        let want = if remaining < RECV_CHUNK_BYTES { remaining } else { RECV_CHUNK_BYTES }
+        let n = std.sys.Net.recv_upto(conn, mut buf, want) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        if n == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the next `\r\n` at or after `start`, reading more socket data as
+/// needed. Returns the index of `\r`, or `.None` on EOF before a CRLF.
+///
+/// The search is bounded by the cumulative chunk framing budget:
+/// `framing_bytes` is the metadata/framing/trailer bytes already consumed
+/// for this chunked body, and a line that would push that total past
+/// `MAX_HEADER_BYTES` (64 KiB) fails with `Error.HeadersTooLarge` instead
+/// of buffering an unbounded chunk-size or trailer line.
+priv fn find_crlf_from(conn: std.os.Fd, mut buf: std.bytes.Bytes, start: u64, framing_bytes: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    if framing_bytes > MAX_HEADER_BYTES {
+        fail Error.HeadersTooLarge { size: framing_bytes, max: MAX_HEADER_BYTES }
+    }
+    while true {
+        let i = start
+        while i + 1u64 < buf.len() {
+            if buf.byte(i) == '\r' && buf.byte(i + 1u64) == '\n' {
+                let line_bytes = i + 2u64 - start
+                if framing_bytes + line_bytes > MAX_HEADER_BYTES {
+                    fail Error.HeadersTooLarge {
+                        size: framing_bytes + line_bytes,
+                        max: MAX_HEADER_BYTES,
+                    }
+                }
+                return .Some(i)
+            }
+            i = i + 1u64
+        }
+        if buf.len() > start {
+            let buffered = buf.len() - start
+            if framing_bytes + buffered >= MAX_HEADER_BYTES {
+                fail Error.HeadersTooLarge {
+                    size: framing_bytes + buffered,
+                    max: MAX_HEADER_BYTES,
+                }
+            }
+        }
+        let n = std.sys.Net.recv_upto(conn, mut buf, RECV_CHUNK_BYTES) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        if n == 0u64 {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Parses a chunk-size line (`<hex>[;extensions]`) into a byte count.
+priv fn parse_chunk_size_line(line: str) -> u64 fails { Error } {
+    let semi = line.find(";") catch {
+        NotFound => line.len(),
+    }
+    let raw_hex: view str = line[0..semi]
+    let hex = trim_ows(raw_hex)
+    if hex.is_empty() {
+        fail Error.MalformedHeader { detail: "invalid chunk size" }
+    }
+    let value = 0u64
+    let i = 0u64
+    while i < hex.len() {
+        let b = hex.byte(i)
+        let digit = 0u64
+        if b >= '0' && b <= '9' {
+            digit = (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            digit = (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            digit = (b - 'A' + 10u8).to_u64()
+        } else {
+            fail Error.MalformedHeader { detail: "invalid chunk size" }
+        }
+        if value > 1152921504606846975u64 {
+            fail Error.MalformedHeader { detail: "chunk size overflow" }
+        }
+        value = value * 16u64 + digit
+        i = i + 1u64
+    }
+    value
+}
+
+/// Sends a real HTTP/1.1 request over a fresh TCP connection to
+/// `host:port` and returns the binary-safe raw response.
+///
+/// Validates method/path/port/body size, dials via `std.sys.Net.connect`,
+/// serializes an HTTP/1.1 request (`Host`/`Connection: close` auto-emitted;
+/// caller-supplied `Content-Length` headers are always discarded and the
+/// actual `body.len()` is emitted when a body is present or the method is
+/// `POST`/`PUT`/`PATCH`), then parses the status line and lowercase headers
+/// (duplicates joined with `", "`), skipping informational `1xx` responses
+/// (except `101`) and decoding the body: empty for `HEAD`/`204`/`304`/`1xx`,
+/// chunked transfer-decoding when `Transfer-Encoding` contains `chunked`,
+/// exact `Content-Length` reads, or read-to-EOF otherwise. Enforces
+/// `MAX_HEADER_BYTES` and `MAX_BODY_BYTES`.
+pub fn http_request_tcp_bytes(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> HttpRawResponse needs { std.sys.Net } fails { Error } {
+    if !validate_token(method) {
+        fail Error.MalformedRequestLine { detail: "invalid HTTP method" }
+    }
+    let effective_path = if path.is_empty() { "/" } else { path }
+    if !validate_request_target(effective_path) {
+        fail Error.MalformedRequestLine { detail: "invalid request target" }
+    }
+    if port == 0u16 {
+        fail Error.Network { detail: "invalid port: port must not be zero" }
+    }
+    if body.len() > MAX_BODY_BYTES {
+        fail Error.BodyTooLarge { size: body.len(), max: MAX_BODY_BYTES }
+    }
+
+    let addr = parse_bind_addr(host, port)?
+    let is_ipv6 = std.sys.SocketAddr.is_v6(addr)
+
+    let has_host = false
+    for k in headers.keys_view() {
+        if to_ascii_lower(k) == "host" {
+            has_host = true
+        }
+    }
+    // Never forward a caller-supplied Content-Length: it may disagree with
+    // `body` and desync the connection. Always emit the actual length below
+    // when a body is present or the method conventionally carries one.
+    let emit_content_length =
+        body.len() > 0u64 || method == "POST" || method == "PUT" || method == "PATCH"
+
+    let wire = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    wire.push_str(method)
+    wire.push_byte(' ')
+    wire.push_str(effective_path)
+    wire.push_str(" HTTP/1.1\r\n")
+    if !has_host {
+        wire.push_str("Host: ")
+        if is_ipv6 {
+            wire.push_byte('[')
+            wire.push_str(host)
+            wire.push_byte(']')
+        } else {
+            wire.push_str(host)
+        }
+        wire.push_byte(':')
+        wire.push_u64(port.to_u64())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("Connection: close\r\n")
+    if emit_content_length {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(body.len())
+        wire.push_str("\r\n")
+    }
+
+    let keys: Vec<str> = []
+    for k in headers.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if !validate_token(k) {
+            continue
+        }
+        let lower = to_ascii_lower(k)
+        if lower == "connection" || lower == "transfer-encoding" || lower == "content-length" {
+            continue
+        }
+        match headers.get_view(k) {
+            .Some(v) => {
+                wire.push_str(k)
+                wire.push_str(": ")
+                push_sanitized_header_value(mut wire, v)
+                wire.push_str("\r\n")
+            },
+            .None => {},
+        }
+    }
+
+    wire.push_str("\r\n")
+    wire.push_bytes(body)
+
+    let conn = std.sys.Net.connect(addr, .None) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    std.sys.Net.send(conn, wire.view_of()) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+
+    // Read response headers up to \r\n\r\n. Informational 1xx responses
+    // (except 101 Switching Protocols) carry no body: discard each header
+    // block and read the next response header block, keeping any leftover
+    // bytes already buffered in `buf`.
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let informational_count = 0u64
+    let status = 0u16
+    let resp_headers = Map.new<str, str>()
+    let body_start = 0u64
+    let cl_opt: Option<str> = .None
+    let is_chunked = false
+    let headers_done = false
+    while !headers_done {
+        let header_end: Option<u64> = find_header_end_from(buf, 0u64)
+        while header_end.is_none() {
+            let prev_len = buf.len()
+            if prev_len > MAX_HEADER_BYTES {
+                fail Error.HeadersTooLarge { size: prev_len, max: MAX_HEADER_BYTES }
+            }
+            let max_read = MAX_HEADER_BYTES + 1u64 - prev_len
+            let want = if max_read < RECV_CHUNK_BYTES { max_read } else { RECV_CHUNK_BYTES }
+            let n = std.sys.Net.recv_upto(conn, mut buf, want) catch {
+                e => fail Error.Network { detail: io_error_detail(e) },
+            }
+            let search_start = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+            header_end = find_header_end_from(buf, search_start)
+            match header_end {
+                .Some(end_idx) => {
+                    if end_idx + 4u64 > MAX_HEADER_BYTES {
+                        fail Error.HeadersTooLarge { size: end_idx + 4u64, max: MAX_HEADER_BYTES }
+                    }
+                },
+                .None => {
+                    if buf.len() > MAX_HEADER_BYTES {
+                        fail Error.HeadersTooLarge { size: buf.len(), max: MAX_HEADER_BYTES }
+                    }
+                    if n == 0u64 {
+                        fail Error.MalformedRequestLine { detail: "EOF before end of response headers" }
+                    }
+                },
+            }
+        }
+
+        let hdr_end = match header_end {
+            .Some(v) => v,
+            .None => fail Error.MalformedRequestLine { detail: "missing response header terminator" },
+        }
+        let head_str = buf.to_str_range(0u64, hdr_end) catch {
+            std.Malformed { .. } =>
+                fail Error.MalformedHeader { detail: "non-UTF-8 HTTP response headers" },
+        }
+        let info_body_start = hdr_end + 4u64
+
+        let lines = split_crlf_strict(head_str)?
+        if lines.is_empty() {
+            fail Error.MalformedRequestLine { detail: "empty HTTP response" }
+        }
+        let status_line: view str = lines[0]
+        if status_line.len() < 12u64 {
+            fail Error.MalformedRequestLine { detail: "malformed HTTP response status line" }
+        }
+        let version: view str = status_line[0..8]
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            fail Error.MalformedRequestLine { detail: "malformed HTTP response status line" }
+        }
+        if status_line.byte(8u64) != ' ' {
+            fail Error.MalformedRequestLine { detail: "malformed HTTP response status line" }
+        }
+        if !is_ascii_digit(status_line.byte(9u64)) ||
+            !is_ascii_digit(status_line.byte(10u64)) ||
+            !is_ascii_digit(status_line.byte(11u64)) {
+            fail Error.MalformedRequestLine { detail: "malformed HTTP response status line" }
+        }
+        if status_line.len() > 12u64 && status_line.byte(12u64) != ' ' {
+            fail Error.MalformedRequestLine { detail: "malformed HTTP response status line" }
+        }
+        let status_code_u64 = (status_line.byte(9u64) - '0').to_u64() * 100u64 +
+            (status_line.byte(10u64) - '0').to_u64() * 10u64 +
+            (status_line.byte(11u64) - '0').to_u64()
+        status = status_code_u64.to_u16()
+
+        resp_headers = Map.new<str, str>()
+        let idx = 1u64
+        while idx < lines.len() {
+            let line: view str = lines[idx]
+            let colon = line.find(":") catch {
+                NotFound => fail Error.MalformedHeader { detail: "header line missing ':'" },
+            }
+            let raw_name: view str = line[0..colon]
+            if !validate_token(raw_name) {
+                fail Error.MalformedHeader { detail: "invalid header name" }
+            }
+            let name = to_ascii_lower(raw_name)
+            let raw_val: view str = line[(colon + 1u64)..line.len()]
+            let val = trim_ows(raw_val)
+            if !validate_header_value(val) {
+                fail Error.MalformedHeader { detail: "invalid control byte in header value" }
+            }
+            let existing: Option<str> = .None
+            match resp_headers.get_view(name) {
+                .Some(prev) => {
+                    existing = .Some(prev.to_owned())
+                },
+                .None => {},
+            }
+            match move existing {
+                .Some(prev) => {
+                    let combined_buf = std.bytes.Bytes.with_capacity(prev.len() + 2u64 + val.len())
+                    combined_buf.push_str(prev)
+                    combined_buf.push_str(", ")
+                    combined_buf.push_str(val)
+                    let combined = std.bytes.Bytes.into_str_lossy(move combined_buf)
+                    resp_headers.insert(move name, move combined)
+                },
+                .None => {
+                    resp_headers.insert(move name, move val)
+                },
+            }
+            idx = idx + 1u64
+        }
+
+        if status >= 100u16 && status < 200u16 && status != 101u16 {
+            informational_count = informational_count + 1u64
+            if informational_count > 16u64 {
+                fail Error.HeadersTooLarge { size: informational_count, max: 16u64 }
+            }
+            // Discard the informational header block (0..hdr_end + 4),
+            // keeping any leftover bytes in `buf` for the next header block.
+            let leftover = std.bytes.Bytes.with_capacity(
+                if buf.len() >= info_body_start { buf.len() - info_body_start } else { 0u64 },
+            )
+            if buf.len() > info_body_start {
+                leftover.push_bytes(buf.view_range(info_body_start, buf.len()))
+            }
+            buf = move leftover
+        } else {
+            body_start = info_body_start
+            match resp_headers.get_view("content-length") {
+                .Some(v) => {
+                    cl_opt = .Some(v.to_owned())
+                },
+                .None => {},
+            }
+            let te_opt: Option<str> = .None
+            match resp_headers.get_view("transfer-encoding") {
+                .Some(v) => {
+                    te_opt = .Some(v.to_owned())
+                },
+                .None => {},
+            }
+            is_chunked = match move te_opt {
+                .Some(te) => contains_ci(te, "chunked"),
+                .None => false,
+            }
+            headers_done = true
+        }
+    }
+
+    if method == "HEAD" || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16) {
+        return HttpRawResponse {
+            status: status,
+            headers: move resp_headers,
+            body: std.bytes.Bytes.new(),
+        }
+    }
+
+    if is_chunked {
+        let decoded = std.bytes.Bytes.with_capacity(1024u64)
+        let pos = body_start
+        let done = false
+        // Cumulative chunk-size lines, per-chunk trailing CRLFs, and trailer
+        // lines. Bounded at MAX_HEADER_BYTES so a peer cannot force unbounded
+        // framing metadata (see also the bounded line search in
+        // `find_crlf_from`).
+        let framing_bytes = 0u64
+        while !done {
+            let line_end_opt = find_crlf_from(conn, mut buf, pos, framing_bytes)?
+            let line_end = match line_end_opt {
+                .Some(v) => v,
+                .None => fail Error.MalformedHeader { detail: "incomplete chunked encoding" },
+            }
+            framing_bytes = framing_bytes + (line_end + 2u64 - pos)
+            if framing_bytes > MAX_HEADER_BYTES {
+                fail Error.HeadersTooLarge { size: framing_bytes, max: MAX_HEADER_BYTES }
+            }
+            let size_line = buf.to_str_range(pos, line_end) catch {
+                std.Malformed { .. } =>
+                    fail Error.MalformedHeader { detail: "non-UTF-8 chunk size line" },
+            }
+            let chunk_size = parse_chunk_size_line(size_line)?
+            pos = line_end + 2u64
+            if chunk_size == 0u64 {
+                // Consume trailer lines up to the empty line (or EOF).
+                let trailers_done = false
+                while !trailers_done {
+                    let trailer_start = pos
+                    match find_crlf_from(conn, mut buf, pos, framing_bytes)? {
+                        .Some(tidx) => {
+                            framing_bytes = framing_bytes + (tidx + 2u64 - trailer_start)
+                            if framing_bytes > MAX_HEADER_BYTES {
+                                fail Error.HeadersTooLarge {
+                                    size: framing_bytes,
+                                    max: MAX_HEADER_BYTES,
+                                }
+                            }
+                            pos = tidx + 2u64
+                            if tidx == trailer_start {
+                                trailers_done = true
+                            }
+                        },
+                        .None => {
+                            trailers_done = true
+                        },
+                    }
+                }
+                done = true
+            } else {
+                if chunk_size > MAX_BODY_BYTES {
+                    fail Error.BodyTooLarge {
+                        size: chunk_size,
+                        max: MAX_BODY_BYTES,
+                    }
+                }
+                if decoded.len() > MAX_BODY_BYTES - chunk_size {
+                    fail Error.BodyTooLarge {
+                        size: decoded.len() + chunk_size,
+                        max: MAX_BODY_BYTES,
+                    }
+                }
+                let data_end = pos + chunk_size
+                let avail_end = data_end + 2u64
+                if !ensure_buffered(conn, mut buf, avail_end)? {
+                    let actual = if buf.len() >= pos { buf.len() - pos } else { 0u64 }
+                    fail Error.IncompleteBody { expected: chunk_size + 2u64, actual: actual }
+                }
+                if buf.byte(data_end) != '\r' || buf.byte(data_end + 1u64) != '\n' {
+                    fail Error.MalformedHeader { detail: "chunk missing trailing CRLF" }
+                }
+                framing_bytes = framing_bytes + 2u64
+                if framing_bytes > MAX_HEADER_BYTES {
+                    fail Error.HeadersTooLarge { size: framing_bytes, max: MAX_HEADER_BYTES }
+                }
+                decoded.push_bytes(buf.view_range(pos, data_end))
+                pos = avail_end
+            }
+        }
+        return HttpRawResponse {
+            status: status,
+            headers: move resp_headers,
+            body: move decoded,
+        }
+    }
+
+    match move cl_opt {
+        .Some(cl_val) => {
+            let expected = parse_strict_u64(cl_val)?
+            if expected > MAX_BODY_BYTES {
+                fail Error.BodyTooLarge { size: expected, max: MAX_BODY_BYTES }
+            }
+            let total_needed = body_start + expected
+            if !ensure_buffered(conn, mut buf, total_needed)? {
+                let actual = if buf.len() >= body_start { buf.len() - body_start } else { 0u64 }
+                fail Error.IncompleteBody { expected: expected, actual: actual }
+            }
+            let out_body = std.bytes.Bytes.with_capacity(expected)
+            if expected > 0u64 {
+                out_body.push_bytes(buf.view_range(body_start, total_needed))
+            }
+            return HttpRawResponse {
+                status: status,
+                headers: move resp_headers,
+                body: move out_body,
+            }
+        },
+        .None => {},
+    }
+
+    // No length framing: read until EOF.
+    while true {
+        let current = if buf.len() >= body_start { buf.len() - body_start } else { 0u64 }
+        if current > MAX_BODY_BYTES {
+            fail Error.BodyTooLarge { size: current, max: MAX_BODY_BYTES }
+        }
+        let allowance = MAX_BODY_BYTES + 1u64 - current
+        let want = if allowance < RECV_CHUNK_BYTES { allowance } else { RECV_CHUNK_BYTES }
+        let n = std.sys.Net.recv_upto(conn, mut buf, want) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    let final_len = buf.len() - body_start
+    if final_len > MAX_BODY_BYTES {
+        fail Error.BodyTooLarge { size: final_len, max: MAX_BODY_BYTES }
+    }
+    let eof_body = std.bytes.Bytes.with_capacity(final_len)
+    if final_len > 0u64 {
+        eof_body.push_bytes(buf.view_range(body_start, buf.len()))
+    }
+    HttpRawResponse {
+        status: status,
+        headers: move resp_headers,
+        body: move eof_body,
+    }
+}
+
+/// Sends an HTTP/1.1 request with a text body over a fresh TCP connection
+/// and returns the response with a lossily-decoded text body.
+///
+/// Binary-safe counterpart: `http_request_tcp_bytes`.
+pub fn http_request_tcp(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+    body: str,
+) -> HttpResponse needs { std.sys.Net } fails { Error } {
+    let body_bytes = std.bytes.Bytes.with_capacity(body.len())
+    body_bytes.push_str(body)
+    let raw = http_request_tcp_bytes(host, port, method, path, headers, body_bytes.view_of())?
+    let HttpRawResponse { status, headers: resp_headers, body: raw_body } = move raw
+    let text_body = std.bytes.Bytes.into_str_lossy(move raw_body)
+    HttpResponse {
+        status: status,
+        headers: move resp_headers,
+        body: move text_body,
+    }
 }
 
 /// Closes a raw accepted TCP connection descriptor without writing a response.

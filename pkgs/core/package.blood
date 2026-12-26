@@ -11,6 +11,7 @@ Package {
             "vael_core_udp_*",
             "vael_core_tcp_*",
             "vael_ffi_cb_free_for_owner",
+            "vael_ffi_lib_close_for_owner",
         ]
         common: Link {
             c_sources: ["perm_store.c"]

@@ -14,6 +14,7 @@
 #define VAEL_FFI_MAX_ARGS 64
 #define VAEL_FFI_MAX_CALLBACKS 64
 #define VAEL_FFI_MAX_DISPATCH_DEPTH 16
+#define VAEL_FFI_MAX_CACHED_LIBS 128
 
 enum {
     TY_VOID = 0,
@@ -103,6 +104,275 @@ int32_t vael_ffi_close(uint64_t handle, uint8_t is_self) {
 #else
     return dlclose((void *)(uintptr_t)handle) == 0 ? 0 : -1;
 #endif
+}
+
+/* ============================================================================
+ * Owner-scoped persistent shared-library handle cache
+ *
+ * Repeated FFI calls for the same (owner_id, path) reuse one dlopen'd handle
+ * instead of dlclosing after every call, which would break libraries that
+ * retain static state/callbacks across calls. The mutex is never held while
+ * calling vael_ffi_open/vael_ffi_close so library constructors/destructors
+ * cannot deadlock against the cache.
+ * ========================================================================== */
+
+typedef struct {
+    uint8_t active;
+    uint8_t is_self;
+    uint32_t in_use;
+    uint8_t pending_close;
+    uint64_t owner_id;
+    uint64_t handle;
+    size_t path_len;
+    char *path;
+} vael_ffi_cached_lib_t;
+
+static vael_ffi_cached_lib_t g_cached_libs[VAEL_FFI_MAX_CACHED_LIBS];
+
+#ifdef _WIN32
+static INIT_ONCE g_lib_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_lib_lock;
+
+static BOOL CALLBACK vael_ffi_lib_init_lock(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    InitializeCriticalSection(&g_lib_lock);
+    return TRUE;
+}
+
+static void vael_ffi_lib_lock(void) {
+    InitOnceExecuteOnce(&g_lib_lock_once, vael_ffi_lib_init_lock, NULL, NULL);
+    EnterCriticalSection(&g_lib_lock);
+}
+
+static void vael_ffi_lib_unlock(void) {
+    LeaveCriticalSection(&g_lib_lock);
+}
+#else
+static pthread_mutex_t g_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void vael_ffi_lib_lock(void) {
+    pthread_mutex_lock(&g_lib_lock);
+}
+
+static void vael_ffi_lib_unlock(void) {
+    pthread_mutex_unlock(&g_lib_lock);
+}
+#endif
+
+/* Caller must hold g_lib_lock. */
+static vael_ffi_cached_lib_t *vael_ffi_cached_lib_find(
+    uint64_t owner_id,
+    const uint8_t *path,
+    size_t path_len
+) {
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CACHED_LIBS; i++) {
+        vael_ffi_cached_lib_t *slot = &g_cached_libs[i];
+        if (!slot->active || slot->pending_close != 0 || slot->owner_id != owner_id || slot->path_len != path_len) {
+            continue;
+        }
+        if (path_len == 0) {
+            return slot;
+        }
+        if (path && slot->path && memcmp(slot->path, path, path_len) == 0) {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+/* Caller must hold g_lib_lock. */
+static vael_ffi_cached_lib_t *vael_ffi_cached_lib_free_slot(void) {
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CACHED_LIBS; i++) {
+        if (!g_cached_libs[i].active) {
+            return &g_cached_libs[i];
+        }
+    }
+    return NULL;
+}
+
+int32_t vael_ffi_lib_open_cached(
+    uint64_t owner_id,
+    const uint8_t *path,
+    size_t path_len,
+    uint64_t *out_handle,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    if (owner_id == 0) {
+        write_err("invalid library owner", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (!out_handle) {
+        write_err("out_handle is null", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (path_len > 4096) {
+        write_err("library path exceeds 4096-byte limit", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (path_len > 0 && !path) {
+        write_err("library path is null", err_buf, err_cap, err_len);
+        return -1;
+    }
+
+    vael_ffi_lib_lock();
+    vael_ffi_cached_lib_t *existing = vael_ffi_cached_lib_find(owner_id, path, path_len);
+    if (existing) {
+        existing->in_use++;
+        *out_handle = existing->handle;
+        vael_ffi_lib_unlock();
+        return 0;
+    }
+    if (!vael_ffi_cached_lib_free_slot()) {
+        vael_ffi_lib_unlock();
+        write_err("too many cached libraries (max 128)", err_buf, err_cap, err_len);
+        return -2;
+    }
+    vael_ffi_lib_unlock();
+
+    uint64_t handle = 0;
+    int32_t open_rc = vael_ffi_open(path, path_len, &handle, err_buf, err_cap, err_len);
+    if (open_rc != 0) {
+        return open_rc;
+    }
+    uint8_t is_self = (path_len == 0) ? (uint8_t)1 : (uint8_t)0;
+
+    vael_ffi_lib_lock();
+    existing = vael_ffi_cached_lib_find(owner_id, path, path_len);
+    if (existing) {
+        existing->in_use++;
+        uint64_t existing_handle = existing->handle;
+        vael_ffi_lib_unlock();
+        vael_ffi_close(handle, is_self);
+        *out_handle = existing_handle;
+        return 0;
+    }
+    vael_ffi_cached_lib_t *slot = vael_ffi_cached_lib_free_slot();
+    if (!slot) {
+        vael_ffi_lib_unlock();
+        write_err("too many cached libraries (max 128)", err_buf, err_cap, err_len);
+        vael_ffi_close(handle, is_self);
+        return -2;
+    }
+    char *path_copy = NULL;
+    if (path_len > 0) {
+        path_copy = (char *)malloc(path_len + 1);
+        if (!path_copy) {
+            vael_ffi_lib_unlock();
+            write_err("out of memory", err_buf, err_cap, err_len);
+            vael_ffi_close(handle, is_self);
+            return -1;
+        }
+        memcpy(path_copy, path, path_len);
+        path_copy[path_len] = '\0';
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->active = 1;
+    slot->is_self = is_self;
+    slot->in_use = 1;
+    slot->pending_close = 0;
+    slot->owner_id = owner_id;
+    slot->handle = handle;
+    slot->path_len = path_len;
+    slot->path = path_copy;
+    vael_ffi_lib_unlock();
+
+    *out_handle = handle;
+    return 0;
+}
+
+void vael_ffi_lib_release_cached(uint64_t owner_id, uint64_t handle) {
+    if (owner_id == 0 || handle == 0) return;
+
+    uint64_t to_close = 0;
+    uint8_t is_self = 0;
+    int do_close = 0;
+
+    vael_ffi_lib_lock();
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CACHED_LIBS; i++) {
+        vael_ffi_cached_lib_t *slot = &g_cached_libs[i];
+        if (slot->active && slot->owner_id == owner_id && slot->handle == handle && slot->in_use > 0) {
+            slot->in_use--;
+            if (slot->in_use == 0 && slot->pending_close != 0) {
+                to_close = slot->handle;
+                is_self = slot->is_self;
+                free(slot->path);
+                memset(slot, 0, sizeof(*slot));
+                do_close = 1;
+            }
+            break;
+        }
+    }
+    vael_ffi_lib_unlock();
+
+    if (do_close && !is_self && to_close != 0) {
+        vael_ffi_close(to_close, is_self);
+    }
+}
+
+int32_t vael_ffi_lib_close_cached(
+    uint64_t owner_id,
+    const uint8_t *path,
+    size_t path_len
+) {
+    if (owner_id == 0) return -1;
+    if (path_len > 0 && !path) return -1;
+
+    vael_ffi_lib_lock();
+    vael_ffi_cached_lib_t *slot = vael_ffi_cached_lib_find(owner_id, path, path_len);
+    if (!slot) {
+        vael_ffi_lib_unlock();
+        return 1;
+    }
+    if (slot->in_use > 0) {
+        slot->pending_close = 1;
+        vael_ffi_lib_unlock();
+        return 0;
+    }
+    uint64_t handle = slot->handle;
+    uint8_t is_self = slot->is_self;
+    free(slot->path);
+    memset(slot, 0, sizeof(*slot));
+    vael_ffi_lib_unlock();
+
+    if (!is_self && handle != 0) {
+        vael_ffi_close(handle, is_self);
+    }
+    return 0;
+}
+
+void vael_ffi_lib_close_for_owner(uint64_t owner_id) {
+    if (owner_id == 0) return;
+
+    uint64_t handles[VAEL_FFI_MAX_CACHED_LIBS];
+    uint8_t is_selfs[VAEL_FFI_MAX_CACHED_LIBS];
+    uint32_t count = 0;
+
+    vael_ffi_lib_lock();
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CACHED_LIBS; i++) {
+        vael_ffi_cached_lib_t *slot = &g_cached_libs[i];
+        if (slot->active && slot->owner_id == owner_id) {
+            if (slot->in_use > 0) {
+                slot->pending_close = 1;
+                continue;
+            }
+            handles[count] = slot->handle;
+            is_selfs[count] = slot->is_self;
+            count++;
+            free(slot->path);
+            memset(slot, 0, sizeof(*slot));
+        }
+    }
+    vael_ffi_lib_unlock();
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (!is_selfs[i] && handles[i] != 0) {
+            vael_ffi_close(handles[i], is_selfs[i]);
+        }
+    }
 }
 
 int32_t vael_ffi_symbol(

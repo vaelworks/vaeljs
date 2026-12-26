@@ -28,6 +28,20 @@ pub extern service Native {
 
     priv fn close(handle: u64, is_self: u8) -> i32 = "vael_ffi_close"
 
+    priv fn lib_open_cached(
+        owner_id: u64,
+        path: [u8],
+        mut out_handle: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_lib_open_cached"
+
+    priv fn lib_release_cached(owner_id: u64, handle: u64) = "vael_ffi_lib_release_cached"
+
+    priv fn lib_close_cached(owner_id: u64, path: [u8]) -> i32 = "vael_ffi_lib_close_cached"
+
+    priv fn lib_close_for_owner(owner_id: u64) = "vael_ffi_lib_close_for_owner"
+
     priv fn symbol(
         handle: u64,
         name: [u8],
@@ -670,6 +684,93 @@ pub fn call_from_json(req: FfiJsonCall) -> str needs { Native } fails { FfiError
         .Pointer { addr } => "{\"value\":$addr}",
         .String { value } => "{\"value\":${escape_json_str(value)}}",
     }
+}
+
+/// Owner-scoped persistent variant of `call_from_json`: reuses the cached open library
+/// handle for `(owner_id, lib_path)` across calls instead of opening/closing per call,
+/// so libraries retaining static state/callbacks survive between calls. The handle is
+/// deliberately not closed after the call; release it with `close_cached_library` or
+/// `close_libraries_for_owner`. `owner_id == 0` delegates to one-shot `call_from_json`.
+pub fn call_from_json_for_owner(owner_id: u64, req: FfiJsonCall) -> str needs { Native } fails { FfiError } {
+    if owner_id == 0u64 {
+        return call_from_json(req)?
+    }
+    require_ffi_allow(req.allow)?
+    if req.lib_path.len() > MAX_LIBRARY_PATH_BYTES {
+        fail FfiError.OutOfRange { detail: "library path exceeds 4096-byte limit" }
+    }
+    let pbytes = std.bytes.Bytes.with_capacity(req.lib_path.len())
+    pbytes.push_str(req.lib_path)
+    let handle: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.lib_open_cached(
+        owner_id,
+        pbytes.view_of(),
+        mut handle,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc == -2i32 {
+        fail FfiError.TooManyLibraries
+    }
+    if rc != 0i32 {
+        fail FfiError.CallFailed { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+    defer Native.lib_release_cached(owner_id, handle)
+    if req.sym_name.is_empty() || req.sym_name.len() > MAX_SYMBOL_NAME_BYTES {
+        fail FfiError.OutOfRange { detail: "symbol name must be 1..=256 bytes" }
+    }
+    let nbytes = std.bytes.Bytes.with_capacity(req.sym_name.len())
+    nbytes.push_str(req.sym_name)
+    let addr: u64 = 0u64
+    let sym_err_buf = std.bytes.Bytes.zeroed(256)
+    let sym_err_len = std.ffi.CSize.from_u64(0)
+    let sym_rc = Native.symbol(
+        handle,
+        nbytes.view_of(),
+        mut addr,
+        mut sym_err_buf.slice_mut(0, 256),
+        mut sym_err_len,
+    )
+    if sym_rc != 0i32 {
+        fail FfiError.CallFailed { detail: bytes_to_str(sym_err_buf.view_of(), sym_err_len.to_u64()) }
+    }
+    let ret_ty = FfiType.parse(req.ret_type_name)?
+    let arg_tys = Vec.new<FfiType>()
+    if !req.arg_types_csv.is_empty() {
+        for part in req.arg_types_csv.split(",") {
+            arg_tys.push(FfiType.parse(part.trim())?)
+        }
+    }
+    let call_args = parse_json_args(req.args_json, arg_tys.view_of())?
+    let rt = FfiRuntime.new(req.allow)
+    let res = rt.call(FfiSignature { args: arg_tys, ret: ret_ty }, addr, call_args.view_of())?
+    match res {
+        .Void => "{\"value\":null}",
+        .Bool { value } => if value { "{\"value\":true}" } else { "{\"value\":false}" },
+        .I64 { value } => "{\"value\":$value}",
+        .U64 { value } => "{\"value\":$value}",
+        .F64 { value } => "{\"value\":$value}",
+        .Pointer { addr } => "{\"value\":$addr}",
+        .String { value } => "{\"value\":${escape_json_str(value)}}",
+    }
+}
+
+/// Closes the cached library for `(owner_id, lib_path)` if one is open.
+/// Returns `true` if a cached library was found and closed, `false` otherwise.
+pub fn close_cached_library(owner_id: u64, lib_path: str) -> bool needs { Native } {
+    if owner_id == 0u64 {
+        return false
+    }
+    let pbytes = std.bytes.Bytes.with_capacity(lib_path.len())
+    pbytes.push_str(lib_path)
+    Native.lib_close_cached(owner_id, pbytes.view_of()) == 0i32
+}
+
+/// Closes every cached library belonging to `owner_id`, releasing their handles.
+pub fn close_libraries_for_owner(owner_id: u64) needs { Native } {
+    Native.lib_close_for_owner(owner_id)
 }
 
 priv const U64_MAX: u64 = 18446744073709551615u64

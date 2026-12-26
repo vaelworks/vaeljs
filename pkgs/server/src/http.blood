@@ -26,6 +26,16 @@ pub struct HttpResponse {
     pub body: str,
 }
 
+/// Raw HTTP/1.1 response with a binary-safe body.
+///
+/// Returned by `http_request_tcp_bytes`; `body` holds the exact response
+/// bytes without any UTF-8 validation.
+pub struct HttpRawResponse {
+    pub status: u16,
+    pub headers: Map<str, str>,
+    pub body: std.bytes.Bytes,
+}
+
 priv fn is_tchar(b: u8) -> bool {
     if b >= 'a' && b <= 'z' { return true }
     if b >= 'A' && b <= 'Z' { return true }
@@ -379,4 +389,75 @@ pub fn format_http_response(resp: HttpResponse) -> str {
     out.push_str("\r\n")
     out.push_str(resp.body)
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats a binary-safe HTTP/1.1 wire response with a raw byte body.
+///
+/// Applies the same sanitization, headers, `Content-Length`, and
+/// `Connection: close` handling as `format_http_response`, then appends the
+/// raw `body` bytes verbatim (no UTF-8 validation, so arbitrary binary
+/// payloads such as `0..255` byte sequences round-trip intact).
+///
+/// When `body` is empty, a caller-supplied `content-length` header that
+/// parses as a strict `u64` is preserved instead of emitting `0`, so
+/// `HEAD` responses (empty body, real length) round-trip correctly.
+pub fn format_http_response_bytes(status: u16, headers: Map<str, str>, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(status))
+    out.push_str("\r\n")
+
+    let content_length = body.len()
+    if body.len() == 0u64 {
+        for k in headers.keys_view() {
+            if to_ascii_lower(k) == "content-length" {
+                match headers.get_view(k.clone()) {
+                    .Some(v) => {
+                        let trimmed = trim_ows(v)
+                        let parsed_res = try { parse_strict_u64(trimmed)? }
+                        match parsed_res {
+                            .Ok(declared_len) => {
+                                content_length = declared_len
+                            },
+                            .Err(_) => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(content_length)
+    out.push_str("\r\n")
+    out.push_str("Connection: close\r\n")
+
+    let keys: Vec<str> = []
+    for k in headers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    for k in keys {
+        if !validate_token(k) {
+            continue
+        }
+        let lower = to_ascii_lower(k)
+        if lower != "content-length" && lower != "connection" && lower != "transfer-encoding" {
+            match headers.get_view(k) {
+                .Some(v) => {
+                    out.push_str(k)
+                    out.push_str(": ")
+                    push_sanitized_header_value(mut out, v)
+                    out.push_str("\r\n")
+                },
+                .None => {},
+            }
+        }
+    }
+
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
 }
