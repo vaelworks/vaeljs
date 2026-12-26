@@ -1657,6 +1657,9 @@ const _encodeURIComponent = globalThis.encodeURIComponent;
 const _NativeURL = globalThis.URL;
 const _NativeUSP = globalThis.URLSearchParams;
 const _bootStr = String;
+const _strIndexOfU = String.prototype.indexOf;
+const _strSliceU = String.prototype.slice;
+const _strStartsWithU = String.prototype.startsWith;
 const _URL_MAX_LEN = 65535;
 const _USP_MAX_ENTRIES = 65536;
 const _USP_MAX_BYTES = 16 * 1024 * 1024;
@@ -1979,22 +1982,63 @@ function _urlGetState(self) {
 }
 function _urlFlagsFromNative(st) {
   const href = st.native.href;
-  const hashIdx = href.indexOf("#");
-  const beforeHash = hashIdx === -1 ? href : href.slice(0, hashIdx);
+  const hashIdx = _strIndexOfU.call(href, "#");
+  const beforeHash = hashIdx === -1 ? href : _strSliceU.call(href, 0, hashIdx);
   st.forceEmptyHash = hashIdx !== -1 && st.native.hash === "";
-  st.forceEmptySearch = beforeHash.indexOf("?") !== -1 && st.native.search === "";
+  st.forceEmptySearch = _strIndexOfU.call(beforeHash, "?") !== -1 && st.native.search === "";
 }
 function _urlApplyFlags(st, href) {
   let out = href;
-  const hashIdx = out.indexOf("#");
+  const hashIdx = _strIndexOfU.call(out, "#");
   if (st.forceEmptySearch && st.native.search === "") {
-    const beforeHash = hashIdx === -1 ? out : out.slice(0, hashIdx);
-    if (beforeHash.indexOf("?") === -1) {
-      out = beforeHash + "?" + (hashIdx === -1 ? "" : out.slice(hashIdx));
+    const beforeHash = hashIdx === -1 ? out : _strSliceU.call(out, 0, hashIdx);
+    if (_strIndexOfU.call(beforeHash, "?") === -1) {
+      out = beforeHash + "?" + (hashIdx === -1 ? "" : _strSliceU.call(out, hashIdx));
     }
   }
-  if (st.forceEmptyHash && st.native.hash === "" && out.indexOf("#") === -1) out += "#";
+  if (st.forceEmptyHash && st.native.hash === "" && _strIndexOfU.call(out, "#") === -1) out += "#";
   return out;
+}
+function _urlParseFileFallback(inputStr) {
+  let rest = _strSliceU.call(inputStr, 7);
+  let hash = "";
+  const hashIdx = _strIndexOfU.call(rest, "#");
+  if (hashIdx !== -1) {
+    hash = _strSliceU.call(rest, hashIdx);
+    rest = _strSliceU.call(rest, 0, hashIdx);
+  }
+  let search = "";
+  const qIdx = _strIndexOfU.call(rest, "?");
+  if (qIdx !== -1) {
+    search = _strSliceU.call(rest, qIdx);
+    rest = _strSliceU.call(rest, 0, qIdx);
+  }
+  let host = "";
+  let pathname = rest;
+  if (!_strStartsWithU.call(rest, "/")) {
+    const slashIdx = _strIndexOfU.call(rest, "/");
+    if (slashIdx === -1) {
+      host = rest;
+      pathname = "/";
+    } else {
+      host = _strSliceU.call(rest, 0, slashIdx);
+      pathname = _strSliceU.call(rest, slashIdx);
+    }
+  }
+  const href = "file://" + host + pathname + search + hash;
+  return {
+    href,
+    origin: "null",
+    protocol: "file:",
+    username: "",
+    password: "",
+    host,
+    hostname: host,
+    port: "",
+    pathname,
+    search,
+    hash,
+  };
 }
 function _urlMakeNative(input, base) {
   const inputStr = typeof input === "string" ? input : _bootStr(input);
@@ -2005,6 +2049,9 @@ function _urlMakeNative(input, base) {
   try {
     return new _NativeURL(inputStr, b);
   } catch (e) {
+    if (b === undefined && _strStartsWithU.call(inputStr, "file://") && e && e.name !== "TypeError") {
+      return _urlParseFileFallback(inputStr);
+    }
     throw _urlInvalidErr(e && e.message ? _bootStr(e.message) : "Invalid URL");
   }
 }
@@ -2031,7 +2078,7 @@ export class URL {
     const st = { native, params, forceEmptySearch: false, forceEmptyHash: false };
     _urlState.set(this, st);
     _urlFlagsFromNative(st);
-    const q = native.search.charCodeAt(0) === 63 ? native.search.slice(1) : native.search;
+    const q = native.search.charCodeAt(0) === 63 ? _strSliceU.call(native.search, 1) : native.search;
     _uspReplace(params, _uspParseEntries(q));
     const ust = _uspGetState(params);
     ust.onChange = () => {
@@ -2061,7 +2108,7 @@ export class URL {
     } catch { return; }
     st.native = native;
     _urlFlagsFromNative(st);
-    const q = native.search.charCodeAt(0) === 63 ? native.search.slice(1) : native.search;
+    const q = native.search.charCodeAt(0) === 63 ? _strSliceU.call(native.search, 1) : native.search;
     _uspReplace(st.params, _uspParseEntries(q));
   }
   toString() { return this.href; }
@@ -5394,6 +5441,10 @@ export default _proc;
 pub const MOD_NODE_FS_JS: str = """
 import { Buffer } from "node:buffer";
 import { URL as _NodeURLFs } from "node:url";
+const _fsArrSlice = Array.prototype.slice;
+const _fsArrJoin = Array.prototype.join;
+const _fsStrSplit = String.prototype.split;
+const _fsSetAdd = Set.prototype.add;
 export const constants = Object.freeze({
   UV_FS_SYMLINK_DIR: 1,
   UV_FS_SYMLINK_JUNCTION: 2,
@@ -5807,16 +5858,16 @@ function _followPath(p, followFinal = true) {
   let cur = p;
   const seen = new Set();
   for (let hop = 0; hop < 40; hop++) {
-    const parts = cur.split("/");
+    const parts = _fsStrSplit.call(cur, "/");
     let changed = false;
     for (let i = parts.length; i >= 1; i--) {
       if (!followFinal && i >= parts.length) continue;
-      const prefix = parts.slice(0, i).join("/") || "/";
+      const prefix = _fsArrJoin.call(_fsArrSlice.call(parts, 0, i), "/") || "/";
       if (_symlinkReg.has(prefix)) {
         if (seen.has(prefix)) throw _fsErr("ELOOP", "ELOOP: too many symbolic links encountered, '" + p + "'");
-        seen.add(prefix);
+        _fsSetAdd.call(seen, prefix);
         const target = _resolveTarget(prefix, _symlinkReg.get(prefix));
-        const rest = parts.slice(i).join("/");
+        const rest = _fsArrJoin.call(_fsArrSlice.call(parts, i), "/");
         cur = rest ? _joinPathFs(target, rest) : target;
         changed = true;
         break;
@@ -6051,7 +6102,7 @@ function _toMs(v) {
   return new Date(v).getTime();
 }
 
-export function readFileSync(path, opts) {
+function _readFileSyncImpl(path, opts) {
   const p = _pathStr(path);
   let encoding = undefined;
   let flag = "r";
@@ -6084,6 +6135,7 @@ export function readFileSync(path, opts) {
   if (enc === "utf8" || enc === "utf-8") return text;
   return Buffer.from(text, "latin1").toString(enc);
 }
+export let readFileSync = _readFileSyncImpl;
 
 export function writeFileSync(path, data, opts) {
   const p = _pathStr(path);
@@ -8812,6 +8864,19 @@ try {
   const _fsLegacyReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
   _fsLegacyReg["node:fs"] = _fsDefault;
   _fsLegacyReg["fs"] = _fsDefault;
+  const _fsSyncSym = Symbol.for("__vael_esm_sync_hooks__");
+  let _fsSyncHooks = globalThis[_fsSyncSym];
+  if (!(_fsSyncHooks instanceof Set)) {
+    _fsSyncHooks = new Set();
+    try {
+      Object.defineProperty(globalThis, _fsSyncSym, { value: _fsSyncHooks, writable: true, configurable: true, enumerable: false });
+    } catch {
+      globalThis[_fsSyncSym] = _fsSyncHooks;
+    }
+  }
+  _fsSetAdd.call(_fsSyncHooks, () => {
+    if (_fsDefault.readFileSync !== readFileSync) readFileSync = _fsDefault.readFileSync;
+  });
 } catch {}
 
 export default _fsDefault;
