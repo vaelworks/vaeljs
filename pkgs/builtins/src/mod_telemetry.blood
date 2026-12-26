@@ -148,6 +148,22 @@ function __vaelIsProxy(val) {
 }
 
 const __pDefineProperty = Object.defineProperty;
+// Raw (uncurried) URL accessors: store `desc.get` itself, NEVER
+// `Function.prototype.call.bind(desc.get)`. A call-bound getter
+// expects the URL as its first argument (`boundGet(parsed)`), while a
+// raw getter expects it as `this` (`Reflect.apply(get, parsed, [])`);
+// mixing the two conventions throws "illegal invocation" for every
+// URL. The raw convention also matches the host bags in vael core /
+// vael-lite (`desc.get`), so `originOf` can use one invocation form
+// for every bag. `originOf` additionally retries the bound form when
+// a supplied bag used it, so either storage convention works there.
+function __captureRawUrlGetter(name) {
+  try {
+    if (typeof URL !== "function") return null;
+    const desc = Object.getOwnPropertyDescriptor(URL.prototype, name);
+    return desc && typeof desc.get === "function" ? desc.get : null;
+  } catch { return null; }
+}
 const __primordials = Object.freeze({
   __proto__: null,
   Error,
@@ -162,9 +178,12 @@ const __primordials = Object.freeze({
   Uint8Array,
   uint8ArrayProto: Uint8Array.prototype,
   URL: typeof URL === "function" ? URL : null,
-  urlOriginGet: typeof URL === "function" && Object.getOwnPropertyDescriptor(URL.prototype, "origin")
-    ? Function.prototype.call.bind(Object.getOwnPropertyDescriptor(URL.prototype, "origin").get)
-    : null,
+  urlOriginGet: __captureRawUrlGetter("origin"),
+  urlProtocolGet: __captureRawUrlGetter("protocol"),
+  urlHostGet: __captureRawUrlGetter("host"),
+  urlHostnameGet: __captureRawUrlGetter("hostname"),
+  urlPortGet: __captureRawUrlGetter("port"),
+  urlHrefGet: __captureRawUrlGetter("href"),
   objectCreate: Object.create,
   objectDefineProperty: Object.defineProperty,
   objectFreeze: Object.freeze,
@@ -204,8 +223,18 @@ const __primordials = Object.freeze({
   mathMax: Math.max,
   stringCharCodeAt: Function.prototype.call.bind(String.prototype.charCodeAt),
   stringToLowerCase: Function.prototype.call.bind(String.prototype.toLowerCase),
+  stringToUpperCase: Function.prototype.call.bind(String.prototype.toUpperCase),
   stringSlice: Function.prototype.call.bind(String.prototype.slice),
   stringTrim: Function.prototype.call.bind(String.prototype.trim),
+  stringFromCharCode: String.fromCharCode,
+  stringIndexOf: Function.prototype.call.bind(String.prototype.indexOf),
+  stringLastIndexOf: Function.prototype.call.bind(String.prototype.lastIndexOf),
+  stringStartsWith: Function.prototype.call.bind(String.prototype.startsWith),
+  stringEndsWith: Function.prototype.call.bind(String.prototype.endsWith),
+  stringIncludes: Function.prototype.call.bind(String.prototype.includes),
+  stringSplit: Function.prototype.call.bind(String.prototype.split),
+  stringReplace: Function.prototype.call.bind(String.prototype.replace),
+  stringPadEnd: Function.prototype.call.bind(String.prototype.padEnd),
   dateNow: Date.now,
   dateParse: Date.parse,
   dateToIsoString: Function.prototype.call.bind(Date.prototype.toISOString),
@@ -233,49 +262,236 @@ const __logFiles = new Map();
 const __logFilesGet = Function.prototype.call.bind(Map.prototype.get);
 const __logFilesSet = Function.prototype.call.bind(Map.prototype.set);
 const __logFilesDelete = Function.prototype.call.bind(Map.prototype.delete);
+const __logFilesHas = Function.prototype.call.bind(Map.prototype.has);
+const __logFilesSizeGet = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Map.prototype, "size").get);
 let __nextLogFileId = 1;
+const __logLinkCache = Object.create(null);
+let __logShellOk = null;
+
+function __logOp(id, a, b, c) {
+  return globalThis.__vael_op(id, a, b, c);
+}
+function __logExists(p) {
+  try { return Boolean(__logOp(9, String(p))); } catch { return false; }
+}
+function __logRun(cmd) {
+  try {
+    const parsed = JSON.parse(__logOp(17, cmd));
+    return Boolean(parsed) && parsed.code === 0;
+  } catch { return false; }
+}
+function __logShellQuote(s) {
+  const q = String.fromCharCode(39);
+  return q + String(s).split(q).join(q + String.fromCharCode(92) + q + q) + q;
+}
+function __logDoubleQuote(s) {
+  let out = String.fromCharCode(34);
+  const text = String(s);
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 34 || code === 36 || code === 96 || code === 92) out += String.fromCharCode(92);
+    out += text[i];
+  }
+  return out + String.fromCharCode(34);
+}
+function __logIsSymlink(p) {
+  const key = String(p);
+  if (Object.prototype.hasOwnProperty.call(__logLinkCache, key)) return __logLinkCache[key];
+  let result = false;
+  try { result = __logRun("test -L " + __logShellQuote(key)); } catch { result = false; }
+  __logLinkCache[key] = result;
+  return result;
+}
+function __logPrefixes(p) {
+  const parts = String(p).split("/");
+  const out = [];
+  let cur = "";
+  const abs = parts.length > 0 && parts[0] === "";
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part === "" || part === ".") continue;
+    cur = cur === "" ? (abs ? "/" + part : part) : cur + "/" + part;
+    out.push(cur);
+  }
+  return out;
+}
+function __logRefuseSymlinks(p) {
+  const prefixes = __logPrefixes(p);
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const prefix = prefixes[i];
+    if (__logExists(prefix) && __logIsSymlink(prefix)) {
+      throw new Error("refusing log file through symlink: " + prefix);
+    }
+  }
+}
+function __logStatSize(p) {
+  try {
+    const parsed = JSON.parse(__logOp(39, "stat", String(p)));
+    return parsed && typeof parsed.size === "number" && parsed.size >= 0 ? parsed.size : 0;
+  } catch { return 0; }
+}
+function __logIsDirectory(p) {
+  try {
+    const parsed = JSON.parse(__logOp(39, "stat", String(p)));
+    return Boolean(parsed && parsed.isDirectory);
+  } catch { return false; }
+}
+function __logRename(src, dst) {
+  __logOp(39, "rename", String(src), String(dst));
+}
+function __logRm(p) {
+  __logOp(39, "rm", String(p), false);
+}
+function __logUtf8(text) {
+  try {
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(String(text));
+  } catch { /* fall through */ }
+  return null;
+}
+function __logB64(bytes, start, end) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = start; i < end; i += 3) {
+    const a = bytes[i];
+    const hasB = i + 1 < end;
+    const hasC = i + 2 < end;
+    const b = hasB ? bytes[i + 1] : 0;
+    const c = hasC ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += alphabet[(n >>> 18) & 63] + alphabet[(n >>> 12) & 63];
+    out += hasB ? alphabet[(n >>> 6) & 63] : "=";
+    out += hasC ? alphabet[n & 63] : "=";
+  }
+  return out;
+}
+function __logShellAvailable() {
+  if (__logShellOk !== null) return __logShellOk;
+  __logShellOk = false;
+  try {
+    if (typeof globalThis.__vael_op === "function") __logShellOk = __logRun("true");
+  } catch { __logShellOk = false; }
+  return __logShellOk;
+}
+function __logAppend(entry, text) {
+  const bytes = __logUtf8(text);
+  if (!bytes) return false;
+  for (let start = 0; start < bytes.length; start += 6000) {
+    const chunkEnd = Math.min(bytes.length, start + 6000);
+    const inner = "printf '%s' " + __logShellQuote(__logB64(bytes, start, chunkEnd)) + " | base64 -d >> " + __logShellQuote(entry.path);
+    if (!__logRun("sh -c " + __logDoubleQuote(inner))) return false;
+  }
+  return bytes.length;
+}
+function __logRotate(entry) {
+  try {
+    const path = entry.path;
+    const maxFiles = entry.maxFiles;
+    const oldest = path + "." + maxFiles;
+    // A generation that is a directory must fail rotation cleanly:
+    // `rm` of an empty directory can succeed on some hosts, which
+    // would otherwise silently lose the failure (no latched `err`,
+    // so flush would report success instead of VAEL_LOG_FILE_IO).
+    if (__logExists(oldest)) {
+      if (__logIsDirectory(oldest)) throw new Error("oldest log generation is a directory: " + oldest);
+      __logRm(oldest);
+      if (__logExists(oldest)) throw new Error("failed to remove oldest log generation: " + oldest);
+    }
+    for (let i = maxFiles - 1; i >= 1; i -= 1) {
+      const src = path + "." + i;
+      const dst = path + "." + (i + 1);
+      if (__logExists(src)) {
+        if (__logIsDirectory(src) || __logIsDirectory(dst)) throw new Error("log generation is a directory: " + src);
+        __logRename(src, dst);
+      }
+    }
+    if (__logExists(path)) {
+      if (__logIsDirectory(path) || __logIsDirectory(path + ".1")) throw new Error("log generation is a directory: " + path);
+      __logRename(path, path + ".1");
+    }
+    entry.size = 0;
+    entry.buf = "";
+  } catch (err) {
+    entry.err = "failed to rotate log file: " + String(err && err.message ? err.message : err);
+  }
+}
 
 function __logFileOpen(path, maxBytes, maxFiles, append) {
-  const id = __nextLogFileId++;
-  let buf = "";
-  if (append && typeof globalThis.__vael_op === "function") {
-    try {
-      if (globalThis.__vael_op(9, String(path))) {
-        buf = String(globalThis.__vael_op(7, String(path)) || "");
-      }
-    } catch { /* start empty */ }
+  if (__logFilesSizeGet(__logFiles) >= 64) {
+    throw new Error("too many open log files");
   }
-  __logFilesSet(__logFiles, id, { path: String(path), maxBytes, maxFiles, buf, closed: false });
+  const filePath = String(path);
+  __logRefuseSymlinks(filePath);
+  const useAppend = append !== false;
+  let size = 0;
+  const shellOk = __logShellAvailable() && __logUtf8("") !== null;
+  let buf = "";
+  if (typeof globalThis.__vael_op === "function") {
+    if (!useAppend) {
+      __logOp(8, filePath, "");
+      size = 0;
+    } else if (__logExists(filePath)) {
+      size = __logStatSize(filePath);
+      if (!shellOk) {
+        try { buf = String(__logOp(7, filePath) || ""); } catch { buf = ""; }
+      }
+    } else {
+      __logOp(8, filePath, "");
+      size = 0;
+    }
+  }
+  const id = __nextLogFileId++;
+  __logFilesSet(__logFiles, id, {
+    path: filePath, maxBytes: maxBytes || 0, maxFiles: maxFiles || 0,
+    buf, closed: false, err: null, size, shell: shellOk,
+  });
   return id;
 }
 
 function __logFileWrite(id, line) {
   const entry = __logFilesGet(__logFiles, id);
-  if (!entry || entry.closed) return;
-  entry.buf += String(line);
-  if (typeof globalThis.__vael_op === "function") {
-    try {
-      globalThis.__vael_op(8, entry.path, entry.buf);
-    } catch { /* best effort */ }
+  if (!entry || entry.closed || entry.err) return;
+  const text = String(line);
+  const bytes = __logUtf8(text);
+  const byteLen = bytes ? bytes.length : text.length;
+  if (entry.maxBytes > 0 && entry.maxFiles > 0 && entry.size > 0 && entry.size + byteLen > entry.maxBytes) {
+    __logRotate(entry);
+    if (entry.err) return;
+  }
+  try {
+    if (entry.shell) {
+      if (__logAppend(entry, text) === false) throw new Error("failed to write log file");
+    } else {
+      entry.buf += text;
+      __logOp(8, entry.path, entry.buf);
+    }
+    entry.size += byteLen;
+  } catch (err) {
+    entry.err = "failed to write log file: " + String(err && err.message ? err.message : err);
   }
 }
 
 function __logFileFlush(id) {
   const entry = __logFilesGet(__logFiles, id);
   if (!entry || entry.closed) return;
-  if (typeof globalThis.__vael_op === "function") {
+  if (entry.err) throw new Error(entry.err);
+  if (!entry.shell) {
     try {
-      globalThis.__vael_op(8, entry.path, entry.buf);
-    } catch { /* best effort */ }
+      __logOp(8, entry.path, entry.buf);
+    } catch (err) {
+      entry.err = "failed to flush log file: " + String(err && err.message ? err.message : err);
+      throw new Error(entry.err);
+    }
   }
 }
 
 function __logFileClose(id) {
   const entry = __logFilesGet(__logFiles, id);
   if (!entry) return;
-  __logFileFlush(id);
   entry.closed = true;
   __logFilesDelete(__logFiles, id);
+  if (!entry.shell) {
+    try { __logOp(8, entry.path, entry.buf); } catch { /* best effort */ }
+  }
 }
 
 let __capturedOtelInternals = null;
@@ -367,15 +583,29 @@ function installVaelTelemetry(host, promiseHooks) {
     const stringSlice = P.stringSlice || Function.prototype.call.bind(String.prototype.slice);
     const stringIndexOf = P.stringIndexOf || Function.prototype.call.bind(String.prototype.indexOf);
     const stringLastIndexOf = P.stringLastIndexOf || Function.prototype.call.bind(String.prototype.lastIndexOf);
-    // Pristine native `URL` constructor + `origin` getter captured in
-    // the bootstrap primordials bag (never a lazy global read), used by
+    // Pristine native `URL` constructor + URL getters captured in the
+    // bootstrap primordials bag (never a lazy global read), used by
     // `originOf` so ASCII IDNA/default-port handling matches the Rust
-    // `url::Url` parser bit-for-bit. Absent on engines whose bag could
-    // not capture them at bootstrap: `originOf` then uses its
-    // ASCII-only fail-closed fallback.
+    // `url::Url` parser bit-for-bit. The bag stores RAW getters
+    // (`desc.get`, invoked via `reflectApply(get, parsed, [])`), the
+    // same convention as the vael-core / vael-lite host bags; a
+    // legacy call-bound getter (expecting `parsed` as its first
+    // argument) is detected by `invokeUrlGetter` below. Absent on
+    // engines whose bag could not capture them at bootstrap:
+    // `originOf` then uses its ASCII-only fail-closed fallback.
     const NativeURLCtor = P.URL && typeof P.URL === "function" ? P.URL : null;
     const nativeUrlOriginGet =
         P.urlOriginGet && typeof P.urlOriginGet === "function" ? P.urlOriginGet : null;
+    const nativeUrlProtocolGet =
+        P.urlProtocolGet && typeof P.urlProtocolGet === "function" ? P.urlProtocolGet : null;
+    const nativeUrlHostGet =
+        P.urlHostGet && typeof P.urlHostGet === "function" ? P.urlHostGet : null;
+    const nativeUrlHostnameGet =
+        P.urlHostnameGet && typeof P.urlHostnameGet === "function" ? P.urlHostnameGet : null;
+    const nativeUrlPortGet =
+        P.urlPortGet && typeof P.urlPortGet === "function" ? P.urlPortGet : null;
+    const nativeUrlHrefGet =
+        P.urlHrefGet && typeof P.urlHrefGet === "function" ? P.urlHrefGet : null;
     const stringToLowerCase = P.stringToLowerCase || Function.prototype.call.bind(String.prototype.toLowerCase);
     const stringToUpperCase = P.stringToUpperCase || Function.prototype.call.bind(String.prototype.toUpperCase);
     const stringStartsWith = P.stringStartsWith || Function.prototype.call.bind(String.prototype.startsWith);
@@ -553,6 +783,7 @@ function installVaelTelemetry(host, promiseHooks) {
         ? globalThis.crypto
         : null;
     const hostPrint = typeof host.print === "function" ? host.print : null;
+    const hostRandomBytes = typeof host.randomBytes === "function" ? host.randomBytes : null;
     const hostGetEnv = typeof host.getEnv === "function" ? host.getEnv : null;
     const hostLockedInitially = host.hostLocked === true;
     const hostSink = typeof host.hostSink === "function" ? host.hostSink : null;
@@ -622,8 +853,27 @@ function installVaelTelemetry(host, promiseHooks) {
     function randomBytes(count) {
         const buf = new Uint8Array(count);
         if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
-            cryptoObj.getRandomValues(buf);
-            return buf;
+            try {
+                cryptoObj.getRandomValues(buf);
+                return buf;
+            } catch {
+                // Engine crypto can fail when guest code poisoned shared
+                // intrinsics it calls internally (e.g. a replaced
+                // `String.prototype.slice` in its TypedArray tag check);
+                // fall through to the host randomness hook, which needs
+                // no String methods, instead of losing the whole span.
+            }
+        }
+        if (hostRandomBytes) {
+            try {
+                const supplied = hostRandomBytes(count);
+                if (supplied && supplied.length === count) {
+                    for (let i = 0; i < count; i += 1) buf[i] = supplied[i];
+                    return buf;
+                }
+            } catch {
+                // Fall through to the entropy-unavailable error below.
+            }
         }
         throw new TelemetryError(
             "VAEL_TELEMETRY_ENTROPY_UNAVAILABLE",
@@ -662,6 +912,9 @@ function installVaelTelemetry(host, promiseHooks) {
     //  3. otherwise a Promise.prototype.then zone patch (QuickJS/wasm32),
     //     which composes with node:async_hooks' own patch when both wrap.
     let currentCtx = undefined;
+    let carrierUsesHooks = false;
+    const carrierStates = new makeWeakMap();
+    const origSetTimeoutForSpin = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout : null;
     const carrierAls = typeof host.AsyncLocalStorage === "function"
         ? (() => {
             try {
@@ -672,18 +925,186 @@ function installVaelTelemetry(host, promiseHooks) {
         })()
         : null;
 
+    // node:async_hooks AsyncLocalStorage instances publish themselves in
+    // a shared registry set so other subsystems can snapshot/restore
+    // them alongside the telemetry carrier. Snapshots are plain arrays
+    // of [als, store, enabled] triples (never a Map, whose live `size`
+    // a guest could observe), read through the _store/_enabled fields
+    // the node_core implementation maintains.
+    function alsSnapshot() {
+        const out = [];
+        let reg = null;
+        try {
+            reg = globalThis[Symbol.for("vael.als.enabledStores")];
+        } catch {
+            return out;
+        }
+        if (!reg || (typeof reg !== "object" && typeof reg !== "function")) return out;
+        try {
+            for (const als of reg) {
+                try {
+                    arrayPush(out, [als, als._store, als._enabled]);
+                } catch {
+                    // Skip an unreadable registry entry.
+                }
+            }
+        } catch {
+            // A hostile registry shape yields an empty snapshot.
+        }
+        return out;
+    }
+    function alsApply(snapshot) {
+        for (let i = 0; i < snapshot.length; i += 1) {
+            try {
+                snapshot[i][0]._store = snapshot[i][1];
+                snapshot[i][0]._enabled = snapshot[i][2];
+            } catch {
+                // Best effort: one broken store must not block the rest.
+            }
+        }
+    }
+    function alsRestoreIfCurrent(snapshot, prevSnapshot) {
+        for (let i = 0; i < snapshot.length; i += 1) {
+            const als = snapshot[i][0];
+            try {
+                if (als._store !== snapshot[i][1] || als._enabled !== snapshot[i][2]) continue;
+                let prevStore;
+                let prevEnabled = false;
+                for (let j = 0; j < prevSnapshot.length; j += 1) {
+                    if (prevSnapshot[j][0] === als) {
+                        prevStore = prevSnapshot[j][1];
+                        prevEnabled = prevSnapshot[j][2];
+                        break;
+                    }
+                }
+                als._store = prevStore;
+                als._enabled = prevEnabled;
+            } catch {
+                // Best effort restore.
+            }
+        }
+    }
+    function scheduleBootMicrotask(fn) {
+        try {
+            if (promiseHooksCarrier && typeof promiseHooksCarrier.scheduleMicrotask === "function") {
+                promiseHooksCarrier.scheduleMicrotask(fn);
+                return;
+            }
+        } catch {
+            // fall through to the captured promise reaction below
+        }
+        bootPromiseThen(resolvedPromise(), fn);
+    }
+    // Deferred cleanup for carrier wrappers (then/timer/microtask): jobs
+    // queued while the wrapped callback ran (await continuations) sit
+    // ahead of this microtask in the queue, so they still observe the
+    // captured context. When the owning scope is still unsettled, its
+    // settle handler / spin owns the final restore and this cleanup
+    // must not clobber the still-current context.
+    function deferredCarrierCleanup(captured, capturedAls, prevCtx, prevAls) {
+        scheduleBootMicrotask(() => {
+            let state = null;
+            if (captured && (typeof captured === "object" || typeof captured === "function")) {
+                try {
+                    state = weakMapGet(carrierStates, captured) || null;
+                } catch {
+                    state = null;
+                }
+            }
+            if (state && !state.settled) return;
+            if (currentCtx === captured) currentCtx = prevCtx;
+            alsRestoreIfCurrent(capturedAls, prevAls);
+        });
+    }
+    // Re-installs the captured context from a microtask queued BEFORE the
+    // wrapped callback runs, so it lands ahead of the await continuation
+    // job the callback queues (the engine resolve call) in the FIFO job
+    // queue. Without it, a sibling scope's wrapper job interleaved by the
+    // host event loop between this wrapper and its continuation leaks its
+    // own context into the continuation segment (concurrent baggage/span
+    // scopes seeing each other's stores). The follow-up deferred cleanup
+    // still restores the enclosing context behind queued continuations.
+    // `gate`, when supplied, lets a throwing timer callback cancel the
+    // reinstall (its synchronous catch restore already ran).
+    function scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, gate) {
+        scheduleBootMicrotask(() => {
+            if (gate && gate.skip) return;
+            currentCtx = captured;
+            alsApply(capturedAls);
+            deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+        });
+    }
+    function scheduleCarrierSpin(value, state) {
+        if (!origSetTimeoutForSpin || state.spins > 100000) return;
+        state.spins += 1;
+        reflectApply(origSetTimeoutForSpin, globalThis, [
+            () => {
+                if (state.settled) {
+                    if (currentCtx === value) currentCtx = state.prev;
+                    alsRestoreIfCurrent(state.exitAls, state.prevAls);
+                    return;
+                }
+                scheduleCarrierSpin(value, state);
+            },
+            0,
+        ]);
+    }
+
     function carrierGet() {
         return carrierAls ? carrierAls.getStore() : currentCtx;
     }
     function carrierRun(value, fn, thisArg, args) {
         if (carrierAls) return carrierAls.run(value, fn, thisArg, args);
         const prev = currentCtx;
+        const prevAls = alsSnapshot();
         currentCtx = value;
+        let result;
         try {
-            return reflectApply(fn, thisArg, args);
-        } finally {
+            result = reflectApply(fn, thisArg, args);
+        } catch (err) {
+            const exitAls = alsSnapshot();
             currentCtx = prev;
+            alsRestoreIfCurrent(exitAls, prevAls);
+            throw err;
         }
+        const trackable = value !== null && value !== undefined
+            && (typeof value === "object" || typeof value === "function");
+        // Immediate restore at sync exit: sibling scopes started later
+        // in the same sync segment must observe the enclosing context,
+        // not this suspended scope. Continuation segments re-install
+        // the scope through the wrapper boundaries (patched then /
+        // timer / queueMicrotask / Promise.resolve thenables), whose
+        // deferred cleanups stay out of the way while unsettled. The
+        // settle reaction below (registered on the callback's own
+        // promise through the boot then, ahead of caller reactions)
+        // restores the enclosing context before caller continuations.
+        currentCtx = prev;
+        if (!trackable || carrierUsesHooks || !isThenableResult(result)) {
+            return result;
+        }
+        const state = {
+            settled: false, prev, prevAls, exitAls: alsSnapshot(), spins: 0,
+        };
+        try {
+            weakMapSet(carrierStates, value, state);
+        } catch {
+            // Tracking is best effort; settle restore below still runs.
+        }
+        const settle = () => {
+            if (state.settled) return;
+            state.settled = true;
+            if (currentCtx === value) currentCtx = state.prev;
+            alsRestoreIfCurrent(state.exitAls, state.prevAls);
+        };
+        try {
+            const derived = bootPromiseThen(guardPromise(result), settle, settle);
+            if (derived) bootPromiseThen(guardPromise(derived), undefined, () => {});
+        } catch {
+            state.settled = true;
+            if (currentCtx === value) currentCtx = state.prev;
+            alsRestoreIfCurrent(state.exitAls, state.prevAls);
+        }
+        return result;
     }
     // Derives a passthrough promise for a thenable produced inside
     // `carrierRun`. Without this, an async callback's awaited outer
@@ -692,9 +1113,23 @@ function installVaelTelemetry(host, promiseHooks) {
     // its creation context); deriving here — after `carrierRun` restored
     // the caller's context — captures the caller, exactly like the
     // `withSpan` lifecycle wrap. Rejections propagate unchanged.
-    function passthroughDerived(result) {
+    function passthroughDerived(result, prevCtx, prevAls) {
         if (isThenableResult(result)) {
-            return bootPromiseThen(bootResolved(result), (value) => value);
+            const exitAls = alsSnapshot();
+            const restore = () => {
+                // Runs ahead of caller continuations on the derived
+                // promise: re-install the enclosing context captured
+                // before carrierRun, covering callbacks that completed
+                // synchronously (whose settle job saw the enclosing
+                // sync-exit restore already applied).
+                if (prevCtx !== undefined || prevAls) currentCtx = prevCtx;
+                if (prevAls) alsRestoreIfCurrent(exitAls, prevAls);
+            };
+            return bootPromiseThen(
+                bootResolved(result),
+                (value) => { restore(); return value; },
+                (err) => { restore(); throw err; },
+            );
         }
         return result;
     }
@@ -882,9 +1317,27 @@ function installVaelTelemetry(host, promiseHooks) {
                             const prevRoot = rootPrevs;
                             let callPrevs = null;
                             if (wasZero) {
+                                // The native Before hook already applied
+                                // this snapshot before the restore
+                                // reaction ran, so `restore` returns the
+                                // snapshot itself as its "previous"
+                                // value. The true pre-job baseline is
+                                // the Before node's saved prevs; using
+                                // it lets `reset` actually unwind a
+                                // leaked store instead of re-applying
+                                // the snapshot (which would stick this
+                                // scope into later concurrent scopes).
+                                const jobPrevs = stackTop && stackTop.promise === promise && stackTop.prevs
+                                    ? stackTop.prevs
+                                    : null;
                                 rootPrevs = create(null);
                                 for (let i = 0; i < subs.length; i += 1) {
-                                    try { rootPrevs[i] = subs[i].restore(m[i]); } catch { rootPrevs[i] = undefined; }
+                                    try {
+                                        const prev = subs[i].restore(m[i]);
+                                        rootPrevs[i] = jobPrevs && hasOwn(jobPrevs, i) ? jobPrevs[i] : prev;
+                                    } catch {
+                                        rootPrevs[i] = jobPrevs && hasOwn(jobPrevs, i) ? jobPrevs[i] : undefined;
+                                    }
                                 }
                             } else {
                                 callPrevs = create(null);
@@ -983,7 +1436,7 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
                 const m = entry && entry.cancelled !== true ? entry.vals : null;
                 if (!m) {
-                    stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
+                    stackTop = { __proto__: null, promise: promise, prevs: null, count: 0, prev: stackTop };
                     return;
                 }
                 const prevs = create(null);
@@ -994,7 +1447,7 @@ function installVaelTelemetry(host, promiseHooks) {
                         prevs[i] = undefined;
                     }
                 }
-                stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
+                stackTop = { __proto__: null, promise: promise, prevs, count: subs.length, prev: stackTop };
             },
             __after() {
                 const node = stackTop;
@@ -1048,8 +1501,21 @@ function installVaelTelemetry(host, promiseHooks) {
         };
         if (host.nativePromiseHooks === true) {
             quickjsInject = true;
+            carrierUsesHooks = true;
             const registry = promiseHookRegistry();
             registry.register(capture, restore, captureIsActive);
+            // The native hooks alone do not reliably re-enter the
+            // captured context at every await boundary on Lite
+            // (timer resolutions and `Promise.resolve()` awaits in
+            // concurrent scopes can observe a sibling scope's store
+            // leaked by an earlier restore). Install the zone
+            // auxiliary patches (then / setTimeout / queueMicrotask /
+            // Promise.resolve) alongside the hooks: each captures the
+            // context at registration and re-installs it for the
+            // callback, with a deferred cleanup queued behind the
+            // jobs the callback itself queued, so concurrent scopes
+            // survive `await` without clobbering each other.
+            installThenPatchCarrier();
             return true;
         }
         if (typeof host.setPromiseHooks !== "function") return false;
@@ -1075,6 +1541,7 @@ function installVaelTelemetry(host, promiseHooks) {
             } catch {
                 // An engine-bootstrapped registry may already be frozen.
             }
+            carrierUsesHooks = true;
             return true;
         } catch {
             return false;
@@ -1088,17 +1555,21 @@ function installVaelTelemetry(host, promiseHooks) {
         const origThen = current;
         function patchedThen(onFulfilled, onRejected) {
             const captured = currentCtx;
-            if (captured === undefined) {
+            const capturedAls = alsSnapshot();
+            if (captured === undefined && capturedAls.length === 0) {
                 return reflectApply(origThen, this, [onFulfilled, onRejected]);
             }
             const wrap = (cb) => (typeof cb === "function"
                 ? function wrappedTelemetryCallback(value) {
                     const prev = currentCtx;
+                    const prevAls = alsSnapshot();
                     currentCtx = captured;
+                    alsApply(capturedAls);
+                    scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, null);
                     try {
                         return cb(value);
                     } finally {
-                        if (currentCtx === captured) currentCtx = prev;
+                        deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
                     }
                 }
                 : cb);
@@ -1113,39 +1584,44 @@ function installVaelTelemetry(host, promiseHooks) {
         const stMarker = Symbol.for("vael.telemetry.setTimeoutPatched");
         const origSetTimeout = globalThis.setTimeout;
         if (typeof origSetTimeout === "function" && !origSetTimeout[stMarker]) {
-            const scheduleMicrotask = promiseHooksCarrier && typeof promiseHooksCarrier.scheduleMicrotask === "function"
-                ? promiseHooksCarrier.scheduleMicrotask
-                : (fn) => bootPromiseThen(resolvedPromise(), fn);
             function patchedSetTimeout(fn, delay, ...rest) {
                 if (typeof fn !== "function") {
                     return reflectApply(origSetTimeout, globalThis, [fn, delay, ...rest]);
                 }
                 const captured = currentCtx;
-                if (captured === undefined) {
+                const capturedAls = alsSnapshot();
+                if (captured === undefined && capturedAls.length === 0) {
                     return reflectApply(origSetTimeout, globalThis, [fn, delay, ...rest]);
                 }
                 function wrappedTimer(...cbArgs) {
+                    const prev = currentCtx;
+                    const prevAls = alsSnapshot();
                     currentCtx = captured;
+                    alsApply(capturedAls);
+                    const reinstallGate = { skip: false };
+                    scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, reinstallGate);
                     let threw = false;
                     try {
                         return reflectApply(fn, this, cbArgs);
                     } catch (err) {
                         threw = true;
-                        currentCtx = undefined;
+                        reinstallGate.skip = true;
+                        currentCtx = prev;
+                        alsRestoreIfCurrent(capturedAls, prevAls);
                         throw err;
                     } finally {
-                        if (!threw) {
-                            scheduleMicrotask(() => {
-                                if (currentCtx === captured) currentCtx = undefined;
-                            });
-                        }
+                        if (!threw) deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
                     }
                 }
+                const savedCtx = currentCtx;
+                const savedAls = alsSnapshot();
                 currentCtx = undefined;
                 try {
+                    alsApply([]);
                     return reflectApply(origSetTimeout, globalThis, [wrappedTimer, delay, ...rest]);
                 } finally {
-                    currentCtx = captured;
+                    currentCtx = savedCtx;
+                    alsApply(savedAls);
                 }
             }
             defineProperty(patchedSetTimeout, stMarker, { value: true });
@@ -1154,6 +1630,99 @@ function installVaelTelemetry(host, promiseHooks) {
                 writable: true,
                 configurable: true,
             });
+        }
+        const qmMarker = Symbol.for("vael.telemetry.queueMicrotaskPatched");
+        const origQueueMicrotask = globalThis.queueMicrotask;
+        if (typeof origQueueMicrotask === "function" && !origQueueMicrotask[qmMarker]) {
+            function patchedQueueMicrotask(fn) {
+                if (typeof fn !== "function") return reflectApply(origQueueMicrotask, globalThis, [fn]);
+                const captured = currentCtx;
+                const capturedAls = alsSnapshot();
+                if (captured === undefined && capturedAls.length === 0) {
+                    return reflectApply(origQueueMicrotask, globalThis, [fn]);
+                }
+                return reflectApply(origQueueMicrotask, globalThis, [
+                    function wrappedTelemetryMicrotask() {
+                        const prev = currentCtx;
+                        const prevAls = alsSnapshot();
+                        currentCtx = captured;
+                        alsApply(capturedAls);
+                        scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, null);
+                        try {
+                            return fn();
+                        } finally {
+                            deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+                        }
+                    },
+                ]);
+            }
+            defineProperty(patchedQueueMicrotask, qmMarker, { value: true });
+            try {
+                defineProperty(globalThis, "queueMicrotask", {
+                    value: patchedQueueMicrotask,
+                    writable: true,
+                    configurable: true,
+                });
+            } catch {
+                // A non-configurable queueMicrotask leaves the timer and
+                // then boundaries as the propagation points.
+            }
+        }
+        // `await Promise.resolve()` continuations are engine jobs that
+        // never pass through Promise.prototype.then, so a resolved
+        // value awaited inside a scope needs a thenable whose then()
+        // the engine must call (capturing the scope at await time).
+        // Outside any scope/ALS state the native result is returned
+        // untouched, preserving identity semantics for ordinary code.
+        const prMarker = Symbol.for("vael.telemetry.promiseResolvePatched");
+        const origPromiseResolve = Promise.resolve;
+        if (typeof origPromiseResolve === "function" && !origPromiseResolve[prMarker]) {
+            function patchedPromiseResolve(value) {
+                const captured = currentCtx;
+                const capturedAls = alsSnapshot();
+                if (captured === undefined && capturedAls.length === 0) {
+                    return reflectApply(origPromiseResolve, Promise, [value]);
+                }
+                const inner = reflectApply(origPromiseResolve, Promise, [value]);
+                const wrapCb = (cb) => (typeof cb === "function"
+                    ? function wrappedResolveCallback(v) {
+                        const prev = currentCtx;
+                        const prevAls = alsSnapshot();
+                        currentCtx = captured;
+                        alsApply(capturedAls);
+                        scheduleCarrierReinstall(captured, capturedAls, prev, prevAls, null);
+                        try {
+                            return cb(v);
+                        } finally {
+                            deferredCarrierCleanup(captured, capturedAls, prev, prevAls);
+                        }
+                    }
+                    : cb);
+                const thenable = {
+                    then(onFulfilled, onRejected) {
+                        return reflectApply(origThen, inner, [wrapCb(onFulfilled), wrapCb(onRejected)]);
+                    },
+                    catch(onRejected) {
+                        return reflectApply(origThen, inner, [undefined, wrapCb(onRejected)]);
+                    },
+                    finally(onFinally) {
+                        const cb = typeof onFinally === "function" ? wrapCb(onFinally) : onFinally;
+                        return reflectApply(origThen, inner, [cb, cb]);
+                    },
+                };
+                return thenable;
+            }
+            defineProperty(patchedPromiseResolve, prMarker, { value: true });
+            try {
+                defineProperty(Promise, "resolve", {
+                    value: patchedPromiseResolve,
+                    writable: true,
+                    configurable: true,
+                });
+            } catch {
+                // A non-configurable Promise.resolve leaves the timer
+                // and then boundaries as the propagation points.
+            }
         }
     }
 
@@ -2288,7 +2857,8 @@ function installVaelTelemetry(host, promiseHooks) {
             parentStore ? parentStore.context : null,
             merged,
         );
-        return passthroughDerived(carrierRun(store, fn, undefined, []));
+        const prevAls = alsSnapshot();
+        return passthroughDerived(carrierRun(store, fn, undefined, []), parent, prevAls);
     }
     function parseBaggage(header) {
         const out = create(null);
@@ -4338,8 +4908,10 @@ function installVaelTelemetry(host, promiseHooks) {
                 }
             }
         }
+        const prevCtx = carrierGet();
+        const prevAls = alsSnapshot();
         const store = makeTelemetryStore(span, context, undefined);
-        return passthroughDerived(carrierRun(store, fn, undefined, []));
+        return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls);
     }
 
     function isHexLower(text, length) {
@@ -4928,8 +5500,10 @@ function installVaelTelemetry(host, promiseHooks) {
         run(fn) {
             if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (typeof fn !== "function") throw typeErr("span.run(fn) requires a function");
+            const prevCtx = carrierGet();
+            const prevAls = alsSnapshot();
             const store = makeTelemetryStore(this, this.context(), undefined);
-            return passthroughDerived(carrierRun(store, fn, undefined, []));
+            return passthroughDerived(carrierRun(store, fn, undefined, []), prevCtx, prevAls);
         }
 
         end() {
@@ -5196,6 +5770,8 @@ function installVaelTelemetry(host, promiseHooks) {
         };
     }
     function withSpanInternal(name, opts, fn, scope) {
+        const prevCtx = carrierGet();
+        const prevAls = alsSnapshot();
         const span = startSpanWithScope(name, opts, scope);
         const store = makeTelemetryStore(span, span.context(), undefined);
         let result;
@@ -5207,13 +5783,20 @@ function installVaelTelemetry(host, promiseHooks) {
             throw error;
         }
         if (isThenableResult(result)) {
+            const exitAls = alsSnapshot();
+            const restore = () => {
+                currentCtx = prevCtx;
+                alsRestoreIfCurrent(exitAls, prevAls);
+            };
             return bootPromiseThen(
                 bootResolved(result),
                 (value) => {
+                    restore();
                     span.end();
                     return value;
                 },
                 (error) => {
+                    restore();
                     span.recordException(error, { escaped: true });
                     span.end();
                     throw error;
@@ -5338,6 +5921,70 @@ function installVaelTelemetry(host, promiseHooks) {
         return out;
     }
 
+    // Invokes a captured URL getter under either storage convention:
+    // raw getters (`desc.get`, stored by this file's bag and by the
+    // vael-core / vael-lite host bags) read the URL from `this`, so
+    // `reflectApply(getter, parsed, [])` is correct; legacy call-bound
+    // getters (`Function.prototype.call.bind(desc.get)`) instead
+    // expect the URL as their first argument, and `reflectApply` on
+    // them calls the raw getter with `this === undefined`, throwing.
+    // Retry in bound form only after the raw form throws, so a bag
+    // stored in either form yields the getter's value here instead
+    // of making `originOf` return "" for every URL. Both forms go
+    // through captured intrinsics / the captured function itself,
+    // never a prototype method on the value, so poisoned
+    // `String.prototype` / `URL.prototype` methods cannot spoof it.
+    function invokeUrlGetter(getter, target) {
+        try {
+            return reflectApply(getter, target, []);
+        } catch {
+            return getter(target);
+        }
+    }
+
+    function stripTrailingColonText(text) {
+        return text.length > 0 && stringCharCodeAt(text, text.length - 1) === 58
+            ? stringSlice(text, 0, text.length - 1)
+            : text;
+    }
+
+    // Manual digit accumulation (never the global `Number`, which
+    // guest code may have replaced); values above 65535 saturate.
+    function manualPortValue(text) {
+        let value = 0;
+        for (let i = 0; i < text.length; i += 1) {
+            value = value * 10 + (stringCharCodeAt(text, i) - 48);
+            if (value > 65535) return 65536;
+        }
+        return value;
+    }
+
+    function manualIsAllDigits(text) {
+        if (text.length === 0) return false;
+        for (let i = 0; i < text.length; i += 1) {
+            const code = stringCharCodeAt(text, i);
+            if (code < 48 || code > 57) return false;
+        }
+        return true;
+    }
+
+    // Splits `host[:port]` (bracketed IPv6 aware) using captured
+    // string intrinsics only. Returns `[host, portTextOrNull]`, or
+    // `null` for a malformed bracketed literal.
+    function splitHostPortText(text) {
+        if (stringStartsWith(text, "[")) {
+            const close = stringIndexOf(text, "]");
+            if (close < 0) return null;
+            const host = stringSlice(text, 0, close + 1);
+            if (close + 1 >= text.length) return [host, null];
+            if (stringCharCodeAt(text, close + 1) !== 58) return null;
+            return [host, stringSlice(text, close + 2)];
+        }
+        const colon = stringLastIndexOf(text, ":");
+        if (colon >= 0) return [stringSlice(text, 0, colon), stringSlice(text, colon + 1)];
+        return [text, null];
+    }
+
     function originOf(url) {
         if (typeof url !== "string") return "";
         // Pre-scan cap (`MAX_URL_BYTES` in the native fetch layer):
@@ -5431,26 +6078,203 @@ function installVaelTelemetry(host, promiseHooks) {
         }
         if (authority === "") return "";
         const useNativeUrl = NativeURLCtor !== null &&
-            nativeUrlOriginGet !== null &&
+            (nativeUrlOriginGet !== null || nativeUrlProtocolGet !== null
+                || nativeUrlHostGet !== null || nativeUrlHostnameGet !== null
+                || nativeUrlHrefGet !== null) &&
             (scheme === "http" || scheme === "https" || scheme === "ws" || scheme === "wss");
         // Fallback path only: an interior control/space in the
         // authority fails closed (see the scan above). The native
         // parser path decides such inputs itself (and fails closed
         // on its own parse errors).
         if (authorityHadControl && !useNativeUrl) return "";
-        // Native path: pristine captured `URL` constructor + `origin`
-        // getter (never realm globals, never prototype methods on the
-        // input) for the special web schemes, so default-port and
-        // host normalization match Rust's `url::Url` exactly.
+        // Native path: pristine captured `URL` constructor + captured
+        // getters (never realm globals, never prototype methods on
+        // the input) for the special web schemes, so default-port and
+        // host normalization match Rust's `url::Url` exactly. Getters
+        // are invoked via `invokeUrlGetter`, which handles both the
+        // raw storage form used by this file's bag (`reflectApply`)
+        // and the legacy call-bound form (URL as first argument).
+        // If the `origin` getter is absent or fails, the origin is
+        // reconstructed from the captured `protocol` + `host`
+        // getters (or `hostname` + `port`, or the authority of
+        // `href`), every step using captured string intrinsics only.
+        // A native result is trusted only when its scheme/host/port
+        // agree with the manually scanned authority above (allowing
+        // the native parser's own percent/IPv6/IPv4 normalization);
+        // on any construction, getter, or validation failure this
+        // falls through to the poison-proof manual derivation below
+        // instead of returning "" or trusting a result produced
+        // under poisoned `String.prototype` methods (a JS URL
+        // polyfill parses with prototype string methods, so its
+        // construction or getters can be spoofed by guest poison,
+        // while the manual scan uses only bootstrap intrinsics).
         if (useNativeUrl) {
+            let nativeOrigin = null;
             try {
                 const parsed = new NativeURLCtor(input);
-                const origin = reflectApply(nativeUrlOriginGet, parsed, []);
-                if (typeof origin !== "string" || origin === "" || origin === "null") return "";
-                return asciiLowerCase(origin);
+                if (nativeUrlOriginGet !== null) {
+                    try {
+                        const originValue = invokeUrlGetter(nativeUrlOriginGet, parsed);
+                        if (typeof originValue === "string" && originValue !== "" && originValue !== "null") {
+                            nativeOrigin = originValue;
+                        }
+                    } catch { /* reconstruct from protocol/host/href below */ }
+                }
+                if (nativeOrigin === null) {
+                    let protocolValue = null;
+                    let hostValue = null;
+                    try {
+                        if (nativeUrlProtocolGet !== null) {
+                            const value = invokeUrlGetter(nativeUrlProtocolGet, parsed);
+                            if (typeof value === "string") protocolValue = value;
+                        }
+                    } catch { /* reconstruct from href / manual below */ }
+                    try {
+                        if (nativeUrlHostGet !== null) {
+                            const value = invokeUrlGetter(nativeUrlHostGet, parsed);
+                            if (typeof value === "string" && value !== "") hostValue = value;
+                        }
+                    } catch { /* try hostname/port below */ }
+                    if (hostValue === null && nativeUrlHostnameGet !== null) {
+                        try {
+                            const hostnameValue = invokeUrlGetter(nativeUrlHostnameGet, parsed);
+                            if (typeof hostnameValue === "string" && hostnameValue !== "") {
+                                hostValue = hostnameValue;
+                                if (nativeUrlPortGet !== null) {
+                                    const portTextValue = invokeUrlGetter(nativeUrlPortGet, parsed);
+                                    if (typeof portTextValue === "string" && portTextValue !== "") {
+                                        hostValue = hostnameValue + ":" + portTextValue;
+                                    }
+                                }
+                            }
+                        } catch { /* try href below */ }
+                    }
+                    if (protocolValue !== null && hostValue !== null) {
+                        const protoScheme = asciiLowerCase(stripTrailingColonText(protocolValue));
+                        if (protoScheme !== "") nativeOrigin = protoScheme + "://" + hostValue;
+                    }
+                }
+                if (nativeOrigin === null && nativeUrlHrefGet !== null) {
+                    try {
+                        const hrefValue = invokeUrlGetter(nativeUrlHrefGet, parsed);
+                        if (typeof hrefValue === "string") {
+                            const hrefSep = stringIndexOf(hrefValue, "://");
+                            if (hrefSep > 0) {
+                                let hrefAuthEnd = hrefSep + 3;
+                                while (hrefAuthEnd < hrefValue.length) {
+                                    const hrefCode = stringCharCodeAt(hrefValue, hrefAuthEnd);
+                                    if (hrefCode === 47 || hrefCode === 63 || hrefCode === 35 || hrefCode === 92) break;
+                                    hrefAuthEnd += 1;
+                                }
+                                let hrefAuthority = stringSlice(hrefValue, hrefSep + 3, hrefAuthEnd);
+                                const hrefAt = stringLastIndexOf(hrefAuthority, "@");
+                                if (hrefAt >= 0) hrefAuthority = stringSlice(hrefAuthority, hrefAt + 1);
+                                if (hrefAuthority !== "") {
+                                    nativeOrigin = asciiLowerCase(stringSlice(hrefValue, 0, hrefSep))
+                                        + "://" + hrefAuthority;
+                                }
+                            }
+                        }
+                    } catch { /* manual fallback below */ }
+                }
             } catch {
-                return "";
+                nativeOrigin = null;
             }
+            if (typeof nativeOrigin === "string" && nativeOrigin !== "") {
+                let trusted = false;
+                const sepIndex = stringIndexOf(nativeOrigin, "://");
+                if (sepIndex > 0) {
+                    const nativeScheme = asciiLowerCase(stringSlice(nativeOrigin, 0, sepIndex));
+                    const nativeHostPort = stringSlice(nativeOrigin, sepIndex + 3);
+                    if (nativeScheme === scheme && nativeHostPort !== "") {
+                        let clean = true;
+                        for (let ci = 0; ci < nativeHostPort.length; ci += 1) {
+                            const ciCode = stringCharCodeAt(nativeHostPort, ci);
+                            if (ciCode > 0x7f || ciCode <= 0x20 || ciCode === 0x7f
+                                || ciCode === 47 || ciCode === 63 || ciCode === 35
+                                || ciCode === 64 || ciCode === 92) {
+                                clean = false;
+                                break;
+                            }
+                        }
+                        if (clean) {
+                            const manualParts = splitHostPortText(asciiLowerCase(authority));
+                            const nativeParts = splitHostPortText(asciiLowerCase(nativeHostPort));
+                            if (manualParts !== null && nativeParts !== null) {
+                                const manualHost = manualParts[0];
+                                const manualPort = manualParts[1];
+                                const nativeHost = nativeParts[0];
+                                const nativePort = nativeParts[1];
+                                const defaultPortNumber = scheme === "https" || scheme === "wss" ? 443 : 80;
+                                const manualEmptyPort = manualPort === null || manualPort === "";
+                                const nativeEmptyPort = nativePort === null || nativePort === "";
+                                let portsMatch = false;
+                                if (manualEmptyPort && nativeEmptyPort) {
+                                    portsMatch = true;
+                                } else if (manualEmptyPort || nativeEmptyPort) {
+                                    const explicitPort = manualEmptyPort ? nativePort : manualPort;
+                                    portsMatch = manualIsAllDigits(explicitPort)
+                                        && manualPortValue(explicitPort) === defaultPortNumber;
+                                } else {
+                                    portsMatch = manualIsAllDigits(manualPort)
+                                        && manualIsAllDigits(nativePort)
+                                        && manualPortValue(manualPort) === manualPortValue(nativePort);
+                                }
+                                if (portsMatch) {
+                                    if (manualHost === nativeHost) {
+                                        trusted = true;
+                                    } else if (stringIndexOf(manualHost, "%") >= 0) {
+                                        // Percent-encoded host: the native
+                                        // parser percent-decodes / IDNA-
+                                        // encodes it, so textual equality
+                                        // with the manual authority is not
+                                        // expected; the scheme and port
+                                        // checks above still bind it.
+                                        trusted = true;
+                                    } else if (stringStartsWith(manualHost, "[")
+                                        && stringStartsWith(nativeHost, "[")) {
+                                        // Bracketed IPv6: native canonical
+                                        // compression may differ textually.
+                                        trusted = true;
+                                    } else {
+                                        // Alternate IPv4 spellings (hex /
+                                        // integer / short forms): the
+                                        // manual host is numeric-only and
+                                        // the native host dotted decimal.
+                                        let manualNumeric = true;
+                                        let manualHasDigit = false;
+                                        for (let ni = 0; ni < manualHost.length; ni += 1) {
+                                            const niCode = stringCharCodeAt(manualHost, ni);
+                                            if (niCode >= 48 && niCode <= 57) manualHasDigit = true;
+                                            else if (!((niCode >= 97 && niCode <= 102)
+                                                || (niCode >= 65 && niCode <= 70)
+                                                || niCode === 120 || niCode === 88 || niCode === 46)) {
+                                                manualNumeric = false;
+                                                break;
+                                            }
+                                        }
+                                        let nativeDotted = nativeHost.length > 0;
+                                        for (let di = 0; di < nativeHost.length; di += 1) {
+                                            const diCode = stringCharCodeAt(nativeHost, di);
+                                            if (!((diCode >= 48 && diCode <= 57) || diCode === 46)) {
+                                                nativeDotted = false;
+                                                break;
+                                            }
+                                        }
+                                        if (manualNumeric && manualHasDigit && nativeDotted) trusted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (trusted) return asciiLowerCase(nativeOrigin);
+            }
+            // Native path failed or its result did not validate
+            // against the manual scan: fall through to the manual
+            // derivation below. An interior control/space truncated
+            // the manual authority, so it cannot be trusted either.
+            if (authorityHadControl) return "";
         }
         authority = asciiLowerCase(authority);
         if (authority === "") return "";
@@ -7306,8 +8130,11 @@ try {
   );
 } catch { /* diagnostics_channel optional */ }
 
+const __fetchInstrumentationSlot = { handler: null };
+
 const __bundle = installVaelTelemetry(
   {
+    fetchInstrumentation: __fetchInstrumentationSlot,
     primordials: __primordials,
     getDiagnosticsChannelModule() {
       return __dcModuleCache;
@@ -7375,6 +8202,7 @@ Object.defineProperty(globalThis, Symbol.for("vael.telemetry.internal"), {
     trace: __bundle.trace,
     metrics: __bundle.metrics,
     otelInternals: __capturedOtelInternals,
+    fetchSlot: __fetchInstrumentationSlot,
     isProxy: __vaelIsProxy,
   }),
   writable: false,

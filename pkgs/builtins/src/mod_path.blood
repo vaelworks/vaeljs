@@ -1198,6 +1198,10 @@ function createVaelPath(host) {
       defineProperty(object, 'SEPARATOR_PATTERN', {
         __proto__: null,
         get: function separatorPattern() {
+          try {
+            const ensureVael = globalThis[Symbol.for("vael.path.ensureVael")];
+            if (typeof ensureVael === "function") ensureVael();
+          } catch {}
           return new NativeRegExp(source);
         },
         enumerable: true,
@@ -1304,7 +1308,15 @@ const path = createVaelPath(_pathHost);
 
 // Ensure `Vael.getBuiltInModule("vael:path")` returns `path` (which defines
 // `SEPARATOR_PATTERN` as a getter returning a fresh RegExp per access) rather
-// than a spread snapshot of the ES module namespace.
+// than a spread snapshot of the ES module namespace. The runtime bootstrap
+// evaluates this module first and only afterwards defines `globalThis.Vael`
+// with a registry built by spreading the module namespace, so a one-time
+// wrap at module evaluation is always clobbered and the registry then holds
+// one snapshotted pattern instance forever. Re-apply the wrap lazily: on a
+// deferred microtask (after the bootstrap has defined Vael), whenever a
+// separator-pattern getter runs, and whenever the namespace pattern proxy
+// is read. Each call is a no-op once the current Vael object is our wrapper.
+let _ensurePathVael = null;
 (() => {
   const _def = Object.defineProperty;
   const _freeze = Object.freeze;
@@ -1327,51 +1339,14 @@ const path = createVaelPath(_pathHost);
     };
     return _freeze(out);
   };
-  const desc = _getDesc(globalThis, "Vael");
-  if (desc && typeof desc.set === "function" && desc.configurable) {
-    const prevSet = desc.set;
-    const prevGet = desc.get;
-    _def(globalThis, "Vael", {
-      __proto__: null,
-      configurable: true,
-      enumerable: desc.enumerable,
-      get() {
-        return typeof prevGet === "function" ? prevGet.call(globalThis) : undefined;
-      },
-      set(v) {
-        prevSet.call(globalThis, v);
-        const cur = globalThis.Vael;
-        const wrapped = _wrapVael(cur);
-        if (wrapped !== cur) {
-          _def(globalThis, "Vael", {
-            __proto__: null,
-            value: wrapped,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        }
-      },
-    });
-  } else if (desc === undefined) {
-    _def(globalThis, "Vael", {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      get() { return undefined; },
-      set(v) {
-        _def(globalThis, "Vael", {
-          __proto__: null,
-          value: _wrapVael(v),
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      },
-    });
-  } else if (globalThis.Vael && typeof globalThis.Vael.getBuiltInModule === "function") {
-    const wrapped = _wrapVael(globalThis.Vael);
-    if (wrapped !== globalThis.Vael) {
+  let _wrappedVael = null;
+  _ensurePathVael = function ensurePathVael() {
+    try {
+      const cur = globalThis.Vael;
+      if (!cur || typeof cur !== "object" || typeof cur.getBuiltInModule !== "function") return;
+      if (cur === _wrappedVael) return;
+      const wrapped = _wrapVael(cur);
+      if (!wrapped || typeof wrapped !== "object" || wrapped === cur) return;
       _def(globalThis, "Vael", {
         __proto__: null,
         value: wrapped,
@@ -1379,8 +1354,23 @@ const path = createVaelPath(_pathHost);
         enumerable: true,
         configurable: true,
       });
-    }
-  }
+      _wrappedVael = wrapped;
+    } catch {}
+  };
+  try {
+    _def(globalThis, Symbol.for("vael.path.ensureVael"), {
+      __proto__: null,
+      value: _ensurePathVael,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {}
+  _ensurePathVael();
+  try {
+    if (typeof queueMicrotask === "function") queueMicrotask(_ensurePathVael);
+    else Promise.resolve().then(_ensurePathVael);
+  } catch {}
 })();
 
 export const posix = path.posix;
@@ -1405,6 +1395,9 @@ export const DELIMITER = path.DELIMITER;
 const separatorPatternTarget = path.SEPARATOR_PATTERN;
 export const SEPARATOR_PATTERN = new Proxy(separatorPatternTarget, {
     get(target, key) {
+        if (typeof _ensurePathVael === "function") {
+            try { _ensurePathVael(); } catch {}
+        }
         if (key === "compile") {
             return function compile() {
                 return undefined;

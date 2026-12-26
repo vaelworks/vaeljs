@@ -35,6 +35,34 @@ function _validatePid(pid, fnName) {
   return pid;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
 function _readPlainOptions(options, allowedKeys) {
   const out = _create(null);
   if (options === undefined) return out;
@@ -63,6 +91,28 @@ function _readPlainOptions(options, allowedKeys) {
     if (desc && !_hasOwn.call(desc, "value")) {
       throw new TypeError("options must not define accessor properties");
     }
+  }
+  if (_isExoticIterator(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (typeof structuredClone === "function") {
+    let plain = true;
+    try {
+      structuredClone(options);
+    } catch {
+      const copy = _create(null);
+      for (let i = 0; i < names.length; i += 1) {
+        const d2 = _getOwnPropertyDescriptor(options, names[i]);
+        if (d2 && _hasOwn.call(d2, "value")) copy[names[i]] = d2.value;
+      }
+      try {
+        structuredClone(copy);
+        plain = false;
+      } catch {
+        plain = true;
+      }
+    }
+    if (!plain) throw new TypeError("options must be a plain object");
   }
   return out;
 }
@@ -264,10 +314,7 @@ export function isRunning(pid) {
   }
 }
 
-export function list() {
-  if (arguments.length !== 0) {
-    throw new TypeError("list takes no arguments");
-  }
+function _listAll() {
   const fromOp = _tryOpProc("list");
   if (_isArray(fromOp) && fromOp.length > 0) {
     const out = [];
@@ -316,7 +363,57 @@ export function list() {
   return _freeze(out);
 }
 
-const _FIND_OPT_KEYS = new Set(["caseSensitive"]);
+const _LIST_OPT_KEYS = new Set(["maxProcesses", "includeCmdline"]);
+
+function _stripCmdline(info) {
+  return _freezeProcessInfo({
+    pid: info.pid,
+    ppid: info.ppid,
+    name: info.name,
+    exe: info.exe,
+    cmdline: [],
+    uid: info.uid,
+  });
+}
+
+export function list(options) {
+  if (arguments.length > 1) {
+    throw new TypeError("list takes at most 1 argument");
+  }
+  const opts = _readPlainOptions(options, _LIST_OPT_KEYS);
+  let maxProcesses = null;
+  if (opts.maxProcesses !== undefined) {
+    if (typeof opts.maxProcesses !== "number" || !Number.isSafeInteger(opts.maxProcesses) || opts.maxProcesses < 0) {
+      throw new TypeError("options.maxProcesses must be a non-negative integer");
+    }
+    maxProcesses = opts.maxProcesses > 65536 ? 65536 : opts.maxProcesses;
+  }
+  let includeCmdline = true;
+  if (opts.includeCmdline !== undefined) {
+    if (typeof opts.includeCmdline !== "boolean") {
+      throw new TypeError("options.includeCmdline must be a boolean");
+    }
+    includeCmdline = opts.includeCmdline;
+  }
+  let all = _listAll();
+  if (!includeCmdline) {
+    const stripped = [];
+    for (let i = 0; i < all.length; i += 1) {
+      stripped.push(_stripCmdline(all[i]));
+    }
+    all = _freeze(stripped);
+  }
+  if (maxProcesses !== null && all.length > maxProcesses) {
+    const sliced = [];
+    for (let i = 0; i < maxProcesses; i += 1) {
+      sliced.push(all[i]);
+    }
+    all = _freeze(sliced);
+  }
+  return all;
+}
+
+const _FIND_OPT_KEYS = new Set(["caseSensitive", "includeCmdline"]);
 
 export function findByName(name, options) {
   if (arguments.length < 1 || arguments.length > 2) {
@@ -333,14 +430,21 @@ export function findByName(name, options) {
     }
     caseSensitive = opts.caseSensitive;
   }
-  const all = list();
+  let includeCmdline = true;
+  if (opts.includeCmdline !== undefined) {
+    if (typeof opts.includeCmdline !== "boolean") {
+      throw new TypeError("options.includeCmdline must be a boolean");
+    }
+    includeCmdline = opts.includeCmdline;
+  }
+  const all = _listAll();
   const needle = caseSensitive ? name : name.toLowerCase();
   const matches = [];
   for (let i = 0; i < all.length; i += 1) {
     const p = all[i];
     const candidate = caseSensitive ? p.name : p.name.toLowerCase();
     if (candidate === needle) {
-      matches.push(p);
+      matches.push(includeCmdline ? p : _stripCmdline(p));
     }
   }
   return _freeze(matches);
@@ -2181,6 +2285,34 @@ function _validateOptStr(val, label) {
   return val;
 }
 
+function _isExoticIterator(v) {
+  try {
+    const tag = Object.prototype.toString.call(v);
+    if (tag.indexOf("Iterator") !== -1) return true;
+  } catch {
+    // ignore
+  }
+  const samples = [];
+  try { samples.push([][Symbol.iterator]()); } catch { }
+  try { samples.push(""[Symbol.iterator]()); } catch { }
+  try { samples.push(new Map().entries()); } catch { }
+  try { samples.push(new Set().values()); } catch { }
+  try { samples.push(new Uint8Array(0)[Symbol.iterator]()); } catch { }
+  try { samples.push("a".matchAll(/a/g)); } catch { }
+  for (let i = 0; i < samples.length; i += 1) {
+    const proto = _getPrototypeOf(samples[i]);
+    if (proto && typeof proto.next === "function") {
+      try {
+        proto.next.call(v);
+        return true;
+      } catch {
+        // not this iterator brand
+      }
+    }
+  }
+  return false;
+}
+
 function _parseKeyringOptions(options) {
   const out = { backend: "auto", label: null, comment: null, accessGroup: null };
   if (options === undefined) return out;
@@ -2221,6 +2353,28 @@ function _parseKeyringOptions(options) {
     if (desc && !_hasOwn.call(desc, "value")) {
       throw new TypeError("options must not define accessor properties");
     }
+  }
+  if (_isExoticIterator(options)) {
+    throw new TypeError("options must be a plain object");
+  }
+  if (typeof structuredClone === "function") {
+    let plain = true;
+    try {
+      structuredClone(options);
+    } catch {
+      const copy = _create(null);
+      for (let i = 0; i < names.length; i += 1) {
+        const d2 = _getOwnPropertyDescriptor(options, names[i]);
+        if (d2 && _hasOwn.call(d2, "value")) copy[names[i]] = d2.value;
+      }
+      try {
+        structuredClone(copy);
+        plain = false;
+      } catch {
+        plain = true;
+      }
+    }
+    if (!plain) throw new TypeError("options must be a plain object");
   }
   return out;
 }

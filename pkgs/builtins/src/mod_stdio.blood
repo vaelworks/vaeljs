@@ -1,0 +1,903 @@
+/// Built-in `vael:stdio` ES module (bounded synchronous byte streams).
+namespace vaeljs.builtins
+
+/// Built-in `vael:stdio` ES module source.
+pub const MOD_STDIO_JS: str = """
+// Engine-neutral vael:stdio module (bounded synchronous byte streams).
+const _Error = Error;
+const _TypeError = TypeError;
+const _RangeError = RangeError;
+const _defineProperty = Object.defineProperty;
+const _freeze = Object.freeze;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _U8 = Uint8Array;
+const _taSet = Function.prototype.call.bind(Uint8Array.prototype.set);
+const _fromCharCode = String.fromCharCode;
+const _weakMap = WeakMap;
+const _taProto = _getPrototypeOf(Uint8Array.prototype);
+const _bufferDesc = _getOwnPropertyDescriptor(_taProto, "buffer");
+const _bufferGet =
+  _bufferDesc && typeof _bufferDesc.get === "function"
+    ? Function.prototype.call.bind(_bufferDesc.get)
+    : null;
+const _byteOffsetDesc = _getOwnPropertyDescriptor(_taProto, "byteOffset");
+const _byteOffsetGet =
+  _byteOffsetDesc && typeof _byteOffsetDesc.get === "function"
+    ? Function.prototype.call.bind(_byteOffsetDesc.get)
+    : null;
+const _byteLengthDesc = _getOwnPropertyDescriptor(_taProto, "byteLength");
+const _byteLengthGet =
+  _byteLengthDesc && typeof _byteLengthDesc.get === "function"
+    ? Function.prototype.call.bind(_byteLengthDesc.get)
+    : null;
+
+export const MAX_BYTES = 8388608;
+const MAX_LINE_BYTES = MAX_BYTES;
+const STDIN_CHUNK = 4096;
+const LIMIT_MESSAGE = "byte data exceeds the stdio size limit";
+const TYPE_MESSAGE = "argument must be an attached Uint8Array or a string";
+const DETACHED_MESSAGE = "the Uint8Array buffer is detached";
+const DETACHED_OOB_MESSAGE = "the Uint8Array buffer is detached or out of bounds";
+
+export class StdioError extends _Error {
+  constructor(code, message) {
+    super(message);
+    _defineProperty(this, "name", {
+      __proto__: null,
+      value: "StdioError",
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    _defineProperty(this, "code", {
+      __proto__: null,
+      value: code,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+}
+_freeze(StdioError.prototype);
+_freeze(StdioError);
+
+function stdioError(code, message) {
+  return new StdioError(code, message);
+}
+
+function isDetachedBuffer(buffer) {
+  try {
+    if (buffer !== null && buffer !== undefined && buffer.detached === true) return true;
+  } catch {}
+  try {
+    new _U8(buffer, 0, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isUint8View(value) {
+  if (value === null || typeof value !== "object") return false;
+  if (_bufferGet === null) return value instanceof _U8;
+  try {
+    _bufferGet(value);
+  } catch {
+    return false;
+  }
+  return value instanceof _U8;
+}
+
+function viewLength(value) {
+  if (!isUint8View(value)) {
+    throw new _TypeError(TYPE_MESSAGE);
+  }
+  let buffer;
+  try {
+    buffer = _bufferGet === null ? value.buffer : _bufferGet(value);
+  } catch {
+    throw new _TypeError(TYPE_MESSAGE);
+  }
+  if (isDetachedBuffer(buffer)) {
+    throw stdioError("VAEL_STDIO_DETACHED", DETACHED_MESSAGE);
+  }
+  try {
+    if (_byteLengthGet !== null) return _byteLengthGet(value);
+    return value.byteLength;
+  } catch {
+    return 0;
+  }
+}
+
+function sliceBytes(view, start, end) {
+  const length = viewLength(view);
+  if (start > end || end > length) {
+    throw stdioError("VAEL_STDIO_ARGUMENT", "invalid stdio argument");
+  }
+  const count = end - start;
+  if (count === 0) return new _U8(0);
+  let buffer;
+  let base;
+  try {
+    buffer = _bufferGet === null ? view.buffer : _bufferGet(view);
+    base = _byteOffsetGet === null ? view.byteOffset : _byteOffsetGet(view);
+  } catch {
+    throw stdioError("VAEL_STDIO_DETACHED", DETACHED_OOB_MESSAGE);
+  }
+  let subview;
+  try {
+    subview = new _U8(buffer, base + start, count);
+  } catch {
+    throw stdioError("VAEL_STDIO_DETACHED", DETACHED_OOB_MESSAGE);
+  }
+  const out = new _U8(count);
+  try {
+    _taSet(out, subview, 0);
+  } catch {
+    throw stdioError("VAEL_STDIO_DETACHED", DETACHED_OOB_MESSAGE);
+  }
+  return out;
+}
+
+function copyViewWithLimit(view, maxLength) {
+  const length = viewLength(view);
+  if (length > maxLength) {
+    throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+  }
+  if (length === 0) return new _U8(0);
+  return sliceBytes(view, 0, length);
+}
+
+function decodeUtf8(bytes) {
+  let out = "";
+  let index = 0;
+  const length = bytes.length;
+  while (index < length) {
+    const first = bytes[index];
+    if (first < 0x80) {
+      out += _fromCharCode(first);
+      index += 1;
+      continue;
+    }
+    let codePoint = 0xfffd;
+    let size = 1;
+    if (first >= 0xc2 && first <= 0xdf) {
+      if (index + 1 < length) {
+        const second = bytes[index + 1];
+        if ((second & 0xc0) === 0x80) {
+          codePoint = ((first & 0x1f) << 6) | (second & 0x3f);
+          size = 2;
+        }
+      }
+    } else if (first >= 0xe0 && first <= 0xef) {
+      if (index + 2 < length) {
+        const second = bytes[index + 1];
+        const third = bytes[index + 2];
+        if (
+          (second & 0xc0) === 0x80 &&
+          (third & 0xc0) === 0x80 &&
+          !(first === 0xe0 && second < 0xa0) &&
+          !(first === 0xed && second >= 0xa0)
+        ) {
+          codePoint =
+            ((first & 0x0f) << 12) | ((second & 0x3f) << 6) | (third & 0x3f);
+          size = 3;
+        }
+      }
+    } else if (first >= 0xf0 && first <= 0xf4) {
+      if (index + 3 < length) {
+        const second = bytes[index + 1];
+        const third = bytes[index + 2];
+        const fourth = bytes[index + 3];
+        if (
+          (second & 0xc0) === 0x80 &&
+          (third & 0xc0) === 0x80 &&
+          (fourth & 0xc0) === 0x80 &&
+          !(first === 0xf0 && second < 0x90) &&
+          !(first === 0xf4 && second >= 0x90)
+        ) {
+          codePoint =
+            ((first & 0x07) << 18) |
+            ((second & 0x3f) << 12) |
+            ((third & 0x3f) << 6) |
+            (fourth & 0x3f);
+          size = 4;
+        }
+      }
+    }
+    if (codePoint > 0xffff) {
+      const adjusted = codePoint - 0x10000;
+      out += _fromCharCode(
+        0xd800 + (adjusted >> 10),
+        0xdc00 + (adjusted & 0x3ff),
+      );
+    } else {
+      out += _fromCharCode(codePoint);
+    }
+    index += size;
+  }
+  return out;
+}
+
+function utf8ByteLength(text) {
+  let total = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const first = text.charCodeAt(i);
+    if (first < 0x80) {
+      total += 1;
+    } else if (first >= 0xd800 && first <= 0xdbff) {
+      const second = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (second >= 0xdc00 && second <= 0xdfff) {
+        total += 4;
+        i += 1;
+      } else {
+        total += 3;
+      }
+    } else if (first >= 0xdc00 && first <= 0xdfff) {
+      total += 3;
+    } else if (first < 0x800) {
+      total += 2;
+    } else {
+      total += 3;
+    }
+    if (total > MAX_BYTES) return total;
+  }
+  return total;
+}
+
+function encodeUtf8(text) {
+  const out = new _U8(utf8ByteLength(text));
+  let pos = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      const second = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (second >= 0xdc00 && second <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (second - 0xdc00);
+        i += 1;
+      } else {
+        cp = 0xfffd;
+      }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    if (cp < 0x80) {
+      out[pos] = cp;
+      pos += 1;
+    } else if (cp < 0x800) {
+      out[pos] = 0xc0 | (cp >> 6);
+      out[pos + 1] = 0x80 | (cp & 0x3f);
+      pos += 2;
+    } else if (cp < 0x10000) {
+      out[pos] = 0xe0 | (cp >> 12);
+      out[pos + 1] = 0x80 | ((cp >> 6) & 0x3f);
+      out[pos + 2] = 0x80 | (cp & 0x3f);
+      pos += 3;
+    } else {
+      out[pos] = 0xf0 | (cp >> 18);
+      out[pos + 1] = 0x80 | ((cp >> 12) & 0x3f);
+      out[pos + 2] = 0x80 | ((cp >> 6) & 0x3f);
+      out[pos + 3] = 0x80 | (cp & 0x3f);
+      pos += 4;
+    }
+  }
+  return out;
+}
+
+function hostWrite(stream, text, byteLength) {
+  const write = globalThis.__vael_write;
+  if (typeof write !== "function") {
+    throw stdioError("VAEL_STDIO_WRITE", "cannot write to the standard stream");
+  }
+  try {
+    write(stream, text);
+  } catch (error) {
+    let message = "";
+    try {
+      message = error && typeof error.message === "string" ? error.message : String(error);
+    } catch {
+      message = "";
+    }
+    if (
+      message.indexOf("EPIPE") >= 0 ||
+      message.indexOf("BrokenPipe") >= 0 ||
+      message.indexOf("broken pipe") >= 0
+    ) {
+      return byteLength;
+    }
+    throw stdioError("VAEL_STDIO_WRITE", "cannot write to the standard stream");
+  }
+  return byteLength;
+}
+
+const readableState = new _weakMap();
+const readableToken = {};
+
+export class Readable {
+  constructor(bytes, source, length) {
+    if (bytes === readableToken) {
+      readableState.set(this, {
+        bytes: source,
+        length: length,
+        offset: 0,
+        closed: false,
+        owned: false,
+      });
+      return;
+    }
+    if (arguments.length !== 1) {
+      throw new _TypeError("Readable takes exactly one argument");
+    }
+    if (typeof bytes === "string") {
+      throw new _TypeError("Readable takes a Uint8Array, not a string");
+    }
+    const copy = copyViewWithLimit(bytes, MAX_BYTES);
+    readableState.set(this, {
+      bytes: copy,
+      length: copy.length,
+      offset: 0,
+      closed: false,
+      owned: true,
+    });
+  }
+
+  static from(bytes) {
+    if (arguments.length !== 1) {
+      throw new _TypeError("Readable.from takes exactly one argument");
+    }
+    if (typeof bytes === "string") {
+      throw new _TypeError("Readable.from takes a Uint8Array, not a string");
+    }
+    const length = viewLength(bytes);
+    return new Readable(readableToken, bytes, length);
+  }
+
+  get remaining() {
+    const state = readableState.get(this);
+    if (state === undefined) throw new _TypeError("Readable brand check failed");
+    return state.closed ? 0 : state.length - state.offset;
+  }
+
+  get closed() {
+    const state = readableState.get(this);
+    if (state === undefined) throw new _TypeError("Readable brand check failed");
+    return state.closed;
+  }
+
+  readSync(target) {
+    if (arguments.length !== 1) {
+      throw new _TypeError("readSync takes exactly one argument");
+    }
+    const state = readableState.get(this);
+    if (state === undefined) throw new _TypeError("Readable brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the reader is closed");
+    }
+    const targetLength = viewLength(target);
+    if (targetLength === 0) {
+      throw stdioError("VAEL_STDIO_ARGUMENT", "readSync target must not be empty");
+    }
+    if (targetLength > MAX_BYTES) {
+      throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+    }
+    const available = state.length - state.offset;
+    if (available === 0) return 0;
+    const count = targetLength < available ? targetLength : available;
+    const piece = sliceBytes(state.bytes, state.offset, state.offset + count);
+    try {
+      _taSet(target, piece, 0);
+    } catch {
+      throw stdioError("VAEL_STDIO_DETACHED", DETACHED_MESSAGE);
+    }
+    state.offset += piece.length;
+    return piece.length;
+  }
+
+  readAll() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("readAll takes no arguments");
+    }
+    const state = readableState.get(this);
+    if (state === undefined) throw new _TypeError("Readable brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the reader is closed");
+    }
+    const available = state.length - state.offset;
+    if (available === 0) return new _U8(0);
+    if (available > MAX_BYTES) {
+      throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+    }
+    const piece = sliceBytes(state.bytes, state.offset, state.offset + available);
+    state.offset += piece.length;
+    return piece;
+  }
+
+  readLine() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("readLine takes no arguments");
+    }
+    const state = readableState.get(this);
+    if (state === undefined) throw new _TypeError("Readable brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the reader is closed");
+    }
+    const available = state.length - state.offset;
+    if (available === 0) return null;
+    const scan = available < MAX_LINE_BYTES + 1 ? available : MAX_LINE_BYTES + 1;
+    let newline = -1;
+    const start = state.offset;
+    for (let index = 0; index < scan; index += 1) {
+      let byte;
+      try {
+        byte = state.bytes[start + index];
+      } catch {
+        throw stdioError("VAEL_STDIO_DETACHED", DETACHED_OOB_MESSAGE);
+      }
+      if (byte === undefined) {
+        throw stdioError("VAEL_STDIO_DETACHED", DETACHED_OOB_MESSAGE);
+      }
+      if (byte === 10) {
+        newline = index;
+        break;
+      }
+    }
+    if (newline === -1 && scan > MAX_LINE_BYTES) {
+      throw new _RangeError("a single line exceeds the " + MAX_LINE_BYTES + "-byte limit");
+    }
+    const lineEnd = newline === -1 ? scan : newline;
+    let contentEnd = lineEnd;
+    if (contentEnd > 0) {
+      let previous;
+      try {
+        previous = state.bytes[start + contentEnd - 1];
+      } catch {
+        throw stdioError("VAEL_STDIO_DETACHED", DETACHED_OOB_MESSAGE);
+      }
+      if (previous === 13) contentEnd -= 1;
+    }
+    const advance = newline === -1 ? scan : newline + 1;
+    const lineBytes = sliceBytes(state.bytes, start, start + contentEnd);
+    state.offset += advance;
+    return decodeUtf8(lineBytes);
+  }
+
+  close() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("close takes no arguments");
+    }
+    const state = readableState.get(this);
+    if (state === undefined) throw new _TypeError("Readable brand check failed");
+    if (state.closed) return;
+    state.closed = true;
+    state.bytes = null;
+    state.length = 0;
+    state.offset = 0;
+  }
+}
+
+const writableState = new _weakMap();
+
+function writableReserve(state, required) {
+  if (required <= state.capacity) return;
+  let capacity = state.capacity === 0 ? 1024 : state.capacity * 2;
+  if (capacity < required) capacity = required;
+  if (capacity > MAX_BYTES) capacity = MAX_BYTES;
+  if (capacity < required) {
+    throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+  }
+  const buffer = new _U8(capacity);
+  if (state.length > 0) _taSet(buffer, state.buffer, 0);
+  state.buffer = buffer;
+  state.capacity = capacity;
+}
+
+function createWritable(kind, stream) {
+  const writer = Object.create(Writable.prototype);
+  writableState.set(writer, {
+    kind: kind,
+    stream: stream,
+    buffer: null,
+    capacity: 0,
+    length: 0,
+    closed: false,
+    ended: false,
+  });
+  return writer;
+}
+
+export class Writable {
+  constructor() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("Writable takes no arguments");
+    }
+    writableState.set(this, {
+      kind: "memory",
+      stream: 0,
+      buffer: null,
+      capacity: 0,
+      length: 0,
+      closed: false,
+      ended: false,
+    });
+  }
+
+  get kind() {
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    return state.kind;
+  }
+
+  get length() {
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    return state.closed ? 0 : state.length;
+  }
+
+  get closed() {
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    return state.closed;
+  }
+
+  get ended() {
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    return state.ended;
+  }
+
+  writeSync(chunk) {
+    if (arguments.length !== 1) {
+      throw new _TypeError("writeSync takes exactly one argument");
+    }
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the writer is closed");
+    }
+    if (state.ended) {
+      throw stdioError("VAEL_STDIO_ENDED", "the writer has ended");
+    }
+    if (state.kind !== "memory") {
+      if (typeof chunk === "string") {
+        const byteLength = utf8ByteLength(chunk);
+        if (byteLength > MAX_BYTES) {
+          throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+        }
+        if (byteLength === 0) return 0;
+        return hostWrite(state.stream, chunk, byteLength);
+      }
+      const length = viewLength(chunk);
+      if (length > MAX_BYTES) {
+        throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+      }
+      if (length === 0) return 0;
+      const bytes = sliceBytes(chunk, 0, length);
+      return hostWrite(state.stream, decodeUtf8(bytes), bytes.length);
+    }
+    const capacity = MAX_BYTES - state.length;
+    if (typeof chunk === "string") {
+      const byteLength = utf8ByteLength(chunk);
+      if (byteLength > capacity) {
+        throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+      }
+      if (byteLength === 0) return 0;
+      const copy = encodeUtf8(chunk);
+      writableReserve(state, state.length + copy.length);
+      _taSet(state.buffer, copy, state.length);
+      state.length += copy.length;
+      return copy.length;
+    }
+    const chunkLength = viewLength(chunk);
+    if (chunkLength === 0) return 0;
+    if (chunkLength > capacity) {
+      throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+    }
+    const copy = sliceBytes(chunk, 0, chunkLength);
+    writableReserve(state, state.length + copy.length);
+    _taSet(state.buffer, copy, state.length);
+    state.length += copy.length;
+    return copy.length;
+  }
+
+  end() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("end takes no arguments");
+    }
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    if (state.closed) return;
+    state.ended = true;
+  }
+
+  toUint8Array() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("toUint8Array takes no arguments");
+    }
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the writer is closed");
+    }
+    if (state.kind !== "memory") {
+      throw stdioError("VAEL_STDIO_NOT_MEMORY", "the stream is not memory-backed");
+    }
+    if (state.length === 0) return new _U8(0);
+    return sliceBytes(state.buffer, 0, state.length);
+  }
+
+  close() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("close takes no arguments");
+    }
+    const state = writableState.get(this);
+    if (state === undefined) throw new _TypeError("Writable brand check failed");
+    if (state.closed) return;
+    state.closed = true;
+    state.ended = true;
+    if (state.kind === "memory") {
+      state.buffer = null;
+      state.capacity = 0;
+      state.length = 0;
+    }
+  }
+}
+
+const stdout = _freeze(createWritable("stdout", 1));
+const stderr = _freeze(createWritable("stderr", 2));
+_freeze(Writable.prototype);
+
+const stdinState = new _weakMap();
+const inputToken = {};
+
+function hostReadInto(state, target) {
+  const hook = globalThis.__vael_stdin_read;
+  if (typeof hook === "function") {
+    const result = hook(target);
+    if (typeof result === "number") return result;
+    if (result === null || result === undefined) return 0;
+    if (typeof result === "string") {
+      const bytes = encodeUtf8(result);
+      const count = bytes.length;
+      if (count > 0) _taSet(target, bytes, 0);
+      return count;
+    }
+    if (isUint8View(result)) {
+      const source = sliceBytes(result, 0, viewLength(result));
+      if (source.length > 0) _taSet(target, source, 0);
+      return source.length;
+    }
+    throw stdioError("VAEL_STDIO_READ", "cannot read from standard input");
+  }
+  if (state.slurped === null) {
+    const op = globalThis.__vael_op;
+    if (typeof op !== "function") {
+      throw stdioError("VAEL_STDIO_UNAVAILABLE", "standard input is unavailable");
+    }
+    let text;
+    try {
+      text = op(7, "/dev/stdin");
+    } catch {
+      throw stdioError("VAEL_STDIO_UNAVAILABLE", "standard input is unavailable");
+    }
+    if (typeof text !== "string") {
+      throw stdioError("VAEL_STDIO_UNAVAILABLE", "standard input is unavailable");
+    }
+    state.slurped = encodeUtf8(text);
+    state.slurpOffset = 0;
+  }
+  const source = state.slurped;
+  const remaining = source.length - state.slurpOffset;
+  if (remaining <= 0) return 0;
+  const count = target.length < remaining ? target.length : remaining;
+  const piece = sliceBytes(source, state.slurpOffset, state.slurpOffset + count);
+  _taSet(target, piece, 0);
+  state.slurpOffset += count;
+  return count;
+}
+
+
+function fillStdin(state) {
+  if (state.bufStart < state.bufEnd) return true;
+  if (state.eof) return false;
+  const chunk = new _U8(STDIN_CHUNK);
+  const count = hostReadInto(state, chunk);
+  if (count === 0) {
+    state.eof = true;
+    state.buf = null;
+    state.bufStart = 0;
+    state.bufEnd = 0;
+    return false;
+  }
+  state.buf = sliceBytes(chunk, 0, count);
+  state.bufStart = 0;
+  state.bufEnd = count;
+  return true;
+}
+
+class StandardInput {
+  constructor(token) {
+    if (token !== inputToken) throw new _TypeError("stdin is a shared stream");
+    stdinState.set(this, {
+      closed: false,
+      buf: null,
+      bufStart: 0,
+      bufEnd: 0,
+      eof: false,
+      slurped: null,
+      slurpOffset: 0,
+    });
+  }
+
+  get closed() {
+    const state = stdinState.get(this);
+    if (state === undefined) throw new _TypeError("StandardInput brand check failed");
+    return state.closed;
+  }
+
+
+  readSync(target) {
+    if (arguments.length !== 1) {
+      throw new _TypeError("readSync takes exactly one argument");
+    }
+    const state = stdinState.get(this);
+    if (state === undefined) throw new _TypeError("StandardInput brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the reader is closed");
+    }
+    if (state.bufStart >= state.bufEnd) {
+      let targetLength;
+      try {
+        targetLength = viewLength(target);
+      } catch (error) {
+        if (error instanceof _TypeError) {
+          throw new _TypeError("readSync target must be an attached, nonempty Uint8Array");
+        }
+        throw error;
+      }
+      if (targetLength === 0) {
+        throw stdioError("VAEL_STDIO_ARGUMENT", "readSync target must not be empty");
+      }
+      if (targetLength > MAX_BYTES) {
+        throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+      }
+      return hostReadInto(state, target);
+    }
+    let targetLength;
+    try {
+      targetLength = viewLength(target);
+    } catch (error) {
+      if (error instanceof _TypeError) {
+        throw new _TypeError("readSync target must be an attached, nonempty Uint8Array");
+      }
+      throw error;
+    }
+    if (targetLength === 0) {
+      throw stdioError("VAEL_STDIO_ARGUMENT", "readSync target must not be empty");
+    }
+    if (targetLength > MAX_BYTES) {
+      throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+    }
+    const available = state.bufEnd - state.bufStart;
+    const count = available < targetLength ? available : targetLength;
+    const piece = sliceBytes(state.buf, state.bufStart, state.bufStart + count);
+    _taSet(target, piece, 0);
+    state.bufStart += count;
+    return count;
+  }
+
+  readAll() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("readAll takes no arguments");
+    }
+    const state = stdinState.get(this);
+    if (state === undefined) throw new _TypeError("StandardInput brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the reader is closed");
+    }
+    let capacity = STDIN_CHUNK;
+    let out = new _U8(capacity);
+    let total = 0;
+    const pushRange = (source, start, end) => {
+      const count = end - start;
+      if (count === 0) return;
+      if (total + count > MAX_BYTES) {
+        throw stdioError("VAEL_STDIO_LIMIT", LIMIT_MESSAGE);
+      }
+      if (total + count > capacity) {
+        let next = capacity;
+        while (next < total + count) next *= 2;
+        if (next > MAX_BYTES) next = MAX_BYTES;
+        const grown = new _U8(next);
+        if (total > 0) {
+          const prefix = sliceBytes(out, 0, total);
+          _taSet(grown, prefix, 0);
+        }
+        out = grown;
+        capacity = next;
+      }
+      const piece = sliceBytes(source, start, end);
+      _taSet(out, piece, total);
+      total += count;
+    };
+    while (fillStdin(state)) {
+      pushRange(state.buf, state.bufStart, state.bufEnd);
+      state.bufStart = state.bufEnd;
+    }
+    if (total === capacity) return out;
+    return sliceBytes(out, 0, total);
+  }
+
+  readLine() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("readLine takes no arguments");
+    }
+    const state = stdinState.get(this);
+    if (state === undefined) throw new _TypeError("StandardInput brand check failed");
+    if (state.closed) {
+      throw stdioError("VAEL_STDIO_CLOSED", "the reader is closed");
+    }
+    let capacity = STDIN_CHUNK;
+    let line = new _U8(capacity);
+    let total = 0;
+    let sawNewline = false;
+    while (!sawNewline) {
+      if (!fillStdin(state)) break;
+      const available = state.bufEnd - state.bufStart;
+      let take = available;
+      for (let index = 0; index < available; index += 1) {
+        if (state.buf[state.bufStart + index] === 10) {
+          take = index + 1;
+          sawNewline = true;
+          break;
+        }
+      }
+      if (!sawNewline && total + take > MAX_LINE_BYTES) {
+        throw new _RangeError("a single line exceeds the " + MAX_LINE_BYTES + "-byte limit");
+      }
+      if (sawNewline && total + take - 1 > MAX_LINE_BYTES) {
+        throw new _RangeError("a single line exceeds the " + MAX_LINE_BYTES + "-byte limit");
+      }
+      if (total + take > capacity) {
+        let next = capacity;
+        while (next < total + take) next *= 2;
+        if (next > MAX_LINE_BYTES + 1) next = MAX_LINE_BYTES + 1;
+        const grown = new _U8(next);
+        if (total > 0) {
+          const prefix = sliceBytes(line, 0, total);
+          _taSet(grown, prefix, 0);
+        }
+        line = grown;
+        capacity = next;
+      }
+      const piece = sliceBytes(state.buf, state.bufStart, state.bufStart + take);
+      _taSet(line, piece, total);
+      state.bufStart += take;
+      total += take;
+    }
+    if (total === 0) return null;
+    let end = total;
+    if (line[end - 1] === 10) end -= 1;
+    if (end > 0 && line[end - 1] === 13) end -= 1;
+    if (end > MAX_LINE_BYTES) {
+      throw new _RangeError("a single line exceeds the " + MAX_LINE_BYTES + "-byte limit");
+    }
+    return decodeUtf8(sliceBytes(line, 0, end));
+  }
+
+  close() {
+    if (arguments.length !== 0) {
+      throw new _TypeError("close takes no arguments");
+    }
+    const state = stdinState.get(this);
+    if (state === undefined) throw new _TypeError("StandardInput brand check failed");
+    state.closed = true;
+  }
+}
+
+const stdin = _freeze(new StandardInput(inputToken));
+_freeze(StandardInput.prototype);
+_freeze(Readable.prototype);
+
+export { stdin, stdout, stderr };
+"""

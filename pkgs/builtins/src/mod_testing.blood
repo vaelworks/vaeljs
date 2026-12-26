@@ -1849,6 +1849,16 @@ __defineProperty(__resolvedPromise, "constructor", {
   configurable: false,
 });
 
+function __nullProtoDescriptor(desc) {
+  const out = { __proto__: null };
+  const fields = ["enumerable", "configurable", "value", "writable", "get", "set"];
+  for (let i = 0; i < fields.length; i += 1) {
+    const fieldDesc = __getOwnPropertyDescriptor(desc, fields[i]);
+    if (fieldDesc !== undefined) out[fields[i]] = fieldDesc.value;
+  }
+  return out;
+}
+
 function __safePromiseThen(p, onFulfilled, onRejected) {
   const ownCtor = __getOwnPropertyDescriptor(p, "constructor");
   if (ownCtor !== undefined ? ownCtor.configurable : __isExtensible(p)) {
@@ -1863,14 +1873,16 @@ function __safePromiseThen(p, onFulfilled, onRejected) {
       return __promiseThen.call(p, onFulfilled, onRejected);
     } finally {
       if (ownCtor !== undefined) {
-        __defineProperty(p, "constructor", ownCtor);
+        __defineProperty(p, "constructor", __nullProtoDescriptor(ownCtor));
       } else {
         delete p.constructor;
       }
     }
   }
   const ctor =
-    ownCtor !== undefined && "value" in ownCtor && ownCtor.value !== undefined
+    ownCtor !== undefined &&
+    __getOwnPropertyDescriptor(ownCtor, "value") !== undefined &&
+    ownCtor.value !== undefined
       ? ownCtor.value
       : __Promise;
   if (ctor !== null && (typeof ctor === "function" || typeof ctor === "object")) {
@@ -1887,7 +1899,7 @@ function __safePromiseThen(p, onFulfilled, onRejected) {
         return __promiseThen.call(p, onFulfilled, onRejected);
       } finally {
         if (speciesDesc !== undefined) {
-          __defineProperty(ctor, __SymbolSpecies, speciesDesc);
+          __defineProperty(ctor, __SymbolSpecies, __nullProtoDescriptor(speciesDesc));
         } else {
           delete ctor[__SymbolSpecies];
         }
