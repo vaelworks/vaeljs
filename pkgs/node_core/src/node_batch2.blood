@@ -855,6 +855,8 @@ export default { setTimeout, setImmediate, setInterval, scheduler };
 """
 
 pub const MOD_NODE_PERF_HOOKS_JS: str = """
+import { setImmediate as _perfSetImmediate } from "node:timers";
+import _perfProcess from "node:process";
 const _ArrayPush = Array.prototype.push;
 const _ArraySlice = Array.prototype.slice;
 const _TypeError = TypeError;
@@ -985,10 +987,15 @@ export class PerformanceObserverEntryList {
   }
 }
 
+const _rawPerfNow = (globalThis.performance && typeof globalThis.performance.now === "function")
+  ? globalThis.performance.now.bind(globalThis.performance)
+  : null;
 const _bootWall = Date.now();
+const _bootMono = _rawPerfNow ? _rawPerfNow() : 0;
 function _now() {
-  if (globalThis.performance && typeof globalThis.performance.now === "function") {
-    return globalThis.performance.now();
+  if (_rawPerfNow) {
+    const v = _rawPerfNow() - _bootMono;
+    return v >= 0 ? v : 0;
   }
   return Date.now() - _bootWall;
 }
@@ -1007,7 +1014,9 @@ function _hasObserverFor(entryType) {
 }
 
 const _perfState = new WeakMap();
-const _perfOrigSetTimeout = globalThis.setTimeout;
+const _perfQueueMicrotask = typeof globalThis.queueMicrotask === "function"
+  ? globalThis.queueMicrotask.bind(globalThis)
+  : ((fn) => Promise.resolve().then(fn));
 
 function _perfTimestampErr() {
   const err = new _RangeError("Invalid timestamp");
@@ -1059,9 +1068,7 @@ export class Performance {
     if (token !== _entryToken) throw _illegalCtor("Performance");
     _perfState.set(this, {
       entries: [],
-      timeOrigin: (globalThis.performance && typeof globalThis.performance.timeOrigin === "number")
-        ? globalThis.performance.timeOrigin
-        : _bootWall,
+      timeOrigin: _bootWall,
       resourceBufferSize: 250,
       resourceFullCb: null,
     });
@@ -1211,6 +1218,22 @@ function _nowNs() {
 }
 
 const _PromiseCtor = Promise;
+const _PromiseProtoThen = Promise.prototype.then;
+const _timerifyTracked = new WeakMap();
+
+class _TimerifyPromise extends _PromiseCtor {
+  static get [Symbol.species]() { return _PromiseCtor; }
+  then(onFulfilled, onRejected) {
+    const st = _timerifyTracked.get(this);
+    if (st && typeof onRejected === "function") st.handled = true;
+    return _PromiseProtoThen.call(this, onFulfilled, onRejected);
+  }
+  catch(onRejected) {
+    const st = _timerifyTracked.get(this);
+    if (st && typeof onRejected === "function") st.handled = true;
+    return _PromiseProtoThen.call(this, undefined, onRejected);
+  }
+}
 
 export function timerify(fn, options = {}) {
   if (typeof fn !== "function") {
@@ -1233,7 +1256,8 @@ export function timerify(fn, options = {}) {
       const durNs = Math.max(0, _nowNs() - startNs);
       if (hist) {
         _histRecordDirect(hist, durNs);
-      } else if (_hasObserverFor("function")) {
+      }
+      if (_hasObserverFor("function")) {
         const entry = new PerformanceEntry(fn.name || "anonymous", "function", startNs / 1e6, durNs / 1e6, _entryToken);
         _notifyObservers(entry);
       }
@@ -1247,16 +1271,45 @@ export function timerify(fn, options = {}) {
       throw err;
     }
     if (result instanceof _PromiseCtor) {
-      return (async () => {
-        try {
-          const v = await result;
+      let resolveOut;
+      let rejectOut;
+      const derived = new _TimerifyPromise((resolve, reject) => {
+        resolveOut = resolve;
+        rejectOut = reject;
+      });
+      const st = { handled: false };
+      _timerifyTracked.set(derived, st);
+      _PromiseProtoThen.call(
+        result,
+        (v) => {
           record(startNs);
-          return v;
-        } catch (e) {
+          resolveOut(v);
+        },
+        (e) => {
           record(startNs);
-          throw e;
-        }
-      })();
+          rejectOut(e);
+          _perfQueueMicrotask(() => {
+            _perfQueueMicrotask(() => {
+              if (st.handled) return;
+              if (_perfProcess && typeof _perfProcess.listenerCount === "function" && _perfProcess.listenerCount("unhandledRejection") > 0) {
+                _perfProcess.emit("unhandledRejection", e, derived);
+                return;
+              }
+              const head = String(e);
+              const msg = (e && typeof e === "object" && typeof e.stack === "string" && e.stack.length > 0)
+                ? (e.stack.indexOf(head) !== -1 ? e.stack : head + "\\n" + e.stack)
+                : head;
+              if (_perfProcess && _perfProcess.stderr && typeof _perfProcess.stderr.write === "function") {
+                _perfProcess.stderr.write("UnhandledPromiseRejection: " + msg + "\\n");
+              }
+              if (_perfProcess && typeof _perfProcess.exit === "function") {
+                _perfProcess.exit(1);
+              }
+            });
+          });
+        },
+      );
+      return derived;
     }
     record(startNs);
     return result;
@@ -1337,13 +1390,15 @@ export class PerformanceObserver {
   _scheduleDelivery() {
     if (this._scheduled) return;
     this._scheduled = true;
-    _perfOrigSetTimeout(() => {
-      this._scheduled = false;
-      if (!this._active || this._records.length === 0) return;
-      const batch = _ArraySlice.call(this._records);
-      this._records.length = 0;
-      this._cb(new PerformanceObserverEntryList(batch, _entryToken), this);
-    }, 0);
+    _perfQueueMicrotask(() => {
+      _perfSetImmediate(() => {
+        this._scheduled = false;
+        if (!this._active || this._records.length === 0) return;
+        const batch = _ArraySlice.call(this._records);
+        this._records.length = 0;
+        this._cb(new PerformanceObserverEntryList(batch, _entryToken), this);
+      });
+    });
   }
 
   disconnect() {
@@ -3724,6 +3779,8 @@ const _LIMIT_DEFAULTS = {
   triggerDepth: 1000,
 };
 
+const _exclusiveLocks = new Map();
+
 export class DatabaseSync extends VaelDatabase {
   constructor(path = ":memory:", options = {}) {
     if (options && typeof options === "object" && _ownOpt(options, "allowExtension") === true) {
@@ -3731,6 +3788,7 @@ export class DatabaseSync extends VaelDatabase {
     }
     super(path);
     this._inTransaction = false;
+    this._exclusiveLocked = false;
     this._defensive = true;
     this._authorizer = null;
     this._functions = new Map();
@@ -3771,6 +3829,27 @@ export class DatabaseSync extends VaelDatabase {
     this._closed = false;
   }
 
+  _acquireExclusiveLock() {
+    if (this._exclusiveLocked) return;
+    if (!this.path || this.path === ":memory:") return;
+    this._exclusiveLocked = true;
+    _exclusiveLocks.set(this.path, (_exclusiveLocks.get(this.path) || 0) + 1);
+  }
+
+  _releaseExclusiveLock() {
+    if (!this._exclusiveLocked) return;
+    this._exclusiveLocked = false;
+    if (!this.path || this.path === ":memory:") return;
+    const prev = _exclusiveLocks.get(this.path) || 0;
+    if (prev <= 1) _exclusiveLocks.delete(this.path);
+    else _exclusiveLocks.set(this.path, prev - 1);
+  }
+
+  close() {
+    this._releaseExclusiveLock();
+    return super.close();
+  }
+
   exec(sql) {
     this._ensureOpen();
     const s = String(sql);
@@ -3778,10 +3857,12 @@ export class DatabaseSync extends VaelDatabase {
     const upper = s.trim().toUpperCase();
     if (upper === "BEGIN" || upper.startsWith("BEGIN ")) {
       this._inTransaction = true;
+      if (upper.includes("EXCLUSIVE")) this._acquireExclusiveLock();
       return 0;
     }
     if (upper === "COMMIT" || upper.startsWith("COMMIT ") || upper === "END" || upper === "ROLLBACK" || upper.startsWith("ROLLBACK ")) {
       this._inTransaction = false;
+      this._releaseExclusiveLock();
       return 0;
     }
     if (upper.startsWith("SAVEPOINT ") || upper.startsWith("RELEASE ")) {
@@ -3989,6 +4070,9 @@ export async function backup(sourceDb, destination, options = {}) {
   if (progress !== undefined && typeof progress !== "function") {
     throw _err(TypeError, 'The "progress" option must be a function', "ERR_INVALID_ARG_TYPE");
   }
+  if (destination !== ":memory:" && (_exclusiveLocks.get(destination) || 0) > 0) {
+    throw _sqliteErr("database is locked", 5, "database is locked");
+  }
   if (sourceDb.path && sourceDb.path !== ":memory:" && destination !== ":memory:") {
     globalThis.__vael_op(39, "copy", sourceDb.path, destination);
   }
@@ -4098,30 +4182,192 @@ function _validateByteChunk(chunk, objectMode) {
   }
 }
 
+const _srcPipes = new WeakMap();
+const _destPipes = new WeakMap();
+
+function _addPipeRecord(map, key, rec) {
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  _ArrayPush.call(list, rec);
+}
+
+function _removePipeRecord(map, key, rec) {
+  const list = map.get(key);
+  if (!list) return;
+  const idx = list.indexOf(rec);
+  if (idx !== -1) list.splice(idx, 1);
+}
+
+function _streamOff(emitter, ev, fn) {
+  if (!emitter) return;
+  if (typeof emitter.off === "function") emitter.off(ev, fn);
+  else if (typeof emitter.removeListener === "function") emitter.removeListener(ev, fn);
+}
+
+function _anyBackpressured(src) {
+  const list = _srcPipes.get(src);
+  if (!list) return false;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].active && list[i].pausedByBackpressure) return true;
+  }
+  return false;
+}
+
 class Stream extends EventEmitter {
-  pipe(dest) {
+  emit(event, ...args) {
+    if (event !== "error") return super.emit(event, ...args);
+    const srcList = _srcPipes.get(this);
+    const destList = _destPipes.get(this);
+    const snap = [];
+    if (srcList && srcList.length > 0) {
+      for (let i = 0; i < srcList.length; i++) _ArrayPush.call(snap, srcList[i]);
+    }
+    if (destList && destList.length > 0) {
+      for (let i = 0; i < destList.length; i++) _ArrayPush.call(snap, destList[i]);
+    }
+    try {
+      return super.emit(event, ...args);
+    } finally {
+      for (let i = 0; i < snap.length; i++) {
+        const rec = snap[i];
+        if (!rec.active) continue;
+        const s = rec.src;
+        rec.cleanup();
+        const rem = _srcPipes.get(s);
+        if ((!rem || rem.length === 0) && typeof s.pause === "function") {
+          s.pause();
+        }
+      }
+    }
+  }
+  pipe(dest, opts) {
+    const src = this;
+    const endOpt = !(opts && opts.end === false);
+    const rec = {
+      src,
+      dest,
+      active: true,
+      pausedByBackpressure: false,
+      cleanup: null,
+    };
     const onData = (chunk) => {
-      if (dest.destroyed) return;
+      if (!rec.active) return;
+      if (dest.destroyed || dest.writable === false) {
+        rec.cleanup();
+        const rem = _srcPipes.get(src);
+        if ((!rem || rem.length === 0) && typeof src.pause === "function") {
+          src.pause();
+        }
+        return;
+      }
       const ok = dest.write(chunk);
-      if (ok === false && typeof this.pause === "function") this.pause();
+      if (ok === false && rec.active) {
+        rec.pausedByBackpressure = true;
+        if (typeof src.pause === "function") src.pause();
+      }
     };
     const onDrain = () => {
-      if (typeof this.resume === "function") this.resume();
+      rec.pausedByBackpressure = false;
+      if (rec.active && !_anyBackpressured(src) && typeof src.resume === "function") {
+        src.resume();
+      }
     };
     const onEnd = () => {
+      if (!rec.active) return;
       if (typeof dest.end === "function" && !dest.destroyed) dest.end();
     };
-    const onDestErr = () => {
-      this.off("data", onData);
-      if (typeof this.pause === "function") this.pause();
+    const onDestClose = () => {
+      if (!rec.active) return;
+      rec.cleanup();
+      const rem = _srcPipes.get(src);
+      if ((!rem || rem.length === 0) && typeof src.pause === "function") {
+        src.pause();
+      }
     };
-    this.on("data", onData);
-    this.on("end", onEnd);
+    rec.cleanup = () => {
+      if (!rec.active) return;
+      const wasPaused = rec.pausedByBackpressure;
+      rec.active = false;
+      rec.pausedByBackpressure = false;
+      _removePipeRecord(_srcPipes, src, rec);
+      _removePipeRecord(_destPipes, dest, rec);
+      _streamOff(src, "data", onData);
+      if (endOpt) _streamOff(src, "end", onEnd);
+      _streamOff(dest, "drain", onDrain);
+      _streamOff(dest, "close", onDestClose);
+      if (wasPaused && !_anyBackpressured(src)) {
+        const rem = _srcPipes.get(src);
+        if (rem && rem.length > 0 && typeof src.resume === "function") src.resume();
+      }
+      if (typeof dest.emit === "function") {
+        dest.emit("unpipe", src);
+      }
+    };
+    _addPipeRecord(_srcPipes, src, rec);
+    _addPipeRecord(_destPipes, dest, rec);
+    src.on("data", onData);
+    if (!rec.active) {
+      _streamOff(src, "data", onData);
+      const rem = _srcPipes.get(src);
+      if ((!rem || rem.length === 0) && typeof src.pause === "function") src.pause();
+      return dest;
+    }
+    if (endOpt) {
+      src.on("end", onEnd);
+      if (!rec.active) {
+        _streamOff(src, "data", onData);
+        _streamOff(src, "end", onEnd);
+        const rem = _srcPipes.get(src);
+        if ((!rem || rem.length === 0) && typeof src.pause === "function") src.pause();
+        return dest;
+      }
+    }
     if (typeof dest.on === "function") {
       dest.on("drain", onDrain);
-      dest.on("error", onDestErr);
+      if (!rec.active) {
+        _streamOff(src, "data", onData);
+        if (endOpt) _streamOff(src, "end", onEnd);
+        _streamOff(dest, "drain", onDrain);
+        const rem = _srcPipes.get(src);
+        if ((!rem || rem.length === 0) && typeof src.pause === "function") src.pause();
+        return dest;
+      }
+      dest.on("close", onDestClose);
+      if (!rec.active) {
+        _streamOff(src, "data", onData);
+        if (endOpt) _streamOff(src, "end", onEnd);
+        _streamOff(dest, "drain", onDrain);
+        _streamOff(dest, "close", onDestClose);
+        const rem = _srcPipes.get(src);
+        if ((!rem || rem.length === 0) && typeof src.pause === "function") src.pause();
+        return dest;
+      }
+    }
+    if (typeof dest.emit === "function") {
+      dest.emit("pipe", src);
     }
     return dest;
+  }
+  unpipe(dest) {
+    const list = _srcPipes.get(this);
+    if (!list || list.length === 0) return this;
+    const toRemove = [];
+    for (let i = 0; i < list.length; i++) {
+      if (dest === undefined || list[i].dest === dest) {
+        _ArrayPush.call(toRemove, list[i]);
+      }
+    }
+    for (let i = 0; i < toRemove.length; i++) {
+      toRemove[i].cleanup();
+    }
+    const rem = _srcPipes.get(this);
+    if ((!rem || rem.length === 0) && typeof this.pause === "function") {
+      this.pause();
+    }
+    return this;
   }
 }
 
@@ -4554,6 +4800,7 @@ class Writable extends Stream {
     this._highWaterMark = typeof opts.highWaterMark === "number" ? opts.highWaterMark : getDefaultHighWaterMark(this._objectMode);
     this._emitClose = opts.emitClose !== undefined ? Boolean(opts.emitClose) : true;
     this._writeFn = opts.write || ((_c, _e, cb) => cb());
+    if (typeof opts.destroy === "function") this._destroy = opts.destroy;
     this._corked = 0;
     this._buffer = [];
     this._writableLength = 0;
@@ -4681,14 +4928,44 @@ class Writable extends Stream {
     }
     return this;
   }
+  _destroy(err, cb) {
+    cb(err);
+  }
   destroy(err) {
     if (!this.destroyed) {
       this.destroyed = true;
       this.writable = false;
       if (!this.writableFinished) this.writableAborted = true;
       if (err) this.errored = err;
-      if (err && this.listenerCount("error") > 0) this.emit("error", err);
-      if (this._emitClose) this.emit("close");
+      let doneCalled = false;
+      const onDestroyDone = (destroyErr) => {
+        if (doneCalled) return;
+        doneCalled = true;
+        const finalErr = destroyErr !== undefined && destroyErr !== null ? destroyErr : err;
+        if (finalErr && !this.errored) this.errored = finalErr;
+        const cbErr = finalErr || Object.assign(new Error("Cannot call write after a stream was destroyed"), { code: "ERR_STREAM_DESTROYED" });
+        const queued = this._buffer.splice(0, this._buffer.length);
+        this._writableLength = 0;
+        let firstCbErr = null;
+        let hasCbErr = false;
+        for (let i = 0; i < queued.length; i++) {
+          const item = queued[i];
+          if (typeof item.cb === "function") {
+            try {
+              item.cb(cbErr);
+            } catch (thrown) {
+              if (!hasCbErr) {
+                hasCbErr = true;
+                firstCbErr = thrown;
+              }
+            }
+          }
+        }
+        if (finalErr && this.listenerCount("error") > 0) this.emit("error", finalErr);
+        if (this._emitClose) this.emit("close");
+        if (hasCbErr) throw firstCbErr;
+      };
+      this._destroy(err || null, onDestroyDone);
     }
     return this;
   }
@@ -5758,7 +6035,18 @@ function _reportAsyncError(err) {
     const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
     if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
       proc.emit("uncaughtException", err);
+      return;
     }
+    const msg = String(err) + (err && err.stack ? "\\n" + String(err.stack) : "");
+    if (proc && proc.stderr && typeof proc.stderr.write === "function") {
+      proc.stderr.write("Uncaught " + msg + "\\n");
+    } else if (typeof console !== "undefined" && typeof console.error === "function") {
+      console.error(msg);
+    }
+    if (proc && typeof proc.exit === "function") {
+      proc.exit(1);
+    }
+    throw err;
   }, 0);
 }
 

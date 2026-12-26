@@ -40,6 +40,10 @@ const _objSetPrototypeOf = Object.setPrototypeOf;
 const _isView = ArrayBuffer.isView;
 const _TextEncoder = globalThis.TextEncoder;
 const _TextDecoder = globalThis.TextDecoder;
+const _utf8Encoder = typeof _TextEncoder === "function" ? new _TextEncoder() : null;
+const _utf8EncoderEncode = _utf8Encoder ? _utf8Encoder.encode : null;
+const _utf8Decoder = typeof _TextDecoder === "function" ? new _TextDecoder() : null;
+const _utf8DecoderDecode = _utf8Decoder ? _utf8Decoder.decode : null;
 const _nativeAtob = globalThis.atob;
 const _nativeBtoa = globalThis.btoa;
 const _bootString = String;
@@ -48,8 +52,27 @@ const _u8ToHex = typeof Uint8Array.prototype.toHex === "function" ? Uint8Array.p
 const _u8ToBase64 = typeof Uint8Array.prototype.toBase64 === "function" ? Uint8Array.prototype.toBase64 : null;
 const _taProtoBuf = Object.getPrototypeOf(Uint8Array.prototype);
 const _taSliceFn = _taProtoBuf && typeof _taProtoBuf.slice === "function" ? _taProtoBuf.slice : null;
+const _taBufferGet = _taProtoBuf ? Object.getOwnPropertyDescriptor(_taProtoBuf, "buffer")?.get : null;
+const _taByteOffsetGet = _taProtoBuf ? Object.getOwnPropertyDescriptor(_taProtoBuf, "byteOffset")?.get : null;
+const _taByteLengthGet = _taProtoBuf ? Object.getOwnPropertyDescriptor(_taProtoBuf, "byteLength")?.get : null;
+const _dvBufferGet = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")?.get || null;
+const _dvByteOffsetGet = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")?.get || null;
 const _dvByteLengthDesc = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength");
 const _dvByteLengthGet = _dvByteLengthDesc && typeof _dvByteLengthDesc.get === "function" ? _dvByteLengthDesc.get : null;
+
+function _viewAsUint8Array(view) {
+  let isDv = false;
+  if (_dvBufferGet) {
+    try {
+      _dvBufferGet.call(view);
+      isDv = true;
+    } catch {}
+  }
+  if (isDv) {
+    return new Uint8Array(_dvBufferGet.call(view), _dvByteOffsetGet.call(view), _dvByteLengthGet.call(view));
+  }
+  return new Uint8Array(_taBufferGet.call(view), _taByteOffsetGet.call(view), _taByteLengthGet.call(view));
+}
 
 export const kMaxLength = 9007199254740991;
 export const kStringMaxLength = 536870888;
@@ -84,7 +107,7 @@ function _toUint8View(input) {
   }
   if (_isView(input)) {
     if (_throwIfOobView(input)) return new Uint8Array(0);
-    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    return _viewAsUint8Array(input);
   }
   throw _codeErr(TypeError, "ERR_INVALID_ARG_TYPE", "Expected Uint8Array, ArrayBuffer, or ArrayBufferView");
 }
@@ -318,7 +341,7 @@ function _encodeBase64Bytes(bytes, isUrl) {
 }
 
 function _encodeUtf8Prefix(str, maxBytes) {
-  if (maxBytes === undefined) return new _TextEncoder().encode(str);
+  if (maxBytes === undefined) return _utf8EncoderEncode ? _utf8EncoderEncode.call(_utf8Encoder, str) : new _TextEncoder().encode(str);
   if (maxBytes <= 0) return new Uint8Array(0);
   // Bounded prefix encode so huge strings don't allocate entire buffer
   const sliceLen = Math.min(str.length, maxBytes);
@@ -419,7 +442,7 @@ function _encodeString(str, encoding = "utf8", maxBytes) {
   }
   if (enc === "latin1" || enc === "binary" || enc === "ascii") {
     if (maxBytes === undefined && str.length >= 65536 && str.search(_NON_ASCII_RE) === -1) {
-      return new _TextEncoder().encode(str);
+      return _utf8EncoderEncode ? _utf8EncoderEncode.call(_utf8Encoder, str) : new _TextEncoder().encode(str);
     }
     const n = maxBytes !== undefined ? Math.min(str.length, maxBytes) : str.length;
     const out = new Uint8Array(n);
@@ -436,7 +459,7 @@ function _encodeString(str, encoding = "utf8", maxBytes) {
     }
     return out;
   }
-  return new _TextEncoder().encode(str);
+  return _utf8EncoderEncode ? _utf8EncoderEncode.call(_utf8Encoder, str) : new _TextEncoder().encode(str);
 }
 
 const _HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
@@ -465,7 +488,7 @@ for (let _b0 = 0; _b0 < 256; _b0++) {
 function _decodeBytes(bytes, encoding = "utf8") {
   const enc = _normalizeEncoding(encoding);
   if (enc === "utf8" || enc === "utf-8") {
-    return new _TextDecoder().decode(bytes);
+    return _utf8DecoderDecode ? _utf8DecoderDecode.call(_utf8Decoder, bytes) : new _TextDecoder().decode(bytes);
   }
   if (enc === "hex") {
     if (_u8ToHex) {
@@ -702,8 +725,8 @@ class _BufferImpl extends Uint8Array {
     }
     if (_isView(value)) {
       if (_throwIfOobView(value)) return _allocExact(0);
-      if (value.byteLength === 0) return _allocExact(0);
-      const src = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      const src = _viewAsUint8Array(value);
+      if (src.length === 0) return _allocExact(0);
       const out = _allocExact(src.length);
       _u8Set.call(out, src);
       return out;
@@ -5361,6 +5384,7 @@ export default _proc;
 
 pub const MOD_NODE_FS_JS: str = """
 import { Buffer } from "node:buffer";
+import { URL as _NodeURLFs } from "node:url";
 export const constants = Object.freeze({
   UV_FS_SYMLINK_DIR: 1,
   UV_FS_SYMLINK_JUNCTION: 2,
@@ -5554,6 +5578,16 @@ const _urlHrefGetFs = (() => {
   } catch {}
   return null;
 })();
+const _nodeUrlHrefGetFs = (() => {
+  try {
+    const proto = _NodeURLFs && _NodeURLFs.prototype;
+    if (proto) {
+      const d = Object.getOwnPropertyDescriptor(proto, "href");
+      if (d && typeof d.get === "function") return d.get;
+    }
+  } catch {}
+  return null;
+})();
 
 function _typedErr(Ctor, code, msg) {
   const err = new Ctor(msg);
@@ -5593,12 +5627,17 @@ function _pathStr(p, argName = "path") {
     if (decoded.indexOf(String.fromCharCode(0)) !== -1) throw _typedErr(TypeError, "ERR_INVALID_ARG_VALUE", "path buffer contains NUL bytes");
     return decoded;
   }
-  if (p && typeof p === "object" && _urlHrefGetFs !== null) {
+  if (p && typeof p === "object" && (_urlHrefGetFs !== null || _nodeUrlHrefGetFs !== null)) {
     // Genuine-URL brand check through the captured href getter: immune to
     // Object.prototype href/protocol pollution, @@toStringTag forgery and
     // a polluted URL[Symbol.hasInstance] (instanceof is never consulted).
     let href = null;
-    try { href = _urlHrefGetFs.call(p); } catch { href = null; }
+    if (_urlHrefGetFs !== null) {
+      try { href = _urlHrefGetFs.call(p); } catch { href = null; }
+    }
+    if (typeof href !== "string" && _nodeUrlHrefGetFs !== null) {
+      try { href = _nodeUrlHrefGetFs.call(p); } catch { href = null; }
+    }
     if (typeof href === "string") {
       try {
         const u = new URL(href);
@@ -10078,8 +10117,8 @@ function _pbkdf2Sha256(pwdBytes, saltBytes, iter, dkLen) {
 export function pbkdf2Sync(password, salt, iterations, keylen, digest = "sha1") {
   const iter = Number(iterations);
   const dkLen = Number(keylen);
-  if (!Number.isInteger(iter) || iter <= 0) {
-    const e = new RangeError("iterations must be a positive integer");
+  if (!Number.isInteger(iter) || iter <= 0 || iter > 0xffffffff) {
+    const e = new RangeError("iterations must be a positive integer <= 0xffffffff");
     e.code = "ERR_OUT_OF_RANGE";
     throw e;
   }
@@ -10253,12 +10292,34 @@ export function scrypt(password, salt, keylen, options, cb) {
     .then((res) => cb(null, res), (err) => cb(err));
 }
 
+const _taProtoCrypto = Object.getPrototypeOf(Uint8Array.prototype);
+const _taBufGetCrypto = _taProtoCrypto ? Object.getOwnPropertyDescriptor(_taProtoCrypto, "buffer")?.get : null;
+const _taOffGetCrypto = _taProtoCrypto ? Object.getOwnPropertyDescriptor(_taProtoCrypto, "byteOffset")?.get : null;
+const _taLenGetCrypto = _taProtoCrypto ? Object.getOwnPropertyDescriptor(_taProtoCrypto, "byteLength")?.get : null;
+const _dvBufGetCrypto = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")?.get || null;
+const _dvOffGetCrypto = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")?.get || null;
+const _dvLenGetCrypto = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get || null;
+
+function _viewBytesCrypto(v) {
+  let isDv = false;
+  if (_dvBufGetCrypto) {
+    try {
+      _dvBufGetCrypto.call(v);
+      isDv = true;
+    } catch {}
+  }
+  if (isDv) {
+    return new Uint8Array(_dvBufGetCrypto.call(v), _dvOffGetCrypto.call(v), _dvLenGetCrypto.call(v));
+  }
+  return new Uint8Array(_taBufGetCrypto.call(v), _taOffGetCrypto.call(v), _taLenGetCrypto.call(v));
+}
+
 export function timingSafeEqual(a, b) {
   if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) {
     throw new TypeError("Arguments must be ArrayBufferView instances");
   }
-  const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-  const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  const ua = _viewBytesCrypto(a);
+  const ub = _viewBytesCrypto(b);
   if (ua.byteLength !== ub.byteLength) {
     throw new RangeError("Input buffers must have the same byte length");
   }
