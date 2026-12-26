@@ -67,11 +67,35 @@ export const env = new Proxy({}, {
 export default { platform, arch, versions, env };
 """
 
-priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>) -> str {
-    let out = std.bytes.Bytes.with_capacity(8192)
+/// Lowercases the ASCII scheme before the first `:` (e.g. `"VAEL:os"` -> `"vael:os"`).
+priv fn normalize_builtin_scheme(spec: str) -> str {
+    let idx = spec.find(":") catch {
+        NotFound { .. } => return spec.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(spec.len())
+    for i in 0..idx {
+        let b = spec.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str(spec[idx..spec.len()])
+    out.to_str() ?? spec.clone()
+}
+
+priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>, nmods: Vec<vaeljs.node_core.NodeModule>) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384)
     for i in 0..mods.len() {
         let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
         out.push_str("import * as _m${i} from ${spec_lit};\n")
+    }
+    for i in 0..nmods.len() {
+        if nmods[i].specifier != "node:sys" {
+            let spec_lit = vaeljs.swc.js_string_literal(nmods[i].specifier)
+            out.push_str("import * as _n${i} from ${spec_lit};\n")
+        }
     }
     out.push_str("""
 const _installedConsole = globalThis.console;
@@ -81,6 +105,7 @@ const _Uint8Array = Uint8Array;
 const _ArrayFrom = Array.from;
 const _ArrayIsArray = Array.isArray;
 const _ObjectCreate = Object.create;
+const _ObjectAssign = Object.assign;
 const _ObjectFreeze = Object.freeze;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
@@ -489,6 +514,10 @@ const _permissions = _ObjectFreeze({
         if i > 0u64 { out.push_byte(',') }
         out.push_str(vaeljs.swc.js_string_literal(mods[i].specifier))
     }
+    for i in 0..nmods.len() {
+        if mods.len() + i > 0u64 { out.push_byte(',') }
+        out.push_str(vaeljs.swc.js_string_literal(nmods[i].specifier))
+    }
     out.push_str("]);\nconst _reg = _ObjectCreate(null);\n")
     for i in 0..mods.len() {
         let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
@@ -499,9 +528,16 @@ const _permissions = _ObjectFreeze({
         } else if mods[i].specifier == "vael:template" {
             out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_m${i}.default);\n")
         } else {
-            out.push_str("_reg[${spec_lit}] = _ObjectFreeze({ ..._m${i} });\n")
+            out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_ObjectAssign(_ObjectCreate(null), _m${i}));\n")
         }
     }
+    for i in 0..nmods.len() {
+        if nmods[i].specifier != "node:sys" {
+            let spec_lit = vaeljs.swc.js_string_literal(nmods[i].specifier)
+            out.push_str("_reg[${spec_lit}] = (_ObjectHasOwn(_n${i}, \"default\") && _n${i}.default !== undefined) ? _n${i}.default : _ObjectFreeze(_ObjectAssign(_ObjectCreate(null), _n${i}));\n")
+        }
+    }
+    out.push_str("if (_ObjectHasOwn(_reg, \"node:util\")) _reg[\"node:sys\"] = _reg[\"node:util\"];\n")
     let eng_lit = vaeljs.swc.js_string_literal(engine)
     out.push_str("_ObjectDefineProperty(globalThis, \"Vael\", { value: _ObjectFreeze({\n")
     out.push_str("  engine: ${eng_lit},\n")
@@ -509,7 +545,7 @@ const _permissions = _ObjectFreeze({
     out.push_str("  permissions: _permissions,\n")
     out.push_str("  getBuiltInModulesList() { return _ArrayFrom(_list); },\n")
     out.push_str("  getBuiltInModule(spec) {\n")
-    out.push_str("    if (typeof spec !== \"string\" || !spec.startsWith(\"vael:\")) return undefined;\n")
+    out.push_str("    if (typeof spec !== \"string\" || (!spec.startsWith(\"vael:\") && !spec.startsWith(\"node:\"))) return undefined;\n")
     out.push_str("    return _ObjectHasOwn(_reg, spec) ? _reg[spec] : undefined;\n")
     out.push_str("  },\n")
     out.push_str("}), writable: true, enumerable: true, configurable: true });\nexport const ok = true;\n")
@@ -547,7 +583,7 @@ pub fn Runtime.with_manifest(
                 iso.register_module(nm.specifier, nm.source)?
             }
         }
-        let _ = iso.eval_module(build_vael_bootstrap_module("vael", mods), "<bootstrap:vael>")?
+        let _ = iso.eval_module(build_vael_bootstrap_module("vael", mods, nmods), "<bootstrap:vael>")?
         true
     } catch {
         e => {
@@ -595,6 +631,7 @@ pub fn Runtime.eval_module(rt: Runtime, code: str, filename: str) -> str needs {
     } else {
         code.clone()
     }
+    let source = rewrite_eval_module_imports(source, filename)
     rt.isolate.eval_module(source, filename) catch {
         e => fail Error.Engine { detail: std.text.show(e) },
     }
@@ -849,6 +886,179 @@ priv fn apply_source_edits(source: str, edits: [SourceEdit]) -> str {
     out.to_str() ?? source.clone()
 }
 
+/// Rewrites module specifiers for `eval_module` before handing source to the engine:
+/// every non-member dynamic `import(...)` (including computed specifiers) goes through
+/// `__vael_dyn_import` (host op 45 normalizes the scheme), and static
+/// `import`/`export ... from` specifiers at brace depth 0 whose builtin/host scheme is
+/// uppercase (e.g. `"VAEL:os"`) are rewritten to their normalized lowercase form, since
+/// the engine loader's module registry is exact-name.
+priv fn rewrite_eval_module_imports(source: str, referrer: str) -> str {
+    let tokens = vaeljs.swc.lex(source) catch {
+        vaeljs.swc.LexError { .. } => return source.clone(),
+    }
+    let edits = Vec.new<SourceEdit>()
+    let n = tokens.len()
+    let i: u64 = 0u64
+    let brace_depth: u32 = 0u32
+    while i < n && tokens[i].kind != .Eof {
+        let tok = tokens[i]
+        if tok.kind == .LBrace {
+            brace_depth += 1u32
+            i += 1u64
+            continue
+        }
+        if tok.kind == .RBrace {
+            if brace_depth > 0u32 { brace_depth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if tok.kind == .Ident {
+            let txt = vaeljs.swc.token_text(source, tok)
+            // Dynamic import(...) at any brace depth (excluding member calls like obj.import(...))
+            if txt == "import" && i + 1u64 < n && tokens[i + 1u64].kind == .LParen {
+                let is_member = i > 0u64 && (tokens[i - 1u64].kind == .Dot || tokens[i - 1u64].kind == .QuestionDot)
+                let is_method = false
+                if !is_member {
+                    let p: u32 = 1u32
+                    let k = i + 2u64
+                    while k < n && p > 0u32 {
+                        if tokens[k].kind == .LParen { p += 1u32 }
+                        else if tokens[k].kind == .RParen { p -= 1u32 }
+                        k += 1u64
+                    }
+                    if p == 0u32 && k < n && tokens[k].kind == .LBrace {
+                        is_method = true
+                    }
+                }
+                if !is_member && !is_method {
+                    let ref_lit = vaeljs.swc.js_string_literal(referrer)
+                    edits.push(SourceEdit {
+                        start: tok.start,
+                        end: tokens[i + 1u64].end,
+                        replacement: "globalThis.__vael_dyn_import($ref_lit, ",
+                    })
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            if brace_depth == 0u32 && txt == "import" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Dot {
+                    i += 1u64
+                    continue
+                }
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(source, tokens[i + 1u64]) == "type" {
+                    i += 2u64
+                    continue
+                }
+                // Side-effect `import "SPEC"`
+                if i + 1u64 < n && tokens[i + 1u64].kind == .String {
+                    let spec_tok = tokens[i + 1u64]
+                    let spec = unquote_js_string(vaeljs.swc.token_text(source, spec_tok))
+                    if vaeljs.module_policy.is_builtin_or_host_specifier(spec) {
+                        let norm = normalize_builtin_scheme(spec)
+                        if norm != spec {
+                            edits.push(SourceEdit {
+                                start: spec_tok.start,
+                                end: spec_tok.end,
+                                replacement: vaeljs.swc.js_string_literal(norm),
+                            })
+                        }
+                    }
+                    i += 2u64
+                    continue
+                }
+                // `import ... from "SPEC"`
+                let j = i + 1u64
+                while j < n && tokens[j].kind != .Eof && tokens[j].kind != .Semi {
+                    if tokens[j].kind == .Ident && vaeljs.swc.token_text(source, tokens[j]) == "from"
+                        && j + 1u64 < n && tokens[j + 1u64].kind == .String {
+                        let spec_tok = tokens[j + 1u64]
+                        let spec = unquote_js_string(vaeljs.swc.token_text(source, spec_tok))
+                        if vaeljs.module_policy.is_builtin_or_host_specifier(spec) {
+                            let norm = normalize_builtin_scheme(spec)
+                            if norm != spec {
+                                edits.push(SourceEdit {
+                                    start: spec_tok.start,
+                                    end: spec_tok.end,
+                                    replacement: vaeljs.swc.js_string_literal(norm),
+                                })
+                            }
+                        }
+                        j += 2u64
+                        break
+                    }
+                    j += 1u64
+                }
+                i = j
+                continue
+            }
+            if brace_depth == 0u32 && txt == "export" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .LBrace {
+                    let j = i + 1u64
+                    let d: u32 = 0u32
+                    while j < n && tokens[j].kind != .Eof {
+                        if tokens[j].kind == .LBrace { d += 1u32 }
+                        else if tokens[j].kind == .RBrace {
+                            if d > 0u32 { d -= 1u32 }
+                            if d == 0u32 {
+                                j += 1u64
+                                break
+                            }
+                        }
+                        j += 1u64
+                    }
+                    if j < n && tokens[j].kind == .Ident && vaeljs.swc.token_text(source, tokens[j]) == "from" && j + 1u64 < n && tokens[j + 1u64].kind == .String {
+                        let spec_tok = tokens[j + 1u64]
+                        let spec = unquote_js_string(vaeljs.swc.token_text(source, spec_tok))
+                        if vaeljs.module_policy.is_builtin_or_host_specifier(spec) {
+                            let norm = normalize_builtin_scheme(spec)
+                            if norm != spec {
+                                edits.push(SourceEdit {
+                                    start: spec_tok.start,
+                                    end: spec_tok.end,
+                                    replacement: vaeljs.swc.js_string_literal(norm),
+                                })
+                            }
+                        }
+                        j += 2u64
+                    }
+                    i = j
+                    continue
+                }
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Star {
+                    let j = i + 2u64
+                    if j + 1u64 < n && tokens[j].kind == .Ident && vaeljs.swc.token_text(source, tokens[j]) == "as" {
+                        j += 2u64
+                    }
+                    if j + 1u64 < n && tokens[j].kind == .Ident && vaeljs.swc.token_text(source, tokens[j]) == "from" && tokens[j + 1u64].kind == .String {
+                        let spec_tok = tokens[j + 1u64]
+                        let spec = unquote_js_string(vaeljs.swc.token_text(source, spec_tok))
+                        if vaeljs.module_policy.is_builtin_or_host_specifier(spec) {
+                            let norm = normalize_builtin_scheme(spec)
+                            if norm != spec {
+                                edits.push(SourceEdit {
+                                    start: spec_tok.start,
+                                    end: spec_tok.end,
+                                    replacement: vaeljs.swc.js_string_literal(norm),
+                                })
+                            }
+                        }
+                        j += 2u64
+                    }
+                    i = j
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    apply_source_edits(source, edits.view_of())
+}
+
 priv fn process_static_edge(
     rt: Runtime,
     current_path: str,
@@ -868,11 +1078,19 @@ priv fn process_static_edge(
         replace_end = wc.end_byte
     }
 
-    if vaeljs.module_policy.is_builtin_specifier(spec) {
+    if vaeljs.module_policy.is_builtin_or_host_specifier(spec) {
         if attr_kind is .Some(k) {
             vaeljs.module_policy.reject_builtin_attribute(spec, k) catch {
                 vaeljs.module_policy.ImportAttrError { message, .. } => fail Error.Engine { detail: message },
             }
+        }
+        let norm = normalize_builtin_scheme(spec)
+        if norm != spec {
+            edits.push(SourceEdit {
+                start: spec_tok.start,
+                end: spec_tok.end,
+                replacement: vaeljs.swc.js_string_literal(norm),
+            })
         }
         return
     }

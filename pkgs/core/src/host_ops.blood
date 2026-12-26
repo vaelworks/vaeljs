@@ -1186,7 +1186,8 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         }
                     } else {
                         if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
-                            let out_json = "{\"kind\":\"esm\",\"spec\":${vaeljs.swc.js_string_literal(specifier)}}"
+                            let norm_spec = normalize_builtin_scheme(specifier)
+                            let out_json = "{\"kind\":\"esm\",\"spec\":${vaeljs.swc.js_string_literal(norm_spec)}}"
                             let r = info.new_string(out_json)?
                             defer r.close()
                             info.set_return(r)

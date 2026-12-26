@@ -510,7 +510,9 @@ test "lite_core parity: vael:os, vael:crypto ext, Vael global registry, inspecto
             strictEqual(osMod.platform, vos.platform);
             strictEqual(osMod.arch, vos.arch);
             strictEqual(Vael.getBuiltInModule("os"), undefined);
-            strictEqual(Vael.getBuiltInModule("node:fs"), undefined);
+            strictEqual(list.includes("node:fs"), true);
+            strictEqual(Vael.getBuiltInModule("node:fs") !== undefined, true);
+            strictEqual(Vael.getBuiltInModule("fs") === undefined, true);
             strictEqual(Vael.getBuiltInModule("__proto__"), undefined);
             strictEqual(Vael.getBuiltInModule(123), undefined);
             strictEqual(Vael.getBuiltInModule("vael:does-not-exist"), undefined);
@@ -981,6 +983,7 @@ test "lite_core parity: Vael.getBuiltInModule frozen identity (assert/template/c
             import * as osNs from "vael:os";
             import * as uuidNs from "vael:uuid";
             import * as uuidV4Ns from "vael:uuid/v4";
+            import pathDefault from "node:path";
 
             strictEqual(Object.isFrozen(Vael), true);
             strictEqual(typeof Vael.permissions, "object");
@@ -1021,12 +1024,15 @@ test "lite_core parity: Vael.getBuiltInModule frozen identity (assert/template/c
 
             const osReg = Vael.getBuiltInModule("vael:os");
             strictEqual(Object.isFrozen(osReg), true);
+            strictEqual(Object.getPrototypeOf(osReg) === null, true);
+            strictEqual(Vael.getBuiltInModule("vael:os") === osReg, true);
             strictEqual(osReg === osNs, false);
             strictEqual(osReg.platform, osNs.platform);
             for (const k of Object.keys(osNs)) strictEqual(osReg[k], osNs[k]);
 
             const uuidReg = Vael.getBuiltInModule("vael:uuid");
             strictEqual(Object.isFrozen(uuidReg), true);
+            strictEqual(Object.getPrototypeOf(uuidReg) === null, true);
             strictEqual(uuidReg === uuidNs, false);
             for (const k of Object.keys(uuidNs)) strictEqual(uuidReg[k], uuidNs[k]);
 
@@ -1037,10 +1043,45 @@ test "lite_core parity: Vael.getBuiltInModule frozen identity (assert/template/c
             strictEqual(uuidV4Reg.v4, uuidV4Ns.v4);
             strictEqual(typeof uuidV4Reg.v4, "function");
 
+            strictEqual(Vael.getBuiltInModule("node:path") === pathDefault, true);
+            strictEqual((await import("VAEL:os")) === osNs, true);
+
             export const ok = true;
             """,
             "vael_builtin_identity_v21_qjs.mjs",
         )?
         assert(ns == "{\"ok\":true}")
+    }
+}
+
+test "lite_core parity: eval_module uppercase builtin schemes (static & computed dynamic) and lazy node:sys alias" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+            import * as osNs from "vael:os";
+            import * as osUpper from "VAEL:os";
+            import pathDefault from "node:path";
+
+            strictEqual(osUpper, osNs);
+            const nodeSpec = "NODE:path";
+            const dynPath = await import(nodeSpec);
+            strictEqual(dynPath.default, pathDefault);
+            strictEqual(Vael.getBuiltInModule("node:sys"), Vael.getBuiltInModule("node:util"));
+            strictEqual(Vael.getBuiltInModulesList().includes("node:sys"), true);
+            strictEqual(globalThis[Symbol.for("vael.node_sys.dep0025.warned")], undefined);
+
+            const _semiFree = 1; export { _semiFree }
+            export async function loadMod(s) { return import(s); }
+            strictEqual((await loadMod("VAEL:os")), osNs);
+            const obj = { import(x) { return x + 1; } }; strictEqual(obj.import(41), 42);
+
+            export const ok = true;
+            """,
+            "uppercase_builtin_v25_qjs.mjs",
+        )?
+        assert(ns == "{\"_semiFree\":1,\"ok\":true}")
     }
 }
