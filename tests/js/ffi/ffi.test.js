@@ -2,11 +2,11 @@ import { test } from "vael:test";
 import { strictEqual, throws } from "node:assert/strict";
 import { dlopen, types } from "node:ffi";
 import vaelFfi from "vael:ffi";
-import { isWindows } from "vael:os";
+import { WINDOWS } from "vael:os";
 
 // On Unix, libc symbols live in the process namespace (null).
 // On Windows, CRT symbols live in ucrtbase.dll.
-const libc = isWindows ? "ucrtbase.dll" : null;
+const libc = WINDOWS ? "ucrtbase.dll" : null;
 
 test("node:ffi & vael:ffi expose canonical types and invoke C libc functions", () => {
   strictEqual(types.Int32, "int32");

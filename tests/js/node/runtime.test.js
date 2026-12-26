@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isBuiltin, builtinModules } from "node:module";
 import { channel } from "node:diagnostics_channel";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isWindows } from "vael:os";
+import { WINDOWS } from "vael:os";
 
 test("node:timers/promises, perf_hooks, sqlite, module, diagnostics_channel, async_hooks", async () => {
   const t0 = perf.now();
@@ -35,10 +35,10 @@ test("node:timers/promises, perf_hooks, sqlite, module, diagnostics_channel, asy
   });
 });
 
-test.skipIf(isWindows, "node:child_process execFileSync works on POSIX", () => {
+test.skipIf(WINDOWS, "node:child_process execFileSync works on POSIX", () => {
   strictEqual(execFileSync("echo", ["cp-ok"]).trim(), "cp-ok");
 });
 
-test.runIf(isWindows, "node:child_process execFileSync works on Windows", () => {
+test.runIf(WINDOWS, "node:child_process execFileSync works on Windows", () => {
   strictEqual(execFileSync("cmd", ["/c", "echo", "cp-ok"]).trim(), "cp-ok");
 });

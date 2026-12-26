@@ -1087,7 +1087,4 @@ export function chunk(arr, size) {
 export function unique(arr) {
   return Array.from(new Set(arr));
 }
-export function flatten(arr) {
-  return arr.flat();
-}
 """

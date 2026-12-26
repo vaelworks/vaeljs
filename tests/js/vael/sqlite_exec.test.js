@@ -3,7 +3,7 @@ import { strictEqual, deepStrictEqual, throws } from "node:assert/strict";
 import { Database } from "vael:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import { execSync } from "vael:exec";
-import { isWindows } from "vael:os";
+import { WINDOWS } from "vael:os";
 
 test("vael:sqlite & node:sqlite support full DDL, INSERT, query(), prepare().all()/.get(), and error handling", () => {
   const db = new Database(":memory:");
@@ -34,13 +34,13 @@ test("vael:sqlite & node:sqlite support full DDL, INSERT, query(), prepare().all
   ndb.close();
 });
 
-test.skipIf(isWindows, "vael:exec runs POSIX subprocess and captures stdout", () => {
+test.skipIf(WINDOWS, "vael:exec runs POSIX subprocess and captures stdout", () => {
   const res = execSync("echo portable-js");
   strictEqual(res.code, 0);
   strictEqual(res.stdout.trim(), "portable-js");
 });
 
-test.runIf(isWindows, "vael:exec runs Windows cmd subprocess and captures stdout", () => {
+test.runIf(WINDOWS, "vael:exec runs Windows cmd subprocess and captures stdout", () => {
   const res = execSync("cmd /c echo portable-js");
   strictEqual(res.code, 0);
   strictEqual(res.stdout.trim(), "portable-js");

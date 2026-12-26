@@ -4789,9 +4789,6 @@ export function ageEncrypt(recipient, plaintext) {
 export function ageDecrypt(identity, ciphertext) {
   return globalThis.__vael_op(41, "crypto_ext", "age_decrypt", String(identity), String(ciphertext));
 }
-export function inspectX509(pem) {
-  return JSON.parse(globalThis.__vael_op(41, "crypto_ext", "x509_inspect_pem", String(pem)));
-}
 export function aesGcmEncrypt(params, plaintext) {
   const paramsJson = typeof params === "string" ? params : JSON.stringify(params ?? {});
   return globalThis.__vael_op(41, "crypto_ext", "aes_gcm_encrypt", paramsJson, String(plaintext));
@@ -4806,16 +4803,21 @@ pub const MOD_OS_JS: str = """
 const _info = typeof globalThis.__vael_op === "function"
   ? JSON.parse(globalThis.__vael_op(24))
   : { platform: "linux", arch: "x64" };
-export const platform = _info.platform;
-export const arch = _info.arch;
+const _rawPlatform = _info.platform;
+export const platform = _rawPlatform === "win32" ? "windows" : _rawPlatform;
+const _rawArch = _info.arch;
+export const arch = _rawArch === "x64" || _rawArch === "x86_64"
+  ? "amd64"
+  : _rawArch === "aarch64"
+    ? "arm64"
+    : _rawArch === "ia32" || _rawArch === "x86"
+      ? "386"
+      : _rawArch;
 export const DARWIN = platform === "darwin";
 export const LINUX = platform === "linux";
-export const WINDOWS = platform === "win32" || platform === "windows";
+export const WINDOWS = platform === "windows";
 export const FREEBSD = platform === "freebsd";
 export const UNIX = !WINDOWS;
-export const isWindows = WINDOWS;
-export const isMacOS = DARWIN;
-export const isLinux = LINUX;
 export const EOL = WINDOWS ? "\\r\\n" : "\\n";
 export const PATH_SEP = WINDOWS ? ";" : ":";
 export const DIR_SEP = WINDOWS ? "\\\\" : "/";

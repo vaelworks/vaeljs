@@ -43,11 +43,11 @@ test("node:fs statSync, readdirSync, copyFileSync, renameSync, and rmSync work o
     strictEqual(st.size, 8);
 
     fs.copyFileSync(f1, f2);
-    strictEqual(fs.readFileSync(f2), "hello-fs");
+    strictEqual(fs.readFileSync(f2, "utf8"), "hello-fs");
 
     fs.renameSync(f2, f3);
     strictEqual(fs.existsSync(f2), false);
-    strictEqual(fs.readFileSync(f3), "hello-fs");
+    strictEqual(fs.readFileSync(f3, "utf8"), "hello-fs");
 
     const entries = fs.readdirSync(dir);
     strictEqual(entries.includes("a.txt"), true);
