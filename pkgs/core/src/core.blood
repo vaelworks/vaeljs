@@ -1074,6 +1074,13 @@ pub fn Runtime.with_options(opts: RuntimeOptions) -> Runtime needs { vaeljs.v8.N
                 iso.register_module(nm.specifier, nm.source)?
             }
         }
+        // Define globalThis.Vael BEFORE the bootstrap module imports node:*
+        // modules: node:vm (and other builtins) branch on
+        // `globalThis.Vael.engine === "vael-lite"` at evaluation time, and
+        // the bootstrap module's own defineProperty comes after its hoisted
+        // imports. BOOTSTRAP_CONSOLE_JS above installed the
+        // Object.defineProperty wrapper, so this goes through it.
+        let _ = iso.eval("Object.defineProperty(globalThis, 'Vael', { value: { engine: 'vael', version: '0.0.0-blood' }, configurable: true, writable: true, enumerable: true });", "<bootstrap:vael-global>")?
         let _ = iso.eval_module(build_vael_bootstrap_module("vael", mods, nmods), "<bootstrap:vael>")?
         true
     } catch {
