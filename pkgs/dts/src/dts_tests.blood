@@ -12,7 +12,7 @@ test "profile bundles render V8 and Lite globals and parse declared exports" {
     assert(declared.len() == 5)
     assert(declared[0].specifier == "vael:assert")
     assert(declared[0].exports.contains("assert"))
-    assert(declared[0].exports.contains("assertEquals"))
+    assert(declared[0].exports.contains("strictEquals"))
     assert(declared[0].exports.contains("AssertionError"))
 }
 

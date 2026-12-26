@@ -261,6 +261,46 @@ test "stat_json, readdir_json, copy_file, rename_path, and remove_path work via 
     }
 }
 
+test "copy_file follows symlink to regular file and rejects dir, symlink-to-dir, and dangling via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/copy-links")?
+        std.sys.Fs.create_dir("/copy-links/dirtarget")?
+        std.sys.Fs.write("/copy-links/target.txt", str_bytes("via-link"))?
+        std.sys.Fs.write("/copy-links/dirtarget/inner.txt", str_bytes("inner"))?
+        std.sys.Fs.symlink("/copy-links/target.txt", "/copy-links/alias.txt")?
+
+        copy_file("/copy-links/alias.txt", "/copy-links/copied.txt")?
+        assert(std.sys.Fs.read_text("/copy-links/copied.txt")? == "via-link")
+        assert(stat_json("/copy-links/copied.txt")? == "{\"isFile\":true,\"isDirectory\":false,\"size\":8}")
+
+        let copy_dir = try {
+            copy_file("/copy-links/dirtarget", "/copy-links/dir-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dir)
+
+        std.sys.Fs.symlink("/copy-links/dirtarget", "/copy-links/dirlink")?
+        let copy_dirlink = try {
+            copy_file("/copy-links/dirlink", "/copy-links/dirlink-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dirlink)
+
+        std.sys.Fs.symlink("/copy-links/missing.txt", "/copy-links/dangling.txt")?
+        let copy_dangling = try {
+            copy_file("/copy-links/dangling.txt", "/copy-links/dangling-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dangling)
+    }
+}
+
 test "stat_json follows symlinks and readdir_json escapes special characters via MemFs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.create_dir("/links")?
@@ -674,6 +714,182 @@ test "mkdtemp creates unique temp dirs, chmod_path updates permissions, and erro
             e => match e { .IoFailed { .. } => true, _ => false },
         }
         assert(missing_chmod)
+    }
+}
+
+test "copy_file follows symlinks on SystemFs and rejects directories" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = tmpdir()
+        let sep = if base.len() > 0 && (base.byte(base.len() - 1) == '/' || base.byte(base.len() - 1) == '\\') {
+            ""
+        } else {
+            "/"
+        }
+        let dir = mkdtemp("$base${sep}vaeljs-os-native-copy-")?
+        defer remove_path(dir, true)?
+
+        // Regular file copy.
+        let regular = "$dir/regular.txt"
+        std.sys.Fs.write(regular, str_bytes("regular-body"))?
+        let regular_copy = "$dir/regular-copy.txt"
+        copy_file(regular, regular_copy)?
+        assert(std.sys.Fs.read_text(regular_copy)? == "regular-body")
+
+        // Symlink to an executable regular file.
+        let exe_target = "$dir/tool.sh"
+        std.sys.Fs.write(exe_target, str_bytes("#!/bin/sh\necho hi\n"))?
+        chmod_path(exe_target, 0x1edu32)?
+        let exe_link = "$dir/tool-link"
+        std.sys.Fs.symlink(exe_target, exe_link)?
+        let exe_copy = "$dir/tool-copy"
+        copy_file(exe_link, exe_copy)?
+        assert(std.sys.Fs.read_text(exe_copy)? == "#!/bin/sh\necho hi\n")
+        let exe_src_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe_target))?
+        let exe_dst_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe_copy))?
+        assert(exe_src_st.mode == exe_dst_st.mode)
+
+        // Symlink to a read-only regular file.
+        let ro_target = "$dir/readonly.txt"
+        std.sys.Fs.write(ro_target, str_bytes("read-only-body"))?
+        chmod_path(ro_target, 0x124u32)?
+        defer { let _ = try chmod_path(ro_target, 0x1a4u32) }
+        let ro_link = "$dir/readonly-link"
+        std.sys.Fs.symlink(ro_target, ro_link)?
+        let ro_copy = "$dir/readonly-copy"
+        copy_file(ro_link, ro_copy)?
+        defer { let _ = try chmod_path(ro_copy, 0x1a4u32) }
+        assert(std.sys.Fs.read_text(ro_copy)? == "read-only-body")
+        let ro_src_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ro_target))?
+        let ro_dst_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ro_copy))?
+        assert(ro_src_st.mode == ro_dst_st.mode)
+
+        // /bin/sh (often a symlink to bash/dash) when present and a regular file.
+        let sh_is_file = try {
+            let sh_stat_json = stat_json("/bin/sh")?
+            str_contains(sh_stat_json, "\"isFile\":true")
+        } catch {
+            e => match e { _ => false },
+        }
+        if sh_is_file {
+            let sh_copy = "$dir/sh-copy"
+            copy_file("/bin/sh", sh_copy)?
+            let sh_src = std.sys.Fs.read("/bin/sh")?
+            let sh_dst = std.sys.Fs.read(sh_copy)?
+            assert(sh_src.len() == sh_dst.len())
+            let same = true
+            for i in 0..sh_src.len() {
+                if sh_src[i] != sh_dst[i] {
+                    same = false
+                    break
+                }
+            }
+            assert(same)
+            let sh_src_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/bin/sh"))?
+            let sh_dst_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sh_copy))?
+            assert(sh_src_st.mode == sh_dst_st.mode)
+        }
+
+        // Directories and symlinks to directories are rejected.
+        let subdir = "$dir/subdir"
+        std.sys.Fs.create_dir(subdir)?
+        let copy_dir = try {
+            copy_file(subdir, "$dir/dir-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dir)
+
+        let dir_link = "$dir/subdir-link"
+        std.sys.Fs.symlink(subdir, dir_link)?
+        let copy_dirlink = try {
+            copy_file(dir_link, "$dir/dirlink-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dirlink)
+
+        let dangling = "$dir/dangling"
+        std.sys.Fs.symlink("$dir/no-such-target", dangling)?
+        let copy_dangling = try {
+            copy_file(dangling, "$dir/dangling-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dangling)
+
+        // Self-copies are rejected, directly and via a symlink to the source.
+        let copy_self = try {
+            copy_file(regular, regular)?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_self)
+
+        let copy_self_link = try {
+            copy_file(exe_link, exe_target)?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_self_link)
+
+        // A symlink at the destination is rejected.
+        let dst_target = "$dir/dst-target.txt"
+        std.sys.Fs.write(dst_target, str_bytes("dst-body"))?
+        let dst_link = "$dir/dst-link"
+        std.sys.Fs.symlink(dst_target, dst_link)?
+        let copy_dst_link = try {
+            copy_file(regular, dst_link)?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_dst_link)
+
+        // Relative symlink to a regular file is followed.
+        let relative_link = "$dir/relative-link"
+        std.sys.Fs.symlink("regular.txt", relative_link)?
+        let relative_copy = "$dir/relative-copy.txt"
+        copy_file(relative_link, relative_copy)?
+        assert(std.sys.Fs.read_text(relative_copy)? == "regular-body")
+
+        // Chained symlink (link2 -> link1 -> target) is followed.
+        let chain1 = "$dir/chain1"
+        std.sys.Fs.symlink(regular, chain1)?
+        let chain2 = "$dir/chain2"
+        std.sys.Fs.symlink(chain1, chain2)?
+        let chain_copy = "$dir/chain-copy.txt"
+        copy_file(chain2, chain_copy)?
+        assert(std.sys.Fs.read_text(chain_copy)? == "regular-body")
+
+        // Symlink cycle is rejected.
+        let cycle_a = "$dir/cycle-a"
+        let cycle_b = "$dir/cycle-b"
+        std.sys.Fs.symlink(cycle_b, cycle_a)?
+        std.sys.Fs.symlink(cycle_a, cycle_b)?
+        let copy_cycle = try {
+            copy_file(cycle_a, "$dir/cycle-copy")?
+            false
+        } catch {
+            e => match e { .IoFailed { .. } => true, _ => false },
+        }
+        assert(copy_cycle)
+
+        // Devices (e.g. /dev/null) are not regular files and are rejected.
+        let devnull_exists = std.sys.Fs.exists("/dev/null") catch { std.sys.IoError { .. } => false }
+        if devnull_exists {
+            let copy_devnull = try {
+                copy_file("/dev/null", "$dir/devnull-copy")?
+                false
+            } catch {
+                e => match e { .IoFailed { .. } => true, _ => false },
+            }
+            assert(copy_devnull)
+        }
     }
 }
 

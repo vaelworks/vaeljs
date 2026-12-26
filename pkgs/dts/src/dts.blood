@@ -83,7 +83,7 @@ pub fn core_files(profile: Profile) -> Vec<DtsFile> {
 declare module "vael:assert" {
   export class AssertionError extends Error {}
   export function assert(cond: unknown, message?: string): asserts cond;
-  export function assertEquals<T>(actual: T, expected: T, message?: string): void;
+  export function strictEquals(actual: unknown, expected: unknown, message?: string): void;
 }
 """,
     })

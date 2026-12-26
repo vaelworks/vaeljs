@@ -94,7 +94,7 @@ test "LspServer lifecycle tracks didOpen, didChange, and didClose" {
 test "LspServer position-aware hover resolves vael:*, node:*, local declarations, and null" {
     let srv = LspServer.new()
     let uri = "file:///workspace/hover.ts"
-    let doc_json = "import { assertEquals } from \\\"vael:assert\\\";\\nimport { join } from \\\"vael:path\\\";\\nimport { readFileSync } from \\\"node:fs\\\";\\nimport { createHash } from \\\"node:crypto\\\";\\nexport async function fetchData(id: number): Promise<string> { return \\\"ok\\\"; }\\nconst MAX_RETRIES: number = 3;\\nclass SessionStore {}\\nfetchData(MAX_RETRIES);\\nconst s = new SessionStore();\\nunknownSymbol();"
+    let doc_json = "import { strictEquals } from \\\"vael:assert\\\";\\nimport { join } from \\\"vael:path\\\";\\nimport { readFileSync } from \\\"node:fs\\\";\\nimport { createHash } from \\\"node:crypto\\\";\\nexport async function fetchData(id: number): Promise<string> { return \\\"ok\\\"; }\\nconst MAX_RETRIES: number = 3;\\nclass SessionStore {}\\nfetchData(MAX_RETRIES);\\nconst s = new SessionStore();\\nunknownSymbol();"
     let _ = srv.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"text\":\"$doc_json\"}}}")
 
     // Hover on "vael:assert" -> real .d.ts from vaeljs.dts
@@ -102,7 +102,7 @@ test "LspServer position-aware hover resolves vael:*, node:*, local declarations
     assert(hov_assert.contains("\"id\":20"))
     assert(hov_assert.contains("vael:assert"))
     assert(hov_assert.contains("AssertionError"))
-    assert(hov_assert.contains("assertEquals"))
+    assert(hov_assert.contains("strictEquals"))
 
     // Hover on "vael:path" -> real .d.ts from vaeljs.dts
     let hov_path = srv.handle_message("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":1,\"character\":25}}}") ?? ""

@@ -22,7 +22,7 @@ test "vjs CLI handles run, check, info, types --out, test, and --deny-all via Me
                 std.sys.Fs.make_dir_all("/cli")?
                 std.sys.write_text("/cli/ok.ts", "import { join } from 'vael:path';\nexport const p: string = join('a', 'b');\n")?
                 std.sys.write_text("/cli/bad.ts", "enum Bad { A }\n")?
-                std.sys.write_text("/cli/unit.test.ts", "import { test } from 'vael:test';\nimport { assertEquals } from 'vael:assert';\ntest('math', () => assertEquals(2 + 2, 4));\n")?
+                std.sys.write_text("/cli/unit.test.ts", "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\ntest('math', () => strictEquals(2 + 2, 4));\n")?
 
                 assert(run_cli(neotales.args.Args.from_vec(["run", "/cli/ok.ts"])) == 0u8)
                 assert(run_cli(neotales.args.Args.from_vec(["run", "--deny-all", "/cli/ok.ts"])) == 1u8)
@@ -225,12 +225,12 @@ test "vjs test runs .js, .mjs, .ts, .mts, and .vts files, reports failures, and 
         provide { std.sys.MemFs } {
             provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/t")?
-                let passing = "import { test } from 'vael:test';\nimport { assertEquals } from 'vael:assert';\ntest('alpha passes', () => assertEquals(2 + 2, 4));\n"
+                let passing = "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\ntest('alpha passes', () => strictEquals(2 + 2, 4));\n"
                 std.sys.write_text("/t/pass.js", passing)?
                 std.sys.write_text("/t/pass.mjs", passing)?
-                std.sys.write_text("/t/pass.ts", "import { test } from 'vael:test';\nimport { assertEquals } from 'vael:assert';\nconst n: number = 4;\ntest('alpha passes', () => assertEquals(2 + 2, n));\n")?
+                std.sys.write_text("/t/pass.ts", "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\nconst n: number = 4;\ntest('alpha passes', () => strictEquals(2 + 2, n));\n")?
                 std.sys.write_text("/t/pass.mts", passing)?
-                std.sys.write_text("/t/pass.vts", "import { test } from 'vael:test';\nimport { assertEquals } from 'vael:assert';\nconst n: number = 4;\ntest('alpha passes', () => assertEquals(2 + 2, n));\n")?
+                std.sys.write_text("/t/pass.vts", "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\nconst n: number = 4;\ntest('alpha passes', () => strictEquals(2 + 2, n));\n")?
 
                 assert(run_cli(neotales.args.Args.from_vec(["test", "/t/pass.js"])) == 0u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "/t/pass.mjs"])) == 0u8)
@@ -239,7 +239,7 @@ test "vjs test runs .js, .mjs, .ts, .mts, and .vts files, reports failures, and 
                 assert(run_cli(neotales.args.Args.from_vec(["test", "/t/pass.vts"])) == 0u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "/t/pass.js", "/t/pass.mjs"])) == 0u8)
 
-                std.sys.write_text("/t/mixed.js", "import { test } from 'vael:test';\nimport { assertEquals } from 'vael:assert';\ntest('good case', () => assertEquals(2 + 2, 4));\ntest('bad case', () => assertEquals(1, 2));\n")?
+                std.sys.write_text("/t/mixed.js", "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\ntest('good case', () => strictEquals(2 + 2, 4));\ntest('bad case', () => strictEquals(1, 2));\n")?
                 assert(run_cli(neotales.args.Args.from_vec(["test", "/t/mixed.js"])) == 1u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "--filter", "good", "/t/mixed.js"])) == 0u8)
                 assert(run_cli(neotales.args.Args.from_vec(["test", "--filter=good", "/t/mixed.js"])) == 0u8)

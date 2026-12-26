@@ -260,8 +260,17 @@ pub fn rename_path(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Copies the file contents from `src` to `dst`.
+/// Follows symbolic links on `src`: a symlink to a regular file (such as
+/// `/bin/sh`) copies the target's bytes and mode, because `src` is resolved
+/// via `std.sys.Fs.resolve` before `std.sys.Fs.copy_file`, which itself never
+/// follows symlinks at either end. Because `copy_file` follows symbolic links
+/// on `src`, callers enforcing path allow-lists must check the resolved source
+/// path before calling `copy_file`. Directories, symlinks to directories,
+/// dangling symlinks, and non-regular files (FIFOs/devices) fail with
+/// `Error.IoFailed`.
 pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
-    let _ = std.sys.Fs.copy_file(src, dst) catch { e => fail io_failed("copy_file", e) }
+    let resolved = std.sys.Fs.resolve(src) catch { e => fail io_failed("copy_file", e) }
+    let _ = std.sys.Fs.copy_file(resolved, dst) catch { e => fail io_failed("copy_file", e) }
 }
 
 priv fn validate_path_input(s: str, label: str, max_len: u64) fails { Error } {
