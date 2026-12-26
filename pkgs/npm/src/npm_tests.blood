@@ -31,3 +31,392 @@ test "semver matching and highest-version selection via upstream Blood semver" {
     let picked = select_highest_matching(["3.22.0", "3.23.1", "3.24.2", "4.0.0"], "^3.23.0")?
     assert(picked == .Some("3.24.2"))
 }
+
+test "resolve_package_export_with_conditions honours node/import/require and custom condition order" {
+    let pkg = "{\"exports\":{\".\":{\"require\":\"./cjs.js\",\"default\":\"./def.js\",\"module\":\"./mod.js\",\"import\":\"./esm.mjs\",\"node\":\"./node.mjs\"}}}"
+    assert(resolve_package_export(pkg, .None) == .Some("./node.mjs"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["node", "import", "module", "default", "require"]) == .Some("./node.mjs"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["import", "default"]) == .Some("./esm.mjs"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["require"]) == .Some("./cjs.js"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["default", "require"]) == .Some("./def.js"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["require", "default"]) == .Some("./cjs.js"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["browser"]) == .None)
+    assert(resolve_package_export_with_conditions(pkg, .None, []) == .None)
+
+    let nested = "{\"exports\":{\".\":{\"import\":{\"node\":\"./esm/node.mjs\",\"default\":\"./esm/def.mjs\"},\"require\":\"./cjs.js\"},\"./sub\":{\"import\":{\"module\":\"./esm/sub.mjs\"},\"default\":\"./def/sub.js\"}}}"
+    assert(resolve_package_export(nested, .None) == .Some("./esm/node.mjs"))
+    assert(resolve_package_export_with_conditions(nested, .None, ["import", "default"]) == .Some("./esm/def.mjs"))
+    assert(resolve_package_export(nested, .Some("sub")) == .Some("./esm/sub.mjs"))
+
+    let req_nested = "{\"exports\":{\".\":{\"node\":{\"require\":\"./node/cjs.cjs\",\"import\":\"./node/esm.mjs\"},\"default\":\"./def.js\"}}}"
+    assert(resolve_package_export(req_nested, .None) == .Some("./node/esm.mjs"))
+    assert(resolve_package_export_with_conditions(req_nested, .None, ["require", "node"]) == .Some("./node/cjs.cjs"))
+}
+
+test "resolve_package_export handles array fallbacks and null blocking" {
+    let arr = "{\"exports\":{\".\":[\"../bad.js\",\"./also/../bad.js\",null,\"./good.js\"]}}"
+    assert(resolve_package_export(arr, .None) == .Some("./good.js"))
+
+    let arr_cond = "{\"exports\":{\".\":[{\"browser\":\"./browser.js\"},{\"import\":\"./esm.mjs\"},\"./fallback.js\"]}}"
+    assert(resolve_package_export(arr_cond, .None) == .Some("./esm.mjs"))
+    assert(resolve_package_export_with_conditions(arr_cond, .None, ["browser"]) == .Some("./browser.js"))
+
+    let arr_all_bad = "{\"exports\":{\".\":[null,\"../bad.js\"]}}"
+    assert(resolve_package_export(arr_all_bad, .None) == .None)
+
+    let null_block = "{\"exports\":{\".\":null,\"./*\":\"./dist/*.js\"}}"
+    assert(resolve_package_export(null_block, .None) == .None)
+    assert(resolve_package_export(null_block, .Some("foo")) == .Some("./dist/foo.js"))
+
+    let unsafe_direct = "{\"exports\":{\".\":{\"import\":\"../escape.js\",\"default\":\"./ok.js\"}}}"
+    assert(resolve_package_export(unsafe_direct, .None) == .None)
+
+    let nested_fallback = "{\"exports\":{\".\":{\"import\":{\"types\":\"./index.d.ts\"},\"default\":\"./fallback.js\"}}}"
+    assert(resolve_package_export(nested_fallback, .None) == .Some("./fallback.js"))
+}
+
+test "resolve_package_export handles wildcard exports with most-specific matching" {
+    let pkg = "{\"exports\":{\".\":\"./index.js\",\"./*\":\"./dist/*.js\",\"./lib/*.js\":\"./src/*.js\",\"./sub/*\":\"./dist/sub/*.mjs\"}}"
+    assert(resolve_package_export(pkg, .Some("utils")) == .Some("./dist/utils.js"))
+    assert(resolve_package_export(pkg, .Some("a/b")) == .Some("./dist/a/b.js"))
+    assert(resolve_package_export(pkg, .Some("./utils")) == .Some("./dist/utils.js"))
+    assert(resolve_package_export(pkg, .Some("lib/foo.js")) == .Some("./src/foo.js"))
+    assert(resolve_package_export(pkg, .Some("lib/foo")) == .Some("./dist/lib/foo.js"))
+    assert(resolve_package_export(pkg, .Some("sub/mod")) == .Some("./dist/sub/mod.mjs"))
+    // More specific wildcard prefixes win over "./*".
+    let specific = "{\"exports\":{\"./*\":\"./generic/*.js\",\"./lib/*\":\"./libspec/*.js\",\"./lib/deep/*\":\"./deep/*.js\"}}"
+    assert(resolve_package_export(specific, .Some("lib/deep/mod")) == .Some("./deep/mod.js"))
+    assert(resolve_package_export(specific, .Some("lib/mod")) == .Some("./libspec/mod.js"))
+    assert(resolve_package_export(specific, .Some("other")) == .Some("./generic/other.js"))
+
+    // Longest suffix breaks a prefix-length tie.
+    let tie = "{\"exports\":{\"./*\":\"./generic/*\",\"./*.js\":\"./js/*.js\"}}"
+    assert(resolve_package_export(tie, .Some("foo.js")) == .Some("./js/foo.js"))
+    assert(resolve_package_export(tie, .Some("foo")) == .Some("./generic/foo"))
+
+    // Wildcard targets may be conditional objects or arrays.
+    let cond_wild = "{\"exports\":{\"./*.js\":{\"import\":\"./esm/*.mjs\",\"default\":\"./cjs/*.cjs\"}}}"
+    assert(resolve_package_export(cond_wild, .Some("mod.js")) == .Some("./esm/mod.mjs"))
+    assert(resolve_package_export_with_conditions(cond_wild, .Some("mod.js"), ["require", "default"]) == .Some("./cjs/mod.cjs"))
+
+    let arr_wild = "{\"exports\":{\"./*\":[\"./bad/../x/*.js\",\"./ok/*.js\"]}}"
+    assert(resolve_package_export(arr_wild, .Some("mod")) == .Some("./ok/mod.js"))
+
+    // Traversal in the matched portion is rejected after substitution.
+    assert(resolve_package_export(pkg, .Some("a/../b")) == .None)
+    assert(resolve_package_export(pkg, .Some("../evil")) == .None)
+}
+
+test "resolve_package_export handles legacy trailing-slash prefix maps" {
+    let pkg = "{\"exports\":{\"./\":\"./dist/\"}}"
+    assert(resolve_package_export(pkg, .Some("foo.js")) == .Some("./dist/foo.js"))
+    assert(resolve_package_export(pkg, .Some("a/b.js")) == .Some("./dist/a/b.js"))
+
+    let lib_pkg = "{\"exports\":{\"./lib/\":\"./dist/lib/\",\"./other\":\"./other.js\"}}"
+    assert(resolve_package_export(lib_pkg, .Some("lib/foo.js")) == .Some("./dist/lib/foo.js"))
+    assert(resolve_package_export(lib_pkg, .Some("other")) == .Some("./other.js"))
+    assert(resolve_package_export(lib_pkg, .Some("missing.js")) == .None)
+
+    // Exact keys beat legacy prefixes.
+    let exact_first = "{\"exports\":{\"./lib/foo.js\":\"./exact.js\",\"./lib/\":\"./dist/\"}}"
+    assert(resolve_package_export(exact_first, .Some("lib/foo.js")) == .Some("./exact.js"))
+    assert(resolve_package_export(exact_first, .Some("lib/bar.js")) == .Some("./dist/bar.js"))
+
+    // Wildcard keys beat legacy prefixes.
+    let wild_first = "{\"exports\":{\"./*\":\"./wild/*\",\"./lib/\":\"./dist/\"}}"
+    assert(resolve_package_export(wild_first, .Some("lib/foo")) == .Some("./wild/lib/foo"))
+
+    // Conditional legacy targets ending in "/" get the remainder appended.
+    let cond_legacy = "{\"exports\":{\"./lib/\":{\"import\":\"./esm/lib/\",\"default\":\"./cjs/lib/\"}}}"
+    assert(resolve_package_export(cond_legacy, .Some("lib/foo.js")) == .Some("./esm/lib/foo.js"))
+    assert(resolve_package_export_with_conditions(cond_legacy, .Some("lib/foo.js"), ["require", "default"]) == .Some("./cjs/lib/foo.js"))
+
+    // Remainder traversal is rejected.
+    assert(resolve_package_export(pkg, .Some("a/../b")) == .None)
+}
+
+test "resolve_package_export exact null does not fall through to wildcards" {
+    let pkg = "{\"exports\":{\"./foo\":null,\"./*\":\"./dist/*.js\"}}"
+    assert(resolve_package_export(pkg, .Some("foo")) == .None)
+    assert(resolve_package_export(pkg, .Some("bar")) == .Some("./dist/bar.js"))
+}
+
+test "resolve_package_import handles exact, wildcard, conditional, array, and bare targets" {
+    let pkg = "{\"name\":\"demo\",\"imports\":{\"#foo\":\"./src/foo.js\",\"#lib/*\":\"./src/lib/*.js\",\"#cond\":{\"node\":\"./node.js\",\"default\":\"./def.js\"},\"#arr\":[\"../bad.js\",\"./ok.js\"],\"#bare\":\"lodash\",\"#bare-sub\":\"lodash/fp\",\"#scoped\":\"@scope/pkg/sub\",\"#node\":\"node:fs\",\"#node-sub\":\"node:fs/promises\",\"#wild-bare/*\":\"some-pkg/*\"}}"
+    let conds: Vec<str> = ["node", "import", "module", "default", "require"]
+    assert(resolve_package_import(pkg, "#foo", conds.view_of()) == .Some("./src/foo.js"))
+    assert(resolve_package_import(pkg, "#lib/util", conds.view_of()) == .Some("./src/lib/util.js"))
+    assert(resolve_package_import(pkg, "#lib/deep/util", conds.view_of()) == .Some("./src/lib/deep/util.js"))
+    assert(resolve_package_import(pkg, "#cond", conds.view_of()) == .Some("./node.js"))
+    assert(resolve_package_import(pkg, "#cond", ["default"]) == .Some("./def.js"))
+    assert(resolve_package_import(pkg, "#cond", ["browser"]) == .None)
+    assert(resolve_package_import(pkg, "#arr", conds.view_of()) == .Some("./ok.js"))
+    assert(resolve_package_import(pkg, "#bare", conds.view_of()) == .Some("lodash"))
+    assert(resolve_package_import(pkg, "#bare-sub", conds.view_of()) == .Some("lodash/fp"))
+    assert(resolve_package_import(pkg, "#scoped", conds.view_of()) == .Some("@scope/pkg/sub"))
+    assert(resolve_package_import(pkg, "#node", conds.view_of()) == .Some("node:fs"))
+    assert(resolve_package_import(pkg, "#node-sub", conds.view_of()) == .Some("node:fs/promises"))
+    assert(resolve_package_import(pkg, "#wild-bare/sub/path", conds.view_of()) == .Some("some-pkg/sub/path"))
+    assert(resolve_package_import(pkg, "#missing", conds.view_of()) == .None)
+    assert(resolve_package_import(pkg, "foo", conds.view_of()) == .None)
+    assert(resolve_package_import(pkg, "./foo", conds.view_of()) == .None)
+    assert(resolve_package_import("{\"name\":\"no-imports\"}", "#foo", conds.view_of()) == .None)
+    assert(resolve_package_import("{\"imports\":null}", "#foo", conds.view_of()) == .None)
+}
+
+test "resolve_package_import handles wildcard specificity and rejects unsafe targets" {
+    let pkg = "{\"imports\":{\"#*\":\"./generic/*.js\",\"#lib/*\":\"./lib/*.js\",\"#lib/deep/*\":\"./deep/*.js\"}}"
+    assert(resolve_package_import(pkg, "#lib/deep/mod", ["default"]) == .Some("./deep/mod.js"))
+    assert(resolve_package_import(pkg, "#lib/mod", ["default"]) == .Some("./lib/mod.js"))
+    assert(resolve_package_import(pkg, "#other", ["default"]) == .Some("./generic/other.js"))
+    assert(resolve_package_import(pkg, "#lib/../evil", ["default"]) == .None)
+
+    let bad_pkg = "{\"imports\":{\"#trav\":\"../evil.js\",\"#trav2\":\"./a/../b.js\",\"#abs\":\"/etc/passwd\",\"#bs\":\"a\\\\b\",\"#url\":\"https://example.invalid/x.js\"}}"
+    assert(resolve_package_import(bad_pkg, "#trav", ["default"]) == .None)
+    assert(resolve_package_import(bad_pkg, "#trav2", ["default"]) == .None)
+    assert(resolve_package_import(bad_pkg, "#abs", ["default"]) == .None)
+    assert(resolve_package_import(bad_pkg, "#bs", ["default"]) == .None)
+    assert(resolve_package_import(bad_pkg, "#url", ["default"]) == .None)
+    assert(resolve_package_import(bad_pkg, "#tr%2e%2e/x", ["default"]) == .None)
+}
+
+test "parse_package_entry_fields handles pretty-printed JSON and field preferences" {
+    let pretty = "{\n  \"name\": \"demo\",\n  \"module\": \"./esm/index.mjs\",\n  \"main\": \"./dist/index.js\"\n}"
+    let esm_first = parse_package_entry_fields(pretty, true)
+    assert(esm_first.len() == 2)
+    assert(esm_first[0] == "./esm/index.mjs")
+    assert(esm_first[1] == "./dist/index.js")
+
+    let cjs_first = parse_package_entry_fields(pretty, false)
+    assert(cjs_first.len() == 1)
+    assert(cjs_first[0] == "./dist/index.js")
+
+    let main_only = parse_package_entry_fields("{\"main\": \"./dist/index.js\"}", true)
+    assert(main_only.len() == 1)
+    assert(main_only[0] == "./dist/index.js")
+
+    let empty_module = parse_package_entry_fields("{\"module\":\"\",\"main\":\"./main.js\"}", true)
+    assert(empty_module.len() == 1)
+    assert(empty_module[0] == "./main.js")
+
+    let non_string = parse_package_entry_fields("{\"module\":42,\"main\":\"./main.js\"}", true)
+    assert(non_string.len() == 1)
+    assert(non_string[0] == "./main.js")
+
+    let neither = parse_package_entry_fields("{\"name\":\"demo\"}", true)
+    assert(neither.len() == 0)
+    let malformed = parse_package_entry_fields("{invalid json", true)
+    assert(malformed.len() == 0)
+    let empty_main = parse_package_entry_fields("{\"main\":\"\"}", false)
+    assert(empty_main.len() == 0)
+}
+
+test "normalize_bare_node_builtin maps bare builtins and rejects others" {
+    let positives: Vec<str> = ["assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2", "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls", "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib"]
+    for name in positives {
+        assert(is_bare_node_builtin(name))
+        assert(normalize_bare_node_builtin(name) == .Some("node:$name"))
+    }
+    assert(normalize_bare_node_builtin("fs") == .Some("node:fs"))
+    assert(normalize_bare_node_builtin("fs/promises") == .Some("node:fs/promises"))
+
+    let negatives: Vec<str> = ["", "node:fs", "node:assert/strict", "unknownthing", "fs/extra", "FS", "events/max", "assert/extra", "http3", "./fs", "/fs"]
+    for name in negatives {
+        assert(!is_bare_node_builtin(name))
+        assert(normalize_bare_node_builtin(name) == .None)
+    }
+}
+
+test "parse_bare_package_specifier handles bare, scoped, and subpath forms" {
+    assert(parse_bare_package_specifier("lodash") == .Some(("lodash", .None)))
+    assert(parse_bare_package_specifier("lodash/fp/map") == .Some(("lodash", .Some("fp/map"))))
+    assert(parse_bare_package_specifier("@scope/pkg") == .Some(("@scope/pkg", .None)))
+    assert(parse_bare_package_specifier("@scope/pkg/sub/path") == .Some(("@scope/pkg", .Some("sub/path"))))
+    assert(parse_bare_package_specifier("my-pkg.js/dist/index.mjs") == .Some(("my-pkg.js", .Some("dist/index.mjs"))))
+
+    if parse_bare_package_specifier("@acme/utils/deep/mod") is .Some(parsed) {
+        assert(parsed.0 == "@acme/utils")
+        assert(parsed.1 == .Some("deep/mod"))
+    } else {
+        assert(false)
+    }
+
+    let invalid_cases: Vec<str> = ["", ".", "..", "./foo", "../foo", "./", "../", "/", "#foo", "node:fs", "a:b", "pkg/../evil", "pkg/./x", "pkg//x", "pkg/", "@scope", "@scope/", "@/pkg", "@scope//sub", "@scope/pkg/", "UPPER", "BadCase/sub", "pkg/a\\b", "pkg/a%2fb", "pkg/a b", "pkg name", ".hidden", "_hidden/pkg"]
+    for bad in invalid_cases {
+        assert(parse_bare_package_specifier(bad) == .None)
+    }
+}
+
+test "parse_packument_version picks latest, tags, exact, and semver ranges" {
+    let pkg = "{\"dist-tags\":{\"latest\":\"2.0.0\",\"next\":\"1.9.0\"},\"versions\":{\"0.1.0\":{\"dist\":{}},\"1.0.0\":{\"dist\":{\"tarball\":\"./pkg-1.0.0.tgz\"}},\"1.2.0\":{\"dist\":{\"tarball\":\"./pkg-1.2.0.tgz\",\"integrity\":\"sha512-a\"}},\"1.2.5\":{\"dist\":{\"tarball\":\"./pkg-1.2.5.tgz\",\"integrity\":\"sha512-b\"},\"dependencies\":{\"left-pad\":\"^1.3.0\"}},\"1.9.0\":{\"dist\":{\"tarball\":\"./pkg-1.9.0.tgz\",\"integrity\":\"sha512-c\"},\"dependencies\":{\"alpha\":\"^1.0.0\",\"beta\":\"~2.0.0\"}},\"2.0.0\":{\"dist\":{\"tarball\":\"./pkg-2.0.0.tgz\",\"integrity\":\"sha512-d\"}},\"2.1.0\":{\"dist\":{\"tarball\":\"./pkg-2.1.0.tgz\",\"integrity\":\"sha512-e\"}}}}"
+
+    let latest = parse_packument_version(pkg, .None)
+    if latest is .Some(pv) {
+        assert(pv.version == "2.0.0")
+        assert(pv.tarball_url == "./pkg-2.0.0.tgz")
+        assert(pv.integrity == "sha512-d")
+        assert(pv.dependencies.len() == 0)
+    } else {
+        assert(false)
+    }
+
+    for req in ["", "*", "latest"] {
+        let picked = parse_packument_version(pkg, .Some(req.clone()))
+        if picked is .Some(pv) {
+            assert(pv.version == "2.0.0")
+        } else {
+            assert(false)
+        }
+    }
+
+    let tagged = parse_packument_version(pkg, .Some("next"))
+    if tagged is .Some(pv) {
+        assert(pv.version == "1.9.0")
+        assert(pv.tarball_url == "./pkg-1.9.0.tgz")
+        assert(pv.dependencies.len() == 2)
+        let dep0 = pv.dependencies[0]
+        let dep1 = pv.dependencies[1]
+        assert(dep0.0 == "alpha")
+        assert(dep0.1 == "^1.0.0")
+        assert(dep1.0 == "beta")
+        assert(dep1.1 == "~2.0.0")
+    } else {
+        assert(false)
+    }
+
+    let exact = parse_packument_version(pkg, .Some("1.2.5"))
+    if exact is .Some(pv) {
+        assert(pv.version == "1.2.5")
+        assert(pv.integrity == "sha512-b")
+        assert(pv.dependencies.len() == 1)
+    } else {
+        assert(false)
+    }
+
+    let caret = parse_packument_version(pkg, .Some("^1.2.0"))
+    if caret is .Some(pv) {
+        assert(pv.version == "1.9.0")
+    } else {
+        assert(false)
+    }
+
+    let union = parse_packument_version(pkg, .Some("^1 || ^2"))
+    if union is .Some(pv) {
+        assert(pv.version == "2.1.0")
+        assert(pv.tarball_url == "./pkg-2.1.0.tgz")
+    } else {
+        assert(false)
+    }
+
+    let wildcard = parse_packument_version(pkg, .Some("1.x"))
+    if wildcard is .Some(pv) {
+        assert(pv.version == "1.9.0")
+    } else {
+        assert(false)
+    }
+
+    let no_integrity = parse_packument_version(pkg, .Some("1.0.0"))
+    if no_integrity is .Some(pv) {
+        assert(pv.version == "1.0.0")
+        assert(pv.integrity == "")
+        assert(pv.dependencies.len() == 0)
+    } else {
+        assert(false)
+    }
+
+    assert(parse_packument_version(pkg, .Some("0.1.0")) == .None)
+    assert(parse_packument_version(pkg, .Some(">=3.0.0")) == .None)
+    assert(parse_packument_version("{\"versions\":{}}", .None) == .None)
+    assert(parse_packument_version("{invalid json", .None) == .None)
+}
+
+test "parse_packument_version falls back to latest for unparseable requirements" {
+    let pkg = "{\"dist-tags\":{\"latest\":\"1.2.5\"},\"versions\":{\"1.2.5\":{\"dist\":{\"tarball\":\"./pkg-1.2.5.tgz\"}},\"2.0.0\":{\"dist\":{\"tarball\":\"./pkg-2.0.0.tgz\"}}}}"
+    let picked = parse_packument_version(pkg, .Some("not-a-range-or-tag"))
+    if picked is .Some(pv) {
+        assert(pv.version == "1.2.5")
+    } else {
+        assert(false)
+    }
+    let ranged = parse_packument_version(pkg, .Some(">=1.0.0 <2.0.0"))
+    if ranged is .Some(pv) {
+        assert(pv.version == "1.2.5")
+    } else {
+        assert(false)
+    }
+}
+
+test "has_exports_field detects present, null, and absent exports" {
+    assert(has_exports_field("{\"exports\":{\".\":\"./index.js\"}}"))
+    assert(has_exports_field("{\"exports\":\"./index.js\"}"))
+    assert(has_exports_field("{\"exports\":null}"))
+    assert(has_exports_field("{\"name\":\"demo\",\"exports\":null}"))
+    assert(!has_exports_field("{\"name\":\"demo\"}"))
+    assert(!has_exports_field("{\"name\":\"demo\",\"imports\":{}}"))
+    assert(!has_exports_field("{invalid json"))
+    assert(!has_exports_field("[]"))
+    assert(!has_exports_field(""))
+}
+
+test "parse_package_entry_fields rejects unsafe relative paths" {
+    let bad_main: Vec<str> = ["../evil.js", "/etc/passwd", ".", "./", "./../evil.js", "a/../b.js", "a/./b.js", "a//b.js", "a/", "%2e%2e/evil.js", "%2fetc/passwd", "a%5cb", "a%00b"]
+    for bad in bad_main {
+        let parsed = parse_package_entry_fields("{\"main\":\"$bad\"}", false)
+        assert(parsed.len() == 0)
+    }
+    let bad_module = parse_package_entry_fields("{\"module\":\"../evil.js\",\"main\":\"./ok.js\"}", true)
+    assert(bad_module.len() == 1)
+    assert(bad_module[0] == "./ok.js")
+
+    let trav_module = parse_package_entry_fields("{\"module\":\"/etc/passwd\",\"main\":\"./ok.js\"}", true)
+    assert(trav_module.len() == 1)
+    assert(trav_module[0] == "./ok.js")
+
+    let bare = parse_package_entry_fields("{\"main\":\"dist/index.js\"}", false)
+    assert(bare.len() == 1)
+    assert(bare[0] == "dist/index.js")
+}
+
+test "conditional null blocks resolution without falling through" {
+    let pkg = "{\"exports\":{\".\":{\"import\":null,\"default\":\"./x.js\"}}}"
+    assert(resolve_package_export_with_conditions(pkg, .None, ["import", "default"]) == .None)
+    assert(resolve_package_export_with_conditions(pkg, .None, ["default"]) == .Some("./x.js"))
+    assert(resolve_package_export_with_conditions(pkg, .None, ["default", "import"]) == .Some("./x.js"))
+
+    let imp = "{\"imports\":{\"#foo\":{\"import\":null,\"default\":\"./x.js\"}}}"
+    assert(resolve_package_import(imp, "#foo", ["import", "default"]) == .None)
+    assert(resolve_package_import(imp, "#foo", ["default"]) == .Some("./x.js"))
+}
+
+test "wildcard exports and imports reject multiple stars and wrong prefixes" {
+    let multi = "{\"exports\":{\"./*/*.js\":\"./dist/*.js\"}}"
+    assert(resolve_package_export(multi, .Some("a/b.js")) == .None)
+
+    let multi_fallback = "{\"exports\":{\"./*/*.js\":\"./bad/*.js\",\"./*\":\"./ok/*\"}}"
+    assert(resolve_package_export(multi_fallback, .Some("a/b.js")) == .Some("./ok/a/b.js"))
+
+    let wrong_prefix = "{\"exports\":{\"*\":\"./dist/*.js\"}}"
+    assert(resolve_package_export(wrong_prefix, .Some("foo")) == .None)
+
+    let wrong_prefix2 = "{\"exports\":{\"foo/*\":\"./dist/*.js\"}}"
+    assert(resolve_package_export(wrong_prefix2, .Some("foo/bar")) == .None)
+
+    let imp_multi = "{\"imports\":{\"#*/*\":\"./src/*.js\"}}"
+    assert(resolve_package_import(imp_multi, "#a/b", ["default"]) == .None)
+
+    let imp_wrong = "{\"imports\":{\"./*\":\"./src/*.js\"}}"
+    assert(resolve_package_import(imp_wrong, "#foo", ["default"]) == .None)
+}
+
+test "legacy trailing-slash prefix requires a trailing-slash target" {
+    let pkg = "{\"exports\":{\"./lib/\":\"./dist\"}}"
+    assert(resolve_package_export(pkg, .Some("lib/foo.js")) == .None)
+
+    let cond_bad = "{\"exports\":{\"./lib/\":{\"import\":\"./esm/lib\",\"default\":\"./cjs/lib/\"}}}"
+    assert(resolve_package_export_with_conditions(cond_bad, .Some("lib/foo.js"), ["import", "default"]) == .None)
+    assert(resolve_package_export_with_conditions(cond_bad, .Some("lib/foo.js"), ["default"]) == .Some("./cjs/lib/foo.js"))
+
+    let cond_good = "{\"exports\":{\"./lib/\":{\"import\":\"./esm/lib/\",\"default\":\"./cjs/lib\"}}}"
+    assert(resolve_package_export(cond_good, .Some("lib/foo.js")) == .Some("./esm/lib/foo.js"))
+    assert(resolve_package_export_with_conditions(cond_good, .Some("lib/foo.js"), ["default"]) == .None)
+}
