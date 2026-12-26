@@ -1532,3 +1532,167 @@ test "lite_core parity: UDP handle isolation across runtimes, close/validation e
         }
     }
 }
+
+test "lite_core parity: op 47 UDP bind with reuse_port dual-binds same port" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                const s1 = JSON.parse(globalThis.__vael_op(47, "bind", "127.0.0.1", 0, true));
+                strictEqual(s1.id > 0, true);
+                strictEqual(s1.port > 0, true);
+                strictEqual(s1.family, "IPv4");
+
+                const s2 = JSON.parse(globalThis.__vael_op(47, "bind", "127.0.0.1", s1.port, true));
+                strictEqual(s2.id > 0, true);
+                strictEqual(s2.id !== s1.id, true);
+                strictEqual(s2.port, s1.port);
+
+                strictEqual(globalThis.__vael_op(47, "close", s2.id), true);
+                strictEqual(globalThis.__vael_op(47, "close", s1.id), true);
+                export const ok = true;
+                """,
+                "udp_reuse_port_v48_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+        }
+    }
+}
+
+test "lite_core parity: op 23 FFI callback trampoline sorts i64 array via libc qsort" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+
+                const buf = JSON.parse(globalThis.__vael_op(23, "__ptr:alloc", "40")).ptr;
+                const init = [5, 3, 1, 4, 2];
+                for (let i = 0; i < init.length; i++) {
+                  globalThis.__vael_op(23, "__ptr:write_i64", buf, String(i * 8), String(init[i]));
+                }
+
+                const cb = JSON.parse(globalThis.__vael_op(23, "__cb:alloc", "int32", "pointer,pointer"));
+                strictEqual(cb.slot >= 1 && cb.slot <= 64, true);
+                strictEqual(typeof cb.ptr, "string");
+                strictEqual(cb.ptr !== "0", true);
+
+                let calls = 0;
+                const dispatcher = (slot, argsJson) => {
+                  strictEqual(slot, cb.slot);
+                  calls += 1;
+                  const [pa, pb] = JSON.parse(argsJson);
+                  const a = BigInt(JSON.parse(globalThis.__vael_op(23, "__ptr:read_i64", String(pa), "0")).value);
+                  const b = BigInt(JSON.parse(globalThis.__vael_op(23, "__ptr:read_i64", String(pb), "0")).value);
+                  return a < b ? -1 : a > b ? 1 : 0;
+                };
+
+                globalThis.__vael_op(
+                  23,
+                  "",
+                  "qsort",
+                  "void",
+                  "pointer,uint64,uint64,pointer",
+                  "[" + buf + ",5,8," + cb.ptr + "]",
+                  dispatcher,
+                );
+
+                strictEqual(calls > 0, true);
+                const sorted = [];
+                for (let i = 0; i < 5; i++) {
+                  sorted.push(Number(JSON.parse(globalThis.__vael_op(23, "__ptr:read_i64", buf, String(i * 8))).value));
+                }
+                strictEqual(JSON.stringify(sorted), "[1,2,3,4,5]");
+
+                strictEqual(JSON.parse(globalThis.__vael_op(23, "__cb:free", cb.slot)).ok, true);
+                strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:free", buf)).ok, true);
+                export const ok = true;
+                """,
+                "ffi_cb_qsort_v48_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+        }
+    }
+}
+
+test "lite_core parity: op 42 live TCP listen, accept timeout, respond, and close" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+
+            let listen_ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                const listener = JSON.parse(globalThis.__vael_op(42, "tcp_listen", "127.0.0.1", 0));
+                strictEqual(listener.id > 0, true);
+                strictEqual(listener.port > 0, true);
+
+                // No client yet -> returns "null".
+                strictEqual(globalThis.__vael_op(42, "tcp_accept_http_timeout", listener.id, 15), "null");
+
+                export const listenerId = listener.id;
+                export const port = listener.port;
+                """,
+                "tcp_listen_v48_qjs.mjs",
+            )?
+            let parsed = std.json.Value.parse(listen_ns)?
+            let lid_val = parsed.get("listenerId") catch { std.NotFound { .. } => std.json.Value.Null }
+            let port_val = parsed.get("port") catch { std.NotFound { .. } => std.json.Value.Null }
+            let lid = (lid_val.as_f64() ?? 0.0).to_u64()
+            let port = (port_val.as_f64() ?? 0.0).to_u16()
+            assert(lid > 0u64 && port > 0u16)
+
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let req_wire = "POST /v48 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\nhello-tcp"
+            let req_bytes = std.bytes.Bytes.with_capacity(req_wire.len())
+            req_bytes.push_str(req_wire)
+            std.sys.Net.send(client, req_bytes.view_of())?
+
+            let serve_ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                const accRaw = globalThis.__vael_op(42, "tcp_accept_http_timeout", ${lid}, 1000);
+                strictEqual(accRaw !== "null", true);
+                const acc = JSON.parse(accRaw);
+                strictEqual(acc.connId > 0, true);
+                strictEqual(acc.method, "POST");
+                strictEqual(acc.path, "/v48");
+                strictEqual(acc.body, "hello-tcp");
+
+                const responded = globalThis.__vael_op(
+                  42,
+                  "tcp_respond_http",
+                  acc.connId,
+                  201,
+                  JSON.stringify({ "X-V48": "lite" }),
+                  "echo:" + acc.body,
+                );
+                strictEqual(responded, true);
+                strictEqual(globalThis.__vael_op(42, "tcp_close", ${lid}), true);
+                export const ok = true;
+                """,
+                "tcp_serve_v48_qjs.mjs",
+            )?
+            assert(serve_ns == "{\"ok\":true}")
+
+            let resp_buf = std.bytes.Bytes.with_capacity(512u64)
+            while true {
+                let n = std.sys.Net.recv_upto(client, mut resp_buf, 512u64)?
+                if n == 0u64 {
+                    break
+                }
+            }
+            let resp_text = resp_buf.to_str() ?? ""
+            assert(resp_text.starts_with("HTTP/1.1 201 Created\r\n"))
+            assert(resp_text.contains("X-V48: lite\r\n"))
+            assert(resp_text.ends_with("\r\n\r\necho:hello-tcp"))
+        }
+    }
+}

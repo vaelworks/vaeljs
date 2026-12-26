@@ -98,6 +98,27 @@ pub extern service Native {
     priv fn copy_memory(dst: u64, src: u64, len: std.ffi.CSize) -> i32 = "vael_ffi_copy_memory"
     priv fn alloc(len: std.ffi.CSize, mut out_ptr: u64) -> i32 = "vael_ffi_alloc"
     priv fn free(ptr: u64) = "vael_ffi_free"
+
+    priv fn cb_alloc(
+        owner_id: u64,
+        ret_tag: u8,
+        arg_tags: [u8],
+        argc: u32,
+        dispatch_fn: Option<std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>>,
+        user_ctx: Option<std.ffi.MutPtr<u8>>,
+        mut out_slot_id: u32,
+        mut out_fn_ptr: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_cb_alloc"
+    priv fn cb_free(owner_id: u64, slot_id: u32) -> i32 = "vael_ffi_cb_free"
+    priv fn cb_free_by_ptr(owner_id: u64, fn_ptr: u64) -> i32 = "vael_ffi_cb_free_by_ptr"
+    priv fn cb_free_for_owner(owner_id: u64) = "vael_ffi_cb_free_for_owner"
+    priv fn cb_push_dispatcher(
+        dispatch_fn: Option<std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>>,
+        user_ctx: Option<std.ffi.MutPtr<u8>>,
+    ) -> i32 = "vael_ffi_cb_push_dispatcher"
+    priv fn cb_pop_dispatcher() = "vael_ffi_cb_pop_dispatcher"
 }
 
 /// One C ABI type accepted by `vael:ffi` / `node:ffi`.
@@ -1229,4 +1250,136 @@ pub fn ptr_op_json(req: FfiPtrOp) -> str needs { Native } fails { FfiError } {
         }
         _ => fail FfiError.InvalidArgValue { detail: "unknown FFI pointer operation '$sub_op'" },
     }
+}
+
+/// C-ABI wrapper for a Blood `@c_fn` callback dispatcher invoked from `ffi_shim.c`.
+@derive(Copy)
+pub struct FfiCallbackDispatchFn {
+    pub raw: std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>,
+}
+
+/// Handle to an allocated native FFI callback trampoline slot.
+@derive(Copy, Eq, Show)
+pub struct FfiCallbackHandle {
+    pub slot_id: u32,
+    pub fn_ptr: u64,
+}
+
+/// Allocates a native FFI callback trampoline slot backed by the active thread-local host dispatcher.
+pub fn register_callback(
+    allow: bool,
+    owner_id: u64,
+    ret_type_name: str,
+    arg_types_csv: str,
+) -> FfiCallbackHandle needs { Native } fails { FfiError } {
+    let null_fn = FfiCallbackDispatchFn {
+        raw: std.ffi.CFn.null<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>(),
+    }
+    let null_ctx = std.ffi.MutPtr.null<u8>()
+    register_callback_with_fn(allow, owner_id, ret_type_name, arg_types_csv, null_fn, null_ctx)?
+}
+
+/// Allocates a native FFI callback trampoline slot with an explicit C dispatcher function and context.
+/// When `dispatch_fn.raw` is null, invocations fall back to the active thread-local dispatcher stack.
+pub fn register_callback_with_fn(
+    allow: bool,
+    owner_id: u64,
+    ret_type_name: str,
+    arg_types_csv: str,
+    dispatch_fn: FfiCallbackDispatchFn,
+    user_ctx: std.ffi.MutPtr<u8>,
+) -> FfiCallbackHandle needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let ret_ty = FfiType.parse(ret_type_name.trim())?
+    if ret_ty == .Float || ret_ty == .Double {
+        fail FfiError.InvalidArgValue { detail: "float/double FFI callbacks are not supported in zero-dep mode" }
+    }
+    let arg_tags = Vec.new<u8>()
+    let csv = arg_types_csv.trim()
+    if !csv.is_empty() {
+        for part in csv.split(",") {
+            let arg_ty = FfiType.parse(part.trim())?
+            if arg_ty == .Void {
+                fail FfiError.InvalidArgValue { detail: "void is not valid as an FFI callback argument type" }
+            }
+            if arg_ty == .Float || arg_ty == .Double {
+                fail FfiError.InvalidArgValue { detail: "float/double FFI callbacks are not supported in zero-dep mode" }
+            }
+            arg_tags.push(type_tag(arg_ty))
+        }
+    }
+    let argc = arg_tags.len()
+    if argc > 8u64 {
+        fail FfiError.OutOfRange { detail: "FFI callback exceeds supported argument count (max 8)" }
+    }
+    if argc == 0u64 {
+        arg_tags.push(0u8)
+    }
+
+    let slot_id: u32 = 0u32
+    let fn_ptr: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let fn_opt: Option<std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>> =
+        if dispatch_fn.raw.is_null() { .None } else { .Some(dispatch_fn.raw) }
+    let ctx_opt: Option<std.ffi.MutPtr<u8>> =
+        if user_ctx.is_null() { .None } else { .Some(user_ctx) }
+
+    let rc = Native.cb_alloc(
+        owner_id,
+        type_tag(ret_ty),
+        arg_tags.view_of(),
+        argc.to_u32(),
+        fn_opt,
+        ctx_opt,
+        mut slot_id,
+        mut fn_ptr,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc == -2i32 {
+        fail FfiError.OutOfRange { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+    if rc != 0i32 {
+        fail FfiError.CallFailed { detail: bytes_to_str(err_buf.view_of(), err_len.to_u64()) }
+    }
+    FfiCallbackHandle { slot_id, fn_ptr }
+}
+
+/// Unregisters a callback trampoline slot by `slot_id` if owned by `owner_id`.
+pub fn unregister_callback(owner_id: u64, slot_id: u32) needs { Native } fails { FfiError } {
+    if Native.cb_free(owner_id, slot_id) != 0i32 {
+        fail FfiError.InvalidArgValue { detail: "Callback not found" }
+    }
+}
+
+/// Unregisters a callback trampoline slot by its function pointer address `fn_ptr` if owned by `owner_id`.
+pub fn unregister_callback_by_ptr(owner_id: u64, fn_ptr: u64) needs { Native } fails { FfiError } {
+    if Native.cb_free_by_ptr(owner_id, fn_ptr) != 0i32 {
+        fail FfiError.InvalidArgValue { detail: "Callback not found" }
+    }
+}
+
+/// Frees all active callback trampoline slots belonging to `owner_id`.
+pub fn free_callbacks_for_owner(owner_id: u64) needs { Native } {
+    Native.cb_free_for_owner(owner_id)
+}
+
+/// Pushes a host callback dispatcher onto the current thread's dispatcher stack.
+/// Returns `0` on success or `-1` if `dispatch_fn.raw` is null or the stack is full.
+pub fn push_callback_dispatcher(
+    dispatch_fn: FfiCallbackDispatchFn,
+    user_ctx: std.ffi.MutPtr<u8>,
+) -> i32 needs { Native } {
+    let fn_opt: Option<std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>> =
+        if dispatch_fn.raw.is_null() { .None } else { .Some(dispatch_fn.raw) }
+    let ctx_opt: Option<std.ffi.MutPtr<u8>> =
+        if user_ctx.is_null() { .None } else { .Some(user_ctx) }
+    Native.cb_push_dispatcher(fn_opt, ctx_opt)
+}
+
+/// Pops the top host callback dispatcher from the current thread's dispatcher stack.
+pub fn pop_callback_dispatcher() needs { Native } {
+    Native.cb_pop_dispatcher()
 }

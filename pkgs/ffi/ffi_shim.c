@@ -8,9 +8,12 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 #define VAEL_FFI_MAX_ARGS 64
+#define VAEL_FFI_MAX_CALLBACKS 64
+#define VAEL_FFI_MAX_DISPATCH_DEPTH 16
 
 enum {
     TY_VOID = 0,
@@ -484,4 +487,452 @@ int32_t vael_ffi_platform_json(
         *out_len = 0;
     }
     return 0;
+}
+
+/* ============================================================================
+ * 64-Slot C11 FFI Callback Trampoline Pool
+ * ========================================================================== */
+
+typedef int32_t (*vael_ffi_cb_dispatch_fn)(
+    uint32_t slot_id,
+    uint8_t ret_tag,
+    const uint8_t *args_json,
+    size_t args_json_len,
+    uint64_t *out_bits,
+    double *out_f64,
+    void *user_ctx
+);
+
+typedef struct {
+    uint8_t active;
+    uint8_t ret_tag;
+    uint32_t argc;
+    uint8_t arg_tags[8];
+    uint64_t owner_id;
+    vael_ffi_cb_dispatch_fn dispatch_fn;
+    void *user_ctx;
+} vael_ffi_cb_slot_t;
+
+typedef struct {
+    vael_ffi_cb_dispatch_fn fn;
+    void *user_ctx;
+} vael_ffi_cb_dispatcher_entry_t;
+
+typedef uint64_t (*vael_ffi_cb_trampoline_fn)(
+    uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+    uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7
+);
+
+static vael_ffi_cb_slot_t g_cb_slots[VAEL_FFI_MAX_CALLBACKS];
+
+static _Thread_local vael_ffi_cb_dispatcher_entry_t g_cb_dispatch_stack[VAEL_FFI_MAX_DISPATCH_DEPTH];
+static _Thread_local uint32_t g_cb_dispatch_depth = 0;
+
+#ifdef _WIN32
+static INIT_ONCE g_cb_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_cb_lock;
+
+static BOOL CALLBACK vael_ffi_cb_init_lock(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    InitializeCriticalSection(&g_cb_lock);
+    return TRUE;
+}
+
+static void vael_ffi_cb_lock(void) {
+    InitOnceExecuteOnce(&g_cb_lock_once, vael_ffi_cb_init_lock, NULL, NULL);
+    EnterCriticalSection(&g_cb_lock);
+}
+
+static void vael_ffi_cb_unlock(void) {
+    LeaveCriticalSection(&g_cb_lock);
+}
+#else
+static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void vael_ffi_cb_lock(void) {
+    pthread_mutex_lock(&g_cb_lock);
+}
+
+static void vael_ffi_cb_unlock(void) {
+    pthread_mutex_unlock(&g_cb_lock);
+}
+#endif
+
+int32_t vael_ffi_cb_push_dispatcher(vael_ffi_cb_dispatch_fn fn, void *user_ctx) {
+    if (!fn || g_cb_dispatch_depth >= VAEL_FFI_MAX_DISPATCH_DEPTH) {
+        return -1;
+    }
+    g_cb_dispatch_stack[g_cb_dispatch_depth].fn = fn;
+    g_cb_dispatch_stack[g_cb_dispatch_depth].user_ctx = user_ctx;
+    g_cb_dispatch_depth++;
+    return 0;
+}
+
+void vael_ffi_cb_pop_dispatcher(void) {
+    if (g_cb_dispatch_depth > 0) {
+        g_cb_dispatch_depth--;
+        g_cb_dispatch_stack[g_cb_dispatch_depth].fn = NULL;
+        g_cb_dispatch_stack[g_cb_dispatch_depth].user_ctx = NULL;
+    }
+}
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+    int overflow;
+} vael_ffi_json_buf_t;
+
+static void vael_ffi_jb_push_char(vael_ffi_json_buf_t *jb, char c) {
+    if (jb->len + 1 < jb->cap) {
+        jb->buf[jb->len++] = c;
+        jb->buf[jb->len] = '\0';
+    } else {
+        jb->overflow = 1;
+    }
+}
+
+static void vael_ffi_jb_push_str(vael_ffi_json_buf_t *jb, const char *s) {
+    while (*s) {
+        if (jb->len + 1 < jb->cap) {
+            jb->buf[jb->len++] = *s++;
+        } else {
+            jb->overflow = 1;
+            break;
+        }
+    }
+    if (jb->cap > 0) {
+        jb->buf[jb->len] = '\0';
+    }
+}
+
+static void vael_ffi_jb_push_json_cstr(vael_ffi_json_buf_t *jb, const char *s) {
+    vael_ffi_jb_push_char(jb, '"');
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (jb->overflow) {
+            return;
+        }
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') {
+            vael_ffi_jb_push_str(jb, "\\\"");
+        } else if (c == '\\') {
+            vael_ffi_jb_push_str(jb, "\\\\");
+        } else if (c == '\n') {
+            vael_ffi_jb_push_str(jb, "\\n");
+        } else if (c == '\r') {
+            vael_ffi_jb_push_str(jb, "\\r");
+        } else if (c == '\t') {
+            vael_ffi_jb_push_str(jb, "\\t");
+        } else if (c < 0x20) {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            vael_ffi_jb_push_str(jb, esc);
+        } else {
+            vael_ffi_jb_push_char(jb, (char)c);
+        }
+    }
+    vael_ffi_jb_push_char(jb, '"');
+}
+
+static uint64_t vael_ffi_cb_dispatch_slot(
+    uint32_t slot_id,
+    uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+    uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7
+) {
+    if (slot_id == 0 || slot_id > VAEL_FFI_MAX_CALLBACKS) {
+        return 0;
+    }
+
+    vael_ffi_cb_lock();
+    vael_ffi_cb_slot_t slot = g_cb_slots[slot_id - 1];
+    vael_ffi_cb_unlock();
+
+    if (!slot.active) {
+        return 0;
+    }
+
+    vael_ffi_cb_dispatch_fn fn = slot.dispatch_fn;
+    void *ctx = slot.user_ctx;
+    if (!fn) {
+        if (g_cb_dispatch_depth == 0) {
+            return 0;
+        }
+        fn = g_cb_dispatch_stack[g_cb_dispatch_depth - 1].fn;
+        ctx = g_cb_dispatch_stack[g_cb_dispatch_depth - 1].user_ctx;
+        if (!fn) {
+            return 0;
+        }
+    }
+
+    uintptr_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+    uint32_t argc = slot.argc <= 8 ? slot.argc : 8;
+
+    char json_buf[4096];
+    json_buf[0] = '\0';
+    vael_ffi_json_buf_t jb = { json_buf, sizeof(json_buf), 0, 0 };
+    vael_ffi_jb_push_char(&jb, '[');
+
+    for (uint32_t i = 0; i < argc; i++) {
+        if (i > 0) {
+            vael_ffi_jb_push_char(&jb, ',');
+        }
+        char num_buf[64];
+        switch (slot.arg_tags[i]) {
+            case TY_BOOL:
+                vael_ffi_jb_push_str(&jb, (args[i] & 0xff) ? "true" : "false");
+                break;
+            case TY_CHAR:
+            case TY_I8:
+                snprintf(num_buf, sizeof(num_buf), "%d", (int)(int8_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_U8:
+                snprintf(num_buf, sizeof(num_buf), "%u", (unsigned)(uint8_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_I16:
+                snprintf(num_buf, sizeof(num_buf), "%d", (int)(int16_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_U16:
+                snprintf(num_buf, sizeof(num_buf), "%u", (unsigned)(uint16_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_I32:
+                snprintf(num_buf, sizeof(num_buf), "%lld", (long long)(int32_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_U32:
+                snprintf(num_buf, sizeof(num_buf), "%llu", (unsigned long long)(uint32_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_I64:
+                snprintf(num_buf, sizeof(num_buf), "\"%lld\"", (long long)(int64_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_U64:
+            case TY_PTR:
+                snprintf(num_buf, sizeof(num_buf), "\"%llu\"", (unsigned long long)(uint64_t)args[i]);
+                vael_ffi_jb_push_str(&jb, num_buf);
+                break;
+            case TY_STR:
+                if (args[i] == 0) {
+                    vael_ffi_jb_push_str(&jb, "null");
+                } else {
+                    vael_ffi_jb_push_json_cstr(&jb, (const char *)args[i]);
+                }
+                break;
+            default:
+                vael_ffi_jb_push_str(&jb, "0");
+                break;
+        }
+    }
+    vael_ffi_jb_push_char(&jb, ']');
+    if (jb.overflow != 0) {
+        return 0;
+    }
+
+    uint64_t out_bits = 0;
+    double out_f64 = 0.0;
+    int32_t rc = fn(
+        slot_id,
+        slot.ret_tag,
+        (const uint8_t *)json_buf,
+        jb.len,
+        &out_bits,
+        &out_f64,
+        ctx
+    );
+    (void)out_f64;
+    if (rc != 0) {
+        return 0;
+    }
+
+    switch (slot.ret_tag) {
+        case TY_VOID: return 0;
+        case TY_BOOL: return (out_bits & 0xff) ? 1 : 0;
+        case TY_CHAR:
+        case TY_I8:   return (uint64_t)(int64_t)(int8_t)(out_bits & 0xff);
+        case TY_U8:   return (uint64_t)(uint8_t)(out_bits & 0xff);
+        case TY_I16:  return (uint64_t)(int64_t)(int16_t)(out_bits & 0xffff);
+        case TY_U16:  return (uint64_t)(uint16_t)(out_bits & 0xffff);
+        case TY_I32:  return (uint64_t)(int64_t)(int32_t)(out_bits & 0xffffffffu);
+        case TY_U32:  return (uint64_t)(uint32_t)(out_bits & 0xffffffffu);
+        default:      return out_bits;
+    }
+}
+
+#define VAEL_FFI_CB_TRAMPOLINE(N) \
+static uint64_t vael_ffi_cb_trampoline_##N( \
+    uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, \
+    uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7 \
+) { \
+    return vael_ffi_cb_dispatch_slot((uint32_t)((N) + 1), a0, a1, a2, a3, a4, a5, a6, a7); \
+}
+
+VAEL_FFI_CB_TRAMPOLINE(0)  VAEL_FFI_CB_TRAMPOLINE(1)  VAEL_FFI_CB_TRAMPOLINE(2)  VAEL_FFI_CB_TRAMPOLINE(3)
+VAEL_FFI_CB_TRAMPOLINE(4)  VAEL_FFI_CB_TRAMPOLINE(5)  VAEL_FFI_CB_TRAMPOLINE(6)  VAEL_FFI_CB_TRAMPOLINE(7)
+VAEL_FFI_CB_TRAMPOLINE(8)  VAEL_FFI_CB_TRAMPOLINE(9)  VAEL_FFI_CB_TRAMPOLINE(10) VAEL_FFI_CB_TRAMPOLINE(11)
+VAEL_FFI_CB_TRAMPOLINE(12) VAEL_FFI_CB_TRAMPOLINE(13) VAEL_FFI_CB_TRAMPOLINE(14) VAEL_FFI_CB_TRAMPOLINE(15)
+VAEL_FFI_CB_TRAMPOLINE(16) VAEL_FFI_CB_TRAMPOLINE(17) VAEL_FFI_CB_TRAMPOLINE(18) VAEL_FFI_CB_TRAMPOLINE(19)
+VAEL_FFI_CB_TRAMPOLINE(20) VAEL_FFI_CB_TRAMPOLINE(21) VAEL_FFI_CB_TRAMPOLINE(22) VAEL_FFI_CB_TRAMPOLINE(23)
+VAEL_FFI_CB_TRAMPOLINE(24) VAEL_FFI_CB_TRAMPOLINE(25) VAEL_FFI_CB_TRAMPOLINE(26) VAEL_FFI_CB_TRAMPOLINE(27)
+VAEL_FFI_CB_TRAMPOLINE(28) VAEL_FFI_CB_TRAMPOLINE(29) VAEL_FFI_CB_TRAMPOLINE(30) VAEL_FFI_CB_TRAMPOLINE(31)
+VAEL_FFI_CB_TRAMPOLINE(32) VAEL_FFI_CB_TRAMPOLINE(33) VAEL_FFI_CB_TRAMPOLINE(34) VAEL_FFI_CB_TRAMPOLINE(35)
+VAEL_FFI_CB_TRAMPOLINE(36) VAEL_FFI_CB_TRAMPOLINE(37) VAEL_FFI_CB_TRAMPOLINE(38) VAEL_FFI_CB_TRAMPOLINE(39)
+VAEL_FFI_CB_TRAMPOLINE(40) VAEL_FFI_CB_TRAMPOLINE(41) VAEL_FFI_CB_TRAMPOLINE(42) VAEL_FFI_CB_TRAMPOLINE(43)
+VAEL_FFI_CB_TRAMPOLINE(44) VAEL_FFI_CB_TRAMPOLINE(45) VAEL_FFI_CB_TRAMPOLINE(46) VAEL_FFI_CB_TRAMPOLINE(47)
+VAEL_FFI_CB_TRAMPOLINE(48) VAEL_FFI_CB_TRAMPOLINE(49) VAEL_FFI_CB_TRAMPOLINE(50) VAEL_FFI_CB_TRAMPOLINE(51)
+VAEL_FFI_CB_TRAMPOLINE(52) VAEL_FFI_CB_TRAMPOLINE(53) VAEL_FFI_CB_TRAMPOLINE(54) VAEL_FFI_CB_TRAMPOLINE(55)
+VAEL_FFI_CB_TRAMPOLINE(56) VAEL_FFI_CB_TRAMPOLINE(57) VAEL_FFI_CB_TRAMPOLINE(58) VAEL_FFI_CB_TRAMPOLINE(59)
+VAEL_FFI_CB_TRAMPOLINE(60) VAEL_FFI_CB_TRAMPOLINE(61) VAEL_FFI_CB_TRAMPOLINE(62) VAEL_FFI_CB_TRAMPOLINE(63)
+
+static const vael_ffi_cb_trampoline_fn g_cb_trampolines[VAEL_FFI_MAX_CALLBACKS] = {
+    vael_ffi_cb_trampoline_0,  vael_ffi_cb_trampoline_1,  vael_ffi_cb_trampoline_2,  vael_ffi_cb_trampoline_3,
+    vael_ffi_cb_trampoline_4,  vael_ffi_cb_trampoline_5,  vael_ffi_cb_trampoline_6,  vael_ffi_cb_trampoline_7,
+    vael_ffi_cb_trampoline_8,  vael_ffi_cb_trampoline_9,  vael_ffi_cb_trampoline_10, vael_ffi_cb_trampoline_11,
+    vael_ffi_cb_trampoline_12, vael_ffi_cb_trampoline_13, vael_ffi_cb_trampoline_14, vael_ffi_cb_trampoline_15,
+    vael_ffi_cb_trampoline_16, vael_ffi_cb_trampoline_17, vael_ffi_cb_trampoline_18, vael_ffi_cb_trampoline_19,
+    vael_ffi_cb_trampoline_20, vael_ffi_cb_trampoline_21, vael_ffi_cb_trampoline_22, vael_ffi_cb_trampoline_23,
+    vael_ffi_cb_trampoline_24, vael_ffi_cb_trampoline_25, vael_ffi_cb_trampoline_26, vael_ffi_cb_trampoline_27,
+    vael_ffi_cb_trampoline_28, vael_ffi_cb_trampoline_29, vael_ffi_cb_trampoline_30, vael_ffi_cb_trampoline_31,
+    vael_ffi_cb_trampoline_32, vael_ffi_cb_trampoline_33, vael_ffi_cb_trampoline_34, vael_ffi_cb_trampoline_35,
+    vael_ffi_cb_trampoline_36, vael_ffi_cb_trampoline_37, vael_ffi_cb_trampoline_38, vael_ffi_cb_trampoline_39,
+    vael_ffi_cb_trampoline_40, vael_ffi_cb_trampoline_41, vael_ffi_cb_trampoline_42, vael_ffi_cb_trampoline_43,
+    vael_ffi_cb_trampoline_44, vael_ffi_cb_trampoline_45, vael_ffi_cb_trampoline_46, vael_ffi_cb_trampoline_47,
+    vael_ffi_cb_trampoline_48, vael_ffi_cb_trampoline_49, vael_ffi_cb_trampoline_50, vael_ffi_cb_trampoline_51,
+    vael_ffi_cb_trampoline_52, vael_ffi_cb_trampoline_53, vael_ffi_cb_trampoline_54, vael_ffi_cb_trampoline_55,
+    vael_ffi_cb_trampoline_56, vael_ffi_cb_trampoline_57, vael_ffi_cb_trampoline_58, vael_ffi_cb_trampoline_59,
+    vael_ffi_cb_trampoline_60, vael_ffi_cb_trampoline_61, vael_ffi_cb_trampoline_62, vael_ffi_cb_trampoline_63
+};
+
+int32_t vael_ffi_cb_alloc(
+    uint64_t owner_id,
+    uint8_t ret_tag,
+    const uint8_t *arg_tags,
+    size_t arg_tags_len,
+    uint32_t argc,
+    vael_ffi_cb_dispatch_fn dispatch_fn,
+    void *user_ctx,
+    uint32_t *out_slot_id,
+    uint64_t *out_fn_ptr,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    if (owner_id == 0) {
+        write_err("invalid callback owner", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (!out_slot_id || !out_fn_ptr) {
+        write_err("null callback output pointer", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (argc > 8) {
+        write_err("FFI callback exceeds supported argument count (max 8)", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (!is_valid_type(ret_tag)) {
+        write_err("unsupported callback return type", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (is_float_type(ret_tag)) {
+        write_err("float/double FFI callbacks are not supported in zero-dep mode", err_buf, err_cap, err_len);
+        return -1;
+    }
+    if (argc > 0 && (!arg_tags || arg_tags_len < (size_t)argc)) {
+        write_err("missing callback argument tags", err_buf, err_cap, err_len);
+        return -1;
+    }
+    for (uint32_t i = 0; i < argc; i++) {
+        if (arg_tags[i] == TY_VOID) {
+            write_err("void is not valid in callback argument position", err_buf, err_cap, err_len);
+            return -1;
+        }
+        if (!is_valid_type(arg_tags[i])) {
+            write_err("unsupported callback argument type", err_buf, err_cap, err_len);
+            return -1;
+        }
+        if (is_float_type(arg_tags[i])) {
+            write_err("float/double FFI callbacks are not supported in zero-dep mode", err_buf, err_cap, err_len);
+            return -1;
+        }
+    }
+
+    vael_ffi_cb_lock();
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CALLBACKS; i++) {
+        if (!g_cb_slots[i].active) {
+            memset(&g_cb_slots[i], 0, sizeof(g_cb_slots[i]));
+            g_cb_slots[i].active = 1;
+            g_cb_slots[i].ret_tag = ret_tag;
+            g_cb_slots[i].argc = argc;
+            for (uint32_t j = 0; j < argc; j++) {
+                g_cb_slots[i].arg_tags[j] = arg_tags[j];
+            }
+            g_cb_slots[i].owner_id = owner_id;
+            g_cb_slots[i].dispatch_fn = dispatch_fn;
+            g_cb_slots[i].user_ctx = user_ctx;
+            vael_ffi_cb_unlock();
+
+            *out_slot_id = i + 1;
+            *out_fn_ptr = (uint64_t)(uintptr_t)g_cb_trampolines[i];
+            return 0;
+        }
+    }
+    vael_ffi_cb_unlock();
+
+    write_err("FFI callback pool exhausted (max 64)", err_buf, err_cap, err_len);
+    return -2;
+}
+
+int32_t vael_ffi_cb_free(uint64_t owner_id, uint32_t slot_id) {
+    if (slot_id == 0 || slot_id > VAEL_FFI_MAX_CALLBACKS) {
+        return -1;
+    }
+    vael_ffi_cb_lock();
+    vael_ffi_cb_slot_t *slot = &g_cb_slots[slot_id - 1];
+    if (!slot->active || slot->owner_id != owner_id) {
+        vael_ffi_cb_unlock();
+        return -1;
+    }
+    memset(slot, 0, sizeof(*slot));
+    vael_ffi_cb_unlock();
+    return 0;
+}
+
+int32_t vael_ffi_cb_free_by_ptr(uint64_t owner_id, uint64_t fn_ptr) {
+    if (fn_ptr == 0) {
+        return -1;
+    }
+    int32_t idx = -1;
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CALLBACKS; i++) {
+        if ((uint64_t)(uintptr_t)g_cb_trampolines[i] == fn_ptr) {
+            idx = (int32_t)i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        return -1;
+    }
+    vael_ffi_cb_lock();
+    vael_ffi_cb_slot_t *slot = &g_cb_slots[idx];
+    if (!slot->active || slot->owner_id != owner_id) {
+        vael_ffi_cb_unlock();
+        return -1;
+    }
+    memset(slot, 0, sizeof(*slot));
+    vael_ffi_cb_unlock();
+    return 0;
+}
+
+void vael_ffi_cb_free_for_owner(uint64_t owner_id) {
+    vael_ffi_cb_lock();
+    for (uint32_t i = 0; i < VAEL_FFI_MAX_CALLBACKS; i++) {
+        if (g_cb_slots[i].active && g_cb_slots[i].owner_id == owner_id) {
+            memset(&g_cb_slots[i], 0, sizeof(g_cb_slots[i]));
+        }
+    }
+    vael_ffi_cb_unlock();
 }
