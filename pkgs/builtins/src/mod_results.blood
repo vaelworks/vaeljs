@@ -2168,7 +2168,4 @@ export const partitionSync = __mod.partitionSync;
 export const step = __mod.step;
 export const tryCatch = __mod.tryCatch;
 export const tryCatchSync = __mod.tryCatchSync;
-// Backward-compatible aliases for tests/js/vael/core.test.js.
-export const err = __mod.fail;
-export const isErr = __mod.isFail;
 """

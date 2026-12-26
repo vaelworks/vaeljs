@@ -2039,11 +2039,6 @@ export function render(tmpl, data, options) {
   return _evalGoTemplateJs(nodes, dataObj, opts, null);
 }
 
-export function renderWithOptions(tmpl, opts = {}) {
-  const optsJson = typeof opts === "string" ? opts : JSON.stringify(opts ?? {});
-  return globalThis.__vael_op(41, "template", "render_with_options", String(tmpl), optsJson);
-}
-
 export function compile(source, options) {
   _validateString(source, "template source");
   const opts = _validateOptions(options);
@@ -2146,7 +2141,6 @@ const _defaultExport = _freeze({
   createTemplateSet,
   escapeHtml,
   render,
-  renderWithOptions,
 });
 export default _defaultExport;
 """
@@ -2188,38 +2182,6 @@ function _archiveIoError(err, label) {
     isNf ? "VAEL_ARCHIVE_NOT_FOUND" : "VAEL_ARCHIVE_IO_ERROR",
     label + (detail ? ": " + detail : ""),
   );
-}
-
-function encodeEntries(entries) {
-  return typeof entries === "string" ? entries : JSON.stringify(entries ?? []);
-}
-
-export function tarCreate(entries) {
-  return globalThis.__vael_op(41, "archive", "tar_create", encodeEntries(entries));
-}
-export function tarList(b64) {
-  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_list", String(b64)));
-}
-export function tarExtract(b64) {
-  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_extract", String(b64)));
-}
-export function tarGzCreate(entries) {
-  return globalThis.__vael_op(41, "archive", "tar_gz_create", encodeEntries(entries));
-}
-export function tarGzList(b64) {
-  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_gz_list", String(b64)));
-}
-export function tarGzExtract(b64) {
-  return JSON.parse(globalThis.__vael_op(41, "archive", "tar_gz_extract", String(b64)));
-}
-export function zipCreate(entries) {
-  return globalThis.__vael_op(41, "archive", "zip_create", encodeEntries(entries));
-}
-export function zipList(b64) {
-  return JSON.parse(globalThis.__vael_op(41, "archive", "zip_list", String(b64)));
-}
-export function zipExtract(b64) {
-  return JSON.parse(globalThis.__vael_op(41, "archive", "zip_extract", String(b64)));
 }
 
 function _normalizeFormat(fmt) {
@@ -4261,15 +4223,11 @@ const VALID_SPECIAL_FOLDERS = new Set([
 function _dirs() {
   return JSON.parse(globalThis.__vael_op(41, "os_dirs", "dirs"));
 }
-export function dirs() {
-  return _dirs();
-}
 export function homeDir() { return _dirs().home ?? null; }
 export function configDir() { return _dirs().config ?? null; }
 export function cacheDir() { return _dirs().cache ?? null; }
 export function dataDir() { return _dirs().data ?? null; }
 export function localDataDir() { return _dirs().dataLocal ?? null; }
-export function dataLocalDir() { return _dirs().dataLocal ?? null; }
 export function stateDir() { return _dirs().state ?? null; }
 export function tempDir() { return _dirs().temp ?? "/tmp"; }
 export function runtimeDir() { return _dirs().runtime ?? null; }
@@ -7090,13 +7048,7 @@ export async function connect() {
   throw _sshError("VAEL_SSH_CONNECT", "Failed to connect to SSH server at " + host + ":" + port);
 }
 
-export function parseConfig(text) {
-  return JSON.parse(globalThis.__vael_op(41, "ssh", "parse_config", String(text)));
-}
-export function resolveHost(text, host) {
-  return JSON.parse(globalThis.__vael_op(41, "ssh", "resolve_host", String(text), String(host)));
-}
-export function parsePubkey(line) {
+function parsePubkey(line) {
   return JSON.parse(globalThis.__vael_op(41, "ssh", "parse_pubkey", String(line)));
 }
 """

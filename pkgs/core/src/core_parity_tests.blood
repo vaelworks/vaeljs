@@ -59,33 +59,40 @@ test "core parity: vael:* builtins edge cases (results, resilience, concurrency,
 
         let ns = rt.eval_module(
             """
-            import { ok, err, isOk, isErr } from "vael:results";
+            import { ok, fail, isOk, isFail } from "vael:results";
             import { VaelError } from "vael:error";
             import { formatBytes } from "vael:fmt/bytes";
             import { formatDuration } from "vael:fmt/duration";
             import { stripAnsiCode } from "vael:fmt/strip-ansi-code";
             import { red, bold } from "vael:ansi";
-            import { chunk, unique } from "vael:slices";
-            import { camelCase, snakeCase, kebabCase } from "vael:strings";
+            import { slice, readonlySlice, isSlice } from "vael:slices";
+            import { trim, equalFold, startsWithFold, endsWithFold } from "vael:strings";
             import { retry } from "vael:resilience";
-            import { mapConcurrent } from "vael:concurrency";
+            import { map } from "vael:concurrency";
             import { strictEqual, deepStrictEqual } from "node:assert/strict";
 
             strictEqual(isOk(ok(1)), true);
-            strictEqual(isErr(err("boom")), true);
+            strictEqual(isFail(fail("boom")), true);
             const ve = new VaelError("E_TEST", "msg");
             strictEqual(ve.code, "E_TEST");
 
             strictEqual(formatBytes(0), "0 B");
-            strictEqual(formatBytes(1024 * 1024), "1.00 MB");
+            strictEqual(formatBytes(1000), "1 kB");
+            strictEqual(formatBytes(1000 * 1000), "1 MB");
             strictEqual(typeof formatDuration(1500), "string");
             strictEqual(stripAnsiCode(bold(red("alert"))), "alert");
 
-            deepStrictEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
-            deepStrictEqual(unique([1, 2, 2, 3, 1]), [1, 2, 3]);
-            strictEqual(camelCase("hello_world-test"), "helloWorldTest");
-            strictEqual(snakeCase("helloWorld"), "hello_world");
-            strictEqual(kebabCase("helloWorld"), "hello-world");
+            const view = slice([1, 2, 3, 4, 5], 1, 4);
+            strictEqual(view.length, 3);
+            strictEqual(view.at(0), 2);
+            strictEqual(view.at(2), 4);
+            strictEqual(isSlice(view), true);
+            strictEqual(isSlice(readonlySlice([1, 2, 3], 1, 3)), true);
+            strictEqual(isSlice([1, 2, 3]), false);
+            strictEqual(trim("  hello  "), "hello");
+            strictEqual(equalFold("Hello", "HELLO"), true);
+            strictEqual(startsWithFold("Hello World", "HELLO"), true);
+            strictEqual(endsWithFold("Hello World", "WORLD"), true);
 
             let attempts = 0;
             const val = await retry(async () => {
@@ -96,7 +103,7 @@ test "core parity: vael:* builtins edge cases (results, resilience, concurrency,
             strictEqual(val, "recovered");
             strictEqual(attempts, 3);
 
-            const mapped = await mapConcurrent([1, 2, 3, 4], async (n) => n * n, 2);
+            const mapped = await map([1, 2, 3, 4], async (n) => n * n, { concurrency: 2 });
             deepStrictEqual(mapped, [1, 4, 9, 16]);
 
             export const done = true;
@@ -332,7 +339,7 @@ test "core parity: vael:* ecosystem modules (template, html, archive, os/dirs, o
 
             // vael:template
             strictEqual(tmpl.render("Hello {{.name | upper}}!", { name: "vael" }), "Hello VAEL!");
-            strictEqual(tmpl.renderWithOptions("{{.x | quote}}", { data: { x: "ok" }, sprig: true, hermetic: true }), '"ok"');
+            strictEqual(tmpl.render("{{.x | quote}}", { x: "ok" }, { sprig: true, hermetic: true }), '"ok"');
             strictEqual(tmpl.escapeHtml("<b>&</b>"), "&lt;b&gt;&amp;&lt;/b&gt;");
 
             // vael:html
@@ -342,32 +349,31 @@ test "core parity: vael:* ecosystem modules (template, html, archive, os/dirs, o
             strictEqual(html.unescapeHtml(html.escapeHtml("<x>&'y'")), "<x>&'y'");
 
             // vael:archive
-            const entries = [{ name: "a.txt", content: "alpha" }, { name: "sub/b.txt", content: "beta" }];
-            const tarB64 = archive.tarCreate(entries);
-            strictEqual(archive.detectFormat(tarB64), "tar");
-            strictEqual(archive.tarList(tarB64).length, 2);
-            strictEqual(archive.tarExtract(tarB64)[0].content, "alpha");
+            const entries = [{ path: "a.txt", data: "alpha" }, { path: "sub/b.txt", data: "beta" }];
+            const tarBytes = archive.packBytesSync(entries, { format: "tar" });
+            strictEqual(archive.detectFormat(tarBytes), "tar");
+            strictEqual(archive.unpackBytesSync(tarBytes).length, 2);
+            strictEqual(new TextDecoder().decode(archive.unpackBytesSync(tarBytes)[0].data), "alpha");
 
-            const tgzB64 = archive.tarGzCreate(entries);
-            strictEqual(archive.detectFormat(tgzB64), "gzip");
-            strictEqual(archive.tarGzList(tgzB64).length, 2);
-            strictEqual(archive.tarGzExtract(tgzB64)[1].name, "sub/b.txt");
+            const tgzBytes = archive.packBytesSync(entries, { format: "tar.gz" });
+            strictEqual(archive.detectFormat(tgzBytes), "tar.gz");
+            strictEqual(archive.unpackBytesSync(tgzBytes).length, 2);
+            strictEqual(archive.unpackBytesSync(tgzBytes)[1].path, "sub/b.txt");
 
-            const zipB64 = archive.zipCreate(entries);
-            strictEqual(archive.detectFormat(zipB64), "zip");
-            strictEqual(archive.zipList(zipB64).length, 2);
-            strictEqual(archive.zipExtract(zipB64)[0].content, "alpha");
+            const zipBytes = archive.packBytesSync(entries, { format: "zip" });
+            strictEqual(archive.detectFormat(zipBytes), "zip");
+            strictEqual(archive.unpackBytesSync(zipBytes).length, 2);
+            strictEqual(new TextDecoder().decode(archive.unpackBytesSync(zipBytes)[0].data), "alpha");
 
             // vael:os/dirs
-            const allDirs = osDirs.dirs();
-            strictEqual(typeof allDirs.temp, "string");
             strictEqual(typeof osDirs.tempDir(), "string");
+            strictEqual(typeof osDirs.xdgDirs(), "object");
             strictEqual(typeof osDirs.specialFolder("Temp"), "string");
             strictEqual(osDirs.homeDir() === null || typeof osDirs.homeDir() === "string", true);
             strictEqual(osDirs.configDir() === null || typeof osDirs.configDir() === "string", true);
             strictEqual(osDirs.cacheDir() === null || typeof osDirs.cacheDir() === "string", true);
             strictEqual(osDirs.dataDir() === null || typeof osDirs.dataDir() === "string", true);
-            strictEqual(osDirs.dataLocalDir() === null || typeof osDirs.dataLocalDir() === "string", true);
+            strictEqual(osDirs.localDataDir() === null || typeof osDirs.localDataDir() === "string", true);
 
             // vael:os/env
             osEnv.set("VAEL_PARITY_K", "v123");
@@ -397,24 +403,12 @@ test "core parity: vael:* ecosystem modules (template, html, archive, os/dirs, o
             strictEqual(merged.redacted["db.password"], "***");
 
             // vael:ssh
-            const sshCfg = "Host prod-*\\n  User deploy\\n  Port 2222\\nHost *\\n  User fallback\\n";
-            strictEqual(ssh.parseConfig(sshCfg).length, 2);
-            const resolved = ssh.resolveHost(sshCfg, "prod-1");
-            strictEqual(resolved.user, "deploy");
-            strictEqual(resolved.port, "2222");
-            const pubBytes = new Uint8Array([
-              0, 0, 0, 11,
-              115, 115, 104, 45, 101, 100, 50, 53, 53, 49, 57,
-              0, 0, 0, 32,
-              0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-              16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-            ]);
-            let pubBin = "";
-            for (let i = 0; i < pubBytes.length; i++) pubBin += String.fromCharCode(pubBytes[i]);
-            const pubParsed = ssh.parsePubkey("ssh-ed25519 " + btoa(pubBin) + " dev@vael");
-            strictEqual(pubParsed.keyType, "ssh-ed25519");
-            strictEqual(pubParsed.comment, "dev@vael");
-            strictEqual(pubParsed.fingerprintSha256.startsWith("SHA256:"), true);
+            strictEqual(ssh.DEFAULT_CONNECT_TIMEOUT_MS, 15000);
+            strictEqual(ssh.DEFAULT_EXEC_TIMEOUT_MS, 30000);
+            strictEqual(ssh.MAX_COMMAND_BYTES, 32768);
+            strictEqual(ssh.MAX_OUTPUT_BYTES, 8388608);
+            strictEqual(typeof ssh.connect, "function");
+            strictEqual(typeof ssh.connectSync, "function");
 
             // vael:s3
             const presigned = s3.presignUrl({
@@ -481,20 +475,11 @@ test "core parity: vael:os, vael:crypto ext, Vael global registry, inspector/qui
             strictEqual(typeof vos.DEV_NULL, "string");
             strictEqual(typeof vos.EXE_EXT, "string");
 
-            // vael:crypto age + AES-GCM
-            const kp = vcrypto.ageKeygen();
-            strictEqual(kp.identity.startsWith("AGE-SECRET-KEY-1"), true);
-            strictEqual(kp.recipient.startsWith("age1"), true);
-            const ct = vcrypto.ageEncrypt(kp.recipient, "v12-secret");
-            strictEqual(vcrypto.ageDecrypt(kp.identity, ct), "v12-secret");
-
-            const gcmParams = {
-              keyHex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-              nonceHex: "0102030405060708090a0b0c",
-              aad: "v12",
-            };
-            const sealed = vcrypto.aesGcmEncrypt(gcmParams, "hello-gcm");
-            strictEqual(vcrypto.aesGcmDecrypt(gcmParams, sealed), "hello-gcm");
+            // vael:crypto envelope encrypt/decrypt
+            const envelopeKey = vcrypto.generateEnvelopeKey();
+            strictEqual(envelopeKey.length, 32);
+            const sealed = vcrypto.encrypt(envelopeKey, new TextEncoder().encode("hello-gcm"), new TextEncoder().encode("v12"));
+            strictEqual(new TextDecoder().decode(vcrypto.decrypt(envelopeKey, sealed, new TextEncoder().encode("v12"))), "hello-gcm");
 
             // node:inspector, node:inspector/promises, node:quic, vael:otel, vael:log, vael:chars, URLPattern
             strictEqual(typeof inspector.Session, "function");
@@ -628,7 +613,7 @@ test "core parity: host ops 42 (server) and 43 (napi) behavior and permission ga
 
             let tmplEnvDenied = false;
             try {
-              tmpl.renderWithOptions('{{env "HOME"}}', { data: {}, sprig: true, hermetic: false });
+              globalThis.__vael_op(41, 'template', 'render_with_options', '{{env "HOME"}}', JSON.stringify({ template: '{{env "HOME"}}', data: {}, sprig: true, hermetic: false }));
             } catch (e) {
               tmplEnvDenied = String(e).includes("VAEL_PERMISSION_DENIED");
             }
@@ -636,7 +621,7 @@ test "core parity: host ops 42 (server) and 43 (napi) behavior and permission ga
 
             let dirsDenied = false;
             try {
-              osDirs.dirs();
+              osDirs.homeDir();
             } catch (e) {
               dirsDenied = String(e).includes("VAEL_PERMISSION_DENIED");
             }
@@ -675,7 +660,7 @@ test "core parity: granular HostPermissionGate AllowList enforcement (read, writ
             let ns = rt.eval_module(
                 """
                 import { readTextFileSync, writeTextFileSync } from "vael:fs";
-                import { get as envGet } from "vael:env";
+                import { get as envGet } from "vael:os/env";
                 import { execSync } from "vael:exec";
                 import { strictEqual } from "node:assert/strict";
 

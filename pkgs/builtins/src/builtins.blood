@@ -2141,7 +2141,6 @@ pub fn all_builtin_modules() -> Vec<BuiltinModule> {
     mods.push(BuiltinModule { specifier: "vael:uuid/v7", source: MOD_UUID_V7_JS })
     mods.push(BuiltinModule { specifier: "vael:dotenv", source: MOD_DOTENV_JS })
     mods.push(BuiltinModule { specifier: "vael:fs", source: MOD_FS_JS })
-    mods.push(BuiltinModule { specifier: "vael:env", source: MOD_ENV_JS })
     mods.push(BuiltinModule { specifier: "vael:crypto", source: MOD_CRYPTO_JS })
     mods.push(BuiltinModule { specifier: "vael:os", source: MOD_OS_JS })
     mods.push(BuiltinModule { specifier: "vael:exec", source: MOD_EXEC_JS })
@@ -2261,7 +2260,6 @@ pub fn builtin_module_source(specifier: str) -> Option<str> {
         "vael:uuid/v7" => .Some(MOD_UUID_V7_JS),
         "vael:dotenv" => .Some(MOD_DOTENV_JS),
         "vael:fs" => .Some(MOD_FS_JS),
-        "vael:env" => .Some(MOD_ENV_JS),
         "vael:crypto" => .Some(MOD_CRYPTO_JS),
         "vael:os" => .Some(MOD_OS_JS),
         "vael:exec" => .Some(MOD_EXEC_JS),

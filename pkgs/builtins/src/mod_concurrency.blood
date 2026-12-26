@@ -3922,19 +3922,4 @@ export const scoped = __mod.scoped;
 export const sleep = __mod.sleep;
 export const timeout = __mod.timeout;
 
-// Backward-compatible bounded parallel map (used by tests/js/vael/async.test.js).
-export async function mapConcurrent(items, fn, concurrency = 4) {
-  const arr = Array.from(items);
-  const results = new Array(arr.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < arr.length) {
-      const idx = next++;
-      results[idx] = await fn(arr[idx], idx);
-    }
-  };
-  const n = Math.max(1, Math.min(concurrency, arr.length));
-  await Promise.all(Array.from({ length: n }, () => worker()));
-  return results;
-}
 """

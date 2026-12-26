@@ -4702,26 +4702,9 @@ function installVaelFmt(host) {
     const stripAnsiCodeMod = create(null);
     stripAnsiCodeMod.stripAnsiCode = fnStripAnsiCode;
 
-    const COMPAT_BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
-    function formatBytesCompat(bytes, optionsOrDecimals) {
-        if (optionsOrDecimals !== undefined && typeof optionsOrDecimals !== "number") {
-            return formatBytes(bytes, optionsOrDecimals);
-        }
-        if (!numberIsFinite(bytes) || bytes < 0) {
-            throw new NativeRangeError("bytes must be non-negative");
-        }
-        if (bytes === 0) return "0 B";
-        const decimals = optionsOrDecimals === undefined ? 2 : optionsOrDecimals;
-        const k = 1024;
-        const i = mathMin(mathFloor(mathLog(bytes) / mathLog(k)), COMPAT_BYTE_UNITS.length - 1);
-        const val = bytes / mathPow(k, i);
-        return (i === 0 ? toNativeString(bytes) : numberToFixed(val, decimals)) + " " + COMPAT_BYTE_UNITS[i];
-    }
-    const fnFormatBytesCompat = freeze(formatBytesCompat);
-
     const bytesMod = create(null);
     bytesMod.format = fnFormatBytes;
-    bytesMod.formatBytes = fnFormatBytesCompat;
+    bytesMod.formatBytes = fnFormatBytes;
 
     const durationMod = create(null);
     durationMod.format = fnFormatDuration;

@@ -1,13 +1,11 @@
 /// Engine-neutral ES module wrappers for native Blood host ops (`vael:uuid`,
-/// `vael:dotenv`, `vael:fs`, `vael:env`, `vael:crypto`, `vael:os`), backed by
+/// `vael:dotenv`, `vael:fs`, `vael:crypto`, `vael:os`), backed by
 /// the unified `__vael_op(op_id, ...)` host callback registered by `vaeljs.core`
 /// and `vaeljs.lite_core`.
 namespace vaeljs.builtins
 
 pub const MOD_UUID_JS: str = """
 const _TypeError = TypeError;
-const _String = String;
-const _Boolean = Boolean;
 const _DateNow = Date.now;
 const _MathFloor = Math.floor;
 const _MathRandom = Math.random;
@@ -89,10 +87,6 @@ export function v7() {
     + _hexByte(r[2]) + _hexByte(r[3]) + _hexByte(r[4]) + _hexByte(r[5]) + _hexByte(r[6]) + _hexByte(r[7]);
 }
 
-export function validate(s) {
-  if (_op !== null) return _Boolean(_op(3, _String(s)));
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(_String(s));
-}
 """
 
 pub const MOD_DOTENV_JS: str = """
@@ -2783,15 +2777,6 @@ export async function create(path) {
 
 """
 
-pub const MOD_ENV_JS: str = """
-export function get(key) {
-  const present = Boolean(globalThis.__vael_op(12, String(key)));
-  return present ? globalThis.__vael_op(11, String(key)) : undefined;
-}
-export function has(key) { return Boolean(globalThis.__vael_op(12, String(key))); }
-export default { get, has };
-"""
-
 pub const MOD_CRYPTO_JS: str = """
 const _defineProp = Object.defineProperty;
 const _getOwnNames = Object.getOwnPropertyNames;
@@ -4731,7 +4716,6 @@ export function blake2s(data, options) {
 }
 
 // --- Existing vael:crypto exports preserved ---
-export function sha256Hex(text) { return globalThis.__vael_op(13, String(text)); }
 export function randomBytes(n) {
   if (typeof n !== "number") throw new TypeError("randomBytes size must be a number");
   if (!Number.isInteger(n) || n < 0 || n > 64 * 1024 * 1024) {
@@ -4779,23 +4763,6 @@ export function randomInt(min, max) {
       return Number(BigInt(lo) + (val % range));
     }
   }
-}
-export function ageKeygen() {
-  return JSON.parse(globalThis.__vael_op(41, "crypto_ext", "age_keygen"));
-}
-export function ageEncrypt(recipient, plaintext) {
-  return globalThis.__vael_op(41, "crypto_ext", "age_encrypt", String(recipient), String(plaintext));
-}
-export function ageDecrypt(identity, ciphertext) {
-  return globalThis.__vael_op(41, "crypto_ext", "age_decrypt", String(identity), String(ciphertext));
-}
-export function aesGcmEncrypt(params, plaintext) {
-  const paramsJson = typeof params === "string" ? params : JSON.stringify(params ?? {});
-  return globalThis.__vael_op(41, "crypto_ext", "aes_gcm_encrypt", paramsJson, String(plaintext));
-}
-export function aesGcmDecrypt(params, ciphertextHex) {
-  const paramsJson = typeof params === "string" ? params : JSON.stringify(params ?? {});
-  return globalThis.__vael_op(41, "crypto_ext", "aes_gcm_decrypt", paramsJson, String(ciphertextHex));
 }
 """
 

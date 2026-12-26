@@ -479,21 +479,4 @@ export function trim(text, chars) {
   return start === 0 && end === text.length ? text : text.slice(start, end);
 }
 
-// Backward-compatible helpers kept for existing `tests/js/vael/fmt_strings.test.js`.
-export function camelCase(s) {
-  return String(s).trim().split(/[-_ \\t\\n\\r]+/).map((w, i) =>
-    i === 0 ? w.toLowerCase() : (w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-  ).join("");
-}
-
-export function kebabCase(s) {
-  return String(s).trim()
-    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
-    .replace(/[_ \\t\\n\\r]+/g, "-")
-    .toLowerCase();
-}
-
-export function snakeCase(s) {
-  return kebabCase(s).replace(/-/g, "_");
-}
 """
