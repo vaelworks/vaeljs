@@ -1619,3 +1619,50 @@ test "core parity: op 42 live TCP listen, accept timeout, respond, and close" {
         }
     }
 }
+
+test "core parity: op 42 tcp_http_request denial and invalid port, op 23 __lib:close" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+
+            const closedRes = JSON.parse(globalThis.__vael_op(23, "__lib:close", ""));
+            strictEqual(closedRes.ok, true);
+            strictEqual(closedRes.closed, false);
+            const closedNoArg = JSON.parse(globalThis.__vael_op(23, "__lib:close"));
+            strictEqual(closedNoArg.ok, true);
+
+            for (const badPort of [0, 70000]) {
+              let badPortRejected = false;
+              try { globalThis.__vael_op(42, "tcp_http_request", "127.0.0.1", badPort, "GET", "/", "", "", ""); } catch (e) {
+                badPortRejected = String(e).includes("invalid TCP port");
+              }
+              strictEqual(badPortRejected, true);
+            }
+
+            export const ok = true;
+            """,
+            "tcp_http_request_v52_v8.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+
+        let denied_rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+        defer denied_rt.close()
+        let denied_ns = denied_rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+            let netDenied = false;
+            try { globalThis.__vael_op(42, "tcp_http_request", "127.0.0.1", 8080, "GET", "/", "", "", ""); } catch (e) {
+              netDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+            }
+            strictEqual(netDenied, true);
+            export const ok = true;
+            """,
+            "tcp_http_request_v52_denied_v8.mjs",
+        )?
+        assert(denied_ns == "{\"ok\":true}")
+    }
+}

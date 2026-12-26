@@ -613,3 +613,161 @@ test "FFI callback registration rejects float/double signatures and owner_id == 
         assert(zero_owner == "ERR_FFI_CALL_FAILED")
     }
 }
+
+test "call_from_json_for_owner reuses cached handle across calls and close_cached_library releases it" {
+    provide { Native } {
+        let owner: u64 = 9301u64
+        close_libraries_for_owner(owner)
+        assert(close_cached_library(owner, "") == false)
+        assert(close_cached_library(0u64, "") == false)
+
+        assert(call_from_json_for_owner(owner, FfiJsonCall {
+            allow: true,
+            lib_path: "",
+            sym_name: "strlen",
+            ret_type_name: "uint64",
+            arg_types_csv: "string",
+            args_json: "[\"hello\"]",
+        })? == "{\"value\":5}")
+
+        // Second call reuses the still-open cached (owner_id, "") handle.
+        assert(call_from_json_for_owner(owner, FfiJsonCall {
+            allow: true,
+            lib_path: "",
+            sym_name: "strlen",
+            ret_type_name: "uint64",
+            arg_types_csv: "string",
+            args_json: "[\"hello-ffi-lib\"]",
+        })? == "{\"value\":13}")
+
+        assert(call_from_json_for_owner(owner, FfiJsonCall {
+            allow: true,
+            lib_path: "",
+            sym_name: "abs",
+            ret_type_name: "int32",
+            arg_types_csv: "int32",
+            args_json: "[-42]",
+        })? == "{\"value\":42}")
+
+        // First close finds and releases the cached entry; second finds nothing.
+        assert(close_cached_library(owner, "") == true)
+        assert(close_cached_library(owner, "") == false)
+
+        // Reopening after close works, then bulk owner cleanup releases it.
+        assert(call_from_json_for_owner(owner, FfiJsonCall {
+            allow: true,
+            lib_path: "",
+            sym_name: "strlen",
+            ret_type_name: "uint64",
+            arg_types_csv: "string",
+            args_json: "[\"again\"]",
+        })? == "{\"value\":5}")
+        close_libraries_for_owner(owner)
+        assert(close_cached_library(owner, "") == false)
+        close_libraries_for_owner(0u64)
+    }
+}
+
+test "call_from_json_for_owner with owner_id 0 delegates to call_from_json and still enforces allow" {
+    provide { Native } {
+        assert(call_from_json_for_owner(0u64, FfiJsonCall {
+            allow: true,
+            lib_path: "",
+            sym_name: "strlen",
+            ret_type_name: "uint64",
+            arg_types_csv: "string",
+            args_json: "[\"delegated\"]",
+        })? == "{\"value\":9}")
+
+        // owner_id == 0 delegates, so nothing remains cached for a real owner.
+        assert(close_cached_library(9310u64, "") == false)
+    }
+}
+
+test "call_from_json_for_owner enforces access denial, symbol bounds, and owner isolation" {
+    provide { Native } {
+        let owner_a: u64 = 9311u64
+        let owner_b: u64 = 9312u64
+        close_libraries_for_owner(owner_a)
+        close_libraries_for_owner(owner_b)
+
+        // allow == false -> ERR_ACCESS_DENIED (both cached and delegated paths)
+        let denied = try {
+            let _ = call_from_json_for_owner(owner_a, FfiJsonCall {
+                allow: false,
+                lib_path: "",
+                sym_name: "strlen",
+                ret_type_name: "uint64",
+                arg_types_csv: "string",
+                args_json: "[\"hello\"]",
+            })?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(denied == "ERR_ACCESS_DENIED")
+
+        let denied_zero = try {
+            let _ = call_from_json_for_owner(0u64, FfiJsonCall {
+                allow: false,
+                lib_path: "",
+                sym_name: "strlen",
+                ret_type_name: "uint64",
+                arg_types_csv: "string",
+                args_json: "[\"hello\"]",
+            })?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(denied_zero == "ERR_ACCESS_DENIED")
+        assert(close_cached_library(owner_a, "") == false)
+
+        // Empty symbol name -> ERR_OUT_OF_RANGE (library is opened/cached first)
+        let empty_sym = try {
+            let _ = call_from_json_for_owner(owner_a, FfiJsonCall {
+                allow: true,
+                lib_path: "",
+                sym_name: "",
+                ret_type_name: "uint64",
+                arg_types_csv: "string",
+                args_json: "[\"hello\"]",
+            })?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(empty_sym == "ERR_OUT_OF_RANGE")
+
+        // Unknown symbol in the cached library -> ERR_FFI_CALL_FAILED
+        let bad_sym = try {
+            let _ = call_from_json_for_owner(owner_a, FfiJsonCall {
+                allow: true,
+                lib_path: "",
+                sym_name: "vael_ffi_no_such_symbol_xyz",
+                ret_type_name: "uint64",
+                arg_types_csv: "string",
+                args_json: "[\"hello\"]",
+            })?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(bad_sym == "ERR_FFI_CALL_FAILED")
+
+        // Owner isolation: closing owner_a's cached library leaves owner_b's intact.
+        assert(call_from_json_for_owner(owner_b, FfiJsonCall {
+            allow: true,
+            lib_path: "",
+            sym_name: "strlen",
+            ret_type_name: "uint64",
+            arg_types_csv: "string",
+            args_json: "[\"bee\"]",
+        })? == "{\"value\":3}")
+
+        close_libraries_for_owner(owner_a)
+        assert(close_cached_library(owner_a, "") == false)
+        assert(close_cached_library(owner_b, "") == true)
+        assert(close_cached_library(owner_b, "") == false)
+    }
+}

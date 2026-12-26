@@ -986,3 +986,450 @@ test "TcpServer.accept_http_timeout and respond_http_conn handle live GET/POST r
         assert(raw_resp.ends_with("\r\n\r\necho:hello-tcp"))
     }
 }
+
+// ---------------------------------------------------------------------------
+// TCP HTTP Client Tests (http_request_tcp / http_request_tcp_bytes)
+// ---------------------------------------------------------------------------
+
+test "format_http_response_bytes preserves arbitrary binary body bytes verbatim" {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..256u64 {
+        body.push_byte(i.to_u8())
+    }
+    let wire = format_http_response_bytes(200u16, Map.new<str, str>(), body.view_of())
+    let header = "HTTP/1.1 200 OK\r\nContent-Length: 256\r\nConnection: close\r\n\r\n"
+    assert(wire.len() == header.len() + 256u64)
+    for i in 0..256u64 {
+        assert(wire.byte(header.len() + i) == i.to_u8())
+    }
+}
+
+test "http_request_tcp GET and POST round-trip against live TcpServer" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+        assert(port > 0u16)
+
+        let get_resp = scope {
+            let client_task = fork {
+                let h = Map.new<str, str>()
+                h.insert("X-Client", "http_request_tcp")
+                http_request_tcp("127.0.0.1", port, "GET", "/hello", h, "")?
+            }
+            let server_res = try server.accept_and_handle_http(|req| {
+                if req.method == "GET" && req.path == "/hello" {
+                    let h = Map.new<str, str>()
+                    h.insert("Content-Type", "text/plain")
+                    HttpResponse {
+                        status: 200u16,
+                        headers: move h,
+                        body: "Hello from VaelJS!",
+                    }
+                } else {
+                    HttpResponse {
+                        status: 404u16,
+                        headers: Map.new<str, str>(),
+                        body: "Not Found",
+                    }
+                }
+            })
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+        assert(get_resp.status == 200u16)
+        assert(get_resp.body == "Hello from VaelJS!")
+        assert(get_resp.headers.get("content-length")? == "18")
+        assert(get_resp.headers.get("content-type")? == "text/plain")
+        assert(get_resp.headers.get("connection")? == "close")
+
+        let post_resp = scope {
+            let client_task = fork {
+                let h = Map.new<str, str>()
+                h.insert("Content-Type", "text/plain")
+                http_request_tcp("127.0.0.1", port, "POST", "/echo", h, "ping-vaeljs!!")?
+            }
+            let server_res = try server.accept_and_handle_http(|req| {
+                let h = Map.new<str, str>()
+                h.insert("X-Echo-Method", req.method.clone())
+                h.insert("X-Echo-Path", req.path.clone())
+                HttpResponse {
+                    status: 200u16,
+                    headers: move h,
+                    body: req.body.clone(),
+                }
+            })
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+        assert(post_resp.status == 200u16)
+        assert(post_resp.body == "ping-vaeljs!!")
+        assert(post_resp.headers.get("x-echo-method")? == "POST")
+        assert(post_resp.headers.get("x-echo-path")? == "/echo")
+        assert(post_resp.headers.get("content-length")? == "13")
+    }
+}
+
+test "http_request_tcp_bytes binary payload (0..255) round-trip via accept_http_timeout and respond_http_conn_bytes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+        let port = server.local_port()
+        assert(port > 0u16)
+
+        let client_resp = scope {
+            let client_task = fork {
+                let payload = std.bytes.Bytes.with_capacity(256u64)
+                for i in 0..256u64 {
+                    payload.push_byte(i.to_u8())
+                }
+                let h = Map.new<str, str>()
+                h.insert("Content-Type", "application/octet-stream")
+                http_request_tcp_bytes("127.0.0.1", port, "PUT", "/blob", h, payload.view_of())?
+            }
+
+            let server_res = try {
+                let accepted = server.accept_http_timeout(5000u64)?
+                match move accepted {
+                    .Some(acc) => {
+                        assert(acc.req.method == "PUT")
+                        assert(acc.req.path == "/blob")
+                        assert(acc.body_bytes.len() == 256u64)
+                        for i in 0..256u64 {
+                            assert(acc.body_bytes.byte(i) == i.to_u8())
+                        }
+                        let h = Map.new<str, str>()
+                        h.insert("X-Binary", "echo")
+                        respond_http_conn_bytes(acc.conn_fd, 200u16, h, acc.body_bytes.view_of())?
+                    },
+                    .None => assert(false),
+                }
+            }
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(client_resp.status == 200u16)
+        assert(client_resp.headers.get("content-length")? == "256")
+        assert(client_resp.headers.get("x-binary")? == "echo")
+        assert(client_resp.body.len() == 256u64)
+        for i in 0..256u64 {
+            assert(client_resp.body.byte(i) == i.to_u8())
+        }
+    }
+}
+
+test "http_request_tcp decodes chunked Transfer-Encoding from a raw TCP server" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(0u16)
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 128i32,
+        }
+        let listener = std.sys.Net.listen(addr, opts) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        assert(port > 0u16)
+
+        let resp = scope {
+            let client_task = fork {
+                http_request_tcp("127.0.0.1", port, "GET", "/chunked", Map.new<str, str>(), "")?
+            }
+
+            let server_res = try {
+                let conn = std.sys.Net.accept(listener) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                defer std.sys.Net.close_quiet(move conn)
+
+                // Read the request headers before responding.
+                let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+                let found = false
+                while !found {
+                    let found_opt = find_header_end_from(req_buf, 0u64)
+                    match found_opt {
+                        .Some(_) => {
+                            found = true
+                        },
+                        .None => {
+                            let n = std.sys.Net.recv_upto(conn, mut req_buf, 4096u64) catch {
+                                e => fail Error.Network { detail: io_error_detail(e) },
+                            }
+                            if n == 0u64 {
+                                found = true
+                            }
+                        },
+                    }
+                }
+
+                let wire1 = std.bytes.Bytes.with_capacity(128u64)
+                wire1.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n")
+                std.sys.Net.send(conn, wire1.view_of()) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                let wire2 = std.bytes.Bytes.with_capacity(64u64)
+                wire2.push_str("0\r\nX-Trailer: done\r\n\r\n")
+                std.sys.Net.send(conn, wire2.view_of()) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                std.sys.Net.shutdown_write(conn) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+            }
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(resp.status == 200u16)
+        assert(resp.body == "hello world")
+        assert(resp.headers.get("transfer-encoding")? == "chunked")
+        assert(resp.headers.get("content-type")? == "text/plain")
+    }
+}
+
+test "http_request_tcp reports InvalidHost, invalid port 0, and connection refused" {
+    provide { std.sys.Net.Live } {
+        let bad_host = try {
+            let _ = http_request_tcp("not a valid host", 1234u16, "GET", "/", Map.new<str, str>(), "")?
+            true
+        } catch {
+            Error.InvalidHost { .. } => false,
+            _ => ?,
+        }
+        assert(!bad_host)
+
+        let bad_port = try {
+            let _ = http_request_tcp("127.0.0.1", 0u16, "GET", "/", Map.new<str, str>(), "")?
+            true
+        } catch {
+            Error.Network { .. } => false,
+            _ => ?,
+        }
+        assert(!bad_port)
+
+        let srv = TcpServer.bind("127.0.0.1", 0u16)?
+        let refused_port = srv.local_port()
+        TcpServer.close(move srv)
+        assert(refused_port > 0u16)
+
+        let refused = try {
+            let _ = http_request_tcp_bytes(
+                "127.0.0.1",
+                refused_port,
+                "GET",
+                "/",
+                Map.new<str, str>(),
+                b"",
+            )?
+            true
+        } catch {
+            Error.Network { .. } => false,
+            _ => ?,
+        }
+        assert(!refused)
+    }
+}
+
+test "http_request_tcp_bytes skips 100 Continue and returns the final 200 OK response" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(0u16)
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 128i32,
+        }
+        let listener = std.sys.Net.listen(addr, opts) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        assert(port > 0u16)
+
+        let resp = scope {
+            let client_task = fork {
+                http_request_tcp_bytes("127.0.0.1", port, "GET", "/continue", Map.new<str, str>(), b"")?
+            }
+
+            let server_res = try {
+                let conn = std.sys.Net.accept(listener) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                defer std.sys.Net.close_quiet(move conn)
+
+                // Read the request headers before responding.
+                let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+                let found = false
+                while !found {
+                    let found_opt = find_header_end_from(req_buf, 0u64)
+                    match found_opt {
+                        .Some(_) => {
+                            found = true
+                        },
+                        .None => {
+                            let n = std.sys.Net.recv_upto(conn, mut req_buf, 4096u64) catch {
+                                e => fail Error.Network { detail: io_error_detail(e) },
+                            }
+                            if n == 0u64 {
+                                found = true
+                            }
+                        },
+                    }
+                }
+
+                // Informational and final responses in a single send, so the
+                // leftover-bytes path (final headers already buffered after
+                // discarding the 100 block) is exercised.
+                let wire = std.bytes.Bytes.with_capacity(256u64)
+                wire.push_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Final: yes\r\n\r\nhello")
+                std.sys.Net.send(conn, wire.view_of()) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                std.sys.Net.shutdown_write(conn) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+            }
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(resp.status == 200u16)
+        assert(resp.headers.get("x-final")? == "yes")
+        assert(resp.headers.get("content-length")? == "5")
+        assert(resp.body.len() == 5u64)
+        assert(resp.body.byte(0u64) == 'h')
+        assert(resp.body.byte(1u64) == 'e')
+        assert(resp.body.byte(2u64) == 'l')
+        assert(resp.body.byte(3u64) == 'l')
+        assert(resp.body.byte(4u64) == 'o')
+    }
+}
+
+test "http_request_tcp_bytes overrides caller-supplied mismatched Content-Length with body length" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(0u16)
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 128i32,
+        }
+        let listener = std.sys.Net.listen(addr, opts) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch {
+            e => fail Error.Network { detail: io_error_detail(e) },
+        }
+        assert(port > 0u16)
+
+        let resp = scope {
+            let client_task = fork {
+                let h = Map.new<str, str>()
+                // Wrong, uppercase-cased caller value: must be discarded
+                // (case-insensitively), never forwarded verbatim.
+                h.insert("CONTENT-LENGTH", "999")
+                h.insert("Content-Type", "text/plain")
+                let body = std.bytes.Bytes.with_capacity(5u64)
+                body.push_str("hello")
+                http_request_tcp_bytes("127.0.0.1", port, "POST", "/echo", h, body.view_of())?
+            }
+
+            let server_res = try {
+                let conn = std.sys.Net.accept(listener) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                defer std.sys.Net.close_quiet(move conn)
+
+                // Read the request headers plus the exact 5-byte body.
+                let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+                let found = false
+                while !found {
+                    let found_opt = find_header_end_from(req_buf, 0u64)
+                    match found_opt {
+                        .Some(hdr_end) => {
+                            if req_buf.len() >= hdr_end + 4u64 + 5u64 {
+                                found = true
+                            } else {
+                                let n = std.sys.Net.recv_upto(conn, mut req_buf, 4096u64) catch {
+                                    e => fail Error.Network { detail: io_error_detail(e) },
+                                }
+                                if n == 0u64 {
+                                    found = true
+                                }
+                            }
+                        },
+                        .None => {
+                            let n = std.sys.Net.recv_upto(conn, mut req_buf, 4096u64) catch {
+                                e => fail Error.Network { detail: io_error_detail(e) },
+                            }
+                            if n == 0u64 {
+                                found = true
+                            }
+                        },
+                    }
+                }
+                let req_text = req_buf.to_str() catch {
+                    std.Malformed { .. } =>
+                        fail Error.MalformedHeader { detail: "non-UTF-8 request" },
+                }
+
+                let wire = std.bytes.Bytes.with_capacity(128u64)
+                wire.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                std.sys.Net.send(conn, wire.view_of()) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                std.sys.Net.shutdown_write(conn) catch {
+                    e => fail Error.Network { detail: io_error_detail(e) },
+                }
+                req_text
+            }
+
+            let res = std.tasks.Task.join(move client_task)
+            let req_text = server_res?
+            // Actual body length (5) wins over the caller-supplied 999.
+            assert(req_text.contains("Content-Length: 5\r\n"))
+            assert(!req_text.contains("Content-Length: 999"))
+            assert(!req_text.contains("CONTENT-LENGTH"))
+            assert(req_text.ends_with("\r\n\r\nhello"))
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(resp.status == 200u16)
+        assert(resp.headers.get("content-length")? == "5")
+        assert(resp.body.len() == 5u64)
+        assert(resp.body.byte(0u64) == 'h')
+        assert(resp.body.byte(4u64) == 'o')
+    }
+}

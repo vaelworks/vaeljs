@@ -1177,6 +1177,9 @@ function _normalizeRequestArgs(url, options, cb, defaultProtocol, defaultPort, d
   if (typeof authOpt === "string" && authOpt) auth = authOpt;
   return { opts, agent, host, port, method, path, cb, auth };
 }
+function _isLoopbackHost(h) {
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
 
 export class ClientRequest extends OutgoingMessage {
   constructor(url, options, cb, _protoCfg) {
@@ -1202,6 +1205,10 @@ export class ClientRequest extends OutgoingMessage {
     this._closeEmitted = false;
     this._signal = null;
     this._signalListener = null;
+    this._tcpFallbackEligible = (this.protocol === "http:" && !this._createConnectionFn && _ownVal(this._opts, "socketPath") === undefined && _isLoopbackHost(this.host) && this._port > 0 && typeof globalThis.__vael_op === "function");
+    this._tcpFallbackChunks = [];
+    this._tcpFallbackPending = false;
+    this._tcpFallbackDone = false;
     if (this.agent) {
       const nameOpts = { host: this.host, port: this._port };
       const nameKeys = ["socketPath", "localAddress", "ca", "cert", "key", "servername", "rejectUnauthorized", "ciphers", "minVersion", "maxVersion", "secureContext", "family"];
@@ -1501,6 +1508,15 @@ export class ClientRequest extends OutgoingMessage {
     };
     const onErr = (err) => {
       if (done) return;
+      if (!activeRes && !this.destroyed && err && err.code === "ECONNREFUSED" && this._tcpFallbackEligible && !this._tcpFallbackDone) {
+        done = true;
+        cleanup();
+        if (this.agent) this.agent._releaseSocket(this._agentName, sock, false);
+        else sock.destroy();
+        this._tcpFallbackPending = true;
+        if (this._ended) globalThis.queueMicrotask(() => this._executeTcpFallback());
+        return;
+      }
       done = true;
       cleanup();
       removeSignal();
@@ -1523,6 +1539,76 @@ export class ClientRequest extends OutgoingMessage {
     sock.on("end", onEnd);
     sock.on("close", onClose);
     sock.on("error", onErr);
+  }
+  _executeTcpFallback() {
+    if (this.destroyed || this._tcpFallbackDone) return;
+    this._tcpFallbackDone = true;
+    this._tcpFallbackPending = false;
+    const headersObj = Object.create(null);
+    for (const [hk, entry] of this._headers.entries()) {
+      if (hk === "connection" || hk === "transfer-encoding") continue;
+      const val = entry ? entry.value : "";
+      headersObj[hk] = Array.isArray(val) ? _arrJoin.call(val, ", ") : String(val);
+    }
+    const bodyBuf = this._tcpFallbackChunks.length > 0 ? _concatBuffers(this._tcpFallbackChunks) : Buffer.alloc(0);
+    this._tcpFallbackChunks = [];
+    const bodyB64 = bodyBuf.length > 0 ? bodyBuf.toString("base64") : "";
+    const hostArg = this.host === "[::1]" ? "::1" : this.host;
+    let raw;
+    try {
+      raw = globalThis.__vael_op(42, "tcp_http_request", hostArg, this._port, String(this.method || "GET"), String(this.path || "/"), JSON.stringify(headersObj), bodyB64, "base64");
+    } catch (err) {
+      this._removeSignalListener();
+      if (this.destroyed) return;
+      const msg = String(err && err.message ? err.message : err);
+      const netErr = _makeErr(msg, _strIndexOf.call(msg.toLowerCase(), "refused") !== -1 ? "ECONNREFUSED" : "ECONNRESET");
+      if (this.listenerCount("error") > 0) this.emit("error", netErr);
+      if (!this._closeEmitted) { this._closeEmitted = true; this.emit("close"); }
+      return;
+    }
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (this.destroyed) return;
+    const res = new IncomingMessage(this.socket);
+    res.statusCode = Number(parsed.status || 0);
+    res.statusMessage = STATUS_CODES[res.statusCode] || "";
+    res.httpVersion = "1.1";
+    res.httpVersionMajor = 1;
+    res.httpVersionMinor = 1;
+    const headers = Object.create(null);
+    const headersDistinct = Object.create(null);
+    const rawHeaders = [];
+    const srcHeaders = parsed.headers && typeof parsed.headers === "object" ? parsed.headers : {};
+    const hkeys = _objKeys(srcHeaders);
+    for (let hi = 0; hi < hkeys.length; hi++) {
+      const rawName = hkeys[hi];
+      const rawVal = srcHeaders[rawName];
+      const lowerName = _lower(rawName);
+      const strVal = Array.isArray(rawVal) ? _arrJoin.call(rawVal, ", ") : String(rawVal);
+      _arrPush.call(rawHeaders, rawName, strVal);
+      if (!headersDistinct[lowerName]) headersDistinct[lowerName] = [];
+      _arrPush.call(headersDistinct[lowerName], strVal);
+      if (lowerName === "set-cookie") {
+        if (!headers[lowerName]) headers[lowerName] = [];
+        _arrPush.call(headers[lowerName], strVal);
+      } else if (headers[lowerName] !== undefined) {
+        headers[lowerName] = headers[lowerName] + ", " + strVal;
+      } else {
+        headers[lowerName] = strVal;
+      }
+    }
+    res.headers = headers;
+    res.headersDistinct = headersDistinct;
+    res.rawHeaders = rawHeaders;
+    this._responseEmitted = true;
+    this._removeSignalListener();
+    this.emit("response", res);
+    if (!this.destroyed) {
+      const respBuf = (parsed.bodyB64 && parsed.bodyB64.length > 0) ? Buffer.from(parsed.bodyB64, "base64") : (parsed.body ? Buffer.from(String(parsed.body), "utf8") : Buffer.alloc(0));
+      if (respBuf.length > 0 && this.method !== "HEAD" && res.statusCode !== 204 && res.statusCode !== 304) _pushData(res, respBuf);
+      res.complete = true;
+      _pushEnd(res);
+    }
+    if (!this._closeEmitted) { this._closeEmitted = true; this.emit("close"); }
   }
   _validateWire() {
     _validateRequestMethod(String(this.method));
@@ -1619,6 +1705,7 @@ export class ClientRequest extends OutgoingMessage {
     if (typeof encoding === "function") { cb = encoding; encoding = "utf8"; }
     if (this._ended || this.destroyed) return false;
     const buf = _strToBuf(chunk, encoding || "utf8");
+    if (this._tcpFallbackEligible && !this._tcpFallbackDone && buf.length > 0) _arrPush.call(this._tcpFallbackChunks, buf);
     if (this.headersSent && this.socket && !this.socket.destroyed) {
       if (this._chunkedOut) {
         if (buf.length > 0) this.socket.write(_concatBuffers([_latin1ToBuf(_numToString.call(buf.length, 16) + "\\r\\n"), buf, _latin1ToBuf("\\r\\n")]));
@@ -1638,6 +1725,15 @@ export class ClientRequest extends OutgoingMessage {
     this._ended = true;
     this.writableEnded = true;
     if (typeof cb === "function") this.once("finish", cb);
+    if (this._tcpFallbackPending && !this._tcpFallbackDone) {
+      if (!this.finished) {
+        this.finished = true;
+        this.writableFinished = true;
+        this.emit("finish");
+      }
+      globalThis.queueMicrotask(() => this._executeTcpFallback());
+      return this;
+    }
     if (this._socketAssigned) {
       if (this.headersSent) {
         if (this._chunkedOut && this.socket && !this.socket.destroyed) this.socket.write(this._chunkedTerminator(), "latin1");
@@ -1860,9 +1956,7 @@ export class Server extends net.Server {
               }
             } catch { /* ignore */ }
           }
-          let bodyStr = "";
-          try { bodyStr = bodyBytes.toString("utf8"); } catch { bodyStr = _bufToLatin1(bodyBytes); }
-          try { globalThis.__vael_op(42, "tcp_respond_http", connId, status, JSON.stringify(headersObj), bodyStr); } catch { /* ignore */ }
+          try { globalThis.__vael_op(42, "tcp_respond_http", connId, status, JSON.stringify(headersObj), bodyBytes.toString("base64"), "base64"); } catch { /* ignore */ }
         } catch { /* ignore */ }
       },
     });
@@ -1870,7 +1964,8 @@ export class Server extends net.Server {
     res.on("close", closeConnFallback);
     try { this.emit("request", req, res); } catch (err) { closeConnFallback(); throw err; }
     if (req.destroyed) return;
-    if (msg.body && msg.body.length > 0) _pushData(req, Buffer.from(msg.body, "utf8"));
+    if (msg.bodyB64 && msg.bodyB64.length > 0) _pushData(req, Buffer.from(msg.bodyB64, "base64"));
+    else if (msg.body && msg.body.length > 0) _pushData(req, Buffer.from(msg.body, "utf8"));
     req.complete = true;
     _pushEnd(req);
   }
@@ -6539,6 +6634,188 @@ function _findServer(port, host, unixPath) {
   return null;
 }
 
+// Self-contained HTTP/1.1 chunked decoder for the net module, which
+// cannot reach the http module's parser: parses chunk-size lines with
+// optional extensions, chunk bodies, the terminating zero chunk, and
+// any trailer lines up to the final empty line. Returns the decoded
+// body accumulated so far; done is true only once the terminating
+// zero chunk and the final empty line have fully arrived.
+function _netDecodeChunked(buf) {
+  const chunks = [];
+  let total = 0;
+  function finish(done) {
+    const out = _netAllocBuf(total);
+    let outOff = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], outOff);
+      outOff += chunks[i].length;
+    }
+    return { done, body: out };
+  }
+  if (!buf || buf.length === 0) return finish(false);
+  let off = 0;
+  while (true) {
+    let lineEnd = -1;
+    for (let i = off; i + 1 < buf.length; i++) {
+      if (buf[i] === 0x0d && buf[i + 1] === 0x0a) { lineEnd = i; break; }
+    }
+    if (lineEnd === -1) return finish(false);
+    let sizeEnd = lineEnd;
+    for (let i = off; i < lineEnd; i++) {
+      if (buf[i] === 0x3b) { sizeEnd = i; break; }
+    }
+    if (sizeEnd === off) return finish(false);
+    let size = 0;
+    let valid = true;
+    for (let i = off; i < sizeEnd; i++) {
+      const c = buf[i];
+      let digit = -1;
+      if (c >= 0x30 && c <= 0x39) digit = c - 0x30;
+      else if (c >= 0x61 && c <= 0x66) digit = c - 0x61 + 10;
+      else if (c >= 0x41 && c <= 0x46) digit = c - 0x41 + 10;
+      else { valid = false; break; }
+      size = size * 16 + digit;
+    }
+    if (!valid) return finish(false);
+    off = lineEnd + 2;
+    if (size === 0) {
+      while (true) {
+        let trailerEnd = -1;
+        for (let i = off; i + 1 < buf.length; i++) {
+          if (buf[i] === 0x0d && buf[i + 1] === 0x0a) { trailerEnd = i; break; }
+        }
+        if (trailerEnd === -1) return finish(false);
+        if (trailerEnd === off) return finish(true);
+        off = trailerEnd + 2;
+      }
+    }
+    if (off + size + 2 > buf.length) return finish(false);
+    if (buf[off + size] !== 0x0d || buf[off + size + 1] !== 0x0a) return finish(false);
+    chunks[chunks.length] = _netSetProto(buf.subarray(off, off + size), _netBufProto);
+    total += size;
+    off += size + 2;
+  }
+}
+
+function _tryDispatchExtTcp(sock) {
+  if (!sock || sock.destroyed || !sock._extTcp || sock._extTcp.dispatched) return;
+  const ext = sock._extTcp;
+  const asBuf = (view) => _netSetProto(view, _netBufProto);
+  let totalLen = 0;
+  for (let i = 0; i < ext.chunks.length; i++) totalLen += ext.chunks[i].length;
+  const raw = _netAllocBuf(totalLen);
+  let rawOff = 0;
+  for (let i = 0; i < ext.chunks.length; i++) {
+    raw.set(ext.chunks[i], rawOff);
+    rawOff += ext.chunks[i].length;
+  }
+  let headEnd = -1;
+  for (let i = 0; i + 3 < raw.length; i++) {
+    if (raw[i] === 0x0d && raw[i + 1] === 0x0a && raw[i + 2] === 0x0d && raw[i + 3] === 0x0a) { headEnd = i; break; }
+  }
+  if (headEnd === -1) return;
+  let headStr = "";
+  for (let i = 0; i < headEnd; i++) headStr += String.fromCharCode(raw[i]);
+  const lines = headStr.split("\\r\\n");
+  const reqParts = lines.length > 0 ? lines[0].split(" ") : [];
+  const method = reqParts[0] || "GET";
+  const path = reqParts[1] || "/";
+  const headersObj = Object.create(null);
+  let isChunked = false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (!name || name === "connection") continue;
+    if (name === "transfer-encoding") {
+      if (value.toLowerCase().indexOf("chunked") !== -1) isChunked = true;
+      continue;
+    }
+    headersObj[name] = headersObj[name] !== undefined ? headersObj[name] + ", " + value : value;
+  }
+  let expectedLen = 0;
+  if (headersObj["content-length"] !== undefined) {
+    const parsedLen = Number(headersObj["content-length"]);
+    if (Number.isFinite(parsedLen) && parsedLen > 0) expectedLen = parsedLen;
+  }
+  const bodyPart = asBuf(raw.subarray(headEnd + 4));
+  let bodyBuf;
+  if (isChunked) {
+    // HTTP/1.1 chunked framing: <hex-size>[;ext]CRLF<bytes>CRLF...0[;ext]CRLF[trailers]CRLF
+    // _netDecodeChunked reports done=false until the terminating chunk
+    // (and its trailer-terminating empty line) has fully arrived.
+    const parsedChunked = _netDecodeChunked(bodyPart);
+    if (!parsedChunked.done && !ext.ended) return;
+    bodyBuf = parsedChunked.body || _netAllocBuf(0);
+  } else {
+    if (!ext.ended && bodyPart.length < expectedLen) return;
+    bodyBuf = expectedLen > 0 ? asBuf(bodyPart.subarray(0, expectedLen)) : bodyPart;
+  }
+  ext.dispatched = true;
+  globalThis.queueMicrotask(() => {
+    if (sock.destroyed) return;
+    let parsed;
+    try {
+      const rawResp = globalThis.__vael_op(42, "tcp_http_request", ext.host, ext.port, method, path, JSON.stringify(headersObj), bodyBuf.length > 0 ? bodyBuf.toString("base64") : "", "base64");
+      parsed = typeof rawResp === "string" ? JSON.parse(rawResp) : rawResp;
+    } catch (opErr) {
+      if (sock.destroyed) return;
+      const msg = String(opErr && opErr.message ? opErr.message : opErr);
+      const code = msg.toLowerCase().indexOf("refused") !== -1 ? "ECONNREFUSED" : "ECONNRESET";
+      const err = _netErr("connect " + code + " " + ext.host + ":" + ext.port, code);
+      sock.readyState = "closed";
+      if (sock.listenerCount("error") > 0) sock.emit("error", err);
+      if (!sock.destroyed) sock.emit("close", true);
+      return;
+    }
+    if (sock.destroyed) return;
+    if (!parsed || typeof parsed !== "object") parsed = {};
+    const status = parsed.status !== undefined ? parsed.status : 200;
+    const respBody = (parsed.bodyB64 && parsed.bodyB64.length > 0) ? Buffer.from(parsed.bodyB64, "base64") : Buffer.from(String(parsed.body || ""), "utf8");
+    let head = "HTTP/1.1 " + status + " OK\\r\\n";
+    let hasContentLength = false;
+    const srcHeaders = parsed.headers && typeof parsed.headers === "object" ? parsed.headers : {};
+    const hkeys = Object.keys(srcHeaders);
+    for (let i = 0; i < hkeys.length; i++) {
+      const rawName = hkeys[i];
+      const lowerName = String(rawName).toLowerCase();
+      if (lowerName === "transfer-encoding" || lowerName === "connection") continue;
+      if (lowerName === "content-length") hasContentLength = true;
+      const rawVal = srcHeaders[rawName];
+      const valStr = Array.isArray(rawVal) ? rawVal.join(", ") : String(rawVal);
+      head += rawName + ": " + valStr + "\\r\\n";
+    }
+    if (!hasContentLength) head += "Content-Length: " + respBody.length + "\\r\\n";
+    head += "Connection: close\\r\\n\\r\\n";
+    const headBuf = _netToBuf(head, "latin1");
+    const wire = _netAllocBuf(headBuf.length + respBody.length);
+    wire.set(headBuf, 0);
+    wire.set(respBody, headBuf.length);
+    sock.bytesRead += wire.length;
+    const st = _socketState.get(sock);
+    const enc = sock._encoding || (st ? st.encoding : null);
+    const payload = enc ? wire.toString(enc) : wire;
+    if (st && st.paused) {
+      // Route through the socket's normal buffering path (recvQueue +
+      // pendingEnd, as in _deliver/_deliverEnd): emitting "data"/"end"
+      // now would bypass pause()/read() buffering. resume() drains
+      // recvQueue and then completes the pending end (end/close).
+      st.recvQueue[st.recvQueue.length] = payload;
+      st.pendingEnd = true;
+      if (sock.listenerCount("readable") > 0) sock.emit("readable");
+      return;
+    }
+    if (!sock.destroyed) sock.emit("data", payload);
+    if (!sock.destroyed) sock.emit("end");
+    if (!sock.destroyed) {
+      sock.readyState = "closed";
+      sock.emit("close", false);
+    }
+  });
+}
+
 export class Socket extends EventEmitter {
   constructor(opts = {}) {
     super();
@@ -6769,6 +7046,43 @@ export class Socket extends EventEmitter {
       if (!opts.path && resolvedHost) this.autoSelectFamilyAttemptedAddresses[this.autoSelectFamilyAttemptedAddresses.length] = String(resolvedHost) + ":" + targetPort;
       const srv = _findServer(targetPort, resolvedHost, opts.path);
       if (!srv) {
+        const extEligible = !opts.path && opts._tlsServername === undefined && opts._tlsALPN === undefined && opts._tlsClientCert === undefined && targetPort > 0 && (resolvedHost === "127.0.0.1" || resolvedHost === "localhost" || resolvedHost === "::1") && typeof globalThis.__vael_op === "function";
+        if (extEligible) {
+          let reachable = false;
+          try { reachable = Boolean(globalThis.__vael_op(42, "tcp_probe", resolvedHost, targetPort)); } catch { /* ignore */ }
+          if (reachable) {
+            const extFamStr = family === 6 || isIPv6(resolvedHost) ? "IPv6" : "IPv4";
+            const extLocalAddr = opts.localAddress || (extFamStr === "IPv6" ? "::1" : "127.0.0.1");
+            this.connecting = false;
+            this.pending = false;
+            this.readyState = "open";
+            this.localAddress = extLocalAddr;
+            this.localPort = _nextEphemeralPort++;
+            this.localFamily = extFamStr;
+            this.remoteAddress = resolvedHost;
+            this.remotePort = targetPort;
+            this.remoteFamily = extFamStr;
+            this._extTcp = { host: resolvedHost, port: targetPort, chunks: [], ended: false, dispatched: false };
+            const extSt = _socketState.get(this);
+            if (extSt) {
+              const queuedExt = extSt.pendingWrites;
+              extSt.pendingWrites = [];
+              for (let i = 0; i < queuedExt.length; i++) {
+                const item = queuedExt[i];
+                this.bytesWritten += item.buf.length;
+                this._extTcp.chunks[this._extTcp.chunks.length] = item.buf;
+                if (typeof item.cb === "function") {
+                  const queuedCb = item.cb;
+                  globalThis.queueMicrotask(() => queuedCb(null));
+                }
+              }
+            }
+            if (!this.destroyed) this.emit("connect");
+            if (!this.destroyed) this.emit("ready");
+            _tryDispatchExtTcp(this);
+            return;
+          }
+        }
         if (isAttempt && addressList && addressIndex + 1 < addressList.length) {
           addressIndex++;
           const nextEntry = addressList[addressIndex];
@@ -6921,6 +7235,13 @@ export class Socket extends EventEmitter {
       st.pendingWrites[st.pendingWrites.length] = { buf, cb };
       return true;
     }
+    if (this._extTcp) {
+      this.bytesWritten += buf.length;
+      this._extTcp.chunks[this._extTcp.chunks.length] = buf;
+      if (typeof cb === "function") globalThis.queueMicrotask(() => cb(null));
+      _tryDispatchExtTcp(this);
+      return true;
+    }
     this._armTimer();
     this.bytesWritten += buf.length;
     const peer = st.peer;
@@ -6944,6 +7265,15 @@ export class Socket extends EventEmitter {
     else if (typeof encoding === "function") { cb = encoding; encoding = undefined; }
     if (data !== undefined && data !== null) this.write(data, encoding);
     const st = _socketState.get(this);
+    if (this._extTcp) {
+      this._extTcp.ended = true;
+      this.readyState = "readOnly";
+      st.writableEnded = true;
+      globalThis.queueMicrotask(() => { this._emitFinish(); });
+      _tryDispatchExtTcp(this);
+      if (typeof cb === "function") globalThis.queueMicrotask(() => cb(null));
+      return this;
+    }
     this.readyState = "readOnly";
     st.writableEnded = true;
     // 'finish' is async: listeners attached later in the same turn

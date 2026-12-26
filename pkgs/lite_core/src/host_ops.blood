@@ -29,6 +29,7 @@ pub extern service HostOps {
     priv fn tcp_conn_pop_for_slot(owner_slot: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_conn_pop_for_slot"
 
     priv fn ffi_cb_free_for_owner(owner_id: u64) = "vael_ffi_cb_free_for_owner"
+    priv fn ffi_lib_close_for_owner(owner_id: u64) = "vael_ffi_lib_close_for_owner"
 }
 
 priv fn encode_str_map_json(m: Map<str, str>) -> str {
@@ -89,6 +90,27 @@ priv fn parse_tcp_port_u16(raw: f64) -> Option<u16> {
         }
     }
     .None
+}
+
+/// Base64-encodes raw bytes using the standard alphabet (with padding).
+priv fn encode_b64(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.Standard)
+}
+
+/// Decodes a base64 string (ASCII whitespace is ignored) into raw bytes,
+/// returning `.None` on invalid base64.
+priv fn decode_b64(s: str) -> Option<std.bytes.Bytes> {
+    let clean = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' {
+            clean.push_byte(b)
+        }
+    }
+    let vec = std.enc.base64_decode_vec(clean.view_of(), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(std.bytes.Bytes.from_vec(move vec))
 }
 
 priv fn parse_u64_handle(raw: f64) -> Option<u64> {
@@ -272,6 +294,7 @@ priv fn close_udp_sockets_for_slot(slot_id: u64) needs { HostOps } {
         HostOps.udp_close_fd(raw_fd)
     }
     HostOps.ffi_cb_free_for_owner(slot_id)
+    HostOps.ffi_lib_close_for_owner(slot_id)
 }
 
 priv fn template_requests_non_hermetic(opts_json: str) -> bool {
@@ -493,6 +516,149 @@ priv fn query_perm_bool(perms: vaeljs.module_policy.Permissions, domain: str, ta
         true
     } catch {
         vaeljs.worker.PermissionDenied { .. } => false,
+    }
+}
+
+/// Handles op 42 `tcp_http_request`: parses host/port/method/path/headers/body
+/// arguments from `info`, checks the `net` permission, sends a binary-safe TCP
+/// HTTP request, and sets the JSON response (including `bodyB64`) on `info`.
+/// Returns 0 on success or -1 after setting an error on `info`.
+priv fn tcp_http_request_op(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.Permissions) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net } {
+    try {
+        let host_raw = if info.argc() >= 3u32 {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            a2.as_str()?
+        } else {
+            ""
+        }
+        let host = if host_raw.is_empty() { "127.0.0.1" } else { host_raw }
+        let port = if info.argc() >= 4u32 {
+            let a3 = info.arg(3u32)?
+            defer a3.close()
+            let .Some(p) = parse_tcp_port_u16(a3.as_f64()?) else {
+                info.set_error("invalid TCP port")
+                return -1i32
+            }
+            p
+        } else {
+            0u16
+        }
+        if port == 0u16 {
+            info.set_error("invalid TCP port")
+            return -1i32
+        }
+        let net_target = format_udp_net_target(host, port)
+        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+        let method_raw = if info.argc() >= 5u32 {
+            let a4 = info.arg(4u32)?
+            defer a4.close()
+            a4.as_str()?
+        } else {
+            ""
+        }
+        let method = if method_raw.is_empty() { "GET" } else { method_raw }
+        let path_raw = if info.argc() >= 6u32 {
+            let a5 = info.arg(5u32)?
+            defer a5.close()
+            a5.as_str()?
+        } else {
+            ""
+        }
+        let path = if path_raw.is_empty() { "/" } else { path_raw }
+        let headers_json = if info.argc() >= 7u32 {
+            let a6 = info.arg(6u32)?
+            defer a6.close()
+            a6.as_str()?
+        } else {
+            ""
+        }
+        let body = if info.argc() >= 8u32 {
+            let a7 = info.arg(7u32)?
+            defer a7.close()
+            a7.as_str()?
+        } else {
+            ""
+        }
+        let body_encoding = if info.argc() >= 9u32 {
+            let a8 = info.arg(8u32)?
+            defer a8.close()
+            a8.as_str()?
+        } else {
+            ""
+        }
+        let headers = parse_headers_map_json(headers_json) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let body_bytes = if body_encoding == "base64" {
+            let .Some(decoded) = decode_b64(body) else {
+                info.set_error("invalid base64 body for TCP request")
+                return -1i32
+            }
+            move decoded
+        } else {
+            let b = std.bytes.Bytes.with_capacity(body.len())
+            b.push_str(body)
+            move b
+        }
+        let resp = vaeljs.server.http_request_tcp_bytes(host, port, method, path, headers, body_bytes.view_of()) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let body_b64 = encode_b64(resp.body.view_of())
+        let body_str = std.bytes.Bytes.into_str_lossy(move resp.body)
+        let out_json = "{\"status\":${resp.status},\"headers\":${encode_str_map_json(resp.headers)},\"body\":${vaeljs.swc.js_string_literal(body_str)},\"bodyB64\":\"${body_b64}\"}"
+        let r = info.new_string(out_json)?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+/// Handles op 42 `tcp_probe`: parses host/port arguments from `info`,
+/// checks the `net` permission, probes `host:port` with
+/// `vaeljs.server.tcp_probe`, and sets the boolean result on `info`.
+/// Invalid ports and permission denials set `false` without throwing.
+/// Returns 0 on success or -1 after setting an error on `info`.
+priv fn tcp_probe_op(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.Permissions) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net } {
+    try {
+        let host_raw = if info.argc() >= 3u32 {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            a2.as_str()?
+        } else {
+            ""
+        }
+        let host = if host_raw.is_empty() { "127.0.0.1" } else { host_raw }
+        let port_opt: Option<u16> = if info.argc() >= 4u32 {
+            let a3 = info.arg(3u32)?
+            defer a3.close()
+            parse_tcp_port_u16(a3.as_f64()?)
+        } else {
+            .None
+        }
+        let ok = false
+        match port_opt {
+            .Some(port) => {
+                if port != 0u16 && check_perm(perms, "net", format_udp_net_target(host, port)).is_none() {
+                    ok = vaeljs.server.tcp_probe(host, port)
+                }
+            },
+            .None => {},
+        }
+        let r = info.new_bool(ok)?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
     }
 }
 
@@ -927,6 +1093,19 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let r = info.new_string("{\"ok\":true}")?
                         defer r.close()
                         info.set_return(r)
+                    } else if first == "__lib:close" {
+                        let lib_path = if info.argc() >= 3u32 {
+                            let a2 = info.arg(2u32)?
+                            defer a2.close()
+                            a2.as_str()?
+                        } else {
+                            ""
+                        }
+                        let closed = provide { vaeljs.ffi.Native } { vaeljs.ffi.close_cached_library(perm_slot, lib_path) }
+                        let closed_str = if closed { "true" } else { "false" }
+                        let r = info.new_string("{\"ok\":true,\"closed\":$closed_str}")?
+                        defer r.close()
+                        info.set_return(r)
                     } else if first.starts_with("__ptr:") {
                         let sub_op = slice_copy(first, 6u64, first.len())
                         let allow_ffi = check_perm(perms, "ffi", "").is_none()
@@ -1005,7 +1184,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                                 arg_types_csv: arg_tys,
                                 args_json,
                             }
-                            vaeljs.ffi.call_from_json(req) catch {
+                            vaeljs.ffi.call_from_json_for_owner(perm_slot, req) catch {
                                 e => { info.set_error("${e.code()}: ${std.text.show(e)}"); return -1i32 }
                             }
                         }
@@ -1577,8 +1756,9 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                                     info.set_error("failed to register TCP connection handle")
                                     return -1i32
                                 }
+                                let body_b64 = encode_b64(accepted.body_bytes.view_of())
                                 let req = accepted.req
-                                let out_json = "{\"connId\":${conn_id},\"method\":${vaeljs.swc.js_string_literal(req.method)},\"path\":${vaeljs.swc.js_string_literal(req.path)},\"headers\":${encode_str_map_json(req.headers)},\"body\":${vaeljs.swc.js_string_literal(req.body)}}"
+                                let out_json = "{\"connId\":${conn_id},\"method\":${vaeljs.swc.js_string_literal(req.method)},\"path\":${vaeljs.swc.js_string_literal(req.path)},\"headers\":${encode_str_map_json(req.headers)},\"body\":${vaeljs.swc.js_string_literal(req.body)},\"bodyB64\":\"${body_b64}\"}"
                                 let r = info.new_string(out_json)?
                                 defer r.close()
                                 info.set_return(r)
@@ -1620,6 +1800,13 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("unknown or closed TCP connection handle")
                             return -1i32
                         }
+                        let encoding = if info.argc() >= 7u32 {
+                            let a6 = info.arg(6u32)?
+                            defer a6.close()
+                            a6.as_str()?
+                        } else {
+                            ""
+                        }
                         let headers = parse_headers_map_json(headers_json) catch {
                             e => {
                                 vaeljs.server.close_raw_conn(conn_fd)
@@ -1627,13 +1814,34 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                                 return -1i32
                             }
                         }
-                        let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
-                        vaeljs.server.respond_http_conn(conn_fd, resp) catch {
-                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        if encoding == "base64" {
+                            let .Some(body_bytes) = decode_b64(body) else {
+                                vaeljs.server.close_raw_conn(conn_fd)
+                                info.set_error("invalid base64 body for TCP response")
+                                return -1i32
+                            }
+                            vaeljs.server.respond_http_conn_bytes(conn_fd, status, headers, body_bytes.view_of()) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                        } else {
+                            let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
+                            vaeljs.server.respond_http_conn(conn_fd, resp) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
                         }
                         let r = info.new_bool(true)?
                         defer r.close()
                         info.set_return(r)
+                    } else if sub == "tcp_http_request" {
+                        let rc = tcp_http_request_op(info, perms)
+                        if rc != 0i32 {
+                            return rc
+                        }
+                    } else if sub == "tcp_probe" {
+                        let rc = tcp_probe_op(info, perms)
+                        if rc != 0i32 {
+                            return rc
+                        }
                     } else if sub == "tcp_close" {
                         let a2 = info.arg(2u32)?
                         defer a2.close()
