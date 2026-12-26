@@ -2152,6 +2152,8 @@ export default _defaultExport;
 """
 
 pub const MOD_ARCHIVE_JS: str = """
+import { readFileSync as _fsReadFileSync, writeFileSync as _fsWriteFileSync, statSync as _fsStatSync, readdirSync as _fsReaddirSync, mkdirSync as _fsMkdirSync } from "vael:fs";
+
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder();
 const _hasOwn = Object.prototype.hasOwnProperty;
@@ -2170,11 +2172,22 @@ export class ArchiveError extends Error {
   }
 }
 
-export function isNotFoundError(err) {
+function _isNotFoundIoError(err) {
   if (!err || typeof err !== "object") return false;
-  if (err.code === "ENOENT" || err.code === "VAEL_ARCHIVE_NOT_FOUND" || err.code === "NotFound") return true;
+  const code = String(err.code || err.name || "");
+  if (/ENOENT|NOT_FOUND|NotFound/i.test(code)) return true;
   const msg = String(err.message || "");
-  return /ENOENT|no such file|not found/i.test(msg);
+  return /ENOENT|no such file|not found|does not exist/i.test(msg);
+}
+
+function _archiveIoError(err, label) {
+  if (err instanceof ArchiveError) return err;
+  const isNf = _isNotFoundIoError(err);
+  const detail = err && err.message ? String(err.message) : String(err);
+  return new ArchiveError(
+    isNf ? "VAEL_ARCHIVE_NOT_FOUND" : "VAEL_ARCHIVE_IO_ERROR",
+    label + (detail ? ": " + detail : ""),
+  );
 }
 
 function encodeEntries(entries) {
@@ -2311,22 +2324,6 @@ function _validateDenseArray(arr, label) {
     if (!desc || !("value" in desc)) throw new TypeError(label + "[" + i + "] must not be a getter");
     out.push(desc.value);
   }
-  return out;
-}
-
-function _bytesToBase64(bytes) {
-  let bin = "";
-  const chunk = 8192;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length)));
-  }
-  return btoa(bin);
-}
-
-function _base64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
@@ -2604,13 +2601,65 @@ export function unpackBytesSync(rawBytes, options = {}) {
   throw new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "Unsupported archive format");
 }
 
-function _readArchiveFileBytes(archivePath) {
-  const b64 = globalThis.__vael_op(7, String(archivePath));
+function _pathExists(p) {
   try {
-    return _base64ToBytes(b64);
+    return Boolean(globalThis.__vael_op(9, p));
   } catch {
-    return _textEncoder.encode(b64);
+    try {
+      _fsStatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
   }
+}
+
+function _readArchiveFileBytes(archivePath) {
+  const p = String(archivePath);
+  try {
+    const bytes = _fsReadFileSync(p);
+    return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  } catch (err) {
+    throw _archiveIoError(err, "Failed to read archive file: " + p);
+  }
+}
+
+function _joinFsPath(base, name) {
+  const b = String(base).replace(/\\/+$/, "");
+  return b.length > 0 ? b + "/" + name : String(name);
+}
+
+function _collectSourceEntries(srcPath, archPath, options, out) {
+  const cleanArch = String(archPath).replace(/\\/+$/, "");
+  let st;
+  try {
+    st = _fsStatSync(srcPath);
+  } catch (err) {
+    throw _archiveIoError(err, "Failed to stat archive source: " + srcPath);
+  }
+  if (st && st.isDirectory) {
+    out.push({ path: cleanArch, isDir: true, data: new Uint8Array(0) });
+    let children;
+    try {
+      children = Array.from(_fsReaddirSync(srcPath));
+    } catch (err) {
+      throw _archiveIoError(err, "Failed to list archive source directory: " + srcPath);
+    }
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      const childName = typeof child === "string" ? child : String(child.name);
+      if (options && options.followSymlinks === false && child && child.isSymlink) continue;
+      _collectSourceEntries(_joinFsPath(srcPath, childName), cleanArch + "/" + childName, options, out);
+    }
+    return;
+  }
+  let data;
+  try {
+    data = _fsReadFileSync(srcPath);
+  } catch (err) {
+    throw _archiveIoError(err, "Failed to read archive source file: " + srcPath);
+  }
+  out.push({ path: cleanArch, isDir: false, data: data instanceof Uint8Array ? data : new Uint8Array(data) });
 }
 
 export function createSync(archivePath, rawSources, options = {}) {
@@ -2618,19 +2667,26 @@ export function createSync(archivePath, rawSources, options = {}) {
   const destPath = String(archivePath);
   const fmt = options && options.format ? _normalizeFormat(options.format) : (_detectFormatFromPath(destPath) || "tar");
   _validateLevel(fmt, options ? options.level : undefined);
-  if (options && options.overwrite === false && Boolean(globalThis.__vael_op(9, destPath))) {
+  if (options && options.overwrite === false && _pathExists(destPath)) {
     throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Archive already exists: " + destPath);
   }
   const entries = [];
   for (let i = 0; i < sources.length; i++) {
     const src = sources[i];
+    if (src === null || src === undefined || (typeof src !== "string" && typeof src !== "object")) {
+      throw new TypeError("Archive source must be a string path or an object with a path");
+    }
     const srcPath = typeof src === "string" ? src : String(src.path);
     const baseName = srcPath.replace(/\\/+$/, "").split(/[\\\\/]/).pop() || "entry";
     const archPath = (typeof src === "object" && src.archivePath ? String(src.archivePath) : baseName).replace(/\\/+$/, "");
-    entries.push({ path: archPath, isDir: false, data: _textEncoder.encode(globalThis.__vael_op(7, srcPath)) });
+    _collectSourceEntries(srcPath, archPath, options, entries);
   }
   const packed = packBytesSync(entries, { format: fmt, level: options ? options.level : undefined });
-  globalThis.__vael_op(8, destPath, _bytesToBase64(packed));
+  try {
+    _fsWriteFileSync(destPath, packed);
+  } catch (err) {
+    throw _archiveIoError(err, "Failed to write archive file: " + destPath);
+  }
   const res = Object.create(null);
   res.path = destPath;
   res.entriesWritten = entries.length;
@@ -2681,17 +2737,22 @@ export function extractSync(archivePath, destDir, options = {}) {
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     const target = outRoot + "/" + e.path;
-    if (e.isDir) {
-      globalThis.__vael_op(10, target);
-    } else {
-      if (options && options.overwrite === false && Boolean(globalThis.__vael_op(9, target))) {
-        throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Destination file already exists: " + target);
+    try {
+      if (e.isDir) {
+        _fsMkdirSync(target, { recursive: true });
+      } else {
+        if (options && options.overwrite === false && _pathExists(target)) {
+          throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Destination file already exists: " + target);
+        }
+        const parentDir = target.slice(0, target.lastIndexOf("/"));
+        if (parentDir) _fsMkdirSync(parentDir, { recursive: true });
+        _fsWriteFileSync(target, e.data);
+        filesExtracted++;
+        totalBytes += e.data.length;
       }
-      const parentDir = target.slice(0, target.lastIndexOf("/"));
-      if (parentDir) globalThis.__vael_op(10, parentDir);
-      globalThis.__vael_op(8, target, _textDecoder.decode(e.data));
-      filesExtracted++;
-      totalBytes += e.data.length;
+    } catch (err) {
+      if (err instanceof ArchiveError) throw err;
+      throw _archiveIoError(err, "Failed to extract archive entry: " + e.path);
     }
   }
   const res = Object.create(null);
@@ -4197,25 +4258,27 @@ const VALID_SPECIAL_FOLDERS = new Set([
   "Temp",
 ]);
 
-export function dirs() {
+function _dirs() {
   return JSON.parse(globalThis.__vael_op(41, "os_dirs", "dirs"));
 }
-export function homeDir() { return dirs().home ?? null; }
-export function configDir() { return dirs().config ?? null; }
-export function cacheDir() { return dirs().cache ?? null; }
-export function dataDir() { return dirs().data ?? null; }
-export function localDataDir() { return dirs().dataLocal ?? null; }
-export function dataLocalDir() { return dirs().dataLocal ?? null; }
-export function stateDir() { return dirs().state ?? null; }
-export function tempDir() { return dirs().temp ?? "/tmp"; }
-export function runtimeDir() { return dirs().runtime ?? null; }
-export function executableDir() { return dirs().executable ?? null; }
-export function desktopDir() { return dirs().desktop ?? null; }
-export function documentsDir() { return dirs().documents ?? null; }
-export function downloadsDir() { return dirs().downloads ?? null; }
-export function picturesDir() { return dirs().pictures ?? null; }
+export function dirs() {
+  return _dirs();
+}
+export function homeDir() { return _dirs().home ?? null; }
+export function configDir() { return _dirs().config ?? null; }
+export function cacheDir() { return _dirs().cache ?? null; }
+export function dataDir() { return _dirs().data ?? null; }
+export function localDataDir() { return _dirs().dataLocal ?? null; }
+export function dataLocalDir() { return _dirs().dataLocal ?? null; }
+export function stateDir() { return _dirs().state ?? null; }
+export function tempDir() { return _dirs().temp ?? "/tmp"; }
+export function runtimeDir() { return _dirs().runtime ?? null; }
+export function desktopDir() { return _dirs().desktop ?? null; }
+export function documentsDir() { return _dirs().documents ?? null; }
+export function downloadsDir() { return _dirs().downloads ?? null; }
+export function picturesDir() { return _dirs().pictures ?? null; }
 export function xdgDirs() {
-  const x = dirs().xdg || {};
+  const x = _dirs().xdg || {};
   return Object.freeze({
     configHome: x.configHome ?? null,
     dataHome: x.dataHome ?? null,
@@ -7279,16 +7342,20 @@ const _S3_WORKER_SCRIPT = [
   "import process from 'node:process';",
   "import { Buffer } from 'node:buffer';",
   "const spec = JSON.parse(Buffer.from(process.argv[process.argv.length - 1], 'base64').toString('utf8'));",
-  "const u = new URL(spec.url);",
+  "const _keepAlive = setInterval(() => {}, 1000);",
+  "let u = null;",
+  "try { u = new URL(spec.url); } catch (err) { clearInterval(_keepAlive); process.stderr.write(String(err && err.message || err)); process.exit(3); }",
   "const headers = Object.assign({}, spec.headers || {});",
   "let bodyBuf = null;",
   "if (spec.bodyB64) { bodyBuf = Buffer.from(spec.bodyB64, 'base64'); headers['content-length'] = String(bodyBuf.length); }",
   "const req = http.request({ protocol: u.protocol, hostname: u.hostname, port: u.port ? Number(u.port) : 80, path: u.pathname + u.search, method: spec.method, headers }, (res) => {",
   "  const chunks = [];",
   "  res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));",
-  "  res.on('end', () => { process.stdout.write(JSON.stringify({ status: res.statusCode, headers: res.headers, bodyB64: Buffer.concat(chunks).toString('base64') })); });",
+  "  res.on('error', (err) => { clearInterval(_keepAlive); process.stderr.write(String(err && err.message || err)); process.exit(3); });",
+  "  res.on('end', () => { clearInterval(_keepAlive); process.stdout.write(JSON.stringify({ status: res.statusCode, headers: res.headers, bodyB64: Buffer.concat(chunks).toString('base64') })); });",
   "});",
-  "req.on('error', (err) => { process.stderr.write(String(err && err.message || err)); process.exitCode = 3; });",
+  "req.on('error', (err) => { clearInterval(_keepAlive); process.stderr.write(String(err && err.message || err)); process.exit(3); });",
+  "req.setTimeout(30000, () => { try { req.destroy(new Error('S3 sync worker request timed out')); } catch {} });",
   "if (bodyBuf) req.write(bodyBuf);",
   "req.end();",
 ].join("\\n");
@@ -7301,11 +7368,29 @@ function _httpRequestSyncViaWorker(method, url, headers, bodyBytes) {
     bodyB64: bodyBytes && bodyBytes.length > 0 ? _bytesToB64(bodyBytes) : "",
   };
   const specB64 = _bytesToB64(_textEncoder.encode(JSON.stringify(spec)));
-  const execPath = (_processS3 && _processS3.execPath) || "vjs";
-  // "-e" must stay first (the CLI treats a leading -e as eval mode);
-  // "--module" after the script makes the worker's top-level import()
-  // statements legal (plain -e is evaluated as a classic script).
-  const result = _spawnSyncS3(execPath, ["-e", _S3_WORKER_SCRIPT, "--module", specB64], { encoding: "utf8", maxBuffer: 67108864 });
+  const execPath = (_processS3 && _processS3.execPath && String(_processS3.execPath).length > 0) ? String(_processS3.execPath) : "vjs";
+  // The vjs CLI evaluates "-e" code as a module (top-level imports are
+  // legal there), but any argument after the script is treated as an
+  // input file unless separated by "--". The spec must therefore come
+  // after "--" (it is read back as process.argv's last entry).
+  //
+  // Least privilege for the child: it needs network access to this one
+  // endpoint and sys:read for process.argv (the spec channel); it reads
+  // no environment variables, files, or subprocesses, so no env/fs/run
+  // grant is passed. For an IPv4-literal host the net grant is scoped
+  // to connect@host:<ip>:<port> (no DNS lookup happens for literals);
+  // a hostname resolves to an address, which a name selector would not
+  // match, so named hosts fall back to the bare domain grant.
+  let netFlag = "--allow-net";
+  try {
+    const parsedUrl = new URL(url);
+    const parsedHost = parsedUrl.hostname || "";
+    if (/^\\d{1,3}(\\.\\d{1,3}){3}$$/.test(parsedHost)) {
+      const parsedPort = parsedUrl.port ? Number(parsedUrl.port) : (parsedUrl.protocol === "https:" ? 443 : 80);
+      netFlag = "--allow-net=connect@host:" + parsedHost + ":" + parsedPort;
+    }
+  } catch {}
+  const result = _spawnSyncS3(execPath, ["--allow-sys=read", netFlag, "-e", _S3_WORKER_SCRIPT, "--", specB64], { encoding: "utf8", maxBuffer: 67108864, timeout: 60000 });
   if (!result || result.error) {
     throw new Error("S3 sync HTTP worker failed: " + String(result && result.error && result.error.message ? result.error.message : "spawn failed"));
   }
@@ -7314,9 +7399,18 @@ function _httpRequestSyncViaWorker(method, url, headers, bodyBytes) {
     throw new Error("S3 sync HTTP worker failed: " + String(result.stderr || stdout || "").slice(0, 200));
   }
   const stdoutLines = String(stdout).split("\\n").filter((l) => l.trim().length > 0);
-  const parsed = JSON.parse(stdoutLines.length > 0 ? stdoutLines[stdoutLines.length - 1] : "{}");
+  if (stdoutLines.length === 0) {
+    // Some hosts ignore process.exitCode in the child (status stays 0
+    // even on worker failure); never mask the worker's stderr here.
+    const errDetail = String(result.stderr || "").trim();
+    throw new Error("S3 sync HTTP worker produced no response" + (errDetail ? ": " + errDetail.slice(0, 200) : ""));
+  }
+  const parsed = JSON.parse(stdoutLines[stdoutLines.length - 1]);
+  if (!parsed || typeof parsed.status !== "number" || parsed.status <= 0) {
+    throw new Error("S3 sync HTTP worker returned an invalid response");
+  }
   const body = parsed.bodyB64 ? _b64ToBytes(parsed.bodyB64) : new Uint8Array(0);
-  return { status: Number(parsed.status || 0), headers: parsed.headers || {}, body, text: _textDecoder.decode(body) };
+  return { status: Number(parsed.status), headers: parsed.headers || {}, body, text: _textDecoder.decode(body) };
 }
 
 function _parseEmbeddedError(xml, status, bucket, key) {
@@ -7753,7 +7847,7 @@ export class S3Client {
     let raw;
     let protocol = "";
     try { protocol = new URL(url).protocol; } catch {}
-    if (protocol === "http:" && typeof _spawnSyncS3 === "function" && _processS3 && _processS3.execPath) {
+    if (protocol === "http:" && typeof _spawnSyncS3 === "function") {
       try {
         raw = _httpRequestSyncViaWorker(method, url, headers, bodyBytes);
       } catch (err) {
@@ -8108,6 +8202,47 @@ _defineProperty(_resolvedUnit, "constructor", {
   writable: false,
   configurable: false,
 });
+// Some host profiles expose Promise[Symbol.species] only through the
+// prototype chain. Guarantee an own accessor descriptor (standard
+// semantics: returns the constructor the property is read on) so
+// descriptors captured/restored around species-poisoning always exist.
+// The load-time attempt does not stick on every host (bootstrap
+// evaluation runs before intrinsics are unlocked on QuickJS-NG), so
+// retry lazily at first use: by then the identical definition lands.
+// Only defines when NO own descriptor exists, so a poisoned getter
+// installed by user code is neither consulted nor overwritten.
+//
+// The target must be resolved at call time, not only via the captured
+// _PromiseCtor: this module is evaluated before node:util wraps
+// globalThis.Promise in a tracked subclass
+// (Object.setPrototypeOf(_TrackedPromiseCtor, _PromiseCtor)), so the
+// captured ctor is the original intrinsic, which already owns
+// Symbol.species and made the old check a no-op. The tracked global
+// inherits the species getter but has NO own descriptor, so
+// Object.getOwnPropertyDescriptor(Promise, Symbol.species) was
+// undefined and restoring it threw "Property description must be an
+// object". Ensure both identities (deduplicated); the Database
+// constructor and the result/bytes guards call this before any
+// caller can capture the descriptor.
+function _ensurePromiseSpecies() {
+  const targets = [globalThis.Promise, _PromiseCtor];
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i];
+    if (i === 1 && target === targets[0]) continue;
+    if (target === null || (typeof target !== "function" && typeof target !== "object")) continue;
+    try {
+      if (!_getOwnPropertyDescriptor(target, Symbol.species)) {
+        _defineProperty(target, Symbol.species, {
+          __proto__: null,
+          enumerable: false,
+          configurable: true,
+          get() { return this; },
+        });
+      }
+    } catch {}
+  }
+}
+_ensurePromiseSpecies();
 function _scheduleMicrotask(fn) {
   _promiseThen(_resolvedUnit, fn);
 }
@@ -8135,12 +8270,20 @@ const _AGGREGATE_PENDING_CAP = 64 * 1024 * 1024;
 let _aggregatePendingBytes = 0;
 
 function _defineOwn(target, key, value, enumerable, writable, configurable = true) {
-  const desc = _objectCreate(null);
-  desc.value = value;
-  desc.enumerable = enumerable;
-  desc.writable = writable;
-  desc.configurable = configurable;
-  _defineProperty(target, key, desc);
+  try {
+    _defineProperty(target, key, {
+      __proto__: null,
+      value,
+      enumerable,
+      writable,
+      configurable,
+    });
+  } catch {
+    // A descriptor rejected by the host must not break the guard
+    // invariants below (own "then" shadowing a poisoned prototype);
+    // a plain assignment still installs the own property.
+    try { target[key] = value; } catch {}
+  }
 }
 
 function _pushOwn(arr, value) {
@@ -8372,6 +8515,7 @@ function _openVault(bytes, secret) {
 }
 
 function _guardResult(res) {
+  _ensurePromiseSpecies();
   if (res && typeof res === "object" && _isExtensible(res)) {
     _defineOwn(res, "then", undefined, false, false, true);
   }
@@ -8379,6 +8523,7 @@ function _guardResult(res) {
 }
 
 function _guardBytes(bytes) {
+  _ensurePromiseSpecies();
   _defineOwn(bytes, "then", undefined, false, false, true);
   return bytes;
 }
@@ -8403,6 +8548,7 @@ function _releasePendingBytes(st) {
 
 export class Database {
   constructor() {
+    _ensurePromiseSpecies();
     const argc = arguments.length;
     if (argc === 0 || (argc === 1 && (arguments[0] === undefined || _isPlainObject(arguments[0])))) {
       const opts = _validateSimpleOptions(arguments[0], new Set(["name", "description", "preset"]), "createOptions");

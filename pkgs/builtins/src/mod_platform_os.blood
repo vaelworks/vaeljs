@@ -1650,7 +1650,8 @@ export async function setKeyTimeout(keyring, service, account, seconds) {
 /// Built-in `vael:linux/systemd` ES module source.
 pub const MOD_LINUX_SYSTEMD_JS: str = """
 import { LINUX as _LINUX } from "vael:os";
-import { existsSync as _existsSync, readTextFileSync as _readTextFileSync } from "vael:fs";
+import { readTextFileSync as _readTextFileSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 
 function _makeErr(code, message) {
   const err = new Error(message);
@@ -1828,10 +1829,10 @@ function _sendNotify(state) {
   const script =
     "import socket, sys\\n" +
     "addr = sys.argv[1]\\n" +
-    "if addr.startswith('@'): addr = chr(0) + addr[1:]\\n" +
+    "if addr[:1] == chr(64): addr = chr(0) + addr[1:]\\n" +
     "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\\n" +
     "try:\\n" +
-    "  s.sendto(sys.argv[2].encode('utf-8'), addr)\\n" +
+    "  s.sendto(sys.argv[2].encode(), addr)\\n" +
     "finally:\\n" +
     "  s.close()\\n";
   const r = _runCmd([py, "-c", script, sock, state]);

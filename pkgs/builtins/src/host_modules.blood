@@ -1199,24 +1199,131 @@ function _bytesToBase64(bytes) {
   return out;
 }
 
-function _writeRawBytes(p, bytes) {
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+/// True only when the Vael permission registry explicitly denies the
+/// descriptor. Absent registry fails open to the host ops, which enforce
+/// the same policy themselves.
+function _vaelPermDenied(descriptor) {
   try {
-    const text = _decFatal.decode(u8);
-    _op(8, p, text);
-    return;
+    const vael = globalThis.Vael;
+    if (!vael || !vael.permissions || typeof vael.permissions.querySync !== "function") return false;
+    const res = vael.permissions.querySync(descriptor);
+    if (res && typeof res === "object") return res.state === "denied";
+    return res === "denied";
   } catch {
-    // Contains invalid UTF-8 bytes; write raw bytes via base64 -d on Unix.
+    return false;
   }
-  if (!_isWin) {
-    const b64 = _bytesToBase64(u8);
-    const res = _runCmd("sh -c " + _quoteArg("printf '%s' '" + b64 + "' | base64 -d > " + _shQuote(p)));
+}
+
+/// True only for shell failures caused by a denied or missing shell, where
+/// falling back to the permission-checked host write op preserves the old
+/// behaviour. Real I/O failures (EACCES, EROFS, EISDIR) must surface.
+function _isShellFallbackEligible(err) {
+  if (err === null || err === undefined) return false;
+  let msg = "";
+  try { msg = String(err && err.message ? err.message : err); } catch { return false; }
+  if (msg.indexOf("VAEL_PERMISSION_DENIED") !== -1) return true;
+  try {
+    if (err && err.code === "VAEL_PERMISSION_DENIED") return true;
+  } catch {}
+  if (/EACCES|EROFS|EISDIR|ENOSPC|EPERM/.test(msg)) return false;
+  try {
+    if (err && err.code === "VAEL_FS_IO") return false;
+  } catch {}
+  return /sh|shell|spawn|execute/.test(msg) && /no such|not found|enoent|failed/i.test(msg);
+}
+
+function _writeRawBytesViaShell(p, u8) {
+  // Write in place through the shell: ">" truncates the existing inode and
+  // ">>" appends to it, so hard links keep sharing content and symlinks keep
+  // pointing at (and writing through to) their target. The host write op (8)
+  // instead replaces the directory entry with a fresh inode, which silently
+  // breaks hard links, and it also rejects strings over a modest size
+  // ("failed to convert value to string"), so large bodies must be chunked.
+  // 12288 is a multiple of 3, so each chunk base64-decodes independently,
+  // and the resulting command line stays well under the host-op string cap.
+  const CHUNK = 12288;
+  if (u8.length === 0) {
+    const res = _runCmd("sh -c " + _quoteArg(": > " + _shQuote(p)));
     if (res.code !== 0) {
-      throw _fsError("VAEL_FS_IO", "Failed to write binary file: " + p);
+      throw _fsError("VAEL_FS_IO", "Failed to write file: " + p);
     }
     return;
   }
-  _op(8, p, new TextDecoder().decode(u8));
+  for (let off = 0; off < u8.length; off += CHUNK) {
+    const chunk = u8.subarray(off, Math.min(off + CHUNK, u8.length));
+    const b64 = _bytesToBase64(chunk);
+    const redirect = off === 0 ? ">" : ">>";
+    const inner = "printf '%s' '" + b64 + "' | base64 -d " + redirect + " " + _shQuote(p);
+    const res = _runCmd("sh -c " + _quoteArg(inner));
+    if (res.code !== 0) {
+      throw _fsError("VAEL_FS_IO", "Failed to write file: " + p);
+    }
+  }
+}
+
+function _writeRawBytes(p, bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (!_isWin) {
+    // The shell writer runs sh via op 17, whose host check only covers
+    // run permission for sh itself; enforce write permission for p here
+    // so the shell path can never bypass it.
+    if (_vaelPermDenied({ name: "write", path: p })) {
+      throw _fsError("VAEL_FS_PERMISSION_DENIED", "VAEL_PERMISSION_DENIED: Permission denied: " + p);
+    }
+    // Fast path only for a brand-new, non-symlink file with a small UTF-8
+    // body: there is no inode to preserve yet. Everything else (existing
+    // files, symlinks, binary or large bodies) goes through the in-place
+    // shell writer above.
+    let probeFailed = false;
+    let exists = false;
+    let isLink = false;
+    try {
+      exists = _rawExists(p);
+      isLink = exists ? false : _isSymlinkRaw(p);
+    } catch {
+      probeFailed = true;
+    }
+    if (probeFailed) {
+      // Write-only scripts may be denied the read check behind the
+      // existence probe while still being allowed to write. Try the
+      // permission-checked host write directly for small valid UTF-8
+      // bodies; otherwise fall through to the shell writer.
+      if (u8.length <= 8192) {
+        try {
+          _op(8, p, _decFatal.decode(u8));
+          return;
+        } catch {}
+      }
+    } else if (!exists && !isLink && u8.length <= 8192) {
+      try {
+        const text = _decFatal.decode(u8);
+        _op(8, p, text);
+        return;
+      } catch {
+        // Fall through to the shell writer.
+      }
+    }
+    try {
+      _writeRawBytesViaShell(p, u8);
+      return;
+    } catch (shellErr) {
+      // The shell may be unavailable (run permission denied for sh, or a
+      // missing shell); preserve the old behaviour for small valid UTF-8
+      // bodies only in those cases, never for real I/O failures.
+      if (u8.length <= 8192 && _isShellFallbackEligible(shellErr)) {
+        try {
+          _op(8, p, _decFatal.decode(u8));
+          return;
+        } catch {}
+      }
+      throw shellErr;
+    }
+  }
+  try {
+    _op(8, p, _decFatal.decode(u8));
+  } catch {
+    _op(8, p, new TextDecoder().decode(u8));
+  }
 }
 
 function _readRawBytes(p) {
@@ -1230,15 +1337,6 @@ function _readRawBytes(p) {
     // Fallback to text read if over attribute limit
   }
   return _enc.encode(_op(7, p));
-}
-
-export function existsSync(path) {
-  const p = _toPath(path);
-  return _rawExists(p);
-}
-
-export async function exists(path) {
-  return existsSync(path);
 }
 
 export function cwd() {
@@ -2660,9 +2758,9 @@ export function openSync(path, options) {
     if (!create && !opts.write) {
       throw new NotFoundError("No such file or directory: " + p);
     }
-    _op(8, p, "");
+    _writeRawBytes(p, new Uint8Array(0));
   } else if (opts.truncate) {
-    _op(8, p, "");
+    _writeRawBytes(p, new Uint8Array(0));
   }
   const f = new FsFile(p, opts);
   if (opts.append && _rawExists(p)) {
@@ -2683,23 +2781,6 @@ export async function create(path) {
   return createSync(path);
 }
 
-export default {
-  AlreadyExistsError, NotFoundError, SubdirectoryMoveError, WalkError,
-  chmod, chmodSync, chown, chownSync, copyFile, copyFileSync, cp, cpSync,
-  create, createSync, cwd, emptyDir, emptyDirSync, ensureDir,
-  ensureDirSync, ensureFile, ensureFileSync, ensureLink, ensureLinkSync,
-  ensureSymlink, ensureSymlinkSync, exists, existsSync, expandGlob, expandGlobSync, gid,
-  isAlreadyExistsError, isDir, isDirSync, isFile, isFileSync, isNotFoundError,
-  isPermissionDeniedError, link, linkSync, lstat, lstatSync,
-  mkdir, mkdirSync, mkdtemp, mkdtempSync, mktemp, mktempSync, move,
-  moveSync, open, openSync, readFile, readFileSync, readJson, readJsonSync,
-  readTextFile, readTextFileLines, readTextFileLinesSync, readTextFileSync,
-  readdir, readdirSync, readlink, readlinkSync, realpath,
-  realpathSync, rename, renameSync, rm, rmSync, stat, statSync, symlink,
-  symlinkSync, truncate, truncateSync, uid, umask, utimes, utimesSync, walk,
-  walkSync, writeFile, writeFileAtomic, writeFileAtomicSync, writeFileSync,
-  writeJson, writeJsonSync, writeTextFile, writeTextFileSync,
-};
 """
 
 pub const MOD_ENV_JS: str = """
@@ -5503,7 +5584,32 @@ function _randHex16() {
   return s;
 }
 
+/// True only when the Vael permission registry explicitly denies the
+/// descriptor. Absent registry fails open to the host ops, which enforce
+/// the same policy themselves.
+function _vaelPermDenied(descriptor) {
+  try {
+    const vael = globalThis.Vael;
+    if (!vael || !vael.permissions || typeof vael.permissions.querySync !== "function") return false;
+    const res = vael.permissions.querySync(descriptor);
+    if (res && typeof res === "object") return res.state === "denied";
+    return res === "denied";
+  } catch {
+    return false;
+  }
+}
+
+/// Permission error for a denied run of file, shaped like the host op
+/// error so callers matching on the message or the code both see it.
+function _execPermDeniedError(file) {
+  return new CommandError("VAEL_PERMISSION_DENIED: Permission denied: run " + file, "VAEL_PERMISSION_DENIED");
+}
+
 function _runDirectOrWrapped(file, args, cfg) {
+  // The wrapped form runs file through /bin/sh via op 17, whose host
+  // check only covers sh itself; enforce run permission for file here
+  // so the wrapped path can never bypass it.
+  if (_vaelPermDenied({ name: "run", command: file })) throw _execPermDeniedError(file);
   const hasCwd = cfg.cwd !== undefined && cfg.cwd !== null;
   const hasEnvOps = cfg.envClear || (cfg.envSet && cfg.envSet.size > 0) || (cfg.envRemove && cfg.envRemove.size > 0);
   const hasStdin = cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined;
@@ -5785,6 +5891,55 @@ export async function run(commandInput, options, extraOptions) {
 // --- ChildProcess & spawn ---
 let _nextChildPid = 20000;
 
+/// Yield to the host timer wheel for `ms` milliseconds.
+function _bgYield(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+/// Read a capture file as text, or null when it is missing/unreadable.
+function _bgReadText(p) {
+  if (!_op || !p) return null;
+  try {
+    const t = _op(7, p);
+    return typeof t === "string" ? t : String(t);
+  } catch { return null; }
+}
+
+/// Read a capture file as bytes (text fallback keeps old lossy behaviour).
+function _bgReadBytes(p) {
+  if (!_op || !p) return new Uint8Array(0);
+  try {
+    const raw = _op(45, "", p, JSON.stringify({ type: "bytes" }), true);
+    if (raw instanceof Uint8Array) return raw;
+  } catch {}
+  const t = _bgReadText(p);
+  return t === null ? new Uint8Array(0) : _enc.encode(t);
+}
+
+/// Deliver `signal` to `pid` through the synchronous run op.
+function _bgDirectKill(pid, signal) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || !_op) return false;
+  let sig = String(signal || "SIGKILL");
+  if (!/^[A-Za-z0-9]+$$/.test(sig)) sig = "SIGKILL";
+  try {
+    const raw = JSON.parse(_op(17, "/bin/kill -" + sig + " -- " + pid));
+    return Boolean(raw && raw.code === 0);
+  } catch { return false; }
+}
+
+/// Pid of this host process, for `inherit` stdio redirections via /proc.
+/// This process owns the fds to inherit, not its parent (ppid).
+function _bgSelfPid() {
+  try {
+    if (_nodeProcess && typeof _nodeProcess.pid === "number" && _nodeProcess.pid > 0) return _nodeProcess.pid;
+  } catch {}
+  try {
+    const gp = globalThis.process;
+    if (gp && typeof gp.pid === "number" && gp.pid > 0) return gp.pid;
+  } catch {}
+  return 0;
+}
+
 export class ChildProcess {
   constructor(command, options) {
     this._command = command;
@@ -5800,16 +5955,220 @@ export class ChildProcess {
     this._stderrOff = 0;
     this._file = _resolveProgram(command._program, this._cfg);
     _fireLoggers(this._file, command._args, "spawn", command._optLog, command._loggers);
+    this._bgStarted = false;
+    this._bgDir = null;
+    this._bgPid = null;
+    this._bgPidFile = null;
+    this._bgCodeFile = null;
+    this._bgOutFile = null;
+    this._bgErrFile = null;
+    this._pendingKill = false;
+    this._bgPermError = null;
+    // Start the child eagerly (background supervisor, as in
+    // node:child_process) so callers can poll for its side effects
+    // before wait(). Any failure (Windows, no host op, permissions,
+    // missing shell) falls back to the previous lazy behaviour, except
+    // a denied run permission for the program itself, which is kept
+    // and surfaced from _ensureOutput rather than discarded.
+    try { this._startBackground(); } catch (err) {
+      this._bgStarted = false;
+      this._bgDir = null;
+      try {
+        if (_isVaelPermissionDenied(err)) this._bgPermError = err;
+      } catch {}
+    }
+  }
+  _startBackground() {
+    if (_isWin || !_op) return false;
+    // The supervisor is launched via /bin/sh (op 17), whose host check
+    // only covers sh itself; enforce run permission for the program
+    // before creating anything or launching the supervisor.
+    if (_vaelPermDenied({ name: "run", command: this._file })) {
+      throw _execPermDeniedError(this._file);
+    }
+    const cfg = this._cfg;
+    const tmpdirRaw = _op(37, "tmpdir");
+    if (typeof tmpdirRaw !== "string" || tmpdirRaw.length === 0) return false;
+    const base = tmpdirRaw.endsWith("/") ? tmpdirRaw : tmpdirRaw + "/";
+    // The dir holds sup.sh (with env values) and captured stdio, so it
+    // must be mode 0700 from creation. Op 39 mkdtemp takes a prefix
+    // path, appends XXXXXX, and creates the dir with mode 0700; fall
+    // back to mkdir plus an immediate chmod 0700 if it is unavailable.
+    let dir = null;
+    try {
+      const created = _op(39, "mkdtemp", base + "vael-exec-");
+      if (typeof created === "string" && created.length > 0) dir = created;
+    } catch {}
+    if (!dir) {
+      dir = base + "vael-exec-" + Date.now() + "-" + _randHex16();
+      _op(10, dir);
+      try { _op(39, "chmod", dir, 0o700); } catch {}
+    }
+    const pidFile = dir + "/pid";
+    const codeFile = dir + "/code";
+    const outFile = dir + "/stdout";
+    const errFile = dir + "/stderr";
+    const supPath = dir + "/sup.sh";
+    _op(8, outFile, "");
+    _op(8, errFile, "");
+    const selfPid = _bgSelfPid();
+    const canInherit = !_isMac && selfPid > 0;
+    let stdinRedir = "/dev/null";
+    if (cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined) {
+      const stdinFile = dir + "/stdin";
+      const data = cfg.stdin.data;
+      const text = typeof data === "string" ? data : _dec.decode(data);
+      _op(8, stdinFile, text);
+      stdinRedir = _shQuote(stdinFile);
+    } else if (cfg.stdin === "inherit" && canInherit) {
+      stdinRedir = _shQuote("/proc/" + selfPid + "/fd/0");
+    }
+    const stdoutRedir = cfg.stdoutMode === "null"
+      ? "/dev/null"
+      : (cfg.stdoutMode === "inherit" && canInherit ? _shQuote("/proc/" + selfPid + "/fd/1") : _shQuote(outFile));
+    const stderrRedir = cfg.stderrMode === "null"
+      ? "/dev/null"
+      : (cfg.stderrMode === "inherit" && canInherit ? _shQuote("/proc/" + selfPid + "/fd/2") : _shQuote(errFile));
+    const parts = [];
+    const hasEnvOps = cfg.envClear || (cfg.envSet && cfg.envSet.size > 0) || (cfg.envRemove && cfg.envRemove.size > 0);
+    if (hasEnvOps) {
+      parts.push("env");
+      if (cfg.envClear) parts.push("-i");
+      else if (cfg.envRemove) {
+        for (const k of cfg.envRemove) { parts.push("-u"); parts.push(_shQuote(String(k))); }
+      }
+      if (cfg.envSet) {
+        for (const entry of cfg.envSet.entries()) parts.push(_shQuote(String(entry[0]) + "=" + String(entry[1])));
+      }
+    }
+    if (typeof cfg.timeout === "number" && cfg.timeout > 0) {
+      const sec = Math.max(0.01, cfg.timeout / 1000).toFixed(3);
+      const grace = typeof cfg.killGrace === "number" && cfg.killGrace > 0
+        ? Math.max(0.01, cfg.killGrace / 1000).toFixed(3)
+        : "0.050";
+      parts.push("timeout");
+      parts.push("-k");
+      parts.push(grace + "s");
+      parts.push(sec + "s");
+    }
+    parts.push(_shQuote(this._file));
+    for (let i = 0; i < this._command._args.length; i += 1) parts.push(_shQuote(this._command._args[i]));
+    const commandLine = parts.join(" ");
+    const nl = String.fromCharCode(10);
+    const lines = [];
+    lines.push("#!/bin/sh");
+    lines.push("(");
+    if (cfg.cwd !== undefined && cfg.cwd !== null) {
+      lines.push("cd " + _shQuote(cfg.cwd) + " || { echo 126 > " + _shQuote(codeFile) + "; exit 0; }");
+    }
+    lines.push(commandLine + " > " + stdoutRedir + " 2> " + stderrRedir + " < " + stdinRedir + " &");
+    lines.push("cmdpid=$$!");
+    lines.push("echo $$cmdpid > " + _shQuote(pidFile));
+    lines.push("wait $$cmdpid");
+    lines.push("code=$$?");
+    lines.push("echo $$code > " + _shQuote(codeFile));
+    lines.push(") >/dev/null 2>/dev/null </dev/null &");
+    _op(8, supPath, lines.join(nl) + nl);
+    // Re-check right before launching /bin/sh: op 17 only checks run
+    // permission for /bin/sh, so a denied program must stop here (and
+    // the temp dir, now holding env values in sup.sh, must be removed).
+    if (_vaelPermDenied({ name: "run", command: this._file })) {
+      try { _op(39, "rm", dir, true); } catch {}
+      throw _execPermDeniedError(this._file);
+    }
+    const launchRaw = JSON.parse(_op(17, "/bin/sh " + _quoteCmdArg(supPath)));
+    if (!launchRaw || launchRaw.code !== 0) {
+      try { _op(39, "rm", dir, true); } catch {}
+      return false;
+    }
+    this._bgDir = dir;
+    this._bgPidFile = pidFile;
+    this._bgCodeFile = codeFile;
+    this._bgOutFile = outFile;
+    this._bgErrFile = errFile;
+    this._bgStarted = true;
+    this._tryReadPid();
+    return true;
+  }
+  _tryReadPid() {
+    if (this._bgPid || !this._bgPidFile) return;
+    const t = _bgReadText(this._bgPidFile);
+    if (t !== null) {
+      const n = parseInt(t.trim(), 10);
+      if (Number.isFinite(n) && n > 0) {
+        this._bgPid = n;
+        this.pid = n;
+      }
+    }
+  }
+  _tryPollDone() {
+    if (!this._bgStarted) return null;
+    this._tryReadPid();
+    if (this._pendingKill && this._bgPid) {
+      this._pendingKill = false;
+      _bgDirectKill(this._bgPid, this._killSignal || "SIGKILL");
+    }
+    const t = _bgReadText(this._bgCodeFile);
+    if (t === null) return null;
+    const n = parseInt(t.trim(), 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  _finalizeBackground(codeRaw) {
+    if (this._result) return this._result;
+    if (this._killed) {
+      this._result = new Output(-1, new Uint8Array(0), new Uint8Array(0), this._killSignal || "SIGKILL", false);
+    } else {
+      const timedOut = typeof this._cfg.timeout === "number" && this._cfg.timeout > 0 && (codeRaw === 124 || codeRaw === 137);
+      const captureOut = this._cfg.stdoutMode !== "null" && this._cfg.stdoutMode !== "inherit";
+      const captureErr = this._cfg.stderrMode !== "null" && this._cfg.stderrMode !== "inherit";
+      this._result = new Output(
+        codeRaw,
+        captureOut ? _bgReadBytes(this._bgOutFile) : new Uint8Array(0),
+        captureErr ? _bgReadBytes(this._bgErrFile) : new Uint8Array(0),
+        timedOut ? "SIGKILL" : null,
+        timedOut,
+      );
+    }
+    if (this._bgDir) {
+      try { _op(39, "rm", this._bgDir, true); } catch {}
+    }
+    return this._result;
+  }
+  async _ensureOutputAsync(signal) {
+    if (this._result) return this._result;
+    if (!this._bgStarted) {
+      if (signal && _realAborted(signal)) throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+      const out = this._ensureOutput();
+      if (signal && _realAborted(signal)) throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+      return out;
+    }
+    while (true) {
+      if (this._result) return this._result;
+      if (signal && _realAborted(signal)) throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
+      const code = this._tryPollDone();
+      if (code !== null) return this._finalizeBackground(code);
+      await _bgYield(5);
+    }
   }
   _disposedError() {
     return new CommandError("child process handle is disposed", "VAEL_EXEC_INVALID_ARGUMENT");
   }
   _ensureOutput() {
     if (this._result) return this._result;
+    if (this._bgStarted) {
+      const code = this._tryPollDone();
+      if (code !== null) return this._finalizeBackground(code);
+      if (this._killed) {
+        this._result = new Output(-1, new Uint8Array(0), new Uint8Array(0), this._killSignal || "SIGKILL", false);
+        return this._result;
+      }
+      return null;
+    }
     if (this._killed) {
       this._result = new Output(-1, new Uint8Array(0), new Uint8Array(0), this._killSignal || "SIGKILL", false);
       return this._result;
     }
+    if (this._bgPermError) throw this._bgPermError;
     this._result = _runDirectOrWrapped(this._file, this._command._args, this._cfg);
     return this._result;
   }
@@ -5817,23 +6176,35 @@ export class ChildProcess {
     if (this._disposed) throw this._disposedError();
     this._killed = true;
     this._killSignal = String(signal);
+    if (this._bgStarted && !this._result) {
+      this._tryReadPid();
+      if (this._bgPid) _bgDirectKill(this._bgPid, this._killSignal);
+      else this._pendingKill = true;
+    }
   }
   tryWait() {
     if (this._disposed) throw this._disposedError();
     if (this._result) {
       return { success: this._result.success, code: this._result.code, signal: this._result.signal, timedOut: this._result.timedOut };
     }
+    if (this._bgStarted) {
+      const code = this._tryPollDone();
+      if (code !== null) {
+        const out = this._finalizeBackground(code);
+        return { success: out.success, code: out.code, signal: out.signal, timedOut: out.timedOut };
+      }
+    }
     if (this._killed) {
       return { success: false, code: -1, signal: this._killSignal || "SIGKILL", timedOut: false };
     }
     return null;
   }
-  _waitWithSignal(options) {
+  async _waitWithSignal(options) {
     if (this._disposed) throw this._disposedError();
     const snap = _snapshotOptions(options, { __proto__: null, signal: 1 });
     const signal = snap.signal;
     if (signal === undefined || signal === null) {
-      return this._ensureOutput();
+      return this._ensureOutputAsync(null);
     }
     if (typeof signal !== "object" && typeof signal !== "function") {
       throw new TypeError("options.signal must be an AbortSignal");
@@ -5852,7 +6223,7 @@ export class ChildProcess {
       if (_realAborted(signal)) {
         throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
       }
-      const out = this._ensureOutput();
+      const out = await this._ensureOutputAsync(signal);
       if (_realAborted(signal)) {
         throw new CommandError("exec operation aborted", "VAEL_EXEC_ABORTED");
       }
@@ -5865,7 +6236,7 @@ export class ChildProcess {
   }
   async wait(options) {
     if (this._disposed) throw this._disposedError();
-    const out = this._waitWithSignal(options);
+    const out = await this._waitWithSignal(options);
     return { success: out.success, code: out.code, signal: out.signal, timedOut: out.timedOut };
   }
   async waitWithOutput(options) {
@@ -5890,29 +6261,77 @@ export class ChildProcess {
     const realRemove = signal ? _realSignalMethod(signal, "removeEventListener") : null;
     return new Promise((resolve, reject) => {
       let settled = false;
-      let timer = null;
+      const cleanup = () => {
+        if (signal && realRemove) { try { _reflectApplyE(realRemove, signal, ["abort", onAbort]); } catch {} }
+      };
       const onAbort = () => {
         if (settled) return;
         settled = true;
-        if (timer !== null) clearTimeout(timer);
         reject(new CommandError("Read aborted", "VAEL_EXEC_ABORTED"));
       };
       if (signal && realAdd) { try { _reflectApplyE(realAdd, signal, ["abort", onAbort, { once: true }]); } catch {} }
       const delay = signal ? 100 : 0;
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        if (signal && realRemove) { try { _reflectApplyE(realRemove, signal, ["abort", onAbort]); } catch {} }
-        const out = this._ensureOutput();
-        const buf = which === "stdout" ? out.stdout : out.stderr;
-        const off = which === "stdout" ? this._stdoutOff : this._stderrOff;
-        if (off >= buf.length) { resolve(new Uint8Array(0)); return; }
-        const take = Math.min(maxBytes || buf.length, buf.length - off);
-        const slice = buf.slice(off, off + take);
-        if (which === "stdout") this._stdoutOff += take;
-        else this._stderrOff += take;
-        resolve(slice);
-      }, delay);
+      const self = this;
+      (async () => {
+        try {
+          if (delay > 0) await _bgYield(delay);
+          while (true) {
+            if (settled) return;
+            if (signal && _realAborted(signal)) {
+              settled = true;
+              cleanup();
+              reject(new CommandError("Read aborted", "VAEL_EXEC_ABORTED"));
+              return;
+            }
+            let buf = null;
+            let finished = false;
+            if (self._result) {
+              buf = which === "stdout" ? self._result.stdout : self._result.stderr;
+              finished = true;
+            } else if (self._bgStarted) {
+              const code = self._tryPollDone();
+              if (code !== null) {
+                const out = self._finalizeBackground(code);
+                buf = which === "stdout" ? out.stdout : out.stderr;
+                finished = true;
+              } else {
+                const capture = which === "stdout"
+                  ? self._cfg.stdoutMode !== "null" && self._cfg.stdoutMode !== "inherit"
+                  : self._cfg.stderrMode !== "null" && self._cfg.stderrMode !== "inherit";
+                buf = capture ? _bgReadBytes(which === "stdout" ? self._bgOutFile : self._bgErrFile) : new Uint8Array(0);
+              }
+            } else {
+              const out = self._ensureOutput();
+              buf = which === "stdout" ? out.stdout : out.stderr;
+              finished = true;
+            }
+            const off = which === "stdout" ? self._stdoutOff : self._stderrOff;
+            if (buf && buf.length > off) {
+              settled = true;
+              cleanup();
+              const take = Math.min(maxBytes || buf.length, buf.length - off);
+              const slice = buf.slice(off, off + take);
+              if (which === "stdout") self._stdoutOff += take;
+              else self._stderrOff += take;
+              resolve(slice);
+              return;
+            }
+            if (finished) {
+              settled = true;
+              cleanup();
+              resolve(new Uint8Array(0));
+              return;
+            }
+            await _bgYield(5);
+          }
+        } catch (e) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(e);
+          }
+        }
+      })();
     });
   }
   readStdout(maxBytes, options) {
@@ -5930,6 +6349,33 @@ if (typeof Symbol.asyncDispose === "symbol") {
     if (!this._result && !this._killed) {
       this._killed = true;
       this._killSignal = "SIGKILL";
+    }
+    if (this._bgStarted && !this._result) {
+      this._pendingKill = true;
+      // Wait briefly for the pid, deliver the kill, then reap the
+      // supervisor so no background child outlives the handle.
+      for (let i = 0; i < 200; i += 1) {
+        this._tryReadPid();
+        if (this._bgPid) {
+          _bgDirectKill(this._bgPid, this._killSignal || "SIGKILL");
+          this._pendingKill = false;
+          break;
+        }
+        if (this._tryPollDone() !== null) break;
+        await _bgYield(5);
+      }
+      if (this._bgPid && this._pendingKill) {
+        _bgDirectKill(this._bgPid, this._killSignal || "SIGKILL");
+        this._pendingKill = false;
+      }
+      for (let i = 0; i < 400; i += 1) {
+        const code = this._tryPollDone();
+        if (code !== null) {
+          this._finalizeBackground(code);
+          break;
+        }
+        await _bgYield(5);
+      }
     }
   };
 }

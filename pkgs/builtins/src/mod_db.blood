@@ -2445,7 +2445,30 @@ function installVaelDb(host) {
     // mutex (`makeTxScope`/`enqueueTxOp`) constructs waiter promises
     // ONLY through this captured constructor and never reads any
     // mutable Promise statics/prototype hooks itself.
-    const dbPromise = typeof host.bootPromise === "function" ? host.bootPromise : Promise;
+    // V31 unwrap: `node:util` may already have replaced
+    // `globalThis.Promise` with its `_TrackedPromiseCtor` wrapper
+    // (`Object.setPrototypeOf(_Tracked, _Promise)`, shared
+    // `.prototype`, `Promise.prototype.constructor = _Tracked`)
+    // before `vael:db` loads, so a `bootPromise` captured after
+    // that wrapping (or the live-`Promise` fallback) IS the
+    // wrapper. `new _TrackedPromiseCtor(...)` settles through
+    // `_promiseRecordSettle`, which calls
+    // `_PromiseCtor.resolve(value).then(...)` on the LIVE
+    // (poisonable) `Promise.prototype.then` — every waiter would
+    // then break under a poisoned `then`. Walk
+    // `Object.getPrototypeOf` (the bootstrap-captured `dbGetProto`)
+    // to the TRUE native constructor while the prototype-of
+    // shares `.prototype` with the current candidate.
+    let _rawPromise =
+        typeof host.bootPromise === "function" ? host.bootPromise : Promise;
+    for (let _unwrapGuard = 0; _unwrapGuard < 16; _unwrapGuard++) {
+        if (!_rawPromise) break;
+        const _rawProto = dbGetProto(_rawPromise);
+        if (typeof _rawProto !== "function") break;
+        if (_rawProto.prototype !== _rawPromise.prototype) break;
+        _rawPromise = _rawProto;
+    }
+    const dbPromise = _rawPromise;
     // R9: pin an own `constructor: dbPromise` data property on an
     // internal awaited promise BEFORE it is awaited, so the await's
     // `PromiseResolve(%Promise%, p)` reads the own property
@@ -2555,7 +2578,7 @@ function installVaelDb(host) {
             normalized.configurable === bootDesc.configurable
         );
     }
-    const bootPromisePrototypeConstructorDesc = normalizePromiseCtorDesc(
+    let bootPromisePrototypeConstructorDesc = normalizePromiseCtorDesc(
         host.bootPromisePrototypeConstructorDesc !== null &&
             typeof host.bootPromisePrototypeConstructorDesc === "object"
             ? host.bootPromisePrototypeConstructorDesc
@@ -2563,6 +2586,95 @@ function installVaelDb(host) {
               ? dbGetOwnPropertyDescriptor(dbPromiseProto, "constructor")
               : undefined,
     );
+    // V31: a bootstrap descriptor captured after `node:util`
+    // wrapping (or the live fallback read at install) has
+    // `value === _TrackedPromiseCtor`. Restoring THAT during
+    // dispatch would re-arm the wrapper (its species and its
+    // settle path consult the live poisoned hooks), so normalize
+    // a shared-prototype wrapper value to the unwrapped native
+    // `dbPromise`.
+    if (
+        bootPromisePrototypeConstructorDesc !== null &&
+        dbHasOwn(bootPromisePrototypeConstructorDesc, "value") &&
+        typeof bootPromisePrototypeConstructorDesc.value === "function" &&
+        bootPromisePrototypeConstructorDesc.value !== dbPromise &&
+        dbPromiseProto !== null &&
+        dbPromiseProto !== undefined &&
+        bootPromisePrototypeConstructorDesc.value.prototype === dbPromiseProto
+    ) {
+        bootPromisePrototypeConstructorDesc = {
+            __proto__: null,
+            value: dbPromise,
+            writable: bootPromisePrototypeConstructorDesc.writable === true,
+            enumerable: bootPromisePrototypeConstructorDesc.enumerable === true,
+            configurable: bootPromisePrototypeConstructorDesc.configurable === true,
+        };
+    }
+    // V31: `node:util` (pkgs/node_core/src/node_core.blood) replaces
+    // `Promise.prototype.constructor` with `_TrackedPromiseCtor` at
+    // runtime boot (`!== %Promise%`). In QuickJS-NG, `OP_await` calls
+    // `PromiseResolve(%Promise%, x)` whose fast path (bypassing
+    // `Get(x, "then")`) requires `SameValue(x.constructor, %Promise%)`.
+    // Leaving `_TrackedPromiseCtor` on `Promise.prototype.constructor`
+    // breaks every unpinned genuine `%Promise%` awaited under a
+    // poisoned `Promise.prototype.then` — including the caller's
+    // `async` tx callback (R10 forbids pinning it) and cached dynamic
+    // `await import("vael:db")` (where no `vael:db` code runs at all).
+    // Restore ONLY when the live descriptor is configurable, carries
+    // a data-value function sharing `dbPromiseProto`, and bears
+    // `node:util`'s `vael.util.promiseTrackerInstalled` marker —
+    // never overwrite a user-installed or non-configurable descriptor.
+    // `globalThis.Promise` itself remains `_TrackedPromiseCtor`.
+    // Called both at install time AND lazily in `open`/`openSqlite`/
+    // `transaction`, because in the compiled binary `installVaelDb`
+    // executes before `node:util` installs `_TrackedPromiseCtor`.
+    // Architectural note: the true fix belongs in
+    // `pkgs/node_core/src/node_core.blood` (keeping
+    // `Promise.prototype.constructor === %Promise%`).
+    let utilPromiseMarker = null;
+    try {
+        utilPromiseMarker =
+            typeof Symbol === "function" && typeof Symbol.for === "function"
+                ? Symbol.for("vael.util.promiseTrackerInstalled")
+                : null;
+    } catch {
+        utilPromiseMarker = null;
+    }
+    function restoreTrackedPromiseCtor() {
+        try {
+            if (
+                utilPromiseMarker !== null &&
+                dbPromiseProto !== null &&
+                dbPromiseProto !== undefined
+            ) {
+                const curProtoCtorDesc = dbGetOwnPropertyDescriptor(
+                    dbPromiseProto,
+                    "constructor",
+                );
+                if (
+                    curProtoCtorDesc !== undefined &&
+                    curProtoCtorDesc !== null &&
+                    curProtoCtorDesc.configurable === true &&
+                    dbHasOwn(curProtoCtorDesc, "value") &&
+                    typeof curProtoCtorDesc.value === "function" &&
+                    curProtoCtorDesc.value !== dbPromise &&
+                    curProtoCtorDesc.value.prototype === dbPromiseProto &&
+                    curProtoCtorDesc.value[utilPromiseMarker] === true
+                ) {
+                    dbDefineProperty(dbPromiseProto, "constructor", {
+                        __proto__: null,
+                        value: dbPromise,
+                        writable: curProtoCtorDesc.writable === true,
+                        enumerable: curProtoCtorDesc.enumerable === true,
+                        configurable: true,
+                    });
+                }
+            }
+        } catch {
+            // Leave `Promise.prototype.constructor` untouched if inspection fails.
+        }
+    }
+    restoreTrackedPromiseCtor();
     // R12: bootstrap-captured `Promise[Symbol.species]` descriptor
     // (V8 `vael.js` -> `vaelEnv` -> `builtins.rs`
     // `bootPromiseSpeciesDesc`; Lite `vael.rs` -> `db.rs`), guarded
@@ -2607,6 +2719,15 @@ function installVaelDb(host) {
         let speciesChanged;
         let ctorRestoreDesc;
         let speciesRestoreDesc;
+        // V31: distinct live `globalThis.Promise` (e.g. `node:util`'s
+        // `_TrackedPromiseCtor`) carries its OWN `[Symbol.species]`
+        // slot, invisible to the `dbPromise` species guard above.
+        // Synchronous dispatch chaining may consult that slot via
+        // the live global, so it is guarded identically below.
+        let livePromiseCtor = null;
+        let curGlobalSpecies;
+        let globalSpeciesChanged = false;
+        let globalSpeciesRestoreDesc;
         // R15 sentinel: deliberate guard failures are recorded here
         // and recognized by identity in the catch below (ZERO
         // `instanceof` / `Symbol.hasInstance` lookup, which user code
@@ -2621,7 +2742,7 @@ function installVaelDb(host) {
         // native op dispatch. Any inspection failure (including a
         // hostile descriptor object whose field reads throw) fails
         // closed with INTERNAL instead of falling through to an
-        // unguarded dispatch; the two deliberate non-configurable
+        // unguarded dispatch; the deliberate non-configurable
         // DbErrors pass through unchanged.
         try {
             curCtor = dbGetOwnPropertyDescriptor(dbPromiseProto, "constructor");
@@ -2636,6 +2757,80 @@ function installVaelDb(host) {
                 curSpecies !== null &&
                 promiseCtorDescEquals(curSpecies, bootPromiseSpeciesDesc)
             );
+            // V31 global-species guard: only when the live global
+            // constructor is a distinct object from the unwrapped
+            // native `dbPromise`. The effective descriptor is the
+            // first own `[Symbol.species]` found walking the live
+            // constructor's prototype chain (the normal
+            // `_TrackedPromiseCtor` case finds the native getter
+            // on `dbPromise` and is unchanged); a differing
+            // effective descriptor is temporarily shadowed on the
+            // live constructor itself for the synchronous dispatch.
+            livePromiseCtor = null;
+            globalSpeciesChanged = false;
+            curGlobalSpecies = undefined;
+            globalSpeciesRestoreDesc = undefined;
+            try {
+                const liveGlobalPromise = globalThis.Promise;
+                if (
+                    liveGlobalPromise !== null &&
+                    liveGlobalPromise !== undefined &&
+                    (typeof liveGlobalPromise === "function" ||
+                        typeof liveGlobalPromise === "object")
+                ) {
+                    livePromiseCtor = liveGlobalPromise;
+                }
+            } catch {
+                livePromiseCtor = null;
+            }
+            if (livePromiseCtor !== null && livePromiseCtor !== dbPromise) {
+                curGlobalSpecies = dbGetOwnPropertyDescriptor(
+                    livePromiseCtor,
+                    bootSymbolSpecies,
+                );
+                let effectiveGlobalSpeciesDesc = curGlobalSpecies;
+                if (effectiveGlobalSpeciesDesc === undefined) {
+                    let walkCtor = dbGetProto(livePromiseCtor);
+                    for (
+                        let walkGuard = 0;
+                        walkGuard < 16 &&
+                        walkCtor !== null &&
+                        walkCtor !== undefined &&
+                        (typeof walkCtor === "function" || typeof walkCtor === "object");
+                        walkGuard++
+                    ) {
+                        const walkDesc = dbGetOwnPropertyDescriptor(
+                            walkCtor,
+                            bootSymbolSpecies,
+                        );
+                        if (walkDesc !== undefined && walkDesc !== null) {
+                            effectiveGlobalSpeciesDesc = walkDesc;
+                            break;
+                        }
+                        walkCtor = dbGetProto(walkCtor);
+                    }
+                }
+                globalSpeciesChanged = !(
+                    effectiveGlobalSpeciesDesc === undefined ||
+                    effectiveGlobalSpeciesDesc === null ||
+                    promiseCtorDescEquals(
+                        effectiveGlobalSpeciesDesc,
+                        bootPromiseSpeciesDesc,
+                    )
+                );
+                if (
+                    globalSpeciesChanged &&
+                    curGlobalSpecies !== undefined &&
+                    curGlobalSpecies !== null &&
+                    curGlobalSpecies.configurable === false
+                ) {
+                    guardFailure = new DbError(
+                        "INTERNAL",
+                        "globalThis.Promise[Symbol.species] has been modified and is non-configurable",
+                    );
+                    throw guardFailure;
+                }
+            }
             if (
                 ctorChanged &&
                 curCtor !== undefined &&
@@ -2662,6 +2857,9 @@ function installVaelDb(host) {
             }
             ctorRestoreDesc = ctorChanged ? normalizePromiseCtorDesc(curCtor) : undefined;
             speciesRestoreDesc = speciesChanged ? normalizePromiseCtorDesc(curSpecies) : undefined;
+            globalSpeciesRestoreDesc = globalSpeciesChanged
+                ? normalizePromiseCtorDesc(curGlobalSpecies)
+                : undefined;
         } catch (inspectError) {
             if (inspectError === guardFailure) throw inspectError;
             throw new DbError(
@@ -2669,7 +2867,7 @@ function installVaelDb(host) {
                 "failed to inspect Promise constructor descriptors",
             );
         }
-        if (!ctorChanged && !speciesChanged) {
+        if (!ctorChanged && !speciesChanged && !globalSpeciesChanged) {
             return pinPromise(dbReflectApply(op, undefined, args));
         }
         // Temporarily install bootstrap descriptors for whichever
@@ -2682,7 +2880,12 @@ function installVaelDb(host) {
         // rollback arm is needed for it: if it throws, its descriptor was
         // never installed, and if it succeeds the try block exits cleanly.
         let speciesInstalled = false;
+        let globalSpeciesInstalled = false;
         try {
+            if (globalSpeciesChanged) {
+                dbDefineProperty(livePromiseCtor, bootSymbolSpecies, bootPromiseSpeciesDesc);
+                globalSpeciesInstalled = true;
+            }
             if (speciesChanged) {
                 dbDefineProperty(dbPromise, bootSymbolSpecies, bootPromiseSpeciesDesc);
                 speciesInstalled = true;
@@ -2702,6 +2905,17 @@ function installVaelDb(host) {
                     // Preserve the install failure below.
                 }
             }
+            if (globalSpeciesInstalled) {
+                try {
+                    if (globalSpeciesRestoreDesc === null) {
+                        delete livePromiseCtor[bootSymbolSpecies];
+                    } else {
+                        dbDefineProperty(livePromiseCtor, bootSymbolSpecies, globalSpeciesRestoreDesc);
+                    }
+                } catch {
+                    // Preserve the install failure below.
+                }
+            }
             throw installError;
         }
         try {
@@ -2711,6 +2925,15 @@ function installVaelDb(host) {
         } finally {
             // R13: restore each descriptor in its OWN try block, so a
             // failure restoring one never skips restoring the other.
+            if (globalSpeciesChanged) {
+                try {
+                    if (globalSpeciesRestoreDesc === null) {
+                        delete livePromiseCtor[bootSymbolSpecies];
+                    } else {
+                        dbDefineProperty(livePromiseCtor, bootSymbolSpecies, globalSpeciesRestoreDesc);
+                    }
+                } catch {}
+            }
             if (speciesChanged) {
                 try {
                     if (speciesRestoreDesc === null) {
@@ -9716,6 +9939,7 @@ function installVaelDb(host) {
         });
 
         async function transaction(fn, opts) {
+            restoreTrackedPromiseCtor();
             ensureOpen();
             return await runCustomTransaction(methods, ensureOpen, meta.dialect, fn, opts);
         }
@@ -9841,6 +10065,7 @@ function installVaelDb(host) {
         });
 
         async function transaction(fn) {
+            restoreTrackedPromiseCtor();
             ensureOpen();
             if (typeof fn !== "function") {
                 throw new dbTypeError("transaction callback must be a function");
@@ -10111,6 +10336,7 @@ function installVaelDb(host) {
     }
 
     async function open(config) {
+        restoreTrackedPromiseCtor();
         if (config !== null && typeof config === "object" && !opIsProxy(config) && !dbIsArray(config)) {
             if (dbHasOwn(config, "provider")) {
                 const meta = providerMetaFrom(readConfigDataField(config, "provider"));
@@ -10134,6 +10360,7 @@ function installVaelDb(host) {
     }
 
     async function openSqlite(database) {
+        restoreTrackedPromiseCtor();
         const target = database === undefined ? ":memory:" : database;
         if (typeof target !== "string") {
             throw new DbError("CONFIG", "database must be a string");
@@ -11011,8 +11238,19 @@ function installVaelDbMigrate(host) {
               : undefined;
     const dbCreate =
         typeof host.bootObjectCreate === "function" ? host.bootObjectCreate : Object.create;
-    const migratePromiseCtor =
+    // V31: same `node:util` `_TrackedPromiseCtor` unwrap as
+    // `dbPromise` above — `new` on the wrapper settles through
+    // the live (poisonable) `Promise.prototype.then`.
+    let _rawMigratePromise =
         typeof host.bootPromise === "function" ? host.bootPromise : Promise;
+    for (let _migrateUnwrapGuard = 0; _migrateUnwrapGuard < 16; _migrateUnwrapGuard++) {
+        if (!_rawMigratePromise) break;
+        const _rawMigrateProto = dbGetProto(_rawMigratePromise);
+        if (typeof _rawMigrateProto !== "function") break;
+        if (_rawMigrateProto.prototype !== _rawMigratePromise.prototype) break;
+        _rawMigratePromise = _rawMigrateProto;
+    }
+    const migratePromiseCtor = _rawMigratePromise;
     const migrateDateNow =
         typeof host.bootDateNow === "function" ? host.bootDateNow : Date.now;
     // R4: only the bootstrap-captured timer pair is ever used. The

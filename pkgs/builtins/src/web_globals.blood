@@ -109,6 +109,19 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _Uint8D = Uint8Array;
     const _fromCharCode = String.fromCharCode;
     const _fromCodePoint = String.fromCodePoint;
+    const _taProtoD = Object.getPrototypeOf(_Uint8D.prototype);
+    const _taBufD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoD, "buffer").get);
+    const _taByteOffD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoD, "byteOffset").get);
+    const _taByteLenD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoD, "byteLength").get);
+    // DataView is an ArrayBufferView but NOT a TypedArray: the %TypedArray%
+    // getters above throw on it, so branch on the captured DataView brand.
+    const _DataViewD = DataView;
+    const _dvBufD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_DataViewD.prototype, "buffer").get);
+    const _dvByteOffD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_DataViewD.prototype, "byteOffset").get);
+    const _dvByteLenD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_DataViewD.prototype, "byteLength").get);
+    const _viewBufD = (v) => v instanceof _DataViewD ? _dvBufD(v) : _taBufD(v);
+    const _viewByteOffD = (v) => v instanceof _DataViewD ? _dvByteOffD(v) : _taByteOffD(v);
+    const _viewByteLenD = (v) => v instanceof _DataViewD ? _dvByteLenD(v) : _taByteLenD(v);
     const _LATIN1_LABELS = { __proto__: null, "latin1": 1, "iso-8859-1": 1, "iso8859-1": 1, "iso_8859-1": 1, "l1": 1, "windows-1252": 1, "ascii": 1, "us-ascii": 1 };
     class TextDecoder {
       constructor(label = "utf-8", options = {}) {
@@ -123,9 +136,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const bytes = input instanceof _Uint8D
           ? input
           : ArrayBuffer.isView(input)
-            ? new _Uint8D(input.buffer, input.byteOffset, input.byteLength)
+            ? new _Uint8D(_viewBufD(input), _viewByteOffD(input), _viewByteLenD(input))
             : new _Uint8D(input);
-        const len = bytes.byteLength;
+        const len = _taByteLenD(bytes);
         if (this._isLatin1) {
           let out = "";
           for (let i = 0; i < len; i++) {
@@ -1210,7 +1223,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         st.lockedBy = this;
         let resolveClosed, rejectClosed;
         const closed = new Promise((res, rej) => { resolveClosed = res; rejectClosed = rej; });
-        _promiseCatchB(closed, () => {});
+        _promiseThenB(closed, undefined, () => {});
         _readerState.set(this, { stream, closed, resolveClosed, rejectClosed });
         _arrPushS(st._readerCloseHooks, { resolve: resolveClosed, reject: rejectClosed });
         if (st.closed && st.queue.length === 0) resolveClosed();
@@ -1251,7 +1264,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         st.lockedBy = this;
         let resolveClosed, rejectClosed;
         const closed = new Promise((res, rej) => { resolveClosed = res; rejectClosed = rej; });
-        _promiseCatchB(closed, () => {});
+        _promiseThenB(closed, undefined, () => {});
         _readerState.set(this, { stream, closed, resolveClosed, rejectClosed });
         _arrPushS(st._readerCloseHooks, { resolve: resolveClosed, reject: rejectClosed });
         if (st.closed && st.queue.length === 0 && !st.pendingByob) resolveClosed();
@@ -1388,7 +1401,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (typeof src.start === "function") {
           const res = src.start(st.controller);
           if (res && typeof res.then === "function") {
-            _promiseCatchB(_promiseResolveB(res), (e) => st.controller.error(e));
+            _promiseThenB(_promiseResolveB(res), undefined, (e) => st.controller.error(e));
           }
         }
       }
@@ -1511,7 +1524,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       pipeThrough(transform) {
         const readable = transform.readable;
         const writable = transform.writable;
-        _promiseCatchB(this.pipeTo(writable), () => {});
+        _promiseThenB(this.pipeTo(writable), undefined, () => {});
         return readable;
       }
       async pipeTo(dest) {
@@ -1605,7 +1618,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const sink = underlyingSink === null || underlyingSink === undefined ? {} : underlyingSink;
         let resolveClosed, rejectClosed;
         const closedPromise = new Promise((res, rej) => { resolveClosed = res; rejectClosed = rej; });
-        _promiseCatchB(closedPromise, () => {});
+        _promiseThenB(closedPromise, undefined, () => {});
         const st = {
           locked: false,
           lockedBy: null,
@@ -1623,7 +1636,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         _wsState.set(this, st);
         st.controller = new WritableStreamDefaultController(_kStreamConstruct, st);
         if (typeof sink.start === "function") {
-          _promiseCatchB(_promiseResolveB(sink.start(st.controller)), (e) => {
+          _promiseThenB(_promiseResolveB(sink.start(st.controller)), undefined, (e) => {
             st.errored = true;
             st.errorValue = e;
             rejectClosed(e);
@@ -1764,7 +1777,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         _defProp(this, "readable", _descS([["value", readable], ["writable", false], ["enumerable", true], ["configurable", true]]));
         _defProp(this, "writable", _descS([["value", writable], ["writable", false], ["enumerable", true], ["configurable", true]]));
         if (startFn) {
-          _promiseCatchB(_promiseResolveB(startFn(tCtrl)), (e) => {
+          _promiseThenB(_promiseResolveB(startFn(tCtrl)), undefined, (e) => {
             rCtrl.error(e);
             wCtrl.error(e);
           });
@@ -1802,6 +1815,20 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     let _activeCompSlots = 0;
     const _compState = new WeakMap();
     const _decompState = new WeakMap();
+    const _taProtoX = Object.getPrototypeOf(_Uint8.prototype);
+    const _xCall = Function.prototype.call;
+    const _taByteLenX = _xCall.bind(Object.getOwnPropertyDescriptor(_taProtoX, "byteLength").get);
+    const _taByteOffX = _xCall.bind(Object.getOwnPropertyDescriptor(_taProtoX, "byteOffset").get);
+    const _taBufX = _xCall.bind(Object.getOwnPropertyDescriptor(_taProtoX, "buffer").get);
+    // DataView passes isView but the %TypedArray% getters throw on it.
+    const _DataViewX = DataView;
+    const _dvByteLenX = _xCall.bind(Object.getOwnPropertyDescriptor(_DataViewX.prototype, "byteLength").get);
+    const _dvByteOffX = _xCall.bind(Object.getOwnPropertyDescriptor(_DataViewX.prototype, "byteOffset").get);
+    const _dvBufX = _xCall.bind(Object.getOwnPropertyDescriptor(_DataViewX.prototype, "buffer").get);
+    const _viewBufX = (v) => v instanceof _DataViewX ? _dvBufX(v) : _taBufX(v);
+    const _viewByteOffX = (v) => v instanceof _DataViewX ? _dvByteOffX(v) : _taByteOffX(v);
+    const _viewByteLenX = (v) => v instanceof _DataViewX ? _dvByteLenX(v) : _taByteLenX(v);
+    const _u8SetX = _xCall.bind(_Uint8.prototype.set);
 
     const _snapshotBufferSource = (chunk) => {
       if (_SAB && chunk instanceof _SAB) {
@@ -1809,14 +1836,14 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       if (chunk instanceof _ArrayBuf) {
         const src = new _Uint8(chunk);
-        const out = new _Uint8(src.byteLength);
-        out.set(src);
+        const out = new _Uint8(_taByteLenX(src));
+        _u8SetX(out, src);
         return out;
       }
       if (ArrayBuffer.isView(chunk)) {
-        const src = new _Uint8(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        const out = new _Uint8(src.byteLength);
-        out.set(src);
+        const src = new _Uint8(_viewBufX(chunk), _viewByteOffX(chunk), _viewByteLenX(chunk));
+        const out = new _Uint8(_taByteLenX(src));
+        _u8SetX(out, src);
         return out;
       }
       throw new TypeError("Chunk must be a BufferSource");
@@ -1824,12 +1851,12 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
 
     const _concatBytes = (chunks) => {
       let total = 0;
-      for (let i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
+      for (let i = 0; i < chunks.length; i++) total += _taByteLenX(chunks[i]);
       const out = new _Uint8(total);
       let off = 0;
       for (let i = 0; i < chunks.length; i++) {
-        out.set(chunks[i], off);
-        off += chunks[i].byteLength;
+        _u8SetX(out, chunks[i], off);
+        off += _taByteLenX(chunks[i]);
       }
       return out;
     };
@@ -2431,6 +2458,14 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _taByteLenR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "byteLength").get);
     const _taByteOffR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "byteOffset").get);
     const _taBufR = _callR.bind(Object.getOwnPropertyDescriptor(_taProtoR, "buffer").get);
+    // DataView passes isView but the %TypedArray% getters throw on it.
+    const _DataViewR = DataView;
+    const _dvByteLenR = _callR.bind(Object.getOwnPropertyDescriptor(_DataViewR.prototype, "byteLength").get);
+    const _dvByteOffR = _callR.bind(Object.getOwnPropertyDescriptor(_DataViewR.prototype, "byteOffset").get);
+    const _dvBufR = _callR.bind(Object.getOwnPropertyDescriptor(_DataViewR.prototype, "buffer").get);
+    const _viewBufR = (v) => v instanceof _DataViewR ? _dvBufR(v) : _taBufR(v);
+    const _viewByteOffR = (v) => v instanceof _DataViewR ? _dvByteOffR(v) : _taByteOffR(v);
+    const _viewByteLenR = (v) => v instanceof _DataViewR ? _dvByteLenR(v) : _taByteLenR(v);
     const _abByteLenR = _callR.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
     const _u8SetR = _callR.bind(Uint8Array.prototype.set);
     const _StringR = String;
@@ -2701,9 +2736,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         return out;
       }
       if (_isViewR(body)) {
-        const len = _taByteLenR(body);
+        const len = _viewByteLenR(body);
         const out = new _Uint8R(len);
-        if (len > 0) _u8SetR(out, new _Uint8R(_taBufR(body), _taByteOffR(body), len));
+        if (len > 0) _u8SetR(out, new _Uint8R(_viewBufR(body), _viewByteOffR(body), len));
         return out;
       }
       const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(body) : null;
@@ -2722,7 +2757,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             if (value === undefined || value === null) continue;
             const b = typeof value === "string" ? _enc.encode(value)
               : value instanceof _Uint8R ? value
-              : _isViewR(value) ? new _Uint8R(_taBufR(value), _taByteOffR(value), _taByteLenR(value))
+              : _isViewR(value) ? new _Uint8R(_viewBufR(value), _viewByteOffR(value), _viewByteLenR(value))
               : _enc.encode(_StringR(value));
             const bLen = _taByteLenR(b);
             if (bLen === 0) continue;
@@ -2748,7 +2783,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       return _enc.encode(_StringR(body));
     };
-    const _serializeFormData = async (fd, boundary) => {
+    const _serializeFormData = async (fd, boundary, boxResult) => {
       const parts = [];
       const entries = fd._entries || [];
       for (let i = 0; i < entries.length; i++) {
@@ -2786,7 +2821,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (pLen > 0) _u8SetR(out, p, off);
         off += pLen;
       }
-      return out;
+      return boxResult ? _boxBytesR(out) : out;
     };
     const _serializeFormDataSync = (fd, boundary) => {
       const parts = [];
@@ -2833,9 +2868,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         return out;
       }
       if (_isViewR(body)) {
-        const len = _taByteLenR(body);
+        const len = _viewByteLenR(body);
         const out = new _Uint8R(len);
-        if (len > 0) _u8SetR(out, new _Uint8R(_taBufR(body), _taByteOffR(body), len));
+        if (len > 0) _u8SetR(out, new _Uint8R(_viewBufR(body), _viewByteOffR(body), len));
         return out;
       }
       const bInfo = typeof _getBlobPrivate === "function" ? _getBlobPrivate(body) : null;
@@ -2929,7 +2964,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       return fd;
     };
     const _makeBodyMixin = (target, rawBody, headers) => {
-      if (rawBody !== null && rawBody !== undefined && _isViewR(rawBody) && _taByteLenR(rawBody) > _MAX_BODY_BYTES) {
+      if (rawBody !== null && rawBody !== undefined && _isViewR(rawBody) && _viewByteLenR(rawBody) > _MAX_BODY_BYTES) {
         throw new RangeError("Body exceeds maximum byte limit");
       }
       if (rawBody instanceof _ArrayBufR && _abByteLenR(rawBody) > _MAX_BODY_BYTES) {
@@ -3003,16 +3038,16 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       });
       target._activeReader = null;
       target._retainBodyLock = false;
-      target._consumeBytes = async function () {
-        if (this._bodyStream === null) return _boxBytesR(new _Uint8R(0));
+      target._consumeBytes = function () {
+        if (this._bodyStream === null) return Promise.resolve(_boxBytesR(new _Uint8R(0)));
         if (this.bodyUsed) throw new TypeError("Body has already been used");
         this._bodyUsed = true;
         if (typeof globalThis.FormData === "function" && this._rawBody instanceof globalThis.FormData) {
           const syncBytes = _serializeFormDataSync(this._rawBody, this._formBoundary);
-          if (syncBytes !== null) return _boxBytesR(syncBytes);
-          return _boxBytesR(await _serializeFormData(this._rawBody, this._formBoundary));
+          if (syncBytes !== null) return Promise.resolve(_boxBytesR(syncBytes));
+          return _serializeFormData(this._rawBody, this._formBoundary, true);
         }
-        return await _bodyToBytes(this._bodyStream, (r) => { this._activeReader = r; }, this._retainBodyLock === true, true);
+        return _bodyToBytes(this._bodyStream, (r) => { this._activeReader = r; }, this._retainBodyLock === true, true);
       };
       target.bytes = async function () { return _copyU8R(_unboxBytesR(await this._consumeBytes())); };
       target.arrayBuffer = async function () { return _copyU8R(_unboxBytesR(await this._consumeBytes())).buffer; };
@@ -3037,11 +3072,24 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const sp = new globalThis.URLSearchParams(_dec.decode(bytes));
         const fd = new globalThis.FormData();
         let count = 0;
-        const pairs = sp._pairs || [];
-        for (let i = 0; i < pairs.length; i++) {
-          count += 1;
-          if (count > 1000) throw new RangeError("URL-encoded form field count exceeds limit");
-          fd.append(pairs[i][0], pairs[i][1]);
+        const pairs = sp._pairs;
+        if (Array.isArray(pairs)) {
+          for (let i = 0; i < pairs.length; i++) {
+            count += 1;
+            if (count > 1000) throw new RangeError("URL-encoded form field count exceeds limit");
+            fd.append(pairs[i][0], pairs[i][1]);
+          }
+        } else {
+          // A foreign URLSearchParams (node_core) keeps its pairs in a
+          // private WeakMap, not `_pairs`; walk its public iterator.
+          const spIter = sp[Symbol.iterator]();
+          for (;;) {
+            const step = spIter.next();
+            if (step.done) break;
+            count += 1;
+            if (count > 1000) throw new RangeError("URL-encoded form field count exceeds limit");
+            fd.append(step.value[0], step.value[1]);
+          }
         }
         return fd;
       };
@@ -5518,7 +5566,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             return true;
         }
         try {
-            new makeUint8Array(buf, 0, 0);
+            new makeUint8Array(buf);
             return false;
         } catch (_err) {
             return true;
@@ -5537,11 +5585,21 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         placeholder.source = source;
         if (extra) {
             placeholder.ctor = extra.ctor;
+            placeholder.intrinsic = extra.intrinsic;
             placeholder.offset = extra.offset;
             placeholder.length = extra.length;
             placeholder.byteLength = extra.byteLength;
         }
         return placeholder;
+    }
+
+    function constructTypedArrayCopy(intrinsicCtor, subclassCtor, args) {
+        if (typeof subclassCtor === "function" && subclassCtor !== intrinsicCtor && intrinsicCtor) {
+            try {
+                return Reflect.construct(intrinsicCtor, args, subclassCtor);
+            } catch (_ignored) {}
+        }
+        return new subclassCtor(...args);
     }
 
     function structuredCloneValue(value, seen, depth, transferSet, placeholders, budget) {
@@ -5753,9 +5811,11 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             const off = taByteOffset(value);
             const byteLen = taByteLength(value);
             const len = taLength(value);
+            const tagCtor = mapGet(typedArrayByTag, taTag) || makeUint8Array;
             if (srcBuf && setHas(transferSet, srcBuf)) {
                 const placeholder = makePlaceholder(isBuffer ? "buffer-view" : "typed", srcBuf, {
                     ctor: intrinsicCtor,
+                    intrinsic: tagCtor,
                     offset: off,
                     length: len,
                     byteLength: byteLen,
@@ -5769,7 +5829,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             if (byteLen > 0) {
                 uint8Set(new makeUint8Array(dst), new makeUint8Array(srcBuf, off, byteLen));
             }
-            const copy = new intrinsicCtor(dst);
+            const copy = constructTypedArrayCopy(tagCtor, intrinsicCtor, [dst]);
             mapSet(seen, value, copy);
             return copy;
         }
@@ -5910,7 +5970,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const Ctor = placeholder.ctor;
         if (typeof Ctor === "function") {
             try {
-                return new Ctor(moved, placeholder.offset, placeholder.length);
+                return constructTypedArrayCopy(placeholder.intrinsic, Ctor, [moved, placeholder.offset, placeholder.length]);
             } catch (_ignored) {
                 if (placeholder.kind === "buffer-view") {
                     return new Ctor(moved, placeholder.offset, placeholder.length);
@@ -8650,6 +8710,14 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _taByteLenB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoB, "byteLength").get);
     const _taByteOffB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoB, "byteOffset").get);
     const _taBufB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoB, "buffer").get);
+    // DataView passes isView but the %TypedArray% getters throw on it.
+    const _DataViewB = DataView;
+    const _dvByteLenB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_DataViewB.prototype, "byteLength").get);
+    const _dvByteOffB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_DataViewB.prototype, "byteOffset").get);
+    const _dvBufB = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_DataViewB.prototype, "buffer").get);
+    const _viewBufB = (v) => v instanceof _DataViewB ? _dvBufB(v) : _taBufB(v);
+    const _viewByteOffB = (v) => v instanceof _DataViewB ? _dvByteOffB(v) : _taByteOffB(v);
+    const _viewByteLenB = (v) => v instanceof _DataViewB ? _dvByteLenB(v) : _taByteLenB(v);
     const _blobSlots = new WeakMap();
     const _fileSlots = new WeakMap();
     const _wmGetB = Function.prototype.call.bind(WeakMap.prototype.get);
@@ -8672,7 +8740,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       if (bSlot !== undefined) return bSlot.bytes;
       if (part instanceof _Uint8B) return part;
       if (part instanceof _ArrayBufB) return new _Uint8B(part);
-      if (_isViewB(part)) return new _Uint8B(_taBufB(part), _taByteOffB(part), _taByteLenB(part));
+      if (_isViewB(part)) return new _Uint8B(_viewBufB(part), _viewByteOffB(part), _viewByteLenB(part));
       return _enc.encode(String(part));
     };
     const _collectParts = (blobParts) => {
@@ -8766,7 +8834,14 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       _wmSetB(_blobSlots, obj, { __proto__: null, bytes, type: _normBlobType(type) });
       return obj;
     };
-    _defPropB(globalThis, "Blob", { __proto__: null, value: Blob, writable: true, enumerable: false, configurable: true });
+    // Non-configurable so a later-loaded module (node_core's _OwnedBlob)
+    // cannot silently replace these globals: every consumer in this
+    // bootstrap (structuredClone, FormData, multipart, body mixins)
+    // resolves Blob/File state through the WeakMap slots above, and a
+    // foreign constructor's instances would be invisible to them
+    // (structuredClone DataCloneError, multipart files failing
+    // `instanceof File`). Assignment still works (writable: true).
+    _defPropB(globalThis, "Blob", { __proto__: null, value: Blob, writable: true, enumerable: false, configurable: false });
 
     if (typeof globalThis.File !== "function") {
       class File extends Blob {
@@ -8794,7 +8869,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         _wmSetB(_fileSlots, obj, { __proto__: null, name: String(name), lastModified: lastModified !== undefined ? Number(lastModified) : Date.now() });
         return obj;
       };
-      _defPropB(globalThis, "File", { __proto__: null, value: File, writable: true, enumerable: false, configurable: true });
+      _defPropB(globalThis, "File", { __proto__: null, value: File, writable: true, enumerable: false, configurable: false });
     }
 
     _getBlobPrivate = (v) => {
@@ -8811,6 +8886,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
 
   if (typeof globalThis.FormData !== "function") {
     const _defPropFD = Object.defineProperty;
+    const _taProtoFD = Object.getPrototypeOf(Uint8Array.prototype);
+    const _taByteLenFD = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(_taProtoFD, "byteLength").get);
+    const _u8SetFD = Function.prototype.call.bind(Uint8Array.prototype.set);
     const _arrPushFD = (arr, v) => {
       _defPropFD(arr, arr.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true });
     };
@@ -8826,8 +8904,8 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         const info = typeof _getBlobPrivate === "function" ? _getBlobPrivate(value) : null;
         if (info !== null) {
           if (info.isFile && filename === undefined) return value;
-          const copy = new Uint8Array(info.bytes.byteLength);
-          if (info.bytes.byteLength > 0) copy.set(info.bytes);
+          const copy = new Uint8Array(_taByteLenFD(info.bytes));
+          if (_taByteLenFD(info.bytes) > 0) _u8SetFD(copy, info.bytes);
           return _createPrivateFile(copy, filename !== undefined ? String(filename) : "blob", info.type, Date.now());
         }
         if (value instanceof globalThis.Blob) {
@@ -8918,6 +8996,13 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _taByteLen = _call.bind(Object.getOwnPropertyDescriptor(_taProto, "byteLength").get);
     const _taByteOff = _call.bind(Object.getOwnPropertyDescriptor(_taProto, "byteOffset").get);
     const _taBuf = _call.bind(Object.getOwnPropertyDescriptor(_taProto, "buffer").get);
+    // DataView passes isView but the %TypedArray% getters throw on it.
+    const _dvByteLen = _call.bind(Object.getOwnPropertyDescriptor(_DataView.prototype, "byteLength").get);
+    const _dvByteOff = _call.bind(Object.getOwnPropertyDescriptor(_DataView.prototype, "byteOffset").get);
+    const _dvBuf = _call.bind(Object.getOwnPropertyDescriptor(_DataView.prototype, "buffer").get);
+    const _viewByteLen = (v) => v instanceof _DataView ? _dvByteLen(v) : _taByteLen(v);
+    const _viewByteOff = (v) => v instanceof _DataView ? _dvByteOff(v) : _taByteOff(v);
+    const _viewBuf = (v) => v instanceof _DataView ? _dvBuf(v) : _taBuf(v);
     const _abByteLen = _call.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
     const _u8Set = _call.bind(Uint8Array.prototype.set);
     const _wmGet = _call.bind(WeakMap.prototype.get);
@@ -8947,9 +9032,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         return out;
       }
       if (_isView(data)) {
-        const len = _taByteLen(data);
+        const len = _viewByteLen(data);
         const out = new _Uint8(len);
-        if (len > 0) _u8CopyD(out, new _Uint8(_taBuf(data), _taByteOff(data), len));
+        if (len > 0) _u8CopyD(out, new _Uint8(_viewBuf(data), _viewByteOff(data), len));
         return out;
       }
       throw new TypeError("Expected BufferSource");
@@ -8958,7 +9043,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       if (typeof globalThis.__vael_op === "function") {
         const res = globalThis.__vael_op(14, n);
         if (res instanceof _Uint8 && _taByteLen(res) === n) return _copyU8(res);
-        if (_isView(res)) return _copyU8(new _Uint8(_taBuf(res), _taByteOff(res), _taByteLen(res)));
+        if (_isView(res)) return _copyU8(new _Uint8(_viewBuf(res), _viewByteOff(res), _viewByteLen(res)));
         if (_ArrayIsArray(res)) return new _Uint8(res);
       }
       const out = new _Uint8(n);
@@ -10009,6 +10094,25 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _WS_MAX_HANDSHAKE = 16384;
     const _WS_MAX_FRAME = 16 * 1024 * 1024;
     const _WS_MAX_SEND_QUEUE = 4096;
+    // Cap one coalesced write so 4096 large queued frames cannot force a
+    // single giant allocation; excess frames flush on the next pump turn.
+    const _WS_MAX_COALESCE = 256 * 1024;
+    // Grace before a peer-echo clean finalize: on loopback the peer's
+    // socket (same process) may not have delivered the echoed Close
+    // frame yet when our FIN (or the close deadline) arrives, because
+    // queued I/O callbacks can run ahead of the peer's data callback.
+    // The delay must span several event-loop batches, not one: the
+    // lite loop batches I/O and timer work (~20 ms sleep quantum),
+    // promise continuations queued during a batch flush at the NEXT
+    // batch (one batch per hop of a race/finally/await chain), and
+    // timer callbacks run before deferred jobs within a batch. A
+    // 25 ms grace therefore expires in the same batch that finally
+    // flushes the peer's echo-observation jobs, and the `close`
+    // event (a timer callback) wins the race. 150 ms lets the
+    // already-queued peer data event and its continuations run
+    // first, so `close` never fires before the echo write is
+    // observed by the peer.
+    const _WS_CLOSE_GRACE_MS = 150;
     const _wsState = new WeakMap();
     const _wsCall = Function.prototype.call;
     const _wsUint8 = Uint8Array;
@@ -10018,6 +10122,14 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
     const _wsTaByteLen = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsTaProto, "byteLength").get);
     const _wsTaByteOff = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsTaProto, "byteOffset").get);
     const _wsTaBuf = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsTaProto, "buffer").get);
+    // DataView passes isView but the %TypedArray% getters throw on it.
+    const _wsDataView = DataView;
+    const _wsDvByteLen = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsDataView.prototype, "byteLength").get);
+    const _wsDvByteOff = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsDataView.prototype, "byteOffset").get);
+    const _wsDvBuf = _wsCall.bind(Object.getOwnPropertyDescriptor(_wsDataView.prototype, "buffer").get);
+    const _wsViewByteLen = (v) => v instanceof _wsDataView ? _wsDvByteLen(v) : _wsTaByteLen(v);
+    const _wsViewByteOff = (v) => v instanceof _wsDataView ? _wsDvByteOff(v) : _wsTaByteOff(v);
+    const _wsViewBuf = (v) => v instanceof _wsDataView ? _wsDvBuf(v) : _wsTaBuf(v);
     const _wsAbByteLen = _wsCall.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
     const _wsAbDetachedDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached");
     const _wsAbDetached = _wsAbDetachedDesc && _wsAbDetachedDesc.get ? _wsCall.bind(_wsAbDetachedDesc.get) : null;
@@ -10093,6 +10205,8 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       return true;
     };
+    let _wsMaskPool = null;
+    let _wsMaskPoolOff = 0;
     const _wsMaskFrame = (opcode, payload, fin = true) => {
       const len = _wsTaByteLen(payload);
       let hdrLen = 2 + 4;
@@ -10120,14 +10234,19 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         frame[off++] = (lo >>> 8) & 0xff;
         frame[off++] = lo & 0xff;
       }
-      const mask = new _wsUint8(4);
-      _wsCrypto.getRandomValues(mask);
-      frame[off++] = mask[0];
-      frame[off++] = mask[1];
-      frame[off++] = mask[2];
-      frame[off++] = mask[3];
+      if (_wsMaskPool === null || _wsMaskPoolOff + 4 > _wsTaByteLen(_wsMaskPool)) {
+        _wsMaskPool = new _wsUint8(1024);
+        _wsCrypto.getRandomValues(_wsMaskPool);
+        _wsMaskPoolOff = 0;
+      }
+      const maskBase = _wsMaskPoolOff;
+      _wsMaskPoolOff += 4;
+      frame[off++] = _wsMaskPool[maskBase];
+      frame[off++] = _wsMaskPool[maskBase + 1];
+      frame[off++] = _wsMaskPool[maskBase + 2];
+      frame[off++] = _wsMaskPool[maskBase + 3];
       for (let i = 0; i < len; i++) {
-        frame[off + i] = payload[i] ^ mask[i & 3];
+        frame[off + i] = payload[i] ^ _wsMaskPool[maskBase + (i & 3)];
       }
       return frame;
     };
@@ -10248,6 +10367,16 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }));
     };
 
+    // Clean finalize for a peer-initiated close whose echo has been
+    // written: always deferred by the grace above so the peer's data
+    // callback (and the promise jobs it queues) flushes before the
+    // `close` event fires. Used by every peer-echo clean path (EOF,
+    // echo-write completion, close deadline) so none of them can
+    // overtake the peer's observation of the echo write.
+    const _wsFinalizeCleanAfterGrace = (ws, st) => {
+      globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), _WS_CLOSE_GRACE_MS);
+    };
+
     const _wsFailProtocol = (ws, st, wireCode) => {
       if (st.finalized || st.protocolFailed) return;
       st.protocolFailed = true;
@@ -10281,15 +10410,17 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
           st.sending = false;
           return;
         }
-        const item = st.sendQueue.shift();
         const writeFrame = (frame, byteLen, isClose, isPeerEcho) => {
           if (st.finalized || !st.socket || st.socket.destroyed) {
             st.sending = false;
+            st.echoWriteInFlight = false;
             if (isPeerEcho) _wsFinalize(ws, st, false, 1006, "", true);
             return;
           }
+          if (isClose && isPeerEcho) st.echoWriteInFlight = true;
           try {
             st.socket.write(st.transport.BufferFrom(frame), (err) => {
+              if (isClose && isPeerEcho) st.echoWriteInFlight = false;
               if (byteLen > 0) st.bufferedAmount = Math.max(0, st.bufferedAmount - byteLen);
               if (err) {
                 st.sending = false;
@@ -10303,7 +10434,12 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
                   try { if (st.socket && !st.socket.destroyed) st.socket.end(); } catch {}
                   if (st.peerEnded) {
                     st.sending = false;
-                    globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), 0);
+                    _wsFinalizeCleanAfterGrace(ws, st);
+                    return;
+                  }
+                  if (st.peerCloseDeadlinePassed) {
+                    st.sending = false;
+                    _wsFinalizeCleanAfterGrace(ws, st);
                     return;
                   }
                 } else if (st.peerClose !== null) {
@@ -10318,9 +10454,39 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             });
           } catch {
             st.sending = false;
+            st.echoWriteInFlight = false;
             _wsFinalize(ws, st, false, 1006, "", true);
           }
         };
+        const head = st.sendQueue[0];
+        if (!head.isClose && head.blob === null) {
+          const frames = [];
+          let totalLen = 0;
+          let byteLenSum = 0;
+          while (st.sendQueue.length > 0) {
+            const queued = st.sendQueue[0];
+            if (queued.isClose || queued.blob !== null) break;
+            // Per-coalesced-buffer cap (256 KiB): stop before another
+            // frame would exceed it; the first frame always goes out
+            // alone even when it exceeds the cap by itself.
+            const qOverhead = 6 + (queued.byteLen >= 126 && queued.byteLen <= 65535 ? 2 : queued.byteLen > 65535 ? 8 : 0);
+            if (totalLen > 0 && totalLen + qOverhead + queued.byteLen > _WS_MAX_COALESCE) break;
+            st.sendQueue.shift();
+            const framed = _wsMaskFrame(queued.opcode, queued.bytes, true);
+            frames.push(framed);
+            totalLen += _wsTaByteLen(framed);
+            byteLenSum += queued.byteLen;
+          }
+          const frame = new _wsUint8(totalLen);
+          let frameOff = 0;
+          for (let i = 0; i < frames.length; i++) {
+            _wsU8Set(frame, frames[i], frameOff);
+            frameOff += _wsTaByteLen(frames[i]);
+          }
+          writeFrame(frame, byteLenSum, false, false);
+          return;
+        }
+        const item = st.sendQueue.shift();
         if (item.isClose) {
           let payload;
           if (item.code !== undefined) {
@@ -10464,7 +10630,9 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             st.closeTimer = null;
             if (!st.finalized) {
               if (st.echoWritten) {
-                _wsFinalize(ws, st, true, code, reason, false);
+                _wsFinalizeCleanAfterGrace(ws, st);
+              } else if (st.echoWriteInFlight) {
+                st.peerCloseDeadlinePassed = true;
               } else {
                 _wsFinalize(ws, st, false, 1006, "", true);
               }
@@ -10795,6 +10963,8 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
           peerCloseCode: 1005,
           peerCloseReason: "",
           echoWritten: false,
+          echoWriteInFlight: false,
+          peerCloseDeadlinePassed: false,
           peerEnded: false,
           closeTimer: null,
           protocolFailed: false,
@@ -10859,7 +11029,11 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             st.peerEnded = true;
             if (st.finalized) return;
             if (st.echoWritten && st.peerClose !== null) {
-              globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), 0);
+              _wsFinalizeCleanAfterGrace(ws, st);
+            } else if (st.peerClose !== null && !st.echoWritten && (st.echoWriteInFlight || st.sending)) {
+              // Peer EOF beat the echo write callback: the pending
+              // write callback (or the 100 ms close deadline) finalizes.
+              return;
             } else if (st.clientCloseSent && st.peerClose !== null) {
               _wsFinalize(ws, st, true, st.peerClose.code, st.peerClose.reason, false);
             } else {
@@ -10873,7 +11047,11 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
             st.peerEnded = true;
             if (st.finalized) return;
             if (st.echoWritten && st.peerClose !== null) {
-              globalThis.setTimeout(() => _wsFinalize(ws, st, true, st.peerCloseCode, st.peerCloseReason, false), 0);
+              _wsFinalizeCleanAfterGrace(ws, st);
+            } else if (st.peerClose !== null && !st.echoWritten && (st.echoWriteInFlight || st.sending)) {
+              // Peer EOF beat the echo write callback: the pending
+              // write callback (or the 100 ms close deadline) finalizes.
+              return;
             } else if (st.clientCloseSent && st.peerClose !== null) {
               _wsFinalize(ws, st, true, st.peerClose.code, st.peerClose.reason, false);
             } else {
@@ -10927,11 +11105,11 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
           if (len > 0) _wsU8Set(copy, new _wsUint8(data, 0, len));
           item = { isClose: false, blob: null, opcode: 0x2, bytes: copy, byteLen: len };
         } else if (_wsIsView(data)) {
-          const buf = _wsTaBuf(data);
+          const buf = _wsViewBuf(data);
           if (_wsAbDetached && _wsAbDetached(buf)) throw new TypeError("Cannot send a detached ArrayBufferView");
-          const len = _wsTaByteLen(data);
+          const len = _wsViewByteLen(data);
           const copy = new _wsUint8(len);
-          if (len > 0) _wsU8Set(copy, new _wsUint8(buf, _wsTaByteOff(data), len));
+          if (len > 0) _wsU8Set(copy, new _wsUint8(buf, _wsViewByteOff(data), len));
           item = { isClose: false, blob: null, opcode: 0x2, bytes: copy, byteLen: len };
         } else {
           throw new TypeError("Unsupported WebSocket send payload");

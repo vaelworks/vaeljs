@@ -11,7 +11,8 @@ namespace vaeljs.builtins
 pub const MOD_EXEC_SCRIPT_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS, platform as _platform, arch as _arch } from "vael:os";
-import { lstatSync as _lstatSync, statSync as _statSync, readTextFileSync as _readTextFileSync, readFileSync as _readFileSync, rmSync as _rmSync, mkdtempSync as _mkdtempSync, existsSync as _existsSync, writeTextFileSync as _writeTextFileSync } from "vael:fs";
+import { lstatSync as _lstatSync, statSync as _statSync, readTextFileSync as _readTextFileSync, readFileSync as _readFileSync, rmSync as _rmSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 
 const _freeze = Object.freeze;
@@ -1739,7 +1740,8 @@ export const validate = _scriptValidate;
 pub const MOD_EXEC_BASH_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -2809,7 +2811,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_SH_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -3879,7 +3882,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_PYTHON_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -4949,7 +4953,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_NODE_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -6019,7 +6024,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_BUN_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -7089,7 +7095,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_DENO_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -8159,7 +8166,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_RUBY_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -9229,7 +9237,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_GO_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -10299,7 +10308,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_DOTNET_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -11369,7 +11379,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_PWSH_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -12439,7 +12450,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_POWERSHELL_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -13509,7 +13521,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_CMD_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
@@ -14579,7 +14592,8 @@ export const spawn = _runnerSpawn;
 pub const MOD_EXEC_UV_JS: str = """
 import { Command as _ExecCommand, CommandError as _BaseCommandError, NotFoundOnPathError as _NotFoundOnPathError, whichSync as _whichSync } from "vael:exec";
 import { WINDOWS as _WINDOWS } from "vael:os";
-import { existsSync as _existsSync, statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+import { statSync as _statSync, mkdtempSync as _mkdtempSync, writeTextFileSync as _writeTextFileSync, rmSync as _rmSync } from "vael:fs";
+function _existsSync(p) { try { return Boolean(globalThis.__vael_op(9, String(p))); } catch { return false; } }
 import { join as _joinPath } from "vael:path";
 import { v4 as _v4 } from "vael:uuid";
 
