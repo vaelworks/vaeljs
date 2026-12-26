@@ -2,5 +2,6 @@
 Package {
     name: "vaeljs.server"
     caps: [.Clock, .Net, .Scheduler]
+    ffi: Ffi {}
     deps: []
 }

@@ -896,3 +896,93 @@ test "UdpSocket into_raw and from_raw round-trip preserves socket and closes cle
         }
     }
 }
+
+test "MAX_UDP_DATAGRAM_BYTES supports up to 65535-byte UDP datagrams" {
+    assert(MAX_UDP_DATAGRAM_BYTES == 65535u64)
+}
+
+test "UdpSocket.bind_with_options enables SO_REUSEADDR and SO_REUSEPORT for dual bind on same port" {
+    provide { std.sys.Net.Live, std.os.Libc } {
+        let sock_a = UdpSocket.bind_with_options("127.0.0.1", 0u16, UdpBindOptions { reuse_addr: true, reuse_port: true })?
+        defer UdpSocket.close(move sock_a)
+        let port = sock_a.local_port()
+        assert(port > 0u16)
+
+        let sock_b = UdpSocket.bind_with_options("127.0.0.1", port, UdpBindOptions { reuse_addr: true, reuse_port: true })?
+        defer UdpSocket.close(move sock_b)
+        assert(sock_b.local_port() == port)
+    }
+}
+
+test "TcpServer.accept_http_timeout returns None when no client connects within 15ms" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let server = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move server)
+
+        let got = server.accept_http_timeout(15u64)?
+        assert(got.is_none())
+    }
+}
+
+test "TcpServer.accept_http_timeout and respond_http_conn handle live GET/POST round-trip" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let orig = TcpServer.bind("127.0.0.1", 0u16)?
+        let port = orig.local_port()
+        assert(port > 0u16)
+
+        // Verify into_raw / from_raw round-trip on TcpServer as well.
+        let raw_fd = TcpServer.into_raw(move orig)
+        assert(raw_fd >= 0i32)
+        let server = TcpServer.from_raw(raw_fd, port)
+        defer TcpServer.close(move server)
+        assert(server.local_port() == port)
+
+        // Negative fd is a safe no-op in close_raw_conn.
+        close_raw_conn(-1i32)
+
+        let raw_resp = scope {
+            let client_task = fork {
+                send_raw_http_and_read_all(
+                    port,
+                    "POST /v48 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\nhello-tcp",
+                )?
+            }
+
+            let server_res = try {
+                let accepted = server.accept_http_timeout(2000u64)?
+                match move accepted {
+                    .Some(acc) => {
+                        assert(acc.conn_fd >= 0i32)
+                        assert(acc.req.method == "POST")
+                        assert(acc.req.path == "/v48")
+                        assert(acc.req.body == "hello-tcp")
+                        let h = Map.new<str, str>()
+                        h.insert("X-Handler", "accept-timeout")
+                        respond_http_conn(
+                            acc.conn_fd,
+                            HttpResponse {
+                                status: 201u16,
+                                headers: move h,
+                                body: "echo:${acc.req.body}",
+                            },
+                        )?
+                    },
+                    .None => assert(false),
+                }
+            }
+
+            let res = std.tasks.Task.join(move client_task)
+            server_res?
+            match res {
+                .Ok(s) => s,
+                .Err(e) => fail e,
+            }
+        }
+
+        assert(raw_resp.starts_with("HTTP/1.1 201 Created\r\n"))
+        assert(raw_resp.contains("Content-Length: 14\r\n"))
+        assert(raw_resp.contains("Connection: close\r\n"))
+        assert(raw_resp.contains("X-Handler: accept-timeout\r\n"))
+        assert(raw_resp.ends_with("\r\n\r\necho:hello-tcp"))
+    }
+}

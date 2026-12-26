@@ -277,3 +277,339 @@ test "pointer helpers enforce allow=false, null pointer, overflow, and MAX_TRANS
         assert(copy_big == "ERR_OUT_OF_RANGE")
     }
 }
+
+priv const SELF_UNREG_OWNER: u64 = 9002u64
+
+priv extern service TestCbLookup {
+    @c_symbol("vael_ffi_test_qsort_i64_cmp")
+    fn qsort_i64_cmp() -> std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>
+
+    @c_symbol("vael_ffi_test_self_unregister_cmp")
+    fn self_unregister_cmp() -> std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>
+}
+
+priv fn parse_quoted_u64_at(s: str, start: u64) -> Option<(u64, u64)> {
+    let i = start
+    while i < s.len() && s.byte(i) != '"' {
+        i += 1u64
+    }
+    if i >= s.len() {
+        return .None
+    }
+    let val_start = i + 1u64
+    let j = val_start
+    while j < s.len() && s.byte(j) != '"' {
+        j += 1u64
+    }
+    if j >= s.len() {
+        return .None
+    }
+    let tok_b = std.bytes.Bytes.with_capacity(j - val_start)
+    tok_b.push_str(s[val_start..j])
+    let tok = tok_b.to_str() ?? ""
+    let v = std.num.parse_u64(tok) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some((v, j + 1u64))
+}
+
+@c_fn("vael_ffi_test_qsort_i64_cmp")
+pub fn test_qsort_i64_cmp(
+    _slot_id: u32,
+    _ret_tag: u8,
+    args_json: std.ffi.Ptr<u8>,
+    args_json_len: u64,
+    out_bits: std.ffi.MutPtr<u64>,
+    _out_f64: std.ffi.MutPtr<f64>,
+    _user_ctx: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { Native } {
+        let n = args_json_len
+        let buf = std.bytes.Bytes.zeroed(n)
+        if n > 0u64 {
+            if Native.read_bytes(args_json.raw(), 0u64, mut buf.slice_mut(0, n)) != 0i32 {
+                return -1i32
+            }
+        }
+        let json = buf.to_str() ?? ""
+        let .Some((pa, next_pos)) = parse_quoted_u64_at(json, 0u64) else {
+            return -1i32
+        }
+        let .Some((pb, _)) = parse_quoted_u64_at(json, next_pos) else {
+            return -1i32
+        }
+        let va: i64 = 0i64
+        let vb: i64 = 0i64
+        if Native.read_i64(pa, 0u64, mut va) != 0i32 { return -1i32 }
+        if Native.read_i64(pb, 0u64, mut vb) != 0i32 { return -1i32 }
+        let cmp: i64 = if va < vb { -1i64 } else if va > vb { 1i64 } else { 0i64 }
+        let _ = Native.write_u64(out_bits.raw(), 0u64, cmp.to_u64())
+        0i32
+    }
+}
+
+@c_fn("vael_ffi_test_self_unregister_cmp")
+pub fn test_self_unregister_cmp(
+    slot_id: u32,
+    _ret_tag: u8,
+    _args_json: std.ffi.Ptr<u8>,
+    _args_json_len: u64,
+    out_bits: std.ffi.MutPtr<u64>,
+    _out_f64: std.ffi.MutPtr<f64>,
+    _user_ctx: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { Native } {
+        let _ = try {
+            unregister_callback(SELF_UNREG_OWNER, slot_id)?
+            0i32
+        } catch {
+            FfiError.InvalidArgValue { .. } => -1i32,
+            FfiError.InvalidArgType { .. }
+            | FfiError.OutOfRange { .. }
+            | FfiError.CallFailed { .. }
+            | FfiError.LibraryClosed
+            | FfiError.InvalidPointer
+            | FfiError.AccessDenied { .. }
+            | FfiError.TooManyLibraries => -2i32,
+        }
+        let _ = Native.write_u64(out_bits.raw(), 0u64, 0u64)
+        0i32
+    }
+}
+
+test "FFI callback trampoline sorts an i64 array via libc qsort and rejects double unregister" {
+    provide { Native } {
+        provide { TestCbLookup } {
+            let owner: u64 = 9001u64
+            let buf = alloc_buffer(true, 40u64)?
+
+            write_i64(true, buf, 0u64, 5i64)?
+            write_i64(true, buf, 8u64, 3i64)?
+            write_i64(true, buf, 16u64, 1i64)?
+            write_i64(true, buf, 24u64, 4i64)?
+            write_i64(true, buf, 32u64, 2i64)?
+
+            let cmp_fn = FfiCallbackDispatchFn { raw: TestCbLookup.qsort_i64_cmp() }
+            let cb = register_callback_with_fn(
+                true,
+                owner,
+                "int32",
+                "pointer,pointer",
+                cmp_fn,
+                std.ffi.MutPtr.null<u8>(),
+            )?
+            assert(cb.slot_id >= 1u32)
+            assert(cb.fn_ptr != 0u64)
+
+            let res = call_from_json(FfiJsonCall {
+                allow: true,
+                lib_path: "",
+                sym_name: "qsort",
+                ret_type_name: "void",
+                arg_types_csv: "pointer,uint64,uint64,pointer",
+                args_json: "[$buf,5,8,${cb.fn_ptr}]",
+            })?
+            assert(res == "{\"value\":null}")
+
+            assert(read_i64(true, buf, 0u64)? == 1i64)
+            assert(read_i64(true, buf, 8u64)? == 2i64)
+            assert(read_i64(true, buf, 16u64)? == 3i64)
+            assert(read_i64(true, buf, 24u64)? == 4i64)
+            assert(read_i64(true, buf, 32u64)? == 5i64)
+
+            unregister_callback(owner, cb.slot_id)?
+            let double_free = try {
+                unregister_callback(owner, cb.slot_id)?
+                ""
+            } catch {
+                e => e.code(),
+            }
+            assert(double_free == "ERR_INVALID_ARG_VALUE")
+
+            free_buffer(true, buf)?
+        }
+    }
+}
+
+test "FFI callback trampoline works with thread-local dispatcher stack via register_callback" {
+    provide { Native } {
+        provide { TestCbLookup } {
+            let owner: u64 = 9003u64
+            let buf = alloc_buffer(true, 24u64)?
+
+            write_i64(true, buf, 0u64, 30i64)?
+            write_i64(true, buf, 8u64, 10i64)?
+            write_i64(true, buf, 16u64, 20i64)?
+
+            let cmp_fn = FfiCallbackDispatchFn { raw: TestCbLookup.qsort_i64_cmp() }
+            assert(push_callback_dispatcher(cmp_fn, std.ffi.MutPtr.null<u8>()) == 0i32)
+            defer pop_callback_dispatcher()
+
+            let cb = register_callback(true, owner, "int32", "pointer,pointer")?
+
+            let _ = call_from_json(FfiJsonCall {
+                allow: true,
+                lib_path: "",
+                sym_name: "qsort",
+                ret_type_name: "void",
+                arg_types_csv: "pointer,uint64,uint64,pointer",
+                args_json: "[$buf,3,8,${cb.fn_ptr}]",
+            })?
+
+            assert(read_i64(true, buf, 0u64)? == 10i64)
+            assert(read_i64(true, buf, 8u64)? == 20i64)
+            assert(read_i64(true, buf, 16u64)? == 30i64)
+
+            unregister_callback(owner, cb.slot_id)?
+            free_buffer(true, buf)?
+        }
+    }
+}
+
+test "self-unregistering FFI callback inside qsort completes without deadlock or crash" {
+    provide { Native } {
+        provide { TestCbLookup } {
+            let buf = alloc_buffer(true, 8u64)?
+
+            write_i32(true, buf, 0u64, 2i32)?
+            write_i32(true, buf, 4u64, 1i32)?
+
+            let self_unreg_fn = FfiCallbackDispatchFn { raw: TestCbLookup.self_unregister_cmp() }
+            let cb = register_callback_with_fn(
+                true,
+                SELF_UNREG_OWNER,
+                "int32",
+                "pointer,pointer",
+                self_unreg_fn,
+                std.ffi.MutPtr.null<u8>(),
+            )?
+
+            let res = call_from_json(FfiJsonCall {
+                allow: true,
+                lib_path: "",
+                sym_name: "qsort",
+                ret_type_name: "void",
+                arg_types_csv: "pointer,uint64,uint64,pointer",
+                args_json: "[$buf,2,4,${cb.fn_ptr}]",
+            })?
+            assert(res == "{\"value\":null}")
+
+            // Slot was already unregistered inside the callback
+            let already_freed = try {
+                unregister_callback(SELF_UNREG_OWNER, cb.slot_id)?
+                ""
+            } catch {
+                e => e.code(),
+            }
+            assert(already_freed == "ERR_INVALID_ARG_VALUE")
+
+            free_buffer(true, buf)?
+        }
+    }
+}
+
+test "FFI callback owner isolation and bulk cleanup via free_callbacks_for_owner" {
+    provide { Native } {
+        let owner_a: u64 = 9101u64
+        let owner_b: u64 = 9102u64
+
+        // allow=false rejected
+        let denied = try {
+            let _ = register_callback(false, owner_a, "void", "")?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(denied == "ERR_ACCESS_DENIED")
+
+        let cb_a1 = register_callback(true, owner_a, "int32", "int32")?
+        let cb_a2 = register_callback(true, owner_a, "int32", "int32")?
+        let cb_b1 = register_callback(true, owner_b, "int32", "int32")?
+
+        // Wrong owner rejected for both unregister_callback and unregister_callback_by_ptr
+        let wrong_id = try {
+            unregister_callback(owner_b, cb_a1.slot_id)?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(wrong_id == "ERR_INVALID_ARG_VALUE")
+
+        let wrong_ptr = try {
+            unregister_callback_by_ptr(owner_b, cb_a2.fn_ptr)?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(wrong_ptr == "ERR_INVALID_ARG_VALUE")
+
+        // Bulk cleanup frees all slots for owner_a without touching owner_b
+        free_callbacks_for_owner(owner_a)
+
+        let a1_gone = try {
+            unregister_callback(owner_a, cb_a1.slot_id)?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(a1_gone == "ERR_INVALID_ARG_VALUE")
+
+        let a2_gone = try {
+            unregister_callback_by_ptr(owner_a, cb_a2.fn_ptr)?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(a2_gone == "ERR_INVALID_ARG_VALUE")
+
+        // owner_b's slot is still active and can be unregistered by ptr
+        unregister_callback_by_ptr(owner_b, cb_b1.fn_ptr)?
+    }
+}
+
+test "FFI callback registration rejects float/double signatures and owner_id == 0" {
+    provide { Native } {
+        let owner: u64 = 9201u64
+
+        let float_ret = try {
+            let _ = register_callback(true, owner, "float", "int32")?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(float_ret == "ERR_INVALID_ARG_VALUE")
+
+        let double_ret = try {
+            let _ = register_callback(true, owner, "double", "")?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(double_ret == "ERR_INVALID_ARG_VALUE")
+
+        let float_arg = try {
+            let _ = register_callback(true, owner, "int32", "int32,float")?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(float_arg == "ERR_INVALID_ARG_VALUE")
+
+        let double_arg = try {
+            let _ = register_callback(true, owner, "void", "double")?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(double_arg == "ERR_INVALID_ARG_VALUE")
+
+        let zero_owner = try {
+            let _ = register_callback(true, 0u64, "int32", "int32")?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(zero_owner == "ERR_FFI_CALL_FAILED")
+    }
+}

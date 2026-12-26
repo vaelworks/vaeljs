@@ -1,8 +1,9 @@
 /// Live native UDP datagram socket backed by `std.sys.Net`.
 namespace vaeljs.server
 
-/// Maximum IPv4 UDP datagram payload size in bytes (65535 - 20 IP header - 8 UDP header).
-pub const MAX_UDP_DATAGRAM_BYTES: u64 = 65507u64
+/// Maximum UDP datagram payload size in bytes, supporting up to 65535-byte
+/// UDP datagrams including IPv6 65520-byte datagrams.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 65535u64
 
 /// One received UDP datagram along with its remote peer endpoint.
 pub struct UdpDatagram {
@@ -14,6 +15,15 @@ pub struct UdpDatagram {
     pub peer_port: u16,
     /// Whether the peer address is IPv6.
     pub is_ipv6: bool,
+}
+
+/// Socket bind options for `UdpSocket.bind_with_options`.
+@derive(Copy, Eq, Show)
+pub struct UdpBindOptions {
+    /// Whether to enable `SO_REUSEADDR` before binding.
+    pub reuse_addr: bool,
+    /// Whether to enable `SO_REUSEPORT` before binding.
+    pub reuse_port: bool,
 }
 
 /// Linear handle to a bound native UDP socket.
@@ -65,18 +75,7 @@ priv fn recv_once_nonblocking(
     }
 }
 
-/// Binds a real UDP socket on `host:port`.
-///
-/// Passing `port == 0` lets the OS pick an ephemeral port, readable via
-/// `UdpSocket.local_port`. Accepts `"localhost"` (mapped to `127.0.0.1`) or
-/// any valid IPv4/IPv6 literal.
-pub fn UdpSocket.bind(host: str, port: u16) -> UdpSocket needs { std.sys.Net } fails { Error } {
-    let addr = parse_bind_addr(host, port)?
-    let family = std.sys.SocketAddr.family(addr)
-    let is_v6 = std.sys.SocketAddr.is_v6(addr)
-    let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
-        e => fail Error.Network { detail: io_error_detail(e) },
-    }
+priv fn bind_fd(move fd: std.os.Fd, addr: std.sys.SocketAddr, is_v6: bool) -> UdpSocket needs { std.sys.Net } fails { Error } {
     std.sys.Net.bind(fd, addr) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
@@ -94,6 +93,59 @@ pub fn UdpSocket.bind(host: str, port: u16) -> UdpSocket needs { std.sys.Net } f
         port: actual_port,
         is_ipv6: is_v6,
     }
+}
+
+/// Binds a real UDP socket on `host:port` with optional `SO_REUSEADDR` and
+/// `SO_REUSEPORT` socket options applied before binding.
+///
+/// Passing `port == 0` lets the OS pick an ephemeral port, readable via
+/// `UdpSocket.local_port`. Accepts `"localhost"` (mapped to `127.0.0.1`) or
+/// any valid IPv4/IPv6 literal.
+pub fn UdpSocket.bind_with_options(
+    host: str,
+    port: u16,
+    opts: UdpBindOptions,
+) -> UdpSocket needs { std.sys.Net, std.os.Libc } fails { Error } {
+    let addr = parse_bind_addr(host, port)?
+    let family = std.sys.SocketAddr.family(addr)
+    let is_v6 = std.sys.SocketAddr.is_v6(addr)
+    let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    if opts.reuse_addr || opts.reuse_port {
+        let opt_res = try {
+            if opts.reuse_addr {
+                std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1i32)?
+            }
+            if opts.reuse_port {
+                std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1i32)?
+            }
+            0i32
+        }
+        match opt_res {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail Error.Network { detail: std.os.Errno.message(e) }
+            },
+        }
+    }
+    bind_fd(move fd, addr, is_v6)?
+}
+
+/// Binds a real UDP socket on `host:port`.
+///
+/// Passing `port == 0` lets the OS pick an ephemeral port, readable via
+/// `UdpSocket.local_port`. Accepts `"localhost"` (mapped to `127.0.0.1`) or
+/// any valid IPv4/IPv6 literal.
+pub fn UdpSocket.bind(host: str, port: u16) -> UdpSocket needs { std.sys.Net } fails { Error } {
+    let addr = parse_bind_addr(host, port)?
+    let family = std.sys.SocketAddr.family(addr)
+    let is_v6 = std.sys.SocketAddr.is_v6(addr)
+    let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    bind_fd(move fd, addr, is_v6)?
 }
 
 /// Returns the actual bound UDP port of this socket.

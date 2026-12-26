@@ -283,3 +283,244 @@ void vael_core_udp_close_fd(int32_t fd) {
     close(fd);
 #endif
 }
+
+typedef struct {
+    uint64_t id;
+    uint64_t owner_slot;
+    int32_t fd;
+    uint16_t port;
+    uint8_t net_target[128];
+    size_t net_target_len;
+} TcpListenerSlot;
+
+static TcpListenerSlot *g_tcp_listeners = NULL;
+static size_t g_tcp_listener_cap = 0;
+static uint64_t g_next_tcp_listener_id = 1;
+
+uint64_t vael_core_tcp_listener_insert(
+    uint64_t owner_slot,
+    int32_t fd,
+    uint16_t port,
+    const uint8_t *net_target,
+    size_t net_target_len
+) {
+    if (owner_slot == 0) {
+        return 0;
+    }
+    lock_store();
+    size_t idx = g_tcp_listener_cap;
+    for (size_t i = 0; i < g_tcp_listener_cap; i++) {
+        if (g_tcp_listeners[i].id == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == g_tcp_listener_cap) {
+        size_t new_cap = g_tcp_listener_cap == 0 ? 16 : g_tcp_listener_cap * 2;
+        TcpListenerSlot *grown = (TcpListenerSlot *)realloc(g_tcp_listeners, new_cap * sizeof(TcpListenerSlot));
+        if (grown == NULL) {
+            unlock_store();
+            return 0;
+        }
+        memset(grown + g_tcp_listener_cap, 0, (new_cap - g_tcp_listener_cap) * sizeof(TcpListenerSlot));
+        g_tcp_listeners = grown;
+        g_tcp_listener_cap = new_cap;
+    }
+
+    uint64_t id = g_next_tcp_listener_id++;
+    if (g_next_tcp_listener_id == 0) {
+        g_next_tcp_listener_id = 1;
+    }
+    g_tcp_listeners[idx].id = id;
+    g_tcp_listeners[idx].owner_slot = owner_slot;
+    g_tcp_listeners[idx].fd = fd;
+    g_tcp_listeners[idx].port = port;
+    size_t copy_len = net_target_len < (sizeof(g_tcp_listeners[idx].net_target) - 1)
+        ? net_target_len
+        : (sizeof(g_tcp_listeners[idx].net_target) - 1);
+    if (copy_len > 0 && net_target != NULL) {
+        memcpy(g_tcp_listeners[idx].net_target, net_target, copy_len);
+    }
+    g_tcp_listeners[idx].net_target[copy_len] = '\0';
+    g_tcp_listeners[idx].net_target_len = copy_len;
+    unlock_store();
+    return id;
+}
+
+int32_t vael_core_tcp_listener_get(
+    uint64_t owner_slot,
+    uint64_t id,
+    int32_t *out_fd,
+    uint16_t *out_port,
+    uint8_t *out_target,
+    size_t out_target_cap,
+    size_t *out_target_len
+) {
+    if (owner_slot == 0 || id == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_listener_cap; i++) {
+        if (g_tcp_listeners[i].id == id && g_tcp_listeners[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_listeners[i].fd;
+            }
+            if (out_port != NULL) {
+                *out_port = g_tcp_listeners[i].port;
+            }
+            size_t tlen = g_tcp_listeners[i].net_target_len;
+            size_t copy = tlen < out_target_cap ? tlen : out_target_cap;
+            if (copy > 0 && out_target != NULL) {
+                memcpy(out_target, g_tcp_listeners[i].net_target, copy);
+            }
+            if (out_target_len != NULL) {
+                *out_target_len = copy;
+            }
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
+
+int32_t vael_core_tcp_listener_remove(uint64_t owner_slot, uint64_t id, int32_t *out_fd, uint16_t *out_port) {
+    if (owner_slot == 0 || id == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_listener_cap; i++) {
+        if (g_tcp_listeners[i].id == id && g_tcp_listeners[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_listeners[i].fd;
+            }
+            if (out_port != NULL) {
+                *out_port = g_tcp_listeners[i].port;
+            }
+            g_tcp_listeners[i].id = 0;
+            g_tcp_listeners[i].owner_slot = 0;
+            g_tcp_listeners[i].fd = -1;
+            g_tcp_listeners[i].port = 0;
+            g_tcp_listeners[i].net_target[0] = '\0';
+            g_tcp_listeners[i].net_target_len = 0;
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
+
+int32_t vael_core_tcp_listener_pop_for_slot(uint64_t owner_slot, int32_t *out_fd, uint16_t *out_port) {
+    if (owner_slot == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_listener_cap; i++) {
+        if (g_tcp_listeners[i].id != 0 && g_tcp_listeners[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_listeners[i].fd;
+            }
+            if (out_port != NULL) {
+                *out_port = g_tcp_listeners[i].port;
+            }
+            g_tcp_listeners[i].id = 0;
+            g_tcp_listeners[i].owner_slot = 0;
+            g_tcp_listeners[i].fd = -1;
+            g_tcp_listeners[i].port = 0;
+            g_tcp_listeners[i].net_target[0] = '\0';
+            g_tcp_listeners[i].net_target_len = 0;
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
+
+typedef struct {
+    uint64_t id;
+    uint64_t owner_slot;
+    int32_t fd;
+} TcpConnSlot;
+
+static TcpConnSlot *g_tcp_conns = NULL;
+static size_t g_tcp_conn_cap = 0;
+static uint64_t g_next_tcp_conn_id = 1;
+
+uint64_t vael_core_tcp_conn_insert(uint64_t owner_slot, int32_t fd) {
+    if (owner_slot == 0) {
+        return 0;
+    }
+    lock_store();
+    size_t idx = g_tcp_conn_cap;
+    for (size_t i = 0; i < g_tcp_conn_cap; i++) {
+        if (g_tcp_conns[i].id == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == g_tcp_conn_cap) {
+        size_t new_cap = g_tcp_conn_cap == 0 ? 16 : g_tcp_conn_cap * 2;
+        TcpConnSlot *grown = (TcpConnSlot *)realloc(g_tcp_conns, new_cap * sizeof(TcpConnSlot));
+        if (grown == NULL) {
+            unlock_store();
+            return 0;
+        }
+        memset(grown + g_tcp_conn_cap, 0, (new_cap - g_tcp_conn_cap) * sizeof(TcpConnSlot));
+        g_tcp_conns = grown;
+        g_tcp_conn_cap = new_cap;
+    }
+
+    uint64_t id = g_next_tcp_conn_id++;
+    if (g_next_tcp_conn_id == 0) {
+        g_next_tcp_conn_id = 1;
+    }
+    g_tcp_conns[idx].id = id;
+    g_tcp_conns[idx].owner_slot = owner_slot;
+    g_tcp_conns[idx].fd = fd;
+    unlock_store();
+    return id;
+}
+
+int32_t vael_core_tcp_conn_remove(uint64_t owner_slot, uint64_t id, int32_t *out_fd) {
+    if (owner_slot == 0 || id == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_conn_cap; i++) {
+        if (g_tcp_conns[i].id == id && g_tcp_conns[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_conns[i].fd;
+            }
+            g_tcp_conns[i].id = 0;
+            g_tcp_conns[i].owner_slot = 0;
+            g_tcp_conns[i].fd = -1;
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
+
+int32_t vael_core_tcp_conn_pop_for_slot(uint64_t owner_slot, int32_t *out_fd) {
+    if (owner_slot == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_conn_cap; i++) {
+        if (g_tcp_conns[i].id != 0 && g_tcp_conns[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_conns[i].fd;
+            }
+            g_tcp_conns[i].id = 0;
+            g_tcp_conns[i].owner_slot = 0;
+            g_tcp_conns[i].fd = -1;
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}

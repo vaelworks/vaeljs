@@ -4,9 +4,21 @@ namespace vaeljs.server
 /// Read chunk size used when streaming an HTTP request from a TCP socket.
 priv const RECV_CHUNK_BYTES: u64 = 8192u64
 
+/// An accepted TCP HTTP/1.1 connection paired with its parsed request.
+///
+/// The caller owns `conn_fd` and must finalize it via `respond_http_conn` or
+/// `close_raw_conn`.
+pub struct AcceptedHttpRequest {
+    /// Raw OS file descriptor for the accepted client TCP connection.
+    pub conn_fd: i32,
+    /// Parsed HTTP/1.1 request received from the client.
+    pub req: HttpRequest,
+}
+
 /// Linear handle to a bound TCP listener socket.
 ///
-/// Must be closed via `TcpServer.close(move s)`.
+/// Must be closed via `TcpServer.close(move s)` or transferred via
+/// `TcpServer.into_raw(move s)`.
 pub linear struct TcpServer {
     listener: std.os.Fd,
     port: u16,
@@ -111,22 +123,7 @@ pub fn TcpServer.local_port(s: TcpServer) -> u16 {
     s.port
 }
 
-/// Accepts one TCP connection, reads and parses an HTTP/1.1 request, invokes
-/// `handler`, writes the formatted HTTP/1.1 response, and closes the connection.
-///
-/// Enforces `MAX_HEADER_BYTES` (64 KiB) while reading headers and
-/// `MAX_BODY_BYTES` (16 MiB) while reading the body. On malformed or oversized
-/// requests, writes a `400 Bad Request` or `413 Payload Too Large` response
-/// before returning the typed `Error`.
-pub fn TcpServer.accept_and_handle_http(
-    s: TcpServer,
-    handler: |HttpRequest| -> HttpResponse,
-) needs { std.sys.Net } fails { Error } {
-    let conn = std.sys.Net.accept(s.listener) catch {
-        e => fail Error.Network { detail: io_error_detail(e) },
-    }
-    defer std.sys.Net.close_quiet(move conn)
-
+priv fn read_http_request(conn: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { Error } {
     let buf = std.bytes.Bytes.with_capacity(1024u64)
     let header_end: Option<u64> = .None
 
@@ -206,14 +203,15 @@ pub fn TcpServer.accept_and_handle_http(
         .None => "",
     }
 
-    let req = HttpRequest {
+    HttpRequest {
         method: move parsed_head.method,
         path: move parsed_head.path,
         headers: move parsed_head.headers,
         body: move body,
     }
+}
 
-    let resp = handler(req)
+priv fn send_http_response(conn: std.os.Fd, resp: HttpResponse) needs { std.sys.Net } fails { Error } {
     let wire = format_http_response(resp)
     let wire_bytes = std.bytes.Bytes.with_capacity(wire.len())
     wire_bytes.push_str(wire)
@@ -222,6 +220,121 @@ pub fn TcpServer.accept_and_handle_http(
     }
     std.sys.Net.shutdown_write(conn) catch {
         e => fail Error.Network { detail: io_error_detail(e) },
+    }
+}
+
+/// Accepts one TCP connection, reads and parses an HTTP/1.1 request, invokes
+/// `handler`, writes the formatted HTTP/1.1 response, and closes the connection.
+///
+/// Enforces `MAX_HEADER_BYTES` (64 KiB) while reading headers and
+/// `MAX_BODY_BYTES` (16 MiB) while reading the body. On malformed or oversized
+/// requests, writes a `400 Bad Request` or `413 Payload Too Large` response
+/// before returning the typed `Error`.
+pub fn TcpServer.accept_and_handle_http(
+    s: TcpServer,
+    handler: |HttpRequest| -> HttpResponse,
+) needs { std.sys.Net } fails { Error } {
+    let conn = std.sys.Net.accept(s.listener) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let req = read_http_request(conn)?
+    let resp = handler(req)
+    send_http_response(conn, resp)?
+}
+
+/// Polls for an incoming TCP connection for up to `timeout_ms` milliseconds,
+/// reads and parses its HTTP/1.1 request, and returns the accepted connection
+/// descriptor alongside the parsed request.
+///
+/// Switches the listener socket to non-blocking mode and sleeps 1ms between
+/// `WouldBlock` retries, returning `.None` if no client connects within
+/// `timeout_ms`. The caller owns the returned `AcceptedHttpRequest.conn_fd`
+/// and must close it via `respond_http_conn` or `close_raw_conn`.
+pub fn TcpServer.accept_http_timeout(
+    s: TcpServer,
+    timeout_ms: u64,
+) -> Option<AcceptedHttpRequest> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    std.sys.Net.set_nonblocking(s.listener, true) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = if timeout_ms > 18446744073709u64 {
+        18446744073709551615u64
+    } else {
+        timeout_ms * 1000000u64
+    }
+    while true {
+        let res = try std.sys.Net.accept(s.listener)
+        match move res {
+            .Ok(conn) => {
+                std.sys.Net.set_nonblocking(conn, false) catch {
+                    e => {
+                        std.sys.Net.close_quiet(move conn)
+                        fail Error.Network { detail: io_error_detail(e) }
+                    },
+                }
+                let req = read_http_request(conn) catch {
+                    e => {
+                        std.sys.Net.close_quiet(move conn)
+                        fail e
+                    },
+                }
+                return .Some(AcceptedHttpRequest {
+                    conn_fd: std.os.into_raw(move conn),
+                    req: move req,
+                })
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock {
+                    fail Error.Network { detail: io_error_detail(e) }
+                }
+            },
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= budget_ns {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    .None
+}
+
+/// Formats and writes `resp` to a raw accepted TCP connection descriptor,
+/// half-closes the write side, and closes the descriptor.
+pub fn respond_http_conn(raw_conn_fd: i32, resp: HttpResponse) needs { std.sys.Net } fails { Error } {
+    if raw_conn_fd < 0i32 {
+        fail Error.Network { detail: "invalid connection descriptor" }
+    }
+    let conn = std.os.from_raw(raw_conn_fd)
+    defer std.sys.Net.close_quiet(move conn)
+    send_http_response(conn, resp)?
+}
+
+/// Closes a raw accepted TCP connection descriptor without writing a response.
+///
+/// Negative descriptors are ignored.
+pub fn close_raw_conn(raw_conn_fd: i32) needs { std.sys.Net } {
+    if raw_conn_fd >= 0i32 {
+        let conn = std.os.from_raw(raw_conn_fd)
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// Releases ownership of the underlying listener descriptor and returns its raw OS fd.
+pub fn TcpServer.into_raw(move s: TcpServer) -> i32 {
+    let TcpServer { listener, port: _ } = move s
+    std.os.into_raw(move listener)
+}
+
+/// Reconstructs a `TcpServer` from a raw OS descriptor previously obtained via
+/// `TcpServer.into_raw`.
+pub fn TcpServer.from_raw(raw_fd: i32, port: u16) -> TcpServer {
+    TcpServer {
+        listener: std.os.from_raw(raw_fd),
+        port: port,
     }
 }
 

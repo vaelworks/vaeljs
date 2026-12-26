@@ -6,6 +6,9 @@ pub extern service HostOps {
     @c_symbol("vael_lite_host_op")
     priv fn host_op() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<u8>) -> i32>
 
+    @c_symbol("vael_lite_ffi_cb_dispatch")
+    priv fn ffi_cb_dispatch() -> std.ffi.CFn<fn(u32, u8, std.ffi.Ptr<u8>, u64, std.ffi.MutPtr<u64>, std.ffi.MutPtr<f64>, Option<std.ffi.MutPtr<u8>>) -> i32>
+
     priv fn perm_store_insert(json: [u8]) -> u64 = "vael_lite_perm_store_insert"
     priv fn perm_store_get(slot_id: u64, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_perm_store_get"
     priv fn perm_store_remove(slot_id: u64) = "vael_lite_perm_store_remove"
@@ -15,6 +18,17 @@ pub extern service HostOps {
     priv fn udp_remove(owner_slot: u64, id: u64, mut out_fd: i32, mut out_port: u16, mut out_is_ipv6: u8) -> i32 = "vael_lite_udp_remove"
     priv fn udp_pop_for_slot(owner_slot: u64, mut out_fd: i32, mut out_port: u16, mut out_is_ipv6: u8) -> i32 = "vael_lite_udp_pop_for_slot"
     priv fn udp_close_fd(fd: i32) = "vael_lite_udp_close_fd"
+
+    priv fn tcp_listener_insert(owner_slot: u64, fd: i32, port: u16, net_target: [u8]) -> u64 = "vael_lite_tcp_listener_insert"
+    priv fn tcp_listener_get(owner_slot: u64, id: u64, mut out_fd: i32, mut out_port: u16, mut out_target: [u8], mut out_target_len: std.ffi.CSize) -> i32 = "vael_lite_tcp_listener_get"
+    priv fn tcp_listener_remove(owner_slot: u64, id: u64, mut out_fd: i32, mut out_port: u16) -> i32 = "vael_lite_tcp_listener_remove"
+    priv fn tcp_listener_pop_for_slot(owner_slot: u64, mut out_fd: i32, mut out_port: u16) -> i32 = "vael_lite_tcp_listener_pop_for_slot"
+
+    priv fn tcp_conn_insert(owner_slot: u64, fd: i32) -> u64 = "vael_lite_tcp_conn_insert"
+    priv fn tcp_conn_remove(owner_slot: u64, id: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_conn_remove"
+    priv fn tcp_conn_pop_for_slot(owner_slot: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_conn_pop_for_slot"
+
+    priv fn ffi_cb_free_for_owner(owner_id: u64) = "vael_ffi_cb_free_for_owner"
 }
 
 priv fn encode_str_map_json(m: Map<str, str>) -> str {
@@ -178,6 +192,57 @@ priv fn format_udp_net_target(host: str, port: u16) -> str {
     }
 }
 
+priv fn parse_u64_decimal_str(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn parse_cb_slot_id_str(raw: str) -> Option<u32> {
+    let .Some(v) = parse_u64_decimal_str(raw) else {
+        return .None
+    }
+    if v >= 1u64 && v <= 64u64 {
+        return .Some(v.to_u32())
+    }
+    .None
+}
+
+priv fn parse_ffi_cb_int_bits(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() || s == "undefined" || s == "null" || s == "NaN" {
+        return .Some(0u64)
+    }
+    if s.starts_with("-") {
+        let neg: Option<i64> = try std.num.parse_i64(s)
+        match neg {
+            .Some(v) => return .Some(v.to_u64()),
+            .None => {
+                let f = std.num.parse_f64(s) catch {
+                    std.Malformed { .. } => return .None,
+                }
+                return .Some(f.to_i64().to_u64())
+            }
+        }
+    }
+    let pos: Option<u64> = try std.num.parse_u64(s)
+    match pos {
+        .Some(v) => .Some(v),
+        .None => {
+            let f = std.num.parse_f64(s) catch {
+                std.Malformed { .. } => return .None,
+            }
+            .Some(f.to_u64())
+        }
+    }
+}
+
 priv fn close_udp_sockets_for_slot(slot_id: u64) needs { HostOps } {
     if slot_id == 0u64 {
         return
@@ -191,6 +256,22 @@ priv fn close_udp_sockets_for_slot(slot_id: u64) needs { HostOps } {
         }
         HostOps.udp_close_fd(raw_fd)
     }
+    while true {
+        let raw_fd: i32 = -1i32
+        let port: u16 = 0u16
+        if HostOps.tcp_listener_pop_for_slot(slot_id, mut raw_fd, mut port) != 0i32 {
+            break
+        }
+        HostOps.udp_close_fd(raw_fd)
+    }
+    while true {
+        let raw_fd: i32 = -1i32
+        if HostOps.tcp_conn_pop_for_slot(slot_id, mut raw_fd) != 0i32 {
+            break
+        }
+        HostOps.udp_close_fd(raw_fd)
+    }
+    HostOps.ffi_cb_free_for_owner(slot_id)
 }
 
 priv fn template_requests_non_hermetic(opts_json: str) -> bool {
@@ -487,6 +568,82 @@ priv fn parse_attr_pairs_json(attr_json: str) -> Vec<vaeljs.module_policy.Import
     pairs
 }
 
+@c_fn("vael_lite_ffi_cb_dispatch")
+pub fn vael_lite_ffi_cb_dispatch(
+    slot_id: u32,
+    ret_tag: u8,
+    args_json_ptr: std.ffi.Ptr<u8>,
+    args_json_len: u64,
+    out_bits: std.ffi.MutPtr<u64>,
+    _out_f64: std.ffi.MutPtr<f64>,
+    user_ctx: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    let .Some(raw_info) = user_ctx else { return -1i32 }
+    if raw_info.is_null() {
+        return -1i32
+    }
+    let args_buf = std.bytes.Bytes.with_capacity(args_json_len)
+    if args_json_len > 0u64 {
+        if args_json_ptr.is_null() {
+            return -1i32
+        }
+        provide { std.Unsafe } {
+            for i in 0..args_json_len {
+                args_buf.push_byte(args_json_ptr.read_at(i))
+            }
+        }
+    }
+    let args_json = args_buf.to_str() ?? "[]"
+    provide { vaeljs.quickjs.Native } {
+        let info = vaeljs.quickjs.CallInfo.from_raw(raw_info)
+        try {
+            let cb_fn = info.arg(6u32)?
+            defer cb_fn.close()
+            let js_slot = info.new_number(slot_id.to_f64())?
+            defer js_slot.close()
+            let js_args = info.new_string(args_json)?
+            defer js_args.close()
+            let js_ret = cb_fn.call2(js_slot, js_args)?
+            defer js_ret.close()
+
+            if ret_tag == 0u8 {
+                if !out_bits.is_null() {
+                    provide { std.Unsafe } { out_bits.write(0u64) }
+                }
+            } else if ret_tag == 1u8 {
+                let b = js_ret.as_bool() catch {
+                    _ => {
+                        let s = js_ret.as_str()?
+                        s == "true" || s == "1"
+                    }
+                }
+                let bits: u64 = if b { 1u64 } else { 0u64 }
+                if !out_bits.is_null() {
+                    provide { std.Unsafe } { out_bits.write(bits) }
+                }
+            } else if ret_tag == 11u8 || ret_tag == 12u8 {
+                info.set_error("ERR_INVALID_ARG_VALUE: float/double FFI callbacks are not supported")
+                return -1i32
+            } else {
+                let s = js_ret.as_str()?
+                let .Some(bits) = parse_ffi_cb_int_bits(s) else {
+                    info.set_error("ERR_INVALID_ARG_VALUE: invalid FFI callback integer return value")
+                    return -1i32
+                }
+                if !out_bits.is_null() {
+                    provide { std.Unsafe } { out_bits.write(bits) }
+                }
+            }
+            0i32
+        } catch {
+            e => {
+                info.set_error(std.text.show(e))
+                -1i32
+            }
+        }
+    }
+}
+
 @c_fn("vael_lite_host_op")
 pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
     provide { std.sys.Host } {
@@ -719,7 +876,58 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let first = a1.as_str()?
-                    if first.starts_with("__ptr:") {
+                    if first == "__cb:alloc" {
+                        let allow_ffi = check_perm(perms, "ffi", "").is_none()
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let ret_type = a2.as_str()?
+                        let arg_types_csv = if info.argc() >= 4u32 {
+                            let a3 = info.arg(3u32)?
+                            defer a3.close()
+                            a3.as_str()?
+                        } else {
+                            ""
+                        }
+                        let handle = provide { vaeljs.ffi.Native } {
+                            vaeljs.ffi.register_callback(allow_ffi, perm_slot, ret_type, arg_types_csv) catch {
+                                e => { info.set_error("${e.code()}: ${std.text.show(e)}"); return -1i32 }
+                            }
+                        }
+                        let json = "{\"slot\":${handle.slot_id},\"ptr\":\"${handle.fn_ptr}\"}"
+                        let r = info.new_string(json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if first == "__cb:free" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let .Some(slot_id) = parse_cb_slot_id_str(a2.as_str()?) else {
+                            info.set_error("ERR_INVALID_ARG_VALUE: invalid FFI callback slot id")
+                            return -1i32
+                        }
+                        provide { vaeljs.ffi.Native } {
+                            vaeljs.ffi.unregister_callback(perm_slot, slot_id) catch {
+                                e => { info.set_error("${e.code()}: ${std.text.show(e)}"); return -1i32 }
+                            }
+                        }
+                        let r = info.new_string("{\"ok\":true}")?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if first == "__cb:free_ptr" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let .Some(fn_ptr) = parse_u64_decimal_str(a2.as_str()?) else {
+                            info.set_error("ERR_INVALID_ARG_VALUE: invalid FFI callback pointer")
+                            return -1i32
+                        }
+                        provide { vaeljs.ffi.Native } {
+                            vaeljs.ffi.unregister_callback_by_ptr(perm_slot, fn_ptr) catch {
+                                e => { info.set_error("${e.code()}: ${std.text.show(e)}"); return -1i32 }
+                            }
+                        }
+                        let r = info.new_string("{\"ok\":true}")?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if first.starts_with("__ptr:") {
                         let sub_op = slice_copy(first, 6u64, first.len())
                         let allow_ffi = check_perm(perms, "ffi", "").is_none()
                         let ptr_str = if info.argc() >= 3u32 {
@@ -772,7 +980,23 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let ret_ty = a3.as_str()?
                         let arg_tys = a4.as_str()?
                         let args_json = a5.as_str()?
+                        let has_cb_dispatch = info.argc() >= 7u32
                         let json = provide { vaeljs.ffi.Native } {
+                            let pushed_cb = if has_cb_dispatch {
+                                let disp = vaeljs.ffi.FfiCallbackDispatchFn { raw: HostOps.ffi_cb_dispatch() }
+                                if vaeljs.ffi.push_callback_dispatcher(disp, raw_info) != 0i32 {
+                                    info.set_error("ERR_FFI_CALL_FAILED: FFI callback dispatcher stack overflow")
+                                    return -1i32
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                            defer {
+                                if pushed_cb {
+                                    vaeljs.ffi.pop_callback_dispatcher()
+                                }
+                            }
                             let req = vaeljs.ffi.FfiJsonCall {
                                 allow: allow_ffi,
                                 lib_path,
@@ -1262,6 +1486,172 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let r = info.new_string(out_json)?
                         defer r.close()
                         info.set_return(r)
+                    } else if sub == "tcp_listen" {
+                        let host_raw = if info.argc() >= 3u32 {
+                            let a2 = info.arg(2u32)?
+                            defer a2.close()
+                            a2.as_str()?
+                        } else {
+                            "127.0.0.1"
+                        }
+                        let host = if host_raw.is_empty() { "127.0.0.1" } else { host_raw }
+                        let port = if info.argc() >= 4u32 {
+                            let a3 = info.arg(3u32)?
+                            defer a3.close()
+                            let .Some(p) = parse_tcp_port_u16(a3.as_f64()?) else {
+                                info.set_error("invalid TCP port")
+                                return -1i32
+                            }
+                            p
+                        } else {
+                            0u16
+                        }
+                        let net_target = format_udp_net_target(host, port)
+                        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let srv = vaeljs.server.TcpServer.bind(host, port) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let bound_port = srv.local_port()
+                        let raw_fd = vaeljs.server.TcpServer.into_raw(move srv)
+                        let target_bytes = std.bytes.Bytes.with_capacity(net_target.len())
+                        target_bytes.push_str(net_target)
+                        let id = HostOps.tcp_listener_insert(perm_slot, raw_fd, bound_port, target_bytes.view_of())
+                        if id == 0u64 {
+                            let cleanup = vaeljs.server.TcpServer.from_raw(raw_fd, bound_port)
+                            vaeljs.server.TcpServer.close(move cleanup)
+                            info.set_error("failed to register TCP listener handle")
+                            return -1i32
+                        }
+                        let out_json = "{\"id\":${id},\"port\":${bound_port}}"
+                        let r = info.new_string(out_json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "tcp_accept_http_timeout" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let .Some(listener_id) = parse_u64_handle(a2.as_f64()?) else {
+                            info.set_error("invalid TCP listener handle")
+                            return -1i32
+                        }
+                        let timeout_ms = if info.argc() >= 4u32 {
+                            let a3 = info.arg(3u32)?
+                            defer a3.close()
+                            let .Some(tm) = parse_nonneg_u64(a3.as_f64()?) else {
+                                info.set_error("invalid timeout_ms")
+                                return -1i32
+                            }
+                            tm
+                        } else {
+                            10u64
+                        }
+                        let raw_fd: i32 = -1i32
+                        let bound_port: u16 = 0u16
+                        let target_buf = std.bytes.Bytes.zeroed(128u64)
+                        let target_len = std.ffi.CSize.from_u64(0u64)
+                        if HostOps.tcp_listener_get(perm_slot, listener_id, mut raw_fd, mut bound_port, mut target_buf.slice_mut(0u64, 128u64), mut target_len) != 0i32 {
+                            info.set_error("unknown or closed TCP listener handle")
+                            return -1i32
+                        }
+                        let tlen = target_len.to_u64()
+                        let net_target = if tlen > 0u64 {
+                            let tb = std.bytes.Bytes.with_capacity(tlen)
+                            tb.push_bytes(target_buf.view_of()[0..tlen])
+                            tb.to_str() ?? ""
+                        } else {
+                            ""
+                        }
+                        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let srv = vaeljs.server.TcpServer.from_raw(raw_fd, bound_port)
+                        let acc_res = try srv.accept_http_timeout(timeout_ms)
+                        let _ = vaeljs.server.TcpServer.into_raw(move srv)
+                        match move acc_res {
+                            .Ok(.None) => {
+                                let r = info.new_string("null")?
+                                defer r.close()
+                                info.set_return(r)
+                            }
+                            .Ok(.Some(accepted)) => {
+                                let conn_id = HostOps.tcp_conn_insert(perm_slot, accepted.conn_fd)
+                                if conn_id == 0u64 {
+                                    vaeljs.server.close_raw_conn(accepted.conn_fd)
+                                    info.set_error("failed to register TCP connection handle")
+                                    return -1i32
+                                }
+                                let req = accepted.req
+                                let out_json = "{\"connId\":${conn_id},\"method\":${vaeljs.swc.js_string_literal(req.method)},\"path\":${vaeljs.swc.js_string_literal(req.path)},\"headers\":${encode_str_map_json(req.headers)},\"body\":${vaeljs.swc.js_string_literal(req.body)}}"
+                                let r = info.new_string(out_json)?
+                                defer r.close()
+                                info.set_return(r)
+                            }
+                            .Err(e) => {
+                                info.set_error(std.text.show(e))
+                                return -1i32
+                            }
+                        }
+                    } else if sub == "tcp_respond_http" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let a3 = info.arg(3u32)?
+                        defer a3.close()
+                        let .Some(conn_id) = parse_u64_handle(a2.as_f64()?) else {
+                            info.set_error("invalid TCP connection handle")
+                            return -1i32
+                        }
+                        let .Some(status) = parse_http_status_u16(a3.as_f64()?) else {
+                            info.set_error("invalid HTTP status code")
+                            return -1i32
+                        }
+                        let headers_json = if info.argc() >= 5u32 {
+                            let a4 = info.arg(4u32)?
+                            defer a4.close()
+                            a4.as_str()?
+                        } else {
+                            ""
+                        }
+                        let body = if info.argc() >= 6u32 {
+                            let a5 = info.arg(5u32)?
+                            defer a5.close()
+                            a5.as_str()?
+                        } else {
+                            ""
+                        }
+                        let conn_fd: i32 = -1i32
+                        if HostOps.tcp_conn_remove(perm_slot, conn_id, mut conn_fd) != 0i32 {
+                            info.set_error("unknown or closed TCP connection handle")
+                            return -1i32
+                        }
+                        let headers = parse_headers_map_json(headers_json) catch {
+                            e => {
+                                vaeljs.server.close_raw_conn(conn_fd)
+                                info.set_error(std.text.show(e))
+                                return -1i32
+                            }
+                        }
+                        let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
+                        vaeljs.server.respond_http_conn(conn_fd, resp) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let r = info.new_bool(true)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "tcp_close" {
+                        let a2 = info.arg(2u32)?
+                        defer a2.close()
+                        let .Some(listener_id) = parse_u64_handle(a2.as_f64()?) else {
+                            info.set_error("invalid TCP listener handle")
+                            return -1i32
+                        }
+                        let raw_fd: i32 = -1i32
+                        let bound_port: u16 = 0u16
+                        if HostOps.tcp_listener_remove(perm_slot, listener_id, mut raw_fd, mut bound_port) != 0i32 {
+                            info.set_error("unknown or closed TCP listener handle")
+                            return -1i32
+                        }
+                        let srv = vaeljs.server.TcpServer.from_raw(raw_fd, bound_port)
+                        vaeljs.server.TcpServer.close(move srv)
+                        let r = info.new_bool(true)?
+                        defer r.close()
+                        info.set_return(r)
                     } else {
                         info.set_error("unknown server sub-op")
                         return -1i32
@@ -1571,10 +1961,32 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         } else {
                             0u16
                         }
+                        let reuse_port = if info.argc() >= 5u32 {
+                            let a4 = info.arg(4u32)?
+                            defer a4.close()
+                            a4.as_bool()?
+                        } else {
+                            false
+                        }
+                        let reuse_addr = if info.argc() >= 6u32 {
+                            let a5 = info.arg(5u32)?
+                            defer a5.close()
+                            a5.as_bool()?
+                        } else {
+                            reuse_port
+                        }
                         let net_target = format_udp_net_target(host, port)
                         if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
-                        let sock = vaeljs.server.UdpSocket.bind(host, port) catch {
-                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        let sock = if reuse_addr || reuse_port {
+                            provide { std.os.Libc } {
+                                vaeljs.server.UdpSocket.bind_with_options(host, port, vaeljs.server.UdpBindOptions { reuse_addr, reuse_port }) catch {
+                                    e => { info.set_error(std.text.show(e)); return -1i32 }
+                                }
+                            }
+                        } else {
+                            vaeljs.server.UdpSocket.bind(host, port) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
                         }
                         let bound_port = sock.local_port()
                         let v6 = sock.is_ipv6()
