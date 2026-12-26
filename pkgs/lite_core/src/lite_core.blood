@@ -10,6 +10,14 @@ pub enum Error {
     Permission { domain: str, target: str },
 }
 
+/// Configuration options for creating a `vaeljs.lite_core.Runtime`.
+pub struct RuntimeOptions {
+    pub permissions: vaeljs.module_policy.Permissions,
+    pub manifest: vaeljs.manifest.Manifest,
+    pub manifest_dir: str,
+    pub local_cjs_root: str,
+}
+
 /// Owned QuickJS-backed VaelJS Lite runtime with `console`, `vael:*` built-ins,
 /// optional `vael.jsonc` import-map manifest, and permission enforcement.
 pub linear struct Runtime {
@@ -18,6 +26,7 @@ pub linear struct Runtime {
     priv permissions: vaeljs.module_policy.Permissions,
     priv manifest: vaeljs.manifest.Manifest,
     priv manifest_dir: str,
+    priv local_cjs_root: str,
     priv perm_slot: u64,
 }
 
@@ -1044,7 +1053,12 @@ _ObjectDefineProperty(globalThis, "__vael_cjs_exec", { value: _cjsExec, enumerab
 
 /// Creates a new QuickJS runtime with `console` and all `vael:*` built-in modules registered.
 pub fn Runtime.new(permissions: vaeljs.module_policy.Permissions) -> Runtime needs { vaeljs.quickjs.Native, HostOps } fails { Error } {
-    Runtime.with_manifest(permissions, vaeljs.manifest.Manifest.empty(), ".")?
+    Runtime.with_options(RuntimeOptions {
+        permissions: permissions.clone(),
+        manifest: vaeljs.manifest.Manifest.empty(),
+        manifest_dir: ".",
+        local_cjs_root: "",
+    })?
 }
 
 /// Creates a new QuickJS runtime with a parsed `Manifest` and its base directory for import maps.
@@ -1052,6 +1066,18 @@ pub fn Runtime.with_manifest(
     permissions: vaeljs.module_policy.Permissions,
     manifest: vaeljs.manifest.Manifest,
     manifest_dir: str,
+) -> Runtime needs { vaeljs.quickjs.Native, HostOps } fails { Error } {
+    Runtime.with_options(RuntimeOptions {
+        permissions: permissions.clone(),
+        manifest: manifest.clone(),
+        manifest_dir: manifest_dir.clone(),
+        local_cjs_root: "",
+    })?
+}
+
+/// Creates a new QuickJS runtime configured with `opts` (including optional `local_cjs_root`).
+pub fn Runtime.with_options(
+    opts: RuntimeOptions,
 ) -> Runtime needs { vaeljs.quickjs.Native, HostOps } fails { Error } {
     let rt = vaeljs.quickjs.Runtime.new() catch {
         e => fail Error.Engine { detail: std.text.show(e) },
@@ -1062,7 +1088,7 @@ pub fn Runtime.with_manifest(
             fail Error.Engine { detail: std.text.show(e) }
         }
     }
-    let perm_slot = register_perm_slot(permissions)
+    let perm_slot = register_perm_slot(opts.permissions, opts.local_cjs_root)
     let boot_res = try {
         install_host_ops(ctx, perm_slot)?
         let _ = ctx.eval(BOOTSTRAP_OP_CHUNK_JS, "<bootstrap:op-chunk>")?
@@ -1084,6 +1110,7 @@ pub fn Runtime.with_manifest(
         true
     } catch {
         e => {
+            close_udp_sockets_for_slot(perm_slot)
             unregister_perm_slot(perm_slot)
             ctx.close()
             rt.close()
@@ -1094,11 +1121,17 @@ pub fn Runtime.with_manifest(
     Runtime {
         rt: move rt,
         ctx: move ctx,
-        permissions: permissions.clone(),
-        manifest: manifest.clone(),
-        manifest_dir: manifest_dir.clone(),
+        permissions: opts.permissions.clone(),
+        manifest: opts.manifest.clone(),
+        manifest_dir: opts.manifest_dir.clone(),
+        local_cjs_root: opts.local_cjs_root.clone(),
         perm_slot,
     }
+}
+
+/// Returns the configured `--local-cjs-root` directory (empty when unset).
+pub fn Runtime.local_cjs_root(rt: Runtime) -> str {
+    rt.local_cjs_root.clone()
 }
 
 /// Registers an in-memory ES module on this runtime.
@@ -2304,6 +2337,7 @@ pub fn Runtime.run_file(rt: Runtime, path: str) -> str needs { vaeljs.quickjs.Na
 /// and unregisters the runtime's permission slot.
 pub fn Runtime.close(move rt: Runtime) needs { vaeljs.quickjs.Native, HostOps } {
     let Runtime { rt: raw_rt, ctx, perm_slot, .. } = move rt
+    close_udp_sockets_for_slot(perm_slot)
     unregister_perm_slot(perm_slot)
     ctx.close()
     raw_rt.close()

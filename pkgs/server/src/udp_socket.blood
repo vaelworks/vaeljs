@@ -1,0 +1,208 @@
+/// Live native UDP datagram socket backed by `std.sys.Net`.
+namespace vaeljs.server
+
+/// Maximum IPv4 UDP datagram payload size in bytes (65535 - 20 IP header - 8 UDP header).
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 65507u64
+
+/// One received UDP datagram along with its remote peer endpoint.
+pub struct UdpDatagram {
+    /// Raw datagram payload bytes.
+    pub data: std.bytes.Bytes,
+    /// Peer IP address formatted as a canonical IPv4 or IPv6 literal.
+    pub peer_host: str,
+    /// Peer UDP port.
+    pub peer_port: u16,
+    /// Whether the peer address is IPv6.
+    pub is_ipv6: bool,
+}
+
+/// Linear handle to a bound native UDP socket.
+///
+/// Must be closed via `UdpSocket.close(move s)` or transferred via
+/// `UdpSocket.into_raw(move s)`.
+pub linear struct UdpSocket {
+    fd: std.os.Fd,
+    port: u16,
+    is_ipv6: bool,
+}
+
+priv fn clamp_udp_max_bytes(max_bytes: u64) -> u64 {
+    if max_bytes > MAX_UDP_DATAGRAM_BYTES {
+        MAX_UDP_DATAGRAM_BYTES
+    } else {
+        max_bytes
+    }
+}
+
+priv fn build_datagram(move buf: std.bytes.Bytes, info: std.sys.DatagramInfo) -> UdpDatagram {
+    let peer_host = std.sys.IpAddr.text(std.sys.SocketAddr.ip(info.addr))
+    let peer_port = std.sys.SocketAddr.port(info.addr)
+    let is_ipv6 = std.sys.SocketAddr.is_v6(info.addr)
+    UdpDatagram {
+        data: move buf,
+        peer_host: move peer_host,
+        peer_port: peer_port,
+        is_ipv6: is_ipv6,
+    }
+}
+
+priv fn recv_once_nonblocking(
+    fd: std.os.Fd,
+    max_bytes: u64,
+) -> Option<UdpDatagram> needs { std.sys.Net } fails { Error } {
+    let limit = clamp_udp_max_bytes(max_bytes)
+    let buf = std.bytes.Bytes.with_capacity(limit)
+    let res = try std.sys.Net.recv_from(fd, mut buf, limit)
+    match res {
+        .Ok(info) => .Some(build_datagram(move buf, info)),
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.WouldBlock {
+                .None
+            } else {
+                fail Error.Network { detail: io_error_detail(e) }
+            }
+        },
+    }
+}
+
+/// Binds a real UDP socket on `host:port`.
+///
+/// Passing `port == 0` lets the OS pick an ephemeral port, readable via
+/// `UdpSocket.local_port`. Accepts `"localhost"` (mapped to `127.0.0.1`) or
+/// any valid IPv4/IPv6 literal.
+pub fn UdpSocket.bind(host: str, port: u16) -> UdpSocket needs { std.sys.Net } fails { Error } {
+    let addr = parse_bind_addr(host, port)?
+    let family = std.sys.SocketAddr.family(addr)
+    let is_v6 = std.sys.SocketAddr.is_v6(addr)
+    let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    std.sys.Net.bind(fd, addr) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Network { detail: io_error_detail(e) }
+        },
+    }
+    let actual_port = std.sys.Net.local_port(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Network { detail: io_error_detail(e) }
+        },
+    }
+    UdpSocket {
+        fd: move fd,
+        port: actual_port,
+        is_ipv6: is_v6,
+    }
+}
+
+/// Returns the actual bound UDP port of this socket.
+pub fn UdpSocket.local_port(s: UdpSocket) -> u16 {
+    s.port
+}
+
+/// Returns `true` if this socket is bound to an IPv6 address family.
+pub fn UdpSocket.is_ipv6(s: UdpSocket) -> bool {
+    s.is_ipv6
+}
+
+/// Switches the underlying UDP socket between non-blocking (`on == true`) and
+/// blocking (`on == false`) I/O modes.
+pub fn UdpSocket.set_nonblocking(s: UdpSocket, on: bool) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.set_nonblocking(s.fd, on) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+}
+
+/// Sends `data` as one UDP datagram to `host:port`, returning the number of
+/// bytes sent.
+pub fn UdpSocket.send_to(
+    s: UdpSocket,
+    host: str,
+    port: u16,
+    data: [u8],
+) -> u64 needs { std.sys.Net } fails { Error } {
+    let addr = parse_bind_addr(host, port)?
+    std.sys.Net.send_to(s.fd, addr, data) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+}
+
+/// Receives one UDP datagram of up to `max_bytes` (capped at
+/// `MAX_UDP_DATAGRAM_BYTES`).
+pub fn UdpSocket.recv_from(
+    s: UdpSocket,
+    max_bytes: u64,
+) -> UdpDatagram needs { std.sys.Net } fails { Error } {
+    let limit = clamp_udp_max_bytes(max_bytes)
+    let buf = std.bytes.Bytes.with_capacity(limit)
+    let info = std.sys.Net.recv_from(s.fd, mut buf, limit) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    build_datagram(move buf, info)
+}
+
+/// Attempts to receive one UDP datagram without blocking.
+///
+/// Ensures the socket is in non-blocking mode and returns `.None` when no
+/// datagram is immediately available (`IoKind.WouldBlock`).
+pub fn UdpSocket.recv_nonblocking(
+    s: UdpSocket,
+    max_bytes: u64,
+) -> Option<UdpDatagram> needs { std.sys.Net } fails { Error } {
+    s.set_nonblocking(true)?
+    recv_once_nonblocking(s.fd, max_bytes)?
+}
+
+/// Polls for one UDP datagram up to `timeout_ms` milliseconds.
+///
+/// Switches the socket to non-blocking mode, polls `recv_from`, and sleeps 1ms
+/// between retries until a datagram arrives or `timeout_ms` has elapsed.
+pub fn UdpSocket.recv_timeout(
+    s: UdpSocket,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Option<UdpDatagram> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    s.set_nonblocking(true)?
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = if timeout_ms > 18446744073709u64 {
+        18446744073709551615u64
+    } else {
+        timeout_ms * 1000000u64
+    }
+    while true {
+        match recv_once_nonblocking(s.fd, max_bytes)? {
+            .Some(dg) => return .Some(move dg),
+            .None => {},
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= budget_ns {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    .None
+}
+
+/// Releases ownership of the underlying descriptor and returns its raw OS fd.
+pub fn UdpSocket.into_raw(move s: UdpSocket) -> i32 {
+    let UdpSocket { fd, port: _, is_ipv6: _ } = move s
+    std.os.into_raw(move fd)
+}
+
+/// Reconstructs a `UdpSocket` from a raw OS descriptor previously obtained via
+/// `UdpSocket.into_raw`.
+pub fn UdpSocket.from_raw(raw_fd: i32, port: u16, is_ipv6: bool) -> UdpSocket {
+    UdpSocket {
+        fd: std.os.from_raw(raw_fd),
+        port: port,
+        is_ipv6: is_ipv6,
+    }
+}
+
+/// Closes the UDP socket and consumes the `UdpSocket` handle.
+pub fn UdpSocket.close(move s: UdpSocket) needs { std.sys.Net } {
+    let UdpSocket { fd, port: _, is_ipv6: _ } = move s
+    std.sys.Net.close_quiet(move fd)
+}

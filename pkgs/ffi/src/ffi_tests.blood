@@ -73,3 +73,207 @@ test "FfiRuntime opens process namespace and calls C strlen, abs, and atoi via l
         assert(closed_code == "ERR_FFI_LIBRARY_CLOSED")
     }
 }
+
+test "raw pointer primitive reads and writes cover every type including extremes and unaligned offsets" {
+    provide { Native } {
+        let buf = alloc_buffer(true, 128u64)?
+        assert(buf != 0u64)
+
+        write_i8(true, buf, 0u64, -7i8)?
+        write_u8(true, buf, 1u64, 250u8)?
+        write_i16(true, buf, 2u64, -1234i16)?
+        write_u16(true, buf, 4u64, 65000u16)?
+        write_i32(true, buf, 8u64, -123456i32)?
+        write_u32(true, buf, 12u64, 4000000000u32)?
+        write_i64(true, buf, 16u64, -9000000000i64)?
+        write_u64(true, buf, 24u64, 18446744073709551615u64)?
+        write_f32(true, buf, 32u64, 1.5f32)?
+        write_f64(true, buf, 40u64, -2.25)?
+        write_ptr(true, buf, 48u64, buf)?
+        // Unaligned 64-bit write/read at odd offset 57
+        write_i64(true, buf, 57u64, -9223372036854775807i64 - 1i64)?
+
+        assert(read_i8(true, buf, 0u64)? == -7i8)
+        assert(read_u8(true, buf, 1u64)? == 250u8)
+        assert(read_i16(true, buf, 2u64)? == -1234i16)
+        assert(read_u16(true, buf, 4u64)? == 65000u16)
+        assert(read_i32(true, buf, 8u64)? == -123456i32)
+        assert(read_u32(true, buf, 12u64)? == 4000000000u32)
+        assert(read_i64(true, buf, 16u64)? == -9000000000i64)
+        assert(read_u64(true, buf, 24u64)? == 18446744073709551615u64)
+        assert(read_f32(true, buf, 32u64)? == 1.5f32)
+        assert(read_f64(true, buf, 40u64)? == -2.25)
+        assert(read_ptr(true, buf, 48u64)? == buf)
+        assert(read_i64(true, buf, 57u64)? == -9223372036854775807i64 - 1i64)
+
+        free_buffer(true, buf)?
+        free_buffer(true, 0u64)?
+    }
+}
+
+test "write_cstring, read_cstring, write_bytes, read_bytes, and overlapping copy_memory" {
+    provide { Native } {
+        let buf = alloc_buffer(true, 64u64)?
+
+        write_cstring(true, buf, 0u64, "hello-ffi", 16u64)?
+        assert(read_cstring(buf, 16u64)? == "hello-ffi")
+
+        write_cstring(true, buf, 20u64, "", 4u64)?
+        assert(read_cstring(buf + 20u64, 4u64)? == "")
+
+        // Exact fit: 3 chars + NUL = 4
+        write_cstring(true, buf, 24u64, "abc", 4u64)?
+        assert(read_cstring(buf + 24u64, 4u64)? == "abc")
+
+        // Too small for NUL terminator -> OutOfRange
+        let too_small = try {
+            write_cstring(true, buf, 24u64, "abcd", 4u64)?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(too_small == "ERR_OUT_OF_RANGE")
+
+        // Interior NUL rejected -> InvalidArgValue
+        let nul_bytes = std.bytes.Bytes.new()
+        nul_bytes.push_byte('a')
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_byte('b')
+        let interior_nul = try {
+            write_cstring(true, buf, 24u64, nul_bytes.to_str() ?? "", 8u64)?
+            ""
+        } catch {
+            e => e.code(),
+        }
+        assert(interior_nul == "ERR_INVALID_ARG_VALUE")
+
+        // Raw bytes write & read
+        let payload: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+        write_bytes(true, buf, 0u64, payload)?
+        let got = read_bytes(true, buf, 0u64, 6u64)?
+        assert(got.len() == 6u64)
+        assert(got.view_of()[0] == 1u8 && got.view_of()[5] == 6u8)
+
+        // Zero-length bytes read/write succeeds for valid ptr
+        let empty = read_bytes(true, buf, 0u64, 0u64)?
+        assert(empty.len() == 0u64)
+        let empty_slice: [u8] = []
+        write_bytes(true, buf, 0u64, empty_slice)?
+
+        // Overlapping forward copy: [1,2,3,4,5,6] -> copy 4 bytes from +0 to +2 => [1,2,1,2,3,4]
+        copy_memory(true, buf + 2u64, buf, 4u64)?
+        let overlap = read_bytes(true, buf, 0u64, 6u64)?
+        assert(overlap.view_of()[0] == 1u8)
+        assert(overlap.view_of()[1] == 2u8)
+        assert(overlap.view_of()[2] == 1u8)
+        assert(overlap.view_of()[3] == 2u8)
+        assert(overlap.view_of()[4] == 3u8)
+        assert(overlap.view_of()[5] == 4u8)
+
+        // Overlapping backward copy: copy 4 bytes from +2 to +0 => [1,2,3,4,3,4]
+        copy_memory(true, buf, buf + 2u64, 4u64)?
+        let overlap2 = read_bytes(true, buf, 0u64, 6u64)?
+        assert(overlap2.view_of()[0] == 1u8)
+        assert(overlap2.view_of()[1] == 2u8)
+        assert(overlap2.view_of()[2] == 3u8)
+        assert(overlap2.view_of()[3] == 4u8)
+
+        free_buffer(true, buf)?
+    }
+}
+
+test "ptr_op_json dispatches all pointer ops with 64-bit string precision and hex bytes" {
+    provide { Native } {
+        let alloc_json = ptr_op_json(FfiPtrOp { allow: true, sub_op: "alloc", ptr_str: "128", arg2_str: "", arg3_str: "" })?
+        // Extract decimal pointer from {"ptr":"<digits>"}
+        assert(alloc_json.starts_with("{\"ptr\":\""))
+        let ptr_part = alloc_json[8..alloc_json.len() - 2].clone()
+
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_i8", ptr_str: ptr_part.clone(), arg2_str: "0", arg3_str: "-7" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_u8", ptr_str: ptr_part.clone(), arg2_str: "1", arg3_str: "250" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_i16", ptr_str: ptr_part.clone(), arg2_str: "2", arg3_str: "-1234" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_u16", ptr_str: ptr_part.clone(), arg2_str: "4", arg3_str: "65000" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_i32", ptr_str: ptr_part.clone(), arg2_str: "8", arg3_str: "-123456" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_u32", ptr_str: ptr_part.clone(), arg2_str: "12", arg3_str: "4000000000" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_i64", ptr_str: ptr_part.clone(), arg2_str: "16", arg3_str: "-9000000000" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_u64", ptr_str: ptr_part.clone(), arg2_str: "24", arg3_str: "18446744073709551615" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_f32", ptr_str: ptr_part.clone(), arg2_str: "32", arg3_str: "1.5" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_f64", ptr_str: ptr_part.clone(), arg2_str: "40", arg3_str: "-2.25" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_ptr", ptr_str: ptr_part.clone(), arg2_str: "48", arg3_str: ptr_part.clone() })? == "{\"ok\":true}")
+
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_i8", ptr_str: ptr_part.clone(), arg2_str: "0", arg3_str: "" })? == "{\"value\":-7}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_u8", ptr_str: ptr_part.clone(), arg2_str: "1", arg3_str: "" })? == "{\"value\":250}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_i16", ptr_str: ptr_part.clone(), arg2_str: "2", arg3_str: "" })? == "{\"value\":-1234}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_u16", ptr_str: ptr_part.clone(), arg2_str: "4", arg3_str: "" })? == "{\"value\":65000}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_i32", ptr_str: ptr_part.clone(), arg2_str: "8", arg3_str: "" })? == "{\"value\":-123456}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_u32", ptr_str: ptr_part.clone(), arg2_str: "12", arg3_str: "" })? == "{\"value\":4000000000}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_i64", ptr_str: ptr_part.clone(), arg2_str: "16", arg3_str: "" })? == "{\"value\":\"-9000000000\"}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_u64", ptr_str: ptr_part.clone(), arg2_str: "24", arg3_str: "" })? == "{\"value\":\"18446744073709551615\"}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_f32", ptr_str: ptr_part.clone(), arg2_str: "32", arg3_str: "" })? == "{\"value\":1.5}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_f64", ptr_str: ptr_part.clone(), arg2_str: "40", arg3_str: "" })? == "{\"value\":-2.25}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_ptr", ptr_str: ptr_part.clone(), arg2_str: "48", arg3_str: "" })? == "{\"value\":\"$ptr_part\"}")
+
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_cstring", ptr_str: ptr_part.clone(), arg2_str: "32", arg3_str: "vaeljs" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_cstring", ptr_str: ptr_part.clone(), arg2_str: "0", arg3_str: "32" })? == "{\"value\":\"vaeljs\"}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_cstring", ptr_str: ptr_part.clone(), arg2_str: "4", arg3_str: "32" })? == "{\"value\":\"js\"}")
+
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_bytes", ptr_str: ptr_part.clone(), arg2_str: "64", arg3_str: "0102aaff" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_bytes", ptr_str: ptr_part.clone(), arg2_str: "64", arg3_str: "4" })? == "{\"hex\":\"0102aaff\"}")
+
+        let p_num = std.num.parse_u64(ptr_part)?
+        let dst_str = "${p_num + 72u64}"
+        let src_str = "${p_num + 64u64}"
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "copy_memory", ptr_str: dst_str, arg2_str: src_str, arg3_str: "4" })? == "{\"ok\":true}")
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_bytes", ptr_str: ptr_part.clone(), arg2_str: "72", arg3_str: "4" })? == "{\"hex\":\"0102aaff\"}")
+
+        // Out-of-range int8 / uint8 rejected
+        let i8_oor = try { ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_i8", ptr_str: ptr_part.clone(), arg2_str: "0", arg3_str: "128" })? } catch { e => e.code() }
+        assert(i8_oor == "ERR_OUT_OF_RANGE")
+        let u8_oor = try { ptr_op_json(FfiPtrOp { allow: true, sub_op: "write_u8", ptr_str: ptr_part.clone(), arg2_str: "0", arg3_str: "-1" })? } catch { e => e.code() }
+        assert(u8_oor == "ERR_OUT_OF_RANGE")
+
+        // Non-finite f32 / f64 (IEEE 754 NaN / +Inf bit patterns) serialize as JSON null
+        write_u32(true, p_num, 80u64, 0x7fc00000u32)?
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_f32", ptr_str: ptr_part.clone(), arg2_str: "80", arg3_str: "" })? == "{\"value\":null}")
+        write_u64(true, p_num, 88u64, 0x7ff0000000000000u64)?
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "read_f64", ptr_str: ptr_part.clone(), arg2_str: "88", arg3_str: "" })? == "{\"value\":null}")
+
+        assert(ptr_op_json(FfiPtrOp { allow: true, sub_op: "free", ptr_str: ptr_part, arg2_str: "", arg3_str: "" })? == "{\"ok\":true}")
+    }
+}
+
+test "pointer helpers enforce allow=false, null pointer, overflow, and MAX_TRANSFER_BYTES" {
+    provide { Native } {
+        // allow == false -> ERR_ACCESS_DENIED
+        let denied_read = try { let _ = read_i8(false, 1u64, 0u64)?; "" } catch { e => e.code() }
+        assert(denied_read == "ERR_ACCESS_DENIED")
+        let denied_alloc = try { let _ = alloc_buffer(false, 16u64)?; "" } catch { e => e.code() }
+        assert(denied_alloc == "ERR_ACCESS_DENIED")
+        let denied_json = try { ptr_op_json(FfiPtrOp { allow: false, sub_op: "alloc", ptr_str: "16", arg2_str: "", arg3_str: "" })? } catch { e => e.code() }
+        assert(denied_json == "ERR_ACCESS_DENIED")
+
+        // Null pointer -> ERR_FFI_INVALID_POINTER
+        let null_i8 = try { let _ = read_i8(true, 0u64, 0u64)?; "" } catch { e => e.code() }
+        assert(null_i8 == "ERR_FFI_INVALID_POINTER")
+        let null_w = try { write_i64(true, 0u64, 0u64, 1i64)?; "" } catch { e => e.code() }
+        assert(null_w == "ERR_FFI_INVALID_POINTER")
+        let null_cp = try { copy_memory(true, 0u64, 1u64, 4u64)?; "" } catch { e => e.code() }
+        assert(null_cp == "ERR_FFI_INVALID_POINTER")
+
+        // Pointer + offset overflow -> ERR_FFI_INVALID_POINTER
+        let ovf = try { let _ = read_u8(true, 18446744073709551610u64, 100u64)?; "" } catch { e => e.code() }
+        assert(ovf == "ERR_FFI_INVALID_POINTER")
+        let cstr_ovf = try { let _ = read_cstring(18446744073709551610u64, 100u64)?; "" } catch { e => e.code() }
+        assert(cstr_ovf == "ERR_FFI_INVALID_POINTER")
+
+        // Out of range lengths -> ERR_OUT_OF_RANGE
+        let alloc_zero = try { let _ = alloc_buffer(true, 0u64)?; "" } catch { e => e.code() }
+        assert(alloc_zero == "ERR_OUT_OF_RANGE")
+        let alloc_big = try { let _ = alloc_buffer(true, MAX_TRANSFER_BYTES + 1u64)?; "" } catch { e => e.code() }
+        assert(alloc_big == "ERR_OUT_OF_RANGE")
+        let read_big = try { let _ = read_bytes(true, 1u64, 0u64, MAX_TRANSFER_BYTES + 1u64)?; "" } catch { e => e.code() }
+        assert(read_big == "ERR_OUT_OF_RANGE")
+        let copy_big = try { copy_memory(true, 1u64, 2u64, MAX_TRANSFER_BYTES + 1u64)?; "" } catch { e => e.code() }
+        assert(copy_big == "ERR_OUT_OF_RANGE")
+    }
+}

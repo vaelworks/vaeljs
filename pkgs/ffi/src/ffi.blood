@@ -62,6 +62,42 @@ pub extern service Native {
         mut out_buf: [u8],
         mut out_len: std.ffi.CSize,
     ) -> i32 = "vael_ffi_platform_json"
+
+    priv fn read_i8(ptr: u64, offset: u64, mut out: i8) -> i32 = "vael_ffi_read_i8"
+    priv fn read_u8(ptr: u64, offset: u64, mut out: u8) -> i32 = "vael_ffi_read_u8"
+    priv fn read_i16(ptr: u64, offset: u64, mut out: i16) -> i32 = "vael_ffi_read_i16"
+    priv fn read_u16(ptr: u64, offset: u64, mut out: u16) -> i32 = "vael_ffi_read_u16"
+    priv fn read_i32(ptr: u64, offset: u64, mut out: i32) -> i32 = "vael_ffi_read_i32"
+    priv fn read_u32(ptr: u64, offset: u64, mut out: u32) -> i32 = "vael_ffi_read_u32"
+    priv fn read_i64(ptr: u64, offset: u64, mut out: i64) -> i32 = "vael_ffi_read_i64"
+    priv fn read_u64(ptr: u64, offset: u64, mut out: u64) -> i32 = "vael_ffi_read_u64"
+    priv fn read_f32(ptr: u64, offset: u64, mut out: f32) -> i32 = "vael_ffi_read_f32"
+    priv fn read_f64(ptr: u64, offset: u64, mut out: f64) -> i32 = "vael_ffi_read_f64"
+    priv fn read_ptr(ptr: u64, offset: u64, mut out: u64) -> i32 = "vael_ffi_read_ptr"
+
+    priv fn write_i8(ptr: u64, offset: u64, value: i8) -> i32 = "vael_ffi_write_i8"
+    priv fn write_u8(ptr: u64, offset: u64, value: u8) -> i32 = "vael_ffi_write_u8"
+    priv fn write_i16(ptr: u64, offset: u64, value: i16) -> i32 = "vael_ffi_write_i16"
+    priv fn write_u16(ptr: u64, offset: u64, value: u16) -> i32 = "vael_ffi_write_u16"
+    priv fn write_i32(ptr: u64, offset: u64, value: i32) -> i32 = "vael_ffi_write_i32"
+    priv fn write_u32(ptr: u64, offset: u64, value: u32) -> i32 = "vael_ffi_write_u32"
+    priv fn write_i64(ptr: u64, offset: u64, value: i64) -> i32 = "vael_ffi_write_i64"
+    priv fn write_u64(ptr: u64, offset: u64, value: u64) -> i32 = "vael_ffi_write_u64"
+    priv fn write_f32(ptr: u64, offset: u64, value: f32) -> i32 = "vael_ffi_write_f32"
+    priv fn write_f64(ptr: u64, offset: u64, value: f64) -> i32 = "vael_ffi_write_f64"
+    priv fn write_ptr(ptr: u64, offset: u64, value: u64) -> i32 = "vael_ffi_write_ptr"
+
+    priv fn read_bytes(ptr: u64, offset: u64, mut out_buf: [u8]) -> i32 = "vael_ffi_read_bytes"
+    priv fn write_bytes(ptr: u64, offset: u64, src: [u8]) -> i32 = "vael_ffi_write_bytes"
+    priv fn write_cstring(
+        ptr: u64,
+        offset: u64,
+        src: [u8],
+        max_len: std.ffi.CSize,
+    ) -> i32 = "vael_ffi_write_cstring"
+    priv fn copy_memory(dst: u64, src: u64, len: std.ffi.CSize) -> i32 = "vael_ffi_copy_memory"
+    priv fn alloc(len: std.ffi.CSize, mut out_ptr: u64) -> i32 = "vael_ffi_alloc"
+    priv fn free(ptr: u64) = "vael_ffi_free"
 }
 
 /// One C ABI type accepted by `vael:ffi` / `node:ffi`.
@@ -612,5 +648,585 @@ pub fn call_from_json(req: FfiJsonCall) -> str needs { Native } fails { FfiError
         .F64 { value } => "{\"value\":$value}",
         .Pointer { addr } => "{\"value\":$addr}",
         .String { value } => "{\"value\":${escape_json_str(value)}}",
+    }
+}
+
+priv const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn require_ffi_allow(allow: bool) fails { FfiError } {
+    if !allow {
+        fail FfiError.AccessDenied { detail: "FFI access denied; pass --allow-ffi" }
+    }
+}
+
+priv fn check_ptr_offset(ptr: u64, offset: u64) fails { FfiError } {
+    if ptr == 0u64 || offset > U64_MAX - ptr {
+        fail FfiError.InvalidPointer
+    }
+}
+
+/// Reads an `i8` from `ptr + offset`.
+pub fn read_i8(allow: bool, ptr: u64, offset: u64) -> i8 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: i8 = 0i8
+    if Native.read_i8(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads a `u8` from `ptr + offset`.
+pub fn read_u8(allow: bool, ptr: u64, offset: u64) -> u8 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: u8 = 0u8
+    if Native.read_u8(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads an `i16` from `ptr + offset`.
+pub fn read_i16(allow: bool, ptr: u64, offset: u64) -> i16 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: i16 = 0i16
+    if Native.read_i16(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads a `u16` from `ptr + offset`.
+pub fn read_u16(allow: bool, ptr: u64, offset: u64) -> u16 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: u16 = 0u16
+    if Native.read_u16(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads an `i32` from `ptr + offset`.
+pub fn read_i32(allow: bool, ptr: u64, offset: u64) -> i32 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: i32 = 0i32
+    if Native.read_i32(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads a `u32` from `ptr + offset`.
+pub fn read_u32(allow: bool, ptr: u64, offset: u64) -> u32 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: u32 = 0u32
+    if Native.read_u32(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads an `i64` from `ptr + offset`.
+pub fn read_i64(allow: bool, ptr: u64, offset: u64) -> i64 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: i64 = 0i64
+    if Native.read_i64(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads a `u64` from `ptr + offset`.
+pub fn read_u64(allow: bool, ptr: u64, offset: u64) -> u64 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: u64 = 0u64
+    if Native.read_u64(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads an `f32` from `ptr + offset`.
+pub fn read_f32(allow: bool, ptr: u64, offset: u64) -> f32 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: f32 = 0.0f32
+    if Native.read_f32(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads an `f64` from `ptr + offset`.
+pub fn read_f64(allow: bool, ptr: u64, offset: u64) -> f64 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: f64 = 0.0
+    if Native.read_f64(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Reads a raw pointer address from `ptr + offset`.
+pub fn read_ptr(allow: bool, ptr: u64, offset: u64) -> u64 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    let out: u64 = 0u64
+    if Native.read_ptr(ptr, offset, mut out) != 0i32 { fail FfiError.InvalidPointer }
+    out
+}
+
+/// Writes an `i8` to `ptr + offset`.
+pub fn write_i8(allow: bool, ptr: u64, offset: u64, value: i8) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_i8(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes a `u8` to `ptr + offset`.
+pub fn write_u8(allow: bool, ptr: u64, offset: u64, value: u8) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_u8(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes an `i16` to `ptr + offset`.
+pub fn write_i16(allow: bool, ptr: u64, offset: u64, value: i16) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_i16(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes a `u16` to `ptr + offset`.
+pub fn write_u16(allow: bool, ptr: u64, offset: u64, value: u16) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_u16(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes an `i32` to `ptr + offset`.
+pub fn write_i32(allow: bool, ptr: u64, offset: u64, value: i32) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_i32(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes a `u32` to `ptr + offset`.
+pub fn write_u32(allow: bool, ptr: u64, offset: u64, value: u32) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_u32(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes an `i64` to `ptr + offset`.
+pub fn write_i64(allow: bool, ptr: u64, offset: u64, value: i64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_i64(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes a `u64` to `ptr + offset`.
+pub fn write_u64(allow: bool, ptr: u64, offset: u64, value: u64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_u64(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes an `f32` to `ptr + offset`.
+pub fn write_f32(allow: bool, ptr: u64, offset: u64, value: f32) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_f32(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes an `f64` to `ptr + offset`.
+pub fn write_f64(allow: bool, ptr: u64, offset: u64, value: f64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_f64(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Writes a raw pointer address to `ptr + offset`.
+pub fn write_ptr(allow: bool, ptr: u64, offset: u64, value: u64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if Native.write_ptr(ptr, offset, value) != 0i32 { fail FfiError.InvalidPointer }
+}
+
+/// Reads `len` raw bytes from `ptr + offset` (bounded by `MAX_TRANSFER_BYTES`).
+pub fn read_bytes(allow: bool, ptr: u64, offset: u64, len: u64) -> std.bytes.Bytes needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if len > MAX_TRANSFER_BYTES {
+        fail FfiError.OutOfRange { detail: "byte transfer length exceeds MAX_TRANSFER_BYTES" }
+    }
+    check_ptr_offset(ptr, offset)?
+    if len == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+    let buf = std.bytes.Bytes.zeroed(len)
+    if Native.read_bytes(ptr, offset, mut buf.slice_mut(0, len)) != 0i32 {
+        fail FfiError.InvalidPointer
+    }
+    buf
+}
+
+/// Writes `data` bytes to `ptr + offset` (bounded by `MAX_TRANSFER_BYTES`).
+pub fn write_bytes(allow: bool, ptr: u64, offset: u64, data: [u8]) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if data.len() > MAX_TRANSFER_BYTES {
+        fail FfiError.OutOfRange { detail: "byte transfer length exceeds MAX_TRANSFER_BYTES" }
+    }
+    check_ptr_offset(ptr, offset)?
+    if data.len() == 0u64 {
+        return
+    }
+    if Native.write_bytes(ptr, offset, data) != 0i32 {
+        fail FfiError.InvalidPointer
+    }
+}
+
+/// Writes `text` followed by a NUL terminator to `ptr + offset`, requiring `text.len() + 1 <= max_len`.
+/// Rejects interior NUL bytes (`0x00`) in `text` with `FfiError.InvalidArgValue`.
+pub fn write_cstring(allow: bool, ptr: u64, offset: u64, text: str, max_len: u64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if max_len > MAX_TRANSFER_BYTES {
+        fail FfiError.OutOfRange { detail: "max_len exceeds MAX_TRANSFER_BYTES" }
+    }
+    if max_len == 0u64 || text.len() > max_len - 1u64 {
+        fail FfiError.OutOfRange { detail: "C string plus NUL terminator exceeds max_len" }
+    }
+    for i in 0..text.len() {
+        if text.byte(i) == 0u8 {
+            fail FfiError.InvalidArgValue { detail: "C string must not contain interior NUL bytes" }
+        }
+    }
+    check_ptr_offset(ptr, offset)?
+    if text.is_empty() {
+        if Native.write_u8(ptr, offset, 0u8) != 0i32 {
+            fail FfiError.InvalidPointer
+        }
+        return
+    }
+    let sbytes = std.bytes.Bytes.with_capacity(text.len())
+    sbytes.push_str(text)
+    let rc = Native.write_cstring(ptr, offset, sbytes.view_of(), std.ffi.CSize.from_u64(max_len))
+    if rc == -2i32 {
+        fail FfiError.OutOfRange { detail: "C string plus NUL terminator exceeds max_len" }
+    }
+    if rc != 0i32 {
+        fail FfiError.InvalidPointer
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst` using `memmove` (handles overlapping regions).
+pub fn copy_memory(allow: bool, dst: u64, src: u64, len: u64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if len > MAX_TRANSFER_BYTES {
+        fail FfiError.OutOfRange { detail: "copy_memory length exceeds MAX_TRANSFER_BYTES" }
+    }
+    if dst == 0u64 || src == 0u64 {
+        fail FfiError.InvalidPointer
+    }
+    if Native.copy_memory(dst, src, std.ffi.CSize.from_u64(len)) != 0i32 {
+        fail FfiError.InvalidPointer
+    }
+}
+
+/// Allocates a zeroed native buffer of `len` bytes (`1..=MAX_TRANSFER_BYTES`) and returns its address.
+pub fn alloc_buffer(allow: bool, len: u64) -> u64 needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if len == 0u64 || len > MAX_TRANSFER_BYTES {
+        fail FfiError.OutOfRange { detail: "alloc_buffer length must be 1..=MAX_TRANSFER_BYTES" }
+    }
+    let out_ptr: u64 = 0u64
+    if Native.alloc(std.ffi.CSize.from_u64(len), mut out_ptr) != 0i32 || out_ptr == 0u64 {
+        fail FfiError.CallFailed { detail: "native buffer allocation failed" }
+    }
+    out_ptr
+}
+
+/// Frees a native buffer previously allocated by `alloc_buffer`. No-op if `ptr == 0`.
+///
+/// Safety: `ptr` must be either `0` or an address returned by `alloc_buffer`, and must only be
+/// freed once (double-free or freeing foreign/offset pointers is undefined behavior).
+pub fn free_buffer(allow: bool, ptr: u64) needs { Native } fails { FfiError } {
+    require_ffi_allow(allow)?
+    if ptr != 0u64 {
+        Native.free(ptr)
+    }
+}
+
+priv fn parse_u64_arg(s: str, label: str) -> u64 fails { FfiError } {
+    let trimmed = s.trim()
+    std.num.parse_u64(trimmed) catch {
+        _ => fail FfiError.InvalidArgValue { detail: "invalid $label '$s'" },
+    }
+}
+
+priv fn parse_offset_arg(s: str) -> u64 fails { FfiError } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return 0u64
+    }
+    parse_u64_arg(trimmed, "offset")?
+}
+
+priv fn parse_i64_range(s: str, min: i64, max: i64, label: str) -> i64 fails { FfiError } {
+    let trimmed = s.trim()
+    let v = std.num.parse_i64(trimmed) catch {
+        _ => fail FfiError.InvalidArgValue { detail: "invalid $label '$s'" },
+    }
+    if v < min || v > max {
+        fail FfiError.OutOfRange { detail: "$label value $v out of range [$min, $max]" }
+    }
+    v
+}
+
+priv fn parse_u64_range(s: str, max: u64, label: str) -> u64 fails { FfiError } {
+    let trimmed = s.trim()
+    if !trimmed.is_empty() && trimmed.byte(0) == '-' {
+        let _ = std.num.parse_i64(trimmed) catch {
+            _ => fail FfiError.InvalidArgValue { detail: "invalid $label '$s'" },
+        }
+        fail FfiError.OutOfRange { detail: "$label value '$s' out of range [0, $max]" }
+    }
+    let v = std.num.parse_u64(trimmed) catch {
+        _ => fail FfiError.InvalidArgValue { detail: "invalid $label '$s'" },
+    }
+    if v > max {
+        fail FfiError.OutOfRange { detail: "$label value $v out of range [0, $max]" }
+    }
+    v
+}
+
+priv fn parse_f64_arg(s: str, label: str) -> f64 fails { FfiError } {
+    let trimmed = s.trim()
+    std.num.parse_f64(trimmed) catch {
+        _ => fail FfiError.InvalidArgValue { detail: "invalid $label '$s'" },
+    }
+}
+
+priv fn hex_nibble_char(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(hex_nibble_char(b >> 4u8))
+        out.push_byte(hex_nibble_char(b & 0x0fu8))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_char_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_i32() + 10i32 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_i32() + 10i32 }
+    else { -1i32 }
+}
+
+priv fn hex_to_bytes(hex: str) -> std.bytes.Bytes fails { FfiError } {
+    let s = hex.trim()
+    if s.len() > MAX_TRANSFER_BYTES * 2u64 {
+        fail FfiError.OutOfRange { detail: "hex payload exceeds MAX_TRANSFER_BYTES" }
+    }
+    if (s.len() % 2u64) != 0u64 {
+        fail FfiError.InvalidArgValue { detail: "hex string must have even length" }
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() / 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi = hex_char_val(s.byte(i))
+        let lo = hex_char_val(s.byte(i + 1u64))
+        if hi < 0i32 || lo < 0i32 {
+            fail FfiError.InvalidArgValue { detail: "invalid hex digit in byte payload" }
+        }
+        out.push_byte(((hi << 4i32) | lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+/// Request payload for `ptr_op_json`.
+///
+/// Positional field meanings by `sub_op`:
+/// - `read_{i8,u8,i16,u16,i32,u32,i64,u64,f32,f64,ptr}`: `ptr_str` = decimal u64 ptr, `arg2_str` = decimal u64 offset (default `"0"`), `arg3_str` = unused.
+/// - `write_{i8,u8,i16,u16,i32,u32,i64,u64,f32,f64,ptr}`: `ptr_str` = decimal u64 ptr, `arg2_str` = decimal u64 offset (default `"0"`), `arg3_str` = decimal value string.
+/// - `read_cstring`: `ptr_str` = decimal u64 ptr, `arg2_str` = decimal u64 offset, `arg3_str` = decimal u64 max_len.
+/// - `write_cstring`: `ptr_str` = decimal u64 ptr, `arg2_str` = decimal u64 max_len, `arg3_str` = UTF-8 text (no interior NULs).
+/// - `read_bytes`: `ptr_str` = decimal u64 ptr, `arg2_str` = decimal u64 offset, `arg3_str` = decimal u64 len.
+/// - `write_bytes`: `ptr_str` = decimal u64 ptr, `arg2_str` = decimal u64 offset, `arg3_str` = even-length hex string.
+/// - `copy_memory`: `ptr_str` = decimal u64 dst ptr, `arg2_str` = decimal u64 src ptr, `arg3_str` = decimal u64 len.
+/// - `alloc`: `ptr_str` = decimal u64 len (`1..=MAX_TRANSFER_BYTES`), `arg2_str`/`arg3_str` = unused.
+/// - `free`: `ptr_str` = decimal u64 ptr returned by `alloc`, `arg2_str`/`arg3_str` = unused.
+@derive(Eq, Show)
+pub struct FfiPtrOp {
+    pub allow: bool,
+    pub sub_op: str,
+    pub ptr_str: str,
+    pub arg2_str: str,
+    pub arg3_str: str,
+}
+
+/// JSON/string host-op dispatcher for raw pointer reads, writes, C strings, raw byte transfers,
+/// memory copies, and buffer allocation/freeing.
+///
+/// Returns `{"value":...}` for reads (`i64`/`u64`/`ptr` as decimal strings to preserve 64-bit
+/// precision in JS, non-finite `f32`/`f64` as `null`), `{"hex":"..."}` for `read_bytes`,
+/// `{"ptr":"<decimal>"}` for `alloc`, and `{"ok":true}` for writes/copy/free.
+pub fn ptr_op_json(req: FfiPtrOp) -> str needs { Native } fails { FfiError } {
+    let allow = req.allow
+    let sub_op = req.sub_op
+    let ptr_str = req.ptr_str
+    let arg2_str = req.arg2_str
+    let arg3_str = req.arg3_str
+    require_ffi_allow(allow)?
+    match sub_op {
+        "read_i8" => {
+            let v = read_i8(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":$v}"
+        }
+        "read_u8" => {
+            let v = read_u8(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":$v}"
+        }
+        "read_i16" => {
+            let v = read_i16(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":$v}"
+        }
+        "read_u16" => {
+            let v = read_u16(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":$v}"
+        }
+        "read_i32" => {
+            let v = read_i32(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":$v}"
+        }
+        "read_u32" => {
+            let v = read_u32(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":$v}"
+        }
+        "read_i64" => {
+            let v = read_i64(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":\"$v\"}"
+        }
+        "read_u64" => {
+            let v = read_u64(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":\"$v\"}"
+        }
+        "read_f32" => {
+            let v = read_f32(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            let vf = v.to_f64()
+            if vf != vf || vf - vf != 0.0 {
+                "{\"value\":null}"
+            } else {
+                "{\"value\":$v}"
+            }
+        }
+        "read_f64" => {
+            let v = read_f64(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            if v != v || v - v != 0.0 {
+                "{\"value\":null}"
+            } else {
+                "{\"value\":$v}"
+            }
+        }
+        "read_ptr" => {
+            let v = read_ptr(allow, parse_u64_arg(ptr_str, "pointer")?, parse_offset_arg(arg2_str)?)?
+            "{\"value\":\"$v\"}"
+        }
+        "write_i8" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_i64_range(arg3_str, -128i64, 127i64, "int8")?
+            write_i8(allow, ptr, off, v.to_i8())?
+            "{\"ok\":true}"
+        }
+        "write_u8" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_u64_range(arg3_str, 255u64, "uint8")?
+            write_u8(allow, ptr, off, v.to_u8())?
+            "{\"ok\":true}"
+        }
+        "write_i16" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_i64_range(arg3_str, -32768i64, 32767i64, "int16")?
+            write_i16(allow, ptr, off, v.to_i16())?
+            "{\"ok\":true}"
+        }
+        "write_u16" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_u64_range(arg3_str, 65535u64, "uint16")?
+            write_u16(allow, ptr, off, v.to_u16())?
+            "{\"ok\":true}"
+        }
+        "write_i32" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_i64_range(arg3_str, -2147483648i64, 2147483647i64, "int32")?
+            write_i32(allow, ptr, off, v.to_i32())?
+            "{\"ok\":true}"
+        }
+        "write_u32" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_u64_range(arg3_str, 4294967295u64, "uint32")?
+            write_u32(allow, ptr, off, v.to_u32())?
+            "{\"ok\":true}"
+        }
+        "write_i64" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = std.num.parse_i64(arg3_str.trim()) catch {
+                _ => fail FfiError.InvalidArgValue { detail: "invalid int64 '$arg3_str'" },
+            }
+            write_i64(allow, ptr, off, v)?
+            "{\"ok\":true}"
+        }
+        "write_u64" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_u64_arg(arg3_str, "uint64")?
+            write_u64(allow, ptr, off, v)?
+            "{\"ok\":true}"
+        }
+        "write_f32" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_f64_arg(arg3_str, "float32")?
+            write_f32(allow, ptr, off, v.to_f32())?
+            "{\"ok\":true}"
+        }
+        "write_f64" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_f64_arg(arg3_str, "float64")?
+            write_f64(allow, ptr, off, v)?
+            "{\"ok\":true}"
+        }
+        "write_ptr" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let v = parse_u64_arg(arg3_str, "pointer value")?
+            write_ptr(allow, ptr, off, v)?
+            "{\"ok\":true}"
+        }
+        "read_cstring" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let max_len = parse_u64_arg(arg3_str, "max_len")?
+            check_ptr_offset(ptr, off)?
+            let s = read_cstring(ptr + off, max_len)?
+            "{\"value\":${escape_json_str(s)}}"
+        }
+        "write_cstring" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let max_len = parse_u64_arg(arg2_str, "max_len")?
+            write_cstring(allow, ptr, 0u64, arg3_str, max_len)?
+            "{\"ok\":true}"
+        }
+        "read_bytes" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let len = parse_u64_arg(arg3_str, "length")?
+            let data = read_bytes(allow, ptr, off, len)?
+            "{\"hex\":\"${bytes_to_hex(data.view_of())}\"}"
+        }
+        "write_bytes" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            let off = parse_offset_arg(arg2_str)?
+            let data = hex_to_bytes(arg3_str)?
+            write_bytes(allow, ptr, off, data.view_of())?
+            "{\"ok\":true}"
+        }
+        "copy_memory" => {
+            let dst = parse_u64_arg(ptr_str, "dst pointer")?
+            let src = parse_u64_arg(arg2_str, "src pointer")?
+            let len = parse_u64_arg(arg3_str, "length")?
+            copy_memory(allow, dst, src, len)?
+            "{\"ok\":true}"
+        }
+        "alloc" => {
+            let len = parse_u64_arg(ptr_str, "length")?
+            let p = alloc_buffer(allow, len)?
+            "{\"ptr\":\"$p\"}"
+        }
+        "free" => {
+            let ptr = parse_u64_arg(ptr_str, "pointer")?
+            free_buffer(allow, ptr)?
+            "{\"ok\":true}"
+        }
+        _ => fail FfiError.InvalidArgValue { detail: "unknown FFI pointer operation '$sub_op'" },
     }
 }

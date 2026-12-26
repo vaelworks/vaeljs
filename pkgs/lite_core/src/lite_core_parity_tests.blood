@@ -1163,3 +1163,372 @@ test "lite_core parity: dynamic import of missing bare specifier yields ERR_MODU
         assert(ns == "{\"ok\":true}")
     }
 }
+
+test "lite_core parity: Runtime.with_options local_cjs_root confines op 46 without --allow-read" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let base = "/tmp/vael_v43_lite_local_cjs_root"
+            let cjs_root = "$base/cjs_root"
+            let outside_dir = "$base/outside"
+            let _ = try std.sys.Fs.remove_tree(base)
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            std.sys.Fs.make_dir_all("$cjs_root/node_modules/tiny_pkg")?
+            std.sys.Fs.make_dir_all(outside_dir)?
+            std.sys.write_text("$cjs_root/helper.cjs", "module.exports = { answer: 42 };\n")?
+            std.sys.write_text("$cjs_root/node_modules/tiny_pkg/package.json", "{\"name\":\"tiny_pkg\",\"main\":\"index.cjs\"}\n")?
+            std.sys.write_text("$cjs_root/node_modules/tiny_pkg/index.cjs", "module.exports = { pkg: 'tiny' };\n")?
+            std.sys.write_text("$outside_dir/secret.cjs", "module.exports = { secret: true };\n")?
+            std.sys.Fs.symlink("$outside_dir/secret.cjs", "$cjs_root/escape_link.cjs")?
+
+            let rt = Runtime.with_options(RuntimeOptions {
+                permissions: vaeljs.module_policy.Permissions.deny_all(),
+                manifest: vaeljs.manifest.Manifest.empty(),
+                manifest_dir: ".",
+                local_cjs_root: cjs_root.clone(),
+            })?
+            defer rt.close()
+            assert(rt.local_cjs_root() == cjs_root)
+
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+
+                const root = "/tmp/vael_v43_lite_local_cjs_root/cjs_root";
+                const fromInside = root + "/entry.js";
+
+                // Confined relative CJS require succeeds even under Permissions.deny_all().
+                const relRes = JSON.parse(globalThis.__vael_op(46, fromInside, "./helper.cjs", false));
+                strictEqual(relRes.kind, "cjs");
+                strictEqual(relRes.source.includes("42"), true);
+
+                // Bare package & npm: fallback into local_cjs_root/node_modules succeeds.
+                const bareRes = JSON.parse(globalThis.__vael_op(46, "/tmp/vael_v43_unrelated/app.js", "tiny_pkg", false));
+                strictEqual(bareRes.kind, "cjs");
+                strictEqual(bareRes.source.includes("tiny"), true);
+
+                const npmRes = JSON.parse(globalThis.__vael_op(46, "/tmp/vael_v43_unrelated/app.js", "npm:tiny_pkg", true));
+                strictEqual(npmRes.kind, "resolved");
+                strictEqual(npmRes.path.endsWith("/node_modules/tiny_pkg/index.cjs"), true);
+
+                // Outside path (relative traversal, absolute path, and symlink escape) denied with ERR_ACCESS_DENIED.
+                let relEscapeDenied = false;
+                try {
+                  globalThis.__vael_op(46, fromInside, "../outside/secret.cjs", false);
+                } catch (e) {
+                  relEscapeDenied = String(e).includes("ERR_ACCESS_DENIED");
+                }
+                strictEqual(relEscapeDenied, true);
+
+                let absEscapeDenied = false;
+                try {
+                  globalThis.__vael_op(46, fromInside, "/tmp/vael_v43_lite_local_cjs_root/outside/secret.cjs", false);
+                } catch (e) {
+                  absEscapeDenied = String(e).includes("ERR_ACCESS_DENIED");
+                }
+                strictEqual(absEscapeDenied, true);
+
+                let symlinkEscapeDenied = false;
+                try {
+                  globalThis.__vael_op(46, fromInside, "./escape_link.cjs", false);
+                } catch (e) {
+                  symlinkEscapeDenied = String(e).includes("ERR_ACCESS_DENIED");
+                }
+                strictEqual(symlinkEscapeDenied, true);
+
+                export const ok = true;
+                """,
+                "local_cjs_root_v43_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+            std.sys.Fs.remove_tree(base)?
+        }
+    }
+}
+
+test "lite_core parity: host op 47 native UDP dgram loopback roundtrip and permission gating" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+
+                const a = JSON.parse(globalThis.__vael_op(47, "bind", "127.0.0.1", 0));
+                const b = JSON.parse(globalThis.__vael_op(47, "bind", "127.0.0.1", 0));
+                try {
+                  strictEqual(a.id > 0, true);
+                  strictEqual(b.id > 0, true);
+                  strictEqual(a.port > 0, true);
+                  strictEqual(b.port > 0, true);
+                  strictEqual(a.family, "IPv4");
+                  strictEqual(b.family, "IPv4");
+
+                  const lp = JSON.parse(globalThis.__vael_op(47, "local_port", a.id));
+                  strictEqual(lp.port, a.port);
+                  strictEqual(lp.family, "IPv4");
+
+                  // Non-blocking recv when empty returns { ready: false }.
+                  const empty = JSON.parse(globalThis.__vael_op(47, "recv_nonblocking", b.id, 1024));
+                  strictEqual(empty.ready, false);
+
+                  // UTF-8 send + recv_timeout.
+                  const sent1 = globalThis.__vael_op(47, "send", a.id, "127.0.0.1", b.port, "hello-udp");
+                  strictEqual(sent1, 9);
+                  const got1 = JSON.parse(globalThis.__vael_op(47, "recv_timeout", b.id, 1000, 1024));
+                  strictEqual(got1.ready, true);
+                  strictEqual(got1.data, "hello-udp");
+                  strictEqual(got1.hex, "68656c6c6f2d756470");
+                  strictEqual(got1.size, 9);
+                  strictEqual(got1.address, "127.0.0.1");
+                  strictEqual(got1.port, a.port);
+                  strictEqual(got1.family, "IPv4");
+
+                  // Hex send + recv_nonblocking (poll briefly via recv_timeout to avoid scheduler race).
+                  const sent2 = globalThis.__vael_op(47, "send", b.id, "127.0.0.1", a.port, "deadbeef", "hex");
+                  strictEqual(sent2, 4);
+                  const got2 = JSON.parse(globalThis.__vael_op(47, "recv_timeout", a.id, 1000, 1024));
+                  strictEqual(got2.ready, true);
+                  strictEqual(got2.hex, "deadbeef");
+                  strictEqual(got2.size, 4);
+                  strictEqual(got2.port, b.port);
+
+                  // Short recv_timeout when no packet arrives returns { ready: false }.
+                  const timedOut = JSON.parse(globalThis.__vael_op(47, "recv_timeout", a.id, 10, 1024));
+                  strictEqual(timedOut.ready, false);
+                } finally {
+                  strictEqual(globalThis.__vael_op(47, "close", a.id), true);
+                  strictEqual(globalThis.__vael_op(47, "close", b.id), true);
+                }
+
+                // Closed handle rejected.
+                let closedErr = false;
+                try {
+                  globalThis.__vael_op(47, "local_port", a.id);
+                } catch (e) {
+                  closedErr = String(e).includes("unknown or closed UDP socket handle");
+                }
+                strictEqual(closedErr, true);
+
+                export const ok = true;
+                """,
+                "udp_dgram_v43_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+
+            let denied_rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+            defer denied_rt.close()
+            let denied_ns = denied_rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                let denied = false;
+                try {
+                  globalThis.__vael_op(47, "bind", "127.0.0.1", 0);
+                } catch (e) {
+                  denied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(denied, true);
+                export const ok = true;
+                """,
+                "udp_dgram_denied_v43_qjs.mjs",
+            )?
+            assert(denied_ns == "{\"ok\":true}")
+        }
+    }
+}
+
+test "lite_core parity: host op 23 __ptr:* raw pointer sub-ops and permission gating" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+
+                const p1 = JSON.parse(globalThis.__vael_op(23, "__ptr:alloc", "64")).ptr;
+                const p2 = JSON.parse(globalThis.__vael_op(23, "__ptr:alloc", "64")).ptr;
+                try {
+                  strictEqual(typeof p1, "string");
+                  strictEqual(p1 !== "0", true);
+
+                  // write_i32 / read_i32
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:write_i32", p1, "0", "-123456")).ok, true);
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:read_i32", p1, "0")).value, -123456);
+
+                  // write_i64 / read_i64
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:write_i64", p1, "8", "-9000000000001")).ok, true);
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:read_i64", p1, "8")).value, "-9000000000001");
+
+                  // write_f64 / read_f64
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:write_f64", p1, "16", "3.25")).ok, true);
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:read_f64", p1, "16")).value, 3.25);
+
+                  // write_cstring / read_cstring
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:write_cstring", p2, "32", "hello-ffi")).ok, true);
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:read_cstring", p2, "0", "32")).value, "hello-ffi");
+
+                  // copy_memory p2 -> p1 (offset 0) and read back C string from p1
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:copy_memory", p1, p2, "10")).ok, true);
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:read_cstring", p1, "0", "32")).value, "hello-ffi");
+                } finally {
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:free", p1)).ok, true);
+                  strictEqual(JSON.parse(globalThis.__vael_op(23, "__ptr:free", p2)).ok, true);
+                }
+
+                export const ok = true;
+                """,
+                "ffi_ptr_ops_v43_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+
+            let denied_rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+            defer denied_rt.close()
+            let denied_ns = denied_rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                let denied = false;
+                try {
+                  globalThis.__vael_op(23, "__ptr:alloc", "16");
+                } catch (e) {
+                  denied = String(e).includes("ERR_ACCESS_DENIED");
+                }
+                strictEqual(denied, true);
+                export const ok = true;
+                """,
+                "ffi_ptr_ops_denied_v43_qjs.mjs",
+            )?
+            assert(denied_ns == "{\"ok\":true}")
+        }
+    }
+}
+
+test "lite_core parity: UDP handle isolation across runtimes, close/validation errors, and trailing-slash local_cjs_root" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let rt_a = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt_a.close()
+            let rt_b = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt_b.close()
+
+            let ns_a = rt_a.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                // Empty host defaults to 127.0.0.1.
+                const sock = JSON.parse(globalThis.__vael_op(47, "bind", "", 0));
+                strictEqual(sock.id > 0, true);
+                strictEqual(sock.port > 0, true);
+                strictEqual(sock.family, "IPv4");
+
+                // send rejects port 0 and unknown encoding.
+                let portZeroErr = false;
+                try {
+                  globalThis.__vael_op(47, "send", sock.id, "127.0.0.1", 0, "hi");
+                } catch (e) {
+                  portZeroErr = String(e).includes("invalid UDP port");
+                }
+                strictEqual(portZeroErr, true);
+
+                let badEncErr = false;
+                try {
+                  globalThis.__vael_op(47, "send", sock.id, "127.0.0.1", sock.port, "hi", "base64");
+                } catch (e) {
+                  badEncErr = String(e).includes("unsupported UDP send encoding");
+                }
+                strictEqual(badEncErr, true);
+
+                // recv_timeout rejects > 60000ms.
+                let capErr = false;
+                try {
+                  globalThis.__vael_op(47, "recv_timeout", sock.id, 60001, 1024);
+                } catch (e) {
+                  capErr = String(e).includes("60000");
+                }
+                strictEqual(capErr, true);
+
+                export const handleId = sock.id;
+                """,
+                "udp_isolation_a_v43_qjs.mjs",
+            )?
+            let parsed_a = std.json.Value.parse(ns_a)?
+            let handle_id_val = parsed_a.get("handleId") catch { std.NotFound { .. } => std.json.Value.Null }
+            let handle_id = handle_id_val.as_f64() ?? 0.0
+            assert(handle_id > 0.0)
+            let handle_id_u64 = handle_id.to_u64()
+
+            // Runtime B must NOT be able to inspect or close Runtime A's handle, and unknown close errors.
+            let ns_b = rt_b.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                const foreignId = ${handle_id_u64};
+
+                let foreignPortErr = false;
+                try {
+                  globalThis.__vael_op(47, "local_port", foreignId);
+                } catch (e) {
+                  foreignPortErr = String(e).includes("unknown or closed UDP socket handle");
+                }
+                strictEqual(foreignPortErr, true);
+
+                let foreignCloseErr = false;
+                try {
+                  globalThis.__vael_op(47, "close", foreignId);
+                } catch (e) {
+                  foreignCloseErr = String(e).includes("unknown or closed UDP socket handle");
+                }
+                strictEqual(foreignCloseErr, true);
+
+                let unknownCloseErr = false;
+                try {
+                  globalThis.__vael_op(47, "close", 999999);
+                } catch (e) {
+                  unknownCloseErr = String(e).includes("unknown or closed UDP socket handle");
+                }
+                strictEqual(unknownCloseErr, true);
+
+                export const ok = true;
+                """,
+                "udp_isolation_b_v43_qjs.mjs",
+            )?
+            assert(ns_b == "{\"ok\":true}")
+
+            // Trailing-slash local_cjs_root still confines and allows inside-root CJS reads.
+            let base = "/tmp/vael_v43_lite_trailing_slash"
+            let cjs_root = "$base/root"
+            let _ = try std.sys.Fs.remove_tree(base)
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            std.sys.Fs.make_dir_all(cjs_root)?
+            std.sys.write_text("$cjs_root/ok.cjs", "module.exports = 7;\n")?
+
+            let rt_cjs = Runtime.with_options(RuntimeOptions {
+                permissions: vaeljs.module_policy.Permissions.deny_all(),
+                manifest: vaeljs.manifest.Manifest.empty(),
+                manifest_dir: ".",
+                local_cjs_root: "$cjs_root/",
+            })?
+            defer rt_cjs.close()
+
+            let ns_cjs = rt_cjs.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                const res = JSON.parse(globalThis.__vael_op(46, "/tmp/vael_v43_lite_trailing_slash/root/entry.js", "./ok.cjs", false));
+                strictEqual(res.kind, "cjs");
+                strictEqual(res.source.includes("7"), true);
+
+                let outsideDenied = false;
+                try {
+                  globalThis.__vael_op(46, "/tmp/vael_v43_lite_trailing_slash/root/entry.js", "../outside.cjs", false);
+                } catch (e) {
+                  outsideDenied = String(e).includes("ERR_ACCESS_DENIED");
+                }
+                strictEqual(outsideDenied, true);
+
+                export const ok = true;
+                """,
+                "local_cjs_trailing_slash_v43_qjs.mjs",
+            )?
+            assert(ns_cjs == "{\"ok\":true}")
+            std.sys.Fs.remove_tree(base)?
+        }
+    }
+}

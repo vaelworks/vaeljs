@@ -289,19 +289,170 @@ cleanup_err:
     return -1;
 }
 
+static int vael_ffi_ptr_add(uint64_t ptr, uint64_t offset, uintptr_t *out) {
+    if (ptr == 0 || !out) return -1;
+    uintptr_t base = (uintptr_t)ptr;
+    if ((uint64_t)base != ptr) return -1;
+    if (offset > (uint64_t)UINTPTR_MAX - (uint64_t)base) return -1;
+    *out = (uintptr_t)((uint64_t)base + offset);
+    return 0;
+}
+
+static int vael_ffi_range_ok(uintptr_t addr, size_t len) {
+    if (len == 0) return 1;
+    return (len - 1) <= (size_t)(UINTPTR_MAX - addr);
+}
+
 int32_t vael_ffi_read_cstring(
     uint64_t ptr,
     uint8_t *out_buf,
     size_t max_len,
     size_t *out_len
 ) {
-    if (ptr == 0) return -1;
-    const char *s = (const char *)(uintptr_t)ptr;
+    uintptr_t addr = 0;
+    if (vael_ffi_ptr_add(ptr, 0, &addr) != 0) return -1;
+    if (!vael_ffi_range_ok(addr, max_len)) return -1;
+    const char *s = (const char *)addr;
     size_t n = 0;
     while (n < max_len && s[n] != '\0') n++;
     if (out_buf && n > 0) memcpy(out_buf, s, n);
     if (out_len) *out_len = n;
     return 0;
+}
+
+#define VAEL_FFI_DEFINE_READ(NAME, CTYPE) \
+int32_t NAME(uint64_t ptr, uint64_t offset, CTYPE *out) { \
+    uintptr_t addr = 0; \
+    if (!out || vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1; \
+    if (!vael_ffi_range_ok(addr, sizeof(CTYPE))) return -1; \
+    CTYPE val; \
+    memcpy(&val, (const void *)addr, sizeof(val)); \
+    *out = val; \
+    return 0; \
+}
+
+#define VAEL_FFI_DEFINE_WRITE(NAME, CTYPE) \
+int32_t NAME(uint64_t ptr, uint64_t offset, CTYPE value) { \
+    uintptr_t addr = 0; \
+    if (vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1; \
+    if (!vael_ffi_range_ok(addr, sizeof(CTYPE))) return -1; \
+    memcpy((void *)addr, &value, sizeof(value)); \
+    return 0; \
+}
+
+VAEL_FFI_DEFINE_READ(vael_ffi_read_i8, int8_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_u8, uint8_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_i16, int16_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_u16, uint16_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_i32, int32_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_u32, uint32_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_i64, int64_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_u64, uint64_t)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_f32, float)
+VAEL_FFI_DEFINE_READ(vael_ffi_read_f64, double)
+
+int32_t vael_ffi_read_ptr(uint64_t ptr, uint64_t offset, uint64_t *out) {
+    uintptr_t addr = 0;
+    if (!out || vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1;
+    if (!vael_ffi_range_ok(addr, sizeof(uintptr_t))) return -1;
+    uintptr_t val = 0;
+    memcpy(&val, (const void *)addr, sizeof(val));
+    *out = (uint64_t)val;
+    return 0;
+}
+
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_i8, int8_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_u8, uint8_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_i16, int16_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_u16, uint16_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_i32, int32_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_u32, uint32_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_i64, int64_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_u64, uint64_t)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_f32, float)
+VAEL_FFI_DEFINE_WRITE(vael_ffi_write_f64, double)
+
+int32_t vael_ffi_write_ptr(uint64_t ptr, uint64_t offset, uint64_t value) {
+    uintptr_t addr = 0;
+    if (vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1;
+    if (!vael_ffi_range_ok(addr, sizeof(uintptr_t))) return -1;
+    uintptr_t val = (uintptr_t)value;
+    memcpy((void *)addr, &val, sizeof(val));
+    return 0;
+}
+
+int32_t vael_ffi_read_bytes(
+    uint64_t ptr,
+    uint64_t offset,
+    uint8_t *out_buf,
+    size_t len
+) {
+    uintptr_t addr = 0;
+    if (vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1;
+    if (len == 0) return 0;
+    if (!out_buf) return -1;
+    if (!vael_ffi_range_ok(addr, len)) return -1;
+    memcpy(out_buf, (const void *)addr, len);
+    return 0;
+}
+
+int32_t vael_ffi_write_bytes(
+    uint64_t ptr,
+    uint64_t offset,
+    const uint8_t *src,
+    size_t len
+) {
+    uintptr_t addr = 0;
+    if (vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1;
+    if (len == 0) return 0;
+    if (!src) return -1;
+    if (!vael_ffi_range_ok(addr, len)) return -1;
+    memcpy((void *)addr, src, len);
+    return 0;
+}
+
+int32_t vael_ffi_write_cstring(
+    uint64_t ptr,
+    uint64_t offset,
+    const uint8_t *src,
+    size_t src_len,
+    size_t max_len
+) {
+    uintptr_t addr = 0;
+    if (vael_ffi_ptr_add(ptr, offset, &addr) != 0) return -1;
+    if (max_len == 0 || src_len > max_len - 1) return -2;
+    if (src_len > 0 && !src) return -1;
+    if (!vael_ffi_range_ok(addr, src_len + 1)) return -1;
+    uint8_t *dst = (uint8_t *)addr;
+    if (src_len > 0) memcpy(dst, src, src_len);
+    dst[src_len] = 0;
+    return 0;
+}
+
+int32_t vael_ffi_copy_memory(uint64_t dst, uint64_t src, size_t len) {
+    uintptr_t d = 0;
+    uintptr_t s = 0;
+    if (vael_ffi_ptr_add(dst, 0, &d) != 0) return -1;
+    if (vael_ffi_ptr_add(src, 0, &s) != 0) return -1;
+    if (len == 0) return 0;
+    if (!vael_ffi_range_ok(d, len)) return -1;
+    if (!vael_ffi_range_ok(s, len)) return -1;
+    memmove((void *)d, (const void *)s, len);
+    return 0;
+}
+
+int32_t vael_ffi_alloc(size_t len, uint64_t *out_ptr) {
+    if (len == 0 || !out_ptr) return -1;
+    void *p = calloc(1, len);
+    if (!p) return -1;
+    *out_ptr = (uint64_t)(uintptr_t)p;
+    return 0;
+}
+
+void vael_ffi_free(uint64_t ptr) {
+    if (ptr != 0) {
+        free((void *)(uintptr_t)ptr);
+    }
 }
 
 int32_t vael_ffi_platform_json(

@@ -780,3 +780,119 @@ test "TcpServer live loopback rejects Transfer-Encoding with 400 Bad Request" {
         assert(raw_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live Loopback UDP Socket Tests
+// ---------------------------------------------------------------------------
+
+test "UdpSocket live loopback send_to and recv_timeout round-trip over 127.0.0.1:0" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let sock_a = UdpSocket.bind("127.0.0.1", 0u16)?
+        defer UdpSocket.close(move sock_a)
+        let sock_b = UdpSocket.bind("127.0.0.1", 0u16)?
+        defer UdpSocket.close(move sock_b)
+
+        let port_a = sock_a.local_port()
+        let port_b = sock_b.local_port()
+        assert(port_a > 0u16)
+        assert(port_b > 0u16)
+        assert(!sock_a.is_ipv6())
+        assert(!sock_b.is_ipv6())
+
+        let payload = std.bytes.Bytes.with_capacity(16u64)
+        payload.push_str("hello udp vaeljs")
+        let sent = sock_a.send_to("127.0.0.1", port_b, payload.view_of())?
+        assert(sent == 16u64)
+
+        let got = sock_b.recv_timeout(1024u64, 500u64)?
+        match got {
+            .Some(dg) => {
+                assert(dg.peer_host == "127.0.0.1")
+                assert(dg.peer_port == port_a)
+                assert(!dg.is_ipv6)
+                let text = dg.data.to_str() catch {
+                    std.Malformed { .. } => fail Error.Network { detail: "non-UTF-8 UDP payload" },
+                }
+                assert(text == "hello udp vaeljs")
+            },
+            .None => assert(false),
+        }
+    }
+}
+
+test "UdpSocket recv_nonblocking returns None when empty and Some after send" {
+    provide { std.sys.Net.Live } {
+        let sock_a = UdpSocket.bind("127.0.0.1", 0u16)?
+        defer UdpSocket.close(move sock_a)
+        let sock_b = UdpSocket.bind("127.0.0.1", 0u16)?
+        defer UdpSocket.close(move sock_b)
+
+        let empty = sock_b.recv_nonblocking(512u64)?
+        assert(empty.is_none())
+
+        let payload = std.bytes.Bytes.with_capacity(8u64)
+        payload.push_str("ping-nb!")
+        let sent = sock_a.send_to("127.0.0.1", sock_b.local_port(), payload.view_of())?
+        assert(sent == 8u64)
+
+        let got = sock_b.recv_nonblocking(512u64)?
+        match got {
+            .Some(dg) => {
+                assert(dg.peer_host == "127.0.0.1")
+                assert(dg.peer_port == sock_a.local_port())
+                let text = dg.data.to_str() catch {
+                    std.Malformed { .. } => fail Error.Network { detail: "non-UTF-8 UDP payload" },
+                }
+                assert(text == "ping-nb!")
+            },
+            .None => assert(false),
+        }
+    }
+}
+
+test "UdpSocket recv_timeout returns None after short timeout when idle" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let sock = UdpSocket.bind("127.0.0.1", 0u16)?
+        defer UdpSocket.close(move sock)
+
+        let got = sock.recv_timeout(256u64, 15u64)?
+        assert(got.is_none())
+    }
+}
+
+test "UdpSocket into_raw and from_raw round-trip preserves socket and closes cleanly" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let sender = UdpSocket.bind("127.0.0.1", 0u16)?
+        defer UdpSocket.close(move sender)
+
+        let orig = UdpSocket.bind("127.0.0.1", 0u16)?
+        let port = orig.local_port()
+        let is_v6 = orig.is_ipv6()
+        assert(port > 0u16)
+
+        let raw_fd = UdpSocket.into_raw(move orig)
+        assert(raw_fd >= 0i32)
+
+        let restored = UdpSocket.from_raw(raw_fd, port, is_v6)
+        defer UdpSocket.close(move restored)
+        assert(restored.local_port() == port)
+        assert(restored.is_ipv6() == is_v6)
+
+        let payload = std.bytes.Bytes.with_capacity(6u64)
+        payload.push_str("raw-ok")
+        let sent = sender.send_to("127.0.0.1", port, payload.view_of())?
+        assert(sent == 6u64)
+
+        let got = restored.recv_timeout(256u64, 500u64)?
+        match got {
+            .Some(dg) => {
+                assert(dg.peer_port == sender.local_port())
+                let text = dg.data.to_str() catch {
+                    std.Malformed { .. } => fail Error.Network { detail: "non-UTF-8 UDP payload" },
+                }
+                assert(text == "raw-ok")
+            },
+            .None => assert(false),
+        }
+    }
+}
