@@ -492,6 +492,7 @@ const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectHasOwn = Object.hasOwn;
+const _StringProtoIndexOf = String.prototype.indexOf;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectPrototype = Object.prototype;
 const _TypeError = TypeError;
@@ -738,7 +739,35 @@ _ObjectDefineProperty(globalThis, "__vael_dyn_import", {
       }
       return _attrCache[res.key];
     }
-    return await import(res.spec);
+    try {
+      return await import(res.spec);
+    } catch (err) {
+      if (err === "dynamic import failed") {
+        const e = new _Error("Cannot find module '" + spec + "'");
+        const desc = _ObjectCreate(null);
+        desc.value = "ERR_MODULE_NOT_FOUND";
+        desc.writable = true;
+        desc.enumerable = true;
+        desc.configurable = true;
+        _ObjectDefineProperty(e, "code", desc);
+        throw _withStackMessage(e);
+      }
+      if (err !== null && (typeof err === "object" || typeof err === "function") && !_ObjectHasOwn(err, "code")) {
+        const pd = _ObjectGetOwnPropertyDescriptor(err, "message");
+        const msg = pd && _ObjectHasOwn(pd, "value") && typeof pd.value === "string" ? pd.value : "";
+        if (_StringProtoIndexOf.call(msg, "could not load module '") === 0) {
+          try {
+            const desc = _ObjectCreate(null);
+            desc.value = "ERR_MODULE_NOT_FOUND";
+            desc.writable = true;
+            desc.enumerable = true;
+            desc.configurable = true;
+            _ObjectDefineProperty(err, "code", desc);
+          } catch {}
+        }
+      }
+      throw _withStackMessage(err);
+    }
   },
   enumerable: false,
   configurable: false,

@@ -303,3 +303,36 @@ test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
         }
     }
 }
+
+test "vjs CLI --local-cjs-root validation, --allow-native, and -- separator" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+                std.sys.Fs.make_dir_all("/cjsroot")?
+                std.sys.Fs.make_dir_all("/cjsroot2")?
+                std.sys.write_text("/cjsroot_file", "not a dir")?
+                std.sys.Fs.make_dir_all("/cli_dash")?
+                std.sys.write_text("/cli_dash/script.js", "export const ok = 1;\n")?
+
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root", "/cjsroot", "20 + 22"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root=/cjsroot", "20 + 22"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["--local-cjs-root"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root", "", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root=", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root", "/no_such_cjs_dir", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root", "/cjsroot_file", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root", "/cjsroot", "--local-cjs-root", "/cjsroot", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root=/cjsroot", "--local-cjs-root", "/cjsroot", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root", "/cjsroot", "--local-cjs-root=/cjsroot2", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--local-cjs-root=/cjsroot", "--local-cjs-root=/cjsroot2", "20 + 22"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["--allow-native", "-e", "20 + 22"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["eval", "--deny-all", "--allow-native", "20 + 22"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["--", "/cli_dash/script.js"])) == 0u8)
+                std.sys.write_text("/cli_dash/--flaglike.js", "export const ok = 1;\n")?
+                assert(run_cli(neotales.args.Args.from_vec(["--", "/cli_dash/--flaglike.js"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["--", "--allow-native"])) == 1u8)
+            }
+        }
+    }
+}
