@@ -429,6 +429,25 @@ function _matchSeg(str, pat, si, pi, budget) {
   if (pc === "*") {
     while (pi + 1 < pat.length && pat[pi + 1] === "*") pi++;
     if (pi + 1 === pat.length) return true;
+    if (pat[pi + 1] === "[") {
+      let lastCh = null;
+      let lastCls = null;
+      for (let k = si; k <= str.length; k++) {
+        if (k < str.length) {
+          const ch = str[k];
+          if (ch !== lastCh) {
+            lastCls = _matchClass(pat, pi + 1, ch, budget);
+            lastCh = ch;
+          }
+          if (lastCls.next !== -1) {
+            if (lastCls.matched && _matchSeg(str, pat, k + 1, lastCls.next, budget)) return true;
+            continue;
+          }
+        }
+        if (_matchSeg(str, pat, k, pi + 1, budget)) return true;
+      }
+      return false;
+    }
     for (let k = si; k <= str.length; k++) {
       if (_matchSeg(str, pat, k, pi + 1, budget)) return true;
     }
@@ -514,24 +533,464 @@ function _cveGuard(result, inputStr) {
   }
   return result;
 }
+const _WBS = String.fromCharCode(92);
+function _wConv(s) { return s.split("/").join(_WBS); }
+function _wIsAlphaAt(s, i) {
+  const c = s.charCodeAt(i);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+function _wValidate(p, name) {
+  if (typeof p !== "string") throw _errInvalidArgType(name || "path", p);
+}
+function _wReservedBase(seg) {
+  let end = seg.length;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg.charCodeAt(i);
+    if (c === 58 || c === 46) { end = i; break; }
+  }
+  const name = seg.slice(0, end).toUpperCase();
+  return name === "CON" || name === "PRN" || name === "AUX" || name === "NUL" ||
+    (name.length === 4 && (name.slice(0, 3) === "COM" || name.slice(0, 3) === "LPT") && name.charCodeAt(3) >= 49 && name.charCodeAt(3) <= 57);
+}
+function _wParse(p) {
+  const s = p;
+  if (s.length >= 4 && s.charCodeAt(0) === 92 && s.charCodeAt(1) === 92 && (s.charCodeAt(2) === 63 || s.charCodeAt(2) === 46) && s.charCodeAt(3) === 92) {
+    return { kind: "device", rootStr: s.slice(0, 4), rootLen: 4, seed: [], rest: s.slice(4) };
+  }
+  if (s.length >= 2 && s.charCodeAt(0) === 92 && s.charCodeAt(1) === 92) {
+    const segs = s.split(_WBS);
+    const nonEmptyIdx = [];
+    for (let i = 0; i < segs.length; i++) if (segs[i].length > 0) nonEmptyIdx.push(i);
+    if (nonEmptyIdx.length >= 1) {
+      const server = segs[nonEmptyIdx[0]];
+      if (nonEmptyIdx.length >= 2) {
+        const share = segs[nonEmptyIdx[1]];
+        const rootStr = _WBS + _WBS + server + _WBS + share + _WBS;
+        return { kind: "unc", rootStr, rootLen: rootStr.length, seed: [server, share], rest: s.slice(rootStr.length) };
+      }
+      const rootStr = _WBS + _WBS + server + _WBS;
+      return { kind: "unc", rootStr, rootLen: rootStr.length, seed: [server], rest: "" };
+    }
+    return { kind: "rooted", rootStr: _WBS, rootLen: 1, seed: [], rest: s.slice(1) };
+  }
+  if (s.length >= 2 && _wIsAlphaAt(s, 0) && s.charCodeAt(1) === 58) {
+    if (s.length >= 3 && s.charCodeAt(2) === 92) {
+      return { kind: "driveAbs", rootStr: s.slice(0, 3), rootLen: 3, seed: [], rest: s.slice(3) };
+    }
+    return { kind: "driveRel", rootStr: s.slice(0, 2), rootLen: 2, seed: [], rest: s.slice(2) };
+  }
+  if (s.length >= 1 && s.charCodeAt(0) === 92) {
+    return { kind: "rooted", rootStr: _WBS, rootLen: 1, seed: [], rest: s.slice(1) };
+  }
+  return { kind: "relative", rootStr: "", rootLen: 0, seed: [], rest: s };
+}
+function _wProcessSegs(rawSegs, allowAbove, stack, forJoin) {
+  for (let i = 0; i < rawSegs.length; i++) {
+    const seg = rawSegs[i];
+    if (seg.length === 0 || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        const top = stack[stack.length - 1];
+        if (forJoin && top.indexOf(":") !== -1) stack.push("..");
+        else stack.pop();
+      } else if (allowAbove) stack.push("..");
+      continue;
+    }
+    stack.push(seg);
+  }
+}
+function _wNormalizeInternal(p, forJoin) {
+  const s = _wConv(p);
+  if (s.length === 0) return ".";
+  const parsed = _wParse(s);
+  const allowAbove = parsed.kind === "relative" || parsed.kind === "driveRel";
+  const stack = parsed.seed.slice();
+  let rawSegs;
+  if (parsed.kind === "unc") {
+    const all = s.split(_WBS);
+    let seen = 0;
+    let startIdx = all.length;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].length > 0) {
+        seen++;
+        if (seen > parsed.seed.length) { startIdx = i; break; }
+      }
+    }
+    rawSegs = all.slice(startIdx);
+    _wProcessSegs(rawSegs, false, stack, forJoin);
+    // stack already holds seed; processing above re-added seed? No: seed is in stack and rawSegs start after seed.
+  } else {
+    _wProcessSegs(parsed.rest.split(_WBS), allowAbove, stack, forJoin);
+  }
+  const trailing = s.charCodeAt(s.length - 1) === 92;
+  let rootStr = parsed.rootStr;
+  if (parsed.kind === "relative" && stack.length > parsed.seed.length) {
+    const baseOff = parsed.seed.length;
+    let needs = false;
+    const first = stack[baseOff];
+    if (!forJoin) {
+      if (first.indexOf(":") !== -1) {
+        const driveLike = first.length === 2 && _wIsAlphaAt(first, 0) && first.charCodeAt(1) === 58;
+        if (driveLike) needs = true;
+        else if (_wReservedBase(first) && first.charCodeAt(first.length - 1) === 58) {
+          if (stack.length > baseOff + 1) {
+            stack[baseOff] = first + stack[baseOff + 1];
+            stack.splice(baseOff + 1, 1);
+          } else {
+            stack[baseOff] = first + ".";
+          }
+          needs = true;
+        } else needs = true;
+      }
+      if (!needs) {
+        for (let i = baseOff; i < stack.length; i++) {
+          if (stack[i].charCodeAt(stack[i].length - 1) === 58) { needs = true; break; }
+        }
+      }
+    } else {
+      const driveLike = first.length === 2 && _wIsAlphaAt(first, 0) && first.charCodeAt(1) === 58;
+      if (driveLike) needs = true;
+      else if (_wReservedBase(first) && first.charCodeAt(first.length - 1) === 58) needs = false;
+      else if (stack.indexOf("..") === -1) {
+        for (let i = baseOff; i < stack.length; i++) {
+          if (stack[i].charCodeAt(stack[i].length - 1) === 58) { needs = true; break; }
+        }
+      }
+    }
+    if (needs) rootStr = "." + _WBS;
+  }
+  if (stack.length === 0) {
+    if (parsed.kind === "relative") return trailing ? "." + _WBS : ".";
+    return rootStr.length > 0 ? rootStr : ".";
+  }
+  const assemblyRoot = parsed.kind === "unc" ? _WBS + _WBS : rootStr;
+  let result = assemblyRoot + stack.join(_WBS);
+  if (trailing && result.charCodeAt(result.length - 1) !== 92) result += _WBS;
+  return result.length === 0 ? "." : result;
+}
 function _win32Normalize(p) {
-  const r = _winBase.normalize(p);
-  return _cveGuard(r, typeof p === "string" ? p : "");
+  _wValidate(p);
+  return _cveGuard(_wNormalizeInternal(p, false), p);
 }
 function _win32Join(...parts) {
-  const r = _winBase.join(...parts);
-  const joined = typeof _winBase.normalize === "function" ? _winBase.normalize(r) : r;
-  const first = parts.length > 0 ? parts[0] : "";
-  return _cveGuard(joined, typeof first === "string" ? first : "");
+  for (let i = 0; i < parts.length; i++) _wValidate(parts[i]);
+  const nonEmpty = [];
+  for (let i = 0; i < parts.length; i++) if (parts[i].length > 0) nonEmpty.push(parts[i]);
+  if (nonEmpty.length === 0) return ".";
+  const joined = _wNormalizeInternal(nonEmpty.join(_WBS), true);
+  return _cveGuard(joined, parts[0]);
 }
-const _win32Wrapped = Object.assign({}, _winBase, {
+function _wCwd() {
+  try {
+    if (_proc && typeof _proc.cwd === "function") {
+      const c = _proc.cwd();
+      if (typeof c === "string" && c.length > 0) return _wConv(c);
+    }
+  } catch {}
+  return _WBS;
+}
+function _wEnvDrive(driveRoot) {
+  try {
+    const env = _proc && _proc.env ? _proc.env : null;
+    if (!env) return undefined;
+    const letter = driveRoot.charAt(0);
+    const k1 = "=" + letter + ":";
+    const k2 = "=" + letter.toUpperCase() + ":";
+    if (k1 in env) return env[k1];
+    if (k2 in env) return env[k2];
+  } catch {}
+  return undefined;
+}
+function _win32Resolve(...args) {
+  for (let i = 0; i < args.length; i++) _wValidate(args[i]);
+  let rootKind = null;
+  let rootStr = "";
+  let seedSegs = [];
+  let chunks = [];
+  let driveRelDrive = null;
+  let driveRelRest = "";
+  let restParts = [];
+  for (let i = args.length - 1; i >= 0; i--) {
+    const raw = args[i];
+    if (raw.length === 0) continue;
+    const p = _wConv(raw);
+    const parsed = _wParse(p);
+    if (parsed.kind === "device" || parsed.kind === "unc" || parsed.kind === "driveAbs") {
+      rootKind = parsed.kind;
+      rootStr = parsed.kind === "unc" ? _WBS + _WBS : parsed.rootStr;
+      seedSegs = parsed.seed.slice();
+      chunks = [parsed.rest];
+      restParts = args.slice(i + 1);
+      break;
+    }
+    if (parsed.kind === "rooted") {
+      rootKind = "rooted";
+      rootStr = _WBS;
+      seedSegs = [];
+      chunks = [parsed.rest];
+      restParts = args.slice(i + 1);
+      const cwdP = _wParse(_wCwd());
+      if (cwdP.kind === "driveAbs" || cwdP.kind === "device") rootStr = cwdP.rootStr;
+      else if (cwdP.kind === "unc") { rootStr = _WBS + _WBS; seedSegs = cwdP.seed.slice(); }
+      break;
+    }
+    if (parsed.kind === "driveRel") {
+      rootKind = "driveRel";
+      driveRelDrive = parsed.rootStr;
+      driveRelRest = parsed.rest;
+      restParts = args.slice(i + 1);
+      break;
+    }
+  }
+  if (rootKind === null) {
+    const cwdRaw = _wCwd();
+    const cwdP = _wParse(cwdRaw);
+    if (cwdP.kind === "driveRel") {
+      rootKind = "driveRel";
+      driveRelDrive = cwdP.rootStr;
+      driveRelRest = cwdP.rest;
+      restParts = args.slice();
+    } else if (cwdP.kind === "relative") {
+      rootKind = "rooted";
+      rootStr = _WBS;
+      seedSegs = [];
+      chunks = [cwdRaw];
+      restParts = args.slice();
+    } else {
+      rootKind = cwdP.kind;
+      rootStr = cwdP.kind === "unc" ? _WBS + _WBS : cwdP.rootStr;
+      seedSegs = cwdP.seed.slice();
+      chunks = [cwdP.rest];
+      restParts = args.slice();
+    }
+  }
+  if (rootKind === "driveRel") {
+    const drive = driveRelDrive;
+    const envVal = _wEnvDrive(drive);
+    let baseChunks = [];
+    if (typeof envVal === "string" && envVal.length > 0) {
+      const ep = _wParse(_wConv(envVal));
+      if (ep.kind === "driveRel") {
+        rootStr = ep.rootStr;
+        baseChunks = [ep.rest];
+      } else if (ep.kind === "relative") {
+        rootStr = drive + _WBS;
+        baseChunks = [envVal];
+      } else {
+        rootStr = ep.kind === "unc" ? _WBS + _WBS : ep.rootStr;
+        seedSegs = ep.seed.slice();
+        baseChunks = [ep.rest];
+      }
+    } else {
+      const cwdRaw = _wCwd();
+      const cwdP = _wParse(cwdRaw);
+      if (cwdP.kind === "driveAbs" && cwdP.rootStr.charAt(0).toLowerCase() === drive.charAt(0).toLowerCase()) {
+        rootStr = cwdP.rootStr;
+        seedSegs = cwdP.seed.slice();
+        baseChunks = [cwdP.rest];
+      } else if (cwdP.kind === "driveAbs" || cwdP.kind === "device" || cwdP.kind === "unc") {
+        rootStr = drive + _WBS;
+        seedSegs = [];
+        baseChunks = [];
+      } else if (cwdP.kind === "rooted") {
+        rootStr = drive + _WBS;
+        seedSegs = [];
+        baseChunks = [cwdP.rest];
+      } else {
+        rootStr = drive + _WBS;
+        seedSegs = [];
+        baseChunks = [cwdRaw];
+      }
+    }
+    chunks = baseChunks.concat([driveRelRest], restParts);
+  } else {
+    chunks = chunks.concat(restParts);
+  }
+  const stack = seedSegs.slice();
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (typeof chunk !== "string" || chunk.length === 0) continue;
+    _wProcessSegs(_wConv(chunk).split(_WBS), false, stack, false);
+  }
+  let result = rootStr + stack.join(_WBS);
+  if (result.length === 0) result = rootStr.length > 0 ? rootStr : ".";
+  return result;
+}
+function _wSegsOfResolved(resolved) {
+  const parsed = _wParse(resolved);
+  let restSegs = [];
+  if (parsed.kind === "unc") {
+    const all = resolved.split(_WBS);
+    let seen = 0;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].length > 0) {
+        seen++;
+        if (seen > parsed.seed.length) restSegs.push(all[i]);
+      }
+    }
+  } else {
+    const raw = parsed.rest.split(_WBS);
+    for (let i = 0; i < raw.length; i++) if (raw[i].length > 0) restSegs.push(raw[i]);
+  }
+  return { parsed, segs: parsed.seed.concat(restSegs) };
+}
+function _win32Relative(from, to) {
+  _wValidate(from, "from");
+  _wValidate(to, "to");
+  const fromRes = _win32Resolve(from);
+  const toRes = _win32Resolve(to);
+  if (fromRes === toRes) return "";
+  const fp = _wParse(fromRes);
+  const tp = _wParse(toRes);
+  const fromRootKey = fp.kind === "unc" ? (_WBS + _WBS + (fp.seed[0] || "") + _WBS).toLowerCase() : fp.rootStr.toLowerCase();
+  const toRootKey = tp.kind === "unc" ? (_WBS + _WBS + (tp.seed[0] || "") + _WBS).toLowerCase() : tp.rootStr.toLowerCase();
+  if (fromRootKey !== toRootKey) return toRes;
+  if (fp.kind === "rooted" && tp.kind === "rooted") {
+    let pfx = 0;
+    const lim = Math.min(fromRes.length, toRes.length);
+    while (pfx < lim) {
+      const a = fromRes.charAt(pfx);
+      const b = toRes.charAt(pfx);
+      if (a === b || a.toLowerCase() === b.toLowerCase()) pfx++;
+      else break;
+    }
+    if (pfx === fromRes.length || pfx === toRes.length) {
+      if (pfx === fromRes.length && pfx === toRes.length) return "";
+      if (pfx === fromRes.length) {
+        if (fromRes.length <= 2) return ".." + toRes.slice(1);
+        return toRes.slice(pfx);
+      }
+      if (toRes.length <= 2) return ".." + toRes.slice(1);
+      return toRes.slice(pfx);
+    }
+  }
+  const fromSegs = _wSegsOfResolved(fromRes).segs;
+  const toSegs = _wSegsOfResolved(toRes).segs;
+  let common = 0;
+  const minLen = Math.min(fromSegs.length, toSegs.length);
+  while (common < minLen && fromSegs[common].toLowerCase() === toSegs[common].toLowerCase()) common++;
+  const out = [];
+  for (let i = common; i < fromSegs.length; i++) out.push("..");
+  for (let i = common; i < toSegs.length; i++) out.push(toSegs[i]);
+  return out.join(_WBS);
+}
+function _win32IsAbsolute(p) {
+  _wValidate(p);
+  if (p.length === 0) return false;
+  const s = _wConv(p);
+  const parsed = _wParse(s);
+  return parsed.kind !== "relative" && parsed.kind !== "driveRel";
+}
+function _wBaseAndRoot(p) {
+  const s = _wConv(p);
+  const parsed = _wParse(s);
+  const rootLen = Math.min(parsed.rootLen, s.length);
+  let end = s.length;
+  while (end > rootLen && s.charCodeAt(end - 1) === 92) end--;
+  return { s, parsed, rootLen, end };
+}
+function _win32Dirname(p) {
+  _wValidate(p);
+  if (p.length === 0) return ".";
+  const ctx = _wBaseAndRoot(p);
+  const s = ctx.s;
+  const rootLen = ctx.rootLen;
+  let i = ctx.end - 1;
+  while (i >= rootLen && s.charCodeAt(i) !== 92) i--;
+  if (i < rootLen) return rootLen > 0 ? s.slice(0, rootLen) : ".";
+  const dir = s.slice(0, i);
+  return dir.length === 0 ? "." : dir;
+}
+function _win32Basename(p, suffix) {
+  if (suffix !== undefined && typeof suffix !== "string") throw _errInvalidArgType("suffix", suffix);
+  _wValidate(p);
+  if (p.length === 0) return "";
+  const s = _wConv(p);
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 92) end--;
+  if (end === 0) return "";
+  let start = end - 1;
+  while (start >= 0 && s.charCodeAt(start) !== 92) start--;
+  let base = s.slice(start + 1, end);
+  if (suffix && suffix.length <= base.length && base.endsWith(suffix)) base = base.slice(0, base.length - suffix.length);
+  return base;
+}
+function _win32Extname(p) {
+  const base = _win32Basename(p);
+  const idx = base.lastIndexOf(".");
+  return idx > 0 ? base.slice(idx) : "";
+}
+function _win32Parse(p) {
+  _wValidate(p);
+  const ret = { root: "", dir: "", base: "", ext: "", name: "" };
+  if (p.length === 0) return ret;
+  const s = _wConv(p);
+  const parsed = _wParse(s);
+  const rootLen = Math.min(parsed.rootLen, s.length);
+  ret.root = s.slice(0, rootLen);
+  let end = s.length;
+  while (end > rootLen && s.charCodeAt(end - 1) === 92) end--;
+  if (end <= rootLen) {
+    ret.dir = ret.root;
+    return ret;
+  }
+  let start = end - 1;
+  while (start >= rootLen && s.charCodeAt(start) !== 92) start--;
+  const baseStart = start + 1;
+  ret.base = s.slice(baseStart, end);
+  ret.dir = baseStart <= rootLen ? ret.root : s.slice(0, start);
+  const dot = ret.base.lastIndexOf(".");
+  if (dot > 0) {
+    ret.ext = ret.base.slice(dot);
+    ret.name = ret.base.slice(0, dot);
+  } else {
+    ret.name = ret.base;
+  }
+  return ret;
+}
+function _win32Format(pathObject) {
+  if (pathObject === null || typeof pathObject !== "object" || _ArrayIsArray(pathObject)) {
+    throw _errInvalidArgType("pathObject", pathObject);
+  }
+  const dir = pathObject.dir || pathObject.root;
+  const base = pathObject.base || ((pathObject.name || "") + (pathObject.ext || ""));
+  if (!dir) return base;
+  const d = String(dir);
+  return d.charCodeAt(d.length - 1) === 92 || d.charCodeAt(d.length - 1) === 47 ? d + base : d + _WBS + base;
+}
+function _win32ToNamespacedPath(p) {
+  if (typeof p !== "string" || p.length === 0) return p;
+  const resolved = _win32Resolve(p);
+  const parsed = _wParse(resolved);
+  let result = resolved;
+  if (parsed.kind === "unc") result = _WBS + _WBS + "?" + _WBS + "UNC" + _WBS + resolved.slice(2);
+  else if (parsed.kind === "driveAbs") result = _WBS + _WBS + "?" + _WBS + resolved;
+  else return resolved;
+  const minLen = parsed.kind === "unc" ? parsed.rootStr.length + 4 : parsed.rootStr.length + 4;
+  while (result.length > minLen && result.charCodeAt(result.length - 1) === 92) result = result.slice(0, -1);
+  return result;
+}
+function _win32MatchesGlob(p, pattern) {
+  if (typeof p !== "string" || typeof pattern !== "string") return matchesGlob(p, pattern);
+  return matchesGlob(_wConv(p), _wConv(pattern));
+}
+const _win32Wrapped = {
+  sep: _WBS,
+  delimiter: ";",
   normalize: _win32Normalize,
   join: _win32Join,
-});
-if (typeof _winBase.toNamespacedPath === "function") {
-  _win32Wrapped.toNamespacedPath = _winBase.toNamespacedPath;
-  _win32Wrapped._makeLong = _winBase.toNamespacedPath;
-}
+  resolve: _win32Resolve,
+  relative: _win32Relative,
+  dirname: _win32Dirname,
+  basename: _win32Basename,
+  extname: _win32Extname,
+  isAbsolute: _win32IsAbsolute,
+  parse: _win32Parse,
+  format: _win32Format,
+  toNamespacedPath: _win32ToNamespacedPath,
+  _makeLong: _win32ToNamespacedPath,
+  matchesGlob: _win32MatchesGlob,
+};
 export const win32 = _win32Wrapped;
 
 export const posix = {
@@ -608,6 +1067,18 @@ function _validateListener(fn) {
   }
 }
 
+function _copyArray(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length; i++) out[i] = arr[i];
+  return out;
+}
+function _unwrapListener(fn) {
+  if (!fn || (typeof fn !== "function" && typeof fn !== "object")) return fn;
+  const desc = Object.getOwnPropertyDescriptor(fn, "listener");
+  if (desc && "value" in desc) return desc.value;
+  if (desc && typeof desc.get === "function") return desc.get.call(fn);
+  return fn;
+}
 function _validateMaxListeners(n, name = "n") {
   if (typeof n !== "number") {
     throw _errInvalidArgType(name, "of type number", n);
@@ -626,7 +1097,7 @@ function _emitMaxListenersWarning(emitter, type, count) {
   w.emitter = emitter;
   w.type = type;
   w.count = count;
-  const proc = globalThis.process;
+  const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
   if (proc && typeof proc.emitWarning === "function") {
     proc.emitWarning(w);
   } else if (proc && typeof proc.emit === "function") {
@@ -673,9 +1144,44 @@ if (typeof globalThis.EventTarget === "function" && globalThis.EventTarget.proto
   }
 }
 
-export class EventEmitter {
+function _makeCallableCtor(Ctor) {
+  return new Proxy(Ctor, {
+    apply(target, thisArg, args) {
+      if (thisArg === null || (typeof thisArg !== "object" && typeof thisArg !== "function")) {
+        throw new _TypeError("Class constructor " + (target.name || "EventEmitter") + " cannot be invoked without 'new'");
+      }
+      const fresh = Reflect.construct(target, args, target);
+      const keys = Reflect.ownKeys(fresh);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        Object.defineProperty(thisArg, k, Object.getOwnPropertyDescriptor(fresh, k));
+      }
+      return thisArg;
+    },
+    construct(target, args, newTarget) {
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+}
+
+class EventEmitter {
   constructor(opts) {
     EventEmitter.init.call(this, opts);
+  }
+  get _events() {
+    const store = this._evStore;
+    if (store === undefined) return undefined;
+    const facade = Object.create(null);
+    const keys = Reflect.ownKeys(store);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = store[k];
+      facade[k] = Array.isArray(v) ? _copyArray(v) : v;
+    }
+    return facade;
+  }
+  set _events(value) {
+    this._evStore = value;
   }
 
   setMaxListeners(n) {
@@ -691,19 +1197,19 @@ export class EventEmitter {
   _addListener(event, fn, prepend) {
     _validateListener(fn);
     const type = _normalizeEventName(event);
-    if (this._events === undefined) {
-      this._events = Object.create(null);
+    if (this._evStore === undefined) {
+      this._evStore = Object.create(null);
       this._eventsCount = 0;
     }
-    if (this._events.newListener !== undefined) {
-      this.emit("newListener", type, fn.listener || fn);
+    if (this._evStore.newListener !== undefined) {
+      this.emit("newListener", type, _unwrapListener(fn));
     }
-    const existing = this._events[type];
+    const existing = this._evStore[type];
     if (existing === undefined) {
-      this._events[type] = fn;
+      this._evStore[type] = fn;
       this._eventsCount++;
     } else if (typeof existing === "function") {
-      this._events[type] = prepend ? [fn, existing] : [existing, fn];
+      this._evStore[type] = prepend ? [fn, existing] : [existing, fn];
     } else if (prepend) {
       existing.unshift(fn);
     } else {
@@ -711,9 +1217,9 @@ export class EventEmitter {
     }
     const max = this.getMaxListeners();
     if (max > 0) {
-      const len = typeof this._events[type] === "function" ? 1 : this._events[type].length;
-      if (len > max && !this._events[type].warned) {
-        this._events[type].warned = true;
+      const len = typeof this._evStore[type] === "function" ? 1 : this._evStore[type].length;
+      if (len > max && !this._evStore[type].warned) {
+        this._evStore[type].warned = true;
         _emitMaxListenersWarning(this, type, len);
       }
     }
@@ -750,31 +1256,31 @@ export class EventEmitter {
 
   removeListener(event, fn) {
     _validateListener(fn);
-    const events = this._events;
+    const events = this._evStore;
     if (events === undefined) return this;
     const type = _normalizeEventName(event);
     const list = events[type];
     if (list === undefined) return this;
-    if (list === fn || list.listener === fn) {
+    if (list === fn || _unwrapListener(list) === fn) {
       this._eventsCount--;
       if (this._eventsCount === 0) {
-        this._events = Object.create(null);
+        this._evStore = Object.create(null);
       } else {
         delete events[type];
         if (events.removeListener !== undefined) {
-          this.emit("removeListener", type, list.listener || fn);
+          this.emit("removeListener", type, _unwrapListener(list));
         }
       }
     } else if (typeof list !== "function") {
       let idx = -1;
       for (let i = list.length - 1; i >= 0; i--) {
-        if (list[i] === fn || list[i].listener === fn) {
+        if (list[i] === fn || _unwrapListener(list[i]) === fn) {
           idx = i;
           break;
         }
       }
       if (idx < 0) return this;
-      const original = list[idx].listener || list[idx];
+      const original = _unwrapListener(list[idx]);
       list.splice(idx, 1);
       if (list.length === 1) {
         events[type] = list[0];
@@ -787,11 +1293,11 @@ export class EventEmitter {
   }
 
   removeAllListeners(event) {
-    const events = this._events;
+    const events = this._evStore;
     if (events === undefined) return this;
     if (events.removeListener === undefined) {
       if (event === undefined) {
-        this._events = Object.create(null);
+        this._evStore = Object.create(null);
         this._eventsCount = 0;
       } else {
         const type = _normalizeEventName(event);
@@ -809,7 +1315,7 @@ export class EventEmitter {
         this.removeAllListeners(keys[i]);
       }
       this.removeAllListeners("removeListener");
-      this._events = Object.create(null);
+      this._evStore = Object.create(null);
       this._eventsCount = 0;
       return this;
     }
@@ -827,7 +1333,7 @@ export class EventEmitter {
 
   emit(event, ...args) {
     const type = _normalizeEventName(event);
-    const events = this._events;
+    const events = this._evStore;
     if (type === "error" && events !== undefined && events[errorMonitor] !== undefined) {
       this.emit(errorMonitor, ...args);
     }
@@ -853,47 +1359,55 @@ export class EventEmitter {
       _FnApply.call(handler, this, args);
       return true;
     }
-    const copy = _FnCall.call(_ArraySlice, handler);
+    const copy = _copyArray(handler);
     for (let i = 0; i < copy.length; i++) {
       _FnApply.call(copy[i], this, args);
     }
     return true;
   }
 
-  listenerCount(event) {
-    const events = this._events;
+  listenerCount(event, listener) {
+    const events = this._evStore;
     if (events === undefined) return 0;
     const type = _normalizeEventName(event);
     const ev = events[type];
     if (ev === undefined) return 0;
+    if (listener !== undefined) {
+      if (typeof ev === "function") return (ev === listener || _unwrapListener(ev) === listener) ? 1 : 0;
+      let count = 0;
+      for (let i = 0; i < ev.length; i++) {
+        if (ev[i] === listener || _unwrapListener(ev[i]) === listener) count++;
+      }
+      return count;
+    }
     return typeof ev === "function" ? 1 : ev.length;
   }
 
   listeners(event) {
-    const events = this._events;
+    const events = this._evStore;
     if (events === undefined) return [];
     const type = _normalizeEventName(event);
     const ev = events[type];
     if (ev === undefined) return [];
-    if (typeof ev === "function") return [ev.listener || ev];
+    if (typeof ev === "function") return [_unwrapListener(ev)];
     const out = new Array(ev.length);
-    for (let i = 0; i < ev.length; i++) out[i] = ev[i].listener || ev[i];
+    for (let i = 0; i < ev.length; i++) out[i] = _unwrapListener(ev[i]);
     return out;
   }
 
   rawListeners(event) {
-    const events = this._events;
+    const events = this._evStore;
     if (events === undefined) return [];
     const type = _normalizeEventName(event);
     const ev = events[type];
     if (ev === undefined) return [];
     if (typeof ev === "function") return [ev];
-    return _FnCall.call(_ArraySlice, ev);
+    return _copyArray(ev);
   }
 
   eventNames() {
-    if (this._events === undefined || this._eventsCount === 0) return [];
-    return _ReflectOwnKeys(this._events);
+    if (this._evStore === undefined || this._eventsCount === 0) return [];
+    return _ReflectOwnKeys(this._evStore);
   }
 }
 
@@ -901,8 +1415,8 @@ EventEmitter.prototype.on = EventEmitter.prototype.addListener;
 EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
 
 EventEmitter.init = function init(opts) {
-  if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
-    this._events = Object.create(null);
+  if (this._evStore === undefined) {
+    this._evStore = Object.create(null);
     this._eventsCount = 0;
   }
   this._maxListeners = this._maxListeners || undefined;
@@ -1020,8 +1534,17 @@ export function on(emitter, name, options) {
     throw _errInvalidArgType("options", "an object", options);
   }
   const signal = options && options.signal;
+  if (options && options.highWaterMark !== undefined && (typeof options.highWaterMark !== "number" || Number.isNaN(options.highWaterMark) || options.highWaterMark < 0)) {
+    throw _errOutOfRange("highWaterMark", "It must be a non-negative number.");
+  }
+  if (options && options.lowWaterMark !== undefined && (typeof options.lowWaterMark !== "number" || Number.isNaN(options.lowWaterMark) || options.lowWaterMark < 0)) {
+    throw _errOutOfRange("lowWaterMark", "It must be a non-negative number.");
+  }
   const highWaterMark = options && typeof options.highWaterMark === "number" ? options.highWaterMark : Number.MAX_SAFE_INTEGER;
   const lowWaterMark = options && typeof options.lowWaterMark === "number" ? options.lowWaterMark : 1;
+  if (lowWaterMark > highWaterMark) {
+    throw _errOutOfRange("lowWaterMark", "It must be less than or equal to highWaterMark (" + highWaterMark + ").");
+  }
   const queue = [];
   const waiters = [];
   let done = false;
@@ -1137,7 +1660,7 @@ export function getEventListeners(emitter, eventName) {
     const map = _etListeners.get(emitter);
     if (!map) return [];
     const list = map.get(_String(eventName));
-    return list ? _FnCall.call(_ArraySlice, list) : [];
+    return list ? _copyArray(list) : [];
   }
   throw _errInvalidArgType("emitter", "an EventEmitter or EventTarget", emitter);
 }
@@ -1248,7 +1771,10 @@ EventEmitter.addAbortListener = addAbortListener;
 EventEmitter.EventEmitterAsyncResource = EventEmitterAsyncResource;
 EventEmitter.EventEmitter = EventEmitter;
 
-export default EventEmitter;
+const _CallableEventEmitter = _makeCallableCtor(EventEmitter);
+EventEmitter.EventEmitter = _CallableEventEmitter;
+export { _CallableEventEmitter as EventEmitter };
+export default _CallableEventEmitter;
 """
 
 pub const MOD_NODE_ASSERT_JS: str = """
@@ -1260,10 +1786,120 @@ const _ObjectHasOwn = Object.prototype.hasOwnProperty;
 const _PropIsEnum = Object.prototype.propertyIsEnumerable;
 const _ToString = Object.prototype.toString;
 const _ArrayIsArray = Array.isArray;
+const _ArrPush = Array.prototype.push;
 const _ArrayBufferIsView = ArrayBuffer.isView;
 const _Error = Error;
 const _TypeError = TypeError;
+const _RangeError = RangeError;
+const _SetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const _MapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const _SetHas = Set.prototype.has;
+const _MapHas = Map.prototype.has;
+const _MapGet = Map.prototype.get;
+const _SetValuesFn = Set.prototype.values;
+const _MapEntriesFn = Map.prototype.entries;
+function _setSizeOf(o) { return _SetSizeGet.call(o); }
+function _mapSizeOf(o) { return _MapSizeGet.call(o); }
+function _extraPropsEqual(a, b, strict, seen, skipProto) {
+  const keysA = _ObjectKeys(a);
+  const keysB = _ObjectKeys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!_ObjectHasOwn.call(b, k)) return false;
+    if (!_isDeepEqual(a[k], b[k], strict, seen, skipProto)) return false;
+  }
+  const symsA = _ObjectGetOwnPropertySymbols(a).filter((sym) => _PropIsEnum.call(a, sym));
+  const symsB = _ObjectGetOwnPropertySymbols(b).filter((sym) => _PropIsEnum.call(b, sym));
+  if (symsA.length !== symsB.length) return false;
+  for (let i = 0; i < symsA.length; i++) {
+    const sym = symsA[i];
+    if (!_PropIsEnum.call(b, sym)) return false;
+    if (!_isDeepEqual(a[sym], b[sym], strict, seen, skipProto)) return false;
+  }
+  return true;
+}
 
+function _inspectValue(v, depth, seen) {
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  const tv = typeof v;
+  if (tv === "string") {
+    const st = v.length > 200 ? v.slice(0, 200) + "..." : v;
+    return JSON.stringify(st);
+  }
+  if (tv === "number") return Object.is(v, -0) ? "-0" : String(v);
+  if (tv === "boolean") return String(v);
+  if (tv === "bigint") return String(v) + "n";
+  if (tv === "symbol") return Symbol.prototype.toString.call(v);
+  if (tv === "function") return "[Function: " + (v.name || "anonymous") + "]";
+  if (depth > 6) return "...";
+  if (seen.has(v)) return "[Circular]";
+  seen.add(v);
+  if (v instanceof _Error) return (v.name || "Error") + ": " + String(v.message || "").slice(0, 200);
+  if (v instanceof Date) return isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
+  if (v instanceof RegExp) return String(v);
+  if (_ArrayIsArray(v)) {
+    if (v.length === 0) return "[]";
+    const parts = [];
+    const lim = Math.min(v.length, 20);
+    for (let i = 0; i < lim; i++) {
+      if (!_ObjectHasOwn.call(v, i)) parts.push("<empty item>");
+      else parts.push(_inspectValue(v[i], depth + 1, seen));
+    }
+    if (v.length > lim) parts.push("... " + (v.length - lim) + " more items");
+    return "[ " + parts.join(", ") + " ]";
+  }
+  if (_ArrayBufferIsView(v) && !(v instanceof DataView)) {
+    const ctorName = (v.constructor && v.constructor.name) || "TypedArray";
+    const parts = [];
+    const lim = Math.min(v.length, 20);
+    for (let i = 0; i < lim; i++) parts.push(_inspectValue(v[i], depth + 1, seen));
+    if (v.length > lim) parts.push("... " + (v.length - lim) + " more items");
+    return ctorName + "(" + v.length + ") [ " + parts.join(", ") + " ]";
+  }
+  if (v instanceof DataView) return "DataView(ArrayBuffer {})";
+  if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)) {
+    return (v instanceof ArrayBuffer ? "ArrayBuffer" : "SharedArrayBuffer") + "(" + v.byteLength + ")";
+  }
+  if (v instanceof Map) {
+    const parts = [];
+    let count = 0;
+    for (const entry of v.entries()) {
+      if (count >= 20) { parts.push("..."); break; }
+      parts.push(_inspectValue(entry[0], depth + 1, seen) + " => " + _inspectValue(entry[1], depth + 1, seen));
+      count++;
+    }
+    return "Map(" + v.size + ") { " + parts.join(", ") + " }";
+  }
+  if (v instanceof Set) {
+    const parts = [];
+    let count2 = 0;
+    for (const elem of v.values()) {
+      if (count2 >= 20) { parts.push("..."); break; }
+      parts.push(_inspectValue(elem, depth + 1, seen));
+      count2++;
+    }
+    return "Set(" + v.size + ") { " + parts.join(", ") + " }";
+  }
+  const keys = _ObjectKeys(v);
+  if (keys.length === 0) {
+    const symsOnly = _ObjectGetOwnPropertySymbols(v).filter((sym) => _PropIsEnum.call(v, sym));
+    if (symsOnly.length === 0) return "{}";
+  }
+  const parts2 = [];
+  for (let i = 0; i < Math.min(keys.length, 20); i++) {
+    const k = keys[i];
+    const keyStr = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : JSON.stringify(k);
+    parts2.push(keyStr + ": " + _inspectValue(v[k], depth + 1, seen));
+  }
+  const syms = _ObjectGetOwnPropertySymbols(v).filter((sym) => _PropIsEnum.call(v, sym));
+  for (let i = 0; i < syms.length; i++) {
+    parts2.push("[" + Symbol.prototype.toString.call(syms[i]) + "]: " + _inspectValue(v[syms[i]], depth + 1, seen));
+  }
+  if (keys.length > 20) parts2.push("...");
+  return "{ " + parts2.join(", ") + " }";
+}
 function _safeFormatVal(v) {
   if (v === null) return "null";
   if (v === undefined) return "undefined";
@@ -1280,14 +1916,7 @@ function _safeFormatVal(v) {
   }
   try {
     const seen = new WeakSet();
-    const s = JSON.stringify(v, (_k, val) => {
-      if (typeof val === "bigint") return val.toString() + "n";
-      if (val && typeof val === "object") {
-        if (seen.has(val)) return "[Circular]";
-        seen.add(val);
-      }
-      return val;
-    });
+    const s = _inspectValue(v, 0, seen);
     if (s && s.length > 400) return s.slice(0, 400) + "...";
     return s || _ToString.call(v);
   } catch {
@@ -1300,190 +1929,455 @@ function _boundMessage(msg) {
   return s.length > 1000 ? s.slice(0, 997) + "..." : s;
 }
 
-export class AssertionError extends _Error {
-  constructor(opts = {}) {
-    const hasCustom = opts.message !== undefined && opts.message !== null;
-    let msg;
-    if (hasCustom) {
-      msg = String(opts.message);
-    } else if (opts.actual instanceof _Error && opts.operator && opts.operator.includes("deep")) {
-      msg = _boundMessage(_safeFormatVal(opts.actual) + " " + opts.operator + " " + _safeFormatVal(opts.expected));
-    } else {
-      msg = _boundMessage(
-        "Expected values to be equal (" + (opts.operator || "==") + "): " +
-        _safeFormatVal(opts.actual) + " vs " + _safeFormatVal(opts.expected)
-      );
-    }
-    super(msg);
-    this.name = "AssertionError";
-    this.code = "ERR_ASSERTION";
-    this.actual = opts.actual;
-    this.expected = opts.expected;
-    this.operator = opts.operator;
-    this.generatedMessage = !hasCustom;
+export function AssertionError(opts = {}) {
+  if (!(this instanceof AssertionError)) {
+    const e = new _TypeError("Class constructor AssertionError cannot be invoked without 'new'");
+    e.code = "ERR_CONSTRUCT_CALL_REQUIRED";
+    throw e;
   }
+  const options = opts || {};
+  const hasCustom = options.message !== undefined && options.message !== null;
+  let msg;
+  if (hasCustom) {
+    msg = String(options.message);
+  } else if (options.actual instanceof _Error && options.operator && options.operator.includes("deep")) {
+    msg = _boundMessage(_safeFormatVal(options.actual) + " " + options.operator + " " + _safeFormatVal(options.expected));
+  } else {
+    msg = _boundMessage(
+      "Expected values to be equal (" + (options.operator || "==") + "): " +
+      _safeFormatVal(options.actual) + " vs " + _safeFormatVal(options.expected)
+    );
+  }
+  this.message = msg;
+  try {
+    const protoErr = new _Error(msg);
+    if (protoErr.stack) this.stack = protoErr.stack;
+  } catch {}
+  this.generatedMessage = !hasCustom;
+  this.code = "ERR_ASSERTION";
+  this.actual = options.actual;
+  this.expected = options.expected;
+  this.operator = options.operator;
+  this.diff = options.diff;
 }
+Object.setPrototypeOf(AssertionError.prototype, _Error.prototype);
+Object.defineProperty(AssertionError.prototype, "name", { value: "AssertionError", writable: true, configurable: true });
+AssertionError.prototype.toString = function () {
+  return (this.name || "AssertionError") + (this.code ? " [" + this.code + "]" : "") + ": " + this.message;
+};
 
-function _isDeepEqual(a, b, strict, seen) {
-  if (strict ? _ObjectIs(a, b) : (a == b || (Number.isNaN(a) && Number.isNaN(b)))) return true;
-  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
-  if (strict && _ObjectGetPrototypeOf(a) !== _ObjectGetPrototypeOf(b)) return false;
-
-  if (a instanceof WeakMap || b instanceof WeakMap || a instanceof WeakSet || b instanceof WeakSet || a instanceof Promise || b instanceof Promise) {
-    return a === b;
-  }
-
-  let seenA = seen.get(a);
-  if (seenA && seenA.has(b)) return true;
-  if (!seenA) {
-    seenA = new Set();
-    seen.set(a, seenA);
-  }
-  seenA.add(b);
-
-  if (a instanceof Date || b instanceof Date) {
-    return (a instanceof Date) && (b instanceof Date) && _ObjectIs(a.getTime(), b.getTime());
-  }
-  if (a instanceof RegExp || b instanceof RegExp) {
-    return (a instanceof RegExp) && (b instanceof RegExp) && a.source === b.source && a.flags === b.flags && a.lastIndex === b.lastIndex;
-  }
-  if (a instanceof _Error || b instanceof _Error) {
-    if (!(a instanceof _Error) || !(b instanceof _Error)) return false;
-    if (a.name !== b.name || a.message !== b.message) return false;
-    if (("cause" in a) !== ("cause" in b) || !_isDeepEqual(a.cause, b.cause, strict, seen)) return false;
-  }
-  if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
-    if (!(a instanceof ArrayBuffer) || !(b instanceof ArrayBuffer) || a.byteLength !== b.byteLength) return false;
-    const ua = new Uint8Array(a);
-    const ub = new Uint8Array(b);
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
-  }
-  if (_ArrayBufferIsView(a) || _ArrayBufferIsView(b)) {
-    if (!_ArrayBufferIsView(a) || !_ArrayBufferIsView(b)) return false;
-    if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
-    const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-    const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
-  }
-  if (_ArrayIsArray(a) || _ArrayIsArray(b)) {
-    if (!_ArrayIsArray(a) || !_ArrayIsArray(b)) return false;
-    const lenA = a.length;
-    const lenB = b.length;
-    if (lenA !== lenB) return false;
-    for (let i = 0; i < lenA; i++) {
-      if (!_isDeepEqual(a[i], b[i], strict, seen)) return false;
+function _isDeepEqual(a, b, strict, seen, skipProto) {
+  return _deepEqualIter(a, b, strict, skipProto, null);
+}
+function _cloneSeenMap(seen) {
+  const out = new Map();
+  for (const entry of seen.entries()) out.set(entry[0], new Set(entry[1]));
+  return out;
+}
+function _deepEqualIter(a0, b0, strict, skipProto, initialSeen) {
+  const seen = initialSeen || new Map();
+  const stack = [[a0, b0]];
+  const seenHas = (x, y) => { const setForX = seen.get(x); return setForX && setForX.has(y); };
+  const seenAdd = (x, y) => {
+    let setForX = seen.get(x);
+    if (!setForX) { setForX = new Set(); seen.set(x, setForX); }
+    setForX.add(y);
+  };
+  const seenMergeInto = (target, source) => {
+    for (const entry of source.entries()) {
+      let setForX = target.get(entry[0]);
+      if (!setForX) { setForX = new Set(); target.set(entry[0], setForX); }
+      for (const val of entry[1]) setForX.add(val);
     }
-    return true;
-  }
-  if (a instanceof Set || b instanceof Set) {
-    if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) return false;
-    const unmatchedA = [];
-    for (const v of a.values()) {
-      if (v === null || (typeof v !== "object" && typeof v !== "function")) {
-        if (!b.has(v)) return false;
-      } else if (!b.has(v)) {
-        unmatchedA.push(v);
+  };
+  const enqueueOwnProps = (x, y, includeSymbols) => {
+    const keysX = _ObjectKeys(x);
+    const keysY = _ObjectKeys(y);
+    if (keysX.length !== keysY.length) return false;
+    for (let i = 0; i < keysX.length; i++) {
+      const k = keysX[i];
+      if (!_ObjectHasOwn.call(y, k)) return false;
+      _ArrPush.call(stack, [x[k], y[k]]);
+    }
+    if (includeSymbols) {
+      const symsX = _ObjectGetOwnPropertySymbols(x).filter((sym) => _PropIsEnum.call(x, sym));
+      const symsY = _ObjectGetOwnPropertySymbols(y).filter((sym) => _PropIsEnum.call(y, sym));
+      if (symsX.length !== symsY.length) return false;
+      for (let i = 0; i < symsX.length; i++) {
+        const sym = symsX[i];
+        if (!_PropIsEnum.call(y, sym)) return false;
+        _ArrPush.call(stack, [x[sym], y[sym]]);
       }
     }
-    if (unmatchedA.length === 0) return true;
-    const unmatchedB = [];
-    for (const v of b.values()) {
-      if (v !== null && (typeof v === "object" || typeof v === "function") && !a.has(v)) {
-        unmatchedB.push(v);
-      }
+    return true;
+  };
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    const a = pair[0];
+    const b = pair[1];
+    if (strict ? _ObjectIs(a, b) : (a == b || (Number.isNaN(a) && Number.isNaN(b)))) continue;
+    if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+    if (strict && !skipProto && _ObjectGetPrototypeOf(a) !== _ObjectGetPrototypeOf(b)) return false;
+    if (a instanceof WeakMap || b instanceof WeakMap || a instanceof WeakSet || b instanceof WeakSet || a instanceof Promise || b instanceof Promise) return false;
+    if (seenHas(a, b)) continue;
+    seenAdd(a, b);
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date) || !(b instanceof Date) || !_ObjectIs(a.getTime(), b.getTime())) return false;
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
     }
-    if (unmatchedA.length !== unmatchedB.length) return false;
-    const used = new Uint8Array(unmatchedB.length);
-    for (let i = 0; i < unmatchedA.length; i++) {
-      let okMatch = false;
-      for (let j = 0; j < unmatchedB.length; j++) {
-        if (used[j]) continue;
-        if (_isDeepEqual(unmatchedA[i], unmatchedB[j], strict, seen)) {
-          used[j] = 1;
-          okMatch = true;
-          break;
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp) || !(b instanceof RegExp) || a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
+    }
+    if (a instanceof _Error || b instanceof _Error) {
+      if (!(a instanceof _Error) || !(b instanceof _Error)) return false;
+      if (a.name !== b.name || a.message !== b.message) return false;
+      const aHasCause = _ObjectHasOwn.call(a, "cause");
+      const bHasCause = _ObjectHasOwn.call(b, "cause");
+      if (aHasCause !== bHasCause) return false;
+      if (aHasCause) _ArrPush.call(stack, [a.cause, b.cause]);
+      const aHasErrors = _ObjectHasOwn.call(a, "errors");
+      const bHasErrors = _ObjectHasOwn.call(b, "errors");
+      if (aHasErrors !== bHasErrors) return false;
+      if (aHasErrors) _ArrPush.call(stack, [a.errors, b.errors]);
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
+    }
+    const tagA = _ToString.call(a);
+    if (tagA === "[object Number]" || tagA === "[object Boolean]" || tagA === "[object String]" || tagA === "[object Symbol]" || tagA === "[object BigInt]") {
+      if (_ToString.call(b) !== tagA) return false;
+      let valA;
+      let valB;
+      if (tagA === "[object Number]") { valA = Number.prototype.valueOf.call(a); valB = Number.prototype.valueOf.call(b); }
+      else if (tagA === "[object Boolean]") { valA = Boolean.prototype.valueOf.call(a); valB = Boolean.prototype.valueOf.call(b); }
+      else if (tagA === "[object String]") { valA = String.prototype.valueOf.call(a); valB = String.prototype.valueOf.call(b); }
+      else if (tagA === "[object BigInt]") { valA = BigInt.prototype.valueOf.call(a); valB = BigInt.prototype.valueOf.call(b); }
+      else { valA = Symbol.prototype.valueOf.call(a); valB = Symbol.prototype.valueOf.call(b); }
+      if (strict ? !_ObjectIs(valA, valB) : !(valA == valB || (Number.isNaN(valA) && Number.isNaN(valB)))) return false;
+      const boxedKeysA = _ObjectKeys(a).filter((k) => !(tagA === "[object String]" && String(Number(k)) === k));
+      const boxedKeysB = _ObjectKeys(b).filter((k) => !(tagA === "[object String]" && String(Number(k)) === k));
+      if (boxedKeysA.length !== boxedKeysB.length) return false;
+      for (let i = 0; i < boxedKeysA.length; i++) {
+        const bk = boxedKeysA[i];
+        if (!_ObjectHasOwn.call(b, bk)) return false;
+        _ArrPush.call(stack, [a[bk], b[bk]]);
+      }
+      continue;
+    }
+    const aIsAB = a instanceof ArrayBuffer;
+    const bIsAB = b instanceof ArrayBuffer;
+    const aIsSAB = typeof SharedArrayBuffer !== "undefined" && a instanceof SharedArrayBuffer;
+    const bIsSAB = typeof SharedArrayBuffer !== "undefined" && b instanceof SharedArrayBuffer;
+    if (aIsAB || bIsAB || aIsSAB || bIsSAB) {
+      if (aIsAB !== bIsAB || aIsSAB !== bIsSAB || a.byteLength !== b.byteLength) return false;
+      const ua = new Uint8Array(a);
+      const ub = new Uint8Array(b);
+      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
+    }
+    if (_ArrayBufferIsView(a) || _ArrayBufferIsView(b)) {
+      if (!_ArrayBufferIsView(a) || !_ArrayBufferIsView(b)) return false;
+      if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
+      if (a instanceof DataView || b instanceof DataView) {
+        if (!(a instanceof DataView) || !(b instanceof DataView)) return false;
+        const dva = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+        const dvb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        for (let i = 0; i < dva.length; i++) if (dva[i] !== dvb[i]) return false;
+        if (!enqueueOwnProps(a, b, strict)) return false;
+        continue;
+      }
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (strict) { if (!_ObjectIs(a[i], b[i])) return false; }
+        else if (!(a[i] == b[i])) return false;
+      }
+      const taKeysA = _ObjectKeys(a).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0));
+      const taKeysB = _ObjectKeys(b).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0));
+      if (taKeysA.length !== taKeysB.length) return false;
+      for (let i = 0; i < taKeysA.length; i++) {
+        const kk = taKeysA[i];
+        if (!_ObjectHasOwn.call(b, kk)) return false;
+        _ArrPush.call(stack, [a[kk], b[kk]]);
+      }
+      continue;
+    }
+    if (_ArrayIsArray(a) || _ArrayIsArray(b)) {
+      if (!_ArrayIsArray(a) || !_ArrayIsArray(b)) return false;
+      if (a.length !== b.length) return false;
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
+    }
+    if (a instanceof Set || b instanceof Set) {
+      if (!(a instanceof Set) || !(b instanceof Set) || _setSizeOf(a) !== _setSizeOf(b)) return false;
+      const unmatchedA = [];
+      for (const v of _SetValuesFn.call(a)) {
+        if (v === null || (typeof v !== "object" && typeof v !== "function")) {
+          if (!_SetHas.call(b, v)) return false;
+        } else if (!_SetHas.call(b, v)) _ArrPush.call(unmatchedA, v);
+      }
+      const unmatchedB = [];
+      for (const v of _SetValuesFn.call(b)) {
+        if (v !== null && (typeof v === "object" || typeof v === "function") && !_SetHas.call(a, v)) _ArrPush.call(unmatchedB, v);
+      }
+      if (unmatchedA.length !== unmatchedB.length) return false;
+      const usedElems = new Uint8Array(unmatchedB.length);
+      for (let i = 0; i < unmatchedA.length; i++) {
+        let okMatch = false;
+        for (let j = 0; j < unmatchedB.length; j++) {
+          if (usedElems[j]) continue;
+          const attemptSeenSet = _cloneSeenMap(seen);
+          if (_deepEqualIter(unmatchedA[i], unmatchedB[j], strict, skipProto, attemptSeenSet)) { seenMergeInto(seen, attemptSeenSet); usedElems[j] = 1; okMatch = true; break; }
         }
+        if (!okMatch) return false;
       }
-      if (!okMatch) return false;
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
     }
-    return true;
-  }
-  if (a instanceof Map || b instanceof Map) {
-    if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false;
-    const unmatchedA = [];
-    for (const [k, v] of a.entries()) {
-      if (b.has(k)) {
-        if (!_isDeepEqual(v, b.get(k), strict, seen)) return false;
-      } else if (k === null || (typeof k !== "object" && typeof k !== "function")) {
-        return false;
-      } else {
-        unmatchedA.push([k, v]);
+    if (a instanceof Map || b instanceof Map) {
+      if (!(a instanceof Map) || !(b instanceof Map) || _mapSizeOf(a) !== _mapSizeOf(b)) return false;
+      const unmatchedA = [];
+      for (const entry of _MapEntriesFn.call(a)) {
+        const k = entry[0];
+        const v = entry[1];
+        if (_MapHas.call(b, k)) {
+          _ArrPush.call(stack, [v, _MapGet.call(b, k)]);
+        } else if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+        else _ArrPush.call(unmatchedA, [k, v]);
       }
-    }
-    if (unmatchedA.length === 0) return true;
-    const unmatchedB = [];
-    for (const [k, v] of b.entries()) {
-      if (!a.has(k)) unmatchedB.push([k, v]);
-    }
-    if (unmatchedA.length !== unmatchedB.length) return false;
-    const used = new Uint8Array(unmatchedB.length);
-    for (let i = 0; i < unmatchedA.length; i++) {
-      let okMatch = false;
-      for (let j = 0; j < unmatchedB.length; j++) {
-        if (used[j]) continue;
-        if (_isDeepEqual(unmatchedA[i][0], unmatchedB[j][0], strict, seen) && _isDeepEqual(unmatchedA[i][1], unmatchedB[j][1], strict, seen)) {
-          used[j] = 1;
-          okMatch = true;
-          break;
+      const unmatchedB = [];
+      for (const entry of _MapEntriesFn.call(b)) {
+        if (!_MapHas.call(a, entry[0])) _ArrPush.call(unmatchedB, entry);
+      }
+      if (unmatchedA.length !== unmatchedB.length) return false;
+      const usedEntries = new Uint8Array(unmatchedB.length);
+      for (let i = 0; i < unmatchedA.length; i++) {
+        let okMatch = false;
+        for (let j = 0; j < unmatchedB.length; j++) {
+          if (usedEntries[j]) continue;
+          const attemptSeen = _cloneSeenMap(seen);
+          if (_deepEqualIter(unmatchedA[i][0], unmatchedB[j][0], strict, skipProto, attemptSeen) && _deepEqualIter(unmatchedA[i][1], unmatchedB[j][1], strict, skipProto, attemptSeen)) {
+            seenMergeInto(seen, attemptSeen);
+            usedEntries[j] = 1;
+            okMatch = true;
+            break;
+          }
         }
+        if (!okMatch) return false;
       }
-      if (!okMatch) return false;
+      if (!enqueueOwnProps(a, b, strict)) return false;
+      continue;
     }
-    return true;
-  }
-
-  const keysA = _ObjectKeys(a);
-  const keysB = _ObjectKeys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i++) {
-    const k = keysA[i];
-    if (!_ObjectHasOwn.call(b, k)) return false;
-    if (!_isDeepEqual(a[k], b[k], strict, seen)) return false;
-  }
-  if (strict) {
-    const symsA = _ObjectGetOwnPropertySymbols(a).filter((s) => _PropIsEnum.call(a, s));
-    const symsB = _ObjectGetOwnPropertySymbols(b).filter((s) => _PropIsEnum.call(b, s));
-    if (symsA.length !== symsB.length) return false;
-    for (let i = 0; i < symsA.length; i++) {
-      const s = symsA[i];
-      if (!_PropIsEnum.call(b, s)) return false;
-      if (!_isDeepEqual(a[s], b[s], strict, seen)) return false;
-    }
+    if (!enqueueOwnProps(a, b, strict)) return false;
   }
   return true;
 }
 
+function _clonePartialSeen(seen) {
+  const out = new Map();
+  for (const entry of seen.entries()) out.set(entry[0], new Set(entry[1]));
+  return out;
+}
+function _partialSeenAdd(seen, actual, expected) {
+  let setForA = seen.get(actual);
+  if (setForA && setForA.has(expected)) return true;
+  if (!setForA) { setForA = new Set(); seen.set(actual, setForA); }
+  setForA.add(expected);
+  return false;
+}
 function _isPartialDeepStrictEqual(actual, expected, seen) {
   if (_ObjectIs(actual, expected)) return true;
   if (typeof expected !== "object" || expected === null || typeof actual !== "object" || actual === null) return false;
-  let seenA = seen.get(actual);
-  if (seenA && seenA.has(expected)) return true;
-  if (!seenA) { seenA = new Set(); seen.set(actual, seenA); }
-  seenA.add(expected);
-  if (_ArrayIsArray(expected)) {
-    if (!_ArrayIsArray(actual) || actual.length < expected.length) return false;
-    for (let i = 0; i < expected.length; i++) {
-      if (!_isPartialDeepStrictEqual(actual[i], expected[i], seen)) return false;
+  if (_partialSeenAdd(seen, actual, expected)) return true;
+  const expectedTag = _ToString.call(expected);
+  const isBoxed = expectedTag === "[object Number]" || expectedTag === "[object String]" || expectedTag === "[object Boolean]" || expectedTag === "[object BigInt]" || expectedTag === "[object Symbol]";
+  if (isBoxed) {
+    if (_ToString.call(actual) !== expectedTag) return false;
+    let actualVal;
+    let expectedVal;
+    if (expectedTag === "[object Number]") { actualVal = Number.prototype.valueOf.call(actual); expectedVal = Number.prototype.valueOf.call(expected); }
+    else if (expectedTag === "[object String]") { actualVal = String.prototype.valueOf.call(actual); expectedVal = String.prototype.valueOf.call(expected); }
+    else if (expectedTag === "[object Boolean]") { actualVal = Boolean.prototype.valueOf.call(actual); expectedVal = Boolean.prototype.valueOf.call(expected); }
+    else if (expectedTag === "[object BigInt]") { actualVal = BigInt.prototype.valueOf.call(actual); expectedVal = BigInt.prototype.valueOf.call(expected); }
+    else { actualVal = Symbol.prototype.valueOf.call(actual); expectedVal = Symbol.prototype.valueOf.call(expected); }
+    if (!_ObjectIs(actualVal, expectedVal)) return false;
+    const boxKeys = _ObjectKeys(expected).filter((k) => !(expectedTag === "[object String]" && String(Number(k)) === k));
+    for (let i = 0; i < boxKeys.length; i++) {
+      const bk = boxKeys[i];
+      if (!_ObjectHasOwn.call(actual, bk)) return false;
+      if (!_isPartialDeepStrictEqual(actual[bk], expected[bk], seen)) return false;
     }
     return true;
+  }
+  if (expected instanceof Date || actual instanceof Date) {
+    return expected instanceof Date && actual instanceof Date && _ObjectIs(actual.getTime(), expected.getTime());
+  }
+  if (expected instanceof RegExp || actual instanceof RegExp) {
+    return expected instanceof RegExp && actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags && actual.lastIndex === expected.lastIndex;
+  }
+  if (expected instanceof _Error || actual instanceof _Error) {
+    if (!(expected instanceof _Error) || !(actual instanceof _Error)) return false;
+    if (actual.name !== expected.name || actual.message !== expected.message) return false;
+    const expHasCause = _ObjectHasOwn.call(expected, "cause");
+    if (expHasCause) {
+      if (!_ObjectHasOwn.call(actual, "cause")) return false;
+      if (!_isPartialDeepStrictEqual(actual.cause, expected.cause, seen)) return false;
+    }
+    const expHasErrors = _ObjectHasOwn.call(expected, "errors");
+    if (expHasErrors) {
+      if (!_ObjectHasOwn.call(actual, "errors")) return false;
+      if (!_isPartialDeepStrictEqual(actual.errors, expected.errors, seen)) return false;
+    }
+    const errKeys = _ObjectKeys(expected);
+    for (let i = 0; i < errKeys.length; i++) {
+      const ek = errKeys[i];
+      if (!_ObjectHasOwn.call(actual, ek)) return false;
+      if (!_isPartialDeepStrictEqual(actual[ek], expected[ek], seen)) return false;
+    }
+    return true;
+  }
+  if (expected instanceof ArrayBuffer || actual instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && (expected instanceof SharedArrayBuffer || actual instanceof SharedArrayBuffer))) {
+    const expIsAB = expected instanceof ArrayBuffer;
+    const actIsAB = actual instanceof ArrayBuffer;
+    if (expIsAB !== actIsAB) return false;
+    const expBytes = new Uint8Array(expected);
+    const actBytes = new Uint8Array(actual);
+    if (expBytes.length > actBytes.length) return false;
+    for (let startIdx = 0; startIdx + expBytes.length <= actBytes.length; startIdx++) {
+      let ok = true;
+      for (let i = 0; i < expBytes.length; i++) if (actBytes[startIdx + i] !== expBytes[i]) { ok = false; break; }
+      if (ok) return expBytes.length === 0 ? true : true;
+    }
+    return expBytes.length === 0;
+  }
+  if (_ArrayBufferIsView(expected) || _ArrayBufferIsView(actual)) {
+    if (!_ArrayBufferIsView(expected) || !_ArrayBufferIsView(actual)) return false;
+    if (expected.constructor !== actual.constructor) return false;
+    if (expected instanceof DataView) {
+      const expB = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
+      const actB = new Uint8Array(actual.buffer, actual.byteOffset, actual.byteLength);
+      if (expB.length > actB.length) return false;
+      for (let startIdx = 0; startIdx + expB.length <= actB.length; startIdx++) {
+        let ok = true;
+        for (let i = 0; i < expB.length; i++) if (actB[startIdx + i] !== expB[i]) { ok = false; break; }
+        if (ok) return true;
+      }
+      return expB.length === 0;
+    }
+    if (expected.length > actual.length) return false;
+    if (actual.length > 1000000) {
+      const hugeKeys = _ObjectKeys(expected);
+      for (let i = 0; i < hugeKeys.length; i++) {
+        const hk = hugeKeys[i];
+        if (!_ObjectHasOwn.call(actual, hk)) return false;
+        if (!_isPartialDeepStrictEqual(actual[hk], expected[hk], seen)) return false;
+      }
+      return true;
+    }
+    for (let startIdx = 0; startIdx + expected.length <= actual.length; startIdx++) {
+      const attemptSeen = _clonePartialSeen(seen);
+      let ok = true;
+      for (let i = 0; i < expected.length; i++) {
+        if (!_isPartialDeepStrictEqual(actual[startIdx + i], expected[i], attemptSeen)) { ok = false; break; }
+      }
+      if (ok) return true;
+    }
+    return expected.length === 0;
+  }
+  if (_ArrayIsArray(expected)) {
+    if (!_ArrayIsArray(actual) || actual.length < expected.length) return false;
+    if (actual.length > 1000000) {
+      const hugeKeys2 = _ObjectKeys(expected);
+      for (let i = 0; i < hugeKeys2.length; i++) {
+        const hk = hugeKeys2[i];
+        if (!_ObjectHasOwn.call(actual, hk)) return false;
+        if (!_isPartialDeepStrictEqual(actual[hk], expected[hk], seen)) return false;
+      }
+      return true;
+    }
+    if (expected.length === 0) return true;
+    for (let startIdx = 0; startIdx + expected.length <= actual.length; startIdx++) {
+      const attemptSeen = _clonePartialSeen(seen);
+      let ok = true;
+      for (let i = 0; i < expected.length; i++) {
+        const expHas = _ObjectHasOwn.call(expected, i);
+        const actHas = _ObjectHasOwn.call(actual, startIdx + i);
+        if (expHas !== actHas) { ok = false; break; }
+        if (expHas && !_isPartialDeepStrictEqual(actual[startIdx + i], expected[i], attemptSeen)) { ok = false; break; }
+      }
+      if (ok) {
+        const expExtraKeys = _ObjectKeys(expected).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0 && Number(k) < expected.length));
+        for (let i = 0; i < expExtraKeys.length; i++) {
+          const ek = expExtraKeys[i];
+          if (!_ObjectHasOwn.call(actual, ek)) return false;
+          if (!_isPartialDeepStrictEqual(actual[ek], expected[ek], seen)) return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+  if (expected instanceof Set || actual instanceof Set) {
+    if (!(expected instanceof Set) || !(actual instanceof Set)) return false;
+    const actualElems = [];
+    for (const av of _SetValuesFn.call(actual)) actualElems.push(av);
+    const used = new Uint8Array(actualElems.length);
+    const matchFrom = (expIdx) => {
+      if (expIdx >= expectedElems.length) return true;
+      const ev = expectedElems[expIdx];
+      for (let ai = 0; ai < actualElems.length; ai++) {
+        if (used[ai]) continue;
+        const attemptSeen = _clonePartialSeen(seen);
+        if (_isPartialDeepStrictEqual(actualElems[ai], ev, attemptSeen)) {
+          used[ai] = 1;
+          if (matchFrom(expIdx + 1)) return true;
+          used[ai] = 0;
+        }
+      }
+      return false;
+    };
+    const expectedElems = [];
+    for (const ev of _SetValuesFn.call(expected)) expectedElems.push(ev);
+    return matchFrom(0);
+  }
+  if (expected instanceof Map || actual instanceof Map) {
+    if (!(expected instanceof Map) || !(actual instanceof Map)) return false;
+    const actualEntries = [];
+    for (const entry of _MapEntriesFn.call(actual)) actualEntries.push(entry);
+    const usedEntries = new Uint8Array(actualEntries.length);
+    const expectedEntries = [];
+    for (const entry of _MapEntriesFn.call(expected)) expectedEntries.push(entry);
+    const matchEntryFrom = (expIdx) => {
+      if (expIdx >= expectedEntries.length) return true;
+      const expEntry = expectedEntries[expIdx];
+      for (let ai = 0; ai < actualEntries.length; ai++) {
+        if (usedEntries[ai]) continue;
+        const attemptSeen = _clonePartialSeen(seen);
+        const keyOk = _ObjectIs(actualEntries[ai][0], expEntry[0]) || _isPartialDeepStrictEqual(actualEntries[ai][0], expEntry[0], attemptSeen);
+        if (!keyOk) continue;
+        const valSeen = _clonePartialSeen(attemptSeen);
+        if (!_isPartialDeepStrictEqual(actualEntries[ai][1], expEntry[1], valSeen)) continue;
+        usedEntries[ai] = 1;
+        if (matchEntryFrom(expIdx + 1)) return true;
+        usedEntries[ai] = 0;
+      }
+      return false;
+    };
+    return matchEntryFrom(0);
   }
   const keys = _ObjectKeys(expected);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     if (!_ObjectHasOwn.call(actual, k)) return false;
     if (!_isPartialDeepStrictEqual(actual[k], expected[k], seen)) return false;
+  }
+  const syms = _ObjectGetOwnPropertySymbols(expected).filter((sym) => _PropIsEnum.call(expected, sym));
+  for (let i = 0; i < syms.length; i++) {
+    const sym = syms[i];
+    if (!_ObjectHasOwn.call(actual, sym)) return false;
+    if (!_isPartialDeepStrictEqual(actual[sym], expected[sym], seen)) return false;
   }
   return true;
 }
@@ -1493,27 +2387,115 @@ function _throwFailure(opts, message) {
   throw new AssertionError(Object.assign({}, opts, message !== undefined ? { message } : {}));
 }
 
+function _codedTypeError(code, msg) { const e = new _TypeError(msg); e.code = code; return e; }
+function _codedRangeError(code, msg) { const e = new _RangeError(msg); e.code = code; return e; }
+function _missingArgsError() { return _codedTypeError("ERR_MISSING_ARGS", "The required argument was not specified"); }
+function _errorToStringForMatch(err) {
+  try { return String(err); } catch { return _safeFormatVal(err); }
+}
+function _isErrorConstructor(matcher) {
+  if (matcher === _Error) return true;
+  try {
+    if (_Error.isPrototypeOf(matcher)) return true;
+  } catch {}
+  const proto = matcher && matcher.prototype;
+  return Boolean(proto && (proto instanceof _Error || proto === _Error.prototype));
+}
+function _validateMatcher(matcher) {
+  if (matcher === undefined || matcher === null) return;
+  if (matcher instanceof RegExp) return;
+  const t = typeof matcher;
+  if (t === "function") return;
+  if (t === "object") {
+    if (matcher instanceof _Error) return;
+    if (_ObjectKeys(matcher).length === 0 && _ObjectGetOwnPropertySymbols(matcher).filter((sym) => _PropIsEnum.call(matcher, sym)).length === 0) {
+      throw _codedRangeError("ERR_INVALID_ARG_VALUE", "The argument 'error' may not be an empty object");
+    }
+    return;
+  }
+  throw _codedTypeError("ERR_INVALID_ARG_TYPE", 'The "error" argument must be of type function or an instance of Error, RegExp, or Object');
+}
+function _parseThrowsArgs(argsCount, error, message) {
+  if (typeof error === "string") {
+    if (message !== undefined) {
+      throw _codedTypeError("ERR_INVALID_ARG_TYPE", 'The "error" argument must be of type function or an instance of Error, RegExp, or Object');
+    }
+    return { matcher: undefined, message: error, stringMessage: error };
+  }
+  _validateMatcher(error);
+  return { matcher: error, message: message, stringMessage: undefined };
+}
 function _matchesError(err, matcher) {
   if (matcher === undefined || matcher === null) return true;
-  if (matcher instanceof RegExp) return matcher.test(String(err));
+  if (matcher instanceof RegExp) {
+    const saved = matcher.lastIndex;
+    matcher.lastIndex = 0;
+    let result = false;
+    try { result = matcher.test(_errorToStringForMatch(err)); } catch { result = false; }
+    matcher.lastIndex = saved;
+    return result;
+  }
   if (typeof matcher === "function") {
-    if (matcher.prototype !== undefined && err instanceof matcher) return true;
-    if (Error.isPrototypeOf(matcher) || matcher === Error) return err instanceof matcher;
-    return Boolean(matcher(err));
+    if (_isErrorConstructor(matcher)) return err instanceof matcher;
+    const validationResult = matcher(err);
+    return validationResult === true;
   }
   if (typeof matcher === "object") {
-    for (const k of _ObjectKeys(matcher)) {
+    if (matcher instanceof _Error) {
+      if (!(err instanceof _Error)) return false;
+      if (err.name !== matcher.name || err.message !== matcher.message) return false;
+      const expHasCause = _ObjectHasOwn.call(matcher, "cause");
+      const errHasCause = _ObjectHasOwn.call(err, "cause");
+      if (expHasCause !== errHasCause) return false;
+      if (expHasCause && !_isDeepEqual(err.cause, matcher.cause, true, new WeakMap())) return false;
+      const expHasErrors = _ObjectHasOwn.call(matcher, "errors");
+      const errHasErrors = _ObjectHasOwn.call(err, "errors");
+      if (expHasErrors !== errHasErrors) return false;
+      if (expHasErrors && !_isDeepEqual(err.errors, matcher.errors, true, new WeakMap())) return false;
+      const errKeys = _ObjectKeys(matcher);
+      for (let i = 0; i < errKeys.length; i++) {
+        const k = errKeys[i];
+        const exp = matcher[k];
+        const act = err ? err[k] : undefined;
+        if (exp instanceof RegExp) {
+          let matched = false;
+          const savedExp = exp.lastIndex;
+          exp.lastIndex = 0;
+          try { matched = exp.test(_errorToStringForMatch(act)); } catch { matched = false; }
+          exp.lastIndex = savedExp;
+          if (!matched) return false;
+        } else if (!_isDeepEqual(act, exp, true, new WeakMap())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (!err || (typeof err !== "object" && typeof err !== "function")) return false;
+    const keys = _ObjectKeys(matcher);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
       const exp = matcher[k];
-      const act = err ? err[k] : undefined;
+      const act = err[k];
       if (exp instanceof RegExp) {
-        if (!exp.test(String(act))) return false;
+        const savedExp2 = exp.lastIndex;
+        exp.lastIndex = 0;
+        let matched2 = false;
+        try { matched2 = exp.test(_errorToStringForMatch(act)); } catch { matched2 = false; }
+        exp.lastIndex = savedExp2;
+        if (!matched2) return false;
       } else if (!_isDeepEqual(act, exp, true, new WeakMap())) {
         return false;
       }
     }
+    const syms = _ObjectGetOwnPropertySymbols(matcher).filter((sym) => _PropIsEnum.call(matcher, sym));
+    for (let i = 0; i < syms.length; i++) {
+      const sym = syms[i];
+      const expSym = matcher[sym];
+      if (!_isDeepEqual(err[sym], expSym, true, new WeakMap())) return false;
+    }
     return true;
   }
-  return true;
+  return false;
 }
 
 export function ok(value, message) {
@@ -1521,122 +2503,199 @@ export function ok(value, message) {
 }
 
 export function equal(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (actual != expected && !(Number.isNaN(actual) && Number.isNaN(expected))) {
     _throwFailure({ actual, expected, operator: "==" }, message);
   }
 }
 
 export function notEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (actual == expected || (Number.isNaN(actual) && Number.isNaN(expected))) {
     _throwFailure({ actual, expected, operator: "!=" }, message);
   }
 }
 
 export function strictEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (!_ObjectIs(actual, expected)) {
     _throwFailure({ actual, expected, operator: "strictEqual" }, message);
   }
 }
 
 export function notStrictEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (_ObjectIs(actual, expected)) {
     _throwFailure({ actual, expected, operator: "notStrictEqual" }, message);
   }
 }
 
 export function deepEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (!_isDeepEqual(actual, expected, false, new WeakMap())) {
     _throwFailure({ actual, expected, operator: "deepEqual" }, message);
   }
 }
 
 export function notDeepEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (_isDeepEqual(actual, expected, false, new WeakMap())) {
     _throwFailure({ actual, expected, operator: "notDeepEqual" }, message);
   }
 }
 
 export function deepStrictEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (!_isDeepEqual(actual, expected, true, new WeakMap())) {
     _throwFailure({ actual, expected, operator: "deepStrictEqual" }, message);
   }
 }
 
 export function notDeepStrictEqual(actual, expected, message) {
+  if (arguments.length < 2) throw _missingArgsError();
   if (_isDeepEqual(actual, expected, true, new WeakMap())) {
     _throwFailure({ actual, expected, operator: "notDeepStrictEqual" }, message);
   }
 }
 
 export function partialDeepStrictEqual(actual, expected, message) {
-  if (!_isPartialDeepStrictEqual(actual, expected, new WeakMap())) {
+  if (arguments.length < 2) throw _missingArgsError();
+  if (!_isPartialDeepStrictEqual(actual, expected, new Map())) {
     _throwFailure({ actual, expected, operator: "partialDeepStrictEqual" }, message);
   }
 }
 
 export function throws(fn, error, message) {
-  if (typeof error === "string") { message = error; error = undefined; }
+  if (typeof fn !== "function") {
+    throw _codedTypeError("ERR_INVALID_ARG_TYPE", "The \\"fn\\" argument must be of type function");
+  }
+  const parsed = _parseThrowsArgs(arguments.length, error, message);
+  const matcher = parsed.matcher;
+  const finalMessage = parsed.message;
   let caught;
   let threw = false;
   try { fn(); } catch (e) { threw = true; caught = e; }
-  if (!threw) _throwFailure({ operator: "throws" }, message || "Missing expected exception");
-  if (error !== undefined && !_matchesError(caught, error)) {
-    _throwFailure({ actual: caught, expected: error, operator: "throws" }, message || ("Unexpected error: " + _safeFormatVal(caught)));
+  if (!threw) _throwFailure({ operator: "throws" }, finalMessage || "Missing expected exception");
+  if (parsed.stringMessage !== undefined) {
+    let caughtMessage;
+    if (caught !== null && (typeof caught === "object" || typeof caught === "function") && "message" in caught) caughtMessage = caught.message;
+    else caughtMessage = _errorToStringForMatch(caught);
+    if (caughtMessage === parsed.stringMessage) {
+      const ambErr = new _Error("The \\"error/message\\" argument is ambiguous. The error message " + JSON.stringify(parsed.stringMessage) + " is identical to the message of the error that was thrown");
+      ambErr.code = "ERR_AMBIGUOUS_ARGUMENT";
+      throw ambErr;
+    }
+    return;
+  }
+  if (!_matchesError(caught, matcher)) {
+    _throwFailure({ actual: caught, expected: matcher, operator: "throws" }, finalMessage || ("Unexpected error: " + _safeFormatVal(caught)));
   }
 }
 
 export function doesNotThrow(fn, error, message) {
-  if (typeof error === "string") { message = error; error = undefined; }
+  if (typeof fn !== "function") {
+    throw _codedTypeError("ERR_INVALID_ARG_TYPE", "The \\"fn\\" argument must be of type function");
+  }
+  const parsed = _parseThrowsArgs(arguments.length, error, message);
+  const matcher = parsed.matcher;
+  const finalMessage = parsed.message;
   try {
     fn();
   } catch (e) {
-    if (error === undefined || _matchesError(e, error)) {
-      _throwFailure({ actual: e, operator: "doesNotThrow" }, message || ("Got unwanted exception: " + _safeFormatVal(e)));
+    if (parsed.stringMessage !== undefined) {
+      _throwFailure({ actual: e, operator: "doesNotThrow" }, finalMessage || ("Got unwanted exception: " + _safeFormatVal(e)));
+    }
+    if (matcher === undefined || matcher === null || _matchesError(e, matcher)) {
+      _throwFailure({ actual: e, operator: "doesNotThrow" }, finalMessage || ("Got unwanted exception: " + _safeFormatVal(e)));
     }
     throw e;
   }
 }
 
+function _promiseFromRejectsArg(asyncFn) {
+  if (typeof asyncFn === "function") {
+    const p = asyncFn();
+    if (!(p instanceof Promise)) {
+      const typeName = p === null ? "null" : typeof p;
+      throw _codedTypeError("ERR_INVALID_RETURN_VALUE", "Expected instance of Promise to be returned from the \\"promiseFn\\" function but got type " + typeName);
+    }
+    return p;
+  }
+  if (asyncFn instanceof Promise) return asyncFn;
+  throw _codedTypeError("ERR_INVALID_ARG_TYPE", "The \\"promiseFn\\" argument must be of type function or an instance of Promise");
+}
+
 export async function rejects(asyncFn, error, message) {
-  if (typeof error === "string") { message = error; error = undefined; }
+  const parsed = _parseThrowsArgs(arguments.length, error, message);
+  const matcher = parsed.matcher;
+  const finalMessage = parsed.message;
+  const p = _promiseFromRejectsArg(asyncFn);
   let caught;
   let rejected = false;
   try {
-    const p = typeof asyncFn === "function" ? asyncFn() : asyncFn;
     await p;
   } catch (e) {
     rejected = true;
     caught = e;
   }
-  if (!rejected) _throwFailure({ operator: "rejects" }, message || "Missing expected rejection");
-  if (error !== undefined && !_matchesError(caught, error)) {
-    _throwFailure({ actual: caught, expected: error, operator: "rejects" }, message || ("Unexpected rejection: " + _safeFormatVal(caught)));
+  if (!rejected) _throwFailure({ operator: "rejects" }, finalMessage || "Missing expected rejection");
+  if (parsed.stringMessage !== undefined) {
+    let caughtMessage;
+    if (caught !== null && (typeof caught === "object" || typeof caught === "function") && "message" in caught) caughtMessage = caught.message;
+    else caughtMessage = _errorToStringForMatch(caught);
+    if (caughtMessage === parsed.stringMessage) {
+      const ambErr = new _Error("The \\"error/message\\" argument is ambiguous. The error message " + JSON.stringify(parsed.stringMessage) + " is identical to the message of the error that was thrown");
+      ambErr.code = "ERR_AMBIGUOUS_ARGUMENT";
+      throw ambErr;
+    }
+    return;
+  }
+  if (matcher !== undefined && !_matchesError(caught, matcher)) {
+    _throwFailure({ actual: caught, expected: matcher, operator: "rejects" }, finalMessage || ("Unexpected rejection: " + _safeFormatVal(caught)));
   }
 }
 
 export async function doesNotReject(asyncFn, error, message) {
-  if (typeof error === "string") { message = error; error = undefined; }
+  const parsed = _parseThrowsArgs(arguments.length, error, message);
+  const matcher = parsed.matcher;
+  const finalMessage = parsed.message;
+  const p = _promiseFromRejectsArg(asyncFn);
   try {
-    const p = typeof asyncFn === "function" ? asyncFn() : asyncFn;
     await p;
   } catch (e) {
-    if (error === undefined || _matchesError(e, error)) {
-      _throwFailure({ actual: e, operator: "doesNotReject" }, message || ("Got unwanted rejection: " + _safeFormatVal(e)));
+    if (parsed.stringMessage !== undefined || matcher === undefined || matcher === null || _matchesError(e, matcher)) {
+      _throwFailure({ actual: e, operator: "doesNotReject" }, finalMessage || ("Got unwanted rejection: " + _safeFormatVal(e)));
     }
     throw e;
   }
 }
 
 export function match(str, regexp, message) {
-  if (!(regexp instanceof RegExp)) throw new _TypeError('The "regexp" argument must be an instance of RegExp');
-  if (typeof str !== "string" || !regexp.test(str)) {
+  if (!(regexp instanceof RegExp)) throw _codedTypeError("ERR_INVALID_ARG_TYPE", 'The "regexp" argument must be an instance of RegExp');
+  if (typeof str !== "string") {
+    _throwFailure({ actual: str, expected: regexp, operator: "match" }, 'The "string" argument must be of type string. Received type ' + typeof str + " (" + String(str) + ")");
+  }
+  const savedLast = regexp.lastIndex;
+  regexp.lastIndex = 0;
+  let matched = false;
+  try { matched = regexp.test(str); } catch { matched = false; }
+  regexp.lastIndex = savedLast;
+  if (!matched) {
     _throwFailure({ actual: str, expected: regexp, operator: "match" }, message || ("The input did not match the regular expression " + String(regexp)));
   }
 }
 
 export function doesNotMatch(str, regexp, message) {
-  if (!(regexp instanceof RegExp)) throw new _TypeError('The "regexp" argument must be an instance of RegExp');
-  if (typeof str === "string" && regexp.test(str)) {
+  if (!(regexp instanceof RegExp)) throw _codedTypeError("ERR_INVALID_ARG_TYPE", 'The "regexp" argument must be an instance of RegExp');
+  if (typeof str !== "string") {
+    _throwFailure({ actual: str, expected: regexp, operator: "doesNotMatch" }, 'The "string" argument must be of type string. Received type ' + typeof str + " (" + String(str) + ")");
+  }
+  const savedLast2 = regexp.lastIndex;
+  regexp.lastIndex = 0;
+  let matched2 = false;
+  try { matched2 = regexp.test(str); } catch { matched2 = false; }
+  regexp.lastIndex = savedLast2;
+  if (matched2) {
     _throwFailure({ actual: str, expected: regexp, operator: "doesNotMatch" }, message || ("The input was expected to not match the regular expression " + String(regexp)));
   }
 }
@@ -1680,8 +2739,79 @@ export class CallTracker {
   }
 }
 
+export class Assert {
+  constructor(options) {
+    const opts = options || {};
+    this._assertStrict = Boolean(opts.strict);
+    this._assertSkipPrototype = Boolean(opts.skipPrototype);
+  }
+  ok(value, message) { return ok(value, message); }
+  equal(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    if (this._assertStrict) return strictEqual.apply(null, arguments);
+    return equal.apply(null, arguments);
+  }
+  notEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    if (this._assertStrict) return notStrictEqual.apply(null, arguments);
+    return notEqual.apply(null, arguments);
+  }
+  strictEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    return strictEqual.apply(null, arguments);
+  }
+  notStrictEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    return notStrictEqual.apply(null, arguments);
+  }
+  deepEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    if (this._assertStrict) return this.deepStrictEqual.apply(this, arguments);
+    if (this._assertSkipPrototype) {
+      if (!_isDeepEqual(actual, expected, false, new WeakMap(), true)) _throwFailure({ actual, expected, operator: "deepEqual" }, message);
+      return undefined;
+    }
+    return deepEqual.apply(null, arguments);
+  }
+  notDeepEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    if (this._assertStrict) return this.notDeepStrictEqual.apply(this, arguments);
+    return notDeepEqual.apply(null, arguments);
+  }
+  deepStrictEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    if (this._assertSkipPrototype) {
+      if (!_isDeepEqual(actual, expected, true, new WeakMap(), true)) _throwFailure({ actual, expected, operator: "deepStrictEqual" }, message);
+      return undefined;
+    }
+    return deepStrictEqual.apply(null, arguments);
+  }
+  notDeepStrictEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    if (this._assertSkipPrototype) {
+      if (_isDeepEqual(actual, expected, true, new WeakMap(), true)) _throwFailure({ actual, expected, operator: "notDeepStrictEqual" }, message);
+      return undefined;
+    }
+    return notDeepStrictEqual.apply(null, arguments);
+  }
+  partialDeepStrictEqual(actual, expected, message) {
+    if (arguments.length < 2) throw _missingArgsError();
+    return partialDeepStrictEqual.apply(null, arguments);
+  }
+  throws(fn, error, message) { return throws.apply(null, arguments); }
+  doesNotThrow(fn, error, message) { return doesNotThrow.apply(null, arguments); }
+  rejects(asyncFn, error, message) { return rejects.apply(null, arguments); }
+  doesNotReject(asyncFn, error, message) { return doesNotReject.apply(null, arguments); }
+  match(str, regexp, message) { return match.apply(null, arguments); }
+  doesNotMatch(str, regexp, message) { return doesNotMatch.apply(null, arguments); }
+  ifError(value) { return ifError(value); }
+  fail(message) { return fail(message); }
+}
+Assert.strict = new Assert({ strict: true });
+
 export const strict = Object.assign(function strictAssert(value, message) { return ok(value, message); }, {
   AssertionError,
+  Assert,
   CallTracker,
   ok,
   equal: strictEqual,
@@ -1706,6 +2836,7 @@ strict.strict = strict;
 
 const _assert = Object.assign(ok, {
   AssertionError,
+  Assert,
   CallTracker,
   ok,
   equal,
@@ -1759,6 +2890,7 @@ export default base.strict;
 
 pub const MOD_NODE_UTIL_JS: str = """
 import { Buffer as _NodeBuffer } from "node:buffer";
+import _procMod from "node:process";
 const _ESC = String.fromCharCode(27);
 const _LF = String.fromCharCode(10);
 const _BEL = String.fromCharCode(7);
@@ -1780,17 +2912,26 @@ const _Error = Error;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
 const _SymbolToString = Symbol.prototype.toString;
-const _MapEntries = Map.prototype.entries;
 const _SetValues = Set.prototype.values;
+const _MapEntries = Map.prototype.entries;
+const _SetSizeGetU = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const _MapSizeGetU = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const _SetHasU = Set.prototype.has;
+const _MapHasU = Map.prototype.has;
+const _MapGetU = Map.prototype.get;
+function _setSizeOfU(o) { return _SetSizeGetU.call(o); }
+function _mapSizeOfU(o) { return _MapSizeGetU.call(o); }
 const _strCharCodeAt = String.prototype.charCodeAt;
 const _strIndexOf = String.prototype.indexOf;
 const _strSlice = String.prototype.slice;
+const _strTrim = String.prototype.trim;
 const _arrJoin = Array.prototype.join;
 const _arrPush = Array.prototype.push;
 const _arrSort = Array.prototype.sort;
 const _PromiseCtor = Promise;
 const _PromiseThen = Promise.prototype.then;
 const _AbortSignalCtor = typeof AbortSignal !== "undefined" ? AbortSignal : null;
+const _FinalizationRegistry = typeof FinalizationRegistry !== "undefined" ? FinalizationRegistry : null;
 const _HEXU2 = "0123456789ABCDEF";
 const _hexl2 = "0123456789abcdef";
 
@@ -1867,6 +3008,10 @@ const _throughProxies = new WeakSet();
 function _proxyKind(v) {
   if (v === null || (typeof v !== "object" && typeof v !== "function")) return 0;
   try { if (_throughProxies.has(v)) return 0; } catch {}
+  try {
+    const tracked = _proxyInfo.get(v);
+    if (tracked) return tracked.revoked ? 2 : 1;
+  } catch {}
   let hostResult = null;
   try {
     const g = globalThis;
@@ -1883,6 +3028,123 @@ function _proxyKind(v) {
   if (!hostResult) return 0;
   try { _ObjectGetPrototypeOf(v); return 1; } catch { return 2; }
 }
+// --- Trap-free proxy target/handler tracker -------------------------------
+// Pure JS cannot read a Proxy's target/handler without invoking traps, and
+// Node's inspect must render both without firing any trap. The lite host
+// exposes no such accessor to blood modules, so (like the telemetry
+// tracker's WeakSet) we wrap the global Proxy constructor once: proxies
+// created after node:util loads are recorded in a WeakMap keyed by the
+// proxy itself, letting inspect render target/handler trap-free. Proxies
+// created through a previously captured constructor fall back to the
+// legacy through-proxy rendering below.
+const _proxyInfo = new WeakMap();
+try {
+  const _proxyMarker = Symbol.for("vael.util.proxyTrackerInstalled");
+  const _CurProxy = globalThis.Proxy;
+  if (typeof _CurProxy === "function" && !_CurProxy[_proxyMarker]) {
+    const _TrackedProxy = new _CurProxy(_CurProxy, {
+      construct(target, args, newTarget) {
+        const created = Reflect.construct(target, args, newTarget);
+        try { _proxyInfo.set(created, { target: args[0], handler: args[1], revoked: false }); } catch {}
+        return created;
+      },
+    });
+    try { Object.defineProperty(_TrackedProxy, _proxyMarker, { value: true, enumerable: false }); } catch {}
+    const _prevRevocable = _CurProxy.revocable;
+    globalThis.Proxy = _TrackedProxy;
+    if (typeof _prevRevocable === "function") {
+      const _wrappedRevocable = function (target, handler) {
+        const res = _prevRevocable(target, handler);
+        if (res && res.proxy) {
+          const info = { target: target, handler: handler, revoked: false };
+          try { _proxyInfo.set(res.proxy, info); } catch {}
+          const origRevoke = res.revoke;
+          if (typeof origRevoke === "function") {
+            try {
+              res.revoke = function () { info.revoked = true; return origRevoke.call(res); };
+            } catch {}
+          }
+        }
+        return res;
+      };
+      try {
+        Object.defineProperty(_CurProxy, "revocable", { value: _wrappedRevocable, writable: true, configurable: true });
+      } catch {
+        try { _TrackedProxy.revocable = _wrappedRevocable; } catch {}
+      }
+    }
+  }
+} catch {}
+
+// --- Synchronous promise-state tracker ------------------------------------
+// util.inspect renders a promise's settled value synchronously
+// (Promise { 1 }), which requires reading internal state that pure JS
+// cannot observe after the fact. Wrap the global Promise constructor once
+// (species-preserving: the wrapper shares the original prototype object,
+// so instanceof and derived-promise creation through Symbol.species keep
+// working and derived promises are tracked through their executors).
+// Promises minted by the engine itself (async functions) keep the
+// original constructor and degrade to <pending> in inspect.
+const _promiseStates = new WeakMap();
+function _promiseRecordSettle(record, state, value) {
+  if (!record || record.state !== "pending") return;
+  if (state === "rejected") { record.state = "rejected"; record.value = value; return; }
+  if (value !== null && (typeof value === "object" || typeof value === "function")) {
+    let thenFn = null;
+    try { thenFn = value.then; } catch (e) { record.state = "rejected"; record.value = e; return; }
+    if (typeof thenFn === "function") {
+      try {
+        _PromiseCtor.resolve(value).then(
+          (v) => { if (record.state === "pending") { record.state = "fulfilled"; record.value = v; } },
+          (e) => { if (record.state === "pending") { record.state = "rejected"; record.value = e; } },
+        );
+      } catch {}
+      return;
+    }
+  }
+  record.state = "fulfilled";
+  record.value = value;
+}
+function _TrackedPromiseCtor(executor) {
+  if (!new.target) throw new TypeError("Promise constructor cannot be invoked without 'new'");
+  if (typeof executor !== "function") return new _PromiseCtor(executor);
+  const record = { state: "pending", value: undefined };
+  const promise = new _PromiseCtor((resolve, reject) => {
+    const trackedResolve = (v) => { _promiseRecordSettle(record, "fulfilled", v); resolve(v); };
+    const trackedReject = (e) => { _promiseRecordSettle(record, "rejected", e); reject(e); };
+    try {
+      executor(trackedResolve, trackedReject);
+    } catch (e) {
+      _promiseRecordSettle(record, "rejected", e);
+      reject(e);
+    }
+  });
+  try { _promiseStates.set(promise, record); } catch {}
+  return promise;
+}
+try {
+  const _promiseMarker = Symbol.for("vael.util.promiseTrackerInstalled");
+  if (!globalThis.Promise || !globalThis.Promise[_promiseMarker]) {
+    _TrackedPromiseCtor.prototype = _PromiseCtor.prototype;
+    Object.setPrototypeOf(_TrackedPromiseCtor, _PromiseCtor);
+    try { Object.defineProperty(_TrackedPromiseCtor, "name", { value: "Promise", configurable: true }); } catch {}
+    try {
+      Object.defineProperty(_PromiseCtor.prototype, "constructor", { value: _TrackedPromiseCtor, writable: true, configurable: true, enumerable: false });
+    } catch {}
+    const _origResolve = _PromiseCtor.resolve;
+    _TrackedPromiseCtor.resolve = function (value) {
+      if (value !== null && (typeof value === "object" || typeof value === "function")) {
+        let isPromise = false;
+        try { isPromise = value instanceof _PromiseCtor; } catch { isPromise = false; }
+        if (isPromise) return value;
+      }
+      return _origResolve.call(_TrackedPromiseCtor, value);
+    };
+    try { Object.defineProperty(_TrackedPromiseCtor, _promiseMarker, { value: true, enumerable: false }); } catch {}
+    globalThis.Promise = _TrackedPromiseCtor;
+  }
+} catch {}
+
 function _escapeName(name) {
   let out = "";
   for (let i = 0; i < name.length; i++) {
@@ -2105,6 +3367,32 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
   const pKind = _proxyKind(value);
   if (pKind === 2) return "<Revoked Proxy>";
   if (pKind === 1) {
+    let trackedInfo = null;
+    try { trackedInfo = _proxyInfo.get(value); } catch {}
+    if (trackedInfo) {
+      if (trackedInfo.revoked) return "<Revoked Proxy>";
+      let targetStr;
+      ancestors.add(value);
+      try {
+        targetStr = _inspectValue(trackedInfo.target, Object.assign({}, opts, { customInspect: false }), depth + 1, ancestors, refMap, budget);
+      } catch { targetStr = "{}"; } finally { ancestors.delete(value); }
+      if (!opts.showProxy) return "Proxy(" + targetStr + ")";
+      let handlerStr;
+      ancestors.add(value);
+      try {
+        handlerStr = trackedInfo.handler === undefined || trackedInfo.handler === null
+          ? "null"
+          : _inspectValue(trackedInfo.handler, Object.assign({}, opts, { customInspect: false }), depth + 1, ancestors, refMap, budget);
+      } catch { handlerStr = "{}"; } finally { ancestors.delete(value); }
+      const proxyParts = [targetStr, handlerStr];
+      const proxyInline = "Proxy [ " + _arrJoin.call(proxyParts, ", ") + " ]";
+      if (proxyInline.length > opts.breakLength) {
+        const pad = "  ".repeat(depth + 1);
+        const closePad = "  ".repeat(depth);
+        return "Proxy [" + _LF + pad + _arrJoin.call(proxyParts, "," + _LF + pad) + _LF + closePad + "]";
+      }
+      return proxyInline;
+    }
     try {
       _throughProxies.add(value);
       const innerOpts = Object.assign({}, opts, { customInspect: false });
@@ -2205,7 +3493,13 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
     let base;
     if (typeof st === "string" && st.length > 0) {
       const head = (nmSafe !== undefined ? nmSafe : "Error") + ":";
-      base = (_strIndexOf.call(st, _LF) !== -1 || _strIndexOf.call(st, head) === 0) ? st : "[" + st + "]";
+      if (_strIndexOf.call(st, head) === 0) {
+        base = st;
+      } else if (_strIndexOf.call(st, _LF) !== -1) {
+        base = fallbackBase + _LF + st;
+      } else {
+        base = "[" + st + "]";
+      }
     } else if (typeof st === "number" || typeof st === "boolean" || typeof st === "bigint") {
       base = "[" + _String(st) + "]";
     } else {
@@ -2279,7 +3573,15 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
     return pairs.length === 0 ? "URLSearchParams {}" : "URLSearchParams { " + _arrJoin.call(pairs, ", ") + " }";
   }
 
-  if (value instanceof Promise) {
+  if (value instanceof _PromiseCtor) {
+    let promiseRecord = null;
+    try { promiseRecord = _promiseStates.get(value); } catch {}
+    if (promiseRecord && promiseRecord.state === "fulfilled") {
+      return "Promise { " + _inspectValue(promiseRecord.value, opts, depth + 1, ancestors, refMap, budget) + " }";
+    }
+    if (promiseRecord && promiseRecord.state === "rejected") {
+      return "Promise { <rejected> " + _inspectValue(promiseRecord.value, opts, depth + 1, ancestors, refMap, budget) + " }";
+    }
     return "Promise { <pending> }";
   }
 
@@ -2352,7 +3654,7 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
         out = "[]";
       } else {
         const inline = "[ " + _arrJoin.call(items, ", ") + " ]";
-        if (opts.compact === false || _compactBreaks(value, opts) || inline.length > opts.breakLength) {
+        if (opts.compact === false || _compactBreaks(value, opts, depth) || inline.length > opts.breakLength) {
           const pad = "  ".repeat(depth + 1);
           const closePad = "  ".repeat(depth);
           out = "[" + _LF + pad + _arrJoin.call(items, "," + _LF + pad) + _LF + closePad + "]";
@@ -2395,8 +3697,9 @@ function _inspectValue(value, opts, depth, ancestors, refMap, budget) {
   return out;
 }
 
-function _containerHeight(v, seen, limit) {
+function _containerHeight(v, seen, limit, depthNow, maxDepth) {
   if (v === null || typeof v !== "object") return 0;
+  if (typeof maxDepth === "number" && depthNow > maxDepth) return 0;
   if (seen.has(v)) return 0;
   const keys = _ObjectKeys(v);
   if (keys.length === 0) return 0;
@@ -2405,7 +3708,7 @@ function _containerHeight(v, seen, limit) {
   for (let i = 0; i < keys.length; i++) {
     const desc = _ObjectGetOwnPropertyDescriptor(v, keys[i]);
     if (desc && "value" in desc) {
-      const h = _containerHeight(desc.value, seen, limit);
+      const h = _containerHeight(desc.value, seen, limit, depthNow + 1, maxDepth);
       if (h > maxChild) maxChild = h;
       if (maxChild + 1 > limit) { seen.delete(v); return limit + 1; }
     }
@@ -2413,8 +3716,10 @@ function _containerHeight(v, seen, limit) {
   seen.delete(v);
   return maxChild + 1;
 }
-function _compactBreaks(value, opts) {
-  return typeof opts.compact === "number" && _containerHeight(value, new Set(), opts.compact) > opts.compact;
+function _compactBreaks(value, opts, depth) {
+  if (typeof opts.compact !== "number") return false;
+  const maxDepth = opts.depth === null ? Infinity : opts.depth;
+  return _containerHeight(value, new Set(), opts.compact, depth || 0, maxDepth) > opts.compact;
 }
 
 function _formatProps(obj, keys, opts, depth, ancestors, refMap, budget) {
@@ -2458,7 +3763,7 @@ function _formatProps(obj, keys, opts, depth, ancestors, refMap, budget) {
   }
   if (entries.length === 0) return "{}";
   const inline = "{ " + _arrJoin.call(entries, ", ") + " }";
-  const forceMulti = opts.compact === false || _compactBreaks(obj, opts) || inline.length > opts.breakLength;
+  const forceMulti = opts.compact === false || _compactBreaks(obj, opts, depth) || inline.length > opts.breakLength;
   if (forceMulti) {
     const pad = "  ".repeat(depth + 1);
     const closePad = "  ".repeat(depth);
@@ -2748,6 +4053,33 @@ export class MIMEType {
 export const TextEncoder = globalThis.TextEncoder;
 export const TextDecoder = globalThis.TextDecoder;
 
+// Node's util.TextDecoder is the global TextDecoder, but Node validates
+// decode() input and throws a coded ERR_INVALID_ARG_TYPE for anything
+// that is not an ArrayBuffer, SharedArrayBuffer or ArrayBufferView
+// (undefined means empty input). The lite host decoder is permissive, so
+// wrap its prototype method once (identity of the constructor is kept).
+try {
+  const _tdProto = TextDecoder && TextDecoder.prototype;
+  if (_tdProto && typeof _tdProto.decode === "function" && !_tdProto.decode.__vaelNodeChecked) {
+    const _origDecode = _tdProto.decode;
+    const _checkedDecode = function (input, options) {
+      if (input !== undefined) {
+        const ok = input instanceof ArrayBuffer
+          || (typeof SharedArrayBuffer !== "undefined" && input instanceof SharedArrayBuffer)
+          || _ArrayBufferIsView(input);
+        if (!ok) {
+          const err = new _TypeError('The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.');
+          err.code = "ERR_INVALID_ARG_TYPE";
+          throw err;
+        }
+      }
+      return _origDecode.call(this, input, options);
+    };
+    _checkedDecode.__vaelNodeChecked = true;
+    _tdProto.decode = _checkedDecode;
+  }
+} catch {}
+
 function _copyFunctionStatics(src, dst) {
   const names = _ObjectGetOwnPropertyNames(src);
   for (let i = 0; i < names.length; i++) {
@@ -2832,7 +4164,7 @@ export function deprecate(fn, msg, code) {
   if (code !== undefined && typeof code !== "string") throw _errInvalidArgType("code", "a string", code);
   let warned = false;
   function deprecated(...args) {
-    const proc = globalThis.process;
+    const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
     if (!(proc && proc.noDeprecation)) {
       if (!warned && (!code || !_warnedCodes.has(code))) {
         warned = true;
@@ -2914,7 +4246,7 @@ export function parseArgs(config = {}) {
   if (config === null || typeof config !== "object") throw _errInvalidArgType("config", "an object", config);
   const args = config.args !== undefined
     ? config.args
-    : (globalThis.process && _ArrayIsArray(globalThis.process.argv) ? globalThis.process.argv.slice(2) : []);
+    : ((globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess) && _ArrayIsArray((globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess).argv) ? (globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess).argv.slice(2) : []);
   if (!_ArrayIsArray(args)) throw _errInvalidArgType("args", "an Array", args);
   const options = config.options !== undefined ? config.options : {};
   if (options === null || typeof options !== "object" || _ArrayIsArray(options)) throw _errInvalidArgType("options", "an object", options);
@@ -3090,25 +4422,159 @@ export function parseArgs(config = {}) {
 export function parseEnv(content) {
   if (typeof content !== "string") throw _errInvalidArgType("content", "a string", content);
   const out = Object.create(null);
-  const lines = content.split(new RegExp("\\\\r?\\\\n"));
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].trim();
-    if (!line || line.startsWith("#")) continue;
-    if (line.startsWith("export ")) line = line.slice(7).trim();
-    const eq = line.indexOf("=");
-    if (eq <= 0) continue;
-    const key = line.slice(0, eq).trim();
-    let val = line.slice(eq + 1).trim();
-    if (val.length >= 2 && ((val[0] === '"' && val[val.length - 1] === '"') || (val[0] === "'" && val[val.length - 1] === "'") || (val[0] === "`" && val[val.length - 1] === "`"))) {
-      const q = val[0];
-      val = val.slice(1, -1);
-      if (q === '"') val = val.replace(new RegExp("\\\\\\\\n", "g"), "\\n").replace(new RegExp("\\\\\\\\r", "g"), "\\r").replace(new RegExp("\\\\\\\\t", "g"), "\\t");
-    } else {
-      const hash = val.indexOf(" #");
-      if (hash !== -1) val = val.slice(0, hash).trim();
+  const cc = (s, i) => _strCharCodeAt.call(s, i);
+  // Strip every CR globally first (Node v26 semantics), using only captured
+  // intrinsics so guest Symbol.replace / numeric-prototype hooks never fire.
+  let text = content;
+  {
+    let hasCr = false;
+    for (let i = 0; i < text.length; i++) {
+      if (cc(text, i) === 13) { hasCr = true; break; }
+    }
+    if (hasCr) {
+      const parts = [];
+      let start = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (cc(text, i) === 13) {
+          if (i > start) _arrPush.call(parts, _strSlice.call(text, start, i));
+          start = i + 1;
+        }
+      }
+      if (start < text.length) _arrPush.call(parts, _strSlice.call(text, start));
+      text = _arrJoin.call(parts, "");
+    }
+  }
+  const lines = [];
+  {
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (cc(text, i) === 10) {
+        _arrPush.call(lines, _strSlice.call(text, start, i));
+        start = i + 1;
+      }
+    }
+    _arrPush.call(lines, _strSlice.call(text, start));
+  }
+  const isBlank = (c) => c === 32 || c === 9 || c === 11 || c === 12;
+  function unescapeDouble(raw) {
+    let res = "";
+    for (let i = 0; i < raw.length; i++) {
+      const c = cc(raw, i);
+      if (c === 92 && i + 1 < raw.length) {
+        const n = cc(raw, i + 1);
+        if (n === 110) { res += String.fromCharCode(10); i++; continue; }
+        if (n === 114) { res += String.fromCharCode(13); i++; continue; }
+        if (n === 116) { res += String.fromCharCode(9); i++; continue; }
+        if (n === 92 || n === 34 || n === 39) { res += _strSlice.call(raw, i + 1, i + 2); i++; continue; }
+      }
+      res += _strSlice.call(raw, i, i + 1);
+    }
+    return res;
+  }
+  function processLogical(logical) {
+    let s = 0;
+    while (s < logical.length && isBlank(cc(logical, s))) s++;
+    if (s >= logical.length) return;
+    if (cc(logical, s) === 35) return;
+    if (logical.length - s > 6 && cc(logical, s) === 101 && cc(logical, s + 1) === 120 && cc(logical, s + 2) === 112 && cc(logical, s + 3) === 111 && cc(logical, s + 4) === 114 && cc(logical, s + 5) === 116 && isBlank(cc(logical, s + 6))) {
+      s += 6;
+      while (s < logical.length && isBlank(cc(logical, s))) s++;
+    }
+    const eq = _strIndexOf.call(logical, "=", s);
+    if (eq === -1) return;
+    const key = _strTrim.call(_strSlice.call(logical, s, eq));
+    if (key.length === 0) return;
+    for (let i = 0; i < key.length; i++) {
+      const c = cc(key, i);
+      if (c <= 32 || c === 35) return;
+    }
+    let vStart = eq + 1;
+    while (vStart < logical.length && isBlank(cc(logical, vStart))) vStart++;
+    let val = undefined;
+    if (vStart < logical.length) {
+      const q = cc(logical, vStart);
+      if (q === 34 || q === 39 || q === 96) {
+        let close = -1;
+        let esc = false;
+        for (let i = vStart + 1; i < logical.length; i++) {
+          const c = cc(logical, i);
+          if (esc) { esc = false; continue; }
+          if (q === 34 && c === 92) { esc = true; continue; }
+          if (c === q) { close = i; break; }
+        }
+        if (close !== -1) {
+          const raw = _strSlice.call(logical, vStart + 1, close);
+          val = q === 34 ? unescapeDouble(raw) : raw;
+        } else {
+          const raw = _strSlice.call(logical, vStart + 1);
+          val = q === 34 ? unescapeDouble(raw) : raw;
+        }
+      }
+    }
+    if (val === undefined) {
+      let v = _strTrim.call(_strSlice.call(logical, eq + 1));
+      const hash = _strIndexOf.call(v, "#");
+      if (hash !== -1) v = _strTrim.call(_strSlice.call(v, 0, hash));
+      val = v;
     }
     out[key] = val;
   }
+  let chunks = [];
+  let hasChunks = false;
+  let inValue = false;
+  let valueStarted = false;
+  let quoteStarted = false;
+  let quoteClosed = false;
+  let quoteChar = 0;
+  let escaped = false;
+  let atStart = true;
+  let lineComment = false;
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (!hasChunks) {
+      chunks = [];
+      inValue = false;
+      valueStarted = false;
+      quoteStarted = false;
+      quoteClosed = false;
+      quoteChar = 0;
+      escaped = false;
+      atStart = true;
+      lineComment = false;
+      hasChunks = true;
+    }
+    _arrPush.call(chunks, line);
+    escaped = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = cc(line, i);
+      if (quoteStarted && !quoteClosed) {
+        if (escaped) { escaped = false; continue; }
+        if (quoteChar === 34 && c === 92) { escaped = true; continue; }
+        if (c === quoteChar) quoteClosed = true;
+        continue;
+      }
+      if (lineComment) continue;
+      if (atStart) {
+        if (isBlank(c)) continue;
+        if (c === 35) { lineComment = true; atStart = false; continue; }
+        atStart = false;
+      }
+      if (!inValue) {
+        if (c === 61) inValue = true;
+        continue;
+      }
+      if (!valueStarted) {
+        if (isBlank(c)) continue;
+        valueStarted = true;
+        if (c === 34 || c === 39 || c === 96) { quoteStarted = true; quoteChar = c; }
+      }
+    }
+    if (quoteStarted && !quoteClosed) continue;
+    processLogical(_arrJoin.call(chunks, String.fromCharCode(10)));
+    hasChunks = false;
+    chunks = [];
+  }
+  if (hasChunks) processLogical(_arrJoin.call(chunks, String.fromCharCode(10)));
   return out;
 }
 
@@ -3195,7 +4661,7 @@ export function styleText(format, text, options) {
     if (typeof name !== "string" || !_ObjectHasOwn.call(_STYLE_CODES, name)) throw _styleFormatErr(name);
   }
   if (sawNone || formats.length === 0) return text;
-  const effectiveStream = stream !== undefined && stream !== null ? stream : (globalThis.process && globalThis.process.stdout ? globalThis.process.stdout : undefined);
+  const effectiveStream = stream !== undefined && stream !== null ? stream : ((globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess) && (globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess).stdout ? (globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess).stdout : undefined);
   if (validateStream) {
     if (stream !== undefined && stream !== null) _validateStyleStream(stream);
     if (!_streamIsTTY(effectiveStream)) return text;
@@ -3233,8 +4699,8 @@ function _bucketKey(v, depth) {
   }
   if (v instanceof Date) return "d:" + v.getTime();
   if (v instanceof RegExp) return "r:" + v.source + ":" + v.flags;
-  if (v instanceof Map) return "m:" + v.size;
-  if (v instanceof Set) return "e:" + v.size;
+  if (v instanceof Map) return "m:" + _mapSizeOfU(v);
+  if (v instanceof Set) return "e:" + _setSizeOfU(v);
   const ks = _ObjectKeys(v);
   const sorted = [...ks];
   _arrSort.call(sorted);
@@ -3245,168 +4711,234 @@ function _bucketKey(v, depth) {
 }
 
 function _deepStrictEqual(a, b, seen, skipProto) {
-  if (_ObjectIs(a, b)) return true;
-  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
-  if (!skipProto && _ObjectGetPrototypeOf(a) !== _ObjectGetPrototypeOf(b)) return false;
-  if (a instanceof WeakMap || b instanceof WeakMap || a instanceof WeakSet || b instanceof WeakSet || a instanceof Promise || b instanceof Promise) {
-    return a === b;
-  }
-  let seenForA = seen.get(a);
-  if (seenForA && seenForA.has(b)) return true;
-  if (!seenForA) { seenForA = new Set(); seen.set(a, seenForA); }
-  seenForA.add(b);
-
-  if (a instanceof Date) return b instanceof Date && _ObjectIs(a.getTime(), b.getTime());
-  if (a instanceof RegExp) return b instanceof RegExp && a.source === b.source && a.flags === b.flags && a.lastIndex === b.lastIndex;
-  if (a instanceof _Error) {
-    if (!(b instanceof _Error) || a.name !== b.name || a.message !== b.message) return false;
-    const causeDescA = _findDescendantDesc(a, "cause");
-    const causeDescB = _findDescendantDesc(b, "cause");
-    const hasA = causeDescA !== undefined;
-    const hasB = causeDescB !== undefined;
-    if (hasA !== hasB) return false;
-    if (hasA) {
-      const valA = causeDescA && "value" in causeDescA ? causeDescA.value : a.cause;
-      const valB = causeDescB && "value" in causeDescB ? causeDescB.value : b.cause;
-      if (!_deepStrictEqual(valA, valB, seen, skipProto)) return false;
+  return _deepStrictEqualIter(a, b, skipProto, null);
+}
+function _cloneSeenMapU(seen) {
+  const out = new Map();
+  for (const entry of seen.entries()) out.set(entry[0], new Set(entry[1]));
+  return out;
+}
+function _deepStrictEqualIter(a0, b0, skipProto, initialSeen) {
+  const seen = initialSeen || new Map();
+  const stack = [[a0, b0]];
+  const seenHas = (x, y) => { const setForX = seen.get(x); return setForX && setForX.has(y); };
+  const seenAdd = (x, y) => {
+    let setForX = seen.get(x);
+    if (!setForX) { setForX = new Set(); seen.set(x, setForX); }
+    setForX.add(y);
+  };
+  const seenMergeInto = (target, source) => {
+    for (const entry of source.entries()) {
+      let setForX = target.get(entry[0]);
+      if (!setForX) { setForX = new Set(); target.set(entry[0], setForX); }
+      for (const val of entry[1]) setForX.add(val);
     }
-  }
-  const tagA = _ToString.call(a);
-  if (tagA === "[object Number]") {
-    if (_ToString.call(b) !== tagA || !_ObjectIs(Number.prototype.valueOf.call(a), Number.prototype.valueOf.call(b))) return false;
-  } else if (tagA === "[object Boolean]") {
-    if (_ToString.call(b) !== tagA || !_ObjectIs(Boolean.prototype.valueOf.call(a), Boolean.prototype.valueOf.call(b))) return false;
-  } else if (tagA === "[object String]") {
-    if (_ToString.call(b) !== tagA || !_ObjectIs(String.prototype.valueOf.call(a), String.prototype.valueOf.call(b))) return false;
-  } else if (tagA === "[object Symbol]") {
-    if (_ToString.call(b) !== tagA || !_ObjectIs(Symbol.prototype.valueOf.call(a), Symbol.prototype.valueOf.call(b))) return false;
-  } else if (tagA === "[object BigInt]") {
-    if (_ToString.call(b) !== tagA || !_ObjectIs(BigInt.prototype.valueOf.call(a), BigInt.prototype.valueOf.call(b))) return false;
-  }
-  if (a instanceof ArrayBuffer) {
-    if (!(b instanceof ArrayBuffer) || a.byteLength !== b.byteLength) return false;
-    const ua = new Uint8Array(a);
-    const ub = new Uint8Array(b);
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
-  }
-  if (_ArrayBufferIsView(a)) {
-    if (!_ArrayBufferIsView(b) || a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
-    const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-    const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
-  }
-  if (_ArrayIsArray(a)) {
-    if (!_ArrayIsArray(b) || a.length !== b.length) return false;
-    const aKeys = _ObjectKeys(a);
-    const bKeys = _ObjectKeys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    for (let i = 0; i < aKeys.length; i++) {
-      const kk = aKeys[i];
-      if (!_ObjectHasOwn.call(b, kk)) return false;
-      if (!_deepStrictEqual(a[kk], b[kk], seen, skipProto)) return false;
+  };
+  const enqueueOwnProps = (x, y) => {
+    const keysX = _ObjectKeys(x);
+    const keysY = _ObjectKeys(y);
+    if (keysX.length !== keysY.length) return false;
+    for (let i = 0; i < keysX.length; i++) {
+      const k = keysX[i];
+      if (!_ObjectHasOwn.call(y, k)) return false;
+      _arrPush.call(stack, [x[k], y[k]]);
+    }
+    const symsX = _ObjectGetOwnPropertySymbols(x).filter((sym) => _PropIsEnum.call(x, sym));
+    const symsY = _ObjectGetOwnPropertySymbols(y).filter((sym) => _PropIsEnum.call(y, sym));
+    if (symsX.length !== symsY.length) return false;
+    for (let i = 0; i < symsX.length; i++) {
+      const sym = symsX[i];
+      if (!_PropIsEnum.call(y, sym)) return false;
+      _arrPush.call(stack, [x[sym], y[sym]]);
     }
     return true;
-  }
-  if (a instanceof Set) {
-    if (!(b instanceof Set) || a.size !== b.size) return false;
-    const unmatchedA = [];
-    for (const v of _SetValues.call(a)) {
-      if (v === null || (typeof v !== "object" && typeof v !== "function")) {
-        if (!b.has(v)) return false;
-      } else if (!b.has(v)) {
-        unmatchedA.push(v);
+  };
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    const a = pair[0];
+    const b = pair[1];
+    if (_ObjectIs(a, b)) continue;
+    if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+    if (!skipProto && _ObjectGetPrototypeOf(a) !== _ObjectGetPrototypeOf(b)) return false;
+    if (a instanceof WeakMap || b instanceof WeakMap || a instanceof WeakSet || b instanceof WeakSet || a instanceof Promise || b instanceof Promise) return false;
+    if (seenHas(a, b)) continue;
+    seenAdd(a, b);
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date) || !(b instanceof Date) || !_ObjectIs(a.getTime(), b.getTime())) return false;
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp) || !(b instanceof RegExp) || a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
+    }
+    if (a instanceof _Error || b instanceof _Error) {
+      if (!(a instanceof _Error) || !(b instanceof _Error) || a.name !== b.name || a.message !== b.message) return false;
+      const causeDescA = _findDescendantDesc(a, "cause");
+      const causeDescB = _findDescendantDesc(b, "cause");
+      const hasCauseA = causeDescA !== undefined;
+      const hasCauseB = causeDescB !== undefined;
+      if (hasCauseA !== hasCauseB) return false;
+      if (hasCauseA) {
+        const valA = causeDescA && "value" in causeDescA ? causeDescA.value : a.cause;
+        const valB = causeDescB && "value" in causeDescB ? causeDescB.value : b.cause;
+        _arrPush.call(stack, [valA, valB]);
       }
+      const hasErrA = _ObjectHasOwn.call(a, "errors");
+      const hasErrB = _ObjectHasOwn.call(b, "errors");
+      if (hasErrA !== hasErrB) return false;
+      if (hasErrA) _arrPush.call(stack, [a.errors, b.errors]);
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
     }
-    if (unmatchedA.length === 0) return true;
-    const unmatchedB = [];
-    for (const v of _SetValues.call(b)) {
-      if (v !== null && (typeof v === "object" || typeof v === "function") && !a.has(v)) unmatchedB.push(v);
-    }
-    if (unmatchedA.length !== unmatchedB.length) return false;
-    const buckets = new Map();
-    for (let j = 0; j < unmatchedB.length; j++) {
-      const bk = _bucketKey(unmatchedB[j], 0);
-      if (!buckets.has(bk)) buckets.set(bk, []);
-      _arrPush.call(buckets.get(bk), j);
-    }
-    const used = new Uint8Array(unmatchedB.length);
-    for (let i = 0; i < unmatchedA.length; i++) {
-      const bk = _bucketKey(unmatchedA[i], 0);
-      const cand = buckets.get(bk);
-      if (!cand) return false;
-      let ok = false;
-      for (let cj = 0; cj < cand.length; cj++) {
-        const j = cand[cj];
-        if (used[j]) continue;
-        if (_deepStrictEqual(unmatchedA[i], unmatchedB[j], seen, skipProto)) { used[j] = 1; ok = true; break; }
+    const tagA = _ToString.call(a);
+    if (tagA === "[object Number]" || tagA === "[object Boolean]" || tagA === "[object String]" || tagA === "[object Symbol]" || tagA === "[object BigInt]") {
+      if (_ToString.call(b) !== tagA) return false;
+      let valA;
+      let valB;
+      if (tagA === "[object Number]") { valA = Number.prototype.valueOf.call(a); valB = Number.prototype.valueOf.call(b); }
+      else if (tagA === "[object Boolean]") { valA = Boolean.prototype.valueOf.call(a); valB = Boolean.prototype.valueOf.call(b); }
+      else if (tagA === "[object String]") { valA = String.prototype.valueOf.call(a); valB = String.prototype.valueOf.call(b); }
+      else if (tagA === "[object BigInt]") { valA = BigInt.prototype.valueOf.call(a); valB = BigInt.prototype.valueOf.call(b); }
+      else { valA = Symbol.prototype.valueOf.call(a); valB = Symbol.prototype.valueOf.call(b); }
+      if (!_ObjectIs(valA, valB)) return false;
+      const boxedKeysA = _ObjectKeys(a).filter((k) => !(tagA === "[object String]" && String(Number(k)) === k));
+      const boxedKeysB = _ObjectKeys(b).filter((k) => !(tagA === "[object String]" && String(Number(k)) === k));
+      if (boxedKeysA.length !== boxedKeysB.length) return false;
+      for (let i = 0; i < boxedKeysA.length; i++) {
+        const bk = boxedKeysA[i];
+        if (!_ObjectHasOwn.call(b, bk)) return false;
+        _arrPush.call(stack, [a[bk], b[bk]]);
       }
-      if (!ok) return false;
+      continue;
     }
-    return true;
-  }
-  if (a instanceof Map) {
-    if (!(b instanceof Map) || a.size !== b.size) return false;
-    const unmatchedA = [];
-    for (const [k, v] of _MapEntries.call(a)) {
-      if (b.has(k)) {
-        if (!_deepStrictEqual(v, b.get(k), seen, skipProto)) return false;
-      } else if (k === null || (typeof k !== "object" && typeof k !== "function")) {
-        return false;
-      } else {
-        unmatchedA.push([k, v]);
+    const aIsAB = a instanceof ArrayBuffer;
+    const bIsAB = b instanceof ArrayBuffer;
+    const aIsSAB = typeof SharedArrayBuffer !== "undefined" && a instanceof SharedArrayBuffer;
+    const bIsSAB = typeof SharedArrayBuffer !== "undefined" && b instanceof SharedArrayBuffer;
+    if (aIsAB || bIsAB || aIsSAB || bIsSAB) {
+      if (aIsAB !== bIsAB || aIsSAB !== bIsSAB || a.byteLength !== b.byteLength) return false;
+      const ua = new Uint8Array(a);
+      const ub = new Uint8Array(b);
+      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
+    }
+    if (_ArrayBufferIsView(a) || _ArrayBufferIsView(b)) {
+      if (!_ArrayBufferIsView(a) || !_ArrayBufferIsView(b)) return false;
+      if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
+      if (a instanceof DataView || b instanceof DataView) {
+        if (!(a instanceof DataView) || !(b instanceof DataView)) return false;
+        const dva = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+        const dvb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        for (let i = 0; i < dva.length; i++) if (dva[i] !== dvb[i]) return false;
+        if (!enqueueOwnProps(a, b)) return false;
+        continue;
       }
+      if (a.length !== b.length) return false;
+      let elemsOk = true;
+      for (let i = 0; i < a.length; i++) if (!_ObjectIs(a[i], b[i])) { elemsOk = false; break; }
+      if (!elemsOk) return false;
+      const taKeysA = _ObjectKeys(a).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0));
+      const taKeysB = _ObjectKeys(b).filter((k) => !(String(Number(k)) === k && Number.isInteger(Number(k)) && Number(k) >= 0));
+      if (taKeysA.length !== taKeysB.length) return false;
+      for (let i = 0; i < taKeysA.length; i++) {
+        const kk = taKeysA[i];
+        if (!_ObjectHasOwn.call(b, kk)) return false;
+        _arrPush.call(stack, [a[kk], b[kk]]);
+      }
+      continue;
     }
-    if (unmatchedA.length === 0) return true;
-    const unmatchedB = [];
-    for (const [k, v] of _MapEntries.call(b)) {
-      if (!a.has(k)) unmatchedB.push([k, v]);
+    if (_ArrayIsArray(a) || _ArrayIsArray(b)) {
+      if (!_ArrayIsArray(a) || !_ArrayIsArray(b) || a.length !== b.length) return false;
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
     }
-    if (unmatchedA.length !== unmatchedB.length) return false;
-    const buckets = new Map();
-    for (let j = 0; j < unmatchedB.length; j++) {
-      const bk = _bucketKey(unmatchedB[j][0], 0);
-      if (!buckets.has(bk)) buckets.set(bk, []);
-      _arrPush.call(buckets.get(bk), j);
-    }
-    const used = new Uint8Array(unmatchedB.length);
-    for (let i = 0; i < unmatchedA.length; i++) {
-      const bk = _bucketKey(unmatchedA[i][0], 0);
-      const cand = buckets.get(bk);
-      if (!cand) return false;
-      let ok = false;
-      for (let cj = 0; cj < cand.length; cj++) {
-        const j = cand[cj];
-        if (used[j]) continue;
-        if (_deepStrictEqual(unmatchedA[i][0], unmatchedB[j][0], seen, skipProto) && _deepStrictEqual(unmatchedA[i][1], unmatchedB[j][1], seen, skipProto)) {
-          used[j] = 1; ok = true; break;
+    if (a instanceof Set || b instanceof Set) {
+      if (!(a instanceof Set) || !(b instanceof Set) || _setSizeOfU(a) !== _setSizeOfU(b)) return false;
+      const unmatchedA = [];
+      for (const v of _SetValues.call(a)) {
+        if (v === null || (typeof v !== "object" && typeof v !== "function")) {
+          if (!_SetHasU.call(b, v)) return false;
+        } else if (!_SetHasU.call(b, v)) _arrPush.call(unmatchedA, v);
+      }
+      const unmatchedB = [];
+      for (const v of _SetValues.call(b)) {
+        if (v !== null && (typeof v === "object" || typeof v === "function") && !_SetHasU.call(a, v)) _arrPush.call(unmatchedB, v);
+      }
+      if (unmatchedA.length !== unmatchedB.length) return false;
+      const buckets = new Map();
+      for (let j = 0; j < unmatchedB.length; j++) {
+        const bk = _bucketKey(unmatchedB[j], 0);
+        if (!buckets.has(bk)) buckets.set(bk, []);
+        _arrPush.call(buckets.get(bk), j);
+      }
+      const usedElems = new Uint8Array(unmatchedB.length);
+      for (let i = 0; i < unmatchedA.length; i++) {
+        const bk = _bucketKey(unmatchedA[i], 0);
+        const cand = buckets.get(bk);
+        if (!cand) return false;
+        let okMatch = false;
+        for (let cj = 0; cj < cand.length; cj++) {
+          const j = cand[cj];
+          if (usedElems[j]) continue;
+          const attemptSeenSetU = _cloneSeenMapU(seen);
+          if (_deepStrictEqualIter(unmatchedA[i], unmatchedB[j], skipProto, attemptSeenSetU)) { seenMergeInto(seen, attemptSeenSetU); usedElems[j] = 1; okMatch = true; break; }
         }
+        if (!okMatch) return false;
       }
-      if (!ok) return false;
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
     }
-    return true;
-  }
-
-  const keysA = _ObjectKeys(a);
-  const keysB = _ObjectKeys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i++) {
-    const k = keysA[i];
-    if (!_ObjectHasOwn.call(b, k)) return false;
-    if (!_deepStrictEqual(a[k], b[k], seen, skipProto)) return false;
-  }
-  const symsA = _ObjectGetOwnPropertySymbols(a).filter((s) => _PropIsEnum.call(a, s));
-  const symsB = _ObjectGetOwnPropertySymbols(b).filter((s) => _PropIsEnum.call(b, s));
-  if (symsA.length !== symsB.length) return false;
-  for (let i = 0; i < symsA.length; i++) {
-    const s = symsA[i];
-    if (!_PropIsEnum.call(b, s)) return false;
-    if (!_deepStrictEqual(a[s], b[s], seen, skipProto)) return false;
+    if (a instanceof Map || b instanceof Map) {
+      if (!(a instanceof Map) || !(b instanceof Map) || _mapSizeOfU(a) !== _mapSizeOfU(b)) return false;
+      const unmatchedA = [];
+      for (const entry of _MapEntries.call(a)) {
+        const k = entry[0];
+        const v = entry[1];
+        if (_MapHasU.call(b, k)) {
+          _arrPush.call(stack, [v, _MapGetU.call(b, k)]);
+        } else if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+        else _arrPush.call(unmatchedA, [k, v]);
+      }
+      const unmatchedB = [];
+      for (const entry of _MapEntries.call(b)) {
+        if (!_MapHasU.call(a, entry[0])) _arrPush.call(unmatchedB, entry);
+      }
+      if (unmatchedA.length !== unmatchedB.length) return false;
+      const buckets = new Map();
+      for (let j = 0; j < unmatchedB.length; j++) {
+        const bk = _bucketKey(unmatchedB[j][0], 0);
+        if (!buckets.has(bk)) buckets.set(bk, []);
+        _arrPush.call(buckets.get(bk), j);
+      }
+      const usedEntries = new Uint8Array(unmatchedB.length);
+      for (let i = 0; i < unmatchedA.length; i++) {
+        const bk = _bucketKey(unmatchedA[i][0], 0);
+        const cand = buckets.get(bk);
+        if (!cand) return false;
+        let okMatch = false;
+        for (let cj = 0; cj < cand.length; cj++) {
+          const j = cand[cj];
+          if (usedEntries[j]) continue;
+          const attemptSeen = _cloneSeenMapU(seen);
+          if (_deepStrictEqualIter(unmatchedA[i][0], unmatchedB[j][0], skipProto, attemptSeen) && _deepStrictEqualIter(unmatchedA[i][1], unmatchedB[j][1], skipProto, attemptSeen)) {
+            seenMergeInto(seen, attemptSeen);
+            usedEntries[j] = 1;
+            okMatch = true;
+            break;
+          }
+        }
+        if (!okMatch) return false;
+      }
+      if (!enqueueOwnProps(a, b)) return false;
+      continue;
+    }
+    if (!enqueueOwnProps(a, b)) return false;
   }
   return true;
 }
-
 export function isDeepStrictEqual(a, b, options) {
   let skipProto = false;
   if (options !== undefined) {
@@ -4064,7 +5596,7 @@ function traceSigInt() {
     if (_strIndexOf.call(text, "traceSigInt") === -1) {
       text = "Error" + _LF + "    at traceSigInt (node:util:1:1)" + _LF + text;
     }
-    const proc = globalThis.process;
+    const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
     if (proc && proc.stderr && typeof proc.stderr.write === "function") proc.stderr.write(text + _LF);
     else if (typeof console !== "undefined" && console && typeof console.error === "function") console.error(text);
   } catch {}
@@ -4076,7 +5608,7 @@ export function setTraceSigInt(enable) {
     e.code = "ERR_WORKER_UNSUPPORTED_OPERATION";
     throw e;
   }
-  const proc = globalThis.process;
+  const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
   if (!proc || typeof proc.on !== "function") return;
   if (enable) {
     if (_traceSigIntHandler === null) {
@@ -4126,22 +5658,122 @@ export function transferableAbortSignal(signal) {
 
 export function aborted(signal, resource) {
   if (!_isGenuineAbortSignal(signal)) return _PromiseCtor.reject(_signalArgTypeErr(signal));
-  if (resource === null || (typeof resource !== "object" && typeof resource !== "function" && typeof resource !== "undefined") || resource === undefined) {
+  if (resource === undefined || resource === null || (typeof resource !== "object" && typeof resource !== "function")) {
     return _PromiseCtor.reject(_errInvalidArgType("resource", "an object", resource));
   }
   if (signal.aborted) return _PromiseCtor.resolve();
   return new _PromiseCtor((resolve) => {
+    let settled = false;
+    let registry = null;
+    const token = {};
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      try { signal.removeEventListener("abort", onAbort); } catch {}
+      if (registry !== null) { try { registry.unregister(token); } catch {} }
+      resolve();
+    };
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      try { signal.removeEventListener("abort", onAbort); } catch {}
+    };
     try {
-      signal.addEventListener("abort", () => resolve(), { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
     } catch (e) {
       resolve();
+      return;
     }
+    if (_FinalizationRegistry !== null) {
+      try {
+        registry = new _FinalizationRegistry((held) => { try { held(); } catch {} });
+        registry.register(resource, cleanup, token);
+      } catch (e) {
+        registry = null;
+      }
+    }
+    if (signal.aborted) onAbort();
   });
 }
 
-export function debuglog(section) {
-  const fn = function(..._args) {};
-  fn.enabled = false;
+function _debuglogMatch(pattern, text) {
+  // Linear wildcard match (`*` only), greedy with last-star backtracking.
+  let p = 0;
+  let t = 0;
+  let starP = -1;
+  let starT = 0;
+  while (t < text.length) {
+    if (p < pattern.length && pattern.charCodeAt(p) === 42) {
+      starP = p;
+      starT = t;
+      p++;
+    } else if (p < pattern.length && pattern.charCodeAt(p) === text.charCodeAt(t)) {
+      p++;
+      t++;
+    } else if (starP !== -1) {
+      p = starP + 1;
+      starT++;
+      t = starT;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern.charCodeAt(p) === 42) p++;
+  return p === pattern.length;
+}
+
+function _debuglogEnabled(section) {
+  let spec = "";
+  try {
+    const proc = _procMod || globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
+    if (proc && proc.env && typeof proc.env.NODE_DEBUG === "string") spec = proc.env.NODE_DEBUG;
+  } catch {}
+  if (!spec) return false;
+  const wanted = _String(section).toLowerCase();
+  const parts = _strSplitSafe(spec);
+  for (let i = 0; i < parts.length; i++) {
+    const token = _strTrim.call(parts[i]).toLowerCase();
+    if (token && _debuglogMatch(token, wanted)) return true;
+  }
+  return false;
+}
+
+function _strSplitSafe(spec) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i <= spec.length; i++) {
+    if (i === spec.length || spec.charCodeAt(i) === 44) {
+      _arrPush.call(out, _strSlice.call(spec, start, i));
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
+export function debuglog(section, callback) {
+  if (typeof section !== "string") {
+    throw _errInvalidArgType("section", "of type string", section);
+  }
+  if (callback !== undefined && typeof callback !== "function") {
+    throw _errInvalidArgType("callback", "a function", callback);
+  }
+  const enabled = _debuglogEnabled(section);
+  let callbackCalled = false;
+  const fn = function(...args) {
+    if (!enabled) return;
+    if (callback !== undefined && !callbackCalled) {
+      callbackCalled = true;
+      callback(fn);
+    }
+    try {
+      const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
+      if (proc && proc.stderr && typeof proc.stderr.write === "function") {
+        const stamp = new Date().toISOString();
+        proc.stderr.write(stamp + " " + (section === "" ? "NODE_DEBUG" : section) + ": " + format(...args) + _LF);
+      }
+    } catch {}
+  };
+  fn.enabled = enabled;
   return fn;
 }
 export const debug = debuglog;
@@ -4153,6 +5785,8 @@ const _AsyncFnProto = _ObjectGetPrototypeOf(async function () {});
 const _AsyncGenFnProto = _ObjectGetPrototypeOf(async function* () {});
 const _GenObjProto = _ObjectGetPrototypeOf((function* () {})());
 const _AsyncGenObjProto = _ObjectGetPrototypeOf((async function* () {})());
+const _GenSharedProto = _ObjectGetPrototypeOf((function* () {}).prototype);
+const _AsyncGenSharedProto = _ObjectGetPrototypeOf((async function* () {}).prototype);
 
 export const types = {
   isDate: (v) => { try { Date.prototype.getTime.call(v); return true; } catch { return false; } },
@@ -4186,6 +5820,9 @@ export const types = {
   },
   isArgumentsObject: (v) => {
     if (v === null || typeof v !== "object") return false;
+    if (_proxyKind(v) !== 0) return false;
+    if (_ObjectHasOwn.call(v, Symbol.toStringTag)) return false;
+    try { if (_ToString.call(v) !== "[object Arguments]") return false; } catch { return false; }
     if (_ObjectGetPrototypeOf(v) !== Object.prototype) return false;
     const lenDesc = _ObjectGetOwnPropertyDescriptor(v, "length");
     if (!lenDesc || !("value" in lenDesc) || typeof lenDesc.value !== "number" || !Number.isInteger(lenDesc.value) || lenDesc.value < 0) return false;
@@ -4210,8 +5847,27 @@ export const types = {
   },
   isGeneratorObject: (v) => {
     if (v === null || typeof v !== "object") return false;
+    if (_proxyKind(v) !== 0) return false;
+    if (_ObjectHasOwn.call(v, Symbol.toStringTag)) return false;
     const p = _ObjectGetPrototypeOf(v);
-    return (p === _GenObjProto || p === _AsyncGenObjProto) && !_ObjectHasOwn.call(v, Symbol.toStringTag);
+    if (p === null) return false;
+    const shared = _ObjectGetPrototypeOf(p);
+    if (shared === _AsyncGenSharedProto) return true;
+    if (shared !== _GenSharedProto) return false;
+    // Brand probe: %GeneratorPrototype%.next throws on an incompatible
+    // receiver, which separates genuine generator objects from objects
+    // that merely inherit the generator prototype. (This advances a
+    // genuine generator by one step, like every pure-JS brand probe.)
+    try {
+      const nextDesc = _ObjectGetOwnPropertyDescriptor(_GenSharedProto, "next");
+      if (nextDesc && typeof nextDesc.value === "function") {
+        nextDesc.value.call(v);
+        return true;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   },
   isModuleNamespaceObject: (v) => {
     if (v === null || typeof v !== "object" || _ObjectGetPrototypeOf(v) !== null) return false;
@@ -4253,7 +5909,7 @@ export const types = {
   },
 };
 
-export default {
+const _utilDefaultExport = {
   format,
   formatWithOptions,
   inspect,
@@ -4293,10 +5949,33 @@ export default {
   debug,
   types,
 };
+export default _utilDefaultExport;
+
+// Register the util default under every alias so
+// `process.getBuiltinModule("node:util" | "util" | "node:sys" | "sys")`
+// resolves to this singleton (Node returns the util module namespace's
+// default for sys). The distinct `node:sys` ESM namespace is provided by
+// MOD_NODE_SYS_JS re-exporting this default.
+try {
+  const _reg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
+  _reg["node:util"] = _utilDefaultExport;
+  _reg["util"] = _utilDefaultExport;
+  _reg["node:sys"] = _utilDefaultExport;
+  _reg["sys"] = _utilDefaultExport;
+} catch {}
 """
 
 pub const MOD_NODE_SYS_JS: str = """
 import _process from "node:process";
+import _utilDefault from "node:util";
+
+try {
+  const _sysReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
+  _sysReg["node:sys"] = _utilDefault;
+  _sysReg["sys"] = _utilDefault;
+  _sysReg["node:util"] = _utilDefault;
+  _sysReg["util"] = _utilDefault;
+} catch {}
 
 const _SYS_WARN_KEY = Symbol.for("vael.node_sys.dep0025.warned");
 if (!globalThis[_SYS_WARN_KEY]) {
@@ -4567,6 +6246,13 @@ export function escape(str) {
   if (typeof str === "symbol") throw new _TypeError("Cannot convert a Symbol value to a string");
   const boxed = typeof str === "string" ? null : _boxedPrimitive(str);
   const s = typeof str === "string" ? str : (boxed !== null ? boxed : "" + str);
+  try {
+    return _encodeURIComponent(s);
+  } catch {
+    const err = new _URIError("URI malformed");
+    err.code = "ERR_INVALID_URI";
+    throw err;
+  }
   let out = "";
   for (let i = 0; i < s.length; i++) {
     const c = _strCharCodeAt.call(s, i);
@@ -4695,7 +6381,11 @@ export function parse(qs, sep, eq, options) {
     if (raw.length === 0) return "";
     if (customDecode) {
       const hasPlus = _strIndexOf.call(raw, "+") !== -1;
-      return customDecode(hasPlus ? _replacePlus(raw) : raw);
+      try {
+        return customDecode(hasPlus ? _replacePlus(raw) : raw);
+      } catch {
+        return unescape(raw, true);
+      }
     }
     if (_qs.unescape !== unescape) return _qs.unescape(raw, true);
     const hasPct = _strIndexOf.call(raw, "%") !== -1;
