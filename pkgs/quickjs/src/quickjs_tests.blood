@@ -287,3 +287,56 @@ test "quickjs import.meta.url, dynamic import(), and PromiseResolver" {
         assert(resolved == "{\"got\":100}")
     }
 }
+
+test "quickjs eval_module namespace serialization survives Array.prototype[0] setter poison" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        // Poison `Array.prototype[0]` with a throwing setter: QuickJS's
+        // `JS_JSONStringify` allocates a cycle-stack array internally, so
+        // serializing a module namespace through it would trip the setter.
+        let poison = ctx.eval(
+            "Object.defineProperty(Array.prototype, '0', { configurable: true, enumerable: false, set: function (v) { throw new Error('poisoned Array.prototype[0]'); } }); 'poisoned'",
+            "poison.js",
+        )?
+        assert(poison.text == "poisoned")
+
+        let empty_ns = ctx.eval_module("const hidden = 1;", "poison_empty.mjs")?
+        assert(empty_ns == "{}")
+
+        let prim_ns = ctx.eval_module(
+            "export const n = 42; export const s = 'hi'; export const b = true; export const z = null; export const f = function () { return 1; };",
+            "poison_prim.mjs",
+        )?
+        assert(prim_ns == "{\"b\":true,\"n\":42,\"s\":\"hi\",\"z\":null}")
+        assert(prim_ns.contains("\"n\":42"))
+        assert(prim_ns.contains("\"s\":\"hi\""))
+        assert(prim_ns.contains("\"b\":true"))
+        assert(prim_ns.contains("\"z\":null"))
+        assert(!prim_ns.contains("\"f\""))
+    }
+}
+
+test "quickjs eval_module non-poison JSONStringify error (bigint export) is not swallowed" {
+    provide { Native } {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let ctx = rt.new_context()?
+        defer ctx.close()
+
+        // No Array.prototype/Object.prototype[0] poison here: a bigint
+        // export makes JS_JSONStringify throw, and that error must
+        // propagate rather than being swallowed by the fallback path.
+        let err_msg = try {
+            let _ = ctx.eval_module("export const big = 1n;", "bigint_export.mjs")?
+            ""
+        } catch {
+            Error.Exception { message } => message,
+            _ => ?,
+        }
+        assert(!err_msg.is_empty())
+    }
+}

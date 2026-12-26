@@ -879,8 +879,15 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer a3.close()
                         let p2 = a3.as_str()?
                         if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        // A symlink inside an allowed directory may resolve to a
+                        // target outside `--allow-read`; resolve once, fail
+                        // immediately on IoError (no fallthrough to copy), and
+                        // re-check the resolved source so the copy cannot
+                        // bypass the read allow-list via a TOCTOU swap.
+                        let resolved_p1 = std.sys.Fs.resolve(p1) catch { e => { info.set_error(std.text.show(e)); return -1i32 } }
+                        if check_perm(perms, "read", resolved_p1) is .Some(msg) { info.set_error(msg); return -1i32 }
                         if check_perm(perms, "write", p2) is .Some(msg) { info.set_error(msg); return -1i32 }
-                        vaeljs.os_native.copy_file(p1, p2) catch {
+                        vaeljs.os_native.copy_file(resolved_p1, p2) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
                     } else if sub == "mkdtemp" {

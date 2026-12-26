@@ -37,6 +37,8 @@ Options:
   --allow-run         Allow subprocess execution
   --deny-run          Deny subprocess execution
   --allow-remote      Allow remote npm auto-install (implies --allow-net)
+  --allow-native      Allow native addons (FFI)
+  --local-cjs-root <dir>  Root directory for local CommonJS packages (validated; accepted for compatibility)
   --no-config         Skip vaeljs.jsonc manifest discovery
   --node-globals      Enable Node.js globals (accepted for compatibility)
   --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
@@ -51,6 +53,27 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(b.view_of()) catch {
         e => std.sys.Stdio.eprintln("vjs: stdout write failed: ${std.text.show(e)}"),
     }
+}
+
+/// Validates a `--local-cjs-root <dir>` value: it must be non-empty and
+/// name an existing directory. Prints an error to stderr and returns
+/// `false` when the value is invalid.
+priv fn check_local_cjs_root(dir: str, prog: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("$prog: --local-cjs-root requires a non-empty directory argument")
+        return false
+    }
+    let st = std.sys.Fs.stat(dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("$prog: --local-cjs-root '$dir': ${std.text.show(e)}")
+            return false
+        }
+    }
+    if st.kind != .Dir {
+        std.sys.Stdio.eprintln("$prog: --local-cjs-root '$dir' is not a directory")
+        return false
+    }
+    true
 }
 
 /// Returns the suffix of `s` starting at byte offset `start`, or `""` when
@@ -895,6 +918,9 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let allow_remote = false
     let no_config = false
     let node_globals = false
+    let local_cjs_root = ""
+    let seen_local_cjs_root = false
+    let after_dashdash = false
     let start_idx: u64 = if is_eval || first == "run" { 1 } else { 0 }
     let target = ""
 
@@ -902,7 +928,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let i = start_idx
     while i < n {
         let a = raw_args.get(i) ?? ""
-        if a == "--allow-all" || a == "-A" {
+        if after_dashdash {
+            if target.is_empty() {
+                target = a
+            }
+        } else if a == "--" {
+            after_dashdash = true
+        } else if a == "--allow-all" || a == "-A" {
             perms = vaeljs.module_policy.Permissions.allow_all()
         } else if a == "--deny-all" {
             perms = vaeljs.module_policy.Permissions.deny_all()
@@ -962,6 +994,35 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.ffi = true
         } else if a == "--deny-ffi" {
             perms.ffi = false
+        } else if a == "--allow-native" {
+            perms.ffi = true
+        } else if a == "--local-cjs-root" {
+            if seen_local_cjs_root {
+                std.sys.Stdio.eprintln("vjs: duplicate --local-cjs-root flag")
+                return 2u8
+            }
+            seen_local_cjs_root = true
+            if i + 1 >= n {
+                std.sys.Stdio.eprintln("vjs: --local-cjs-root requires a directory argument")
+                return 2u8
+            }
+            let dir = raw_args.get(i + 1) ?? ""
+            if !check_local_cjs_root(dir, "vjs") {
+                return 2u8
+            }
+            local_cjs_root = dir
+            i += 1
+        } else if a.starts_with("--local-cjs-root=") {
+            if seen_local_cjs_root {
+                std.sys.Stdio.eprintln("vjs: duplicate --local-cjs-root flag")
+                return 2u8
+            }
+            seen_local_cjs_root = true
+            let dir = str_suffix_from(a, 17u64)
+            if !check_local_cjs_root(dir, "vjs") {
+                return 2u8
+            }
+            local_cjs_root = dir
         } else if a == "--allow-remote" {
             allow_remote = true
             perms.net = .AllowAll
@@ -985,6 +1046,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     }
 
     let _ = node_globals
+    let _ = local_cjs_root
     let manifest = vaeljs.manifest.Manifest.empty()
     let manifest_dir = "."
     if !no_config && vaeljs.manifest.discover_manifest(".") is .Some(mpath) {

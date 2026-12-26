@@ -1070,3 +1070,96 @@ test "lite_core parity: eval_module uppercase builtin schemes (static & computed
         assert(ns == "{\"_semiFree\":1,\"ok\":true}")
     }
 }
+
+test "lite_core parity: fs_extra copy denies symlinked source resolving outside --allow-read" {
+    provide { std.sys.Host } {
+        provide { vaeljs.quickjs.Native, HostOps } {
+            let base = "/tmp/vael_v41_lite_copy_symlink"
+            let allowed_dir = "$base/allowed"
+            let forbidden_dir = "$base/forbidden"
+            let _ = try std.sys.Fs.remove_tree(base)
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            std.sys.Fs.make_dir_all(allowed_dir)?
+            std.sys.Fs.make_dir_all(forbidden_dir)?
+            std.sys.write_text("$forbidden_dir/secret.txt", "secret-v41")?
+            std.sys.write_text("$allowed_dir/regular.txt", "regular-v41")?
+            std.sys.Fs.symlink("$forbidden_dir/secret.txt", "$allowed_dir/link.txt")?
+
+            let perms = vaeljs.module_policy.Permissions {
+                read: .AllowList { entries: [allowed_dir.clone()] },
+                write: .AllowList { entries: [allowed_dir.clone()] },
+                env: .DenyAll,
+                net: .DenyAll,
+                run: .DenyAll,
+                ffi: false,
+            }
+            let rt = Runtime.new(perms)?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { strictEqual } from "node:assert/strict";
+                import { readTextFileSync } from "vael:fs";
+
+                let copyDenied = false;
+                try {
+                  globalThis.__vael_op(39, "copy", "/tmp/vael_v41_lite_copy_symlink/allowed/link.txt", "/tmp/vael_v41_lite_copy_symlink/allowed/out.txt");
+                } catch (e) {
+                  copyDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+                }
+                strictEqual(copyDenied, true);
+
+                // A regular file inside the allowed directory still copies.
+                globalThis.__vael_op(39, "copy", "/tmp/vael_v41_lite_copy_symlink/allowed/regular.txt", "/tmp/vael_v41_lite_copy_symlink/allowed/regular-copy.txt");
+                strictEqual(readTextFileSync("/tmp/vael_v41_lite_copy_symlink/allowed/regular-copy.txt"), "regular-v41");
+
+                export const ok = true;
+                """,
+                "copy_symlink_denied_v41_qjs.mjs",
+            )?
+            assert(ns == "{\"ok\":true}")
+            std.sys.Fs.remove_tree(base)?
+        }
+    }
+}
+
+test "lite_core parity: dynamic import of missing bare specifier yields ERR_MODULE_NOT_FOUND (incl. prototype poison)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+
+            let caught1 = false;
+            let code1;
+            try {
+              await import('nonexistent_bare_v41');
+            } catch (err) {
+              caught1 = true;
+              code1 = err && err.code;
+            }
+            strictEqual(caught1, true);
+            strictEqual(code1, 'ERR_MODULE_NOT_FOUND');
+
+            Object.prototype.code = 'POISON';
+            let caught2 = false;
+            let code2;
+            try {
+              await import('nonexistent_bare_v41');
+            } catch (err) {
+              caught2 = true;
+              code2 = err && err.code;
+            } finally {
+              delete Object.prototype.code;
+            }
+            strictEqual(caught2, true);
+            strictEqual(code2, 'ERR_MODULE_NOT_FOUND');
+
+            export const ok = true;
+            """,
+            "dyn_import_not_found_v41_qjs.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}

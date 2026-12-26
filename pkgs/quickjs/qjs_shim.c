@@ -473,6 +473,275 @@ int32_t vael_qjs_eval_json(void *ctx_ptr,
     return rc;
 }
 
+/* ---- Safe module-namespace serialization helpers ---- */
+
+/* Growable byte buffer used by the fallback namespace serializer. */
+typedef struct VaelStrBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} VaelStrBuf;
+
+static int strbuf_append_bytes(VaelStrBuf *buf, const char *src, size_t src_len) {
+    if (src_len == 0) return 0;
+    if (src_len > SIZE_MAX - buf->len) return -1;
+    size_t needed = buf->len + src_len;
+    if (needed > buf->cap) {
+        size_t new_cap = buf->cap ? buf->cap : 64;
+        while (new_cap < needed) {
+            if (new_cap <= SIZE_MAX / 2) new_cap *= 2;
+            else new_cap = needed;
+        }
+        char *new_data = (char *)realloc(buf->data, new_cap);
+        if (!new_data) return -1;
+        buf->data = new_data;
+        buf->cap = new_cap;
+    }
+    memcpy(buf->data + buf->len, src, src_len);
+    buf->len += src_len;
+    return 0;
+}
+
+static int strbuf_append_cstr(VaelStrBuf *buf, const char *src) {
+    return strbuf_append_bytes(buf, src, strlen(src));
+}
+
+/* Appends `src[0..src_len]` (UTF-8 bytes from `JS_ToCStringLen`) as a
+ * JSON string literal, escaping quotes, backslashes and control chars. */
+static int strbuf_append_json_string(VaelStrBuf *buf, const char *src, size_t src_len) {
+    static const char hex[] = "0123456789abcdef";
+    if (strbuf_append_bytes(buf, "\"", 1) < 0) return -1;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        char esc[6];
+        const char *frag = NULL;
+        size_t frag_len = 0;
+        /* 3-byte WTF-8 lone surrogate (ED A0..BF 80..BF): emit as
+         * \\ud8xx-\\udfxx instead of raw invalid UTF-8 bytes. */
+        if (c == 0xED && i + 2 < src_len) {
+            unsigned char c1 = (unsigned char)src[i + 1];
+            unsigned char c2 = (unsigned char)src[i + 2];
+            if (c1 >= 0xA0 && c1 <= 0xBF && c2 >= 0x80 && c2 <= 0xBF) {
+                unsigned cp = ((unsigned)(c & 0x0F) << 12) |
+                              ((unsigned)(c1 & 0x3F) << 6) |
+                              (unsigned)(c2 & 0x3F);
+                esc[0] = '\\'; esc[1] = 'u';
+                esc[2] = hex[(cp >> 12) & 0xF];
+                esc[3] = hex[(cp >> 8) & 0xF];
+                esc[4] = hex[(cp >> 4) & 0xF];
+                esc[5] = hex[cp & 0xF];
+                if (strbuf_append_bytes(buf, esc, 6) < 0) return -1;
+                i += 2;
+                continue;
+            }
+        }
+        switch (c) {
+            case '"': frag = "\\\""; frag_len = 2; break;
+            case '\\': frag = "\\\\"; frag_len = 2; break;
+            case '\n': frag = "\\n"; frag_len = 2; break;
+            case '\r': frag = "\\r"; frag_len = 2; break;
+            case '\t': frag = "\\t"; frag_len = 2; break;
+            case '\b': frag = "\\b"; frag_len = 2; break;
+            case '\f': frag = "\\f"; frag_len = 2; break;
+            default:
+                if (c < 0x20) {
+                    esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+                    esc[4] = hex[(c >> 4) & 0xF];
+                    esc[5] = hex[c & 0xF];
+                    frag = esc; frag_len = 6;
+                } else {
+                    frag = src + i; frag_len = 1;
+                }
+                break;
+        }
+        if (strbuf_append_bytes(buf, frag, frag_len) < 0) return -1;
+    }
+    return strbuf_append_bytes(buf, "\"", 1);
+}
+
+/* Clears and frees any pending JS exception. */
+static void clear_pending_exception(JSContext *ctx) {
+    JSValue exc = JS_GetException(ctx);
+    JS_FreeValue(ctx, exc);
+}
+
+/* Returns 1 if `0` exists as an own property on `Array.prototype` or
+ * `Object.prototype` (the classic poison that trips JS_JSONStringify's
+ * internal cycle-stack array), else 0. Any exception raised while
+ * probing is cleared so callers can restore their own saved exception. */
+static int has_proto_index0_poison(JSContext *ctx) {
+    static const char *const proto_names[2] = { "Array", "Object" };
+    JSAtom atom_0 = JS_NewAtomUInt32(ctx, 0);
+    if (atom_0 == JS_ATOM_NULL) {
+        if (JS_HasException(ctx)) clear_pending_exception(ctx);
+        return 0;
+    }
+    int poison = 0;
+    JSValue global = JS_GetGlobalObject(ctx);
+    if (JS_IsException(global)) {
+        if (JS_HasException(ctx)) clear_pending_exception(ctx);
+        JS_FreeAtom(ctx, atom_0);
+        return 0;
+    }
+    for (int pi = 0; pi < 2 && !poison; pi++) {
+        JSValue ctor = JS_GetPropertyStr(ctx, global, proto_names[pi]);
+        if (JS_IsException(ctor)) {
+            if (JS_HasException(ctx)) clear_pending_exception(ctx);
+            continue;
+        }
+        if (!JS_IsObject(ctor)) {
+            JS_FreeValue(ctx, ctor);
+            continue;
+        }
+        JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+        JS_FreeValue(ctx, ctor);
+        if (JS_IsException(proto)) {
+            if (JS_HasException(ctx)) clear_pending_exception(ctx);
+            continue;
+        }
+        if (!JS_IsObject(proto)) {
+            JS_FreeValue(ctx, proto);
+            continue;
+        }
+        JSPropertyDescriptor desc;
+        int rc = JS_GetOwnProperty(ctx, &desc, proto, atom_0);
+        JS_FreeValue(ctx, proto);
+        if (rc > 0) {
+            poison = 1;
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+            JS_FreeValue(ctx, desc.value);
+        } else if (rc < 0) {
+            if (JS_HasException(ctx)) clear_pending_exception(ctx);
+        }
+    }
+    JS_FreeValue(ctx, global);
+    JS_FreeAtom(ctx, atom_0);
+    return poison;
+}
+
+/* Serializes the own enumerable string properties of `ns` (given by
+ * `props`/`prop_count`) as a JSON object without invoking any
+ * `Array.prototype` machinery — unlike `JS_JSONStringify`, whose
+ * internal cycle-stack array trips throwing setters installed on
+ * `Array.prototype[0]`. Only primitive values are emitted (matching
+ * `JSON.stringify` for those); undefined, function, symbol, bigint and
+ * object values are omitted. Caller retains ownership of `props` and
+ * `ns` and must free them. */
+static int32_t serialize_module_ns_fallback(JSContext *ctx, JSValue ns,
+                                            JSPropertyEnum *props,
+                                            uint32_t prop_count,
+                                            uint8_t *out_buf, size_t out_cap,
+                                            size_t *out_len,
+                                            uint8_t *err_buf, size_t err_cap,
+                                            size_t *err_len) {
+    VaelStrBuf buf = { NULL, 0, 0 };
+    if (strbuf_append_bytes(&buf, "{", 1) < 0) {
+        free(buf.data);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+    int first = 1;
+    for (uint32_t i = 0; i < prop_count; i++) {
+        size_t key_len = 0;
+        const char *key = JS_AtomToCStringLen(ctx, &key_len, props[i].atom);
+        if (!key) {
+            if (JS_HasException(ctx)) clear_pending_exception(ctx);
+            free(buf.data);
+            return VAEL_QJS_ERR_NOMEM;
+        }
+        JSValue val = JS_GetProperty(ctx, ns, props[i].atom);
+        if (JS_IsException(val)) {
+            JS_FreeCString(ctx, key);
+            free(buf.data);
+            format_pending_exception(ctx, err_buf, err_cap, err_len);
+            return VAEL_QJS_ERR_EXCEPTION;
+        }
+        VaelStrBuf vbuf = { NULL, 0, 0 };
+        int include = 0;
+        int oom = 0;
+        if (JS_IsNull(val)) {
+            if (strbuf_append_cstr(&vbuf, "null") == 0) include = 1;
+            else oom = 1;
+        } else if (JS_IsBool(val)) {
+            int b = JS_ToBool(ctx, val);
+            if (b >= 0) {
+                if (strbuf_append_cstr(&vbuf, b ? "true" : "false") == 0) include = 1;
+                else oom = 1;
+            } else {
+                if (JS_HasException(ctx)) clear_pending_exception(ctx);
+                oom = 1;
+            }
+        } else if (JS_IsNumber(val)) {
+            double d = 0.0;
+            if (JS_ToFloat64(ctx, &d, val) < 0) {
+                if (JS_HasException(ctx)) clear_pending_exception(ctx);
+                oom = 1;
+            } else if (d != d || d > 1.7976931348623157e308 || d < -1.7976931348623157e308) {
+                /* NaN / Infinity serialize as null, like JSON.stringify. */
+                if (strbuf_append_cstr(&vbuf, "null") == 0) include = 1;
+                else oom = 1;
+            } else {
+                size_t nlen = 0;
+                const char *nstr = JS_ToCStringLen(ctx, &nlen, val);
+                if (!nstr) {
+                    if (JS_HasException(ctx)) clear_pending_exception(ctx);
+                    oom = 1;
+                } else {
+                    if (strbuf_append_bytes(&vbuf, nstr, nlen) == 0) include = 1;
+                    else oom = 1;
+                    JS_FreeCString(ctx, nstr);
+                }
+            }
+        } else if (JS_IsString(val)) {
+            size_t slen2 = 0;
+            const char *sval = JS_ToCStringLen(ctx, &slen2, val);
+            if (!sval) {
+                if (JS_HasException(ctx)) clear_pending_exception(ctx);
+                oom = 1;
+            } else {
+                if (strbuf_append_json_string(&vbuf, sval, slen2) == 0) include = 1;
+                else oom = 1;
+                JS_FreeCString(ctx, sval);
+            }
+        } else {
+            /* undefined, function, symbol, bigint, object: omit. */
+            include = 0;
+        }
+        JS_FreeValue(ctx, val);
+        if (oom) {
+            free(vbuf.data);
+            JS_FreeCString(ctx, key);
+            free(buf.data);
+            return VAEL_QJS_ERR_NOMEM;
+        }
+        if (!include) {
+            free(vbuf.data);
+            JS_FreeCString(ctx, key);
+            continue;
+        }
+        int append_rc = 0;
+        if (!first) append_rc = strbuf_append_bytes(&buf, ",", 1);
+        if (append_rc == 0) append_rc = strbuf_append_json_string(&buf, key, key_len);
+        if (append_rc == 0) append_rc = strbuf_append_bytes(&buf, ":", 1);
+        JS_FreeCString(ctx, key);
+        if (append_rc == 0 && vbuf.len > 0) append_rc = strbuf_append_bytes(&buf, vbuf.data, vbuf.len);
+        free(vbuf.data);
+        if (append_rc < 0) {
+            free(buf.data);
+            return VAEL_QJS_ERR_NOMEM;
+        }
+        first = 0;
+    }
+    if (strbuf_append_bytes(&buf, "}", 1) < 0) {
+        free(buf.data);
+        return VAEL_QJS_ERR_NOMEM;
+    }
+    int rc = write_bytes(buf.data ? buf.data : "{}", buf.len,
+                         out_buf, out_cap, out_len);
+    free(buf.data);
+    return rc;
+}
+
 int32_t vael_qjs_eval_module(void *ctx_ptr,
                              const uint8_t *code, size_t code_len,
                              const uint8_t *filename, size_t filename_len,
@@ -548,12 +817,50 @@ int32_t vael_qjs_eval_module(void *ctx_ptr,
         format_pending_exception(ctx, err_buf, err_cap, err_len);
         return VAEL_QJS_ERR_EXCEPTION;
     }
+    /* A namespace with no enumerable string exports serializes as "{}"
+     * without calling JS_JSONStringify, which would allocate an array
+     * (invoking a possibly-poisoned `Array.prototype[0]` setter) even
+     * for the empty case. */
+    JSPropertyEnum *props = NULL;
+    uint32_t prop_count = 0;
+    if (JS_GetOwnPropertyNames(ctx, &props, &prop_count, ns,
+                               JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) {
+        JS_FreeValue(ctx, ns);
+        format_pending_exception(ctx, err_buf, err_cap, err_len);
+        return VAEL_QJS_ERR_EXCEPTION;
+    } else if (prop_count == 0) {
+        JS_FreePropertyEnum(ctx, props, prop_count);
+        JS_FreeValue(ctx, ns);
+        return write_bytes("{}", 2, out_buf, out_cap, out_len);
+    }
     JSValue json_val = JS_JSONStringify(ctx, ns, JS_UNDEFINED, JS_UNDEFINED);
-    JS_FreeValue(ctx, ns);
     if (JS_IsException(json_val)) {
+        /* e.g. a throwing setter on `Array.prototype[0]` trips
+         * JS_JSONStringify's internal cycle-stack array. Only clear
+         * the exception and serialize the namespace safely in C when
+         * such prototype poison is actually present; otherwise (e.g.
+         * a bigint export) propagate the original exception instead
+         * of swallowing it. Stash the exception so the poison probe
+         * runs with no pending exception, then free it (poisoned) or
+         * rethrow it (not poisoned) accordingly. */
+        JSValue saved_exc = JS_GetException(ctx);
+        if (has_proto_index0_poison(ctx)) {
+            JS_FreeValue(ctx, saved_exc);
+            int32_t fb_rc = serialize_module_ns_fallback(ctx, ns, props, prop_count,
+                                                         out_buf, out_cap, out_len,
+                                                         err_buf, err_cap, err_len);
+            JS_FreePropertyEnum(ctx, props, prop_count);
+            JS_FreeValue(ctx, ns);
+            return fb_rc;
+        }
+        JS_Throw(ctx, saved_exc);
+        JS_FreePropertyEnum(ctx, props, prop_count);
+        JS_FreeValue(ctx, ns);
         format_pending_exception(ctx, err_buf, err_cap, err_len);
         return VAEL_QJS_ERR_EXCEPTION;
     }
+    JS_FreePropertyEnum(ctx, props, prop_count);
+    JS_FreeValue(ctx, ns);
     size_t slen = 0;
     const char *s = JS_ToCStringLen(ctx, &slen, json_val);
     JS_FreeValue(ctx, json_val);
