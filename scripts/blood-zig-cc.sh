@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Portable BLOOD_CC wrapper using `zig cc` for cross-compiling Blood + C shims
-# (QuickJS-NG, vaeljs.ffi) on Linux for linux-arm64, macos-arm64, macos-x64,
-# and Windows targets.
+# (QuickJS-NG, vaeljs.ffi) on Linux for linux-arm64, linux-x64-musl,
+# linux-arm64-musl, macos-arm64, macos-x64, and Windows targets.
+# For linux-musl targets Blood is invoked with the matching `-gnu` --target
+# triple (Blood's own musl triple requires a host musl sysroot via
+# BLOOD_MUSL_SYSROOT); VAEL_ZIG_TARGET carries the real musl target and Zig
+# produces fully static musl binaries (no libc.so / ld-musl dependency).
 #
 # Usage:
 #   VAEL_ZIG_TARGET=aarch64-macos BLOOD_CC="$PWD/scripts/blood-zig-cc.sh" \
@@ -70,6 +74,14 @@ for a in "$@"; do
       fi
       ;;
     -march=*) ;;
+    -Wl,-z,pack-relative-relocs)
+      # Zig's musl linker rejects `-z pack-relative-relocs` (glibc/ld extension);
+      # dropping it is ABI-safe (just loses reloc packing). Scoped to musl so
+      # linux-arm64/macos targets keep their existing flags verbatim.
+      if [[ "$target" != *-linux-musl* ]]; then
+        args+=("$a")
+      fi
+      ;;
     -Wl,--push-state*|-Wl,--pop-state*|-Wl,-Bstatic|-Wl,-Bdynamic|-Wl,-z,nopack-relative-relocs) ;;
     *.ll)
       if [[ "$target" == x86_64-macos* ]] && [ -f "$a" ] && grep -q 'sub (i64 ptrtoint (ptr @\.fn_' "$a"; then
