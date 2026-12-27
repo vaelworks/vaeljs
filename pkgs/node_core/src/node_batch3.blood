@@ -6381,8 +6381,18 @@ const _bootPromise = Promise;
 const _bootSpeciesSym = Symbol.species;
 const _isExtensible = Object.isExtensible;
 const _bootTypeError = TypeError;
+const _getOwnPropDesc = Object.getOwnPropertyDescriptor;
+// On V8 the boot Promise is `_TrackedPromiseCtor`, which inherits from the
+// native Promise: deleting its own `[Symbol.species]` still leaves the
+// inherited native getter above it in the chain, so a plain read returns a
+// function. Gating on the own descriptor (captured boot fn) closes that
+// window; gating on non-extensibility keeps normal extensible calls inert
+// on both engines.
 function _assertBootPromiseSpecies() {
-  if (!_isExtensible(_bootPromise) && typeof _bootPromise[_bootSpeciesSym] !== "function") {
+  if (
+    !_isExtensible(_bootPromise) &&
+    (_getOwnPropDesc(_bootPromise, _bootSpeciesSym) === undefined || typeof _bootPromise[_bootSpeciesSym] !== "function")
+  ) {
     throw new _bootTypeError("Promise[Symbol.species] is missing on non-extensible Promise");
   }
 }
