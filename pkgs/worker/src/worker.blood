@@ -46,11 +46,185 @@ priv const BOOTSTRAP_WORKER_POSTMESSAGE_JS: str = r"(function() {
     enumerable: false,
     configurable: false,
   });
+  let __cpDepth = 0;
+  Object.defineProperty(globalThis, Symbol.for('__vael_wt_cp_scope__'), {
+    value: Object.freeze({
+      enter: () => { __cpDepth++; },
+      exit: () => { if (__cpDepth > 0) __cpDepth--; },
+      active: () => __cpDepth > 0,
+    }),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
 })();"
+
+priv const INTERNAL_NODE_CHILD_PROCESS_SPEC: str = "vael:internal/node_child_process"
+
+/// Wraps `node:child_process` inside isolated workers so explicit `options.env`
+/// objects reject empty keys or keys containing `=` / NUL with
+/// `ERR_INVALID_ARG_VALUE` before `node_batch2.blood`'s `_scrubEnvEntry`
+/// silently drops them, while implicit `process.env` inheritance remains
+/// filtered as before.
+priv const WORKER_CHILD_PROCESS_WRAPPER_JS: str = r"import {
+  ChildProcess,
+  spawn as _spawn,
+  exec as _exec,
+  execFile as _execFile,
+  execSync as _execSync,
+  execFileSync as _execFileSync,
+  spawnSync as _spawnSync,
+  fork,
+} from 'vael:internal/node_child_process';
+
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _isArray = Array.isArray;
+const _defineProperty = Object.defineProperty;
+const _getKeys = Object.keys;
+const _fnApply = Function.prototype.apply;
+const _NUL = String.fromCharCode(0);
+const _cpScope = globalThis[Symbol.for('__vael_wt_cp_scope__')];
+
+function _callInCpScope(fn, self, args) {
+  if (!_cpScope) return _fnApply.call(fn, self, args);
+  _cpScope.enter();
+  try {
+    return _fnApply.call(fn, self, args);
+  } finally {
+    _cpScope.exit();
+  }
+}
+
+function _validateExplicitEnv(opts) {
+  if (!opts || typeof opts !== 'object' || _isArray(opts)) return;
+  if (!_hasOwn.call(opts, 'env')) return;
+  const env = opts.env;
+  if (env === undefined || env === null || typeof env !== 'object') return;
+  const keys = _getKeys(env);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (env[k] === undefined) continue;
+    if (k.length === 0 || k.indexOf('=') !== -1 || k.indexOf(_NUL) !== -1) {
+      const err = new TypeError('Invalid environment variable key: keys must be non-empty and must not contain = or null bytes');
+      _defineProperty(err, 'code', { value: 'ERR_INVALID_ARG_VALUE', writable: true, enumerable: true, configurable: true });
+      throw err;
+    }
+  }
+}
+
+export { ChildProcess, fork };
+
+export function spawn(command, args, opts) {
+  const effOpts = _isArray(args) ? opts : args;
+  if (typeof command === 'string') _validateExplicitEnv(effOpts);
+  return _callInCpScope(_spawn, this, arguments);
+}
+
+export function exec(command, opts, cb) {
+  if (typeof command === 'string' && typeof opts !== 'function') _validateExplicitEnv(opts);
+  return _callInCpScope(_exec, this, arguments);
+}
+
+export function execFile(file, args, opts, cb) {
+  let effOpts;
+  if (typeof args === 'function') effOpts = undefined;
+  else if (!_isArray(args)) effOpts = args;
+  else if (typeof opts === 'function') effOpts = undefined;
+  else effOpts = opts;
+  if (typeof file === 'string') _validateExplicitEnv(effOpts);
+  return _callInCpScope(_execFile, this, arguments);
+}
+
+export function execSync(command, opts) {
+  if (typeof command === 'string') _validateExplicitEnv(opts);
+  return _callInCpScope(_execSync, this, arguments);
+}
+
+export function spawnSync(program, args, opts) {
+  const effOpts = _isArray(args) ? opts : args;
+  if (typeof program === 'string') _validateExplicitEnv(effOpts);
+  return _callInCpScope(_spawnSync, this, arguments);
+}
+
+export function execFileSync(program, args, opts) {
+  const effOpts = _isArray(args) ? opts : args;
+  if (typeof program === 'string') _validateExplicitEnv(effOpts);
+  return _callInCpScope(_execFileSync, this, arguments);
+}
+
+const _cpDefault = {
+  ChildProcess,
+  spawn,
+  exec,
+  execFile,
+  execSync,
+  execFileSync,
+  spawnSync,
+  fork,
+};
+
+try {
+  const _cpReg = globalThis.__vaelNodeBuiltins || (globalThis.__vaelNodeBuiltins = {});
+  _cpReg['node:child_process'] = _cpDefault;
+  _cpReg['child_process'] = _cpDefault;
+  const _cpRegSym = Symbol.for('__vael_node_builtins__');
+  let _cpSymReg = globalThis[_cpRegSym];
+  if (!_cpSymReg || typeof _cpSymReg !== 'object') {
+    _cpSymReg = {};
+    try {
+      _defineProperty(globalThis, _cpRegSym, { value: _cpSymReg, writable: true, configurable: true, enumerable: false });
+    } catch {
+      globalThis[_cpRegSym] = _cpSymReg;
+    }
+  }
+  _cpSymReg['node:child_process'] = _cpDefault;
+  _cpSymReg['child_process'] = _cpDefault;
+} catch {}
+
+export default _cpDefault;"
 
 priv const MAX_U64_DIV_10: u64 = 1_844_674_407_370_955_161u64
 priv const MAX_U64_MOD_10: u64 = 5u64
 priv const MAX_U64: u64 = 18_446_744_073_709_551_615u64
+
+/// Extracts the effective `maxOldGenerationSizeMb` heap limit (in bytes) from the
+/// worker meta JSON (`worker_data_json`) produced by `node:worker_threads`.
+/// Returns 0 (no limit) when the key is absent or malformed; the JS layer has
+/// already applied the engine floor, and the 64 KiB minimum is re-applied here
+/// so direct `run_worker` callers cannot set a sub-floor limit either.
+priv fn worker_memory_limit_bytes(meta_json: str) -> u64 {
+    if meta_json.is_empty() {
+        return 0
+    }
+    // Parse the meta JSON properly and read only
+    // `resourceLimits.maxOldGenerationSizeMb`. A raw text search could match
+    // an unrelated earlier key with the same name (e.g. an `env` entry named
+    // `maxOldGenerationSizeMb`) instead of the nested resourceLimits value.
+    let parsed = std.json.Value.parse(meta_json) catch {
+        std.json.Bad { .. } => return 0,
+    }
+    let limits = parsed.get("resourceLimits") catch {
+        NotFound { .. } => return 0,
+    }
+    let mb_val = limits.get("maxOldGenerationSizeMb") catch {
+        NotFound { .. } => return 0,
+    }
+    let fv_opt: Option<f64> = mb_val.as_f64()
+    if fv_opt is .Some(fv) {
+        if !(fv == fv) || fv <= 0.0 {
+            return 0
+        }
+        let bytes = fv * 1048576.0
+        if bytes < 65536.0 {
+            return 65536u64
+        }
+        if bytes >= 18446744073709551615.0 {
+            return MAX_U64
+        }
+        return bytes.to_u64()
+    }
+    0
+}
 
 priv fn fail_result(msg: str) -> WorkerResult {
     WorkerResult {
@@ -130,6 +304,11 @@ pub fn run_worker(cfg: WorkerConfig) -> WorkerResult needs { vaeljs.quickjs.Nati
     }
     defer rt.close()
 
+    let mem_limit = worker_memory_limit_bytes(cfg.worker_data_json)
+    if mem_limit > 0u64 {
+        rt.set_memory_limit(mem_limit)
+    }
+
     let ctx = rt.new_context() catch {
         e => return fail_result(std.text.show(e)),
     }
@@ -163,8 +342,17 @@ pub fn run_worker(cfg: WorkerConfig) -> WorkerResult needs { vaeljs.quickjs.Nati
     }
     let node_mods = vaeljs.node_core.all_node_modules()
     for nm in node_mods {
-        rt.register_module(nm.specifier, nm.source) catch {
-            e => return fail_result(std.text.show(e)),
+        if nm.specifier == "node:child_process" {
+            rt.register_module(INTERNAL_NODE_CHILD_PROCESS_SPEC, nm.source) catch {
+                e => return fail_result(std.text.show(e)),
+            }
+            rt.register_module(nm.specifier, WORKER_CHILD_PROCESS_WRAPPER_JS) catch {
+                e => return fail_result(std.text.show(e)),
+            }
+        } else {
+            rt.register_module(nm.specifier, nm.source) catch {
+                e => return fail_result(std.text.show(e)),
+            }
         }
     }
 

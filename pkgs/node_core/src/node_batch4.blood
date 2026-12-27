@@ -15519,6 +15519,125 @@ function _checkStrWireBudget(s) {
 }
 const _transferredPorts = new Map();
 let _nextPortBridgeId = 1;
+const _workerEnvStore = new Map();
+const _wtOpCache = new Map();
+let _wtOpSeq = 0;
+let _wtOpFrozen = false;
+let _wtReadMissed = false;
+const _wtLaunchDirs = new Set();
+const _wtCpScope = globalThis[Symbol.for("__vael_wt_cp_scope__")];
+const _wtCpActive = (_wtCpScope && typeof _wtCpScope.active === "function") ? _wtCpScope.active : null;
+const _WT_LAUNCH_ARTIFACT_RELS = new Set([
+  "main.mjs",
+  "sig/signals",
+  "stdout",
+  "stderr",
+  "stdin-data",
+  "sup.sh",
+  "sup-sync.sh",
+]);
+function _isTrackedLaunchDir(p, dirs) {
+  return typeof p === "string" && dirs && _setHas(dirs, p);
+}
+function _isLaunchArtifactPath(p, dirs) {
+  if (typeof p !== "string" || !dirs || dirs.size === 0) return false;
+  let hit = false;
+  _setForEach(dirs, (d) => {
+    if (hit) return;
+    const prefix = d + "/";
+    if (p.indexOf(prefix) === 0 && _setHas(_WT_LAUNCH_ARTIFACT_RELS, p.slice(prefix.length))) {
+      hit = true;
+    }
+  });
+  return hit;
+}
+const _workerPendingPortMsgs = [];
+const _bridgedPortById = new Map();
+function _isValidVaelEnvKey(k) {
+  return typeof k === "string" && k.length > 0 && k.indexOf("=") === -1 && k.indexOf(String.fromCharCode(0)) === -1;
+}
+function _workerEnvEffectiveGet(prop) {
+  if (typeof prop !== "string") return undefined;
+  try {
+    const v = _osEnv.get(prop);
+    if (v !== undefined) return v;
+  } catch {}
+  if (!_isValidVaelEnvKey(prop)) return _mapGet(_workerEnvStore, prop);
+  return undefined;
+}
+function _applyPendingPortDeliveries(port) {
+  if (!port || !(port._bridgeId > 0)) return;
+  for (let i = 0; i < _workerPendingPortMsgs.length; i++) {
+    const entry = _workerPendingPortMsgs[i];
+    if (entry && entry[0] === port._bridgeId) {
+      _workerPendingPortMsgs.splice(i, 1);
+      i--;
+      _pushSafe(port._queue, entry[1]);
+      _schedulePump(port);
+    }
+  }
+}
+function _wtHostExecPath() {
+  const ep = _process && typeof _process.execPath === "string" ? _process.execPath : "";
+  if (ep && (ep.indexOf("/") !== -1 || ep.indexOf(String.fromCharCode(92)) !== -1)) return ep;
+  try {
+    if (_workerMeta && typeof _workerMeta.execPath === "string" && _workerMeta.execPath) return _workerMeta.execPath;
+    if (_workerMeta && Array.isArray(_workerMeta.argv) && typeof _workerMeta.argv[0] === "string" && _workerMeta.argv[0]) return _workerMeta.argv[0];
+  } catch {}
+  return ep || "vjs-lite";
+}
+function _wtResourceFloorMb() {
+  try {
+    const e = globalThis.Vael && globalThis.Vael.engine;
+    if (e === "vael-lite") return 65536 / (1024 * 1024);
+    if (e === "vael") return 8;
+  } catch {}
+  try {
+    const e = _workerMeta && _workerMeta.engine;
+    if (e === "vael-lite") return 65536 / (1024 * 1024);
+    if (e === "vael") return 8;
+  } catch {}
+  return null;
+}
+function _wtWalkBridgePorts(val, seen, out) {
+  if (!val || typeof val !== "object") return;
+  if (_setHas(seen, val)) return;
+  _setAdd(seen, val);
+  if (val instanceof MessagePort) {
+    if (val._bridgeId > 0) _pushSafe(out, val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) _wtWalkBridgePorts(val[i], seen, out);
+    return;
+  }
+  if (val instanceof Map) {
+    _mapForEach(val, (v, k) => { _wtWalkBridgePorts(k, seen, out); _wtWalkBridgePorts(v, seen, out); });
+    return;
+  }
+  if (val instanceof Set) {
+    _setForEach(val, (v) => _wtWalkBridgePorts(v, seen, out));
+    return;
+  }
+  const keys = Object.keys(val);
+  for (let i = 0; i < keys.length; i++) _wtWalkBridgePorts(val[keys[i]], seen, out);
+}
+function _wtRegisterBridgedPorts(owner, val) {
+  if (!owner) return false;
+  if (!owner._seenBridgePids) owner._seenBridgePids = new Set();
+  if (!owner._workerBridgedPorts) owner._workerBridgedPorts = new Map();
+  const found = [];
+  try { _wtWalkBridgePorts(val, new Set(), found); } catch { return false; }
+  for (let i = 0; i < found.length; i++) {
+    if (_setHas(owner._seenBridgePids, found[i]._bridgeId)) return true;
+  }
+  for (let i = 0; i < found.length; i++) {
+    _setAdd(owner._seenBridgePids, found[i]._bridgeId);
+    _mapSet(owner._workerBridgedPorts, found[i]._bridgeId, found[i]);
+    if (!found[i]._bridgeWorker) found[i]._bridgeWorker = owner;
+  }
+  return false;
+}
 
 function _escapeJsonStr(s) {
   let out = '"';
@@ -15583,6 +15702,43 @@ _defineProp(_wtCleanCtor, Symbol.species, { value: _wtPromiseCtor, writable: fal
 const _wtResolved = _wtPromiseResolve.call(_wtPromiseCtor, undefined);
 _defineProp(_wtResolved, "constructor", { value: _wtCleanCtor, writable: false, enumerable: false, configurable: false });
 const _wtPlainQueueMicrotask = typeof globalThis.queueMicrotask === "function" ? globalThis.queueMicrotask : null;
+const _wtOrigVaelOp = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+const _wtOpApply = Function.prototype.apply;
+const _wtPerfNowOrig = (globalThis.performance && typeof globalThis.performance.now === "function")
+  ? _rawCall.bind(globalThis.performance.now)
+  : null;
+function _wtEnsureSafeVaelOp() {
+  try {
+    const cur = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
+    if (!cur || cur.__vaelWtOpSafe) return;
+    const orig = cur === _wtOrigVaelOp ? cur : cur;
+    const _wtSafeVaelOp = function () {
+      let prevApply;
+      let swapped = false;
+      try {
+        prevApply = Function.prototype.apply;
+        if (prevApply !== _wtOpApply) {
+          Function.prototype.apply = _wtOpApply;
+          swapped = true;
+        }
+      } catch {}
+      try {
+        return _fnCall(_wtOpApply, orig, undefined, arguments);
+      } finally {
+        if (swapped) {
+          try { Function.prototype.apply = prevApply; } catch {}
+        }
+      }
+    };
+    try { _defineProp(_wtSafeVaelOp, "__vaelWtOpSafe", { value: true, writable: false, enumerable: false, configurable: true }); } catch {}
+    try {
+      _defineProp(globalThis, "__vael_op", { value: _wtSafeVaelOp, writable: true, enumerable: false, configurable: true });
+    } catch {
+      globalThis.__vael_op = _wtSafeVaelOp;
+    }
+  } catch {}
+}
+_wtEnsureSafeVaelOp();
 function _wtMicrotask(fn) {
   try {
     const b = globalThis[Symbol.for("vael.als.contextBridge")];
@@ -15642,7 +15798,7 @@ _WT_VIEW_CTORS.DataView = DataView;
 function _bytesToB64(u8) {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   let out = "";
-  const len = u8.length;
+  const len = u8.byteLength;
   for (let i = 0; i < len; i += 3) {
     const a = u8[i];
     const b = i + 1 < len ? u8[i + 1] : 0;
@@ -15770,7 +15926,7 @@ function _wtEncode(val, transferList, portRegistry = null) {
       }
       const bIdx = encBuf(v.buffer);
       const tName = v instanceof DataView ? "DataView" : (v.constructor && v.constructor.name) || "Uint8Array";
-      return { __vt: "v", t: tName, b: bIdx, o: v.byteOffset, l: v instanceof DataView ? v.byteLength : v.length };
+      return { __vt: "v", t: tName, b: bIdx, o: v.byteOffset, l: v instanceof DataView ? v.byteLength : v.byteLength / ((v.constructor && v.constructor.BYTES_PER_ELEMENT) || 1) };
     }
     if (v instanceof Date) {
       const t = v.getTime();
@@ -15816,7 +15972,16 @@ function _wtEncode(val, transferList, portRegistry = null) {
   for (let i = 0; i < stagedPorts.length; i++) {
     const pid = stagedPorts[i][0];
     const p = stagedPorts[i][1];
-    if (p._peer) _mapSet(portRegistry || _transferredPorts, pid, p._peer);
+    if (p._peer) {
+      _mapSet(portRegistry || _transferredPorts, pid, p._peer);
+      try {
+        p._peer._bridgeId = pid;
+        _applyPendingPortDeliveries(p._peer);
+        if (_inWorkerCtx && (p._peer._started || typeof p._peer._onmessage === "function")) {
+          _sendWorkerCtrl(_safeJsonStr({ __vael_wt_listening: true, __vael_wt_tok: _workerCtrlNonce }));
+        }
+      } catch {}
+    }
   }
   for (let i = 0; i < transfers.length; i++) {
     const item = transfers[i];
@@ -15936,6 +16101,8 @@ function _wtDecode(wire) {
     if (tag === "mp") {
       const mp = new MessagePort(_kMessagePortCtor);
       mp._bridgeId = typeof v.id === "number" ? v.id : 0;
+      try { _mapSet(_bridgedPortById, mp._bridgeId, mp); } catch {}
+      _applyPendingPortDeliveries(mp);
       return mp;
     }
     if (tag === "ref") return _mapGet(refs, v.id);
@@ -15981,8 +16148,8 @@ function _makeEnvLimitErr(msg) {
   return err;
 }
 
-function _makeWorkerEnvProxy(initialObj) {
-  const store = new Map();
+function _makeWorkerEnvProxy(initialObj, sharedStore) {
+  const store = sharedStore || new Map();
   if (initialObj && typeof initialObj === "object") {
     const keys = Object.keys(initialObj);
     for (let i = 0; i < keys.length; i++) {
@@ -15992,38 +16159,54 @@ function _makeWorkerEnvProxy(initialObj) {
   return new Proxy(Object.create(null), {
     get(_t, prop) {
       if (typeof prop !== "string") return undefined;
-      return _mapGet(store, prop);
+      return _workerEnvEffectiveGet(prop);
     },
     set(_t, prop, value) {
       if (typeof prop !== "string") return false;
       const s = String(value);
       if (s.length > _MAX_ENV_VAL_BYTES) throw _makeEnvLimitErr("Environment variable value exceeds 1 MiB limit");
       _mapSet(store, prop, s);
+      try { _osEnv.set(prop, s); } catch {}
       return true;
     },
     deleteProperty(_t, prop) {
       if (typeof prop !== "string") return true;
       _mapDel(store, prop);
+      try { _osEnv.remove(prop); } catch {}
       return true;
     },
     has(_t, prop) {
       if (typeof prop !== "string") return false;
-      return _mapHas(store, prop);
+      return _workerEnvEffectiveGet(prop) !== undefined;
     },
     ownKeys() {
       const out = [];
-      _mapForEach(store, (_v, k) => { out.push(k); });
+      const seenKeys = new Set();
+      _mapForEach(store, (_v, k) => {
+        if (_workerEnvEffectiveGet(k) !== undefined && !_setHas(seenKeys, k)) { _setAdd(seenKeys, k); _pushSafe(out, k); }
+      });
+      try {
+        const overlay = _osEnv.toObject();
+        if (overlay && typeof overlay === "object") {
+          for (const k of Object.keys(overlay)) {
+            if (!_setHas(seenKeys, k)) { _setAdd(seenKeys, k); _pushSafe(out, k); }
+          }
+        }
+      } catch {}
       return out;
     },
     getOwnPropertyDescriptor(_t, prop) {
-      if (typeof prop !== "string" || !_mapHas(store, prop)) return undefined;
-      return { value: _mapGet(store, prop), writable: true, enumerable: true, configurable: true };
+      if (typeof prop !== "string") return undefined;
+      const v = _workerEnvEffectiveGet(prop);
+      if (v === undefined) return undefined;
+      return { value: v, writable: true, enumerable: true, configurable: true };
     },
     defineProperty(_t, prop, desc) {
       if (typeof prop !== "string") throw new TypeError("invalid env key");
       const s = String(desc.value);
       if (s.length > _MAX_ENV_VAL_BYTES) throw _makeEnvLimitErr("Environment variable value exceeds 1 MiB limit");
       _mapSet(store, prop, s);
+      try { _osEnv.set(prop, s); } catch {}
       return true;
     },
   });
@@ -16097,7 +16280,190 @@ if (_inWorkerCtx) {
           for (let i = 0; i < rawWd.argv.length; i++) _process.argv.push(rawWd.argv[i]);
         }
         _process.execArgv = Array.isArray(rawWd.execArgv) ? rawWd.execArgv.slice() : [];
-        _process.env = _makeWorkerEnvProxy(rawWd.env || {});
+        {
+          const _wtExec = (typeof rawWd.execPath === "string" && rawWd.execPath)
+            ? rawWd.execPath
+            : (Array.isArray(rawWd.argv) && typeof rawWd.argv[0] === "string" && rawWd.argv[0] ? rawWd.argv[0] : null);
+          if (_wtExec) {
+            try { _process.execPath = _wtExec; } catch {}
+            try {
+              if (globalThis.process && typeof globalThis.process === "object" && globalThis.process !== _process) {
+                globalThis.process.execPath = _wtExec;
+              }
+            } catch {}
+          }
+        }
+        _process.env = _makeWorkerEnvProxy(rawWd.env || {}, _workerEnvStore);
+        // Explicit `node:child_process` `options.env` keys are validated by the
+        // worker module wrapper in `pkgs/worker/src/worker.blood` before
+        // `node_batch2.blood`'s `_scrubEnvEntry` runs (no global Object.keys
+        // patch and no stack-text sniffing).
+        if (Array.isArray(rawWd.launchDirs)) {
+          for (let i = 0; i < rawWd.launchDirs.length; i++) {
+            if (typeof rawWd.launchDirs[i] === "string" && rawWd.launchDirs[i].length > 0) {
+              _setAdd(_wtLaunchDirs, rawWd.launchDirs[i]);
+            }
+          }
+        }
+        if (Array.isArray(rawWd.opResults)) {
+          for (let i = 0; i < rawWd.opResults.length; i++) {
+            if (rawWd.opResults[i] !== null && rawWd.opResults[i] !== undefined) {
+              _mapSet(_wtOpCache, i, rawWd.opResults[i]);
+            }
+          }
+        }
+        try {
+          _defineProp(globalThis, "__vael_op", {
+            value: function _wtWorkerEnvOp(op, a1, a2, a3) {
+              if (op === 11) {
+                const k = String(a1);
+                if (!_isValidVaelEnvKey(k)) return "";
+                const v = _mapGet(_workerEnvStore, k);
+                return v === undefined ? "" : v;
+              }
+              if (op === 12) {
+                const k = String(a1);
+                return _isValidVaelEnvKey(k) && _mapHas(_workerEnvStore, k);
+              }
+              if (op === 44) return false;
+              if (op === 15) {
+                try { return _wtPerfNowOrig ? _fnCall(_wtPerfNowOrig, globalThis.performance) : Date.now(); } catch { return Date.now(); }
+              }
+              if (op === 13) return "";
+              if (op === 8 && _isLaunchArtifactPath(a1, _wtLaunchDirs)) {
+                // Internal spawn launch artifacts (fixed filenames created
+                // directly under a tracked mkdtemp `.../vael-child-*` dir)
+                // must be rewritten on every replay turn: they are re-read
+                // by the supervisor shell and the poll timer across turns,
+                // and volatile reads elsewhere in spawn launch (e.g.
+                // /proc/self/status) shift seq allocation. The parent dedups
+                // identical launch writes (static content per launch) and
+                // suppresses launch-write errors only for these tracked
+                // artifacts. All user paths—including paths containing
+                // "vael-child-"—use the sequence-indexed replay path below.
+                const wtFs = globalThis[Symbol.for("__vael_wt_fs_bridge__")];
+                if (typeof wtFs === "function") {
+                  if (typeof a2 === "string" && a2.length > 32768) {
+                    const err = new Error("EFBIG: file too large for worker fs bridge, write '" + String(a1) + "'");
+                    err.code = "EFBIG";
+                    throw err;
+                  }
+                  wtFs("writeFile", a1, a2);
+                  return undefined;
+                }
+              }
+              if (op === 7 || op === 9 || op === 8 || op === 10 || op === 17 || op === 39) {
+                // Op 8 writes use the same sequence-indexed replay cache
+                // as the other non-read ops: each call gets its own seq,
+                // so repeated writes to the same path (A -> B -> A) each
+                // execute on the host exactly once, and a host write
+                // error is rethrown here on replay instead of being
+                // reported as success. Oversized direct writes stay a
+                // local EFBIG (the fs layer chunks large contents into
+                // <=32768 op 8 calls plus op 17 appends); throwing before
+                // seq allocation keeps seq numbering identical on replay.
+                if (op === 8 && typeof a2 === "string" && a2.length > 32768) {
+                  const err = new Error("EFBIG: file too large for worker fs bridge, write '" + String(a1) + "'");
+                  err.code = "EFBIG";
+                  throw err;
+                }
+                const seq = _wtOpSeq++;
+                const callArgs = [];
+                for (let i = 0; i < arguments.length; i++) _pushSafe(callArgs, arguments[i]);
+                let callKey = null;
+                try { callKey = _safeJsonStr(callArgs); } catch {}
+                if (_mapHas(_wtOpCache, seq)) {
+                  const entry = _mapGet(_wtOpCache, seq);
+                  if (entry && entry[2] === callKey) {
+                    if (entry[0] === 1) {
+                      const v = entry[1];
+                      return (v && typeof v === "object" && v.__wt_undef === 1) ? undefined : v;
+                    }
+                    throw new Error(entry && entry[1] !== undefined ? String(entry[1]) : "worker host op failed");
+                  }
+                }
+                if (_wtOpFrozen) {
+                  // Reads in a frozen turn keep the batched-read behavior:
+                  // they are not sent and their placeholder is never
+                  // delivered (the queued non-read op already forces a
+                  // host replay, where the read is executed for real).
+                  if (op === 7) return "0";
+                  if (op === 9) return false;
+                  // This replay turn already yielded for an earlier uncached
+                  // non-read op and user code caught that yield. Never
+                  // fabricate a result for a later non-read op in the same
+                  // turn: stop the turn again so the host replay reaches
+                  // this op and returns its real result.
+                  try {
+                    _sendWorkerCtrl(_safeJsonStr({ __vael_wt_yield: true, __vael_wt_tok: _workerCtrlNonce }));
+                  } catch {}
+                  const _frozenErr = new Error("__VAEL_WT_YIELD__");
+                  _frozenErr.__vaelWtYield = true;
+                  throw _frozenErr;
+                }
+                if (op !== 7 && op !== 9 && _wtReadMissed) {
+                  // An earlier read (op 7/9) in this turn missed the replay
+                  // cache and returned a placeholder. Do not queue a
+                  // side-effecting op at a placeholder-shifted seq (which
+                  // can launch child processes twice or run rm early); yield
+                  // so the host resolves the queued reads first.
+                  try {
+                    _sendWorkerCtrl(_safeJsonStr({ __vael_wt_yield: true, __vael_wt_tok: _workerCtrlNonce }));
+                  } catch {}
+                  const _readMissErr = new Error("__VAEL_WT_YIELD__");
+                  _readMissErr.__vaelWtYield = true;
+                  throw _readMissErr;
+                }
+                if (op === 7 || op === 9) _wtReadMissed = true;
+                else _wtOpFrozen = true;
+                {
+                  const reqArgs = callArgs;
+                  const isLaunchReq = op === 39 && a1 === "mkdtemp" && typeof a2 === "string" && a2.slice(-12) === "/vael-child-" && !!(_wtCpActive && _wtCpActive());
+                  try {
+                    const reqMsg = isLaunchReq
+                      ? { __vael_wt_op_req: true, __vael_wt_tok: _workerCtrlNonce, seq: seq, op: op, args: reqArgs, isLaunch: true }
+                      : { __vael_wt_op_req: true, __vael_wt_tok: _workerCtrlNonce, seq: seq, op: op, args: reqArgs };
+                    _sendWorkerCtrl(_safeJsonStr(reqMsg));
+                  } catch {}
+                }
+                if (op === 7) return "0";
+                if (op === 9) return false;
+                // Uncached non-read op (8/10/17/39): stop this replay turn
+                // instead of fabricating a result. The host executes the
+                // queued op, then replays the turn, where the cached real
+                // result (or error) is returned above.
+                try {
+                  _sendWorkerCtrl(_safeJsonStr({ __vael_wt_yield: true, __vael_wt_tok: _workerCtrlNonce }));
+                } catch {}
+                const _yieldErr = new Error("__VAEL_WT_YIELD__");
+                _yieldErr.__vaelWtYield = true;
+                throw _yieldErr;
+              }
+              if (op === 16) {
+                const waitMs = Math.min(100, Math.max(0, Number(a1) || 0));
+                const endAt = Date.now() + waitMs;
+                while (Date.now() < endAt) {}
+                return undefined;
+              }
+              if (op === 9) return false;
+              if (op === 39) {
+                if (a1 === "rename") {
+                  const wtFs = globalThis[Symbol.for("__vael_wt_fs_bridge__")];
+                  if (typeof wtFs === "function") {
+                    wtFs("rename", a2, a3);
+                    return undefined;
+                  }
+                }
+                if (a1 === "access") return undefined;
+                throw new TypeError("__vael_op is not available inside a worker");
+              }
+              throw new TypeError("__vael_op is not available inside a worker");
+            },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        } catch {}
         _process.chdir = function chdir() {
           const err = new Error("process.chdir() is not supported inside a Worker");
           err.code = "ERR_WORKER_UNSUPPORTED_OPERATION";
@@ -16366,7 +16732,17 @@ class _ParentPortShim extends EventEmitter {
         });
       } catch (err) {
         if (err && err.__vaelWtYield === true) return;
-        throw err;
+        try {
+          _sendWorkerCtrl(_safeJsonStr({
+            __vael_wt_listener_error: true,
+            __vael_wt_tok: _workerCtrlNonce,
+            name: err && err.name ? String(err.name) : "Error",
+            message: err && err.message ? String(err.message) : String(err),
+            stack: err && typeof err.stack === "string" ? err.stack : "",
+          }));
+        } catch {}
+        this._shimClosed = true;
+        return;
       }
     }
   }
@@ -16600,7 +16976,7 @@ function _cloneForTransfer(msg, transfers) {
       if (_setHas(transferSet, v.buffer)) {
         const byteOffset = v.byteOffset;
         const byteLength = v.byteLength;
-        const len = v instanceof DataView ? byteLength : v.length;
+        const len = v instanceof DataView ? byteLength : byteLength / ((v.constructor && v.constructor.BYTES_PER_ELEMENT) || 1);
         const nb = seen.has(v.buffer) ? seen.get(v.buffer) : structuredClone(v.buffer, { transfer: [v.buffer] });
         seen.set(v.buffer, nb);
         return new v.constructor(nb, byteOffset, len);
@@ -16679,12 +17055,17 @@ export class MessagePort extends EventEmitter {
         self._onmessage = fn;
         if (typeof fn === "function") {
           self._started = true;
+          _applyPendingPortDeliveries(self);
+          if (_inWorkerCtx && self._bridgeId > 0) {
+            try { _sendWorkerCtrl(_safeJsonStr({ __vael_wt_listening: true, __vael_wt_tok: _workerCtrlNonce })); } catch {}
+          }
           _schedulePump(self);
         }
       },
     });
   }
   postMessage(msg, transferList) {
+    _wtEnsureSafeVaelOp();
     if (this._detached) throw _mpDataCloneErr("MessagePort is detached");
     if (this._closed) {
       const err = new Error("MessagePort is closed");
@@ -16697,9 +17078,25 @@ export class MessagePort extends EventEmitter {
         _sendWorkerCtrl(_safeJsonStr({ __vael_wt_port_msg: true, __vael_wt_tok: _workerCtrlNonce, id: this._bridgeId, data: encoded }));
         return;
       }
-      const err = new Error("Worker-to-main MessagePort back-channel is not implemented");
-      err.code = "ERR_NOT_IMPLEMENTED";
-      throw err;
+      const owner = this._bridgeWorker;
+      if (!owner || owner._terminated || owner._exited) return;
+      if (!owner._pendingPortMsgs) owner._pendingPortMsgs = [];
+      if (!owner._transferredPorts) owner._transferredPorts = new Map();
+      const encoded = _wtEncode(msg, transferList, owner._transferredPorts);
+      try {
+        _mapForEach(owner._transferredPorts, (peer) => {
+          if (peer && !peer._bridgeWorker) peer._bridgeWorker = owner;
+        });
+      } catch {}
+      _pushSafe(owner._pendingPortMsgs, [this._bridgeId, encoded]);
+      if (owner._ranInitial && owner._listening) {
+        _wtMicrotask(() => {
+          if (!owner._terminated && !owner._exited && owner._pendingPortMsgs.length > 0) {
+            owner._runTurn();
+          }
+        });
+      }
+      return;
     }
     const peer = this._peer;
     if (!peer || peer._closed) return;
@@ -16730,6 +17127,7 @@ export class MessagePort extends EventEmitter {
   }
   start() {
     this._started = true;
+    _applyPendingPortDeliveries(this);
     _schedulePump(this);
   }
   ref() { this._refed = true; return this; }
@@ -16751,6 +17149,7 @@ export class MessagePort extends EventEmitter {
 
 export class MessageChannel {
   constructor() {
+    _wtEnsureSafeVaelOp();
     this.port1 = new MessagePort(_kMessagePortCtor);
     this.port2 = new MessagePort(_kMessagePortCtor);
     this.port1._peer = this.port2;
@@ -16766,6 +17165,19 @@ if (_inWorkerCtx && _workerMeta && _workerMeta.__vael_wt_env === true) {
     if (Array.isArray(_workerMeta.inbox)) {
       for (let i = 0; i < _workerMeta.inbox.length; i++) {
         _pushSafe(_workerInitialInbox, _wtDecode(_workerMeta.inbox[i]));
+      }
+    }
+    if (Array.isArray(_workerMeta.portInbox)) {
+      for (let i = 0; i < _workerMeta.portInbox.length; i++) {
+        const entry = _workerMeta.portInbox[i];
+        if (!entry) continue;
+        const pid = entry[0];
+        const decodedMsg = _wtDecode(entry[1]);
+        _pushSafe(_workerPendingPortMsgs, [pid, decodedMsg]);
+        const bp = _mapGet(_bridgedPortById, pid);
+        if (bp) _applyPendingPortDeliveries(bp);
+        const retained = _mapGet(_transferredPorts, pid);
+        if (retained) _applyPendingPortDeliveries(retained);
       }
     }
   } catch {
@@ -16855,7 +17267,7 @@ function _bcFastClone(val, budgetOut) {
       if (v.byteLength > 0) new Uint8Array(nb).set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
       const out = v instanceof DataView
         ? new DataView(nb, 0, v.byteLength)
-        : new ((v.constructor && _hasOwn(_WT_VIEW_CTORS, v.constructor.name)) ? _WT_VIEW_CTORS[v.constructor.name] : Uint8Array)(nb, 0, v.length);
+        : new ((v.constructor && _hasOwn(_WT_VIEW_CTORS, v.constructor.name)) ? _WT_VIEW_CTORS[v.constructor.name] : Uint8Array)(nb, 0, v.byteLength / ((v.constructor && v.constructor.BYTES_PER_ELEMENT) || 1));
       _mapSet(seen, v, out);
       return out;
     }
@@ -16941,6 +17353,7 @@ function _deliverBroadcastLocal(channelName, wireData, excludePeer) {
 export class BroadcastChannel extends EventEmitter {
   constructor(name) {
     super();
+    _wtEnsureSafeVaelOp();
     const chName = String(name);
     let set = _mapGet(_broadcastChannels, chName);
     if (!set) {
@@ -17017,6 +17430,7 @@ export class BroadcastChannel extends EventEmitter {
     _workerInitialBcInbox = remaining;
   }
   postMessage(msg) {
+    _wtEnsureSafeVaelOp();
     if (this._closed) {
       const err = new Error("BroadcastChannel is closed");
       err.code = "ERR_INVALID_STATE";
@@ -17395,6 +17809,7 @@ function _prepareWorkerCode(code, isMod) {
 export class Worker extends EventEmitter {
   constructor(filename, options = {}) {
     super();
+    _wtEnsureSafeVaelOp();
     const isConfinedFn = globalThis[Symbol.for("__vael_cjs_is_confined__")];
     if (typeof isConfinedFn === "function") {
       let stk = "";
@@ -17501,6 +17916,12 @@ export class Worker extends EventEmitter {
     this._ranInitial = false;
     this._listening = false;
     this._parentMessages = [];
+    this._pendingPortMsgs = [];
+    this._opResults = [];
+    this._launchDirs = new Set();
+    this._removedLaunchDirs = new Set();
+    this._workerBridgedPorts = new Map();
+    this._seenBridgePids = new Set();
     this._pendingOutMsgs = [];
     this._bcInbox = [];
     this._bcSubs = new Set();
@@ -17514,23 +17935,34 @@ export class Worker extends EventEmitter {
 
     const appliedLimits = Object.assign({}, resourceLimits);
     if (options.resourceLimits) {
+      const floorMb = _wtResourceFloorMb();
       for (const k of Object.keys(options.resourceLimits)) {
         const req = options.resourceLimits[k];
+        let applied;
         if (typeof appliedLimits[k] === "number") {
-          appliedLimits[k] = Math.min(appliedLimits[k], req);
+          applied = Math.min(appliedLimits[k], req);
         } else {
-          appliedLimits[k] = req;
+          applied = req;
         }
+        if (k === "maxOldGenerationSizeMb" && floorMb !== null) {
+          applied = Math.max(applied, floorMb);
+        }
+        appliedLimits[k] = applied;
       }
     }
     this.resourceLimits = appliedLimits;
+    try {
+      _mapForEach(this._transferredPorts, (peer) => {
+        if (peer && !peer._bridgeWorker) peer._bridgeWorker = this;
+      });
+    } catch {}
 
     const code = isEval ? resolvedFilename : String(globalThis.__vael_op(7, resolvedFilename));
     const fname = isEval ? (options.filename || "worker.js") : (resolvedFilename.startsWith("file://") ? resolvedFilename : "file://" + resolvedFilename);
     const isMod = Boolean(options.isModule || fname.endsWith(".mjs") || fname.endsWith(".mts") || code.indexOf("import ") !== -1 || code.indexOf("import{") !== -1 || code.indexOf("export ") !== -1 || code.indexOf("export{") !== -1);
 
     const workerArgv = [
-      String(_process && _process.execPath ? _process.execPath : "vjs-lite"),
+      String(_wtHostExecPath()),
       isEval ? "[worker eval]" : resolvedFilename,
     ];
     if (Array.isArray(options.argv)) {
@@ -17595,7 +18027,11 @@ export class Worker extends EventEmitter {
     }
     return res;
   }
-  _buildMetaJson(inbox, bcInbox) {
+  _buildMetaJson(inbox, bcInbox, portInbox) {
+    const launchDirs = [];
+    if (this._launchDirs) {
+      _setForEach(this._launchDirs, (d) => { _pushSafe(launchDirs, d); });
+    }
     return _safeJsonStr({
       __vael_wt_env: true,
       nonce: this._ctrlNonce,
@@ -17604,12 +18040,17 @@ export class Worker extends EventEmitter {
       threadId: this.threadId,
       depth: this._depth,
       argv: this._workerArgv,
+      execPath: this._workerArgv && this._workerArgv[0] ? this._workerArgv[0] : _wtHostExecPath(),
+      engine: (globalThis.Vael && globalThis.Vael.engine) || (_workerMeta && _workerMeta.engine) || null,
       execArgv: this._workerExecArgv,
       env: this._envSnap,
       envData: this._envDataSnap,
       resourceLimits: this.resourceLimits,
       inbox: inbox,
       bcInbox: bcInbox,
+      portInbox: portInbox || [],
+      opResults: this._opResults || [],
+      launchDirs: launchDirs,
       nestedResults: this._nestedResults,
       timeOrigin: (typeof globalThis.performance === "object" && globalThis.performance && typeof globalThis.performance.timeOrigin === "number")
         ? globalThis.performance.timeOrigin
@@ -17630,12 +18071,19 @@ export class Worker extends EventEmitter {
     this.emit("exit", code);
     return code;
   }
+  _finishExitSoon(code) {
+    if (this._exited) return code;
+    _wtMicrotask(() => { this._finishExit(code); });
+    return code;
+  }
   _runTurn(replayCount = 0) {
     if (this._terminated || this._exited) return 0;
     const inbox = this._parentMessages.splice(0, this._parentMessages.length);
     const bcInbox = this._bcInbox.splice(0, this._bcInbox.length);
-    const metaJson = this._buildMetaJson(inbox, bcInbox);
-    if (typeof globalThis.__vael_op !== "function") {
+    if (!this._pendingPortMsgs) this._pendingPortMsgs = [];
+    const portInbox = this._pendingPortMsgs.splice(0, this._pendingPortMsgs.length);
+    const metaJson = this._buildMetaJson(inbox, bcInbox, portInbox);
+    if (!_wtOrigVaelOp) {
       if (_inWorkerCtx && _origWorkerPostMessage) {
         const cached = _workerNestedResults[this._nestedKey];
         if (cached && typeof cached === "object") {
@@ -17652,8 +18100,29 @@ export class Worker extends EventEmitter {
                   nestedExitCode = typeof parsed.code === "number" ? parsed.code : 0;
                   continue;
                 }
+                if (parsed.__vael_wt_op_req === true) {
+                  continue;
+                }
+                if (parsed.__vael_wt_listener_error === true) {
+                  const le = new Error(parsed.message ? String(parsed.message) : "Worker listener error");
+                  if (parsed.name) le.name = String(parsed.name);
+                  if (parsed.stack) le.stack = String(parsed.stack);
+                  this.emit("error", le);
+                  nestedExitCode = 1;
+                  continue;
+                }
+                if (parsed.__vael_wt_port_msg === true) {
+                  const peer = (this._workerBridgedPorts && _mapGet(this._workerBridgedPorts, parsed.id)) || _mapGet(this._transferredPorts, parsed.id);
+                  if (peer && !peer._closed && !peer._detached) {
+                    _pushSafe(peer._queue, _wtDecode(parsed.data));
+                    _schedulePump(peer);
+                  }
+                  continue;
+                }
                 if (parsed.__vael_wt_msg === true) {
-                  this.emit("message", _wtDecode(parsed.data));
+                  const decodedMsg = _wtDecode(parsed.data);
+                  if (_wtRegisterBridgedPorts(this, decodedMsg)) continue;
+                  this.emit("message", decodedMsg);
                   continue;
                 }
               }
@@ -17663,13 +18132,19 @@ export class Worker extends EventEmitter {
             this.emit("message", m);
           }
           if (nestedExitCode !== null) {
-            return this._finishExit(nestedExitCode);
+            return this._finishExitSoon(nestedExitCode);
           }
           if (!cached.ok) {
-            this.emit("error", new Error(cached.error || "Nested worker failed"));
-            return this._finishExit(1);
+            const isYieldMsg = typeof cached.error === "string" && cached.error.indexOf("__VAEL_WT_YIELD__") !== -1;
+            const limMb = this.resourceLimits && typeof this.resourceLimits.maxOldGenerationSizeMb === "number" ? this.resourceLimits.maxOldGenerationSizeMb : null;
+            const floorMb = _wtResourceFloorMb();
+            const atFloor = limMb !== null && floorMb !== null && limMb <= floorMb;
+            let msg = cached.error || "Nested worker failed";
+            if ((isYieldMsg && atFloor) || (limMb !== null && /out of memory/i.test(String(msg)))) msg = "heap memory limit exceeded";
+            this.emit("error", new Error(msg));
+            return this._finishExitSoon(1);
           }
-          return this._finishExit(0);
+          return this._finishExitSoon(0);
         }
         _sendWorkerCtrl(_safeJsonStr({
           __vael_wt_spawn_nested: true,
@@ -17699,7 +18174,9 @@ export class Worker extends EventEmitter {
     let workerListening = false;
     let workerYielded = false;
     let workerExitCode = null;
+    let workerListenerError = null;
     const nestedReqs = [];
+    const opReqs = [];
     const outMsgs = [];
     const outBcs = [];
     for (const m of res.messages || []) {
@@ -17740,17 +18217,56 @@ export class Worker extends EventEmitter {
           if (typeof parsed.__vael_wt_fs_op === "string") {
             try {
               if (parsed.__vael_wt_fs_op === "writeFile") {
-                globalThis.__vael_op(8, String(parsed.a), String(parsed.b));
+                // Legacy fs-bridge writes (op 8 itself now goes through
+                // the seq-indexed op-req replay above, which executes
+                // each call once and returns host errors to the worker).
+                // Execute every bridge write unconditionally: never
+                // dedup by [path, content], or A -> B -> A would lose
+                // the final A. The one exception is internal spawn
+                // launch artifacts (fixed filenames directly under a
+                // tracked mkdtemp `.../vael-child-*` dir), which external
+                // child processes read across replay turns; rewriting
+                // them every turn would truncate them mid-read, so
+                // identical launch writes are deduped (their content
+                // is static per launch and never written A -> B -> A).
+                const isLaunchPath = _isLaunchArtifactPath(parsed.a, this._launchDirs);
+                if (isLaunchPath) {
+                  if (!this._launchWriteSeen) this._launchWriteSeen = new Set();
+                  const wkey = _safeJsonStr([String(parsed.a), String(parsed.b)]);
+                  if (!_setHas(this._launchWriteSeen, wkey)) {
+                    _setAdd(this._launchWriteSeen, wkey);
+                    globalThis.__vael_op(8, String(parsed.a), String(parsed.b));
+                  }
+                } else {
+                  globalThis.__vael_op(8, String(parsed.a), String(parsed.b));
+                }
               } else if (parsed.__vael_wt_fs_op === "rename") {
                 globalThis.__vael_op(39, "rename", String(parsed.a), String(parsed.b));
               }
             } catch (fsErr) {
-              this.emit("error", fsErr instanceof Error ? fsErr : new Error(String(fsErr)));
+              try {
+                // Replay turns may re-write spawn launch-dir artifacts
+                // after the real rm removed the directory; those writes
+                // are internal and their reads are served from the launch
+                // snapshot, so do not surface them as worker errors.
+                const isLaunchWrite = _isLaunchArtifactPath(parsed.a, this._launchDirs);
+                if (!isLaunchWrite && _mpListenerCount(this, "error") > 0) {
+                  this.emit("error", fsErr instanceof Error ? fsErr : new Error(String(fsErr)));
+                }
+              } catch {}
             }
             continue;
           }
+          if (parsed.__vael_wt_listener_error === true) {
+            workerListenerError = parsed;
+            continue;
+          }
+          if (parsed.__vael_wt_op_req === true) {
+            _pushSafe(opReqs, parsed);
+            continue;
+          }
           if (parsed.__vael_wt_port_msg === true) {
-            const peer = _mapGet(this._transferredPorts, parsed.id);
+            const peer = (this._workerBridgedPorts && _mapGet(this._workerBridgedPorts, parsed.id)) || _mapGet(this._transferredPorts, parsed.id);
             if (peer && !peer._closed && !peer._detached) {
               const decoded = _wtDecode(parsed.data);
               _pushSafe(peer._queue, decoded);
@@ -17774,6 +18290,145 @@ export class Worker extends EventEmitter {
         val = parsed;
       }
       outMsgs.push(val);
+    }
+    if (opReqs.length > 0) {
+      if (replayCount >= 256) {
+        this.emit("error", new Error("Worker host-op replay limit exceeded"));
+        return this._finishExitSoon(1);
+      }
+      if (!this._opResults) this._opResults = [];
+      if (!this._opArgs) this._opArgs = [];
+      if (!this._opKinds) this._opKinds = [];
+      if (!this._launchSnapshots) this._launchSnapshots = new Map();
+      if (!this._removedLaunchDirs) this._removedLaunchDirs = new Set();
+      const _isUnderRemovedLaunchDir = (p) => {
+        if (typeof p !== "string" || !this._removedLaunchDirs || this._removedLaunchDirs.size === 0) return false;
+        let hit = false;
+        _setForEach(this._removedLaunchDirs, (d) => {
+          if (!hit && (p === d || p.indexOf(d + "/") === 0)) hit = true;
+        });
+        return hit;
+      };
+      const _execHostOp = (opArgs) => {
+        try {
+          return _fnCall(_wtOpApply, globalThis.__vael_op, undefined, opArgs);
+        } catch (e) {
+          if (opArgs && opArgs[0] === 7 && typeof opArgs[1] === "string" && _mapHas(this._launchSnapshots, opArgs[1])) {
+            return _mapGet(this._launchSnapshots, opArgs[1]);
+          }
+          throw e;
+        }
+      };
+      const _snapshotLaunchDir = (root) => {
+        const walk = (dir, depth) => {
+          if (depth > 8) return;
+          let names = null;
+          try { names = _jsonParse(globalThis.__vael_op(39, "readdir", dir)); } catch { return; }
+          if (!Array.isArray(names)) return;
+          for (let i = 0; i < names.length && i < 1000; i++) {
+            const p = dir + "/" + names[i];
+            let isDir = false;
+            try {
+              const st = _jsonParse(globalThis.__vael_op(39, "stat", p));
+              isDir = !!(st && st.isDirectory);
+            } catch { continue; }
+            if (isDir) { walk(p, depth + 1); continue; }
+            try {
+              const content = globalThis.__vael_op(7, p);
+              if (typeof content === "string" && content.length <= 1048576) {
+                _mapSet(this._launchSnapshots, p, content);
+              }
+            } catch {}
+          }
+        };
+        walk(root, 0);
+      };
+      const batchSeqs = new Set();
+      const deferredRms = [];
+      for (let i = 0; i < opReqs.length; i++) {
+        const req = opReqs[i];
+        _setAdd(batchSeqs, req.seq);
+        if (req.op === 39 && req.args && req.args[1] === "rm") {
+          // Execute rm for real, but only after the volatile-read refresh
+          // below: spawn cleanup removes the launch directory whose
+          // pid/stdout/stderr files the reads in this batch (and the
+          // refresh) must still be able to capture on the host.
+          _pushSafe(deferredRms, req);
+          continue;
+        }
+        let entry;
+        try {
+          const v = _execHostOp(req.args);
+          entry = [1, v === undefined ? { __wt_undef: 1 } : v, _safeJsonStr(req.args)];
+          if (req.isLaunch === true && req.op === 39 && req.args && req.args[1] === "mkdtemp" && typeof req.args[2] === "string" && typeof v === "string") {
+            const pfx = req.args[2];
+            if (pfx.slice(-12) === "/vael-child-" && v.indexOf(pfx) === 0 && v.slice(pfx.length).indexOf("/") === -1) {
+              if (!this._launchDirs) this._launchDirs = new Set();
+              _setAdd(this._launchDirs, v);
+            }
+          }
+        } catch (e) {
+          entry = [0, e && e.message ? String(e.message) : String(e), _safeJsonStr(req.args)];
+        }
+        _defineProp(this._opResults, req.seq, { value: entry, writable: true, enumerable: true, configurable: true });
+        _defineProp(this._opArgs, req.seq, { value: req.args, writable: true, enumerable: true, configurable: true });
+        _defineProp(this._opKinds, req.seq, { value: req.op, writable: true, enumerable: true, configurable: true });
+      }
+      {
+        let hasVolatile = false;
+        for (let i = 0; i < opReqs.length; i++) {
+          if (opReqs[i].op === 7 || opReqs[i].op === 9) { hasVolatile = true; break; }
+        }
+        if (hasVolatile) {
+          try { globalThis.__vael_op(16, 25); } catch {}
+        }
+      }
+      for (let seq = 0; seq < this._opResults.length; seq++) {
+        const kind = this._opKinds[seq];
+        if ((kind === 7 || kind === 9) && this._opArgs[seq]) {
+          if (_isUnderRemovedLaunchDir(this._opArgs[seq][1])) continue;
+          try {
+            const v = _execHostOp(this._opArgs[seq]);
+            _defineProp(this._opResults, seq, { value: [1, v === undefined ? { __wt_undef: 1 } : v, _safeJsonStr(this._opArgs[seq])], writable: true, enumerable: true, configurable: true });
+          } catch (e) {
+            // Refresh is best-effort: if the re-read now fails (e.g. a
+            // spawn launch directory was already removed by an earlier
+            // rm), keep the last successful host result for this seq
+            // instead of replacing it with an error.
+            if (!this._opResults[seq] || this._opResults[seq][0] !== 1) {
+              _defineProp(this._opResults, seq, { value: [0, e && e.message ? String(e.message) : String(e), _safeJsonStr(this._opArgs[seq])], writable: true, enumerable: true, configurable: true });
+            }
+          }
+        }
+      }
+      for (let i = 0; i < deferredRms.length; i++) {
+        const req = deferredRms[i];
+        // Real rm executes below. For tracked spawn launch dirs
+        // (returned by mkdtemp for `.../vael-child-`), snapshot the small text
+        // artifacts (pid/code/stdout/stderr/...) first: replay turns after the
+        // rm still re-read those paths at shifted seq positions, and the
+        // snapshot serves the final content instead of ENOENT errors.
+        if (_isTrackedLaunchDir(req.args[2], this._launchDirs)) {
+          try { _snapshotLaunchDir(req.args[2]); } catch {}
+        }
+        let entry;
+        try {
+          const v = _fnCall(_wtOpApply, globalThis.__vael_op, undefined, req.args);
+          entry = [1, v === undefined ? { __wt_undef: 1 } : v, _safeJsonStr(req.args)];
+          if (_isTrackedLaunchDir(req.args[2], this._launchDirs)) {
+            _setAdd(this._removedLaunchDirs, req.args[2]);
+          }
+        } catch (e) {
+          entry = [0, e && e.message ? String(e.message) : String(e), _safeJsonStr(req.args)];
+        }
+        _defineProp(this._opResults, req.seq, { value: entry, writable: true, enumerable: true, configurable: true });
+        _defineProp(this._opArgs, req.seq, { value: req.args, writable: true, enumerable: true, configurable: true });
+        _defineProp(this._opKinds, req.seq, { value: req.op, writable: true, enumerable: true, configurable: true });
+      }
+      for (let i = 0; i < inbox.length; i++) this._parentMessages.unshift(inbox[inbox.length - 1 - i]);
+      for (let i = 0; i < bcInbox.length; i++) this._bcInbox.unshift(bcInbox[bcInbox.length - 1 - i]);
+      for (let i = 0; i < portInbox.length; i++) this._pendingPortMsgs.unshift(portInbox[portInbox.length - 1 - i]);
+      return this._runTurn(replayCount + 1);
     }
     if (nestedReqs.length > 0 && res.ok) {
       if (replayCount >= _MAX_NESTED_REPLAYS) {
@@ -17849,29 +18504,49 @@ export class Worker extends EventEmitter {
       }
       // Re-run this turn with the nested worker results populated
       for (let i = 0; i < inbox.length; i++) this._parentMessages.unshift(inbox[inbox.length - 1 - i]);
+      for (let i = 0; i < portInbox.length; i++) this._pendingPortMsgs.unshift(portInbox[portInbox.length - 1 - i]);
       return this._runTurn(replayCount + 1);
     }
     for (let i = 0; i < outBcs.length; i++) {
       _deliverBroadcastLocal(outBcs[i].name, outBcs[i].data, null);
     }
     for (let i = 0; i < outMsgs.length; i++) {
+      if (_wtRegisterBridgedPorts(this, outMsgs[i])) continue;
       if (_mpListenerCount(this, "message") > 0) {
         this.emit("message", outMsgs[i]);
       } else if (this._pendingOutMsgs.length < 1024) {
         _pushSafe(this._pendingOutMsgs, outMsgs[i]);
       }
     }
+    if (workerListenerError) {
+      const le = new Error(workerListenerError.message ? String(workerListenerError.message) : "Worker listener error");
+      if (workerListenerError.name) le.name = String(workerListenerError.name);
+      if (workerListenerError.stack) le.stack = String(workerListenerError.stack);
+      this.emit("error", le);
+      return this._finishExitSoon(1);
+    }
     if (workerExitCode !== null) {
-      return this._finishExit(workerExitCode);
+      return this._finishExitSoon(workerExitCode);
     }
     const isYieldErr = workerYielded && typeof res.error === "string" && res.error.indexOf("__VAEL_WT_YIELD__") !== -1;
-    if (!res.ok && !isYieldErr) {
-      const err = new Error(res.error || "Worker execution failed");
-      this.emit("error", err);
-      return this._finishExit(1);
+    {
+      const limMb = this.resourceLimits && typeof this.resourceLimits.maxOldGenerationSizeMb === "number" ? this.resourceLimits.maxOldGenerationSizeMb : null;
+      const floorMb = _wtResourceFloorMb();
+      const atFloor = limMb !== null && floorMb !== null && limMb <= floorMb;
+      if (isYieldErr && atFloor) {
+        this.emit("error", new Error("heap memory limit exceeded"));
+        return this._finishExitSoon(1);
+      }
+      if (!res.ok && !isYieldErr) {
+        let msg = res.error || "Worker execution failed";
+        if (limMb !== null && /out of memory/i.test(String(msg))) msg = "heap memory limit exceeded";
+        const err = new Error(msg);
+        this.emit("error", err);
+        return this._finishExitSoon(1);
+      }
     }
     if (workerClosed || (!workerListening && this._bcSubs.size === 0)) {
-      return this._finishExit(0);
+      return this._finishExitSoon(0);
     }
     this._listening = true;
     return 0;
@@ -17890,6 +18565,11 @@ export class Worker extends EventEmitter {
   postMessage(msg, transferList) {
     if (this._terminated || this._exited) return;
     const encoded = _wtEncode(msg, transferList, this._transferredPorts);
+    try {
+      _mapForEach(this._transferredPorts, (peer) => {
+        if (peer && !peer._bridgeWorker) peer._bridgeWorker = this;
+      });
+    } catch {}
     _pushSafe(this._parentMessages, encoded);
     if (this._ranInitial && this._listening) {
       _wtMicrotask(() => {
