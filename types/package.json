@@ -1,0 +1,43 @@
+{
+  "name": "@vaeljs/types",
+  "version": "0.0.0",
+  "description": "TypeScript type definitions for VaelJS (vael:* built-in modules and globals)",
+  "license": "MIT",
+  "homepage": "https://github.com/vaelworks/vaeljs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vaelworks/vaeljs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vaelworks/vaeljs/issues"
+  },
+  "keywords": [
+    "vaeljs",
+    "vjs",
+    "types",
+    "typescript",
+    "definitions"
+  ],
+  "sideEffects": false,
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    },
+    "./index.d.ts": "./index.d.ts",
+    "./globals.d.ts": "./globals.d.ts",
+    "./vael/*.d.ts": "./vael/*.d.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.d.ts",
+    "globals.d.ts",
+    "vael/",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}
