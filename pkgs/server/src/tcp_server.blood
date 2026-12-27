@@ -926,6 +926,120 @@ pub fn http_request_tcp(
     }
 }
 
+/// Outcome of a single non-blocking `tcp_recv_nonblocking` read attempt.
+pub enum TcpRecvResult {
+    /// One or more bytes were read from the socket.
+    Data { bytes: std.bytes.Bytes },
+    /// No data is immediately available (`EAGAIN` / `EWOULDBLOCK`).
+    WouldBlock,
+    /// Peer closed the write side of the connection (0 bytes read).
+    Eof,
+}
+
+/// Dials a TCP connection to `host:port`, configures it as non-blocking, and
+/// returns its raw OS file descriptor.
+///
+/// The caller owns the returned descriptor and must release it via `tcp_close_raw`.
+pub fn tcp_connect_nonblocking(host: str, port: u16) -> i32 needs { std.sys.Net } fails { Error } {
+    if port == 0u16 {
+        fail Error.Network { detail: "TCP port must be between 1 and 65535" }
+    }
+    let addr = parse_bind_addr(host, port)?
+    let conn = std.sys.Net.connect(addr, .None) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    let nb_res = try std.sys.Net.set_nonblocking(conn, true)
+    match nb_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail Error.Network { detail: io_error_detail(e) }
+        },
+    }
+    std.os.into_raw(move conn)
+}
+
+/// Writes as many bytes of `data` as possible to a non-blocking TCP connection
+/// without blocking, returning the number of bytes sent.
+///
+/// Does not take ownership of or close `raw_fd`.
+pub fn tcp_send_bytes(raw_fd: i32, data: [u8]) -> u64 needs { std.sys.Net } fails { Error } {
+    if raw_fd < 0i32 {
+        fail Error.Network { detail: "invalid TCP connection descriptor" }
+    }
+    if data.len() == 0u64 {
+        return 0u64
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let conn = std.os.from_raw(raw_fd)
+    let sent = 0u64
+    let err_detail: Option<str> = .None
+    while sent < tx.len() {
+        let res = try std.sys.Net.send_from(conn, tx, sent)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                sent = sent + n
+            },
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                err_detail = .Some(io_error_detail(e))
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move conn)
+    match move err_detail {
+        .Some(detail) => fail Error.Network { detail },
+        .None => sent,
+    }
+}
+
+/// Attempts a single non-blocking read of up to `max_bytes` (clamped to
+/// `1..=1048576`, defaulting to `65536` when `0`) from `raw_fd`.
+///
+/// Does not take ownership of or close `raw_fd`.
+pub fn tcp_recv_nonblocking(raw_fd: i32, max_bytes: u64) -> TcpRecvResult needs { std.sys.Net } fails { Error } {
+    if raw_fd < 0i32 {
+        fail Error.Network { detail: "invalid TCP connection descriptor" }
+    }
+    let want = if max_bytes == 0u64 {
+        65536u64
+    } else if max_bytes > 1048576u64 {
+        1048576u64
+    } else {
+        max_bytes
+    }
+    let conn = std.os.from_raw(raw_fd)
+    let cap = if want < 65536u64 { want } else { 65536u64 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let res = try std.sys.Net.recv_upto(conn, mut buf, want)
+    let _ = std.os.into_raw(move conn)
+    match res {
+        .Ok(0u64) => TcpRecvResult.Eof,
+        .Ok(_) => TcpRecvResult.Data { bytes: move buf },
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.WouldBlock {
+                TcpRecvResult.WouldBlock
+            } else {
+                fail Error.Network { detail: io_error_detail(e) }
+            }
+        },
+    }
+}
+
+/// Closes a raw TCP client connection descriptor.
+///
+/// Negative descriptors are ignored.
+pub fn tcp_close_raw(raw_fd: i32) needs { std.sys.Net } {
+    close_raw_conn(raw_fd)
+}
+
 /// Closes a raw accepted TCP connection descriptor without writing a response.
 ///
 /// Negative descriptors are ignored.

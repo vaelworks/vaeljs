@@ -1433,3 +1433,74 @@ test "http_request_tcp_bytes overrides caller-supplied mismatched Content-Length
         assert(resp.body.byte(4u64) == 'o')
     }
 }
+
+test "tcp_connect_nonblocking send recv wouldblock data eof and close" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let srv = TcpServer.bind("127.0.0.1", 0u16)?
+        defer TcpServer.close(move srv)
+        let port = srv.local_port()
+        assert(port > 0u16)
+
+        // Port 0 must be rejected.
+        let bad_port = try tcp_connect_nonblocking("127.0.0.1", 0u16)
+        assert(bad_port.is_err())
+
+        let raw_fd = tcp_connect_nonblocking("127.0.0.1", port)?
+        defer tcp_close_raw(raw_fd)
+
+        // Before server sends anything, non-blocking recv returns WouldBlock.
+        let first_recv = tcp_recv_nonblocking(raw_fd, 4096u64)?
+        let got_wouldblock = match first_recv {
+            .WouldBlock => true,
+            _ => false,
+        }
+        assert(got_wouldblock)
+
+        // Send a complete HTTP/1.1 request over the non-blocking client fd.
+        let req_wire = std.bytes.Bytes.with_capacity(64u64)
+        req_wire.push_str("GET /nb HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        let sent = tcp_send_bytes(raw_fd, req_wire.view_of())?
+        assert(sent == req_wire.len())
+
+        // Server accepts and responds via TcpServer.
+        let acc_opt = srv.accept_http_timeout(1000u64)?
+        let .Some(acc) = move acc_opt else {
+            fail Error.Network { detail: "expected accepted request" }
+        }
+        assert(acc.req.method == "GET")
+        assert(acc.req.path == "/nb")
+
+        let resp_headers = Map.new<str, str>()
+        resp_headers.insert("content-type", "text/plain")
+        let resp = HttpResponse {
+            status: 200u16,
+            headers: move resp_headers,
+            body: "nb-pong",
+        }
+        respond_http_conn(acc.conn_fd, resp)?
+
+        // Drain response data until Eof.
+        let received = std.bytes.Bytes.with_capacity(256u64)
+        let saw_eof = false
+        let attempts = 0u64
+        while !saw_eof && attempts < 10000u64 {
+            attempts = attempts + 1u64
+            let r = tcp_recv_nonblocking(raw_fd, 4096u64)?
+            match move r {
+                .Data { bytes } => {
+                    received.push_bytes(bytes.view_of())
+                },
+                .WouldBlock => {},
+                .Eof => {
+                    saw_eof = true
+                },
+            }
+        }
+        assert(saw_eof)
+        let text = received.to_str() catch {
+            std.Malformed { .. } => fail Error.MalformedHeader { detail: "non-UTF-8 response" },
+        }
+        assert(text.contains("HTTP/1.1 200"))
+        assert(text.ends_with("nb-pong"))
+    }
+}

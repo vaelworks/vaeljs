@@ -28,6 +28,11 @@ pub extern service HostOps {
     priv fn tcp_conn_remove(owner_slot: u64, id: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_conn_remove"
     priv fn tcp_conn_pop_for_slot(owner_slot: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_conn_pop_for_slot"
 
+    priv fn tcp_client_insert(owner_slot: u64, fd: i32, net_target: [u8]) -> u64 = "vael_lite_tcp_client_insert"
+    priv fn tcp_client_get(owner_slot: u64, id: u64, mut out_fd: i32, mut out_target: [u8], mut out_target_len: std.ffi.CSize) -> i32 = "vael_lite_tcp_client_get"
+    priv fn tcp_client_remove(owner_slot: u64, id: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_client_remove"
+    priv fn tcp_client_pop_for_slot(owner_slot: u64, mut out_fd: i32) -> i32 = "vael_lite_tcp_client_pop_for_slot"
+
     priv fn ffi_cb_free_for_owner(owner_id: u64) = "vael_ffi_cb_free_for_owner"
     priv fn ffi_lib_close_for_owner(owner_id: u64) = "vael_ffi_lib_close_for_owner"
 }
@@ -289,6 +294,13 @@ priv fn close_udp_sockets_for_slot(slot_id: u64) needs { HostOps } {
     while true {
         let raw_fd: i32 = -1i32
         if HostOps.tcp_conn_pop_for_slot(slot_id, mut raw_fd) != 0i32 {
+            break
+        }
+        HostOps.udp_close_fd(raw_fd)
+    }
+    while true {
+        let raw_fd: i32 = -1i32
+        if HostOps.tcp_client_pop_for_slot(slot_id, mut raw_fd) != 0i32 {
             break
         }
         HostOps.udp_close_fd(raw_fd)
@@ -651,6 +663,215 @@ priv fn tcp_probe_op(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.
             .None => {},
         }
         let r = info.new_bool(ok)?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+priv fn tcp_client_connect_op(
+    info: vaeljs.quickjs.CallInfo,
+    perms: vaeljs.module_policy.Permissions,
+    perm_slot: u64,
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+    try {
+        let host_raw = if info.argc() >= 3u32 {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            a2.as_str()?
+        } else {
+            "127.0.0.1"
+        }
+        let host = if host_raw.is_empty() { "127.0.0.1" } else { host_raw }
+        let a3 = info.arg(3u32)?
+        defer a3.close()
+        let .Some(port) = parse_tcp_port_u16(a3.as_f64()?) else {
+            info.set_error("invalid TCP port")
+            return -1i32
+        }
+        if port == 0u16 {
+            info.set_error("TCP port must be between 1 and 65535")
+            return -1i32
+        }
+        let net_target = format_udp_net_target(host, port)
+        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+        let raw_fd = vaeljs.server.tcp_connect_nonblocking(host, port) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let target_bytes = std.bytes.Bytes.with_capacity(net_target.len())
+        target_bytes.push_str(net_target)
+        let id = HostOps.tcp_client_insert(perm_slot, raw_fd, target_bytes.view_of())
+        if id == 0u64 {
+            vaeljs.server.tcp_close_raw(raw_fd)
+            info.set_error("failed to register TCP client handle")
+            return -1i32
+        }
+        let out_json = "{\"id\":${id}}"
+        let r = info.new_string(out_json) catch {
+            e => {
+                let leak_fd: i32 = -1i32
+                if HostOps.tcp_client_remove(perm_slot, id, mut leak_fd) == 0i32 {
+                    vaeljs.server.tcp_close_raw(leak_fd)
+                }
+                info.set_error(std.text.show(e))
+                return -1i32
+            }
+        }
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+priv fn tcp_client_send_op(
+    info: vaeljs.quickjs.CallInfo,
+    perms: vaeljs.module_policy.Permissions,
+    perm_slot: u64,
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+    try {
+        let a2 = info.arg(2u32)?
+        defer a2.close()
+        let .Some(client_id) = parse_u64_handle(a2.as_f64()?) else {
+            info.set_error("invalid TCP client handle")
+            return -1i32
+        }
+        let a3 = info.arg(3u32)?
+        defer a3.close()
+        let data = a3.as_str()?
+        let encoding = if info.argc() >= 5u32 {
+            let a4 = info.arg(4u32)?
+            defer a4.close()
+            a4.as_str()?
+        } else {
+            ""
+        }
+        let raw_fd: i32 = -1i32
+        let target_buf = std.bytes.Bytes.zeroed(128u64)
+        let target_len = std.ffi.CSize.from_u64(0u64)
+        if HostOps.tcp_client_get(perm_slot, client_id, mut raw_fd, mut target_buf.slice_mut(0u64, 128u64), mut target_len) != 0i32 {
+            info.set_error("unknown or closed TCP client handle")
+            return -1i32
+        }
+        let tlen = target_len.to_u64()
+        let net_target = if tlen > 0u64 {
+            let tb = std.bytes.Bytes.with_capacity(tlen)
+            tb.push_bytes(target_buf.view_of()[0..tlen])
+            tb.to_str() ?? ""
+        } else {
+            ""
+        }
+        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+        let payload_bytes = if encoding == "base64" {
+            let .Some(decoded) = decode_b64(data) else {
+                info.set_error("invalid base64 payload for TCP client send")
+                return -1i32
+            }
+            move decoded
+        } else {
+            let b = std.bytes.Bytes.with_capacity(data.len())
+            b.push_str(data)
+            move b
+        }
+        let sent = vaeljs.server.tcp_send_bytes(raw_fd, payload_bytes.view_of()) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let r = info.new_number(sent.to_f64())?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+priv fn tcp_client_recv_op(
+    info: vaeljs.quickjs.CallInfo,
+    perms: vaeljs.module_policy.Permissions,
+    perm_slot: u64,
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+    try {
+        let a2 = info.arg(2u32)?
+        defer a2.close()
+        let .Some(client_id) = parse_u64_handle(a2.as_f64()?) else {
+            info.set_error("invalid TCP client handle")
+            return -1i32
+        }
+        let max_bytes = if info.argc() >= 4u32 {
+            let a3 = info.arg(3u32)?
+            defer a3.close()
+            let .Some(mb) = parse_nonneg_u64(a3.as_f64()?) else {
+                info.set_error("invalid max_bytes")
+                return -1i32
+            }
+            mb
+        } else {
+            65536u64
+        }
+        let raw_fd: i32 = -1i32
+        let target_buf = std.bytes.Bytes.zeroed(128u64)
+        let target_len = std.ffi.CSize.from_u64(0u64)
+        if HostOps.tcp_client_get(perm_slot, client_id, mut raw_fd, mut target_buf.slice_mut(0u64, 128u64), mut target_len) != 0i32 {
+            info.set_error("unknown or closed TCP client handle")
+            return -1i32
+        }
+        let tlen = target_len.to_u64()
+        let net_target = if tlen > 0u64 {
+            let tb = std.bytes.Bytes.with_capacity(tlen)
+            tb.push_bytes(target_buf.view_of()[0..tlen])
+            tb.to_str() ?? ""
+        } else {
+            ""
+        }
+        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+        let recv_res = vaeljs.server.tcp_recv_nonblocking(raw_fd, max_bytes) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let out_json = match move recv_res {
+            .Data { bytes } => "{\"status\":\"data\",\"b64\":\"${encode_b64(bytes.view_of())}\"}",
+            .WouldBlock => "{\"status\":\"wouldblock\",\"b64\":\"\"}",
+            .Eof => "{\"status\":\"eof\",\"b64\":\"\"}",
+        }
+        let r = info.new_string(out_json)?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+priv fn tcp_client_close_op(
+    info: vaeljs.quickjs.CallInfo,
+    perm_slot: u64,
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+    try {
+        let a2 = info.arg(2u32)?
+        defer a2.close()
+        let .Some(client_id) = parse_u64_handle(a2.as_f64()?) else {
+            info.set_error("invalid TCP client handle")
+            return -1i32
+        }
+        let raw_fd: i32 = -1i32
+        if HostOps.tcp_client_remove(perm_slot, client_id, mut raw_fd) == 0i32 {
+            vaeljs.server.tcp_close_raw(raw_fd)
+        }
+        let r = info.new_bool(true)?
         defer r.close()
         info.set_return(r)
         0i32
@@ -1839,6 +2060,26 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         }
                     } else if sub == "tcp_probe" {
                         let rc = tcp_probe_op(info, perms)
+                        if rc != 0i32 {
+                            return rc
+                        }
+                    } else if sub == "tcp_client_connect" {
+                        let rc = tcp_client_connect_op(info, perms, perm_slot)
+                        if rc != 0i32 {
+                            return rc
+                        }
+                    } else if sub == "tcp_client_send" {
+                        let rc = tcp_client_send_op(info, perms, perm_slot)
+                        if rc != 0i32 {
+                            return rc
+                        }
+                    } else if sub == "tcp_client_recv" {
+                        let rc = tcp_client_recv_op(info, perms, perm_slot)
+                        if rc != 0i32 {
+                            return rc
+                        }
+                    } else if sub == "tcp_client_close" {
+                        let rc = tcp_client_close_op(info, perm_slot)
                         if rc != 0i32 {
                             return rc
                         }
