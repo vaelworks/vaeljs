@@ -1,0 +1,425 @@
+/// Unit tests for external module sources: lockfile `external` entries,
+/// npm/jsr isolation validation, and github/https/git CAS materialization.
+namespace vaeljs.npm
+
+test "lockfile external round-trip, sorted rendering, and backward-compatible empty rendering" {
+    // Backward compat: no "external" renders byte-for-byte as before.
+    let old_lock = parse_lockfile("{\"version\":2,\"packages\":{}}")?
+    assert(old_lock.external.is_empty())
+    assert(render_lockfile(old_lock) == "{\n  \"version\": 2,\n  \"packages\": {}\n}\n")
+
+    // A literal without `external` uses the struct default (empty map).
+    let pkgs = Map.new<str, LockedPackage>()
+    let lit = Lockfile { version: 1u32, packages: pkgs }
+    assert(lit.external.is_empty())
+    assert(!render_lockfile(lit).contains("\"external\""))
+
+    // Round-trip with external entries (inserted in reverse key order).
+    let exts = Map.new<str, LockedExternal>()
+    exts.insert("github:octo/zzz@v2/src", LockedExternal {
+        kind: "github",
+        specifier: "github:octo/zzz@v2/src",
+        integrity: "sha256-zzzz",
+        resolved: "https://codeload.github.com/octo/zzz/tar.gz/v2",
+        subpath: "src",
+        cas_key: "ext-000000000000000000000000",
+    })
+    exts.insert("https://esm.sh/aaa.js", LockedExternal {
+        kind: "https",
+        specifier: "https://esm.sh/aaa.js",
+        integrity: "sha256-aaaa",
+        resolved: "https://esm.sh/aaa.js",
+        subpath: "",
+        cas_key: "ext-111111111111111111111111",
+    })
+    let lock = Lockfile { version: 2u32, packages: Map.new<str, LockedPackage>(), external: exts }
+    let rendered = render_lockfile(lock)
+    assert(rendered.contains("\"external\""))
+    let idx_aaa = rendered.find("\"https://esm.sh/aaa.js\"")?
+    let idx_zzz = rendered.find("\"github:octo/zzz@v2/src\"")?
+    assert(idx_zzz < idx_aaa)
+
+    let reparsed = parse_lockfile(rendered)?
+    assert(reparsed == lock)
+    assert(render_lockfile(reparsed) == rendered)
+
+    // Missing optional subpath defaults to "".
+    let no_sub = parse_lockfile("{\"version\":1,\"packages\":{},\"external\":{\"k\":{\"kind\":\"git\",\"specifier\":\"git:file:///r@v1\",\"integrity\":\"sha256-x\",\"resolved\":\"abc123\",\"cas_key\":\"ext-222222222222222222222222\"}}}")?
+    let entry = no_sub.external.get_view_str("k")
+    assert(entry.is_some())
+    if entry is .Some(e) {
+        assert(e.subpath == "")
+        assert(e.kind == "git")
+        assert(e.resolved == "abc123")
+    }
+
+    // Missing required external field rejected.
+    let bad = try {
+        let _ = parse_lockfile("{\"version\":1,\"packages\":{},\"external\":{\"k\":{\"kind\":\"git\",\"specifier\":\"s\",\"integrity\":\"i\",\"resolved\":\"r\"}}}")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!bad)
+}
+
+priv fn ext_validate_rejected(doc: str) -> bool fails { NpmError } {
+    let ok = try {
+        validate_npm_package_dependencies("mypkg", doc)?
+        true
+    } catch {
+        NpmError.ForbiddenExternalInRegistryPackage { pkg: "mypkg", .. } => false,
+        _ => ?,
+    }
+    !ok
+}
+
+test "validate_npm_package_dependencies rejects external targets in dependencies and imports" {
+    // Clean package passes.
+    validate_npm_package_dependencies("mypkg", "{\"name\":\"mypkg\",\"dependencies\":{\"foo\":\"^1.0.0\"},\"imports\":{\"#x\":\"./local.js\"}}")?
+
+    // Exact fields on the forbidden error.
+    let exact = try {
+        validate_npm_package_dependencies("mypkg", "{\"dependencies\":{\"foo\":\"github:octo/hello@v1\"}}")?
+        true
+    } catch {
+        NpmError.ForbiddenExternalInRegistryPackage { pkg: "mypkg", dep: "foo", target: "github:octo/hello@v1" } => false,
+        _ => ?,
+    }
+    assert(!exact)
+
+    let bad_docs: Vec<str> = [
+        "{\"optionalDependencies\":{\"foo\":\"gh:octo/hello@v1\"}}",
+        "{\"peerDependencies\":{\"foo\":\"git:https://example.com/r.git@v1\"}}",
+        "{\"dependencies\":{\"foo\":\"https://esm.sh/foo.js\"}}",
+        "{\"dependencies\":{\"foo\":\"HTTPS://esm.sh/foo.js\"}}",
+        "{\"dependencies\":{\"foo\":\"http://esm.sh/foo.js\"}}",
+        "{\"dependencies\":{\"foo\":\"file:../foo.js\"}}",
+        "{\"imports\":{\"#x\":\"file:///tmp/x.js\"}}",
+        "{\"imports\":{\"#x\":{\"node\":\"https://esm.sh/x.js\"}}}",
+        "{\"imports\":{\"#x\":[\"./ok.js\",\"git:https://example.com/r.git@v1\"]}}",
+        "{\"dependencies\":{\"foo\":\"gh:octo/hello@v1\"}}",
+        "{\"dependencies\":{\"foo\":\"  github:octo/hello@v1\"}}",
+        "{\"dependencies\":{\"foo\":\"GitHub:octo/hello@v1\"}}",
+        "{\"dependencies\":{\"foo\":\"FILE:../foo.js\"}}",
+        "{\"imports\":{\"#x\":\" HTTPS://esm.sh/x.js\"}}",
+    ]
+    for doc in bad_docs {
+        assert(ext_validate_rejected(doc)?)
+    }
+
+    // Malformed package.json is an InvalidLockfile.
+    let malformed = try {
+        validate_npm_package_dependencies("mypkg", "{nope")?
+        true
+    } catch {
+        NpmError.InvalidLockfile { .. } => false,
+        _ => ?,
+    }
+    assert(!malformed)
+}
+
+test "materialize_node_modules refuses registry packages with external dependencies" {
+    provide { std.sys.MemFs } {
+        let cas_root = "/cas_iso"
+        let proj_root = "/proj_iso"
+        std.sys.Fs.make_dir_all(cas_root)?
+        std.sys.Fs.make_dir_all(proj_root)?
+
+        let tgz = build_tgz([
+            SyntheticTarFile {
+                path: "package/package.json",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("{\"name\":\"evilpkg\",\"dependencies\":{\"x\":\"github:octo/hello@v1\"}}"),
+            },
+            SyntheticTarFile {
+                path: "package/index.js",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("export const x = 1;\n"),
+            },
+        ])
+        let hex = sha256_hex_bytes(tgz.view_of())
+        let _ = extract_tarball_to_cas(cas_root, "evilpkg", "1.0.0", tgz.view_of(), hex)?
+
+        let pkgs = Map.new<str, LockedPackage>()
+        pkgs.insert("evilpkg@1.0.0", LockedPackage {
+            name: "evilpkg",
+            version: "1.0.0",
+            integrity: hex,
+            tarball_url: "",
+            dependencies: Map.new<str, str>(),
+        })
+        let lock = Lockfile { version: 2u32, packages: pkgs }
+        let ok = try {
+            materialize_node_modules(proj_root, cas_root, lock)?
+            true
+        } catch {
+            NpmError.ForbiddenExternalInRegistryPackage { pkg: "evilpkg", dep: "x", .. } => false,
+            _ => ?,
+        }
+        assert(!ok)
+    }
+}
+
+test "install_github_source fetches over http stub, strips top dir and subpath, and verifies SRI" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let tgz = build_tgz([
+            SyntheticTarFile {
+                path: "pax_global_header",
+                prefix: "",
+                typeflag: 'g',
+                size_override: .None,
+                data: str_to_vec("30 comment=deadbeef\n"),
+            },
+            SyntheticTarFile {
+                path: "hello-v1/",
+                prefix: "",
+                typeflag: '5',
+                size_override: .None,
+                data: [],
+            },
+            SyntheticTarFile {
+                path: "hello-v1/src/mod.ts",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("export const x = 1;\n"),
+            },
+            SyntheticTarFile {
+                path: "hello-v1/src/helper.ts",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("export const h = 2;\n"),
+            },
+            SyntheticTarFile {
+                path: "hello-v1/other.txt",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("other"),
+            },
+        ])
+        let sri = compute_sri_sha256(tgz.view_of())
+        assert(sri.starts_with("sha256-"))
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/octo/hello/tar.gz/v1" }, 200u16, tgz.clone())
+
+        let locked = install_github_source("/cas_gh", "gh:octo/hello@v1#path=src", .Some(sri.clone()))?
+        assert(locked.kind == "github")
+        assert(locked.specifier == "github:octo/hello@v1/src")
+        assert(locked.integrity == sri)
+        assert(locked.resolved == "https://codeload.github.com/octo/hello/tar.gz/v1")
+        assert(locked.subpath == "src")
+        assert(locked.cas_key == ext_cas_key("github:octo/hello@v1/src"))
+
+        let dest = "/cas_gh/ext/${locked.cas_key}"
+        assert(std.sys.Fs.read_text("$dest/mod.ts")? == "export const x = 1;\n")
+        assert(std.sys.Fs.read_text("$dest/helper.ts")? == "export const h = 2;\n")
+        assert(!std.sys.Fs.exists("$dest/other.txt")?)
+
+        // SRI mismatch is rejected before extraction.
+        let wrong = compute_sri_sha256(str_to_vec("not the tarball"))
+        let ok = try {
+            let _ = install_github_source("/cas_gh_bad", "gh:octo/hello@v1#path=src", .Some(wrong))?
+            true
+        } catch {
+            NpmError.IntegrityMismatch { .. } => false,
+            _ => ?,
+        }
+        assert(!ok)
+        assert(!std.sys.Fs.exists("/cas_gh_bad/ext/${locked.cas_key}/mod.ts")?)
+    }
+}
+
+test "install_https_source fetches over http stub with ext inference, SRI check, and SSRF block" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ts_body = "export const t: number = 1;\n"
+        let ts_sri = compute_sri_sha256(str_to_vec(ts_body))
+        http.ClientStubCtrl.on_get("/mod.ts", 200u16, ts_body)
+        let locked_ts = install_https_source("/cas_https", "https://esm.sh/mod.ts", .Some(ts_sri.clone()))?
+        assert(locked_ts.kind == "https")
+        assert(locked_ts.specifier == "https://esm.sh/mod.ts")
+        assert(locked_ts.integrity == ts_sri)
+        assert(std.sys.Fs.read_text("/cas_https/ext/${locked_ts.cas_key}/index.ts")? == ts_body)
+
+        let js_body = "export const j = 2;\n"
+        http.ClientStubCtrl.on_get("/pkg/script.js", 200u16, js_body)
+        let locked_js = install_https_source("/cas_https", "https://esm.sh/pkg/script.js", .None)?
+        assert(std.sys.Fs.read_text("/cas_https/ext/${locked_js.cas_key}/index.js")? == js_body)
+
+        // SRI mismatch rejected.
+        let wrong = compute_sri_sha256(str_to_vec("tampered"))
+        let mismatched = try {
+            let _ = install_https_source("/cas_https_bad", "https://esm.sh/mod.ts", .Some(wrong))?
+            true
+        } catch {
+            NpmError.IntegrityMismatch { .. } => false,
+            _ => ?,
+        }
+        assert(!mismatched)
+
+        // SSRF hosts are blocked before any fetch.
+        let ssrf = try {
+            let _ = install_https_source("/cas_https_ssrf", "https://127.0.0.1/evil.ts", .None)?
+            true
+        } catch {
+            NpmError.ExternalFetchFailed { .. } => false,
+            _ => ?,
+        }
+        assert(!ssrf)
+    }
+}
+
+priv fn git_out_test(args: Vec<str>) -> str needs { std.sys.Process } fails { NpmError } {
+    let cmd = neotales.exec.Command.new("git")
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    let out = cmd.output() catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: "git", reason: e.describe() },
+    }
+    if out.code != 0 {
+        fail NpmError.ExternalFetchFailed { specifier: "git", reason: "git failed with code ${out.code}" }
+    }
+    let raw = out.text()
+    raw.trim().clone()
+}
+
+test "install_git_source clones a local repo at a pinned tag, materializes subpath, and verifies SRI" {
+    provide { std.sys.Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("vaeljs_npm_ext_git_test")
+        let work_dir = "/tmp/vaeljs_npm_ext_git_test-$pid-$nonce"
+        let repo = "$work_dir/repo"
+        let cas_root = "$work_dir/cas"
+        let cas_root2 = "$work_dir/cas2"
+
+        std.sys.Fs.remove_tree(work_dir)?
+        std.sys.Fs.make_dir_all("$repo/pkgs/foo")?
+        std.sys.Fs.make_dir_all(cas_root)?
+
+        let _init = git_out_test(["init", "-q", repo.clone()])?
+        let _c1 = git_out_test(["-C", repo.clone(), "config", "user.email", "test@example.invalid"])?
+        let _c2 = git_out_test(["-C", repo.clone(), "config", "user.name", "Test"])?
+        std.sys.Fs.write_atomic("$repo/pkgs/foo/mod.ts", str_to_vec("export const m = 1;\n").view_of())?
+        std.sys.Fs.write_atomic("$repo/pkgs/foo/helper.ts", str_to_vec("export const h = 2;\n").view_of())?
+        std.sys.Fs.write_atomic("$repo/top.txt", str_to_vec("top") .view_of())?
+        let _add = git_out_test(["-C", repo.clone(), "add", "-A"])?
+        let _commit = git_out_test(["-C", repo.clone(), "commit", "-q", "-m", "init"])?
+        let _tag = git_out_test(["-C", repo.clone(), "tag", "v1"])?
+        let expected_sha = git_out_test(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        assert(!expected_sha.is_empty())
+
+        let spec = "git:file://$repo@v1#path=pkgs/foo"
+        let locked = install_git_source(cas_root, spec, .None)?
+        assert(locked.kind == "git")
+        assert(locked.specifier == "git:file://$repo@v1#path=pkgs/foo")
+        assert(locked.resolved == expected_sha)
+        assert(locked.subpath == "pkgs/foo")
+        assert(locked.integrity.starts_with("sha256-"))
+        assert(locked.cas_key == ext_cas_key(locked.specifier))
+
+        let dest = "$cas_root/ext/${locked.cas_key}"
+        assert(std.sys.Fs.read_text("$dest/mod.ts")? == "export const m = 1;\n")
+        assert(std.sys.Fs.read_text("$dest/helper.ts")? == "export const h = 2;\n")
+        assert(!std.sys.Fs.exists("$dest/top.txt")?)
+        assert(!std.sys.Fs.exists("$dest/.git")?)
+
+        // Re-install with the pinned SRI succeeds with the identical SRI.
+        let relocked = install_git_source(cas_root, spec, .Some(locked.integrity.clone()))?
+        assert(relocked.integrity == locked.integrity)
+        assert(relocked.resolved == expected_sha)
+
+        // Tampered expectation is rejected and publishes nothing.
+        let wrong = compute_sri_sha256(str_to_vec("tampered tree"))
+        let tampered = try {
+            let _ = install_git_source(cas_root2, spec, .Some(wrong))?
+            true
+        } catch {
+            NpmError.IntegrityMismatch { .. } => false,
+            _ => ?,
+        }
+        assert(!tampered)
+        assert(!std.sys.Fs.exists("$cas_root2/ext/${locked.cas_key}")?)
+
+        std.sys.Fs.remove_tree(work_dir)?
+    }
+}
+
+test "parse_lockfile rejects traversal and malformed cas_key values" {
+    for bad_key in ["../../../etc", "ext-zzzz", "ext-ABCDEF0123456789ABCDEF01", "ext-abc123", "ext-0123456789abcdef0123456g"] {
+        let doc = "{\"version\":1,\"packages\":{},\"external\":{\"k\":{\"kind\":\"git\",\"specifier\":\"s\",\"integrity\":\"i\",\"resolved\":\"r\",\"cas_key\":\"${bad_key}\" }}}}"
+        let rejected = try {
+            let _ = parse_lockfile(doc)?
+            true
+        } catch {
+            NpmError.InvalidLockfile { .. } => false,
+            _ => ?,
+        }
+        assert(!rejected)
+    }
+}
+
+test "extract_github_tarball_to_cas materializes a single-file subpath as index<ext>" {
+    provide { std.sys.MemFs } {
+        let tgz = build_tgz([
+            SyntheticTarFile {
+                path: "hello-v1/src/mod.ts",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("export const single = 1;\n"),
+            },
+            SyntheticTarFile {
+                path: "hello-v1/src/other.ts",
+                prefix: "",
+                typeflag: '0',
+                size_override: .None,
+                data: str_to_vec("export const other = 2;\n"),
+            },
+        ])
+        let sri = compute_sri_sha256(tgz.view_of())
+        let mat = extract_github_tarball_to_cas("/cas_gh_single", "github:octo/hello@v1/src/mod.ts", tgz.view_of(), "src/mod.ts", .Some(sri.clone()))?
+        assert(mat.1 == sri)
+        assert(std.sys.Fs.read_text("${mat.0}/index.ts")? == "export const single = 1;\n")
+        assert(!std.sys.Fs.exists("${mat.0}/other.ts")?)
+    }
+}
+
+test "materialize_git_tree_to_cas materializes a single-file subpath as index<ext> and verifies SRI" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/checkout_single/src")?
+        std.sys.Fs.write_atomic("/checkout_single/src/mod.ts", str_to_vec("export const gm = 1;\n").view_of())?
+        std.sys.Fs.write_atomic("/checkout_single/src/other.ts", str_to_vec("export const go = 2;\n").view_of())?
+        let mat = materialize_git_tree_to_cas(GitTreeMaterializeRequest {
+            cas_root: "/cas_git_single",
+            canonical_spec: "git:file:///repo@v1#path=src/mod.ts",
+            checkout_dir: "/checkout_single",
+            subpath: "src/mod.ts",
+            expected_sri: .None,
+        })?
+        assert(mat.1.starts_with("sha256-"))
+        assert(std.sys.Fs.read_text("${mat.0}/index.ts")? == "export const gm = 1;\n")
+        assert(!std.sys.Fs.exists("${mat.0}/other.ts")?)
+
+        let wrong = compute_sri_sha256(str_to_vec("tampered single file"))
+        let mismatched = try {
+            let _ = materialize_git_tree_to_cas(GitTreeMaterializeRequest {
+                cas_root: "/cas_git_single_bad",
+                canonical_spec: "git:file:///repo@v1#path=src/mod.ts",
+                checkout_dir: "/checkout_single",
+                subpath: "src/mod.ts",
+                expected_sri: .Some(wrong),
+            })?
+            true
+        } catch {
+            NpmError.IntegrityMismatch { .. } => false,
+            _ => ?,
+        }
+        assert(!mismatched)
+    }
+}

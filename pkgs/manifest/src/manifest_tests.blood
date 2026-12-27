@@ -67,3 +67,204 @@ test "classify_specifier distinguishes all VaelJS specifier schemes" {
     assert(classify_specifier("node:fs") == .Builtin)
     assert(classify_specifier("lodash") == .Bare)
 }
+
+test "classify_specifier distinguishes git:, file:, and external sources" {
+    assert(classify_specifier("git:https://github.com/org/repo@main") == .Git)
+    assert(classify_specifier("file:./rel.ts") == .File)
+    assert(classify_specifier("file:../rel.ts") == .File)
+    assert(classify_specifier("file:/abs.ts") == .File)
+    assert(classify_specifier("file:///abs.ts") == .FileUrl)
+    assert(classify_specifier("file://localhost/abs.ts") == .FileUrl)
+    assert(classify_specifier("gh:org/repo@main") == .GitHub)
+    assert(classify_specifier("github:org/repo@main") == .GitHub)
+    assert(classify_specifier("https://cdn.example/a.js") == .Https)
+    assert(classify_specifier("http://insecure.example/a.js") == .InsecureHttp)
+    assert(classify_specifier("GITHUB:org/repo@main") == .GitHub)
+    assert(classify_specifier("GH:org/repo@main") == .GitHub)
+    assert(classify_specifier("GIT:https://github.com/org/repo@main") == .Git)
+    assert(classify_specifier("FILE:./rel.ts") == .File)
+    assert(classify_specifier("FILE:///abs.ts") == .FileUrl)
+    assert(!is_external_source_specifier("github-pkg:org/repo@main"))
+
+    assert(is_external_source_specifier("github:org/repo@main"))
+    assert(is_external_source_specifier("gh:org/repo@main"))
+    assert(is_external_source_specifier("git:https://github.com/org/repo@main"))
+    assert(is_external_source_specifier("https://cdn.example/a.js"))
+    assert(is_external_source_specifier("file:./rel.ts"))
+    assert(is_external_source_specifier("file:///abs.ts"))
+    assert(!is_external_source_specifier("http://insecure.example/a.js"))
+    assert(!is_external_source_specifier("npm:zod@3"))
+    assert(!is_external_source_specifier("./a.js"))
+    assert(!is_external_source_specifier("lodash"))
+}
+
+test "parse_github_specifier and canonicalize_github_specifier handle alias, subpaths, and --path merge" {
+    let inline = parse_github_specifier("gh:octo/hello@v1.2.3/src/mod.ts")?
+    assert(inline.owner == "octo")
+    assert(inline.repo == "hello")
+    assert(inline.git_ref == "v1.2.3")
+    assert(inline.subpath == .Some("src/mod.ts"))
+
+    let hashed = parse_github_specifier("github:octo/hello@main#path=lib/x.ts")?
+    assert(hashed.owner == "octo")
+    assert(hashed.repo == "hello")
+    assert(hashed.git_ref == "main")
+    assert(hashed.subpath == .Some("lib/x.ts"))
+
+    let bare = parse_github_specifier("github:octo/hello@main")?
+    assert(bare.subpath == .None)
+
+    assert(canonicalize_github_specifier("gh:octo/hello@main", .None)? == "github:octo/hello@main")
+    assert(canonicalize_github_specifier("gh:octo/hello@main", .Some("src/mod.ts"))? == "github:octo/hello@main/src/mod.ts")
+    assert(canonicalize_github_specifier("github:octo/hello@main/src/mod.ts", .None)? == "github:octo/hello@main/src/mod.ts")
+    assert(canonicalize_github_specifier("gh:octo/hello@main#path=lib/x.ts", .None)? == "github:octo/hello@main/lib/x.ts")
+
+    // Inline subpath plus --path (or plus #path=) is a conflict.
+    let conflict = try { let _ = canonicalize_github_specifier("github:octo/hello@main/a.ts", .Some("b.ts"))?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(conflict)
+    let hash_conflict = try { let _ = parse_github_specifier("github:octo/hello@main/a.ts#path=b.ts")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(hash_conflict)
+
+    // Traversal, encoded traversal, leading/trailing slash, and empty segments.
+    for bad in ["github:octo/hello@main/../evil.ts", "github:octo/hello@main/%2e%2e/evil.ts", "github:octo/hello@main/%2E%2E/evil", "github:octo/hello@main/a//b.ts", "github:octo/hello@main/a/../../b.ts"] {
+        let rejected = try { let _ = parse_github_specifier(bad)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+    let bad_path_opt = try { let _ = canonicalize_github_specifier("github:octo/hello@main", .Some("../evil.ts"))?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(bad_path_opt)
+    let abs_path_opt = try { let _ = canonicalize_github_specifier("github:octo/hello@main", .Some("/evil.ts"))?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(abs_path_opt)
+
+    // Leading '-' ref (flag injection), missing ref, bad owner/repo.
+    for bad in ["github:octo/hello@-main", "github:octo/hello", "github:-octo/hello@main", "github:octo/../main", "github:/hello@main", "github:octo/hello@ma%in"] {
+        let rejected = try { let _ = parse_github_specifier(bad)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+}
+
+test "parse_git_specifier and canonicalize_git_specifier handle https/file urls and --path merge" {
+    let https = parse_git_specifier("git:https://github.com/octo/hello.git@main#path=src/mod.ts")?
+    assert(https.url == "https://github.com/octo/hello.git")
+    assert(https.git_ref == "main")
+    assert(https.subpath == .Some("src/mod.ts"))
+
+    let file = parse_git_specifier("git:file:///repos/hello@abc123")?
+    assert(file.url == "file:///repos/hello")
+    assert(file.git_ref == "abc123")
+    assert(file.subpath == .None)
+
+    assert(canonicalize_git_specifier("git:https://github.com/octo/hello.git@main", .None)? == "git:https://github.com/octo/hello.git@main")
+    assert(canonicalize_git_specifier("git:https://github.com/octo/hello.git@main", .Some("a/b.ts"))? == "git:https://github.com/octo/hello.git@main#path=a/b.ts")
+    assert(canonicalize_git_specifier("git:file:///repos/hello@abc123#path=lib/x.ts", .None)? == "git:file:///repos/hello@abc123#path=lib/x.ts")
+
+    let conflict = try { let _ = canonicalize_git_specifier("git:https://github.com/octo/hello.git@main#path=a.ts", .Some("b.ts"))?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(conflict)
+
+    let localhost = parse_git_specifier("git:file://localhost/repos/hello@main")?
+    assert(localhost.url == "file://localhost/repos/hello")
+    assert(localhost.git_ref == "main")
+    let localhost_upper = parse_git_specifier("git:file://LOCALHOST/repos/hello@main")?
+    assert(localhost_upper.url == "file://LOCALHOST/repos/hello")
+
+    for bad in [
+        "git:http://github.com/octo/hello.git@main",
+        "git:ssh://git@github.com/octo/hello.git@main",
+        "git:git://github.com/octo/hello.git@main",
+        "git:https://user@github.com/octo/hello.git@main",
+        "git:https://user:pass@github.com/octo/hello.git@main",
+        "git:file:///repos/../hello@main",
+        "git:https://github.com/octo/hello.git@main#path=../evil.ts",
+        "git:https://github.com/octo/hello.git@main#path=%2e%2e/evil.ts",
+        "git:https://github.com/octo/hello.git@-main",
+        "git:https://github.com/octo/hello.git",
+        "git:-https://github.com/octo/hello.git@main",
+        "git:file://evil.com/repos/hello@main",
+        "git:file://192.168.0.1/share/hello@main",
+        "git:file:////repos/hello@main",
+        "git:file://localhost.evil/repos/hello@main",
+        "git:file:///repos/%2e%2e/hello@main",
+        "git:file:///repos/%2E%2E/hello@main",
+        "git:file:///repos/%2fetc/hello@main",
+        "git:file:///repos/%5cshare/hello@main",
+        "git:file:///repos/%00hello@main",
+        "git:https://github.com/octo/hello.git@ma%25in",
+        "git:https://github.com/octo/hello.git@ma%an",
+    ] {
+        let rejected = try { let _ = parse_git_specifier(bad)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+}
+
+test "parse_file_specifier accepts file: and file:// forms and rejects remote hosts" {
+    let rel = parse_file_specifier("file:./a.ts")?
+    assert(rel.path == "./a.ts")
+    assert(!rel.is_file_url)
+
+    let up = parse_file_specifier("file:../b.ts")?
+    assert(up.path == "../b.ts")
+    assert(!up.is_file_url)
+
+    let abs = parse_file_specifier("file:/abs/c.ts")?
+    assert(abs.path == "/abs/c.ts")
+    assert(!abs.is_file_url)
+
+    let url = parse_file_specifier("file:///abs/c.ts")?
+    assert(url.path == "/abs/c.ts")
+    assert(url.is_file_url)
+
+    let localhost = parse_file_specifier("file://localhost/abs/c.ts")?
+    assert(localhost.path == "/abs/c.ts")
+    assert(localhost.is_file_url)
+
+    for bad in ["file://evil.com/share/x.ts", "file://192.168.0.1/share/x.ts", "file:", "file://", "file:./a\\b.ts", "file:///a\\b.ts"] {
+        let rejected = try { let _ = parse_file_specifier(bad)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+}
+
+test "canonicalize_add_target canonicalizes external targets and gates --path" {
+    assert(canonicalize_add_target("gh:octo/hello@main", .None)? == "github:octo/hello@main")
+    assert(canonicalize_add_target("github:octo/hello@main", .Some("src/mod.ts"))? == "github:octo/hello@main/src/mod.ts")
+    assert(canonicalize_add_target("git:https://github.com/octo/hello.git@main", .None)? == "git:https://github.com/octo/hello.git@main")
+    assert(canonicalize_add_target("git:https://github.com/octo/hello.git@main", .Some("src/mod.ts"))? == "git:https://github.com/octo/hello.git@main#path=src/mod.ts")
+    assert(canonicalize_add_target("file:./a.ts", .None)? == "file:./a.ts")
+    assert(canonicalize_add_target("file:///abs/a.ts", .None)? == "file:///abs/a.ts")
+    assert(canonicalize_add_target("https://cdn.example/a.js", .None)? == "https://cdn.example/a.js")
+
+    for bad in ["file:./a.ts", "file:///abs/a.ts", "https://cdn.example/a.js", "npm:zod@3", "lodash"] {
+        let rejected = try { let _ = canonicalize_add_target(bad, .Some("src/mod.ts"))?; false } catch { Error.InvalidManifest { detail } => detail.contains("--path is only supported"), _ => ? }
+        assert(rejected)
+    }
+
+    let bad_github = try { let _ = canonicalize_add_target("github:octo/hello@-main", .None)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(bad_github)
+}
+
+test "validate_import_target rejects malformed github, git, and file targets" {
+    let _ = validate_import_target("x", "github:octo/hello@main/src/mod.ts")?
+    let _ = validate_import_target("x", "gh:octo/hello@main#path=src/mod.ts")?
+    let _ = validate_import_target("x", "git:https://github.com/octo/hello.git@main#path=src/mod.ts")?
+    let _ = validate_import_target("x", "git:file:///repos/hello@main")?
+    let _ = validate_import_target("x", "file:./a.ts")?
+    let _ = validate_import_target("x", "file://localhost/abs/a.ts")?
+
+    for bad in [
+        "github:octo/hello",
+        "github:octo/hello@-main",
+        "github:octo/hello@main/../evil.ts",
+        "gh:octo/hello@main/%2fetc/passwd",
+        "git:http://github.com/octo/hello.git@main",
+        "git:ssh://git@github.com/octo/hello.git@main",
+        "git:https://user@github.com/octo/hello.git@main",
+        "git:https://github.com/octo/hello.git@main#path=../../evil.ts",
+        "file://evil.com/share/x.ts",
+        "file:",
+        "file:./a\\b.ts",
+    ] {
+        let rejected = try { let _ = validate_import_target("x", bad)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+
+    let bad_manifest = try { let _ = Manifest.parse("{\"imports\": {\"bad\": \"git:http://example.com/r@main\"}}", false)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(bad_manifest)
+}

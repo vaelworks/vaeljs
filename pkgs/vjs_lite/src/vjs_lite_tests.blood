@@ -97,6 +97,52 @@ test "vjs-lite CLI add and remove preserve JSONC comments and reject http:// tar
     }
 }
 
+test "vjs-lite CLI add --path canonicalizes gh: and git: targets and rejects --path on file:/npm: targets" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
+                // `gh:` canonicalizes to `github:` even without `--path`.
+                assert(run_cli(neotales.args.Args.from_vec(["add", "hello", "gh:octo/hello@main"])) == 0u8)
+                let after_gh = std.sys.Fs.read_text("vael.jsonc")?
+                assert(after_gh.contains("\"hello\": \"github:octo/hello@main\""))
+
+                // `--path <subdir>` (space form) merges into the canonical `github:` target.
+                assert(run_cli(neotales.args.Args.from_vec(["add", "hellomod", "gh:octo/hello@main", "--path", "src/mod.ts"])) == 0u8)
+                let after_path = std.sys.Fs.read_text("vael.jsonc")?
+                assert(after_path.contains("\"hellomod\": \"github:octo/hello@main/src/mod.ts\""))
+
+                // `--path=<subdir>` (equals form) before the positional arguments.
+                assert(run_cli(neotales.args.Args.from_vec(["add", "--path=src/other.ts", "other", "github:octo/hello@v1"])) == 0u8)
+                let after_eq = std.sys.Fs.read_text("vael.jsonc")?
+                assert(after_eq.contains("\"other\": \"github:octo/hello@v1/src/other.ts\""))
+
+                // `--path` on a `git:` target merges as `#path=<subdir>`.
+                assert(run_cli(neotales.args.Args.from_vec(["add", "gitpkg", "git:https://github.com/octo/hello.git@main", "--path=src/mod.ts"])) == 0u8)
+                let after_git = std.sys.Fs.read_text("vael.jsonc")?
+                assert(after_git.contains("\"gitpkg\": \"git:https://github.com/octo/hello.git@main#path=src/mod.ts\""))
+
+                // `--path` is rejected for `file:` and `npm:` targets (exit 1, manifest unchanged).
+                assert(run_cli(neotales.args.Args.from_vec(["add", "badfile", "file:./a.ts", "--path", "src"])) == 1u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "badnpm", "npm:lodash", "--path", "src"])) == 1u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "badhttps", "https://cdn.example/a.js", "--path", "src"])) == 1u8)
+                let after_reject = std.sys.Fs.read_text("vael.jsonc")?
+                assert(!after_reject.contains("\"badfile\""))
+                assert(!after_reject.contains("\"badnpm\""))
+                assert(!after_reject.contains("\"badhttps\""))
+
+                // Missing, empty, flag-like, or duplicate `--path` values are usage errors (exit 2).
+                assert(run_cli(neotales.args.Args.from_vec(["add", "k", "gh:octo/hello@main", "--path"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "k", "gh:octo/hello@main", "--path="])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "--path", "--init", "k", "gh:octo/hello@main"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "--path", "a", "--path=b", "k", "gh:octo/hello@main"])) == 2u8)
+                assert(run_cli(neotales.args.Args.from_vec(["add", "--bogus", "k", "gh:octo/hello@main"])) == 2u8)
+                let after_usage = std.sys.Fs.read_text("vael.jsonc")?
+                assert(!after_usage.contains("\"k\":"))
+            }
+        }
+    }
+}
+
 test "vjs-lite CLI db handles parse, redact, migration, errors, and missing args" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
