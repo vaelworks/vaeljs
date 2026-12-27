@@ -1,0 +1,98 @@
+# Publish the `@vaeljs/types` npm package from `types/`:
+# - Tag pushes (`v*`) sync `types/package.json` version from the tag and
+#   publish with npm provenance (OIDC, no long-lived NPM_TOKEN secret).
+#   One-time setup on npmjs.com: configure a Trusted Publisher for
+#   `@vaeljs/types` pointing at repo `vaelworks/vaeljs`, workflow
+#   `publish-types.yml`, environment (none).
+# - Manual `workflow_dispatch` runs default to a dry run
+#   (`npm pack --dry-run` + `npm publish --dry-run`); uncheck "dry_run"
+#   to publish the version currently in `types/package.json` as-is.
+name: Publish @vaeljs/types
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (pack + publish --dry-run, no upload)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-types-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-types:
+    name: Publish @vaeljs/types to npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Sync package version from tag
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: tag '${TAG}' does not carry a valid SemVer version." >&2
+            exit 1
+          fi
+          dist_tag="latest"
+          case "${version}" in
+            *-*) dist_tag="${version#*-}"; dist_tag="${dist_tag%%.*}" ;;
+          esac
+          echo "DIST_TAG=${dist_tag}" >> "$GITHUB_ENV"
+          VERSION="${version}" node -e '
+            const fs = require("node:fs");
+            const path = "types/package.json";
+            const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          node -p "require('./types/package.json').name + '@' + require('./types/package.json').version + ' (dist-tag: ' + process.env.DIST_TAG + ')'"
+
+      - name: Set default dist-tag for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: echo "DIST_TAG=latest" >> "$GITHUB_ENV"
+
+      - name: Pack dry run
+        working-directory: types
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack --dry-run
+
+      - name: Publish dry run
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        working-directory: types
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm publish --dry-run --access public
+
+      - name: Publish to npm with provenance
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        working-directory: types
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm publish --provenance --access public --tag "$DIST_TAG"
