@@ -1,0 +1,12 @@
+[submodule "editors/vscode"]
+	path = editors/vscode
+	url = https://github.com/vaelworks/vaeljs-vscode-plugin.git
+[submodule "editors/neovim"]
+	path = editors/neovim
+	url = https://github.com/vaelworks/vaeljs.nvim.git
+[submodule "editors/zed"]
+	path = editors/zed
+	url = https://github.com/vaelworks/zed-vaeljs.git
+[submodule "editors/fresh"]
+	path = editors/fresh
+	url = https://github.com/vaelworks/fresh-vaeljs.git

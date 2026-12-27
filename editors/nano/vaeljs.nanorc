@@ -1,0 +1,55 @@
+# VaelJS (.vts, .vjs) syntax highlighting for GNU Nano.
+# Install: include "~/.nano/vaeljs.nanorc" in ~/.nanorc (see README.md).
+#
+# Nano applies later rules on top of earlier ones, so rules are ordered
+# broadest -> most specific: keywords/types/etc. first, then strings,
+# then module specifiers (so they highlight inside strings), and
+# comments last (so comments are never recolored by strings/operators).
+syntax "vaeljs" "\.v[tj]s$"
+header "^#!.*\bvjs(-lite)?\b"
+comment "//"
+
+# Vael global
+color brightred "\<Vael\>"
+
+# Keywords: declarations, control flow, modules and TypeScript modifiers
+color brightcyan "\<var\>|\<let\>|\<const\>|\<function\>|\<class\>|\<interface\>|\<type\>|\<enum\>|\<namespace\>|\<declare\>|\<abstract\>|\<implements\>|\<extends\>|\<readonly\>|\<public\>|\<private\>|\<protected\>|\<static\>|\<async\>|\<await\>|\<yield\>|\<new\>|\<this\>|\<super\>"
+color brightcyan "\<if\>|\<else\>|\<switch\>|\<case\>|\<default\>|\<for\>|\<while\>|\<do\>|\<break\>|\<continue\>|\<return\>|\<try\>|\<catch\>|\<finally\>|\<throw\>|\<in\>|\<of\>|\<instanceof\>|\<typeof\>|\<void\>|\<delete\>"
+color brightcyan "\<import\>|\<export\>|\<from\>|\<as\>|\<keyof\>|\<infer\>|\<is\>|\<satisfies\>"
+
+# Primitive / built-in types
+color brightgreen "\<string\>|\<number\>|\<boolean\>|\<bigint\>|\<symbol\>|\<any\>|\<unknown\>|\<never\>|\<object\>|\<undefined\>|\<null\>"
+color brightgreen "\<Promise\>|\<Array\>|\<String\>|\<Number\>|\<Boolean\>|\<BigInt\>|\<Symbol\>|\<Error\>|\<Map\>|\<Set\>|\<WeakMap\>|\<WeakSet\>|\<Date\>|\<Object\>|\<Function\>|\<RegExp\>|\<JSON\>|\<Math\>|\<Uint8Array\>|\<Uint16Array\>|\<Uint32Array\>|\<Int8Array\>|\<Int16Array\>|\<Int32Array\>|\<Float32Array\>|\<Float64Array\>|\<ArrayBuffer\>|\<DataView\>|\<Record\>|\<Partial\>|\<Required\>|\<Readonly\>"
+
+# Boolean literals
+color red "\<true\>|\<false\>"
+
+# Numbers: hex/binary/octal, floats (with exponent), integers, bigint suffix
+color magenta "\b0[xX][0-9A-Fa-f_]+\b"
+color magenta "\b0[bB][01_]+\b"
+color magenta "\b0[oO][0-7_]+\b"
+color magenta "\b[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)?\b"
+color magenta "\b[0-9][0-9_]*n?\b"
+
+# Operators: spread/rest, arrows, logic, comparison, assignment, arithmetic
+color cyan "\.\.\."
+color cyan "=>"
+color cyan "&&|\|\||!"
+color cyan "==|!=|<=|>="
+color cyan "\+\+|--"
+color cyan "\*\*=|<<=|>>=|&&=|\|\|=|\?\?="
+color cyan "[-+*/%=<>&|^~?:]"
+
+# Strings: double-quoted, single-quoted, and backtick template literals
+color yellow ""([^"\\]|\\.)*""
+color yellow "'[^']*'"
+color yellow "`[^`]*`"
+
+# Module specifiers (vael:*, node:*) — after strings so the specifier
+# inside a quoted specifier keeps its own colour.
+color brightmagenta "vael:[a-zA-Z0-9_/-]+"
+color brightmagenta "node:[a-zA-Z0-9_/-]+"
+
+# Comments (line and block) — last so they are never recolored.
+color brightblack "//.*$"
+color brightblack start="/\*" end="\*/"
