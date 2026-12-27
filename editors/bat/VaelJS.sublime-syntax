@@ -1,0 +1,145 @@
+%YAML 1.2
+---
+name: VaelJS
+file_extensions:
+  - vts
+  - vjs
+first_line_match: '^#!.*\bvjs(?:-lite)?\b'
+scope: source.vts
+contexts:
+  main:
+    - include: shebang
+    - include: comments
+    - include: strings
+    - include: module-specifiers
+    - include: declarations
+    - include: keywords
+    - include: types
+    - include: constants
+    - include: numbers
+    - include: functions
+    - include: operators
+
+  shebang:
+    - match: '\A#!.*$'
+      scope: comment.line.number-sign.shebang.vts
+
+  comments:
+    - match: '//.*$'
+      scope: comment.line.double-slash.vts
+    - match: '/\*'
+      scope: comment.block.vts
+      push:
+        - meta_scope: comment.block.vts
+        - match: '\*/'
+          scope: comment.block.vts
+          pop: true
+
+  module-specifiers:
+    - match: '\b(vael|node):([a-zA-Z0-9_/-]+)'
+      captures:
+        1: keyword.other.module.prefix.vts
+        2: entity.name.module.vts
+    - match: '\bVael\b'
+      scope: variable.language.vael.vts
+
+  strings:
+    - match: '"'
+      scope: punctuation.definition.string.begin.vts
+      push:
+        - meta_scope: string.quoted.double.vts
+        - include: string-escapes
+        - include: module-specifiers
+        - match: '"'
+          scope: punctuation.definition.string.end.vts
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.vts
+      push:
+        - meta_scope: string.quoted.single.vts
+        - include: string-escapes
+        - include: module-specifiers
+        - match: "'"
+          scope: punctuation.definition.string.end.vts
+          pop: true
+    - match: '`'
+      scope: punctuation.definition.string.begin.vts
+      push:
+        - meta_scope: string.template.vts
+        - include: string-escapes
+        - include: module-specifiers
+        - match: '\$\{'
+          scope: punctuation.section.embedded.begin.vts
+          push: interpolation
+        - match: '`'
+          scope: punctuation.definition.string.end.vts
+          pop: true
+
+  interpolation:
+    - meta_scope: meta.embedded.expression.vts
+    - include: main
+    - match: '\}'
+      scope: punctuation.section.embedded.end.vts
+      pop: true
+
+  string-escapes:
+    - match: '\\(?:[nrtbfv0"''`\\]|x[0-9A-Fa-f]{2}|u(?:\{[0-9A-Fa-f]+\}|[0-9A-Fa-f]{4}))'
+      scope: constant.character.escape.vts
+
+  declarations:
+    - match: '\b(function)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: keyword.declaration.function.vts
+        2: entity.name.function.vts
+    - match: '\b(class|interface|type|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: keyword.declaration.type.vts
+        2: entity.name.type.class.vts
+
+  keywords:
+    - match: '\b(?:if|else|switch|case|default|for|while|do|break|continue|return|try|catch|finally|throw)\b'
+      scope: keyword.control.vts
+    - match: '\b(?:var|let|const|function|class|interface|type|enum|namespace|declare|abstract|implements|extends|readonly|public|private|protected|static|async|await|yield|new|this|super)\b'
+      scope: keyword.declaration.vts
+    - match: '\b(?:in|of|instanceof|typeof|void|delete|keyof|infer|is|satisfies)\b'
+      scope: keyword.operator.vts
+    - match: '\b(?:import|export|from|as)\b'
+      scope: keyword.other.module.vts
+
+  types:
+    - match: '\b(?:string|number|boolean|bigint|symbol|any|unknown|never|void|object)\b'
+      scope: support.type.primitive.vts
+    - match: '\b(?:Promise|Array|String|Number|Boolean|BigInt|Symbol|Error|Map|Set|WeakMap|WeakSet|Date|Object|Function|RegExp|JSON|Math|Uint8Array|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array|Float32Array|Float64Array|ArrayBuffer|DataView|Record|Partial|Required|Readonly)\b'
+      scope: support.type.builtin.vts
+
+  constants:
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.vts
+    - match: '\b(?:null|undefined)\b'
+      scope: constant.language.null.vts
+
+  numbers:
+    - match: '\b(?:[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+)n?\b'
+      scope: constant.numeric.float.vts
+    - match: '\b(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*)n?\b'
+      scope: constant.numeric.integer.vts
+
+  functions:
+    - match: '\b[A-Za-z_$][A-Za-z0-9_$]*(?=\s*\()'
+      scope: support.function.call.vts
+
+  operators:
+    - match: '=>'
+      scope: keyword.operator.arrow.vts
+    - match: '\.\.\.'
+      scope: keyword.operator.spread.vts
+    - match: '&&|\|\||\?\?'
+      scope: keyword.operator.logical.vts
+    - match: '===|!==|==|!=|<=|>='
+      scope: keyword.operator.comparison.vts
+    - match: '\*\*=|<<=|>>=|&&=|\|\|=|\?\?=|\+=|-=|\*=|/=|%=|=(?![=>])'
+      scope: keyword.operator.assignment.vts
+    - match: '\+\+|--'
+      scope: keyword.operator.update.vts
+    - match: '[+\-*/%<>&|^~?:]'
+      scope: keyword.operator.arithmetic.vts
