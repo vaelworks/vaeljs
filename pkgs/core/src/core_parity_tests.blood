@@ -1666,3 +1666,60 @@ test "core parity: op 42 tcp_http_request denial and invalid port, op 23 __lib:c
         assert(denied_ns == "{\"ok\":true}")
     }
 }
+
+test "core parity: connect@host: operation scope allows outbound connect but denies listen/bind" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let perms = vaeljs.module_policy.Permissions {
+            read: .DenyAll,
+            write: .DenyAll,
+            env: .DenyAll,
+            net: .AllowList { entries: ["connect@host:127.0.0.1:39871"] },
+            run: .DenyAll,
+            ffi: false,
+        }
+        let rt = Runtime.new(perms)?
+        defer rt.close()
+
+        let ns = rt.eval_module(
+            """
+            import { strictEqual } from "node:assert/strict";
+
+            // Negative (listen/bind denied): connect@host: must never allow binding.
+            let tcpListenDenied = false;
+            try { globalThis.__vael_op(42, "tcp_listen", "127.0.0.1", 39871); } catch (e) {
+              tcpListenDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+            }
+            strictEqual(tcpListenDenied, true);
+
+            let udpBindDenied = false;
+            try { globalThis.__vael_op(47, "bind", "127.0.0.1", 39871); } catch (e) {
+              udpBindDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+            }
+            strictEqual(udpBindDenied, true);
+
+            // Positive (connect allowed): outbound connect to the scoped
+            // host:port is permitted, so it fails only with a connection
+            // error (no listener on the port), NOT VAEL_PERMISSION_DENIED.
+            // tcp_probe likewise runs without a permission error (false:
+            // the probe could not connect because nothing is listening).
+            strictEqual(globalThis.__vael_op(42, "tcp_probe", "127.0.0.1", 39871), false);
+            let connectAllowed = false;
+            try { globalThis.__vael_op(42, "tcp_http_request", "127.0.0.1", 39871, "GET", "/", "", "", ""); } catch (e) {
+              connectAllowed = !String(e).includes("VAEL_PERMISSION_DENIED");
+            }
+            strictEqual(connectAllowed, true);
+
+            // A different port is outside the connect@host: scope.
+            let otherPortDenied = false;
+            try { globalThis.__vael_op(42, "tcp_http_request", "127.0.0.1", 39872, "GET", "/", "", "", ""); } catch (e) {
+              otherPortDenied = String(e).includes("VAEL_PERMISSION_DENIED");
+            }
+            strictEqual(otherPortDenied, true);
+
+            export const ok = true;
+            """,
+            "connect_host_scope_v54_v8.mjs",
+        )?
+        assert(ns == "{\"ok\":true}")
+    }
+}

@@ -36,8 +36,9 @@ Options:
   --deny-net          Deny network access
   --allow-run         Allow subprocess execution
   --deny-run          Deny subprocess execution
+  --allow-sys         Allow system info access (accepted for compatibility)
   --allow-remote      Allow remote npm auto-install (implies --allow-net)
-  --allow-native      Allow native addons (FFI)
+  --allow-native      Fail closed with ERR_NATIVE_NOT_BUILT (native addons not built)
   --local-cjs-root <dir>  Root directory for local CommonJS packages
   --no-config         Skip vaeljs.jsonc manifest discovery
   --node-globals      Enable Node.js globals (accepted for compatibility)
@@ -1012,8 +1013,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.ffi = true
         } else if a == "--deny-ffi" {
             perms.ffi = false
+        } else if a == "--allow-sys" || a.starts_with("--allow-sys=") {
+        } else if a == "--deny-sys" {
+            std.sys.Stdio.eprintln("vjs: ERR_UNSUPPORTED: --deny-sys is not enforced in this build")
+            return 2u8
         } else if a == "--allow-native" {
-            perms.ffi = true
+            std.sys.Stdio.eprintln("vjs: ERR_NATIVE_NOT_BUILT: native addons are not built in this binary")
+            return 2u8
         } else if a == "--local-cjs-root" {
             if seen_local_cjs_root {
                 std.sys.Stdio.eprintln("vjs: duplicate --local-cjs-root flag")

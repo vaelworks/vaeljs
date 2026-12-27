@@ -5083,7 +5083,7 @@ export function abort() {
 }
 
 export function dlopen() {
-  throw _codeErr(Error, "ERR_UNSUPPORTED", "process.dlopen is not supported.");
+  throw _codeErr(Error, "ERR_NATIVE_NOT_BUILT", "Native addons are not built in this vjs binary.");
 }
 
 export function binding(name) {
