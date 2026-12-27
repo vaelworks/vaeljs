@@ -498,6 +498,51 @@ priv fn check_perm(perms: vaeljs.module_policy.Permissions, domain: str, target:
     .None
 }
 
+/// Checks the `net` permission for an outbound TCP/HTTP connect to
+/// `target`, honouring `connect@host:` operation-scoped allow-list entries:
+/// a verbatim `connect@host:<target>` entry permits connecting to
+/// `<target>` even though the plain allow-list check rejects it. Applies to
+/// outbound TCP/HTTP connect ops (HTTP client, tcp_probe, fetch) only.
+/// Listen/bind/accept/DNS/UDP ops must use `check_perm` directly so
+/// `connect@host:` never permits binding or listening (node:dgram
+/// implicitly binds before send, so UDP send also uses `check_perm`).
+/// Returns `.None` when permitted, otherwise `.Some` with the denial message.
+priv fn check_net_connect_perm(perms: vaeljs.module_policy.Permissions, target: str) -> Option<str> {
+    let err_msg = ""
+    if check_perm(perms, "net", target) is .Some(msg) {
+        err_msg = msg
+    } else {
+        return .None
+    }
+    let connect_entries = Vec.new<str>()
+    match perms.net.clone() {
+        .AllowList { entries } => {
+            for i in 0..entries.len() {
+                let entry = entries[i].clone()
+                if entry.starts_with("connect@host:") {
+                    let stripped = slice_copy(entry, 13u64, entry.len())
+                    if !stripped.is_empty() { connect_entries.push(stripped) }
+                }
+            }
+        },
+        _ => {},
+    }
+    if !connect_entries.is_empty() {
+        let connect_perms = vaeljs.module_policy.Permissions {
+            read: perms.read.clone(),
+            write: perms.write.clone(),
+            env: perms.env.clone(),
+            net: .AllowList { entries: connect_entries },
+            run: perms.run.clone(),
+            ffi: perms.ffi,
+        }
+        if check_perm(connect_perms, "net", target).is_none() {
+            return .None
+        }
+    }
+    .Some(err_msg)
+}
+
 priv fn query_perm_bool(perms: vaeljs.module_policy.Permissions, domain: str, target: str) -> bool {
     if target.is_empty() {
         return match domain {
@@ -548,7 +593,7 @@ priv fn tcp_http_request_op(info: vaeljs.v8.CallInfo, perms: vaeljs.module_polic
             return -1i32
         }
         let net_target = format_net_target(host, port)
-        if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
+        if check_net_connect_perm(perms, net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
         let method_raw = if info.argc() >= 5u32 {
             let a4 = info.arg(4u32)?
             defer a4.close()
@@ -643,7 +688,7 @@ priv fn tcp_probe_op(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Permi
         let ok = false
         match port_opt {
             .Some(port) => {
-                if port != 0u16 && check_perm(perms, "net", format_net_target(host, port)).is_none() {
+                if port != 0u16 && check_net_connect_perm(perms, format_net_target(host, port)).is_none() {
                     ok = vaeljs.server.tcp_probe(host, port)
                 }
             },
@@ -1025,7 +1070,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer a3.close()
                     let url = a1.as_str()?
                     let host_port = extract_url_host_port(url)
-                    if check_perm(perms, "net", host_port) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    if check_net_connect_perm(perms, host_port) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let method = a2.as_str()?
                     let body = a3.as_str()?
                     let resp = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
