@@ -22,6 +22,19 @@ pub enum NpmError {
     IoError { operation: str, reason: str },
     InvalidPackageName { name: str, reason: str },
     PackageNotFound { key: str },
+    ForbiddenExternalInRegistryPackage { pkg: str, dep: str, target: str },
+    ExternalFetchFailed { specifier: str, reason: str },
+}
+
+/// A single resolved external (`github:`/`gh:`, `git:`, or `https:`) module entry.
+@derive(Eq, Show)
+pub struct LockedExternal {
+    pub kind: str,
+    pub specifier: str,
+    pub integrity: str,
+    pub resolved: str,
+    pub subpath: str,
+    pub cas_key: str,
 }
 
 /// A single resolved npm package entry in a [[Lockfile]].
@@ -39,6 +52,7 @@ pub struct LockedPackage {
 pub struct Lockfile {
     pub version: u32,
     pub packages: Map<str, LockedPackage>,
+    pub external: Map<str, LockedExternal> = Map.new<str, LockedExternal>(),
 }
 
 priv fn parse_dependencies_map(cur: std.json.Cursor) -> Map<str, str> fails { NpmError } {
@@ -179,12 +193,139 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
     }
 }
 
+/// Returns `true` when `cas_key` is `"ext-"` plus exactly 24 lowercase hex characters.
+priv fn is_valid_ext_cas_key(cas_key: str) -> bool {
+    if cas_key.len() != 28 {
+        return false
+    }
+    if !cas_key.starts_with("ext-") {
+        return false
+    }
+    for i in 4..cas_key.len() {
+        let b = cas_key.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_locked_external(ext_key: str, cur: std.json.Cursor) -> LockedExternal fails { NpmError } {
+    let kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "invalid external `$ext_key`: ${std.text.show(e)}" },
+    }
+    if kind != .Object {
+        fail NpmError.InvalidLockfile { reason: "external entry `$ext_key` must be a JSON object" }
+    }
+
+    let seen = Map.new<str, bool>()
+    let kind_opt: Option<str> = .None
+    let specifier_opt: Option<str> = .None
+    let integrity_opt: Option<str> = .None
+    let resolved_opt: Option<str> = .None
+    let subpath_opt: Option<str> = .None
+    let cas_key_opt: Option<str> = .None
+
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            e => fail NpmError.InvalidLockfile { reason: "malformed external `$ext_key`: ${std.text.show(e)}" },
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid field key in external `$ext_key`: ${std.text.show(e)}" },
+        }
+        if seen.contains_str(key) {
+            fail NpmError.InvalidLockfile { reason: "duplicate key `$key` in external `$ext_key`" }
+        }
+        seen.insert(key.clone(), true)
+
+        if key == "kind" || key == "specifier" || key == "integrity" || key == "resolved" || key == "subpath" || key == "cas_key" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `$key` in external `$ext_key`: ${std.text.show(e)}" },
+            }
+            if vk != .Str {
+                fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `$key` must be a string" }
+            }
+            let val = field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `$key` in external `$ext_key`: ${std.text.show(e)}" },
+            }
+            if key == "kind" {
+                kind_opt = .Some(val)
+            } else if key == "specifier" {
+                specifier_opt = .Some(val)
+            } else if key == "integrity" {
+                integrity_opt = .Some(val)
+            } else if key == "resolved" {
+                resolved_opt = .Some(val)
+            } else if key == "subpath" {
+                subpath_opt = .Some(val)
+            } else {
+                cas_key_opt = .Some(val)
+            }
+        } else {
+            fail NpmError.InvalidLockfile { reason: "unknown field `$key` in external `$ext_key`" }
+        }
+    }
+
+    let .Some(ext_kind) = kind_opt else {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` missing required field `kind`" }
+    }
+    if ext_kind.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `kind` must not be empty" }
+    }
+    let .Some(ext_specifier) = specifier_opt else {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` missing required field `specifier`" }
+    }
+    if ext_specifier.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `specifier` must not be empty" }
+    }
+    let .Some(ext_integrity) = integrity_opt else {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` missing required field `integrity`" }
+    }
+    if ext_integrity.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `integrity` must not be empty" }
+    }
+    let .Some(ext_resolved) = resolved_opt else {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` missing required field `resolved`" }
+    }
+    if ext_resolved.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `resolved` must not be empty" }
+    }
+    let .Some(ext_cas_key) = cas_key_opt else {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` missing required field `cas_key`" }
+    }
+    if ext_cas_key.is_empty() {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `cas_key` must not be empty" }
+    }
+    if !is_valid_ext_cas_key(ext_cas_key) {
+        fail NpmError.InvalidLockfile { reason: "external `$ext_key` field `cas_key` must be 'ext-' followed by 24 lowercase hex characters" }
+    }
+    let ext_subpath = ""
+    if subpath_opt is .Some(sp) {
+        ext_subpath = sp
+    }
+
+    LockedExternal {
+        kind: ext_kind,
+        specifier: ext_specifier,
+        integrity: ext_integrity,
+        resolved: ext_resolved,
+        subpath: ext_subpath,
+        cas_key: ext_cas_key,
+    }
+}
+
 /// Strictly parses a JSON lockfile document into a [[Lockfile]].
 ///
 /// Rejects oversized inputs (> 16 MiB), malformed JSON, trailing tokens,
 /// non-object roots, duplicate keys, missing required fields (`version`,
 /// `packages`, and per-package `name`, `version`, `integrity`), wrong field
-/// types, and lockfile versions other than 1 or 2.
+/// types, and lockfile versions other than 1 or 2. An optional root
+/// `"external"` object maps canonical keys to [[LockedExternal]] entries
+/// (required `kind`, `specifier`, `integrity`, `resolved`, `cas_key`;
+/// optional `subpath` defaulting to `""`); when absent, `external` is empty.
 pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
     if json.len() > MAX_LOCKFILE_BYTES {
         fail NpmError.SizeLimitExceeded { reason: "lockfile exceeds 16 MiB limit" }
@@ -212,6 +353,7 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
     let seen = Map.new<str, bool>()
     let version_opt: Option<u32> = .None
     let packages_opt: Option<Map<str, LockedPackage>> = .None
+    let external_opt: Option<Map<str, LockedExternal>> = .None
 
     let scan = cur
     loop {
@@ -269,6 +411,30 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
                 pkgs.insert(pkg_key, pkg)
             }
             packages_opt = .Some(pkgs)
+        } else if key == "external" {
+            let ek = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `external`: ${std.text.show(e)}" },
+            }
+            if ek != .Object {
+                fail NpmError.InvalidLockfile { reason: "`external` must be a JSON object" }
+            }
+            let exts = Map.new<str, LockedExternal>()
+            let ext_scan = field.value
+            loop {
+                let e_opt = ext_scan.next_field() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "malformed `external` object: ${std.text.show(e)}" },
+                }
+                let .Some(e_field) = e_opt else { break }
+                let ext_key = e_field.key_str() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "invalid external key: ${std.text.show(e)}" },
+                }
+                if exts.contains_str(ext_key) {
+                    fail NpmError.InvalidLockfile { reason: "duplicate external key `$ext_key`" }
+                }
+                let ext = parse_locked_external(ext_key, e_field.value)?
+                exts.insert(ext_key, ext)
+            }
+            external_opt = .Some(exts)
         } else {
             fail NpmError.InvalidLockfile { reason: "unknown root field `$key` in lockfile" }
         }
@@ -280,8 +446,12 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
     let .Some(packages) = packages_opt else {
         fail NpmError.InvalidLockfile { reason: "missing required root field `packages`" }
     }
+    let external = Map.new<str, LockedExternal>()
+    if external_opt is .Some(exts) {
+        external = exts
+    }
 
-    Lockfile { version, packages }
+    Lockfile { version, packages, external }
 }
 
 priv fn push_escaped_json_str(mut out: std.bytes.Bytes, s: str) {
@@ -314,7 +484,9 @@ priv fn push_escaped_json_str(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Renders a [[Lockfile]] as deterministic, formatted JSON with lexicographically
-/// sorted package and dependency keys.
+/// sorted package and dependency keys. The `"external"` object is emitted only
+/// when `lock.external` is non-empty (sorted by key); when empty, output is
+/// byte-for-byte identical to the pre-external rendering.
 pub fn render_lockfile(lock: Lockfile) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\n  \"version\": ${lock.version},\n  \"packages\": {")
@@ -380,6 +552,239 @@ pub fn render_lockfile(lock: Lockfile) -> str {
         out.push_byte('}')
     }
 
+    if lock.external.len() > 0 {
+        let ext_keys = lock.external.keys()
+        ext_keys.sort()
+        out.push_str(",\n  \"external\": {")
+        if ext_keys.len() > 0 {
+            out.push_byte('\n')
+            for i in 0..ext_keys.len() {
+                let key = ext_keys[i]
+                let .Some(ext) = lock.external.get_view_str(key) else { continue }
+                out.push_str("    ")
+                push_escaped_json_str(mut out, key)
+                out.push_str(": {\n")
+
+                out.push_str("      \"kind\": ")
+                push_escaped_json_str(mut out, ext.kind)
+                out.push_str(",\n")
+
+                out.push_str("      \"specifier\": ")
+                push_escaped_json_str(mut out, ext.specifier)
+                out.push_str(",\n")
+
+                out.push_str("      \"integrity\": ")
+                push_escaped_json_str(mut out, ext.integrity)
+                out.push_str(",\n")
+
+                out.push_str("      \"resolved\": ")
+                push_escaped_json_str(mut out, ext.resolved)
+                out.push_str(",\n")
+
+                out.push_str("      \"subpath\": ")
+                push_escaped_json_str(mut out, ext.subpath)
+                out.push_str(",\n")
+
+                out.push_str("      \"cas_key\": ")
+                push_escaped_json_str(mut out, ext.cas_key)
+                out.push_byte('\n')
+
+                out.push_str("    }")
+                if i + 1 < ext_keys.len() {
+                    out.push_byte(',')
+                }
+                out.push_byte('\n')
+            }
+            out.push_str("  }")
+        } else {
+            out.push_byte('}')
+        }
+    }
+
     out.push_str("\n}\n")
     out.to_str() ?? "{}"
+}
+
+priv fn lockfile_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn lockfile_starts_with_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if lockfile_ascii_lower(s.byte(i)) != lockfile_ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `target` is a forbidden external source specifier for a
+/// registry (npm/jsr) package: `github:`, `gh:`, `git:`, `https://`, `http://`,
+/// or `file:`/`file://` (all case-insensitive, after trimming leading ASCII
+/// whitespace).
+priv fn is_forbidden_external_target(target: str) -> bool {
+    let start: u64 = 0u64
+    while start < target.len() {
+        let b = target.byte(start)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed = if start == 0u64 {
+        target.clone()
+    } else if start >= target.len() {
+        ""
+    } else {
+        let tb = std.bytes.Bytes.with_capacity(target.len() - start)
+        tb.push_str(target[start..target.len()])
+        tb.to_str() ?? target.clone()
+    }
+    if lockfile_starts_with_ignore_case(trimmed, "github:") || lockfile_starts_with_ignore_case(trimmed, "gh:") || lockfile_starts_with_ignore_case(trimmed, "git:") || lockfile_starts_with_ignore_case(trimmed, "file:") {
+        return true
+    }
+    if lockfile_starts_with_ignore_case(trimmed, "https://") || lockfile_starts_with_ignore_case(trimmed, "http://") {
+        return true
+    }
+    false
+}
+
+priv fn check_forbidden_target(pkg_name: str, dep: str, target: str) -> () fails { NpmError } {
+    if is_forbidden_external_target(target) {
+        fail NpmError.ForbiddenExternalInRegistryPackage {
+            pkg: pkg_name.clone(),
+            dep: dep.clone(),
+            target: target.clone(),
+        }
+    }
+}
+
+priv fn check_imports_value(pkg_name: str, dep: str, cur: std.json.Cursor, depth: u64) -> () fails { NpmError } {
+    if depth > 32 {
+        fail NpmError.InvalidLockfile { reason: "`imports` value for `$dep` exceeds maximum nesting depth (32)" }
+    }
+    let kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "malformed `imports` value for `$dep`: ${std.text.show(e)}" },
+    }
+    if kind == .Str {
+        let target = cur.as_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid `imports` target for `$dep`: ${std.text.show(e)}" },
+        }
+        check_forbidden_target(pkg_name, dep, target)?
+        return
+    }
+    if kind == .Array {
+        let scan = cur
+        loop {
+            let elem_opt = scan.next_elem() catch {
+                e => fail NpmError.InvalidLockfile { reason: "malformed `imports` array for `$dep`: ${std.text.show(e)}" },
+            }
+            let .Some(elem) = elem_opt else { break }
+            check_imports_value(pkg_name, dep, elem, depth + 1)?
+        }
+        return
+    }
+    if kind == .Object {
+        let scan = cur
+        loop {
+            let field_opt = scan.next_field() catch {
+                e => fail NpmError.InvalidLockfile { reason: "malformed `imports` object for `$dep`: ${std.text.show(e)}" },
+            }
+            let .Some(field) = field_opt else { break }
+            check_imports_value(pkg_name, dep, field.value, depth + 1)?
+        }
+        return
+    }
+}
+
+priv fn check_dependency_map(pkg_name: str, cur: std.json.Cursor) -> () fails { NpmError } {
+    let kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "invalid dependencies object: ${std.text.show(e)}" },
+    }
+    if kind != .Object {
+        return
+    }
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            e => fail NpmError.InvalidLockfile { reason: "malformed dependencies object: ${std.text.show(e)}" },
+        }
+        let .Some(field) = field_opt else { break }
+        let dep_name = field.key_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid dependency key: ${std.text.show(e)}" },
+        }
+        let val_kind = field.value.kind() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid dependency value for `$dep_name`: ${std.text.show(e)}" },
+        }
+        if val_kind == .Str {
+            let target = field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid dependency target for `$dep_name`: ${std.text.show(e)}" },
+            }
+            check_forbidden_target(pkg_name, dep_name, target)?
+        }
+    }
+}
+
+/// Validates that a registry (npm/jsr) package's `package.json` does not depend
+/// on external module sources.
+///
+/// Parses `package_json` and checks the string targets in `dependencies`,
+/// `optionalDependencies`, and `peerDependencies`, plus `imports` targets
+/// (recursively, including object/array values). Fails with
+/// [[NpmError.ForbiddenExternalInRegistryPackage]] when any target starts with
+/// `github:`, `gh:`, `git:`, `https://`, `http://` (case-insensitive), or
+/// `file:`/`file://`.
+pub fn validate_npm_package_dependencies(pkg_name: str, package_json: str) -> () fails { NpmError } {
+    let buf = std.bytes.Bytes.with_capacity(package_json.len())
+    buf.push_str(package_json)
+    let cur = std.json.Cursor.new(buf.view_of())
+
+    let root_kind = cur.kind() catch {
+        e => fail NpmError.InvalidLockfile { reason: "malformed package.json: ${std.text.show(e)}" },
+    }
+    if root_kind != .Object {
+        fail NpmError.InvalidLockfile { reason: "package.json root must be a JSON object" }
+    }
+    let check_cur = cur
+    check_cur.skip_value() catch {
+        e => fail NpmError.InvalidLockfile { reason: "malformed package.json: ${std.text.show(e)}" },
+    }
+    if !check_cur.at_end() {
+        fail NpmError.InvalidLockfile { reason: "unexpected trailing tokens after package.json" }
+    }
+
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            e => fail NpmError.InvalidLockfile { reason: "malformed package.json object: ${std.text.show(e)}" },
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch {
+            e => fail NpmError.InvalidLockfile { reason: "invalid package.json key: ${std.text.show(e)}" },
+        }
+        if key == "dependencies" || key == "optionalDependencies" || key == "peerDependencies" {
+            check_dependency_map(pkg_name, field.value)?
+        } else if key == "imports" {
+            let ik = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `imports`: ${std.text.show(e)}" },
+            }
+            if ik == .Object {
+                let imp_scan = field.value
+                loop {
+                    let imp_opt = imp_scan.next_field() catch {
+                        e => fail NpmError.InvalidLockfile { reason: "malformed `imports` object: ${std.text.show(e)}" },
+                    }
+                    let .Some(imp_field) = imp_opt else { break }
+                    let imp_key = imp_field.key_str() catch {
+                        e => fail NpmError.InvalidLockfile { reason: "invalid `imports` key: ${std.text.show(e)}" },
+                    }
+                    check_imports_value(pkg_name, imp_key, imp_field.value, 0)?
+                }
+            }
+        }
+    }
 }

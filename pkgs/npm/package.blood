@@ -4,10 +4,14 @@
 /// materialization.
 Package {
     name: "vaeljs.npm"
-    caps: []
-    test_caps: [.Fs]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "semver", source: .Blood }
+        Dep { name: "vaeljs.manifest", caps: [.Fs] }
+        Dep { name: "vaeljs.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/exec" }, caps: [.Process] }
     ]
 }

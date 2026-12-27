@@ -14,7 +14,7 @@ Usage:
   vjs-lite info <file>
   vjs-lite task [name]
   vjs-lite tasks
-  vjs-lite add [--init] <key> <target>
+  vjs-lite add [--init] [--path <subdir>] <key> <target>
   vjs-lite remove <key>
   vjs-lite install [--lockfile <path>] [--cas <dir>]
   vjs-lite db <parse|redact|migration> <arg>
@@ -563,6 +563,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         }
         let lockfile = "vael.lock"
         let cas_dir = ".vael/cas"
+        let cas_explicit = false
         let idx: u64 = 1
         while idx < raw_args.len() {
             let a = raw_args.get(idx) ?? ""
@@ -605,6 +606,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     return 2u8
                 }
                 cas_dir = v
+                cas_explicit = true
                 idx += 2
                 continue
             } else if a.starts_with("--cas=") {
@@ -615,6 +617,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     return 2u8
                 }
                 cas_dir = v
+                cas_explicit = true
             } else {
                 std.sys.Stdio.eprintln("vjs-lite install: unknown flag '$a'")
                 std.sys.Stdio.eprintln("usage: vjs-lite install [--lockfile <path>] [--cas <dir>]")
@@ -623,32 +626,201 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             idx += 1
         }
 
-        let lock_text = std.sys.Fs.read_text(lockfile) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("vjs-lite install: $lockfile: I/O error reading lockfile")
-                return 1u8
-            }
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("vjs-lite install: $lockfile: lockfile is not valid UTF-8")
-                return 1u8
-            }
-        }
-        let lock = vaeljs.npm.parse_lockfile(lock_text) catch {
-            e => {
-                std.sys.Stdio.eprintln("vjs-lite install: $lockfile: ${std.text.show(e)}")
-                return 1u8
-            }
-        }
         let parent = std.path.parent(lockfile) catch { NotFound { .. } => "." }
         let project_root = if parent.is_empty() { "." } else { parent }
-        let pkg_count = lock.packages.len()
-        vaeljs.npm.materialize_node_modules(project_root, cas_dir, lock) catch {
-            e => {
-                std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
-                return 1u8
+        if !cas_explicit {
+            cas_dir = if project_root != "." { std.path.join(project_root, ".vael/cas") } else { ".vael/cas" }
+        }
+
+        let manifest_path_opt: Option<str> = .None
+        for fname in vaeljs.manifest.MANIFEST_FILE_NAMES {
+            let candidate = std.path.join(project_root, fname)
+            let manifest_exists = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if manifest_exists && manifest_path_opt is .None {
+                manifest_path_opt = .Some(candidate)
             }
         }
-        write_line("installed $pkg_count package(s) from $cas_dir into $project_root/node_modules")
+        let manifest = vaeljs.manifest.Manifest.empty()
+        let has_manifest = false
+        if manifest_path_opt is .Some(mpath) {
+            manifest = vaeljs.manifest.Manifest.from_path(mpath) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs-lite install: $mpath: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            has_manifest = true
+        }
+
+        let lock = vaeljs.npm.Lockfile { version: 2u32, packages: Map.new<str, vaeljs.npm.LockedPackage>(), external: Map.new<str, vaeljs.npm.LockedExternal>() }
+        let lock_created = false
+        let lock_exists = std.sys.Fs.exists(lockfile) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if lock_exists {
+            let lock_text = std.sys.Fs.read_text(lockfile) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vjs-lite install: $lockfile: I/O error reading lockfile")
+                    return 1u8
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("vjs-lite install: $lockfile: lockfile is not valid UTF-8")
+                    return 1u8
+                }
+            }
+            lock = vaeljs.npm.parse_lockfile(lock_text) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs-lite install: $lockfile: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+        } else if has_manifest {
+            lock_created = true
+        } else {
+            std.sys.Stdio.eprintln("vjs-lite install: $lockfile: I/O error reading lockfile")
+            return 1u8
+        }
+
+        let lock_dirty = false
+        let ext_count: u64 = 0
+        if has_manifest {
+            let import_keys = manifest.imports.keys()
+            import_keys.sort()
+            for import_key in import_keys {
+                let .Some(target) = manifest.imports.lookup(import_key.clone()) else { continue }
+                let kind = vaeljs.manifest.classify_specifier(target)
+                if kind == .GitHub {
+                    let canon = vaeljs.manifest.canonicalize_github_specifier(target, .None) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                            return 1u8
+                        }
+                    }
+                    let cas_key = vaeljs.npm.ext_cas_key(canon)
+                    let expected_sri: Option<str> = .None
+                    let has_entry = false
+                    if lock.external.get_view_str(canon.clone()) is .Some(existing) {
+                        expected_sri = .Some(existing.integrity.clone())
+                        has_entry = true
+                    }
+                    let cas_entry = std.path.join(cas_dir, "ext/$cas_key")
+                    let cas_exists = std.sys.Fs.exists(cas_entry) catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    ext_count += 1
+                    if !(has_entry && cas_exists) {
+                        let locked: vaeljs.npm.LockedExternal = try {
+                            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                                vaeljs.npm.install_github_source(cas_dir, canon, expected_sri)?
+                            }
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                                return 1u8
+                            }
+                        }
+                        lock.external.insert(canon.clone(), locked)
+                        lock_dirty = true
+                    }
+                } else if kind == .Git {
+                    let canon = vaeljs.manifest.canonicalize_git_specifier(target, .None) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                            return 1u8
+                        }
+                    }
+                    let cas_key = vaeljs.npm.ext_cas_key(canon)
+                    let expected_sri: Option<str> = .None
+                    let has_entry = false
+                    if lock.external.get_view_str(canon.clone()) is .Some(existing) {
+                        expected_sri = .Some(existing.integrity.clone())
+                        has_entry = true
+                    }
+                    let cas_entry = std.path.join(cas_dir, "ext/$cas_key")
+                    let cas_exists = std.sys.Fs.exists(cas_entry) catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    ext_count += 1
+                    if !(has_entry && cas_exists) {
+                        let locked = vaeljs.npm.install_git_source(cas_dir, canon, expected_sri) catch {
+                            e => {
+                                std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                                return 1u8
+                            }
+                        }
+                        lock.external.insert(canon.clone(), locked)
+                        lock_dirty = true
+                    }
+                } else if kind == .Https {
+                    let cas_key = vaeljs.npm.ext_cas_key(target)
+                    let expected_sri: Option<str> = .None
+                    let has_entry = false
+                    if lock.external.get_view_str(target.clone()) is .Some(existing) {
+                        expected_sri = .Some(existing.integrity.clone())
+                        has_entry = true
+                    }
+                    let cas_entry = std.path.join(cas_dir, "ext/$cas_key")
+                    let cas_exists = std.sys.Fs.exists(cas_entry) catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    ext_count += 1
+                    if !(has_entry && cas_exists) {
+                        let locked: vaeljs.npm.LockedExternal = try {
+                            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                                vaeljs.npm.install_https_source(cas_dir, target, expected_sri)?
+                            }
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                                return 1u8
+                            }
+                        }
+                        lock.external.insert(target.clone(), locked)
+                        lock_dirty = true
+                    }
+                } else if kind == .File || kind == .FileUrl {
+                    let parsed = vaeljs.manifest.parse_file_specifier(target) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                            return 1u8
+                        }
+                    }
+                    let resolved = if parsed.path.starts_with("/") { parsed.path.clone() } else { std.path.normalize(std.path.join(project_root, parsed.path)) }
+                    let file_exists = std.sys.Fs.exists(resolved) catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !file_exists {
+                        std.sys.Stdio.eprintln("vjs-lite install: $resolved: I/O error reading file")
+                        return 1u8
+                    }
+                }
+            }
+        }
+
+        let pkg_count = lock.packages.len()
+        if lock_dirty || (lock_created && ext_count > 0u64) {
+            std.sys.write_text(lockfile, vaeljs.npm.render_lockfile(lock)) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs-lite install: $lockfile: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if lock.packages.len() > 0 {
+            vaeljs.npm.materialize_node_modules(project_root, cas_dir, lock) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs-lite install: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if ext_count == 0 {
+            write_line("installed $pkg_count package(s) from $cas_dir into $project_root/node_modules")
+        } else {
+            write_line("installed $pkg_count npm package(s) and $ext_count external source(s) into $cas_dir")
+        }
         return 0u8
     }
 
@@ -765,19 +937,66 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     if first == "add" {
         let key = ""
         let target = ""
-        for idx in 1..raw_args.len() {
+        let path_opt: Option<str> = .None
+        let idx: u64 = 1
+        while idx < raw_args.len() {
             let a = raw_args.get(idx) ?? ""
             if a == "--init" {
+                idx += 1
                 continue
+            } else if a == "--path" {
+                if path_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("vjs-lite add: duplicate --path flag")
+                    std.sys.Stdio.eprintln("usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
+                    return 2u8
+                }
+                if idx + 1 >= raw_args.len() {
+                    std.sys.Stdio.eprintln("vjs-lite add: --path requires a value")
+                    std.sys.Stdio.eprintln("usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
+                    return 2u8
+                }
+                let v = raw_args.get(idx + 1) ?? ""
+                if v.is_empty() || v.starts_with("-") {
+                    std.sys.Stdio.eprintln("vjs-lite add: --path requires a value")
+                    std.sys.Stdio.eprintln("usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
+                    return 2u8
+                }
+                path_opt = .Some(v)
+                idx += 2
+                continue
+            } else if a.starts_with("--path=") {
+                if path_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("vjs-lite add: duplicate --path flag")
+                    std.sys.Stdio.eprintln("usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
+                    return 2u8
+                }
+                let v = str_suffix_from(a, 7)
+                if v.is_empty() || v.starts_with("-") {
+                    std.sys.Stdio.eprintln("vjs-lite add: --path requires a value")
+                    std.sys.Stdio.eprintln("usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
+                    return 2u8
+                }
+                path_opt = .Some(v)
+            } else if a.starts_with("-") {
+                std.sys.Stdio.eprintln("vjs-lite add: unknown flag '$a'")
+                std.sys.Stdio.eprintln("usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
+                return 2u8
             } else if key.is_empty() {
                 key = a
             } else if target.is_empty() {
                 target = a
             }
+            idx += 1
         }
         if key.is_empty() || target.is_empty() {
-            std.sys.Stdio.eprintln("vjs-lite add: usage: vjs-lite add [--init] <key> <target>")
+            std.sys.Stdio.eprintln("vjs-lite add: usage: vjs-lite add [--init] [--path <subdir>] <key> <target>")
             return 2u8
+        }
+        let canon_target = vaeljs.manifest.canonicalize_add_target(target, path_opt) catch {
+            e => {
+                std.sys.Stdio.eprintln("vjs-lite add: ${std.text.show(e)}")
+                return 1u8
+            }
         }
         let mpath = "vael.jsonc"
         let src = "{}\n"
@@ -794,7 +1013,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 }
             }
         }
-        let edited = vaeljs.manifest.edit_set_import(src, key, target) catch {
+        let edited = vaeljs.manifest.edit_set_import(src, key, canon_target) catch {
             e => {
                 std.sys.Stdio.eprintln("vjs-lite add: ${std.text.show(e)}")
                 return 1u8
@@ -806,7 +1025,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 return 1u8
             }
         }
-        write_line("added $key -> $target ($mpath)")
+        write_line("added $key -> $canon_target ($mpath)")
         return 0u8
     }
 

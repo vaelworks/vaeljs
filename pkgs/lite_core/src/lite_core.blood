@@ -244,6 +244,130 @@ priv fn is_inside_node_modules(p: str) -> bool {
     p.contains("/node_modules/") || p.starts_with("node_modules/") || p.ends_with("/node_modules")
 }
 
+/// Returns `true` when `spec` is a forbidden external module specifier for
+/// code inside npm/jsr packages: any external source specifier (`github:`/
+/// `gh:`, `git:`, `https://`, `file:`/`file://`) or insecure `http://`.
+priv fn is_forbidden_external_specifier(spec: str) -> bool {
+    vaeljs.manifest.is_external_source_specifier(spec) || vaeljs.manifest.classify_specifier(spec) == .InsecureHttp
+}
+
+/// Resolves an external module specifier to a local file path: `file:`/
+/// `file://` targets resolve relative to `manifest_dir`, while `github:`/
+/// `gh:`, `git:`, and `https://` targets resolve from the external CAS at
+/// `<manifest_dir>/.vael/cas/ext/<ext_cas_key>/`. Fails closed when the CAS
+/// entry is missing or contains no resolvable module file.
+priv fn resolve_external_module_path(
+    perms: vaeljs.module_policy.Permissions,
+    manifest_dir: str,
+    raw_target: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let kind = vaeljs.manifest.classify_specifier(raw_target)
+    if kind == .File || kind == .FileUrl {
+        let parsed = vaeljs.manifest.parse_file_specifier(raw_target) catch {
+            e => fail Error.Engine { detail: std.text.show(e) },
+        }
+        let resolved = if parsed.path.starts_with("/") { parsed.path.clone() } else { std.path.normalize(std.path.join(manifest_dir, parsed.path)) }
+        let .Some(found) = probe_js_file(perms, resolved) else {
+            fail Error.Engine { detail: "failed to resolve external module '$raw_target'" }
+        }
+        return canonicalize_path(found)
+    }
+    if kind == .GitHub {
+        let canon = vaeljs.manifest.canonicalize_github_specifier(raw_target, .None) catch {
+            e => fail Error.Engine { detail: std.text.show(e) },
+        }
+        let cas_dir = std.path.normalize(std.path.join(manifest_dir, ".vael/cas/ext/${vaeljs.npm.ext_cas_key(canon)}"))
+        if !can_read_path(perms, cas_dir) || !is_dir_path(cas_dir) {
+            fail Error.Engine { detail: "external module '$raw_target' is not installed in the CAS" }
+        }
+        let .Some(found_gh) = probe_js_file(perms, cas_dir) else {
+            fail Error.Engine { detail: "failed to resolve external module '$raw_target'" }
+        }
+        return canonicalize_path(found_gh)
+    }
+    if kind == .Git {
+        let canon = vaeljs.manifest.canonicalize_git_specifier(raw_target, .None) catch {
+            e => fail Error.Engine { detail: std.text.show(e) },
+        }
+        let cas_dir = std.path.normalize(std.path.join(manifest_dir, ".vael/cas/ext/${vaeljs.npm.ext_cas_key(canon)}"))
+        if !can_read_path(perms, cas_dir) || !is_dir_path(cas_dir) {
+            fail Error.Engine { detail: "external module '$raw_target' is not installed in the CAS" }
+        }
+        let .Some(found_git) = probe_js_file(perms, cas_dir) else {
+            fail Error.Engine { detail: "failed to resolve external module '$raw_target'" }
+        }
+        return canonicalize_path(found_git)
+    }
+    if kind == .Https {
+        let cas_dir = std.path.normalize(std.path.join(manifest_dir, ".vael/cas/ext/${vaeljs.npm.ext_cas_key(raw_target)}"))
+        if !can_read_path(perms, cas_dir) || !is_dir_path(cas_dir) {
+            fail Error.Engine { detail: "failed to resolve external module '$raw_target'" }
+        }
+        let index_names: Vec<str> = ["index.js", "index.mjs", "index.ts", "index.mts", "index.cjs", "index.json"]
+        for name in index_names.view_of() {
+            let candidate = std.path.normalize(std.path.join(cas_dir, name))
+            if can_read_path(perms, candidate) && is_file_path(candidate) {
+                return canonicalize_path(candidate)
+            }
+        }
+        fail Error.Engine { detail: "failed to resolve external module '$raw_target'" }
+    }
+    fail Error.Engine { detail: "unsupported external module specifier '$raw_target'" }
+}
+
+/// Fails with `Error.Engine` when the registry (npm/jsr) package at `pkg_dir`
+/// declares a forbidden external dependency in its `package.json`, enforcing
+/// npm/jsr isolation. A missing/unreadable `package.json` is ignored (entry
+/// resolution handles it); validation errors from a readable `package.json`
+/// are propagated (fail closed).
+priv fn check_registry_package_dependencies(
+    perms: vaeljs.module_policy.Permissions,
+    pkg_dir: str,
+    pkg_name: str,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let pj_path = std.path.join(pkg_dir, "package.json")
+    if can_read_path(perms, pj_path) && is_file_path(pj_path) {
+        let pj_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(pj_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if pj_opt is .Some(pj_text) {
+            let validation_err: Option<vaeljs.npm.NpmError> = try {
+                vaeljs.npm.validate_npm_package_dependencies(pkg_name, pj_text)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if validation_err is .Some(err) {
+                match err {
+                    vaeljs.npm.NpmError.ForbiddenExternalInRegistryPackage { target, .. } => fail Error.Engine { detail: "external module specifier '$target' is not permitted inside npm/jsr packages" },
+                    _ => fail Error.Engine { detail: "invalid package.json in npm/jsr package" },
+                }
+            }
+        }
+    }
+    ()
+}
+
+priv fn validate_registry_pkg_error(
+    perms: vaeljs.module_policy.Permissions,
+    pkg_dir: str,
+    pkg_name: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let result: Option<str> = try {
+        check_registry_package_dependencies(perms, pkg_dir, pkg_name)?
+        .None
+    } catch {
+        Error.Engine { detail } => .Some(detail),
+        Error.Io { detail, .. } => .Some(detail),
+        Error.UnsupportedFormat { .. } => .Some("invalid package.json in npm/jsr package"),
+        Error.Permission { .. } => .Some("permission denied validating npm/jsr package"),
+    }
+    result
+}
+
 /// Strips a leading UTF-8 BOM and a leading `#!...` shebang line from `raw`.
 priv fn strip_bom_and_shebang(raw: str) -> str {
     let clean = vaeljs.module_policy.strip_utf8_bom(raw)
@@ -361,6 +485,11 @@ priv fn find_nearest_package_json(perms: vaeljs.module_policy.Permissions, file_
 /// honouring conditional `"exports"`, direct subpaths, legacy
 /// `"module"`/`"main"` fields, and `index.*` fallbacks.
 priv fn resolve_package_entry(perms: vaeljs.module_policy.Permissions, pkg_dir: str, subpath: Option<str>, is_require: bool) -> Option<str> needs { std.sys.Fs } {
+    if is_inside_node_modules(pkg_dir) {
+        if validate_registry_pkg_error(perms, pkg_dir, "") is .Some(_msg) {
+            return .None
+        }
+    }
     let pj_path = std.path.join(pkg_dir, "package.json")
     let pj_opt: Option<str> = .None
     if can_read_path(perms, pj_path) && is_file_path(pj_path) {
@@ -436,6 +565,20 @@ priv fn resolve_hash_import(perms: vaeljs.module_policy.Permissions, current_pat
                 std.Malformed { .. } => .None,
             }
             if pj_opt is .Some(pj) {
+                if is_inside_node_modules(cur) {
+                    let cur_validated = try {
+                        check_registry_package_dependencies(perms, cur, "")?
+                        true
+                    } catch {
+                        Error.Engine { .. } => false,
+                        Error.Io { .. } => false,
+                        Error.UnsupportedFormat { .. } => false,
+                        Error.Permission { .. } => false,
+                    }
+                    if !cur_validated {
+                        return .None
+                    }
+                }
                 if vaeljs.npm.resolve_package_import(pj, spec, conditions.view_of()) is .Some(target) {
                     if target.starts_with("./") {
                         if probe_js_file(perms, std.path.normalize(std.path.join(cur, target))) is .Some(resolved) {
@@ -454,6 +597,18 @@ priv fn resolve_hash_import(perms: vaeljs.module_policy.Permissions, current_pat
                         let target_pkg = pair.0
                         let target_sub = pair.1
                         if find_pkg_dir_in_node_modules(perms, cur, target_pkg) is .Some(found_pkg_dir) {
+                            let target_validated = try {
+                                check_registry_package_dependencies(perms, found_pkg_dir, target_pkg)?
+                                true
+                            } catch {
+                                Error.Engine { .. } => false,
+                                Error.Io { .. } => false,
+                                Error.UnsupportedFormat { .. } => false,
+                                Error.Permission { .. } => false,
+                            }
+                            if !target_validated {
+                                return .None
+                            }
                             if resolve_package_entry(perms, found_pkg_dir, target_sub, is_require) is .Some(resolved_pkg) {
                                 return .Some((resolved_pkg, false))
                             }
@@ -1710,6 +1865,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
             }
         }
         let _ = require_perm(perms, "write", target_dir)?
+        check_registry_package_dependencies(perms, cas_pkg_dir, job_name)?
         let _copied = copy_tree_recursive(cas_pkg_dir, target_dir, 0u32)?
         for dep in pv_deps.view_of() {
             enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: target_dir.clone() })
@@ -1735,6 +1891,7 @@ priv fn load_npm_module(
         .Some(found_dir) => { pkg_dir = found_dir },
         .None => { pkg_dir = std.path.normalize(std.path.join(manifest_dir, "node_modules/${parsed.name}")) },
     }
+    check_registry_package_dependencies(perms, pkg_dir, parsed.name)?
     let entry_opt = resolve_package_entry(perms, pkg_dir, parsed.subpath, false)
     let .Some(entry_path) = entry_opt else {
         fail Error.Io { path: pkg_dir.clone(), detail: "failed to resolve npm package entry" }
@@ -2026,6 +2183,12 @@ priv fn process_static_edge(
         replace_end = wc.end_byte
     }
 
+    let dep_path = ""
+
+    if is_inside_node_modules(current_path) && is_forbidden_external_specifier(spec) {
+        fail Error.Engine { detail: "external module specifier '$spec' is not permitted inside npm/jsr packages" }
+    }
+
     if vaeljs.module_policy.is_builtin_or_host_specifier(spec) {
         if attr_kind is .Some(k) {
             vaeljs.module_policy.reject_builtin_attribute(spec, k) catch {
@@ -2042,7 +2205,24 @@ priv fn process_static_edge(
         }
         return
     }
-    if spec.starts_with("http://") || spec.starts_with("https://") {
+    let spec_kind = vaeljs.manifest.classify_specifier(spec)
+    if spec_kind == .Https && !is_inside_node_modules(current_path) {
+        let https_cas_dir = std.path.normalize(std.path.join(rt.manifest_dir, ".vael/cas/ext/${vaeljs.npm.ext_cas_key(spec)}"))
+        if can_read_path(rt.permissions, https_cas_dir) && is_dir_path(https_cas_dir) {
+            dep_path = resolve_external_module_path(rt.permissions, rt.manifest_dir, spec)?
+        } else {
+            let host_port = extract_url_host_port(spec)
+            vaeljs.worker.check_op_permission(rt.permissions, "net", host_port) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            let _ = vaeljs.remote.validate_remote_url(spec) catch {
+                e => fail Error.Engine { detail: std.text.show(e) },
+            }
+            return
+        }
+    } else if spec_kind == .Https || spec_kind == .InsecureHttp {
         let host_port = extract_url_host_port(spec)
         vaeljs.worker.check_op_permission(rt.permissions, "net", host_port) catch {
             vaeljs.worker.PermissionDenied { domain, target, .. } => {
@@ -2099,11 +2279,17 @@ priv fn process_static_edge(
         return
     }
 
-    let dep_path = ""
-    if vaeljs.module_policy.is_path_specifier(spec) {
+    if !dep_path.is_empty() {
+        // `dep_path` was already resolved from the external CAS (`https://` above).
+    } else if vaeljs.module_policy.is_path_specifier(spec) {
         dep_path = canonicalize_path(vaeljs.module_policy.resolve_relative_path(current_path, spec))
     } else if rt.manifest.resolve_import(spec) is .Some(mapped) {
-        if mapped.starts_with("npm:") {
+        if is_inside_node_modules(current_path) && is_forbidden_external_specifier(mapped) {
+            fail Error.Engine { detail: "external module specifier '$mapped' is not permitted inside npm/jsr packages" }
+        }
+        if vaeljs.manifest.is_external_source_specifier(mapped) {
+            dep_path = resolve_external_module_path(rt.permissions, rt.manifest_dir, mapped)?
+        } else if mapped.starts_with("npm:") {
             if !visited.contains(spec) {
                 let _ = visited.insert(spec.clone())
                 let (entry_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, mapped)?
@@ -2111,13 +2297,16 @@ priv fn process_static_edge(
                 rt.register_module(spec, dep_rewritten)?
             }
             return
-        }
-        if vaeljs.module_policy.is_path_specifier(mapped) {
+        } else if vaeljs.module_policy.is_path_specifier(mapped) {
             dep_path = canonicalize_path(std.path.normalize(std.path.join(rt.manifest_dir, mapped)))
         } else {
             return
         }
     } else {
+        let direct_kind = vaeljs.manifest.classify_specifier(spec)
+        if !is_inside_node_modules(current_path) && (direct_kind == .GitHub || direct_kind == .Git || direct_kind == .File || direct_kind == .FileUrl) {
+            dep_path = resolve_external_module_path(rt.permissions, rt.manifest_dir, spec)?
+        } else {
         if is_inside_node_modules(current_path) {
             if vaeljs.npm.normalize_bare_node_builtin(spec) is .Some(node_spec) {
                 edits.push(SourceEdit {
@@ -2137,6 +2326,7 @@ priv fn process_static_edge(
                 bare_pkg_dir_opt = find_pkg_dir_in_node_modules(rt.permissions, rt.manifest_dir, bare_pkg_name)
             }
             if bare_pkg_dir_opt is .Some(bare_pkg_dir) {
+                check_registry_package_dependencies(rt.permissions, bare_pkg_dir, bare_pkg_name)?
                 let bare_entry_opt = resolve_package_entry(rt.permissions, bare_pkg_dir, bare_subpath, false)
                 if bare_entry_opt is .Some(bare_entry_path) {
                     let bare_canon = canonicalize_path(bare_entry_path)
@@ -2162,6 +2352,7 @@ priv fn process_static_edge(
             }
         }
         return
+        }
     }
 
     let dep_exists = can_read_path(rt.permissions, dep_path) && is_file_path(dep_path)

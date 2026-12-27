@@ -1,5 +1,6 @@
 /// Specifier classification and normalization ported with parity from
-/// `vaeljs-manifest/src/specifier.rs`.
+/// `vaeljs-manifest/src/specifier.rs`, extended with external module
+/// sources (`github:`/`gh:`, `git:`, `https:`, `file:`/`file://`).
 namespace vaeljs.manifest
 
 /// Classified import specifier kind.
@@ -8,11 +9,13 @@ pub enum SpecifierKind {
     Relative,
     Absolute,
     FileUrl,
+    File,
     Https,
     InsecureHttp,
     Npm,
     Jsr,
     GitHub,
+    Git,
     Builtin,
     Bare,
 }
@@ -34,6 +37,110 @@ priv fn starts_with_ascii_ignore_case(s: str, prefix: str) -> bool {
     true
 }
 
+/// Returns an owned copy of `s[start..end]` (callers guarantee ASCII-boundary indices).
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    b.push_str(s[start..end])
+    b.to_str() ?? ""
+}
+
+/// Returns the index of the last occurrence of byte `needle` in `s`, if any.
+priv fn find_last_byte(s: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Validates a package subpath that must stay inside the package root.
+/// Rejects empty or slash-bounded paths, control characters, backslashes,
+/// percent-encoded traversal (`%2e`/`%2f`/`%5c`/`%00`), and any empty,
+/// `.`, or `..` segment.
+priv fn validate_safe_subpath(subpath: str) fails { Error } {
+    if subpath.is_empty() {
+        fail Error.InvalidManifest { detail: "subpath must not be empty" }
+    }
+    if subpath.starts_with("/") || subpath.ends_with("/") {
+        fail Error.InvalidManifest { detail: "subpath must not start or end with '/'" }
+    }
+    let n = subpath.len()
+    for i in 0..n {
+        let b = subpath.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail Error.InvalidManifest { detail: "subpath contains control characters or a backslash" }
+        }
+        if b == '%' && i + 2 < n {
+            let h1 = ascii_lower_byte(subpath.byte(i + 1))
+            let h2 = ascii_lower_byte(subpath.byte(i + 2))
+            if (h1 == '2' && (h2 == 'e' || h2 == 'f')) || (h1 == '5' && h2 == 'c') || (h1 == '0' && h2 == '0') {
+                fail Error.InvalidManifest { detail: "subpath contains percent-encoded traversal" }
+            }
+        }
+    }
+    for seg in subpath.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail Error.InvalidManifest { detail: "subpath must not contain empty, '.', or '..' segments" }
+        }
+    }
+}
+
+/// Validates a git ref (branch, tag, or commit-ish) used by `github:`/`git:` specifiers.
+/// Rejects empty refs, a leading `-` (git flag injection), whitespace and control
+/// characters, backslashes, `..`, `~`, `^`, `:`, `?`, `*`, `[`, `@{`, leading or
+/// trailing `/`, and a trailing `.lock`.
+priv fn validate_git_ref(git_ref: str) fails { Error } {
+    if git_ref.is_empty() {
+        fail Error.InvalidManifest { detail: "git ref must not be empty" }
+    }
+    if git_ref.starts_with("-") {
+        fail Error.InvalidManifest { detail: "git ref must not start with '-'" }
+    }
+    if git_ref.starts_with("/") || git_ref.ends_with("/") {
+        fail Error.InvalidManifest { detail: "git ref must not start or end with '/'" }
+    }
+    if git_ref.ends_with(".lock") {
+        fail Error.InvalidManifest { detail: "git ref must not end with '.lock'" }
+    }
+    if git_ref.contains("..") || git_ref.contains("@{") || git_ref.contains("//") {
+        fail Error.InvalidManifest { detail: "git ref contains a forbidden sequence" }
+    }
+    for i in 0..git_ref.len() {
+        let b = git_ref.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '%' {
+            fail Error.InvalidManifest { detail: "git ref contains whitespace, control, or forbidden characters" }
+        }
+    }
+    for seg in git_ref.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail Error.InvalidManifest { detail: "git ref must not contain empty, '.', or '..' segments" }
+        }
+    }
+}
+
+/// Validates one `github:` owner or repository segment: non-empty, ASCII
+/// alphanumeric / `-` / `_` / `.`, not `.` or `..`, and no leading `-`.
+priv fn validate_github_segment(segment: str, what: str) fails { Error } {
+    if segment.is_empty() {
+        fail Error.InvalidManifest { detail: "github $what must not be empty" }
+    }
+    if segment == "." || segment == ".." {
+        fail Error.InvalidManifest { detail: "github $what must not be '.' or '..'" }
+    }
+    if segment.starts_with("-") {
+        fail Error.InvalidManifest { detail: "github $what must not start with '-'" }
+    }
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail Error.InvalidManifest { detail: "github $what contains invalid characters" }
+        }
+    }
+}
+
 /// Classifies an import specifier or manifest `imports` target.
 pub fn classify_specifier(specifier: str) -> SpecifierKind {
     if specifier.starts_with("./") || specifier.starts_with("../") {
@@ -42,8 +149,11 @@ pub fn classify_specifier(specifier: str) -> SpecifierKind {
     if specifier.starts_with("/") {
         return .Absolute
     }
-    if specifier.starts_with("file://") {
+    if starts_with_ascii_ignore_case(specifier, "file://") {
         return .FileUrl
+    }
+    if starts_with_ascii_ignore_case(specifier, "file:") {
+        return .File
     }
     if starts_with_ascii_ignore_case(specifier, "https://") {
         return .Https
@@ -51,23 +161,285 @@ pub fn classify_specifier(specifier: str) -> SpecifierKind {
     if starts_with_ascii_ignore_case(specifier, "http://") {
         return .InsecureHttp
     }
-    if specifier.starts_with("npm:") {
+    if starts_with_ascii_ignore_case(specifier, "npm:") {
         return .Npm
     }
-    if specifier.starts_with("jsr:") {
+    if starts_with_ascii_ignore_case(specifier, "jsr:") {
         return .Jsr
     }
-    if specifier.starts_with("gh:") || specifier.starts_with("github:") || specifier.starts_with("github-pkg:") {
+    if starts_with_ascii_ignore_case(specifier, "gh:") || starts_with_ascii_ignore_case(specifier, "github:") {
         return .GitHub
     }
-    if specifier.starts_with("vael:") || specifier.starts_with("node:") {
+    if starts_with_ascii_ignore_case(specifier, "git:") {
+        return .Git
+    }
+    if starts_with_ascii_ignore_case(specifier, "vael:") || starts_with_ascii_ignore_case(specifier, "node:") {
         return .Builtin
     }
     .Bare
 }
 
+/// Parsed `github:<owner>/<repo>@<ref>[/<subpath>]` (or `gh:` alias) specifier.
+@derive(Eq, Show)
+pub struct GitHubSpecifier {
+    pub owner: str,
+    pub repo: str,
+    pub git_ref: str,
+    pub subpath: Option<str>,
+}
+
+/// Parses and validates a `github:`/`gh:` specifier of the form
+/// `github:<owner>/<repo>@<ref>[/<subpath>]`, also accepting an optional
+/// `#path=<subpath>` suffix when no inline `/<subpath>` was given.
+pub fn parse_github_specifier(spec: str) -> GitHubSpecifier fails { Error } {
+    let prefix_len: u64 = if starts_with_ascii_ignore_case(spec, "github:") {
+        7
+    } else if starts_with_ascii_ignore_case(spec, "gh:") {
+        3
+    } else {
+        fail Error.InvalidManifest { detail: "github specifier must start with 'github:' or 'gh:'" }
+    }
+    let hash_idx = spec.find("#") catch { NotFound { .. } => spec.len() }
+    let hash_subpath: Option<str> = .None
+    if hash_idx < spec.len() {
+        let fragment = slice_str(spec, hash_idx, spec.len())
+        if !fragment.starts_with("#path=") {
+            fail Error.InvalidManifest { detail: "github specifier fragment must be '#path=<subpath>'" }
+        }
+        hash_subpath = .Some(slice_str(fragment, 6, fragment.len()))
+    }
+    let body = slice_str(spec, prefix_len, hash_idx)
+    let at_idx = body.find("@") catch {
+        NotFound { .. } => fail Error.InvalidManifest { detail: "github specifier must include '@<ref>'" },
+    }
+    let owner_repo = slice_str(body, 0, at_idx)
+    let rest = slice_str(body, at_idx + 1, body.len())
+    let slash_idx = owner_repo.find("/") catch {
+        NotFound { .. } => fail Error.InvalidManifest { detail: "github specifier must be 'github:<owner>/<repo>@<ref>'" },
+    }
+    let owner = slice_str(owner_repo, 0, slash_idx)
+    let repo = slice_str(owner_repo, slash_idx + 1, owner_repo.len())
+    validate_github_segment(owner, "owner")?
+    validate_github_segment(repo, "repository")?
+    let ref_slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let git_ref = slice_str(rest, 0, ref_slash)
+    validate_git_ref(git_ref)?
+    let inline_subpath: Option<str> = .None
+    if ref_slash < rest.len() {
+        inline_subpath = .Some(slice_str(rest, ref_slash + 1, rest.len()))
+    }
+    let subpath: Option<str> = .None
+    if inline_subpath is .Some(sp) {
+        if hash_subpath is .Some(_) {
+            fail Error.InvalidManifest { detail: "github specifier subpath given both inline and via '#path='" }
+        }
+        validate_safe_subpath(sp)?
+        subpath = .Some(sp.clone())
+    } else if hash_subpath is .Some(hp) {
+        validate_safe_subpath(hp)?
+        subpath = .Some(hp.clone())
+    }
+    GitHubSpecifier { owner, repo, git_ref, subpath }
+}
+
+/// Parses a `github:`/`gh:` specifier and returns its canonical form
+/// (`github:<owner>/<repo>@<ref>[/<subpath>]`, always normalized from
+/// `gh:` to `github:`), merging the optional `path_opt` subpath.
+pub fn canonicalize_github_specifier(spec: str, path_opt: Option<str>) -> str fails { Error } {
+    let parsed = parse_github_specifier(spec)?
+    let subpath = parsed.subpath
+    if path_opt is .Some(p) {
+        validate_safe_subpath(p)?
+        if subpath is .Some(_) {
+            fail Error.InvalidManifest { detail: "subpath given both inline and via --path" }
+        }
+        subpath = .Some(p.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(spec.len() + 8)
+    out.push_str("github:")
+    out.push_str(parsed.owner)
+    out.push_byte('/')
+    out.push_str(parsed.repo)
+    out.push_byte('@')
+    out.push_str(parsed.git_ref)
+    if subpath is .Some(sp) {
+        out.push_byte('/')
+        out.push_str(sp)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parsed `git:<url>@<ref>[#path=<subpath>]` specifier.
+@derive(Eq, Show)
+pub struct GitSpecifier {
+    pub url: str,
+    pub git_ref: str,
+    pub subpath: Option<str>,
+}
+
+/// Parses and validates a `git:` specifier of the form
+/// `git:<url>@<ref>[#path=<subpath>]`. The URL must start with `https://`
+/// (without userinfo) or `file://` (without `..` segments); the ref is split
+/// from the URL at the last `@` after stripping any `#path=` suffix.
+pub fn parse_git_specifier(spec: str) -> GitSpecifier fails { Error } {
+    if !starts_with_ascii_ignore_case(spec, "git:") {
+        fail Error.InvalidManifest { detail: "git specifier must start with 'git:'" }
+    }
+    let hash_idx = spec.find("#") catch { NotFound { .. } => spec.len() }
+    let hash_subpath: Option<str> = .None
+    if hash_idx < spec.len() {
+        let fragment = slice_str(spec, hash_idx, spec.len())
+        if !fragment.starts_with("#path=") {
+            fail Error.InvalidManifest { detail: "git specifier fragment must be '#path=<subpath>'" }
+        }
+        hash_subpath = .Some(slice_str(fragment, 6, fragment.len()))
+    }
+    let body = slice_str(spec, 4, hash_idx)
+    let at_opt = find_last_byte(body, '@')
+    let .Some(at_idx) = at_opt else {
+        fail Error.InvalidManifest { detail: "git specifier must include '@<ref>'" }
+    }
+    let url = slice_str(body, 0, at_idx)
+    let git_ref = slice_str(body, at_idx + 1, body.len())
+    if url.is_empty() || url.starts_with("-") {
+        fail Error.InvalidManifest { detail: "git url must not be empty or start with '-'" }
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail Error.InvalidManifest { detail: "git url contains whitespace, control, or backslash characters" }
+        }
+    }
+    if starts_with_ascii_ignore_case(url, "https://") {
+        let auth_end = url.find_from("/", 8) catch { NotFound { .. } => url.len() }
+        if auth_end <= 8 {
+            fail Error.InvalidManifest { detail: "git https url must include a host" }
+        }
+        let authority = slice_str(url, 8, auth_end)
+        if authority.contains("@") {
+            fail Error.InvalidManifest { detail: "git https url must not contain userinfo" }
+        }
+    } else if starts_with_ascii_ignore_case(url, "file://") {
+        if url.len() <= 7 {
+            fail Error.InvalidManifest { detail: "git file url must include a path" }
+        }
+        for i in 0..url.len() {
+            let b = url.byte(i)
+            if b == '%' && i + 2 < url.len() {
+                let h1 = ascii_lower_byte(url.byte(i + 1))
+                let h2 = ascii_lower_byte(url.byte(i + 2))
+                if (h1 == '2' && (h2 == 'e' || h2 == 'f')) || (h1 == '5' && h2 == 'c') || (h1 == '0' && h2 == '0') {
+                    fail Error.InvalidManifest { detail: "git file url contains percent-encoded traversal" }
+                }
+            }
+        }
+        let after_host = slice_str(url, 7, url.len())
+        if after_host.starts_with("/") {
+            if after_host.starts_with("//") {
+                fail Error.InvalidManifest { detail: "git file url must be 'file:///<path>' or 'file://localhost/<path>'" }
+            }
+        } else if starts_with_ascii_ignore_case(after_host, "localhost/") {
+            // `file://localhost/<path>` is permitted.
+        } else {
+            fail Error.InvalidManifest { detail: "git file url must be 'file:///<path>' or 'file://localhost/<path>'" }
+        }
+        for seg in url.split("/") {
+            if seg == ".." {
+                fail Error.InvalidManifest { detail: "git file url must not contain '..' segments" }
+            }
+        }
+    } else {
+        fail Error.InvalidManifest { detail: "git url must start with 'https://' or 'file://'" }
+    }
+    validate_git_ref(git_ref)?
+    if hash_subpath is .Some(hp) {
+        validate_safe_subpath(hp)?
+    }
+    GitSpecifier { url, git_ref, subpath: hash_subpath }
+}
+
+/// Parses a `git:` specifier and returns its canonical form
+/// (`git:<url>@<ref>[#path=<subpath>]`), merging the optional `path_opt` subpath.
+pub fn canonicalize_git_specifier(spec: str, path_opt: Option<str>) -> str fails { Error } {
+    let parsed = parse_git_specifier(spec)?
+    let subpath = parsed.subpath
+    if path_opt is .Some(p) {
+        validate_safe_subpath(p)?
+        if subpath is .Some(_) {
+            fail Error.InvalidManifest { detail: "subpath given both via '#path=' and --path" }
+        }
+        subpath = .Some(p.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(spec.len() + 6)
+    out.push_str("git:")
+    out.push_str(parsed.url)
+    out.push_byte('@')
+    out.push_str(parsed.git_ref)
+    if subpath is .Some(sp) {
+        out.push_str("#path=")
+        out.push_str(sp)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parsed `file:`/`file://` specifier.
+@derive(Eq, Show)
+pub struct FileSpecifier {
+    pub path: str,
+    pub is_file_url: bool,
+}
+
+/// Parses and validates a `file:` or `file://` specifier. `file://` forms are
+/// restricted to `file:///abs` and `file://localhost/abs` (remote hosts are
+/// rejected); `file:` forms accept relative (`./foo`, `../bar`) or absolute
+/// (`/abs`) paths. Empty paths, control characters, and backslashes fail.
+pub fn parse_file_specifier(spec: str) -> FileSpecifier fails { Error } {
+    let path = ""
+    let is_file_url = false
+    if starts_with_ascii_ignore_case(spec, "file://") {
+        is_file_url = true
+        let rest = slice_str(spec, 7, spec.len())
+        if rest.is_empty() {
+            fail Error.InvalidManifest { detail: "file url must include a path" }
+        }
+        if rest.starts_with("/") {
+            if rest.starts_with("//") {
+                fail Error.InvalidManifest { detail: "file url host must be empty or 'localhost'" }
+            }
+            path = rest.clone()
+        } else if starts_with_ascii_ignore_case(rest, "localhost/") {
+            path = slice_str(rest, 9, rest.len())
+        } else {
+            fail Error.InvalidManifest { detail: "file url host must be empty or 'localhost'" }
+        }
+    } else if starts_with_ascii_ignore_case(spec, "file:") {
+        path = slice_str(spec, 5, spec.len())
+    } else {
+        fail Error.InvalidManifest { detail: "file specifier must start with 'file:' or 'file://'" }
+    }
+    if path.is_empty() {
+        fail Error.InvalidManifest { detail: "file specifier path must not be empty" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            fail Error.InvalidManifest { detail: "file specifier path contains control or backslash characters" }
+        }
+    }
+    FileSpecifier { path, is_file_url }
+}
+
+/// Returns `true` for external module source specifiers (`github:`/`gh:`,
+/// `git:`, `https://`, `file:`, and `file://`).
+pub fn is_external_source_specifier(spec: str) -> bool {
+    let kind = classify_specifier(spec)
+    kind == .GitHub || kind == .Git || kind == .Https || kind == .File || kind == .FileUrl
+}
+
 /// Validates a manifest `imports` target value (rejects empty targets, leading/trailing
 /// ASCII whitespace, control characters, and insecure `http://` remote URLs).
+/// `github:`/`gh:`, `git:`, and `file:`/`file://` targets are additionally
+/// validated structurally by their respective parsers.
 pub fn validate_import_target(key: str, target: str) fails { Error } {
     let n = target.len()
     if n == 0 {
@@ -84,7 +456,36 @@ pub fn validate_import_target(key: str, target: str) fails { Error } {
             fail Error.InvalidManifest { detail: "import target for '$key' contains control characters" }
         }
     }
-    if classify_specifier(target) == .InsecureHttp {
+    let kind = classify_specifier(target)
+    if kind == .InsecureHttp {
         fail Error.InvalidManifest { detail: "import target for '$key' must use https://, not http://" }
     }
+    if kind == .GitHub {
+        let _ = parse_github_specifier(target)?
+    } else if kind == .Git {
+        let _ = parse_git_specifier(target)?
+    } else if kind == .File || kind == .FileUrl {
+        let _ = parse_file_specifier(target)?
+    }
+}
+
+/// Validates an `add` target and returns its canonical form, merging the
+/// optional `--path` subpath (supported only for `github:`/`gh:` and `git:`).
+pub fn canonicalize_add_target(target: str, path_opt: Option<str>) -> str fails { Error } {
+    validate_import_target("add", target)?
+    let kind = classify_specifier(target)
+    if kind == .GitHub {
+        return canonicalize_github_specifier(target, path_opt)?
+    }
+    if kind == .Git {
+        return canonicalize_git_specifier(target, path_opt)?
+    }
+    if path_opt is .Some(_) {
+        fail Error.InvalidManifest { detail: "--path is only supported for github:/gh: and git: targets" }
+    }
+    if kind == .File || kind == .FileUrl {
+        let _ = parse_file_specifier(target)?
+        return target.clone()
+    }
+    target.clone()
 }

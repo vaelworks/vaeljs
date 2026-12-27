@@ -1,0 +1,618 @@
+/// External module source fetching and CAS materialization for `vaeljs.npm`:
+/// `github:`/`gh:`, `git:`, and `https:` specifiers with SRI integrity.
+namespace vaeljs.npm
+
+/// Returns the CAS key for an external canonical specifier:
+/// `"ext-"` plus the first 24 hex characters of its SHA-256 digest.
+pub fn ext_cas_key(canonical_spec: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(canonical_spec.len())
+    b.push_str(canonical_spec)
+    let hex = sha256_hex_bytes(b.view_of())
+    let hb = std.bytes.Bytes.with_capacity(24)
+    hb.push_str(hex[0..24])
+    "ext-${hb.to_str() ?? ""}"
+}
+
+priv fn ext_slice(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    b.push_str(s[start..end])
+    b.to_str() ?? ""
+}
+
+/// Constant-time string equality via `std.crypto.ct_eq` over the UTF-8 bytes.
+priv fn ext_str_ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab = std.bytes.Bytes.with_capacity(a.len())
+    ab.push_str(a)
+    let bb = std.bytes.Bytes.with_capacity(b.len())
+    bb.push_str(b)
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+priv fn collect_tree_files(dir: str, rel_prefix: str, depth: u32) -> Vec<str> needs { std.sys.Fs } fails { NpmError } {
+    if depth > MAX_CAS_COPY_DEPTH {
+        fail NpmError.SizeLimitExceeded { reason: "directory nesting exceeds maximum depth ($MAX_CAS_COPY_DEPTH)" }
+    }
+    let st = std.sys.Fs.lstat(dir) catch {
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    if st.kind == .Symlink {
+        fail NpmError.UnsafePath { path: dir.clone(), reason: "symlink not permitted in directory tree" }
+    }
+    if st.kind != .Dir {
+        fail NpmError.UnsafePath { path: dir.clone(), reason: "path is not a directory" }
+    }
+
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail NpmError.IoError { operation: "list", reason: std.text.show(e) },
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+
+    let out: Vec<str> = []
+    for name in names {
+        if name == ".git" {
+            continue
+        }
+        validate_dir_entry_name(name)?
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let child = join_fs_path(dir, name)
+        let cst = std.sys.Fs.lstat(child) catch {
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        match cst.kind {
+            .Symlink => fail NpmError.UnsafePath { path: child, reason: "symlinks are not permitted in directory tree" },
+            .Dir => {
+                let sub = collect_tree_files(child, rel, depth + 1u32)?
+                for f in sub {
+                    out.push(f.clone())
+                }
+            }
+            .File => out.push(rel),
+            .Other => fail NpmError.UnsafePath { path: child, reason: "unsupported special file kind in directory tree" },
+        }
+    }
+    out
+}
+
+/// Hashes a directory tree as SRI sha256 over the concatenation, in
+/// lexicographic order of relative path, of each relative path, a NUL byte,
+/// and the file bytes (skipping `.git`, refusing symlinks, and capping the
+/// total hashed size at 64 MiB).
+pub fn hash_dir_tree_sri(dir: str) -> str needs { std.sys.Fs } fails { NpmError } {
+    let files = collect_tree_files(dir, "", 0u32)?
+    files.sort()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    for rel in files {
+        let full = join_fs_path(dir, rel)
+        let st = std.sys.Fs.lstat(full) catch {
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        if st.kind == .Symlink {
+            fail NpmError.UnsafePath { path: full, reason: "symlinks are not permitted in directory tree" }
+        }
+        if st.kind != .File {
+            fail NpmError.UnsafePath { path: full, reason: "path is not a regular file" }
+        }
+        if buf.len() + rel.len() + 1u64 + st.len > MAX_TARBALL_TOTAL_BYTES {
+            fail NpmError.SizeLimitExceeded { reason: "directory tree exceeds 64 MiB total size limit" }
+        }
+        let remaining_bytes = MAX_TARBALL_TOTAL_BYTES - buf.len() - rel.len() - 1u64
+        let data = std.sys.Fs.read_regular_bounded_nofollow(full, remaining_bytes) catch {
+            e => fail NpmError.IoError { operation: "read_regular_bounded_nofollow", reason: std.text.show(e) },
+        }
+        buf.push_str(rel)
+        buf.push_byte(0u8)
+        buf.push_bytes(data.view_of())
+    }
+    compute_sri_sha256(buf.view_of())
+}
+
+/// Paths and tag for atomically publishing a staged CAS directory.
+priv struct StagedPublish {
+    parent_root: str,
+    stage_dir: str,
+    dest_dir: str,
+    tag: str,
+}
+
+priv fn publish_staged_dir(req: StagedPublish) -> () needs { std.sys.Fs } fails { NpmError } {
+    let StagedPublish { parent_root, stage_dir, dest_dir, tag } = req
+    let cur_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dest_dir)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    match cur_opt {
+        .None => {
+            std.sys.Fs.rename(stage_dir, dest_dir) catch {
+                e => fail NpmError.IoError { operation: "rename", reason: std.text.show(e) },
+            }
+        }
+        .Some(cur_st) => {
+            if cur_st.kind == .Symlink {
+                fail NpmError.UnsafePath { path: dest_dir.clone(), reason: "CAS destination must not be a symlink" }
+            }
+            if cur_st.kind != .Dir {
+                fail NpmError.UnsafePath { path: dest_dir.clone(), reason: "CAS destination is not a directory" }
+            }
+            let backup_dir = unique_backup_path(parent_root, tag)?
+            std.sys.Fs.rename(dest_dir, backup_dir) catch {
+                e => fail NpmError.IoError { operation: "rename", reason: std.text.show(e) },
+            }
+            let published = try {
+                std.sys.Fs.rename(stage_dir, dest_dir)?
+                true
+            } catch {
+                e => {
+                    let _ = try { std.sys.Fs.rename(backup_dir, dest_dir)?; true } catch { std.sys.IoError { .. } => false }
+                    fail NpmError.IoError { operation: "rename", reason: std.text.show(e) }
+                }
+            }
+            if published {
+                remove_tree_best_effort(backup_dir)
+            }
+        }
+    }
+}
+
+priv fn publish_entries_to_ext_cas(cas_root: str, cas_key: str, entries: Vec<TarEntry>) -> str needs { std.sys.Fs } fails { NpmError } {
+    let ext_root = join_fs_path(cas_root, "ext")
+    ensure_root_real_dir(ext_root)?
+    let dest_dir = join_fs_path(ext_root, cas_key)
+    let stage_dir = create_unique_staging_dir(ext_root, cas_key)?
+    let staged = try {
+        for entry in entries {
+            validate_relative_subpath(entry.path)?
+            if parent_dir_of(entry.path) is .Some(rel_parent) {
+                ensure_real_dir_chain(stage_dir, rel_parent)?
+            }
+            let full_path = join_fs_path(stage_dir, entry.path)
+            std.sys.Fs.write_atomic(full_path, entry.data.view_of()) catch {
+                e => fail NpmError.IoError { operation: "write_atomic", reason: std.text.show(e) },
+            }
+        }
+        publish_staged_dir(StagedPublish { parent_root: ext_root.clone(), stage_dir: stage_dir.clone(), dest_dir: dest_dir.clone(), tag: cas_key.clone() })?
+        true
+    } catch {
+        e => {
+            remove_tree_best_effort(stage_dir)
+            fail e
+        }
+    }
+    if !staged {
+        fail NpmError.IoError { operation: "rename", reason: "external CAS staging did not complete" }
+    }
+    dest_dir
+}
+
+/// Verifies `tgz_bytes` against `expected_sri` (when present, before
+/// decompression), extracts it with the first path component stripped, filters
+/// to `subpath` when non-empty, and atomically publishes the result to
+/// `<cas_root>/ext/<cas_key>/`. Returns `(dest_dir, actual_sri)` where the SRI
+/// is computed over the raw `tgz_bytes`.
+pub fn extract_github_tarball_to_cas(
+    cas_root: str,
+    canonical_spec: str,
+    tgz_bytes: [u8],
+    subpath: str,
+    expected_sri: Option<str>,
+) -> (str, str) needs { std.sys.Fs } fails { NpmError } {
+    if expected_sri is .Some(sri) {
+        verify_sri(tgz_bytes, sri)?
+    }
+    let actual_sri = compute_sri_sha256(tgz_bytes)
+    let all_entries = extract_tgz_strip_first(tgz_bytes)?
+
+    let entries: Vec<TarEntry> = []
+    if subpath.is_empty() {
+        entries = all_entries
+    } else {
+        validate_relative_subpath(subpath)?
+        let prefix = "$subpath/"
+        for entry in all_entries {
+            if entry.path.starts_with(prefix) {
+                let owned_data = entry.data.clone()
+                let rest = ext_slice(entry.path, prefix.len(), entry.path.len())
+                entries.push(TarEntry { path: rest, data: owned_data })
+            }
+        }
+        if entries.is_empty() {
+            for entry in all_entries {
+                if entry.path == subpath {
+                    let owned_data = entry.data.clone()
+                    let ext = infer_https_extension(subpath)
+                    entries.push(TarEntry { path: "index$ext", data: owned_data })
+                    break
+                }
+            }
+        }
+        if entries.is_empty() {
+            fail NpmError.PackageNotFound { key: canonical_spec.clone() }
+        }
+    }
+
+    let cas_key = ext_cas_key(canonical_spec)
+    let dest_dir = publish_entries_to_ext_cas(cas_root, cas_key, entries)?
+    (dest_dir, actual_sri)
+}
+
+priv fn infer_https_extension(url: str) -> str {
+    let end: u64 = url.len()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let path = ext_slice(url, 0, end)
+    if path.ends_with(".mts") {
+        ".mts"
+    } else if path.ends_with(".ts") {
+        ".ts"
+    } else if path.ends_with(".mjs") {
+        ".mjs"
+    } else if path.ends_with(".cjs") {
+        ".cjs"
+    } else if path.ends_with(".json") {
+        ".json"
+    } else {
+        ".js"
+    }
+}
+
+/// Verifies `body_bytes` against `expected_sri` (when present), infers the
+/// module extension from `url` (ignoring any query/fragment), and atomically
+/// writes the body to `<cas_root>/ext/<cas_key>/index<ext>`. Returns
+/// `(file_path, actual_sri)`.
+pub fn materialize_https_module_to_cas(
+    cas_root: str,
+    canonical_spec: str,
+    url: str,
+    body_bytes: [u8],
+    expected_sri: Option<str>,
+) -> (str, str) needs { std.sys.Fs } fails { NpmError } {
+    if expected_sri is .Some(sri) {
+        verify_sri(body_bytes, sri)?
+    }
+    let actual_sri = compute_sri_sha256(body_bytes)
+    let ext = infer_https_extension(url)
+    let data: Vec<u8> = Vec.with_capacity(body_bytes.len())
+    for i in 0..body_bytes.len() {
+        data.push(body_bytes[i])
+    }
+    let cas_key = ext_cas_key(canonical_spec)
+    let dest_dir = publish_entries_to_ext_cas(cas_root, cas_key, [TarEntry { path: "index$ext", data }])?
+    let file_path = join_fs_path(dest_dir, "index$ext")
+    (file_path, actual_sri)
+}
+
+priv fn copy_tree_excl_git(src_dir: str, dest_dir: str, depth: u32, mut total_bytes: u64, mut entry_count: u64) -> () needs { std.sys.Fs } fails { NpmError } {
+    if depth > MAX_CAS_COPY_DEPTH {
+        fail NpmError.SizeLimitExceeded { reason: "directory nesting exceeds maximum depth ($MAX_CAS_COPY_DEPTH)" }
+    }
+    ensure_real_dir(dest_dir)?
+
+    let entries = std.sys.Fs.list(src_dir) catch {
+        e => fail NpmError.IoError { operation: "list", reason: std.text.show(e) },
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        if entry.name == ".git" {
+            continue
+        }
+        validate_dir_entry_name(entry.name)?
+        names.push(entry.name.clone())
+    }
+    names.sort()
+
+    for entry_name in names {
+        let src_child = join_fs_path(src_dir, entry_name)
+        let dest_child = join_fs_path(dest_dir, entry_name)
+        let st = std.sys.Fs.lstat(src_child) catch {
+            e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+        }
+        entry_count += 1u64
+        if entry_count > MAX_TARBALL_ENTRIES {
+            fail NpmError.SizeLimitExceeded { reason: "directory tree exceeds maximum entry count ($MAX_TARBALL_ENTRIES)" }
+        }
+        match st.kind {
+            .Symlink => fail NpmError.UnsafePath { path: src_child, reason: "symlinks are not permitted in external source trees" },
+            .Dir => copy_tree_excl_git(src_child, dest_child, depth + 1u32, mut total_bytes, mut entry_count)?,
+            .File => {
+                if st.len > MAX_TARBALL_FILE_BYTES {
+                    fail NpmError.SizeLimitExceeded { reason: "file `$src_child` exceeds 16 MiB file size limit" }
+                }
+                if st.len > MAX_TARBALL_TOTAL_BYTES - total_bytes {
+                    fail NpmError.SizeLimitExceeded { reason: "directory tree exceeds 64 MiB total size limit" }
+                }
+                let remaining_bytes = MAX_TARBALL_TOTAL_BYTES - total_bytes
+                let bounded = if remaining_bytes < MAX_TARBALL_FILE_BYTES { remaining_bytes } else { MAX_TARBALL_FILE_BYTES }
+                let data = std.sys.Fs.read_regular_bounded_nofollow(src_child, bounded) catch {
+                    e => fail NpmError.IoError { operation: "read_regular_bounded_nofollow", reason: std.text.show(e) },
+                }
+                total_bytes += data.len()
+                if total_bytes > MAX_TARBALL_TOTAL_BYTES {
+                    fail NpmError.SizeLimitExceeded { reason: "directory tree exceeds 64 MiB total size limit" }
+                }
+                std.sys.Fs.write_atomic(dest_child, data.view_of()) catch {
+                    e => fail NpmError.IoError { operation: "write_atomic", reason: std.text.show(e) },
+                }
+            }
+            .Other => fail NpmError.UnsafePath { path: src_child, reason: "unsupported special file kind in external source tree" },
+        }
+    }
+}
+
+/// Request for [[materialize_git_tree_to_cas]]: CAS root, canonical specifier,
+/// checkout directory, optional subpath, and optional expected SRI integrity.
+pub struct GitTreeMaterializeRequest {
+    pub cas_root: str,
+    pub canonical_spec: str,
+    pub checkout_dir: str,
+    pub subpath: str,
+    pub expected_sri: Option<str>,
+}
+
+/// Copies the tree at `checkout_dir` (or `checkout_dir/subpath` when non-empty),
+/// excluding `.git`, into `<cas_root>/ext/<cas_key>/`, computing its SRI via
+/// [[hash_dir_tree_sri]] and verifying it against `expected_sri` when present
+/// before publishing. Returns `(dest_dir, actual_sri)`.
+pub fn materialize_git_tree_to_cas(req: GitTreeMaterializeRequest) -> (str, str) needs { std.sys.Fs } fails { NpmError } {
+    let GitTreeMaterializeRequest { cas_root, canonical_spec, checkout_dir, subpath, expected_sri } = req
+    if !subpath.is_empty() {
+        validate_relative_subpath(subpath)?
+        // Reject any symlinked intermediate segment before touching src_root.
+        // `reject_existing_symlink_chain` requires directory segments, so it is
+        // applied to the subpath's parent directory; the final segment itself
+        // is lstat-checked below (allowing a single-file subpath).
+        if parent_dir_of(subpath) is .Some(parent) {
+            reject_existing_symlink_chain(checkout_dir, parent)?
+        }
+    }
+    let src_root = if subpath.is_empty() { checkout_dir.clone() } else { join_fs_path(checkout_dir, subpath) }
+    let src_st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(src_root)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail NpmError.IoError { operation: "lstat", reason: std.text.show(e) },
+    }
+    let .Some(src_stat) = src_st else {
+        fail NpmError.PackageNotFound { key: canonical_spec.clone() }
+    }
+    if src_stat.kind == .Symlink {
+        fail NpmError.UnsafePath { path: src_root.clone(), reason: "source root must not be a symlink" }
+    }
+    if src_stat.kind != .Dir && src_stat.kind != .File {
+        fail NpmError.UnsafePath { path: src_root.clone(), reason: "source root is not a directory or regular file" }
+    }
+    // Full-chain check for the directory case: every segment of a directory
+    // subpath must be a real directory (no intermediate symlink can escape).
+    if !subpath.is_empty() && src_stat.kind == .Dir {
+        reject_existing_symlink_chain(checkout_dir, subpath)?
+    }
+
+    let cas_key = ext_cas_key(canonical_spec)
+    let ext_root = join_fs_path(cas_root, "ext")
+    ensure_root_real_dir(ext_root)?
+    let dest_dir = join_fs_path(ext_root, cas_key)
+    let stage_dir = create_unique_staging_dir(ext_root, cas_key)?
+    let actual_sri = try {
+        if src_stat.kind == .File {
+            if src_stat.len > MAX_TARBALL_FILE_BYTES {
+                fail NpmError.SizeLimitExceeded { reason: "file `$src_root` exceeds 16 MiB file size limit" }
+            }
+            let data = std.sys.Fs.read_regular_bounded_nofollow(src_root, MAX_TARBALL_FILE_BYTES) catch {
+                e => fail NpmError.IoError { operation: "read_regular_bounded_nofollow", reason: std.text.show(e) },
+            }
+            let ext_src = if subpath.is_empty() { src_root.clone() } else { subpath.clone() }
+            let ext = infer_https_extension(ext_src)
+            let dest_file = join_fs_path(stage_dir, "index$ext")
+            std.sys.Fs.write_atomic(dest_file, data.view_of()) catch {
+                e => fail NpmError.IoError { operation: "write_atomic", reason: std.text.show(e) },
+            }
+        } else {
+            let total_bytes: u64 = 0u64
+            let entry_count: u64 = 0u64
+            copy_tree_excl_git(src_root, stage_dir, 0u32, mut total_bytes, mut entry_count)?
+        }
+        let sri = hash_dir_tree_sri(stage_dir)?
+        if expected_sri is .Some(exp) {
+            if !ext_str_ct_eq(exp, sri) {
+                fail NpmError.IntegrityMismatch { expected: exp.clone(), actual: sri.clone() }
+            }
+        }
+        publish_staged_dir(StagedPublish { parent_root: ext_root.clone(), stage_dir: stage_dir.clone(), dest_dir: dest_dir.clone(), tag: cas_key.clone() })?
+        sri
+    } catch {
+        e => {
+            remove_tree_best_effort(stage_dir)
+            fail e
+        }
+    }
+    (dest_dir, actual_sri)
+}
+
+priv fn fetch_ext_bytes(url: str, specifier: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { NpmError } {
+    let req = http.ClientRequest.get(url).with_max_response_bytes(max_bytes)
+    let resp = http.Client.execute(req) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: specifier.clone(), reason: std.text.show(e) },
+    }
+    let status = resp.status
+    if status < 200u16 || status >= 300u16 {
+        fail NpmError.ExternalFetchFailed { specifier: specifier.clone(), reason: "http status ${status}" }
+    }
+    let bytes_view = resp.bytes()
+    let owned = std.bytes.Bytes.with_capacity(bytes_view.len())
+    owned.push_bytes(bytes_view)
+    std.bytes.Bytes.into_vec(move owned)
+}
+
+/// Fetches a `github:`/`gh:` specifier's codeload tarball, materializes it (or
+/// its subpath) into the external CAS, and returns its [[LockedExternal]].
+pub fn install_github_source(cas_root: str, spec: str, expected_sri: Option<str>) -> LockedExternal needs { std.sys.Fs, http.Client } fails { NpmError } {
+    let parsed = vaeljs.manifest.parse_github_specifier(spec) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: spec.clone(), reason: std.text.show(e) },
+    }
+    let canon = vaeljs.manifest.canonicalize_github_specifier(spec, .None) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: spec.clone(), reason: std.text.show(e) },
+    }
+    let url = "https://codeload.github.com/${parsed.owner}/${parsed.repo}/tar.gz/${parsed.git_ref}"
+    let _host = vaeljs.remote.validate_remote_url(url) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: canon.clone(), reason: std.text.show(e) },
+    }
+    let body = fetch_ext_bytes(url, canon, MAX_TARBALL_TOTAL_BYTES)?
+    let subpath_str = ""
+    if parsed.subpath is .Some(sp) {
+        subpath_str = sp.clone()
+    }
+    let mat = extract_github_tarball_to_cas(cas_root, canon, body.view_of(), subpath_str, expected_sri)?
+    LockedExternal {
+        kind: "github",
+        specifier: canon.clone(),
+        integrity: mat.1,
+        resolved: url.clone(),
+        subpath: subpath_str.clone(),
+        cas_key: ext_cas_key(canon),
+    }
+}
+
+/// Fetches a single-file `https:` module, materializes it into the external
+/// CAS, and returns its [[LockedExternal]].
+pub fn install_https_source(cas_root: str, url: str, expected_sri: Option<str>) -> LockedExternal needs { std.sys.Fs, http.Client } fails { NpmError } {
+    let _host = vaeljs.remote.validate_remote_url(url) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: url.clone(), reason: std.text.show(e) },
+    }
+    let body = fetch_ext_bytes(url, url, MAX_TARBALL_FILE_BYTES)?
+    let mat = materialize_https_module_to_cas(cas_root, url, url, body.view_of(), expected_sri)?
+    LockedExternal {
+        kind: "https",
+        specifier: url.clone(),
+        integrity: mat.1,
+        resolved: url.clone(),
+        subpath: "",
+        cas_key: ext_cas_key(url),
+    }
+}
+
+/// Hardened `-c` configuration prepended to network git operations so a
+/// malicious repository cannot redirect, run hooks, or use other protocols.
+priv fn git_security_args(url: str) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(12)
+    args.push("-c")
+    args.push("http.followRedirects=false")
+    args.push("-c")
+    args.push("core.hooksPath=/dev/null")
+    args.push("-c")
+    args.push("protocol.allow=never")
+    args.push("-c")
+    if url.starts_with("https://") || url.starts_with("HTTPS://") {
+        args.push("protocol.https.allow=always")
+    } else {
+        args.push("protocol.file.allow=always")
+    }
+    args
+}
+
+priv fn run_git(args: Vec<str>, specifier: str) -> neotales.exec.Output needs { std.sys.Process } fails { NpmError } {
+    let cmd = neotales.exec.Command.new("git")
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    let out = cmd.output() catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: specifier.clone(), reason: e.describe() },
+    }
+    if out.code != 0 {
+        fail NpmError.ExternalFetchFailed { specifier: specifier.clone(), reason: "git failed with code ${out.code}" }
+    }
+    out
+}
+
+priv fn run_git_succeeds(args: Vec<str>, specifier: str) -> bool needs { std.sys.Process } fails { NpmError } {
+    let r: Option<neotales.exec.Output> = try {
+        .Some(run_git(args, specifier)?)
+    } catch {
+        NpmError.ExternalFetchFailed { .. } => .None,
+        _ => ?,
+    }
+    r is .Some(_)
+}
+
+/// Clones a `git:` specifier with `git`, checks out its ref (falling back to a
+/// shallow fetch of the ref), materializes the tree (or its `#path=` subpath)
+/// into the external CAS, and returns its [[LockedExternal]] with `resolved`
+/// pinned to the checked-out commit SHA. The temporary clone is always removed.
+pub fn install_git_source(cas_root: str, spec: str, expected_sri: Option<str>) -> LockedExternal needs { std.sys.Fs, std.sys.Process } fails { NpmError } {
+    let parsed = vaeljs.manifest.parse_git_specifier(spec) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: spec.clone(), reason: std.text.show(e) },
+    }
+    let canon = vaeljs.manifest.canonicalize_git_specifier(spec, .None) catch {
+        e => fail NpmError.ExternalFetchFailed { specifier: spec.clone(), reason: std.text.show(e) },
+    }
+    if parsed.url.starts_with("https://") {
+        let _host = vaeljs.remote.validate_remote_url(parsed.url) catch {
+            e => fail NpmError.ExternalFetchFailed { specifier: canon.clone(), reason: std.text.show(e) },
+        }
+    }
+    let subpath_str = ""
+    if parsed.subpath is .Some(sp) {
+        subpath_str = sp.clone()
+    }
+    let cas_key = ext_cas_key(canon)
+
+    ensure_root_real_dir(cas_root)?
+    let stage_root = create_unique_staging_dir(cas_root, cas_key)?
+    let checkout_dir = join_fs_path(stage_root, "checkout")
+
+    let locked = try {
+        let clone_args = git_security_args(parsed.url)
+        clone_args.push("clone")
+        clone_args.push("--no-checkout")
+        clone_args.push("--")
+        clone_args.push(parsed.url.clone())
+        clone_args.push(checkout_dir.clone())
+        let _clone = run_git(clone_args, canon)?
+        let co_ok = run_git_succeeds(["-C", checkout_dir.clone(), "checkout", "--detach", parsed.git_ref.clone()], canon)?
+        if !co_ok {
+            let fetch_args: Vec<str> = ["-C", checkout_dir.clone()]
+            for sec in git_security_args(parsed.url) {
+                fetch_args.push(sec.clone())
+            }
+            fetch_args.push("fetch")
+            fetch_args.push("--depth=1")
+            fetch_args.push("origin")
+            fetch_args.push(parsed.git_ref)
+            let _fetched = run_git(fetch_args, canon)?
+            let _checked = run_git(["-C", checkout_dir.clone(), "checkout", "--detach", "FETCH_HEAD"], canon)?
+        }
+        let sha_out = run_git(["-C", checkout_dir.clone(), "rev-parse", "HEAD"], canon)?
+        let sha_raw = sha_out.text()
+        let sha = sha_raw.trim().clone()
+        if sha.is_empty() {
+            fail NpmError.ExternalFetchFailed { specifier: canon.clone(), reason: "git rev-parse HEAD returned an empty commit" }
+        }
+        let mat = materialize_git_tree_to_cas(GitTreeMaterializeRequest { cas_root: cas_root.clone(), canonical_spec: canon.clone(), checkout_dir: checkout_dir.clone(), subpath: subpath_str.clone(), expected_sri: expected_sri.clone() })?
+        LockedExternal {
+            kind: "git",
+            specifier: canon.clone(),
+            integrity: mat.1,
+            resolved: sha,
+            subpath: subpath_str.clone(),
+            cas_key: cas_key.clone(),
+        }
+    } catch {
+        e => {
+            remove_tree_best_effort(stage_root)
+            fail e
+        }
+    }
+    remove_tree_best_effort(stage_root)
+    locked
+}

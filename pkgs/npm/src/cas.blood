@@ -544,6 +544,18 @@ pub fn materialize_node_modules(
             }
         }
 
+        let pj_path = join_fs_path(src_dir, "package.json")
+        let pj_exists = std.sys.Fs.exists(pj_path) catch {
+            e => fail NpmError.IoError { operation: "exists", reason: std.text.show(e) },
+        }
+        if pj_exists {
+            let pj_text = std.sys.Fs.read_text(pj_path) catch {
+                std.sys.IoError { .. } => fail NpmError.IoError { operation: "read_text", reason: "failed to read package.json" },
+                std.Malformed { .. } => fail NpmError.IoError { operation: "read_text", reason: "package.json is not valid UTF-8" },
+            }
+            validate_npm_package_dependencies(pkg.name, pj_text)?
+        }
+
         ensure_real_dir_chain(node_modules_dir, pkg.name)?
         let dest_dir = join_fs_path(node_modules_dir, pkg.name)
         copy_dir_recursive(src_dir, dest_dir, 0u32)?

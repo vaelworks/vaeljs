@@ -907,7 +907,160 @@ priv fn file_url_to_path(url_or_path: str) -> str {
     url_or_path.clone()
 }
 
+/// Returns an error message when code inside `node_modules` attempts to load
+/// a forbidden external module specifier, otherwise `.None`.
+priv fn check_node_modules_external_specifier(from_path: str, specifier: str) -> Option<str> {
+    if is_inside_node_modules(from_path) && is_forbidden_external_specifier(specifier) {
+        return .Some("external module specifier '$specifier' is not permitted inside npm/jsr packages")
+    }
+    .None
+}
+
+/// Resolves a CJS package entry from `node_modules` (checking `from_dir` and
+/// optional `canon_root`), enforcing registry-package dependency isolation.
+/// Returns `(resolved_path, error_msg)`.
+priv fn resolve_cjs_package_entry(
+    cjs_perms: vaeljs.module_policy.Permissions,
+    from_dir: str,
+    canon_root: str,
+    pkg_name: str,
+    subpath: Option<str>,
+) -> (str, str) needs { std.sys.Fs } {
+    let pkg_opt = find_pkg_dir_in_node_modules(cjs_perms, from_dir, pkg_name)
+    if pkg_opt is .None && !canon_root.is_empty() {
+        pkg_opt = find_pkg_dir_in_node_modules(cjs_perms, canon_root, pkg_name)
+    }
+    if pkg_opt is .Some(pkg_dir) {
+        if validate_registry_pkg_error(cjs_perms, pkg_dir, pkg_name) is .Some(msg) {
+            return ("", msg)
+        }
+        if resolve_package_entry(cjs_perms, pkg_dir, subpath, true) is .Some(entry) {
+            return (entry, "")
+        }
+    }
+    ("", "")
+}
+
+/// Resolves (and optionally reads) a CJS `require()` target for op 46.
+/// Returns `(payload, is_err)` where `payload` is a JSON response or error message.
+priv fn handle_cjs_require_op(
+    local_cjs_root: str,
+    perms: vaeljs.module_policy.Permissions,
+    from_path_raw: str,
+    specifier: str,
+    resolve_only: bool,
+) -> (str, bool) needs { std.sys.Fs } {
+    let has_local_cjs_root = !local_cjs_root.is_empty()
+    let canon_root = if has_local_cjs_root {
+        canonicalize_path(local_cjs_root)
+    } else {
+        ""
+    }
+    let cjs_perms = if has_local_cjs_root {
+        let norm_root = std.path.normalize(local_cjs_root)
+        vaeljs.module_policy.Permissions {
+            read: .AllowList { entries: [canon_root.clone(), norm_root, local_cjs_root.clone()] },
+            write: perms.write.clone(),
+            env: perms.env.clone(),
+            net: perms.net.clone(),
+            run: perms.run.clone(),
+            ffi: perms.ffi,
+        }
+    } else {
+        perms.clone()
+    }
+    let from_path = file_url_to_path(from_path_raw)
+    if check_node_modules_external_specifier(from_path, specifier) is .Some(msg) {
+        return (msg, true)
+    }
+    let from_dir = if from_path.is_empty() { "." } else { dirname_of(from_path) }
+    let resolved_path = ""
+    let builtin_spec = ""
+    if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
+        builtin_spec = normalize_builtin_scheme(specifier)
+    } else if specifier.starts_with("npm:") {
+        let parsed_npm = vaeljs.npm.parse_npm_specifier(specifier) catch {
+            vaeljs.npm.Error.InvalidSpecifier { reason, .. } => return (reason, true),
+        }
+        let (npm_entry, npm_err) = resolve_cjs_package_entry(cjs_perms, from_dir, canon_root, parsed_npm.name, parsed_npm.subpath)
+        if !npm_err.is_empty() {
+            return (npm_err, true)
+        }
+        resolved_path = npm_entry
+    } else if specifier.starts_with("#") {
+        let hash_opt = resolve_hash_import(cjs_perms, from_path, specifier, true)
+        if hash_opt is .Some(hash_resolved) {
+            if hash_resolved.1 {
+                builtin_spec = hash_resolved.0
+            } else {
+                resolved_path = hash_resolved.0
+            }
+        }
+    } else if vaeljs.module_policy.is_path_specifier(specifier) {
+        let joined_path = if specifier.starts_with("/") {
+            std.path.normalize(specifier)
+        } else {
+            std.path.normalize(vaeljs.module_policy.resolve_relative_path(from_path, specifier))
+        }
+        if probe_js_file(cjs_perms, joined_path) is .Some(probed) {
+            resolved_path = probed
+        } else {
+            resolved_path = joined_path
+        }
+    } else if vaeljs.npm.normalize_bare_node_builtin(specifier) is .Some(node_spec) {
+        builtin_spec = node_spec
+    } else {
+        let bare_parsed = vaeljs.npm.parse_bare_package_specifier(specifier)
+        if bare_parsed is .Some(bare_pair) {
+            let (bare_entry, bare_err) = resolve_cjs_package_entry(cjs_perms, from_dir, canon_root, bare_pair.0, bare_pair.1)
+            if !bare_err.is_empty() {
+                return (bare_err, true)
+            }
+            resolved_path = bare_entry
+        }
+    }
+    if !builtin_spec.is_empty() {
+        let out_json = if resolve_only {
+            "{\"kind\":\"resolved\",\"path\":${vaeljs.swc.js_string_literal(builtin_spec)}}"
+        } else {
+            "{\"kind\":\"builtin\",\"spec\":${vaeljs.swc.js_string_literal(builtin_spec)}}"
+        }
+        return (out_json, false)
+    }
+    if resolved_path.is_empty() {
+        return ("Cannot find module '$specifier'", true)
+    }
+    let canon_path = canonicalize_path(resolved_path)
+    if has_local_cjs_root {
+        if !is_within_root(canon_path, canon_root) {
+            return ("ERR_ACCESS_DENIED: local CJS module '$canon_path' is outside --local-cjs-root '$canon_root'", true)
+        }
+    } else {
+        if check_perm(perms, "read", canon_path) is .Some(msg) {
+            return (msg, true)
+        }
+    }
+    if resolve_only {
+        return ("{\"kind\":\"resolved\",\"path\":${vaeljs.swc.js_string_literal(canon_path)}}", false)
+    }
+    let raw_text = std.sys.Fs.read_text(canon_path) catch {
+        std.sys.IoError { .. } => return ("Cannot find module '$specifier'", true),
+        std.Malformed { .. } => return ("module file is not valid UTF-8", true),
+    }
+    let clean_text = strip_bom_and_shebang(raw_text)
+    let out_json = if canon_path.ends_with(".json") {
+        "{\"kind\":\"json\",\"path\":${vaeljs.swc.js_string_literal(canon_path)},\"source\":${vaeljs.swc.js_string_literal(clean_text)}}"
+    } else {
+        let res_dir = dirname_of(canon_path)
+        "{\"kind\":\"cjs\",\"path\":${vaeljs.swc.js_string_literal(canon_path)},\"dir\":${vaeljs.swc.js_string_literal(res_dir)},\"source\":${vaeljs.swc.js_string_literal(clean_text)}}"
+    }
+    (out_json, false)
+}
+
 priv fn resolve_dyn_import_path(referrer: str, specifier: str) -> str needs { std.sys.Fs } {
+    if check_node_modules_external_specifier(file_url_to_path(referrer), specifier) is .Some(_) {
+        return ""
+    }
     if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
         return specifier.clone()
     }
@@ -2158,6 +2311,10 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer a3.close()
                     let referrer = a1.as_str()?
                     let specifier = a2.as_str()?
+                    if check_node_modules_external_specifier(file_url_to_path(referrer), specifier) is .Some(msg) {
+                        info.set_error(msg)
+                        return -1i32
+                    }
                     let attr_json = a3.as_str()?
                     let raw_bytes_mode = if info.argc() >= 5u32 {
                         let a4 = info.arg(4u32)?
@@ -2268,124 +2425,14 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     } else {
                         false
                     }
-                    let has_local_cjs_root = !slot_cfg.local_cjs_root.is_empty()
-                    let canon_root = if has_local_cjs_root {
-                        canonicalize_path(slot_cfg.local_cjs_root)
-                    } else {
-                        ""
-                    }
-                    let cjs_perms = if has_local_cjs_root {
-                        let norm_root = std.path.normalize(slot_cfg.local_cjs_root)
-                        vaeljs.module_policy.Permissions {
-                            read: .AllowList { entries: [canon_root.clone(), norm_root, slot_cfg.local_cjs_root.clone()] },
-                            write: perms.write.clone(),
-                            env: perms.env.clone(),
-                            net: perms.net.clone(),
-                            run: perms.run.clone(),
-                            ffi: perms.ffi,
-                        }
-                    } else {
-                        perms.clone()
-                    }
-                    let from_path = file_url_to_path(from_path_raw)
-                    let from_dir = if from_path.is_empty() { "." } else { dirname_of(from_path) }
-                    let resolved_path = ""
-                    let builtin_spec = ""
-                    if vaeljs.module_policy.is_builtin_or_host_specifier(specifier) {
-                        builtin_spec = normalize_builtin_scheme(specifier)
-                    } else if specifier.starts_with("npm:") {
-                        let parsed_npm = vaeljs.npm.parse_npm_specifier(specifier) catch {
-                            vaeljs.npm.Error.InvalidSpecifier { reason, .. } => { info.set_error(reason); return -1i32 }
-                        }
-                        let npm_pkg_opt = find_pkg_dir_in_node_modules(cjs_perms, from_dir, parsed_npm.name)
-                        if npm_pkg_opt is .None && has_local_cjs_root {
-                            npm_pkg_opt = find_pkg_dir_in_node_modules(cjs_perms, canon_root, parsed_npm.name)
-                        }
-                        if npm_pkg_opt is .Some(npm_pkg_dir) {
-                            if resolve_package_entry(cjs_perms, npm_pkg_dir, parsed_npm.subpath, true) is .Some(npm_entry) {
-                                resolved_path = npm_entry
-                            }
-                        }
-                    } else if specifier.starts_with("#") {
-                        let hash_opt = resolve_hash_import(cjs_perms, from_path, specifier, true)
-                        if hash_opt is .Some(hash_resolved) {
-                            if hash_resolved.1 {
-                                builtin_spec = hash_resolved.0
-                            } else {
-                                resolved_path = hash_resolved.0
-                            }
-                        }
-                    } else if vaeljs.module_policy.is_path_specifier(specifier) {
-                        let joined_path = if specifier.starts_with("/") {
-                            std.path.normalize(specifier)
-                        } else {
-                            std.path.normalize(vaeljs.module_policy.resolve_relative_path(from_path, specifier))
-                        }
-                        if probe_js_file(cjs_perms, joined_path) is .Some(probed) {
-                            resolved_path = probed
-                        } else {
-                            resolved_path = joined_path
-                        }
-                    } else if vaeljs.npm.normalize_bare_node_builtin(specifier) is .Some(node_spec) {
-                        builtin_spec = node_spec
-                    } else {
-                        let bare_parsed = vaeljs.npm.parse_bare_package_specifier(specifier)
-                        if bare_parsed is .Some(bare_pair) {
-                            let bare_pkg_opt = find_pkg_dir_in_node_modules(cjs_perms, from_dir, bare_pair.0)
-                            if bare_pkg_opt is .None && has_local_cjs_root {
-                                bare_pkg_opt = find_pkg_dir_in_node_modules(cjs_perms, canon_root, bare_pair.0)
-                            }
-                            if bare_pkg_opt is .Some(bare_pkg_dir) {
-                                if resolve_package_entry(cjs_perms, bare_pkg_dir, bare_pair.1, true) is .Some(bare_entry) {
-                                    resolved_path = bare_entry
-                                }
-                            }
-                        }
-                    }
-                    if !builtin_spec.is_empty() {
-                        let out_json = if resolve_only {
-                            "{\"kind\":\"resolved\",\"path\":${vaeljs.swc.js_string_literal(builtin_spec)}}"
-                        } else {
-                            "{\"kind\":\"builtin\",\"spec\":${vaeljs.swc.js_string_literal(builtin_spec)}}"
-                        }
-                        let r = info.new_string(out_json)?
-                        defer r.close()
-                        info.set_return(r)
-                    } else if resolved_path.is_empty() {
-                        info.set_error("Cannot find module '$specifier'")
+                    let (payload, is_err) = handle_cjs_require_op(slot_cfg.local_cjs_root, perms, from_path_raw, specifier, resolve_only)
+                    if is_err {
+                        info.set_error(payload)
                         return -1i32
-                    } else {
-                        let canon_path = canonicalize_path(resolved_path)
-                        if has_local_cjs_root {
-                            if !is_within_root(canon_path, canon_root) {
-                                info.set_error("ERR_ACCESS_DENIED: local CJS module '$canon_path' is outside --local-cjs-root '$canon_root'")
-                                return -1i32
-                            }
-                        } else {
-                            if check_perm(perms, "read", canon_path) is .Some(msg) { info.set_error(msg); return -1i32 }
-                        }
-                        if resolve_only {
-                            let out_json = "{\"kind\":\"resolved\",\"path\":${vaeljs.swc.js_string_literal(canon_path)}}"
-                            let r = info.new_string(out_json)?
-                            defer r.close()
-                            info.set_return(r)
-                        } else {
-                            let raw_text = std.sys.Fs.read_text(canon_path) catch {
-                                std.sys.IoError { .. } => { info.set_error("Cannot find module '$specifier'"); return -1i32 }
-                                std.Malformed { .. } => { info.set_error("module file is not valid UTF-8"); return -1i32 }
-                            }
-                            let clean_text = strip_bom_and_shebang(raw_text)
-                            let out_json = if canon_path.ends_with(".json") {
-                                "{\"kind\":\"json\",\"path\":${vaeljs.swc.js_string_literal(canon_path)},\"source\":${vaeljs.swc.js_string_literal(clean_text)}}"
-                            } else {
-                                let res_dir = dirname_of(canon_path)
-                                "{\"kind\":\"cjs\",\"path\":${vaeljs.swc.js_string_literal(canon_path)},\"dir\":${vaeljs.swc.js_string_literal(res_dir)},\"source\":${vaeljs.swc.js_string_literal(clean_text)}}"
-                            }
-                            let r = info.new_string(out_json)?
-                            defer r.close()
-                            info.set_return(r)
-                        }
                     }
+                    let r = info.new_string(payload)?
+                    defer r.close()
+                    info.set_return(r)
                 } else if op_id == 47 {
                     let a1 = info.arg(1u32)?
                     defer a1.close()
