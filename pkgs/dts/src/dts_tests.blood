@@ -3,24 +3,50 @@ namespace vaeljs.dts
 
 test "profile bundles render V8 and Lite globals and parse declared exports" {
     let v8_bundle = render_bundle(.V8)
-    assert(v8_bundle.contains("readonly engine: \"vael\""))
+    assert(v8_bundle.contains("export const engine: \"vael\";"))
+    assert(v8_bundle.contains("export const version: string;"))
+    assert(!v8_bundle.contains("readonly engine:"))
 
     let lite_bundle = render_bundle(.Lite)
-    assert(lite_bundle.contains("readonly engine: \"vael-lite\""))
+    assert(lite_bundle.contains("export const engine: \"vael-lite\";"))
 
     let declared = parse_declared_exports(v8_bundle)
-    assert(declared.len() == 5)
-    assert(declared[0].specifier == "vael:assert")
-    assert(declared[0].exports.contains("assert"))
-    assert(declared[0].exports.contains("strictEquals"))
-    assert(declared[0].exports.contains("AssertionError"))
+    assert(declared.len() == 112)
+    let assert_count = 0u32
+    let fs_has_sync_read = false
+    let results_has_ok = false
+    let http_has_fetch = false
+    for m in declared {
+        if m.specifier == "vael:assert" {
+            assert_count += 1
+            assert(m.exports.contains("assert"))
+            assert(m.exports.contains("strictEquals"))
+            assert(m.exports.contains("AssertionError"))
+        }
+        if m.specifier == "vael:fs" && m.exports.contains("readTextFileSync") {
+            fs_has_sync_read = true
+        }
+        if m.specifier == "vael:results" && m.exports.contains("ok") {
+            results_has_ok = true
+        }
+        if m.specifier == "vael:http" && m.exports.contains("fetch") {
+            http_has_fetch = true
+        }
+    }
+    assert(assert_count == 1)
+    assert(fs_has_sync_read)
+    assert(results_has_ok)
+    assert(http_has_fetch)
+    for spec in ["vael:db", "vael:crypto", "vael:os/env", "vael:test", "vael:redis", "vael:age", "vael:compress", "vael:sqlite", "vael:config/keychain"] {
+        assert(module_dts(.V8, spec).is_some())
+    }
 }
 
 test "write_types_dir materializes .d.ts tree via MemFs and rejects traversal" {
     provide { std.sys.MemFs } {
         write_types_dir(.V8, "/types")?
         let g = std.sys.Fs.read_text("/types/globals.d.ts")?
-        assert(g.contains("readonly engine: \"vael\""))
+        assert(g.contains("export const engine: \"vael\";"))
         let a = std.sys.Fs.read_text("/types/vael/assert.d.ts")?
         assert(a.contains("declare module \"vael:assert\""))
 

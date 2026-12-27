@@ -27,6 +27,7 @@
     "./index.d.ts": "./index.d.ts",
     "./globals.d.ts": "./globals.d.ts",
     "./vael/*.d.ts": "./vael/*.d.ts",
+    "./vael/*": "./vael/*",
     "./package.json": "./package.json"
   },
   "files": [

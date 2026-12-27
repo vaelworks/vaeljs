@@ -1,5 +1,7 @@
+/// <reference lib="esnext.disposable" />
+
 declare namespace Vael {
-  export const engine: "vael";
+  export const engine: "vael-lite";
   export const version: string;
 }
 
@@ -11,4 +13,4 @@ declare interface Console {
   error(...args: unknown[]): void;
 }
 
-declare const console: Console;
+declare var console: Console;

@@ -38,10 +38,36 @@ The package entry point (`index.d.ts`) references the generated files
 `import ... from "vael:results"` (and the other generated `vael:*`
 modules) type-check against these declarations.
 
-Generated declarations currently cover:
+The declarations use `Symbol.dispose` / `Symbol.asyncDispose` and the
+standard DOM types (`URL`, `AbortSignal`, `Headers`, ...), so consumers
+should target a recent lib:
 
-- globals: `Vael`, `console`
-- `vael:assert`, `vael:console`, `vael:error`, `vael:path`, `vael:results`
+```jsonc
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": ["ESNext", "DOM"],
+    "types": ["@vaeljs/types"]
+  }
+}
+```
+
+Generated declarations currently cover the ambient globals `Vael` and
+`console` plus all 112 canonical `vael:*` built-in modules: the 108
+modules in `vaeljs.builtins.all_builtin_modules()` (including
+`vael:fs`, `vael:http`, `vael:os` and its `dirs`/`env`/`keyring`/
+`proc`/`release`/`service`/`signals`/`sysinfo`/`user` subpaths,
+`vael:exec` and its interpreter subpaths, `vael:crypto`, `vael:db`,
+`vael:s3`, `vael:ssh`, `vael:archive`, `vael:dotenv`, `vael:config`
+and its subpaths, `vael:log`, `vael:metrics`, `vael:trace`,
+`vael:otel`, `vael:test`, `vael:assert`, `vael:results`, `vael:error`,
+`vael:path`, `vael:console`, `vael:strings`, `vael:slices`,
+`vael:uuid`, `vael:concurrency`, `vael:resilience`, `vael:template`,
+`vael:keepass`, `vael:cron`, `vael:html`, `vael:sqlite`,
+`vael:toml`, `vael:yaml`, `vael:csv`, `vael:ffi`, `vael:messaging`,
+`vael:compress`, `vael:vaults`, and the `unix/*`, `linux/*`,
+`darwin/*`, `freebsd/*`, and `win32/*` platform modules), plus the
+opt-in modules `vael:age`, `vael:redis`, `vael:nats`, and `vael:amqp`.
 
 ## Regenerating
 
@@ -66,16 +92,15 @@ Regeneration rewrites the generated `.d.ts` files in place; it does not
 delete `package.json`, `README.md`, `LICENSE.md`, or the hand-written
 `index.d.ts` aggregator (which triple-slash-references the generated
 files). If a new generated module is added, add a matching
-`/// <reference path="./vael/<module>.d.ts" />` line to `index.d.ts`.
+`/// <reference path="./vael/<module>.d.ts" />` line to `index.d.ts`
+(sorted, after the `globals.d.ts` reference).
 
-One post-generation fix is currently applied by hand in `globals.d.ts`:
-the generator emits `readonly engine: ...` members inside
-`declare namespace Vael`, which TypeScript rejects (TS1128 — `readonly`
-property syntax is interface syntax, not valid in a namespace body).
-Those two members are written as `export const` instead, which keeps
-the same `Vael.engine` / `Vael.version` access shape. Reapply this fix
-after regenerating until it is fixed upstream in `pkgs/dts`
-(`globals_dts` in `pkgs/dts/src/dts.blood`).
+No post-generation fixes are needed: the generator emits
+TypeScript-valid declarations directly (in particular
+`globals_dts` in `pkgs/dts/src/dts.blood` writes
+`export const engine: ...; export const version: string;` inside
+`declare namespace Vael`, and `declare var console: Console;` so the
+declarations merge cleanly with the DOM lib).
 
 ## Publishing
 
