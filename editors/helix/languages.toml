@@ -1,0 +1,33 @@
+# VaelJS support for Helix.
+#
+# Merge this file into ~/.config/helix/languages.toml (see README.md in
+# this directory). The `vjs-lsp` server is the `vjs lsp` language server
+# built into the `vjs` binary.
+
+[language-server.vjs-lsp]
+command = "vjs"
+args = ["lsp"]
+
+[[language]]
+name = "vaeljs"
+scope = "source.vts"
+file-types = ["vts"]
+shebangs = ["vjs", "vjs-lite"]
+grammar = "typescript"
+language-servers = ["vjs-lsp"]
+
+[[language]]
+name = "vaeljs-js"
+scope = "source.vjs"
+file-types = ["vjs"]
+grammar = "javascript"
+language-servers = ["vjs-lsp"]
+
+# VaelJS manifests: highlight as JSONC (comments allowed) and still talk
+# to `vjs lsp` for manifest validation.
+[[language]]
+name = "vael-jsonc"
+scope = "source.jsonc"
+file-types = ["vael.jsonc", "vael.json"]
+grammar = "jsonc"
+language-servers = ["vjs-lsp"]

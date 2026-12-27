@@ -1,0 +1,33 @@
+{
+  "name": "vaeljs-textmate-bundle",
+  "displayName": "VaelJS",
+  "description": "TextMate grammar for VaelJS (.vts, .vjs) and vael.jsonc manifests, for JetBrains IDEs via the TextMate Bundles plugin. Highlights vael:* / node:* module specifiers on top of TypeScript/JavaScript constructs.",
+  "version": "0.1.0",
+  "publisher": "vaelworks",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.0.0"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "vaeljs",
+        "aliases": ["VaelJS", "vaeljs"],
+        "extensions": [".vts", ".vjs"]
+      },
+      {
+        "id": "vaeljs-manifest",
+        "aliases": ["VaelJS Manifest", "vael.jsonc"],
+        "filenames": ["vael.jsonc", "vael.json"],
+        "extensions": [".jsonc", ".json"]
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vaeljs",
+        "scopeName": "source.vts",
+        "path": "./syntaxes/vaeljs.tmLanguage.json"
+      }
+    ]
+  }
+}

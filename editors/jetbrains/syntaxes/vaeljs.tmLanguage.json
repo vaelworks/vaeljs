@@ -1,0 +1,220 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "VaelJS",
+  "scopeName": "source.vts",
+  "fileTypes": ["vts", "vjs"],
+  "firstLineMatch": "^#!.*\\bvjs(?:-lite)?\\b",
+  "patterns": [
+    { "include": "#shebang" },
+    { "include": "#comments" },
+    { "include": "#module-specifiers" },
+    { "include": "#vael-global" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#functions" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "source.ts" }
+  ],
+  "repository": {
+    "shebang": {
+      "name": "comment.line.number-sign.shebang.vts",
+      "match": "\\A#!.*$"
+    },
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.vts",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.vts",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "module-specifiers": {
+      "patterns": [
+        {
+          "match": "\\b(vael|node):([a-zA-Z0-9_/-]+)",
+          "captures": {
+            "1": { "name": "keyword.other.module.prefix.vts" },
+            "2": { "name": "entity.name.module.vts" }
+          }
+        }
+      ]
+    },
+    "vael-global": {
+      "name": "variable.language.vael.vts",
+      "match": "\\bVael\\b"
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.vts",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "include": "#module-specifiers" },
+            { "include": "#string-escapes" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.vts",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "include": "#module-specifiers" },
+            { "include": "#string-escapes" }
+          ]
+        },
+        {
+          "name": "string.template.vts",
+          "begin": "`",
+          "end": "`",
+          "patterns": [
+            { "include": "#module-specifiers" },
+            { "include": "#string-escapes" },
+            { "include": "#string-interpolation" }
+          ]
+        }
+      ]
+    },
+    "string-escapes": {
+      "name": "constant.character.escape.vts",
+      "match": "\\\\(?:[nrtbfv0\"'`\\\\]|x[0-9A-Fa-f]{2}|u(?:\\{[0-9A-Fa-f]+\\}|[0-9A-Fa-f]{4}))"
+    },
+    "string-interpolation": {
+      "name": "meta.embedded.expression.vts",
+      "begin": "\\$\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.embedded.begin.vts" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.embedded.end.vts" }
+      },
+      "patterns": [
+        { "include": "$self" }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(function)\\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.vts" },
+            "2": { "name": "entity.name.function.vts" }
+          }
+        },
+        {
+          "match": "\\b(class|interface|type|enum|namespace)\\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.vts" },
+            "2": { "name": "entity.name.type.class.vts" }
+          }
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.call.vts",
+          "match": "\\b(?!(?:if|else|switch|case|for|while|do|return|typeof|new|in|of|instanceof|delete|void|catch|function|class|keyof|await|yield|with)\\b)[A-Za-z_$][A-Za-z0-9_$]*(?=\\s*\\()"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vts",
+          "match": "\\b(?:if|else|switch|case|default|for|while|do|break|continue|return|try|catch|finally|throw)\\b"
+        },
+        {
+          "name": "keyword.declaration.vts",
+          "match": "\\b(?:var|let|const|function|class|interface|type|enum|namespace|declare|abstract|implements|extends|readonly|public|private|protected|static|async|await|yield|new|this|super)\\b"
+        },
+        {
+          "name": "keyword.operator.vts",
+          "match": "\\b(?:in|of|instanceof|typeof|void|delete|keyof|infer|is|satisfies)\\b"
+        },
+        {
+          "name": "keyword.other.module.vts",
+          "match": "\\b(?:import|export|from|as)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.vts",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.vts",
+          "match": "\\b(?:null|undefined)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.vts",
+          "match": "\\b(?:string|number|boolean|bigint|symbol|any|unknown|never|void|object)\\b"
+        },
+        {
+          "name": "support.type.builtin.vts",
+          "match": "\\b(?:Promise|Array|String|Number|Boolean|BigInt|Symbol|Error|Map|Set|WeakMap|WeakSet|Date|Object|Function|RegExp|JSON|Math|Uint8Array|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array|Float32Array|Float64Array|ArrayBuffer|DataView|Record|Partial|Required|Readonly)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.vts",
+          "match": "\\b(?:[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+)n?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.vts",
+          "match": "\\b(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*)n?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.vts",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.spread.vts",
+          "match": "\\.\\.\\."
+        },
+        {
+          "name": "keyword.operator.logical.vts",
+          "match": "&&|\\|\\||\\?\\?"
+        },
+        {
+          "name": "keyword.operator.comparison.vts",
+          "match": "===|!==|==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.assignment.vts",
+          "match": "\\*\\*=|<<=|>>=|&&=|\\|\\|=|\\?\\?=|\\+=|-=|\\*=|/=|%=|=(?![=>])"
+        },
+        {
+          "name": "keyword.operator.update.vts",
+          "match": "\\+\\+|--"
+        },
+        {
+          "name": "keyword.operator.arithmetic.vts",
+          "match": "[+\\-*/%<>&|^~?:]"
+        }
+      ]
+    }
+  }
+}

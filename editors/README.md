@@ -4,8 +4,9 @@ Lightweight in-repo editor configurations, plus pointers to the full
 editor plugins (maintained as git submodules under `editors/`).
 Integrations that support LSP target the same language server —
 `vjs lsp` — while lightweight highlighting-only integrations (Nano,
-Vim) provide syntax highlighting without LSP. All integrations target
-the same file types: `.vts` and `.vjs` scripts (`#!/usr/bin/env vjs` /
+Vim, Visual Studio, bat/delta) provide syntax highlighting without LSP.
+All integrations target the same file types: `.vts` and `.vjs` scripts
+(`#!/usr/bin/env vjs` /
 `vjs-lite`), and `vael.jsonc` / `vael.json` manifests.
 
 ## Supported editors
@@ -19,6 +20,12 @@ the same file types: `.vts` and `.vjs` scripts (`#!/usr/bin/env vjs` /
 | TTT | [`editors/ttt`](ttt) | In-repo TextMate grammar (`vaeljs.tmLanguage.json`) + `vaeljs-lsp` settings snippet — see [`editors/ttt/README.md`](ttt/README.md) |
 | GNU Nano | [`editors/nano`](nano) | In-repo `vaeljs.nanorc` syntax highlighting — see [`editors/nano/README.md`](nano/README.md) |
 | Vim | [`editors/vim`](vim) | In-repo `ftdetect`/`syntax` for Vim 8+/9+ (classic POSIX `vi` unsupported) — see [`editors/vim/README.md`](vim/README.md); Neovim users should use `editors/neovim` |
+| Helix | [`editors/helix`](helix) | In-repo `languages.toml` registering `vjs-lsp` (`vjs lsp`) for `vaeljs` (`.vts`), `vaeljs-js` (`.vjs`), and `vael.jsonc` — see [`editors/helix/README.md`](helix/README.md) |
+| JetBrains IDEs | [`editors/jetbrains`](jetbrains) | In-repo TextMate bundle (`package.json` + `syntaxes/vaeljs.tmLanguage.json`) for IntelliJ IDEA / WebStorm / Rider / Fleet, with `vjs lsp` via LSP4IJ or built-in LSP — see [`editors/jetbrains/README.md`](jetbrains/README.md) |
+| Visual Studio | [`editors/visual-studio`](visual-studio) | In-repo TextMate grammar (`vaeljs.tmLanguage.json`) + `language-configuration.json` for `%USERPROFILE%\.vs\Extensions\vaeljs\` (highlighting only) — see [`editors/visual-studio/README.md`](visual-studio/README.md) |
+| OpenIDEA | [`editors/openidea`](openidea) | In-repo `vaeljs.json` config (file associations + `vjs lsp` + reused TextMate grammar) for OpenIDEA — see [`editors/openidea/README.md`](openidea/README.md) |
+| Emacs | [`editors/emacs`](emacs) | In-repo `vaeljs-mode.el` major modes (`vaeljs-ts-mode`/`vaeljs-mode`) with Eglot + lsp-mode registration for `vjs lsp` — see [`editors/emacs/README.md`](emacs/README.md) |
+| bat / delta | [`editors/bat`](bat) | In-repo `VaelJS.sublime-syntax` for bat and git-delta (highlighting only) — see [`editors/bat/README.md`](bat/README.md) |
 
 ## `vjs lsp` setup
 
@@ -36,9 +43,11 @@ That single server provides diagnostics (syntax / erasable-TypeScript
 errors and `vael:*` / `node:*` / manifest import validation), completion,
 hover, and document symbols for `.vts` / `.vjs` files in every editor
 that consumes LSP. TTT configures `vjs lsp` directly via its settings
-(see [`editors/ttt/README.md`](ttt/README.md)); Nano and Vim provide
-syntax highlighting only and do not configure `vjs lsp`. VS Code, Zed,
-Neovim, and Fresh wire it up in their submodule plugins.
+(see [`editors/ttt/README.md`](ttt/README.md)); Nano, Vim, Visual
+Studio, and bat/delta provide syntax highlighting only and do not
+configure `vjs lsp`. VS Code, Zed, Neovim, and Fresh wire it up in
+their submodule plugins; Helix, JetBrains, OpenIDEA, and Emacs wire
+it up via their in-repo configurations above.
 
 ## Git submodules
 
