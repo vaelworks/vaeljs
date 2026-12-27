@@ -15707,6 +15707,21 @@ const _wtOpApply = Function.prototype.apply;
 const _wtPerfNowOrig = (globalThis.performance && typeof globalThis.performance.now === "function")
   ? _rawCall.bind(globalThis.performance.now)
   : null;
+// Raw-clock baseline for the worker `__vael_op(15)` handler below. The
+// stock `performance.now()` delegates back to `__vael_op(15)`, so the
+// handler cannot call it (that recurses until the catch returns
+// `Date.now()`, an epoch-scale value that poisons the aligned worker
+// clock). Capture one raw reading plus its wall-clock instant now —
+// before any worker `__vael_op` override is installed — and synthesize
+// later raw readings as baseline + wall elapsed, which is exactly the
+// pre-override fallback scale (`Date.now() - _perfOrigin`).
+const _wtPerfBootWall = Date.now();
+let _wtPerfBootRaw = null;
+try {
+  _wtPerfBootRaw = _wtPerfNowOrig ? _wtPerfNowOrig(globalThis.performance) : null;
+} catch {
+  _wtPerfBootRaw = null;
+}
 function _wtEnsureSafeVaelOp() {
   try {
     const cur = typeof globalThis.__vael_op === "function" ? globalThis.__vael_op : null;
@@ -16327,7 +16342,12 @@ if (_inWorkerCtx) {
               }
               if (op === 44) return false;
               if (op === 15) {
-                try { return _wtPerfNowOrig ? _fnCall(_wtPerfNowOrig, globalThis.performance) : Date.now(); } catch { return Date.now(); }
+                try {
+                  if (typeof _wtPerfBootRaw === "number" && Number.isFinite(_wtPerfBootRaw)) {
+                    return _wtPerfBootRaw + Math.max(0, Date.now() - _wtPerfBootWall);
+                  }
+                  return Math.max(0, Date.now() - _wtPerfBootWall);
+                } catch { return Date.now(); }
               }
               if (op === 13) return "";
               if (op === 8 && _isLaunchArtifactPath(a1, _wtLaunchDirs)) {
@@ -16469,6 +16489,58 @@ if (_inWorkerCtx) {
           err.code = "ERR_WORKER_UNSUPPORTED_OPERATION";
           throw err;
         };
+        // Credential setters must reject in workers even for a same-id
+        // no-op: `node:process`'s same-id early return sits ahead of its
+        // worker check, and the worker host-op replay now serves the
+        // real `/proc/self/status`, so `setuid(getuid())` would silently
+        // succeed. Validate arguments first (matching `node:process`
+        // ordering), then throw ERR_WORKER_UNSUPPORTED_OPERATION.
+        {
+          const _wtCredErr = () => {
+            const err = new Error("Operation is not supported in worker threads.");
+            err.code = "ERR_WORKER_UNSUPPORTED_OPERATION";
+            return err;
+          };
+          const _wtValidateCredId = (id) => {
+            if (typeof id !== "number") {
+              const err = new TypeError("The id argument must be of type number.");
+              err.code = "ERR_INVALID_ARG_TYPE";
+              throw err;
+            }
+            if (!Number.isInteger(id) || id < 0 || id > 4294967295) {
+              const err = new RangeError("The value of id is out of range.");
+              err.code = "ERR_OUT_OF_RANGE";
+              throw err;
+            }
+          };
+          const _wtGuardCred = (proc, name, fn) => {
+            try {
+              if (proc && typeof proc[name] === "function") proc[name] = fn;
+            } catch {}
+          };
+          const _wtInstallCredGuards = (proc) => {
+            _wtGuardCred(proc, "setuid", function setuid(id) { _wtValidateCredId(id); throw _wtCredErr(); });
+            _wtGuardCred(proc, "seteuid", function seteuid(id) { _wtValidateCredId(id); throw _wtCredErr(); });
+            _wtGuardCred(proc, "setgid", function setgid(id) { _wtValidateCredId(id); throw _wtCredErr(); });
+            _wtGuardCred(proc, "setegid", function setegid(id) { _wtValidateCredId(id); throw _wtCredErr(); });
+            _wtGuardCred(proc, "setgroups", function setgroups(groups) {
+              if (!Array.isArray(groups)) {
+                const err = new TypeError("The groups argument must be of type Array.");
+                err.code = "ERR_INVALID_ARG_TYPE";
+                throw err;
+              }
+              for (let i = 0; i < groups.length; i++) _wtValidateCredId(groups[i]);
+              throw _wtCredErr();
+            });
+            _wtGuardCred(proc, "initgroups", function initgroups(_user, gid) { _wtValidateCredId(gid); throw _wtCredErr(); });
+          };
+          _wtInstallCredGuards(_process);
+          try {
+            if (globalThis.process && typeof globalThis.process === "object" && globalThis.process !== _process) {
+              _wtInstallCredGuards(globalThis.process);
+            }
+          } catch {}
+        }
       }
     } else {
       _workerDecodedWd = rawWd !== undefined ? rawWd : null;

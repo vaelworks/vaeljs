@@ -418,6 +418,58 @@ export const done = true;",
     }
 }
 
+test "run_worker worker ctx keeps aligned performance clock and rejects credential setters" {
+    provide { vaeljs.quickjs.Native } {
+        let cfg = WorkerConfig {
+            code: r"import process from 'node:process';
+import { parentPort } from 'node:worker_threads';
+// Aligned clock: meta parentNow=50 must anchor performance.now(); an
+// epoch-scale reading means op(15) fell back to Date.now().
+const nowVal = performance.now();
+if (!(nowVal >= 50 && nowVal < 60000)) {
+  throw new Error('worker performance.now() not aligned to parentNow: ' + nowVal);
+}
+if (performance.timeOrigin !== 1700000000000) {
+  throw new Error('worker performance.timeOrigin not aligned: ' + performance.timeOrigin);
+}
+// Credential setters reject in workers even for a same-id no-op. The
+// turned-worker same-id case is covered by audit_batch_5a2; here a
+// literal valid id keeps the single-turn direct run_worker context
+// independent of what getuid() returns without host replay.
+if (process.platform !== 'win32') {
+  const credCases = [
+    ['setuid', () => process.setuid(1000)],
+    ['seteuid', () => process.seteuid(1000)],
+    ['setgid', () => process.setgid(1000)],
+    ['setegid', () => process.setegid(1000)],
+    ['setgroups', () => process.setgroups([])],
+    ['initgroups', () => process.initgroups('root', 1000)],
+  ];
+  for (const [name, fn] of credCases) {
+    let caught = null;
+    try { fn(); } catch (e) { caught = e; }
+    if (!caught || caught.code !== 'ERR_WORKER_UNSUPPORTED_OPERATION') {
+      throw new Error(name + ' expected ERR_WORKER_UNSUPPORTED_OPERATION, got ' + String(caught && caught.code));
+    }
+  }
+}
+postMessage('ok');",
+            filename: "wt_perf_cred_test.mjs",
+            worker_data_json: "{\"__vael_wt_env\":true,\"nonce\":\"wt-test-nonce\",\"timeOrigin\":1700000000000,\"parentNow\":50}",
+            is_module: true,
+        }
+        let res = run_worker(cfg)
+        assert(res.ok)
+        let saw_ok = false
+        for m in res.messages {
+            if m == "ok" {
+                saw_ok = true
+            }
+        }
+        assert(saw_ok)
+    }
+}
+
 test "run_worker reads resourceLimits.maxOldGenerationSizeMb without env shadowing" {
     provide { vaeljs.quickjs.Native } {
         let alloc_code = r"const buf = new Uint8Array(1024 * 1024); buf[0] = 42; buf[buf.length - 1] = 99; buf[0] + buf[buf.length - 1];"
