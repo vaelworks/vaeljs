@@ -524,3 +524,142 @@ int32_t vael_core_tcp_conn_pop_for_slot(uint64_t owner_slot, int32_t *out_fd) {
     unlock_store();
     return -1;
 }
+
+typedef struct {
+    uint64_t id;
+    uint64_t owner_slot;
+    int32_t fd;
+    uint8_t net_target[128];
+    size_t net_target_len;
+} TcpClientSlot;
+
+static TcpClientSlot *g_tcp_clients = NULL;
+static size_t g_tcp_client_cap = 0;
+static uint64_t g_next_tcp_client_id = 1;
+
+uint64_t vael_core_tcp_client_insert(
+    uint64_t owner_slot,
+    int32_t fd,
+    const uint8_t *net_target,
+    size_t net_target_len
+) {
+    if (owner_slot == 0) {
+        return 0;
+    }
+    lock_store();
+    size_t idx = g_tcp_client_cap;
+    for (size_t i = 0; i < g_tcp_client_cap; i++) {
+        if (g_tcp_clients[i].id == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == g_tcp_client_cap) {
+        size_t new_cap = g_tcp_client_cap == 0 ? 16 : g_tcp_client_cap * 2;
+        TcpClientSlot *grown = (TcpClientSlot *)realloc(g_tcp_clients, new_cap * sizeof(TcpClientSlot));
+        if (grown == NULL) {
+            unlock_store();
+            return 0;
+        }
+        memset(grown + g_tcp_client_cap, 0, (new_cap - g_tcp_client_cap) * sizeof(TcpClientSlot));
+        g_tcp_clients = grown;
+        g_tcp_client_cap = new_cap;
+    }
+
+    uint64_t id = g_next_tcp_client_id++;
+    if (g_next_tcp_client_id == 0) {
+        g_next_tcp_client_id = 1;
+    }
+    g_tcp_clients[idx].id = id;
+    g_tcp_clients[idx].owner_slot = owner_slot;
+    g_tcp_clients[idx].fd = fd;
+    size_t copy_len = net_target_len < (sizeof(g_tcp_clients[idx].net_target) - 1)
+        ? net_target_len
+        : (sizeof(g_tcp_clients[idx].net_target) - 1);
+    if (copy_len > 0 && net_target != NULL) {
+        memcpy(g_tcp_clients[idx].net_target, net_target, copy_len);
+    }
+    g_tcp_clients[idx].net_target[copy_len] = '\0';
+    g_tcp_clients[idx].net_target_len = copy_len;
+    unlock_store();
+    return id;
+}
+
+int32_t vael_core_tcp_client_get(
+    uint64_t owner_slot,
+    uint64_t id,
+    int32_t *out_fd,
+    uint8_t *out_target,
+    size_t out_target_cap,
+    size_t *out_target_len
+) {
+    if (owner_slot == 0 || id == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_client_cap; i++) {
+        if (g_tcp_clients[i].id == id && g_tcp_clients[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_clients[i].fd;
+            }
+            size_t tlen = g_tcp_clients[i].net_target_len;
+            size_t copy = tlen < out_target_cap ? tlen : out_target_cap;
+            if (copy > 0 && out_target != NULL) {
+                memcpy(out_target, g_tcp_clients[i].net_target, copy);
+            }
+            if (out_target_len != NULL) {
+                *out_target_len = copy;
+            }
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
+
+int32_t vael_core_tcp_client_remove(uint64_t owner_slot, uint64_t id, int32_t *out_fd) {
+    if (owner_slot == 0 || id == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_client_cap; i++) {
+        if (g_tcp_clients[i].id == id && g_tcp_clients[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_clients[i].fd;
+            }
+            g_tcp_clients[i].id = 0;
+            g_tcp_clients[i].owner_slot = 0;
+            g_tcp_clients[i].fd = -1;
+            g_tcp_clients[i].net_target[0] = '\0';
+            g_tcp_clients[i].net_target_len = 0;
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
+
+int32_t vael_core_tcp_client_pop_for_slot(uint64_t owner_slot, int32_t *out_fd) {
+    if (owner_slot == 0) {
+        return -1;
+    }
+    lock_store();
+    for (size_t i = 0; i < g_tcp_client_cap; i++) {
+        if (g_tcp_clients[i].id != 0 && g_tcp_clients[i].owner_slot == owner_slot) {
+            if (out_fd != NULL) {
+                *out_fd = g_tcp_clients[i].fd;
+            }
+            g_tcp_clients[i].id = 0;
+            g_tcp_clients[i].owner_slot = 0;
+            g_tcp_clients[i].fd = -1;
+            g_tcp_clients[i].net_target[0] = '\0';
+            g_tcp_clients[i].net_target_len = 0;
+            unlock_store();
+            return 0;
+        }
+    }
+    unlock_store();
+    return -1;
+}
