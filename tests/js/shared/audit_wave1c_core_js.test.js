@@ -668,24 +668,16 @@ test("audit wave1c async_hooks, vm, and repl", async () => {
     assert.strictEquals(nextTickStore?.tenant, "A");
     assert.strictEquals(timerStore?.tenant, "A");
     assert.strictEquals(aResult, "done");
-    if (Vael.engine === "vael-lite") {
-        // Lite unwinds enterWith with a rollback microtask after one turn.
-        assert.strictEquals(bResult[0], undefined);
-        assert.strictEquals(bResult[1], undefined);
-    } else {
-        // V8 native-pass-through semantics keep the entered context like Node.
-        assert.strictEquals(bResult[0]?.tenant, "A");
-        assert.strictEquals(bResult[1]?.tenant, "A");
-    }
+    // Blood V8 uses the same turn-scoped AsyncLocalStorage.prototype.enterWith
+    // rollback microtask as Lite, so the entered context unwinds after one turn
+    // on both engines.
+    assert.strictEquals(bResult[0], undefined);
+    assert.strictEquals(bResult[1], undefined);
     const laterStore = await (async () => {
         await Promise.resolve();
         return als.getStore();
     })();
-    if (Vael.engine === "vael-lite") {
-        assert.strictEquals(laterStore, undefined);
-    } else {
-        assert.strictEquals(laterStore?.tenant, "A");
-    }
+    assert.strictEquals(laterStore, undefined);
 
     const inheritedTimeout = Object.create({ timeout: 15 });
     nodeAssertLegacy.throws(
@@ -1025,7 +1017,9 @@ test("audit wave1c r2: ALS isolation, vm fail-closed, repl, and foreign assert",
     }
     assert.strictEquals(protoErr && protoErr.message, "proto-desc");
 
-    if (Vael.engine === "vael-lite") {
+    // Blood V8 implements real vm.createContext({}) just like Lite, so the
+    // foreign-class assertion runs on both engines.
+    {
         const realm = vm.createContext({});
         const Foreign = vm.runInContext(
             "(class Foreign extends Error { constructor(msg) { super(msg); } })",
@@ -1045,14 +1039,6 @@ test("audit wave1c r2: ALS isolation, vm fail-closed, repl, and foreign assert",
             seen && seen.message.startsWith('The error is expected to be an instance of "Foreign"'),
             true,
         );
-    } else {
-        let vmErr = null;
-        try {
-            vm.createContext({});
-        } catch (err) {
-            vmErr = err;
-        }
-        assert.strictEquals(vmErr && vmErr.code, "ERR_NOT_IMPLEMENTED");
     }
     nodeAssert.throws(() => {
         throw new RangeError("predicate");

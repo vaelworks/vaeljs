@@ -349,3 +349,96 @@ workerData.id * 100 + 1;"
         }
     }
 }
+
+test "run_worker child_process wrapper scopes __vael_wt_cp_scope__ and rejects invalid explicit env" {
+    provide { vaeljs.quickjs.Native } {
+        let cfg = WorkerConfig {
+            code: r"import { spawn, spawnSync, exec, execSync, execFile, execFileSync } from 'node:child_process';
+const scope = globalThis[Symbol.for('__vael_wt_cp_scope__')];
+if (!scope || scope.active() !== false) throw new Error('expected inactive cp scope in user code');
+
+const seen = [];
+try {
+  spawnSync('/bin/true', [], {
+    get env() {
+      seen.push(scope.active());
+      return {};
+    },
+  });
+} catch {}
+if (!seen.includes(true)) throw new Error('expected cp scope active inside node:child_process call: ' + JSON.stringify(seen));
+if (scope.active() !== false) throw new Error('expected cp scope reset after call');
+
+const cases = [
+  ['spawnSync eq', () => spawnSync('/bin/true', [], { env: { 'bad=key': 'x' } })],
+  ['spawnSync empty', () => spawnSync('/bin/true', { env: { '': 'x' } })],
+  ['spawnSync nul', () => spawnSync('/bin/true', [], { env: { ['a' + String.fromCharCode(0) + 'b']: 'x' } })],
+  ['spawn eq', () => spawn('/bin/true', { env: { 'bad=key': 'x' } })],
+  ['execFileSync eq', () => execFileSync('/bin/true', [], { env: { 'bad=key': 'x' } })],
+  ['execFile eq', () => execFile('/bin/true', { env: { 'bad=key': 'x' } })],
+  ['execSync eq', () => execSync('true', { env: { 'bad=key': 'x' } })],
+  ['exec eq', () => exec('true', { env: { 'bad=key': 'x' } })],
+];
+for (const [name, fn] of cases) {
+  let caught = null;
+  try { fn(); } catch (e) { caught = e; }
+  if (!caught || caught.code !== 'ERR_INVALID_ARG_VALUE' || !/environment/i.test(String(caught.message))) {
+    throw new Error(name + ' unexpected error: ' + String(caught && caught.code) + ' ' + String(caught && caught.message));
+  }
+  if (scope.active() !== false) throw new Error(name + ' leaked active cp scope');
+}
+
+let undefErr = null;
+try {
+  spawnSync('/bin/true', [], { env: { 'bad=key': undefined } });
+} catch (e) {
+  undefErr = e;
+}
+if (undefErr && undefErr.code === 'ERR_INVALID_ARG_VALUE') {
+  throw new Error('undefined explicit env value must not trigger ERR_INVALID_ARG_VALUE');
+}
+if (scope.active() !== false) throw new Error('cp scope leaked after undefined env value');
+if (globalThis.__vaelNodeBuiltins['node:child_process'].spawnSync !== spawnSync) {
+  throw new Error('__vaelNodeBuiltins missing wrapped spawnSync');
+}
+if (globalThis[Symbol.for('__vael_node_builtins__')]['node:child_process'].spawnSync !== spawnSync) {
+  throw new Error('symbol builtin registry missing wrapped spawnSync');
+}
+postMessage('ok');
+export const done = true;",
+            filename: "cp_wrapper_test.mjs",
+            worker_data_json: "",
+            is_module: true,
+        }
+        let res = run_worker(cfg)
+        assert(res.ok)
+        assert(res.error.is_empty())
+        assert(res.messages.len() == 1)
+        assert(res.messages[0] == "ok")
+    }
+}
+
+test "run_worker reads resourceLimits.maxOldGenerationSizeMb without env shadowing" {
+    provide { vaeljs.quickjs.Native } {
+        let alloc_code = r"const buf = new Uint8Array(1024 * 1024); buf[0] = 42; buf[buf.length - 1] = 99; buf[0] + buf[buf.length - 1];"
+        let shadowed_cfg = WorkerConfig {
+            code: alloc_code.clone(),
+            filename: "mem_shadow_ok.js",
+            worker_data_json: "{\"env\":{\"maxOldGenerationSizeMb\":0.001},\"resourceLimits\":{\"maxOldGenerationSizeMb\":64}}",
+            is_module: false,
+        }
+        let shadowed_res = run_worker(shadowed_cfg)
+        assert(shadowed_res.ok)
+        assert(shadowed_res.error.is_empty())
+        assert(shadowed_res.output == "141")
+
+        let limited_cfg = WorkerConfig {
+            code: alloc_code.clone(),
+            filename: "mem_limit_oom.js",
+            worker_data_json: "{\"resourceLimits\":{\"maxOldGenerationSizeMb\":0.001}}",
+            is_module: false,
+        }
+        let limited_res = run_worker(limited_cfg)
+        assert(!limited_res.ok)
+    }
+}

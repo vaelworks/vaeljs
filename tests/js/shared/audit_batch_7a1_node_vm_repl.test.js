@@ -1057,18 +1057,22 @@ test("R2-M2 declaration filtering, strict TLA breakout, and 260 persisted bindin
             await closeServer(h.server);
         }
     }
-    // Lexical closure identity: Lite realms keep true identity
-    // (later reassignment is observed); V8's documented limitation
-    // is the stale turn-local value (see repl.d.ts).
+    // Lexical closure identity: Blood V8 REPL preserves true lexical
+    // closure identity matching Lite and Node.js (later reassignment
+    // is observed on both engines).
     {
         const h = createReplHarness({ useGlobal: false });
         try {
             h.input.write("let closX7a1 = 1\n");
             h.input.write("function closF7a1() { return closX7a1; }\n");
-            h.input.write("closX7a1 = 2\n");
+            // Suppress the assignment's own output (`; undefined`) so the
+            // only "> 2\n" in the transcript is closF7a1()'s result; otherwise
+            // the waitFor below could pass on the assignment line alone,
+            // before closF7a1() is ever evaluated.
+            h.input.write("closX7a1 = 2; undefined\n");
             h.input.write("closF7a1()\n");
             await waitFor(
-                () => h.text().includes(isLite ? "> 2\n" : "> 1\n"),
+                () => h.text().includes("> 2\n"),
                 "closure identity",
             );
         } finally {
