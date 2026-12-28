@@ -6692,6 +6692,11 @@ export function serve(optsOrHandler, maybeHandler) {
         try { clearTimeout(server._timer); } catch {}
         server._timer = null;
       }
+      try {
+        if (server._inprocRegistry && server._inprocEntry && typeof server._inprocRegistry.unregister === "function") {
+          server._inprocRegistry.unregister(server._inprocKey, server._inprocEntry);
+        }
+      } catch {}
       try { globalThis.__vael_op(42, "tcp_close", server._listenerId); } catch {}
     },
   };
@@ -6734,6 +6739,91 @@ export function serve(optsOrHandler, maybeHandler) {
       respond(connId, 500, { "content-type": "text/plain; charset=utf-8" }, new TextEncoder().encode("Internal Server Error"));
     }
   };
+  try {
+    const _dispatch = async (method, path, headersObj, bodyBytesIn) => {
+      try {
+        const _hostForUrl = String(host).indexOf(":") !== -1 && String(host).charAt(0) !== "[" ? "[" + String(host) + "]" : String(host);
+        const _path = path || "/";
+        const url = "http://" + _hostForUrl + ":" + boundPort + (_path.startsWith("/") ? _path : "/" + _path);
+        const reqHeaders = new Headers(headersObj && typeof headersObj === "object" ? headersObj : undefined);
+        const dispatchMethod = String(method || "GET").toUpperCase();
+        let dispatchBody = new Uint8Array(0);
+        if (bodyBytesIn instanceof Uint8Array) dispatchBody = bodyBytesIn;
+        else if (bodyBytesIn instanceof ArrayBuffer) dispatchBody = new Uint8Array(bodyBytesIn);
+        else if (ArrayBuffer.isView(bodyBytesIn)) dispatchBody = new Uint8Array(bodyBytesIn.buffer, bodyBytesIn.byteOffset, bodyBytesIn.byteLength);
+        else if (bodyBytesIn !== undefined && bodyBytesIn !== null) dispatchBody = new TextEncoder().encode(String(bodyBytesIn));
+        let req;
+        if (dispatchMethod !== "GET" && dispatchMethod !== "HEAD" && dispatchBody.length > 0) {
+          req = new Request(url, { method: dispatchMethod, headers: reqHeaders, body: dispatchBody });
+        } else {
+          req = new Request(url, { method: dispatchMethod, headers: reqHeaders });
+        }
+        const res = await handler(req);
+        const wire = await _responseToWire(res);
+        let st = Math.trunc(Number(wire.status));
+        if (!(st >= 100 && st <= 599)) st = 500;
+        let hasCt = false;
+        const clean = Object.create(null);
+        for (const k of Object.keys(wire.headers || {})) {
+          const lk = String(k).toLowerCase();
+          if (lk === "content-type") hasCt = true;
+          if (lk !== "content-length" && lk !== "connection" && lk !== "transfer-encoding") clean[k] = String(wire.headers[k]);
+        }
+        if (!hasCt && st !== 204 && st !== 304) clean["content-type"] = "text/plain; charset=utf-8";
+        const outBody = wire.bodyBytes instanceof Uint8Array ? wire.bodyBytes : new Uint8Array(0);
+        return { status: st, headers: clean, bodyBytes: outBody };
+      } catch (err) {
+        return { status: 500, headers: { "content-type": "text/plain; charset=utf-8" }, bodyBytes: new TextEncoder().encode("Internal Server Error") };
+      }
+    };
+    const _inprocEntry = { dispatch: _dispatch };
+    let _normHost = String(host);
+    if (_normHost.length >= 2 && _normHost.charAt(0) === "[" && _normHost.charAt(_normHost.length - 1) === "]") {
+      _normHost = _normHost.slice(1, _normHost.length - 1);
+    }
+    _normHost = String(_normHost).toLowerCase();
+    if (_normHost === "localhost") _normHost = "127.0.0.1";
+    if (_normHost === "127.0.0.1" || _normHost === "::1") {
+      const _inprocSym = Symbol.for("vael.internal.httpInproc");
+      let _registry = null;
+      try { _registry = globalThis[_inprocSym]; } catch {}
+      if (!_registry || typeof _registry.get !== "function" || typeof _registry.register !== "function" || typeof _registry.unregister !== "function") {
+        const _map = new Map();
+        const _reg = Object.freeze({
+          get: function (key) { return _map.get(key) || null; },
+          register: function (key, entry) {
+            if (_map.has(key)) return false;
+            _map.set(key, entry);
+            return true;
+          },
+          unregister: function (key, entry) {
+            if (_map.get(key) === entry) {
+              _map.delete(key);
+              return true;
+            }
+            return false;
+          },
+        });
+        try {
+          Object.defineProperty(globalThis, _inprocSym, { value: _reg, writable: false, enumerable: false, configurable: false });
+          _registry = _reg;
+        } catch {
+          try { _registry = globalThis[_inprocSym]; } catch {}
+        }
+      }
+      if (_registry && typeof _registry.register === "function") {
+        const _inprocKeyStr = _normHost + "|" + boundPort;
+        let _registered = false;
+        try { _registered = _registry.register(_inprocKeyStr, _inprocEntry); } catch {}
+        if (_registered) {
+          server._inprocRegistry = _registry;
+          server._inprocKey = _inprocKeyStr;
+          server._inprocEntry = _inprocEntry;
+        }
+      }
+    }
+  } catch {}
+  let idleTicks = 0;
   const tick = () => {
     server._timer = null;
     if (server.closed) return;
@@ -6753,7 +6843,9 @@ export function serve(optsOrHandler, maybeHandler) {
       server._acceptError = e;
     }
     if (server.closed || fatal) return;
-    server._timer = setTimeout(tick, served >= 64 ? 0 : served > 0 ? 1 : 5);
+    if (served > 0) idleTicks = 0;
+    else idleTicks += 1;
+    server._timer = setTimeout(tick, served > 0 ? 0 : (idleTicks < 4 ? 1 : 5));
     if (server._timer && typeof server._timer.unref === "function") {
       try { server._timer.unref(); } catch {}
     }

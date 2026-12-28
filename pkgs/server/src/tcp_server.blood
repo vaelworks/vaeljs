@@ -288,6 +288,31 @@ pub fn TcpServer.accept_and_handle_http(
     send_http_response(conn, resp)?
 }
 
+/// Finalizes an accepted TCP connection: restores blocking mode, reads and
+/// parses its HTTP/1.1 request, and pairs it with the connection descriptor.
+///
+/// On failure the connection is closed before the error propagates.
+priv fn finish_accepted_http_conn(move conn: std.os.Fd) -> AcceptedHttpRequest needs { std.sys.Net } fails { Error } {
+    std.sys.Net.set_nonblocking(conn, false) catch {
+        e => {
+            std.sys.Net.close_quiet(move conn)
+            fail Error.Network { detail: io_error_detail(e) }
+        },
+    }
+    let full = read_http_request_full(conn) catch {
+        e => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let ParsedHttpRequest { req, body_bytes } = move full
+    AcceptedHttpRequest {
+        conn_fd: std.os.into_raw(move conn),
+        req: move req,
+        body_bytes: move body_bytes,
+    }
+}
+
 /// Polls for an incoming TCP connection for up to `timeout_ms` milliseconds,
 /// reads and parses its HTTP/1.1 request, and returns the accepted connection
 /// descriptor alongside the parsed request.
@@ -303,6 +328,20 @@ pub fn TcpServer.accept_http_timeout(
     std.sys.Net.set_nonblocking(s.listener, true) catch {
         e => fail Error.Network { detail: io_error_detail(e) },
     }
+    if timeout_ms == 0u64 {
+        let res = try std.sys.Net.accept(s.listener)
+        match move res {
+            .Ok(conn) => {
+                return .Some(finish_accepted_http_conn(move conn)?)
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock {
+                    fail Error.Network { detail: io_error_detail(e) }
+                }
+                return .None
+            },
+        }
+    }
     let start_ns = std.sys.Clock.now()
     let budget_ns = if timeout_ms > 18446744073709u64 {
         18446744073709551615u64
@@ -313,24 +352,7 @@ pub fn TcpServer.accept_http_timeout(
         let res = try std.sys.Net.accept(s.listener)
         match move res {
             .Ok(conn) => {
-                std.sys.Net.set_nonblocking(conn, false) catch {
-                    e => {
-                        std.sys.Net.close_quiet(move conn)
-                        fail Error.Network { detail: io_error_detail(e) }
-                    },
-                }
-                let full = read_http_request_full(conn) catch {
-                    e => {
-                        std.sys.Net.close_quiet(move conn)
-                        fail e
-                    },
-                }
-                let ParsedHttpRequest { req, body_bytes } = move full
-                return .Some(AcceptedHttpRequest {
-                    conn_fd: std.os.into_raw(move conn),
-                    req: move req,
-                    body_bytes: move body_bytes,
-                })
+                return .Some(finish_accepted_http_conn(move conn)?)
             },
             .Err(e) => {
                 if e.kind != std.sys.IoKind.WouldBlock {
