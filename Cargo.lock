@@ -2443,7 +2443,7 @@ checksum = "ed5c056768c551dcd9432621eaee86df037aa9cc5e08b1b668c25b9defdf1df6"
 dependencies = [
  "jsonc-parser",
  "neotales-dotenv",
- "neotales-env",
+ "neotales-env 0.1.0",
  "saphyr",
  "saphyr-parser",
  "serde",
@@ -2568,6 +2568,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7e624ef6a2101138294ba0bedd5acb2fb49a652c82254da85f05caa05b06d77"
 
 [[package]]
+name = "neotales-env"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ab0c9b8f4ce353aec568e8b9b00dc3ba492ca1a8bd5bb996e78f5d914ec3791"
+
+[[package]]
 name = "neotales-exec"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2587,7 +2593,7 @@ checksum = "17c1530f149fb6fed56af9940b28cb516b55f5c51485f89f07d058fbe3ec5d9e"
 dependencies = [
  "neotales-args",
  "neotales-dotenv",
- "neotales-env",
+ "neotales-env 0.1.0",
  "neotales-exec",
  "nix",
  "same-file",
@@ -5599,7 +5605,7 @@ dependencies = [
  "neotales-config",
  "neotales-config-keepass",
  "neotales-dotenv",
- "neotales-env",
+ "neotales-env 0.2.0",
  "neotales-exec",
  "neotales-exec-script",
  "neotales-gotmpl",
