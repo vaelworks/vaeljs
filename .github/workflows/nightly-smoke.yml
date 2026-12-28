@@ -55,7 +55,7 @@ jobs:
       - name: Install SHA-256-verified mbx 2.2.0
         uses: ./.github/actions/install-mbx
       - name: Set up mbx (mr-boxington)
-        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
+        uses: jdx/mr-boxington-action@17199e2eea222bce0cc499d154221b2b985a0781 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
         with:
           github-token: ""
           backend: ${{ inputs.skip_cache && 'local' || 'github' }}
