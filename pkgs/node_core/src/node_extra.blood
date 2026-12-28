@@ -5527,13 +5527,13 @@ export const constants = Object.freeze({
   COPYFILE_FICLONE_FORCE: 4,
 });
 
+function _statsNum(v, dflt) {
+  return v !== undefined ? Number(v) : dflt;
+}
+
 export class Stats {
   constructor(raw = {}, opts = {}) {
     const big = Boolean(opts && opts.bigint);
-    const define = (key, value) => {
-      Object.defineProperty(this, key, { value: value, writable: true, enumerable: true, configurable: true });
-    };
-    const num = (v, dflt) => (v !== undefined ? Number(v) : dflt);
     const isFile = Boolean(raw.isFile);
     const isDir = Boolean(raw.isDirectory);
     const modeVal = raw.mode !== undefined ? Number(raw.mode) : (isDir ? 0o40755 : (raw.isSymbolicLink ? 0o120777 : 0o100644));
@@ -5542,32 +5542,33 @@ export class Stats {
     const atimeMs = raw.atimeMs !== undefined ? Number(raw.atimeMs) : mtimeMs;
     const ctimeMs = raw.ctimeMs !== undefined ? Number(raw.ctimeMs) : mtimeMs;
     const birthtimeMs = raw.birthtimeMs !== undefined ? Number(raw.birthtimeMs) : mtimeMs;
-    const conv = (v) => (big ? BigInt(Math.trunc(v)) : v);
-    define("dev", conv(num(raw.dev, 1)));
-    define("ino", conv(num(raw.ino, 1)));
-    define("mode", conv(modeVal));
-    define("nlink", conv(num(raw.nlink, 1)));
-    define("uid", conv(num(raw.uid, 0)));
-    define("gid", conv(num(raw.gid, 0)));
-    define("rdev", conv(num(raw.rdev, 0)));
-    define("blksize", conv(num(raw.blksize, 4096)));
-    define("blocks", conv(num(raw.blocks, 0)));
-    define("size", conv(num(raw.size, 0)));
-    define("atimeMs", conv(atimeMs));
-    define("mtimeMs", conv(mtimeMs));
-    define("ctimeMs", conv(ctimeMs));
-    define("birthtimeMs", conv(birthtimeMs));
-    define("atime", new Date(atimeMs));
-    define("mtime", new Date(mtimeMs));
-    define("ctime", new Date(ctimeMs));
-    define("birthtime", new Date(birthtimeMs));
-    define("atimeNs", big ? BigInt(Math.trunc(atimeMs)) * 1000000n : atimeMs * 1e6);
-    define("mtimeNs", big ? BigInt(Math.trunc(mtimeMs)) * 1000000n : mtimeMs * 1e6);
-    define("ctimeNs", big ? BigInt(Math.trunc(ctimeMs)) * 1000000n : ctimeMs * 1e6);
-    define("birthtimeNs", big ? BigInt(Math.trunc(birthtimeMs)) * 1000000n : birthtimeMs * 1e6);
-    define("_isFile", isFile);
-    define("_isDirectory", isDir);
-    define("_isSymbolicLink", Boolean(raw.isSymbolicLink));
+    this.dev = big ? BigInt(Math.trunc(_statsNum(raw.dev, 1))) : _statsNum(raw.dev, 1);
+    this.ino = big ? BigInt(Math.trunc(_statsNum(raw.ino, 1))) : _statsNum(raw.ino, 1);
+    this.mode = big ? BigInt(Math.trunc(modeVal)) : modeVal;
+    this.nlink = big ? BigInt(Math.trunc(_statsNum(raw.nlink, 1))) : _statsNum(raw.nlink, 1);
+    this.uid = big ? BigInt(Math.trunc(_statsNum(raw.uid, 0))) : _statsNum(raw.uid, 0);
+    this.gid = big ? BigInt(Math.trunc(_statsNum(raw.gid, 0))) : _statsNum(raw.gid, 0);
+    this.rdev = big ? BigInt(Math.trunc(_statsNum(raw.rdev, 0))) : _statsNum(raw.rdev, 0);
+    this.blksize = big ? BigInt(Math.trunc(_statsNum(raw.blksize, 4096))) : _statsNum(raw.blksize, 4096);
+    this.blocks = big ? BigInt(Math.trunc(_statsNum(raw.blocks, 0))) : _statsNum(raw.blocks, 0);
+    this.size = big ? BigInt(Math.trunc(_statsNum(raw.size, 0))) : _statsNum(raw.size, 0);
+    this.atimeMs = big ? BigInt(Math.trunc(atimeMs)) : atimeMs;
+    this.mtimeMs = big ? BigInt(Math.trunc(mtimeMs)) : mtimeMs;
+    this.ctimeMs = big ? BigInt(Math.trunc(ctimeMs)) : ctimeMs;
+    this.birthtimeMs = big ? BigInt(Math.trunc(birthtimeMs)) : birthtimeMs;
+    this.atime = new Date(atimeMs);
+    this.mtime = new Date(mtimeMs);
+    this.ctime = new Date(ctimeMs);
+    this.birthtime = new Date(birthtimeMs);
+    this.atimeNs = big ? BigInt(Math.trunc(atimeMs)) * 1000000n : atimeMs * 1e6;
+    this.mtimeNs = big ? BigInt(Math.trunc(mtimeMs)) * 1000000n : mtimeMs * 1e6;
+    this.ctimeNs = big ? BigInt(Math.trunc(ctimeMs)) * 1000000n : ctimeMs * 1e6;
+    this.birthtimeNs = big ? BigInt(Math.trunc(birthtimeMs)) * 1000000n : birthtimeMs * 1e6;
+    this._isFile = isFile;
+    this._isDirectory = isDir;
+    this._isSymbolicLink = Boolean(raw.isSymbolicLink);
+    // "then" is defined once on Stats.prototype below (module init), so
+    // promise resolution never consults a poisoned Object.prototype getter.
   }
   isFile() { return this._isFile; }
   isDirectory() { return this._isDirectory; }
@@ -5577,6 +5578,10 @@ export class Stats {
   isBlockDevice() { return false; }
   isCharacterDevice() { return false; }
 }
+
+// Once at module init: Stats.prototype precedes Object.prototype in the
+// chain, so st.then is undefined even if Object.prototype.then is poisoned.
+try { Object.defineProperty(Stats.prototype, "then", { value: undefined, writable: true, enumerable: false, configurable: true }); } catch {}
 
 export class Dirent {
   constructor(name, parentPath, isDir = false, isFile = true, isSymbolicLink = false) {
@@ -5875,6 +5880,7 @@ function _resolveTarget(linkPath, target) {
 }
 
 function _followPath(p, followFinal = true) {
+  if (_symlinkReg.size === 0) return p;
   let cur = p;
   const seen = new Set();
   for (let hop = 0; hop < 40; hop++) {
@@ -6086,6 +6092,9 @@ function _stableHash(s) {
 }
 
 function _decorateStats(st, raw, p, bigint) {
+  if (raw && raw.dev !== undefined && raw.ino !== undefined && _modeReg.size === 0 && _mtimeReg.size === 0) {
+    return st;
+  }
   try {
     if (raw && raw.dev === undefined) st.dev = bigint ? BigInt(_stableHash(p) % 65536) : _stableHash(p) % 65536;
     if (raw && raw.ino === undefined) st.ino = bigint ? BigInt(_stableHash(p)) : _stableHash(p);
@@ -6109,9 +6118,7 @@ function _decorateStats(st, raw, p, bigint) {
       st.atimeNs = BigInt(Math.trunc(mt.atimeMs)) * 1000000n;
     }
   }
-  // Own non-enumerable "then" so promise resolution with this Stats value
-  // never consults a (possibly poisoned) inherited Object.prototype getter.
-  try { Object.defineProperty(st, "then", { value: undefined, writable: true, enumerable: false, configurable: true }); } catch {}
+  // "then" comes from Stats.prototype (defined once at module init).
   return st;
 }
 
@@ -6137,9 +6144,9 @@ function _dataToBytes(data, encoding) {
     return Buffer.from(data, enc);
   }
   if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    return data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
-  if (data instanceof ArrayBuffer) return new Uint8Array(data).slice();
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
   return new TextEncoder().encode(String(data));
 }
 
@@ -6159,7 +6166,7 @@ function _opUnavailableFs(e) {
 function _readRawBytesFs(fp, p) {
   try {
     const raw = globalThis.__vael_op(48, fp);
-    return raw instanceof Uint8Array ? raw.slice() : new Uint8Array(raw).slice();
+    return raw instanceof Uint8Array ? raw : new Uint8Array(raw);
   } catch (e) {
     if (_isWtYieldFs(e)) throw e;
     if (_opUnavailableFs(e)) {
@@ -6176,10 +6183,11 @@ function _readRawBytesFs(fp, p) {
   }
 }
 
-// Writes raw bytes through host op 49 in <=32768-byte chunks (the host
-// bridge extracts byte arrays through a 64 KiB-capped buffer): the first
-// chunk truncates unless appending, subsequent chunks append. Falls back
-// to the latin1 text channel when op 49 is unavailable (worker turns).
+// Writes raw bytes through host op 49 in a single open: <=64 KiB goes as
+// one Uint8Array, larger writes go as an Array of 64 KiB subarray views
+// (zero-copy; the host bridge extracts byte arrays through a 64 KiB-capped
+// buffer per chunk). Falls back to the latin1 text channel when op 49 is
+// unavailable (worker turns).
 function _writeBytesFs(fp, bytes, append) {
   const plain = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (typeof globalThis.__vael_op !== "function") {
@@ -6191,13 +6199,15 @@ function _writeBytesFs(fp, bytes, append) {
       globalThis.__vael_op(49, fp, new Uint8Array(0), append ? true : false);
       return;
     }
-    let offset = 0;
-    while (offset < plain.length) {
-      const end = Math.min(offset + 32768, plain.length);
-      const chunk = new Uint8Array(plain.subarray(offset, end));
-      globalThis.__vael_op(49, fp, chunk, append || offset > 0);
-      offset = end;
+    if (plain.length <= 65536) {
+      globalThis.__vael_op(49, fp, plain, append ? true : false);
+      return;
     }
+    const chunks = [];
+    for (let offset = 0; offset < plain.length; offset += 65536) {
+      chunks.push(plain.subarray(offset, Math.min(offset + 65536, plain.length)));
+    }
+    globalThis.__vael_op(49, fp, chunks, append ? true : false);
   } catch (e) {
     if (_isWtYieldFs(e)) throw e;
     if (_opUnavailableFs(e)) {
@@ -6210,6 +6220,11 @@ function _writeBytesFs(fp, bytes, append) {
 
 function _readFileSyncImpl(path, opts) {
   const p = _pathStr(path);
+  if (opts === undefined && typeof path === "string" && _symlinkReg.size === 0) {
+    _checkLongName(p);
+    const rawFast = _readRawBytesFs(p, p);
+    return Buffer.from(rawFast.buffer, rawFast.byteOffset, rawFast.byteLength);
+  }
   let encoding = undefined;
   let flag = "r";
   if (typeof opts === "string") encoding = opts;
@@ -6231,7 +6246,8 @@ function _readFileSyncImpl(path, opts) {
       throw _fsErr("EBADF", "EBADF: bad file descriptor, read");
     }
   }
-  const buf = Buffer.from(_readRawBytesFs(fp, p));
+  const rawBytes = _readRawBytesFs(fp, p);
+  const buf = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
   if (enc === undefined || enc === "buffer") return buf;
   return buf.toString(enc);
 }
@@ -6239,12 +6255,24 @@ export let readFileSync = _readFileSyncImpl;
 
 export function writeFileSync(path, data, opts) {
   const p = _pathStr(path);
+  if (opts === undefined && typeof path === "string" && ArrayBuffer.isView(data) && _symlinkReg.size === 0) {
+    _checkLongName(p);
+    try {
+      _writeBytesFs(p, _dataToBytes(data, undefined), false);
+    } catch (e) {
+      if (_isWtYieldFs(e)) throw e;
+      if (e && e.code && e.code !== "EIO") throw e;
+      throw _mapIoErr(e, p);
+    }
+    return;
+  }
   const o = _parseWriteOpts(opts, 0o666);
   _checkLongName(p);
   const info = _flagInfo(o.flag);
   _checkNofollowFs(info, p);
   const fp = _followPath(p, true);
-  const existed = _lexists(fp);
+  const needExisted = info.exclusive || !info.create || info.append || (info.read && !info.trunc) || o.modeGiven;
+  const existed = needExisted ? _lexists(fp) : false;
   if (info.exclusive && existed) throw _fsErr("EEXIST", "EEXIST: file already exists, open '" + p + "'");
   if (!info.create && !existed) throw _fsErr("ENOENT", "ENOENT: no such file or directory, open '" + p + "'");
   const dataBytes = _dataToBytes(data, o.encoding);
@@ -6331,6 +6359,22 @@ export function mkdirSync(path, opts) {
   return missing.length ? missing[0] : undefined;
 }
 
+function _readdirNamesFs(dir) {
+  try {
+    const raw = globalThis.__vael_op(39, "readdir_fast", dir);
+    const s = typeof raw === "string" ? raw : String(raw);
+    if (s.charCodeAt(0) === 78) return s.length === 1 ? [] : s.slice(1).split(String.fromCharCode(10));
+    if (s.charCodeAt(0) === 74) return JSON.parse(s.slice(1));
+    throw new Error("unexpected readdir_fast result");
+  } catch (e) {
+    const msg = String((e && e.message) || e || "");
+    if (msg.includes("unknown fs_extra sub-op") || msg.includes("__vael_op is not")) {
+      return JSON.parse(globalThis.__vael_op(39, "readdir", dir));
+    }
+    throw e;
+  }
+}
+
 export function statSync(path, opts) {
   const bigint = Boolean(opts && typeof opts === "object" && _ownOpt(opts, "bigint"));
   const throwIfNoEntryRaw = opts && typeof opts === "object" ? _ownOpt(opts, "throwIfNoEntry") : undefined;
@@ -6344,11 +6388,38 @@ export function statSync(path, opts) {
   }
   let raw;
   try {
-    const fp = _followPath(p, true);
+    const fp = _symlinkReg.size === 0 ? p : _followPath(p, true);
     _checkLongName(fp);
-    raw = JSON.parse(globalThis.__vael_op(39, "stat", fp));
+    try {
+      const s = String(globalThis.__vael_op(39, "stat_fast", fp));
+      const kindCh = s.charCodeAt(0);
+      if (kindCh !== 70 && kindCh !== 68 && kindCh !== 76 && kindCh !== 79) throw new Error("bad stat_fast result");
+      const c1 = s.indexOf(",");
+      const c2 = s.indexOf(",", c1 + 1);
+      const c3 = s.indexOf(",", c2 + 1);
+      const c4 = s.indexOf(",", c3 + 1);
+      const c5 = s.indexOf(",", c4 + 1);
+      if (c1 !== 1 || c2 < 0 || c3 < 0 || c4 < 0 || c5 < 0) throw new Error("bad stat_fast result");
+      const size = Number(s.slice(c1 + 1, c2));
+      const mode = Number(s.slice(c2 + 1, c3));
+      const ino = Number(s.slice(c3 + 1, c4));
+      const dev = Number(s.slice(c4 + 1, c5));
+      const mtimeMs = Number(s.slice(c5 + 1));
+      if (!Number.isFinite(size) || !Number.isFinite(mode) || !Number.isFinite(ino) || !Number.isFinite(dev) || !Number.isFinite(mtimeMs)) throw new Error("bad stat_fast result");
+      const fastRaw = { isFile: kindCh === 70, isDirectory: kindCh === 68, isSymbolicLink: kindCh === 76, size: size, mode: mode, ino: ino, dev: dev, mtimeMs: mtimeMs };
+      const fastSt = new Stats(fastRaw, { bigint: bigint });
+      if (_modeReg.size === 0 && _mtimeReg.size === 0) return fastSt;
+      return _decorateStats(fastSt, fastRaw, p, bigint);
+    } catch (fastErr) {
+      if (fastErr && fastErr.code === "ELOOP") throw fastErr;
+      const fastMsg = String((fastErr && fastErr.message) || fastErr || "");
+      if (!(fastMsg.includes("unknown fs_extra sub-op") || fastMsg.includes("__vael_op is not"))) throw fastErr;
+      raw = JSON.parse(globalThis.__vael_op(39, "stat", fp));
+    }
   } catch (e) {
     if (e && e.code === "ELOOP") throw e;
+    const outerMsg = String((e && e.message) || e || "");
+    if (outerMsg.includes("VAEL_PERMISSION_DENIED") || outerMsg.includes("ERR_ACCESS_DENIED")) throw e;
     if (!throwIfNoEntry) return undefined;
     throw _fsErr("ENOENT", "ENOENT: no such file or directory, stat '" + p + "'");
   }
@@ -6372,9 +6443,12 @@ export function readdirSync(path, opts) {
   _checkLongName(fp);
   let names;
   try {
-    names = JSON.parse(globalThis.__vael_op(39, "readdir", fp));
+    names = _readdirNamesFs(fp);
   } catch (e) {
     throw _mapIoErr(e, p);
+  }
+  if (!recursive && !withFileTypes && (!enc || enc === "utf8" || enc === "utf-8")) {
+    return names;
   }
   names = names.map((n) => String(n));
   function fmtName(name) {
@@ -6406,7 +6480,7 @@ export function readdirSync(path, opts) {
   const walk = (dir, relPrefix) => {
     let entries;
     try {
-      entries = JSON.parse(globalThis.__vael_op(39, "readdir", dir));
+      entries = _readdirNamesFs(dir);
     } catch {
       return;
     }
@@ -9055,8 +9129,8 @@ function _rotr32(x, n) {
 function _sha256Host(data) {
   const msg = data instanceof Uint8Array ? data : new Uint8Array(data);
   const chunks = [];
-  for (let off = 0; off < msg.length; off += 32768) {
-    chunks.push(new Uint8Array(msg.subarray(off, Math.min(off + 32768, msg.length))));
+  for (let off = 0; off < msg.length; off += 65536) {
+    chunks.push(msg.subarray(off, Math.min(off + 65536, msg.length)));
   }
   if (!chunks.length) chunks.push(new Uint8Array(0));
   const out = globalThis.__vael_op(50, chunks);
@@ -9064,7 +9138,7 @@ function _sha256Host(data) {
 }
 
 function _sha256(data, _init, _outLen) {
-  if (!_init && !_outLen && data && typeof data.length === "number" && data.length > 32768 && typeof globalThis.__vael_op === "function") {
+  if (!_init && !_outLen && data && typeof data.length === "number" && data.length > 4096 && typeof globalThis.__vael_op === "function") {
     try {
       return _sha256Host(data);
     } catch {}
@@ -10170,6 +10244,20 @@ function _hmacPads(spec, keyBytes) {
 function _hmacWithPads(spec, ipad, opad, msgParts) {
   let msgLen = 0;
   for (let pi = 0; pi < msgParts.length; pi++) msgLen += msgParts[pi].length;
+  if (spec.fn === _sha256 && msgLen >= 4096 && typeof globalThis.__vael_op === "function") {
+    try {
+      const chunks = [ipad];
+      for (let pi = 0; pi < msgParts.length; pi++) {
+        const part = msgParts[pi] instanceof Uint8Array ? msgParts[pi] : new Uint8Array(msgParts[pi]);
+        for (let off = 0; off < part.length; off += 65536) {
+          chunks.push(part.subarray(off, Math.min(off + 65536, part.length)));
+        }
+      }
+      const innerDigest = globalThis.__vael_op(50, chunks);
+      const inner = innerDigest instanceof Uint8Array ? innerDigest : new Uint8Array(innerDigest);
+      return _sha256(Buffer.concat([opad, inner]));
+    } catch {}
+  }
   const innerBuf = new Uint8Array(spec.blockSize + msgLen);
   innerBuf.set(ipad, 0);
   let off = spec.blockSize;
@@ -10224,7 +10312,7 @@ export class Hash {
     return c;
   }
   digest(enc) {
-    if (!this._computed) this._computed = this._spec.fn(Buffer.concat(this._chunks));
+    if (!this._computed) this._computed = this._spec.fn(this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks));
     const buf = Buffer.from(this._computed);
     return enc ? buf.toString(enc) : buf;
   }

@@ -36,6 +36,18 @@ pub extern service Native {
         mut err_len: std.ffi.CSize,
     ) -> i32 = "vael_os_chmod"
 
+    priv fn stat_compact(
+        path: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_stat_compact"
+
+    priv fn readdir_fast(
+        path: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_os_readdir_fast"
+
     priv fn user_json(
         mut out_buf: [u8],
         mut out_len: std.ffi.CSize,
@@ -347,6 +359,74 @@ pub fn chmod_path(path: str, mode: u32) needs { Native } fails { Error } {
             detail: bytes_to_str(err_buf.view_of(), err_len.to_u64(), "chmod failed"),
         }
     }
+}
+
+/// Returns compact stat metadata `"<kind>,<size>,<mode>,<ino>,<dev>,<mtime_ms>"`
+/// for `path`, where `kind` is `F` (regular file), `D` (directory), `L`
+/// (symlink), or `O` (other) and `mtime_ms` is integer milliseconds since the
+/// epoch. Follows symbolic links (matching Node's `fs.statSync` semantics).
+///
+/// - **Input constraints:** `path` must be `1..=4000` bytes and must not contain NUL bytes.
+/// - **Errors:** fails with `Error.InvalidInput` if `path` violates input constraints, or
+///   `Error.IoFailed` if the native `stat` call fails (e.g. missing target or permission denied).
+/// - **Platform notes:** uses POSIX `stat(2)` on Unix and `_stat64` on Windows.
+pub fn stat_compact(path: str) -> str needs { Native } fails { Error } {
+    validate_path_input(path, "stat path", 4000)?
+    let path_bytes = str_to_bytes_buf(path)
+    let buf = std.bytes.Bytes.zeroed(128)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.stat_compact(path_bytes.view_of(), mut buf.slice_mut(0, 128), mut out_len)
+    if rc != 0i32 {
+        fail Error.IoFailed { detail: "stat failed" }
+    }
+    bytes_to_str(buf.view_of(), out_len.to_u64(), "")
+}
+
+/// Returns directory entries of `path` in a compact prefixed form: `"N"`
+/// followed by newline-separated entry names, or `"J"` followed by a JSON
+/// array of escaped entry names when the compact form cannot represent the
+/// listing (an entry name contains `'\n'`, the platform is Windows, or the
+/// listing exceeds 16 MiB). Output buffer growth on overflow is bounded by
+/// 16 MiB across retries.
+///
+/// - **Input constraints:** `path` must be `1..=4000` bytes and must not contain NUL bytes.
+/// - **Errors:** fails with `Error.InvalidInput` if `path` violates input constraints, or
+///   `Error.IoFailed` if the directory cannot be read.
+/// - **Platform notes:** uses POSIX `opendir(3)`/`readdir(3)` on Unix; on
+///   Windows always falls back to the JSON form.
+pub fn readdir_fast(path: str) -> str needs { Native, std.sys.Fs } fails { Error } {
+    validate_path_input(path, "readdir path", 4000)?
+    let path_bytes = str_to_bytes_buf(path)
+    let cap: u64 = 8192
+    for _ in 0..6 {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = Native.readdir_fast(path_bytes.view_of(), mut buf.slice_mut(0, cap), mut out_len)
+        if rc == 0i32 {
+            let text = std.text.from_utf8_slice(buf.view_of()[0..out_len.to_u64()]) catch {
+                std.Malformed { .. } => {
+                    let json = readdir_json(path)?
+                    return "J${json}"
+                }
+            }
+            return text
+        }
+        if rc == -2i32 {
+            let json = readdir_json(path)?
+            return "J$json"
+        }
+        let needed = out_len.to_u64()
+        if rc != -3i32 || needed <= cap {
+            break
+        }
+        if needed > 16777216 {
+            let json = readdir_json(path)?
+            return "J$json"
+        }
+        let next_cap = needed + 64
+        cap = if next_cap > 16777216 { 16777216 } else { next_cap }
+    }
+    fail Error.IoFailed { detail: "readdir failed" }
 }
 
 /// Returns JSON metadata for the current OS user:

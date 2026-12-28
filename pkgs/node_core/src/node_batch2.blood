@@ -35,6 +35,7 @@ const _driverQueue = [];
 const _driverById = new Map();
 let _driverSeq = 0;
 let _driverRunning = false;
+let _driverSleepYields = 0;
 const _driverCanSleep = typeof globalThis.__vael_op === "function";
 const _PromiseCtor = Promise;
 const _PromiseResolve = Promise.resolve;
@@ -353,13 +354,22 @@ function _driverStep() {
       bestIdx = i;
     }
   }
-  if (bestIdx === -1) return;
+  if (bestIdx === -1) { _driverSleepYields = 0; return; }
   // Only unrefed timers remain: stop driving so the job queue drains
   // and the process can exit (unrefed timers must not pin the loop).
-  if (!_driverHasRefed()) return;
+  if (!_driverHasRefed()) { _driverSleepYields = 0; return; }
   if (bestDeadline > now) {
     const wait = Math.min(10, bestDeadline - now);
     if (_driverCanSleep) {
+      // Yield on microtasks a few times before sleeping so in-flight
+      // microtask chains can finish and cancel their timers instead of
+      // being preempted by a synchronous 10ms sleep on the first pass.
+      if (_driverSleepYields < 8) {
+        _driverSleepYields++;
+        _scheduleDriver();
+        return;
+      }
+      _driverSleepYields = 0;
       try { globalThis.__vael_op(16, wait); } catch {}
       _scheduleDriver();
     } else {
@@ -368,6 +378,7 @@ function _driverStep() {
     }
     return;
   }
+  _driverSleepYields = 0;
   const entry = _driverQueue[bestIdx];
   // Remove by local copy (no splice: immune to @@species/iterator poisons).
   _removeAt(_driverQueue, bestIdx);
@@ -2303,6 +2314,30 @@ function _directKill(pid, sigNum) {
 // only pidFile (the command pid itself), so they kill immediately.
 function _killChildProcess(st, sigNum) {
   const sig = sigNum === undefined ? 9 : sigNum;
+  if (st.nativeId) {
+    // Direct native child: kill by pid through op 55. Self-spawned
+    // vaeljs children receive relayable signals through the signal
+    // file first (their JS handlers run from the file poller), with
+    // the OS signal forwarded after a grace delay like the shell
+    // supervisor; SIGINT is file-only because the supervisor-launched
+    // command ignored it at the OS level.
+    if (st.isSelf && st.sigDir && sig !== 9) {
+      const sigName = _sigNameByNum[sig];
+      if (sigName !== undefined) {
+        try { _fs.appendFileSync(st.sigDir + "/signals", sigName + _LF); } catch {}
+        if (sig !== 2) {
+          const nid = st.nativeId;
+          try {
+            _timersSetTimeout(() => {
+              try { globalThis.__vael_op(55, "kill", nid, sig); } catch {}
+            }, 50);
+          } catch {}
+        }
+        return true;
+      }
+    }
+    try { return globalThis.__vael_op(55, "kill", st.nativeId, sig) !== false; } catch { return false; }
+  }
   if (st.relay) {
     if (!st.cmdPid) _readPidFile(st);
     if (st.cmdPid) {
@@ -2317,6 +2352,337 @@ function _killChildProcess(st, sigNum) {
   st.pendingKill = true;
   st.requestedSignalNum = sig;
   return false;
+}
+
+function _parseSpawnPacket(res) {
+  if (typeof res === "string" && res.length > 0 && res.charAt(0) === "{") {
+    return { header: JSON.parse(res), out: Buffer.alloc(0), err: Buffer.alloc(0) };
+  }
+  let buf = null;
+  if (res instanceof Uint8Array) buf = Buffer.from(res);
+  else if (res instanceof ArrayBuffer) buf = Buffer.from(new Uint8Array(res));
+  else if (ArrayBuffer.isView(res)) buf = Buffer.from(new Uint8Array(res.buffer, res.byteOffset, res.byteLength));
+  if (!buf || buf.length < 4) return null;
+  const hlen = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0;
+  if (4 + hlen > buf.length) return null;
+  let header = null;
+  try { header = JSON.parse(buf.toString("utf8", 4, 4 + hlen)); } catch { return null; }
+  const outLen = typeof header.outLen === "number" ? header.outLen : 0;
+  const errLen = typeof header.errLen === "number" ? header.errLen : 0;
+  return {
+    header: header,
+    out: Buffer.from(buf.subarray(4 + hlen, 4 + hlen + outLen)),
+    err: Buffer.from(buf.subarray(4 + hlen + outLen, 4 + hlen + outLen + errLen)),
+  };
+}
+
+function _markerCodeOf(line) {
+  const needle = "__VAEL_PROCESS_EXIT_";
+  const idx = line.indexOf(needle);
+  if (idx === -1) return null;
+  let i = idx + needle.length;
+  let digits = "";
+  while (i < line.length) {
+    const c = line.charAt(i);
+    if (c >= "0" && c <= "9") { digits += c; i++; } else break;
+  }
+  if (digits.length === 0 || line.slice(i, i + 2) !== "__") return null;
+  return parseInt(digits, 10);
+}
+
+function _stripMarkerLines(text) {
+  let code = null;
+  let out = "";
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf(_LF, start);
+    const line = nl === -1 ? text.slice(start) : text.slice(start, nl + 1);
+    const mc = _markerCodeOf(line);
+    if (mc !== null) code = mc;
+    else out += line;
+    if (nl === -1) break;
+    start = nl + 1;
+  }
+  return { text: out, code: code };
+}
+
+function _nativeStdioFlags(modes) {
+  let flags = 0;
+  if (modes[0] === "pipe") flags |= 1;
+  if (modes[1] === "pipe") flags |= 2;
+  else if (modes[1] === "inherit") flags |= 8;
+  if (modes[2] === "pipe") flags |= 4;
+  else if (modes[2] === "inherit") flags |= 16;
+  if (modes[0] === "inherit") flags |= 32;
+  return flags;
+}
+
+function _envListFromMap(map) {
+  const list = [];
+  map.forEach((v, k) => { list.push(k + "=" + v); });
+  return list;
+}
+
+function _errnoCode(n) {
+  if (n === 13) return "EACCES";
+  if (n === 8) return "ENOEXEC";
+  if (n === 26) return "ETXTBSY";
+  if (n === 40) return "ELOOP";
+  if (n === 36) return "ENAMETOOLONG";
+  if (n === 21) return "EISDIR";
+  if (n === 20) return "ENOTDIR";
+  return "ENOENT";
+}
+
+function _pushNativeStderr(child, st, buf, isExited) {
+  let text = (st._nativeErrHold || "") + (buf ? Buffer.from(buf).toString("latin1") : "");
+  let deliver = "";
+  if (isExited) {
+    deliver = text;
+    st._nativeErrHold = "";
+  } else {
+    const cut = text.lastIndexOf(_LF);
+    if (cut === -1) {
+      st._nativeErrHold = text;
+      return;
+    }
+    deliver = text.slice(0, cut + 1);
+    st._nativeErrHold = text.slice(cut + 1);
+  }
+  const stripped = _stripMarkerLines(deliver);
+  if (stripped.code !== null) st._nativeMarkerCode = stripped.code;
+  if (stripped.text.length > 0 && child.stderr) {
+    _pushSlice(child, st, "stderr", child.stderr, Buffer.from(stripped.text, "latin1"));
+  }
+}
+
+function _assertSelfRunPerm(resolved) {
+  if (typeof globalThis.__vael_op === "function") {
+    if (!globalThis.__vael_op(44, "run", resolved)) {
+      throw _makeErr(Error, "VAEL_PERMISSION_DENIED: run access is denied by policy", "VAEL_PERMISSION_DENIED");
+    }
+  }
+}
+
+function _spawnSyncNative(program, args, opts, modes, encoding, maxBuffer) {
+  const spawnargs = [String(program)].concat(args.map(String));
+  const isSelf = !!_exePath && program === _exePath;
+  let launch = null;
+  let effProgram = program;
+  let effArgs = args.map(String);
+  let envList = null;
+  if (isSelf) {
+    _assertSelfRunPerm(program);
+    launch = _prepareLaunch(program, args, opts, modes);
+    effProgram = launch.program;
+    effArgs = launch.args.map(String);
+    envList = _envListFromMap(launch.envMap);
+  } else if (_ownOpt(opts, "env") !== undefined) {
+    envList = _envListFromMap(_effectiveEnv(opts).map);
+  }
+  const input = _ownOpt(opts, "input");
+  let stdinBytes = null;
+  if (modes[0] === "pipe" && input !== undefined && input !== null) {
+    if (typeof input === "string") stdinBytes = Buffer.from(input, "utf8");
+    else if (input instanceof Uint8Array) stdinBytes = Buffer.from(input);
+    else stdinBytes = Buffer.from(String(input), "utf8");
+  }
+  const timeoutOpt = _ownOpt(opts, "timeout");
+  const timeoutMs = typeof timeoutOpt === "number" && timeoutOpt > 0 ? Math.floor(timeoutOpt) : 0;
+  const maxb = typeof maxBuffer === "number" ? maxBuffer : 0;
+  const cwdOpt = _ownOpt(opts, "cwd");
+  let res = null;
+  try {
+    res = globalThis.__vael_op(54, effProgram, [effProgram].concat(effArgs), envList, cwdOpt ? String(cwdOpt) : "", stdinBytes, _nativeStdioFlags(modes), timeoutMs, maxb);
+  } catch (e) {
+    const msg = String((e && e.message) || e || "");
+    if (msg.includes("VAEL_PERMISSION_DENIED") || msg.includes("ERR_ACCESS_DENIED")) {
+      if (launch) { try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {} }
+      throw e;
+    }
+    if (launch) { try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {} }
+    const err = _spawnFailureError(program, spawnargs, "ENOENT", "spawn " + program + " ENOENT");
+    return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+  const pkt = _parseSpawnPacket(res);
+  if (pkt === null || pkt.header.unsupported) {
+    if (launch) { try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {} }
+    return null;
+  }
+  const h = pkt.header;
+  if (h.spawnErr) {
+    if (launch) { try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {} }
+    const codeStr = _errnoCode(h.errNo);
+    const err = _spawnFailureError(program, spawnargs, codeStr, "spawn " + program + " " + codeStr);
+    return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+  let outBuf = Buffer.from(pkt.out);
+  let errBuf = Buffer.from(pkt.err);
+  const stripped = _stripMarkerLines(errBuf.toString("latin1"));
+  errBuf = Buffer.from(stripped.text, "latin1");
+  let code = h.exitCode;
+  if (stripped.code !== null) code = stripped.code;
+  let hasExitOverride = false;
+  if (launch) {
+    const ecText = _readText(launch.dir + "/exitcode");
+    if (ecText !== null) {
+      const en = parseInt(ecText.trim(), 10);
+      if (Number.isFinite(en)) { code = en; hasExitOverride = true; }
+    }
+    try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {}
+  }
+  const origOutLen = outBuf.length;
+  const origErrLen = errBuf.length;
+  const maxTripped = typeof maxBuffer === "number" && (origOutLen > maxBuffer || origErrLen > maxBuffer);
+  if (typeof maxBuffer === "number") {
+    if (outBuf.length > maxBuffer) outBuf = Buffer.from(outBuf.slice(0, maxBuffer));
+    if (errBuf.length > maxBuffer) errBuf = Buffer.from(errBuf.slice(0, maxBuffer));
+  }
+  let status = code;
+  let signal = null;
+  let error = undefined;
+  let timedOut = false;
+  if (h.timedOut) {
+    timedOut = true;
+    status = null;
+    signal = h.termSig && _sigNameByNum[h.termSig] !== undefined ? _sigNameByNum[h.termSig] : "SIGKILL";
+    error = _makeErr(Error, "spawnSync ETIMEDOUT", "ETIMEDOUT");
+  } else if (h.enobufs || maxTripped) {
+    status = null;
+    signal = null;
+    error = _makeErr(Error, "spawnSync ENOBUFS", "ENOBUFS");
+  } else if (hasExitOverride) {
+    // Self-spawned vaeljs children self-terminate with SIGKILL after
+    // recording their real exit code; the supervisor shell reported
+    // that recorded code as a normal exit, so mirror it here.
+    status = code;
+    signal = null;
+  } else if (h.termSig > 0) {
+    status = null;
+    signal = _sigNameByNum[h.termSig] !== undefined ? _sigNameByNum[h.termSig] : null;
+    if (signal === null) status = code;
+  }
+  function fmtOut(buf, mode) {
+    if (mode !== "pipe") return null;
+    if (!encoding || encoding === "buffer") return Buffer.from(buf);
+    try { return buf.toString(encoding); } catch { return buf.toString("utf8"); }
+  }
+  const stdout = fmtOut(outBuf, modes[1]);
+  const stderr = fmtOut(errBuf, modes[2]);
+  return {
+    pid: typeof h.pid === "number" ? h.pid : 0,
+    output: [null, stdout, stderr],
+    stdout: stdout,
+    stderr: stderr,
+    status: status,
+    signal: signal,
+    error: error,
+    timedOut: timedOut,
+  };
+}
+
+function _launchNativeAsync(child, st, command, args, opts, modes) {
+  const spawnargs = [String(command)].concat(args.map(String));
+  const isSelf = !!_exePath && command === _exePath;
+  let launch = null;
+  let effProgram = command;
+  let effArgs = args.map(String);
+  let envList = null;
+  if (isSelf) {
+    _assertSelfRunPerm(command);
+    launch = _prepareLaunch(command, args, opts, modes);
+    effProgram = launch.program;
+    effArgs = launch.args.map(String);
+    envList = _envListFromMap(launch.envMap);
+  } else if (_ownOpt(opts, "env") !== undefined) {
+    envList = _envListFromMap(_effectiveEnv(opts).map);
+  }
+  const cwdOpt = _ownOpt(opts, "cwd");
+  let res = null;
+  try {
+    res = globalThis.__vael_op(55, "start", effProgram, [effProgram].concat(effArgs), envList, cwdOpt ? String(cwdOpt) : "", _nativeStdioFlags(modes));
+  } catch (e) {
+    const msg = String((e && e.message) || e || "");
+    if (msg.includes("VAEL_PERMISSION_DENIED") || msg.includes("ERR_ACCESS_DENIED")) {
+      if (launch) { try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {} }
+      throw e;
+    }
+    if (launch) {
+      st.dir = launch.dir;
+      st.sigDir = launch.sigDir;
+      st.isSelf = launch.isSelf;
+    }
+    _failSpawnAsync(child, st, _spawnFailureError(command, spawnargs, "ENOENT", "spawn " + command + " ENOENT"), -2);
+    return true;
+  }
+  let start = null;
+  try { start = JSON.parse(res); } catch {}
+  if (!start || !start.id) {
+    const en = start ? start.errNo : 0;
+    if (en === -1) {
+      if (launch) { try { _fs.rmSync(launch.dir, { recursive: true, force: true }); } catch {} }
+      return false;
+    }
+    if (launch) {
+      st.dir = launch.dir;
+      st.sigDir = launch.sigDir;
+      st.isSelf = launch.isSelf;
+    }
+    const codeStr = _errnoCode(en);
+    _failSpawnAsync(child, st, _spawnFailureError(command, spawnargs, codeStr, "spawn " + command + " " + codeStr), -2);
+    return true;
+  }
+  st.nativeId = start.id;
+  st.pid = start.pid;
+  st._nativeErrHold = "";
+  st._nativeMarkerCode = null;
+  if (launch) {
+    st.dir = launch.dir;
+    st.sigDir = launch.sigDir;
+    st.isSelf = launch.isSelf;
+  }
+  child.pid = st.pid;
+  _registerChild(st, child);
+  return true;
+}
+
+function _pollNativeTick(child, st) {
+  let res = null;
+  try {
+    res = globalThis.__vael_op(55, "poll", st.nativeId, 65536);
+  } catch (e) {
+    return;
+  }
+  const pkt = _parseSpawnPacket(res);
+  if (pkt === null) return;
+  const h = pkt.header;
+  if (!st.spawnEmitted) {
+    st.spawnEmitted = true;
+    child.pid = st.pid;
+    _registerChild(st, child);
+    try { child.emit("spawn"); } catch {}
+  }
+  if (pkt.out.length > 0 && child.stdout) {
+    _pushSlice(child, st, "stdout", child.stdout, Buffer.from(pkt.out));
+  }
+  _pushNativeStderr(child, st, pkt.err, !!h.exited);
+  if (h.exited) {
+    let rawCode = h.sig > 0 ? 128 + h.sig : h.code;
+    if (st._nativeMarkerCode !== null && st._nativeMarkerCode !== undefined) rawCode = st._nativeMarkerCode;
+    if (st.dir) {
+      const ecText = _readText(st.dir + "/exitcode");
+      if (ecText !== null) {
+        const en = parseInt(ecText.trim(), 10);
+        if (Number.isFinite(en)) rawCode = en;
+      }
+    }
+    const nid = st.nativeId;
+    st.nativeId = null;
+    _finishChild(child, st, rawCode);
+    if (nid) {
+      try { globalThis.__vael_op(55, "close", nid); } catch {}
+    }
+  }
 }
 
 function _tmpBase() {
@@ -2551,7 +2917,7 @@ function _state(child) {
       pollTimer: null, timeoutTimer: null, onAbort: null,
       killRequested: false, pendingKill: false, requestedSignal: null, requestedSignalNum: null,
       cmdPid: null, cmdPidFile: null, relay: false,
-      aborted: false, timedOut: false, maxBufferTripped: false,
+      aborted: false, timedOut: false, maxBufferTripped: false, nativeId: null,
       spawnEmitted: false, stdinEnded: false, isSelf: false,
       outOffset: 0, errOffset: 0, stdoutPipe: true, stderrPipe: true,
       maxBuffer: _DEFAULT_MAX_BUFFER, sigDir: null,
@@ -2606,7 +2972,7 @@ export class ChildProcess extends EventEmitter {
   ref() {
     const st = _state(this);
     st.unrefed = false;
-    if (!st.closed && st.dir) _schedulePoll(this);
+    if (!st.closed && (st.dir || st.nativeId)) _schedulePoll(this);
     return this;
   }
 
@@ -2629,7 +2995,7 @@ function _requestKill(child, st) {
     : 15;
   st.requestedSignalNum = sigNum;
   _killChildProcess(st, sigNum);
-  if (st.dir && !st.closed) _schedulePoll(child);
+  if ((st.dir || st.nativeId) && !st.closed) _schedulePoll(child);
 }
 
 const _activeChildren = new Set();
@@ -2644,6 +3010,11 @@ function _stopSharedPollIfIdle() {
 
 function _armSharedPoll() {
   if (_sharedPollTimer !== null || _activeChildren.size === 0) return;
+  let hasNative = false;
+  _activeChildren.forEach((c) => {
+    const s = _state(c);
+    if (s && s.nativeId) hasNative = true;
+  });
   _sharedPollTimer = _timersSetTimeout(() => {
     _sharedPollTimer = null;
     const list = [];
@@ -2663,13 +3034,24 @@ function _armSharedPoll() {
       if (st.closed || st.unrefed) _activeChildren.delete(child);
     }
     if (_activeChildren.size > 0) _armSharedPoll();
-  }, 5);
+  }, hasNative ? 1 : 5);
 }
 
 function _schedulePoll(child) {
   const st = _state(child);
-  if (st.closed || st.unrefed || !st.dir) return;
+  if (st.closed || st.unrefed || (!st.dir && !st.nativeId)) return;
   _activeChildren.add(child);
+  if (st.nativeId && _sharedPollTimer === null && !st._nativeKickQueued) {
+    st._nativeKickQueued = true;
+    Promise.resolve().then(() => {
+      st._nativeKickQueued = false;
+      if (!st.closed && !st.unrefed && _activeChildren.has(child)) {
+        _pollTick(child);
+        if (st.closed || st.unrefed) _activeChildren.delete(child);
+      }
+      if (_activeChildren.size > 0) _armSharedPoll();
+    });
+  }
   _armSharedPoll();
 }
 
@@ -2795,6 +3177,19 @@ function _pollTick(child) {
   const st = _state(child);
   st._lastPollAt = Date.now();
   if (st.closed) return;
+  if (st.nativeId) {
+    try {
+      _pollNativeTick(child, st);
+    } catch (e) {
+      try {
+        const proc = globalThis.process || globalThis[Symbol.for("__vael_node_process__")] || globalThis.__vaelNodeProcess;
+        if (proc && typeof proc.listenerCount === "function" && proc.listenerCount("uncaughtException") > 0) {
+          proc.emit("uncaughtException", e);
+        }
+      } catch {}
+    }
+    return;
+  }
   try {
     _readPidFile(st);
     if (st.pid && !st.spawnEmitted) {
@@ -3235,8 +3630,14 @@ export function spawn(command, args = [], opts = {}) {
     return child;
   }
 
-  const launch = _prepareLaunch(command, args, opts, modes);
-  _launchAsync(child, st, launch, opts, modes);
+  let nativeHandled = false;
+  if (_platform !== "win32" && _ownOpt(opts, "uid") === undefined && _ownOpt(opts, "gid") === undefined && !_ownOpt(opts, "shell") && typeof globalThis.__vaelUmask !== "number" && modes[0] !== "pipe" && (modes[1] === "pipe" || modes[1] === "ignore" || modes[1] === "inherit") && (modes[2] === "pipe" || modes[2] === "ignore" || modes[2] === "inherit") && typeof globalThis.__vael_op === "function") {
+    nativeHandled = _launchNativeAsync(child, st, command, args, opts, modes);
+  }
+  if (!nativeHandled) {
+    const launch = _prepareLaunch(command, args, opts, modes);
+    _launchAsync(child, st, launch, opts, modes);
+  }
 
   const timeout = _ownOpt(opts, "timeout");
   if (typeof timeout === "number" && timeout > 0) {
@@ -3438,6 +3839,18 @@ export function spawnSync(program, args = [], opts = {}) {
   if (cwdOpt !== undefined && cwdOpt !== null && !_cwdExists(cwdOpt)) {
     const err = _spawnFailureError(program, spawnargs, "ENOENT", "spawn " + program + " ENOENT");
     return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: err, timedOut: false };
+  }
+
+  const syncInput = _ownOpt(opts, "input");
+  let syncInputOk = true;
+  if (syncInput !== undefined && syncInput !== null) {
+    if (typeof syncInput === "string") syncInputOk = Buffer.byteLength(syncInput, "utf8") <= 60000;
+    else if (syncInput instanceof Uint8Array) syncInputOk = syncInput.length <= 60000;
+    else syncInputOk = String(syncInput).length <= 60000;
+  }
+  if (_platform !== "win32" && _ownOpt(opts, "uid") === undefined && _ownOpt(opts, "gid") === undefined && !_ownOpt(opts, "shell") && typeof globalThis.__vaelUmask !== "number" && (modes[0] === "ignore" || modes[0] === "pipe") && (modes[1] === "pipe" || modes[1] === "ignore" || modes[1] === "inherit") && (modes[2] === "pipe" || modes[2] === "ignore" || modes[2] === "inherit") && syncInputOk && typeof globalThis.__vael_op === "function") {
+    const nativeRes = _spawnSyncNative(program, args, opts, modes, encoding, maxBuffer);
+    if (nativeRes !== null) return nativeRes;
   }
 
   const launch = _prepareLaunch(program, args, opts, modes);

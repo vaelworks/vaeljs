@@ -12,6 +12,7 @@ pub extern service HostOps {
     priv fn perm_store_insert(json: [u8]) -> u64 = "vael_lite_perm_store_insert"
     priv fn perm_store_get(slot_id: u64, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_perm_store_get"
     priv fn perm_store_remove(slot_id: u64) = "vael_lite_perm_store_remove"
+    priv fn perm_store_quick_flags(slot_id: u64) -> u32 = "vael_lite_perm_store_quick_flags"
 
     priv fn udp_insert(owner_slot: u64, fd: i32, port: u16, is_ipv6: u8) -> u64 = "vael_lite_udp_insert"
     priv fn udp_get(owner_slot: u64, id: u64, mut out_fd: i32, mut out_port: u16, mut out_is_ipv6: u8) -> i32 = "vael_lite_udp_get"
@@ -40,6 +41,24 @@ pub extern service HostOps {
     priv fn zstd_compress(src: [u8], mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zstd_compress"
     priv fn zstd_frame_size(src: [u8]) -> i64 = "vael_lite_zstd_frame_size"
     priv fn zstd_bound(src_len: std.ffi.CSize) -> u64 = "vael_lite_zstd_bound"
+
+    priv fn crypto_sha256_new() -> Option<std.ffi.MutPtr<u8>> = "vael_lite_crypto_sha256_new"
+    priv fn crypto_sha256_update(ctx: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "vael_lite_crypto_sha256_update"
+    priv fn crypto_sha256_final(ctx: std.ffi.MutPtr<u8>, @ptr mut out: [u8]) -> i32 = "vael_lite_crypto_sha256_final"
+    priv fn crypto_sha256_free(ctx: std.ffi.MutPtr<u8>) = "vael_lite_crypto_sha256_free"
+
+    priv fn zlib_compress(src: [u8], mode: i32, level: i32, mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zlib_compress"
+    priv fn zlib_decompress(src: [u8], mode: i32, mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zlib_decompress"
+
+    priv fn spawn_sync(program: [u8], argv_blob: [u8], argc: i32, envp_blob: [u8], envc: i32, cwd: [u8], stdin_data: [u8], stdio_flags: i32, timeout_ms: i64, max_buffer: u64, mut out_res_id: u64, mut out_pid: i32, mut out_exit_code: i32, mut out_term_sig: i32, mut out_timed_out: i32, mut out_enobufs: i32, mut out_errno: i32) -> i32 = "vael_lite_spawn_sync"
+    priv fn spawn_result_lens(res_id: u64, mut out_len: std.ffi.CSize, mut err_len: std.ffi.CSize) -> i32 = "vael_lite_spawn_result_lens"
+    priv fn spawn_result_copy(res_id: u64, mut out_buf: [u8], mut err_buf: [u8]) -> i32 = "vael_lite_spawn_result_copy"
+    priv fn spawn_result_free(res_id: u64) -> i32 = "vael_lite_spawn_result_free"
+    priv fn spawn_start(owner_slot: u64, program: [u8], argv_blob: [u8], argc: i32, envp_blob: [u8], envc: i32, cwd: [u8], stdio_flags: i32, mut out_pid: i32, mut out_errno: i32) -> u64 = "vael_lite_spawn_start"
+    priv fn spawn_poll(owner_slot: u64, id: u64, mut out_buf: [u8], mut err_buf: [u8], mut out_len: std.ffi.CSize, mut err_len: std.ffi.CSize, mut out_exited: i32, mut out_code: i32, mut out_sig: i32) -> i32 = "vael_lite_spawn_poll"
+    priv fn spawn_kill(owner_slot: u64, id: u64, sig: i32) -> i32 = "vael_lite_spawn_kill"
+    priv fn spawn_close(owner_slot: u64, id: u64) -> i32 = "vael_lite_spawn_close"
+    priv fn spawn_cleanup_slot(owner_slot: u64) -> i32 = "vael_lite_spawn_cleanup_slot"
 
 }
 
@@ -424,6 +443,22 @@ priv fn register_perm_slot(perms: vaeljs.module_policy.Permissions, local_cjs_ro
     HostOps.perm_store_insert(buf.view_of())
 }
 
+/// Builds a `Permissions` value from `perm_store_quick_flags` bits
+/// (bit0 read, bit1 write, bit2 run, bit3 env AllowAll). Domains whose
+/// bit is clear become DenyAll placeholders: callers use this only when
+/// the consulted domain's bit is set (real value is AllowAll), so the
+/// consulted check is exact, and skip the load/canonicalization.
+priv fn quick_perms_from_flags(flags: u32) -> vaeljs.module_policy.Permissions {
+    vaeljs.module_policy.Permissions {
+        read: if (flags & 1u32) != 0u32 { .AllowAll } else { .DenyAll },
+        write: if (flags & 2u32) != 0u32 { .AllowAll } else { .DenyAll },
+        env: if (flags & 8u32) != 0u32 { .AllowAll } else { .DenyAll },
+        net: .DenyAll,
+        run: if (flags & 4u32) != 0u32 { .AllowAll } else { .DenyAll },
+        ffi: false,
+    }
+}
+
 priv fn load_perm_slot(slot_id: u64) -> HostSlotConfig needs { HostOps } {
     if slot_id == 0u64 {
         return default_host_slot_config()
@@ -458,6 +493,7 @@ priv fn load_perm_slot(slot_id: u64) -> HostSlotConfig needs { HostOps } {
 
 priv fn unregister_perm_slot(slot_id: u64) needs { HostOps } {
     if slot_id != 0u64 {
+        HostOps.spawn_cleanup_slot(slot_id)
         HostOps.perm_store_remove(slot_id)
     }
 }
@@ -1243,13 +1279,33 @@ pub fn vael_lite_ffi_cb_dispatch(
 pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32 {
     provide { std.sys.Host } {
         provide { vaeljs.quickjs.Native, HostOps } {
-            let slot_cfg = load_perm_slot(perm_slot)
-            let perms = slot_cfg.perms
             let info = vaeljs.quickjs.CallInfo.from_raw(raw_info)
             return try {
                 let op_val = info.arg(0u32)?
                 defer op_val.close()
                 let op_id = op_val.as_f64()?.to_u64()
+                let slot_cfg = default_host_slot_config()
+                let perms = slot_cfg.perms
+                let permissionless = op_id == 15 || op_id == 16 || (op_id >= 30 && op_id <= 35) || (op_id >= 50 && op_id <= 55)
+                if !permissionless {
+                    let need_load = true
+                    if op_id == 39 {
+                        let quick = HostOps.perm_store_quick_flags(perm_slot)
+                        if (quick & 1u32) != 0u32 {
+                            let peek = info.arg(1u32)?
+                            defer peek.close()
+                            let peek_sub = peek.as_str()?
+                            if peek_sub == "stat_fast" || peek_sub == "readdir_fast" {
+                                need_load = false
+                                perms = quick_perms_from_flags(quick)
+                            }
+                        }
+                    }
+                    if need_load {
+                        slot_cfg = load_perm_slot(perm_slot)
+                        perms = slot_cfg.perms
+                    }
+                }
 
                 if op_id == 1 {
                     let s = vaeljs.std.uuid_v4() catch { e => { info.set_error(e.message); return -1i32 } }
@@ -1386,16 +1442,23 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let cmd_line = a1.as_str()?
                     let prog = extract_cmd_program(cmd_line)
                     if check_perm(perms, "run", prog) is .Some(msg) { info.set_error(msg); return -1i32 }
-                    let cmd = neotales.exec.Command.parse(cmd_line) catch {
-                        e => { info.set_error(e.describe()); return -1i32 }
+                    let fast_json = spawn_exec_fast(cmd_line)
+                    if fast_json is .Some(fjson) {
+                        let r = info.new_string(fjson)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else {
+                        let cmd = neotales.exec.Command.parse(cmd_line) catch {
+                            e => { info.set_error(e.describe()); return -1i32 }
+                        }
+                        let out = cmd.output() catch {
+                            e => { info.set_error(e.describe()); return -1i32 }
+                        }
+                        let json = "{\"code\":${out.code},\"stdout\":${vaeljs.swc.js_string_literal(out.text())},\"stderr\":${vaeljs.swc.js_string_literal(out.error_text())}}"
+                        let r = info.new_string(json)?
+                        defer r.close()
+                        info.set_return(r)
                     }
-                    let out = cmd.output() catch {
-                        e => { info.set_error(e.describe()); return -1i32 }
-                    }
-                    let json = "{\"code\":${out.code},\"stdout\":${vaeljs.swc.js_string_literal(out.text())},\"stderr\":${vaeljs.swc.js_string_literal(out.error_text())}}"
-                    let r = info.new_string(json)?
-                    defer r.close()
-                    info.set_return(r)
                 } else if op_id == 18 {
                     let a1 = info.arg(1u32)?
                     defer a1.close()
@@ -1715,60 +1778,11 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let r = info.new_uint8_array(decomp.view_of())?
                     defer r.close()
                     info.set_return(r)
-                } else if op_id == 30 {
-                    let a1 = info.arg(1u32)?
-                    defer a1.close()
-                    let raw = a1.as_bytes()?
-                    let out = vaeljs.std.gzip_compress(raw.view_of())
-                    let r = info.new_uint8_array(out.view_of())?
-                    defer r.close()
-                    info.set_return(r)
-                } else if op_id == 31 {
-                    let a1 = info.arg(1u32)?
-                    defer a1.close()
-                    let raw = a1.as_bytes()?
-                    let out = vaeljs.std.gunzip_decompress(raw.view_of()) catch {
-                        e => { info.set_error(e.message); return -1i32 }
+                } else if op_id == 30 || op_id == 31 || op_id == 32 || op_id == 33 || op_id == 34 || op_id == 35 {
+                    let rc = host_op_zlib_family(op_id, info)
+                    if rc != 0i32 {
+                        return rc
                     }
-                    let r = info.new_uint8_array(out.view_of())?
-                    defer r.close()
-                    info.set_return(r)
-                } else if op_id == 32 {
-                    let a1 = info.arg(1u32)?
-                    defer a1.close()
-                    let raw = a1.as_bytes()?
-                    let out = vaeljs.std.deflate_zlib(raw.view_of())
-                    let r = info.new_uint8_array(out.view_of())?
-                    defer r.close()
-                    info.set_return(r)
-                } else if op_id == 33 {
-                    let a1 = info.arg(1u32)?
-                    defer a1.close()
-                    let raw = a1.as_bytes()?
-                    let out = vaeljs.std.inflate_zlib(raw.view_of()) catch {
-                        e => { info.set_error(e.message); return -1i32 }
-                    }
-                    let r = info.new_uint8_array(out.view_of())?
-                    defer r.close()
-                    info.set_return(r)
-                } else if op_id == 34 {
-                    let a1 = info.arg(1u32)?
-                    defer a1.close()
-                    let raw = a1.as_bytes()?
-                    let out = vaeljs.std.deflate_raw(raw.view_of())
-                    let r = info.new_uint8_array(out.view_of())?
-                    defer r.close()
-                    info.set_return(r)
-                } else if op_id == 35 {
-                    let a1 = info.arg(1u32)?
-                    defer a1.close()
-                    let raw = a1.as_bytes()?
-                    let out = vaeljs.std.inflate_raw(raw.view_of()) catch {
-                        e => { info.set_error(e.message); return -1i32 }
-                    }
-                    let r = info.new_uint8_array(out.view_of())?
-                    defer r.close()
-                    info.set_return(r)
                 } else if op_id == 36 {
                     let a1 = info.arg(1u32)?
                     defer a1.close()
@@ -1867,6 +1881,26 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
                         let r = info.new_string(json)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "stat_fast" {
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let compact = provide { vaeljs.os_native.Native } {
+                            vaeljs.os_native.stat_compact(p1) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                        }
+                        let r = info.new_string(compact)?
+                        defer r.close()
+                        info.set_return(r)
+                    } else if sub == "readdir_fast" {
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let out = provide { vaeljs.os_native.Native } {
+                            vaeljs.os_native.readdir_fast(p1) catch {
+                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            }
+                        }
+                        let r = info.new_string(out)?
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "rm" {
@@ -2319,8 +2353,8 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         info.set_error("unknown server sub-op")
                         return -1i32
                     }
-                } else if op_id == 48 || op_id == 49 || op_id == 50 || op_id == 51 || op_id == 52 || op_id == 53 {
-                    let rc = dispatch_ext_host_ops(op_id, slot_cfg, info)
+                } else if op_id == 48 || op_id == 49 || op_id == 50 || op_id == 51 || op_id == 52 || op_id == 53 || op_id == 54 || op_id == 55 {
+                    let rc = dispatch_ext_host_ops(op_id, perm_slot, info)
                     if rc != 0i32 {
                         return rc
                     }
@@ -3481,14 +3515,21 @@ priv fn dyn_esm_source_json(
 /// multi-capability helpers directly (`inconsistent instance input`),
 /// so the dispatcher delegates to this single helper instead.
 /// Returns 0 on success or -1 after setting an error on `info`.
-priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs.quickjs.CallInfo) -> i32 needs { vaeljs.quickjs.Native, HostOps, std.sys.Fs } {
+priv fn dispatch_ext_host_ops(op_id: u64, perm_slot: u64, info: vaeljs.quickjs.CallInfo) -> i32 needs { vaeljs.quickjs.Native, HostOps, std.sys.Fs } {
     try {
-        let perms = slot_cfg.perms
+        let perms = vaeljs.module_policy.Permissions.deny_all()
         if op_id == 48 {
+            let quick48 = HostOps.perm_store_quick_flags(perm_slot)
+            if (quick48 & 1u32) != 0u32 {
+                perms = quick_perms_from_flags(quick48)
+            } else {
+                let loaded48 = load_perm_slot(perm_slot)
+                perms = loaded48.perms
+            }
             let a1 = info.arg(1u32)?
             defer a1.close()
             let p = a1.as_str()?
-            let canon_p = canonicalize_path(p.clone())
+            let canon_p = if perms.read == .AllowAll { p } else { canonicalize_path(p.clone()) }
             if check_perm(perms, "read", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let bytes = std.sys.Fs.read(canon_p) catch {
                 std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
@@ -3498,14 +3539,20 @@ priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs
             info.set_return(r)
             0i32
         } else if op_id == 49 {
+            let quick49 = HostOps.perm_store_quick_flags(perm_slot)
+            if (quick49 & 2u32) != 0u32 {
+                perms = quick_perms_from_flags(quick49)
+            } else {
+                let loaded49 = load_perm_slot(perm_slot)
+                perms = loaded49.perms
+            }
             let a1 = info.arg(1u32)?
             defer a1.close()
             let a2 = info.arg(2u32)?
             defer a2.close()
             let p = a1.as_str()?
-            let canon_p = canonicalize_write_path(p.clone())
+            let canon_p = if perms.write == .AllowAll { p } else { canonicalize_write_path(p.clone()) }
             if check_perm(perms, "write", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
-            let raw = a2.as_bytes()?
             let append = if info.argc() >= 4u32 {
                 let a3 = info.arg(3u32)?
                 defer a3.close()
@@ -3513,34 +3560,71 @@ priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs
             } else {
                 false
             }
+            // Validate `a2` BEFORE opening/truncating the file: a
+            // rejected chunk list must not destroy existing contents.
+            // `a2` is either one Uint8Array or a JS Array of Uint8Array
+            // chunks; the Value API has no `is_array`, so probe with
+            // `as_bytes()` (strictly typed-array/ArrayBuffer on both
+            // engines) and keep the probed bytes for the single case.
+            let is_single = true
+            let single_raw = a2.as_bytes() catch {
+                vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single = false; Vec.new<u8>() }
+                e => { info.set_error(std.text.show(e)); return -1i32 }
+            }
+            let nchunks = 0u64
+            if !is_single {
+                nchunks = a2.array_len()?
+                if nchunks > 131072u64 {
+                    info.set_error("too many chunks")
+                    return -1i32
+                }
+            }
             let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
             let fd = std.sys.Fs.open(canon_p, how) catch {
                 std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
             }
             defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, raw.view_of()) catch {
-                std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+            if is_single {
+                std.sys.Fs.write_all(fd, single_raw.view_of()) catch {
+                    std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                }
+            } else {
+                for ci in 0..nchunks {
+                    let chunk = a2.get_index(ci.to_u32())?
+                    defer chunk.close()
+                    let raw = chunk.as_bytes()?
+                    std.sys.Fs.write_all(fd, raw.view_of()) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                    }
+                }
             }
             0i32
         } else if op_id == 50 {
-            let a1 = info.arg(1u32)?
-            defer a1.close()
-            let buf = host_join_chunks(a1)?
-            let digest = std.crypto.sha256(buf.view_of())
-            let dbytes = std.bytes.Bytes.with_capacity(32u64)
-            for di in 0..32u64 {
-                dbytes.push_byte(digest[di])
-            }
-            let r = info.new_uint8_array(dbytes.view_of())?
-            defer r.close()
-            info.set_return(r)
-            0i32
+            return host_op_sha256_streaming(info)
         } else if op_id == 51 {
             return host_op_zstd_decompress(info)
         } else if op_id == 52 {
             return host_op_zstd_compress(info)
         } else if op_id == 53 {
             return host_op_builtin_source(info)
+        } else if op_id == 54 {
+            let quick54 = HostOps.perm_store_quick_flags(perm_slot)
+            if (quick54 & 4u32) != 0u32 {
+                perms = quick_perms_from_flags(quick54)
+            } else {
+                let loaded54 = load_perm_slot(perm_slot)
+                perms = loaded54.perms
+            }
+            return host_op_spawn_sync(info, perms, perm_slot)
+        } else if op_id == 55 {
+            let quick55 = HostOps.perm_store_quick_flags(perm_slot)
+            if (quick55 & 4u32) != 0u32 {
+                perms = quick_perms_from_flags(quick55)
+            } else {
+                let loaded55 = load_perm_slot(perm_slot)
+                perms = loaded55.perms
+            }
+            return host_op_spawn_async(info, perms, perm_slot)
         } else {
             info.set_error("unknown ext host op")
             -1i32
@@ -3553,6 +3637,384 @@ priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs
     }
 }
 
+
+/// Copies a string into an owned byte buffer (for FFI slice arguments).
+priv fn spawn_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Builds a NUL-separated blob from a list of strings (argv / envp wire format).
+priv fn spawn_blob(items: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    let i = 0u64
+    while i < items.len() {
+        b.push_str(items[i].clone())
+        b.push_byte(0u8)
+        i += 1u64
+    }
+    b
+}
+
+/// Builds a spawn packet: 4-byte big-endian header length, the JSON
+/// header, then raw stdout bytes, then raw stderr bytes.
+priv fn spawn_packet(header: str, out_data: [u8], err_data: [u8]) -> std.bytes.Bytes {
+    let hlen = header.len()
+    let b = std.bytes.Bytes.with_capacity(4u64 + hlen + out_data.len() + err_data.len())
+    b.push_byte((hlen >> 24u64).to_u8())
+    b.push_byte((hlen >> 16u64).to_u8())
+    b.push_byte((hlen >> 8u64).to_u8())
+    b.push_byte(hlen.to_u8())
+    b.push_str(header)
+    b.push_bytes(out_data)
+    b.push_bytes(err_data)
+    b
+}
+
+/// Reads a JS array of strings into an owned vector.
+priv fn spawn_string_array(v: vaeljs.quickjs.Value) -> Vec<str> needs { vaeljs.quickjs.Native } fails { vaeljs.quickjs.Error } {
+    let n = v.array_len()?
+    if n > 1048576u64 {
+        fail vaeljs.quickjs.Error.InvalidArgument { detail: "spawn array too large" }
+    }
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < n {
+        let item = v.get_index(i.to_u32())?
+        defer item.close()
+        let s = item.as_str()?
+        out.push(s.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Reads an optional JS string-array argument: `null`/`undefined`
+/// (inherit the parent environment) yields `.None`.
+priv fn spawn_env_list(v: vaeljs.quickjs.Value) -> Option<Vec<str>> needs { vaeljs.quickjs.Native } fails { vaeljs.quickjs.Error } {
+    if v.kind() == .Null || v.kind() == .Undefined {
+        return .None
+    }
+    .Some(spawn_string_array(v)?)
+}
+
+/// Parses a non-negative JS number argument into i64 (0 when invalid).
+priv fn spawn_num_i64(v: vaeljs.quickjs.Value) -> i64 needs { vaeljs.quickjs.Native } fails { vaeljs.quickjs.Error } {
+    let f = v.as_f64()?
+    if f == f && f > 0.0 && f <= 9007199254740991.0 {
+        return f.to_i64()
+    }
+    0i64
+}
+
+/// Parses a non-negative JS number argument into u64 (0 when invalid).
+priv fn spawn_num_u64(v: vaeljs.quickjs.Value) -> u64 needs { vaeljs.quickjs.Native } fails { vaeljs.quickjs.Error } {
+    let f = v.as_f64()?
+    if f == f && f > 0.0 && f <= 9007199254740991.0 {
+        return f.to_u64()
+    }
+    0u64
+}
+
+/// Reads one spawn-sync result slot into owned stdout/stderr buffers,
+/// freeing the slot. Returns `.None` when the slot is unreadable.
+priv fn spawn_read_result(res_id: u64) -> Option<(std.bytes.Bytes, std.bytes.Bytes)> needs { HostOps } {
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let err_len = std.ffi.CSize.from_u64(0u64)
+    if HostOps.spawn_result_lens(res_id, mut out_len, mut err_len) != 0i32 {
+        return .None
+    }
+    let olen = out_len.to_u64()
+    let elen = err_len.to_u64()
+    let out_b = std.bytes.Bytes.zeroed(olen)
+    let err_b = std.bytes.Bytes.zeroed(elen)
+    if olen + elen > 0u64 {
+        if HostOps.spawn_result_copy(res_id, mut out_b.slice_mut(0, olen), mut err_b.slice_mut(0, elen)) != 0i32 {
+            HostOps.spawn_result_free(res_id)
+            return .None
+        }
+    }
+    HostOps.spawn_result_free(res_id)
+    .Some((out_b, err_b))
+}
+
+/// Fast path for op 17 (`vael:exec`): parses the command line with the
+/// usual quoting rules, then runs it through the direct native spawn.
+/// Returns `.None` (caller falls back to `Command.output()`) when the
+/// native spawn is unavailable or fails to start.
+priv fn spawn_exec_fast(cmd_line: str) -> Option<str> needs { HostOps } {
+    let cmd = neotales.exec.Command.parse(cmd_line) catch {
+        neotales.exec.ExecError.InvalidCommand { .. } => return .None
+        neotales.exec.ExecError.NotFound { .. } => return .None
+        neotales.exec.ExecError.SpawnFailed { .. } => return .None
+        neotales.exec.ExecError.NonZeroExit { .. } => return .None
+        neotales.exec.ExecError.Timeout { .. } => return .None
+        neotales.exec.ExecError.IoError { .. } => return .None
+        neotales.exec.ExecError.EmptyPipeline => return .None
+        neotales.exec.ExecError.Utf8Error { .. } => return .None
+    }
+    let prog_cap = cmd.program()
+    let args_cap = cmd.get_args()
+    let argv_items = Vec.new<str>()
+    argv_items.push(prog_cap.clone())
+    let ai = 0u64
+    while ai < args_cap.len() {
+        argv_items.push(args_cap[ai].clone())
+        ai += 1u64
+    }
+    let prog_b = spawn_str_bytes(prog_cap)
+    let argc_i = argv_items.len().to_i32()
+    let argv_blob = spawn_blob(argv_items)
+    let empty_b = std.bytes.Bytes.with_capacity(0u64)
+    let cwd_cap = cmd.get_cwd()
+    let cwd_b = spawn_str_bytes(cwd_cap)
+    let res_id = 0u64
+    let pid_v = -1i32
+    let exit_code = -1i32
+    let term_sig = 0i32
+    let timed_out = 0i32
+    let enobufs = 0i32
+    let err_no = 0i32
+    let rc = HostOps.spawn_sync(prog_b.view_of(), argv_blob.view_of(), argc_i, empty_b.view_of(), -1i32, cwd_b.view_of(), empty_b.view_of(), 6i32, 0i64, 0u64, mut res_id, mut pid_v, mut exit_code, mut term_sig, mut timed_out, mut enobufs, mut err_no)
+    if rc != 0i32 {
+        return .None
+    }
+    // The command has launched (rc == 0): never return .None past this
+    // point, or the caller would run it a second time via Command.output().
+    let .Some((out_b, err_b)) = spawn_read_result(res_id) else {
+        return .Some("{\"code\":-1,\"stdout\":\"\",\"stderr\":\"spawn result unavailable\"}")
+    }
+    let out_text = out_b.to_str() ?? ""
+    let err_text = err_b.to_str() ?? ""
+    let code = if term_sig > 0i32 { 128i32 + term_sig } else { exit_code }
+    if enobufs != 0i32 {
+        return .Some("{\"code\":${code},\"stdout\":${vaeljs.swc.js_string_literal(out_text)},\"stderr\":\"ENOBUFS: spawn output exceeded buffer\"}")
+    }
+    .Some("{\"code\":${code},\"stdout\":${vaeljs.swc.js_string_literal(out_text)},\"stderr\":${vaeljs.swc.js_string_literal(err_text)}}")
+}
+
+/// Handles op 54 `spawn_sync`. JS arguments: program, argv array,
+/// env list (`null` = inherit), cwd, stdin bytes (`null` = none),
+/// stdio flags, timeout ms, max buffer. Returns a spawn packet.
+priv fn host_op_spawn_sync(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.Permissions, perm_slot: u64) -> i32 needs { vaeljs.quickjs.Native, HostOps } {
+    try {
+        let a1 = info.arg(1u32)?
+        defer a1.close()
+        let program = a1.as_str()?
+        if check_perm(perms, "run", program) is .Some(msg) { info.set_error(msg); return -1i32 }
+        let a2 = info.arg(2u32)?
+        defer a2.close()
+        let argv_items = spawn_string_array(a2)?
+        if argv_items.len() == 0u64 {
+            info.set_error("spawn_sync argv must not be empty")
+            return -1i32
+        }
+        let a3 = info.arg(3u32)?
+        defer a3.close()
+        let env_opt = spawn_env_list(a3)?
+        let a4 = info.arg(4u32)?
+        defer a4.close()
+        let cwd_s = a4.as_str()?
+        let a5 = info.arg(5u32)?
+        defer a5.close()
+        let stdin_b = if a5.kind() == .Null || a5.kind() == .Undefined {
+            std.bytes.Bytes.with_capacity(0u64)
+        } else {
+            let raw = a5.as_bytes()?
+            let nb = std.bytes.Bytes.with_capacity(raw.view_of().len())
+            nb.push_bytes(raw.view_of())
+            nb
+        }
+        let a6 = info.arg(6u32)?
+        defer a6.close()
+        let flags = spawn_num_i64(a6)?.to_i32()
+        let a7 = info.arg(7u32)?
+        defer a7.close()
+        let timeout_ms = spawn_num_i64(a7)?
+        let a8 = info.arg(8u32)?
+        defer a8.close()
+        let max_buffer = spawn_num_u64(a8)?
+        let has_env = env_opt.is_some()
+        let env_items = match env_opt {
+            .Some(items) => items,
+            .None => Vec.new<str>(),
+        }
+        let envc: i32 = if has_env { env_items.len().to_i32() } else { -1i32 }
+        let prog_b = spawn_str_bytes(program.clone())
+        let argc_i = argv_items.len().to_i32()
+        let argv_blob = spawn_blob(argv_items)
+        let env_blob = spawn_blob(env_items)
+        let cwd_b = spawn_str_bytes(cwd_s.clone())
+        let res_id = 0u64
+        let pid_v = -1i32
+        let exit_code = -1i32
+        let term_sig = 0i32
+        let timed_out = 0i32
+        let enobufs = 0i32
+        let err_no = 0i32
+        let rc = HostOps.spawn_sync(prog_b.view_of(), argv_blob.view_of(), argc_i, env_blob.view_of(), envc, cwd_b.view_of(), stdin_b.view_of(), flags, timeout_ms, max_buffer, mut res_id, mut pid_v, mut exit_code, mut term_sig, mut timed_out, mut enobufs, mut err_no)
+        if rc == -1i32 {
+            let header = "{\"unsupported\":1,\"spawnErr\":0,\"errNo\":0,\"pid\":0,\"exitCode\":-1,\"termSig\":0,\"timedOut\":0,\"enobufs\":0,\"outLen\":0,\"errLen\":0}"
+            let empty_b = std.bytes.Bytes.with_capacity(0u64)
+            let packet = spawn_packet(header, empty_b.view_of()[0..0u64], empty_b.view_of()[0..0u64])
+            let r = info.new_uint8_array(packet.view_of())?
+            defer r.close()
+            info.set_return(r)
+            return 0i32
+        }
+        if rc != 0i32 {
+            let header = "{\"unsupported\":0,\"spawnErr\":1,\"errNo\":${err_no},\"pid\":0,\"exitCode\":-1,\"termSig\":0,\"timedOut\":0,\"enobufs\":0,\"outLen\":0,\"errLen\":0}"
+            let empty_b = std.bytes.Bytes.with_capacity(0u64)
+            let packet = spawn_packet(header, empty_b.view_of()[0..0u64], empty_b.view_of()[0..0u64])
+            let r = info.new_uint8_array(packet.view_of())?
+            defer r.close()
+            info.set_return(r)
+            return 0i32
+        }
+        let .Some((out_b, err_b)) = spawn_read_result(res_id) else {
+            info.set_error("spawn_sync result unavailable")
+            return -1i32
+        }
+        let header = "{\"unsupported\":0,\"spawnErr\":0,\"errNo\":0,\"pid\":${pid_v},\"exitCode\":${exit_code},\"termSig\":${term_sig},\"timedOut\":${timed_out},\"enobufs\":${enobufs},\"outLen\":${out_b.len()},\"errLen\":${err_b.len()}}"
+        let packet = spawn_packet(header, out_b.view_of(), err_b.view_of())
+        let r = info.new_uint8_array(packet.view_of())?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+/// Handles op 55 `spawn_async` with sub-ops `"start"`, `"poll"`,
+/// `"kill"`, and `"close"`.
+priv fn host_op_spawn_async(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.Permissions, perm_slot: u64) -> i32 needs { vaeljs.quickjs.Native, HostOps } {
+    try {
+        let a1 = info.arg(1u32)?
+        defer a1.close()
+        let sub = a1.as_str()?
+        if sub == "start" {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            let program = a2.as_str()?
+            if check_perm(perms, "run", program) is .Some(msg) { info.set_error(msg); return -1i32 }
+            let a3 = info.arg(3u32)?
+            defer a3.close()
+            let argv_items = spawn_string_array(a3)?
+            if argv_items.len() == 0u64 {
+                info.set_error("spawn start argv must not be empty")
+                return -1i32
+            }
+            let a4 = info.arg(4u32)?
+            defer a4.close()
+            let env_opt = spawn_env_list(a4)?
+            let a5 = info.arg(5u32)?
+            defer a5.close()
+            let cwd_s = a5.as_str()?
+            let a6 = info.arg(6u32)?
+            defer a6.close()
+            let flags = spawn_num_i64(a6)?.to_i32()
+            let has_env = env_opt.is_some()
+            let env_items = match env_opt {
+                .Some(items) => items,
+                .None => Vec.new<str>(),
+            }
+            let argc_i = argv_items.len().to_i32()
+            let envc: i32 = if has_env { env_items.len().to_i32() } else { -1i32 }
+            let prog_b = spawn_str_bytes(program.clone())
+            let argv_blob = spawn_blob(argv_items)
+            let env_blob = spawn_blob(env_items)
+            let cwd_b = spawn_str_bytes(cwd_s.clone())
+            let pid_v = -1i32
+            let err_no = 0i32
+            let id = HostOps.spawn_start(perm_slot, prog_b.view_of(), argv_blob.view_of(), argc_i, env_blob.view_of(), envc, cwd_b.view_of(), flags, mut pid_v, mut err_no)
+            let json = "{\"id\":${id},\"pid\":${pid_v},\"errNo\":${err_no}}"
+            let r = info.new_string(json)?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        } else if sub == "poll" {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            let .Some(handle_id) = parse_u64_handle(a2.as_f64()?) else {
+                info.set_error("invalid spawn handle")
+                return -1i32
+            }
+            let cap_u = if info.argc() >= 4u32 {
+                let a3 = info.arg(3u32)?
+                defer a3.close()
+                let want = spawn_num_u64(a3)?
+                if want == 0u64 || want > 65536u64 { 65536u64 } else { want }
+            } else {
+                65536u64
+            }
+            let out_b = std.bytes.Bytes.zeroed(cap_u)
+            let err_b = std.bytes.Bytes.zeroed(cap_u)
+            let out_len = std.ffi.CSize.from_u64(0u64)
+            let err_len = std.ffi.CSize.from_u64(0u64)
+            let exited_v = 0i32
+            let code_v = -1i32
+            let sig_v = 0i32
+            let rc = HostOps.spawn_poll(perm_slot, handle_id, mut out_b.slice_mut(0, cap_u), mut err_b.slice_mut(0, cap_u), mut out_len, mut err_len, mut exited_v, mut code_v, mut sig_v)
+            if rc != 0i32 {
+                let header = "{\"exited\":1,\"code\":-1,\"sig\":0,\"outLen\":0,\"errLen\":0}"
+                let empty_b = std.bytes.Bytes.with_capacity(0u64)
+                let packet = spawn_packet(header, empty_b.view_of()[0..0u64], empty_b.view_of()[0..0u64])
+                let r = info.new_uint8_array(packet.view_of())?
+                defer r.close()
+                info.set_return(r)
+                return 0i32
+            }
+            let olen = out_len.to_u64()
+            let elen = err_len.to_u64()
+            let header = "{\"exited\":${exited_v},\"code\":${code_v},\"sig\":${sig_v},\"outLen\":${olen},\"errLen\":${elen}}"
+            let packet = spawn_packet(header, out_b.view_of()[0..olen], err_b.view_of()[0..elen])
+            let r = info.new_uint8_array(packet.view_of())?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        } else if sub == "kill" {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            let .Some(handle_id) = parse_u64_handle(a2.as_f64()?) else {
+                info.set_error("invalid spawn handle")
+                return -1i32
+            }
+            let a3 = info.arg(3u32)?
+            defer a3.close()
+            let sig_v = spawn_num_i64(a3)?.to_i32()
+            let ok = HostOps.spawn_kill(perm_slot, handle_id, sig_v) == 0i32
+            let r = info.new_bool(ok)?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        } else if sub == "close" {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            let .Some(handle_id) = parse_u64_handle(a2.as_f64()?) else {
+                info.set_error("invalid spawn handle")
+                return -1i32
+            }
+            let ok = HostOps.spawn_close(perm_slot, handle_id) == 0i32
+            let r = info.new_bool(ok)?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        } else {
+            info.set_error("unknown spawn sub-op")
+            -1i32
+        }
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
 
 /// Handles op 53 `builtin_source`: returns the source of a `vael:*`/`node:*`
 /// built-in module by specifier (empty string when unknown), enabling lazy
@@ -3592,7 +4054,8 @@ priv fn host_join_chunks(a1: vaeljs.quickjs.Value) -> std.bytes.Bytes needs { va
     if nchunks > 131072u64 {
         fail vaeljs.quickjs.Error.InvalidArgument { detail: "too many chunks" }
     }
-    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let cap_hint: u64 = if nchunks * 65536u64 > 134217728u64 { 134217728u64 } else { nchunks * 65536u64 }
+    let buf = std.bytes.Bytes.with_capacity(cap_hint)
     for ci in 0..nchunks {
         let chunk = a1.get_index(ci.to_u32())?
         defer chunk.close()
@@ -3603,6 +4066,190 @@ priv fn host_join_chunks(a1: vaeljs.quickjs.Value) -> std.bytes.Bytes needs { va
         buf.push_bytes(raw.view_of())
     }
     buf
+}
+
+/// Converts a pure-Blood `Vec<u8>` codec result into an owned `Bytes`.
+priv fn zlib_bytes_from_vec(v: Vec<u8>) -> std.bytes.Bytes {
+    let owned = std.bytes.Bytes.with_capacity(v.view_of().len())
+    owned.push_bytes(v.view_of())
+    owned
+}
+
+/// Pure-Blood fallback for zlib ops, used only when native libz is
+/// unavailable (native returns -1). Corrupt native input (-2) never
+/// reaches here -- it is an error.
+priv fn zlib_fallback_bytes(src: [u8], mode: i32, compress: bool) -> std.bytes.Bytes fails { vaeljs.std.Error } {
+    if compress {
+        if mode == 2i32 {
+            return zlib_bytes_from_vec(vaeljs.std.gzip_compress(src))
+        }
+        if mode == 1i32 {
+            return zlib_bytes_from_vec(vaeljs.std.deflate_zlib(src))
+        }
+        return zlib_bytes_from_vec(vaeljs.std.deflate_raw(src))
+    }
+    if mode == 2i32 {
+        return zlib_bytes_from_vec(vaeljs.std.gunzip_decompress(src)?)
+    }
+    if mode == 1i32 {
+        return zlib_bytes_from_vec(vaeljs.std.inflate_zlib(src)?)
+    }
+    zlib_bytes_from_vec(vaeljs.std.inflate_raw(src)?)
+}
+
+/// Runs the zlib-family ops 30..35 (gzip/gunzip, deflate/inflate,
+/// raw deflate/inflate) through the native libz fast path. Delegated
+/// out of the `@c_fn` dispatcher like the ext ops: calling the
+/// failing `zlib_via_native` helper directly from the dispatcher
+/// trips Blood 0.0.19's inconsistent-instance-input rule on lite.
+priv fn host_op_zlib_family(op_id: u64, info: vaeljs.quickjs.CallInfo) -> i32 needs { vaeljs.quickjs.Native, HostOps } {
+    try {
+        let a1 = info.arg(1u32)?
+        defer a1.close()
+        let raw = a1.as_bytes()?
+        let mode: i32 = if op_id == 30u64 || op_id == 31u64 { 2i32 } else if op_id == 32u64 || op_id == 33u64 { 1i32 } else { 0i32 }
+        let compress = op_id == 30u64 || op_id == 32u64 || op_id == 34u64
+        let out = zlib_via_native(raw.view_of(), mode, compress) catch {
+            e => { info.set_error(e.message); return -1i32 }
+        }
+        let r = info.new_uint8_array(out.view_of())?
+        defer r.close()
+        info.set_return(r)
+        0i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+/// Runs one zlib-family transform via native libz when available.
+/// `mode` is 0=raw, 1=zlib, 2=gzip. Falls back to the pure-Blood codec
+/// only on -1 (libz unavailable); -2 (corrupt data) fails, and -3
+/// (output buffer too small) grows the buffer up to 128 MiB and retries.
+priv fn zlib_via_native(src: [u8], mode: i32, compress: bool) -> std.bytes.Bytes needs { HostOps } fails { vaeljs.std.Error } {
+    let limit: u64 = 134217728u64
+    if compress {
+        let cap0: u64 = src.len() + 65536u64 + src.len() / 8u64 + 1024u64
+        let cur: u64 = if cap0 < 65536u64 { 65536u64 } else if cap0 > limit { limit } else { cap0 }
+        while cur <= limit {
+            let dst = std.bytes.Bytes.zeroed(cur)
+            let out_len = std.ffi.CSize.from_u64(0u64)
+            let rc = HostOps.zlib_compress(src, mode, 6i32, mut dst.slice_mut(0, cur), mut out_len)
+            if rc == 0i32 {
+                let owned = std.bytes.Bytes.with_capacity(out_len.to_u64())
+                owned.push_bytes(dst.view_of()[0..out_len.to_u64()])
+                return owned
+            }
+            if rc == -1i32 {
+                return zlib_fallback_bytes(src, mode, true)?
+            }
+            if rc == -2i32 {
+                fail vaeljs.std.Error { message: "zlib compress failed" }
+            }
+            if cur >= limit {
+                break
+            }
+            let doubled = cur * 2u64
+            cur = if doubled > limit { limit } else { doubled }
+        }
+        fail vaeljs.std.Error { message: "zlib compress failed" }
+    }
+    let cap0: u64 = src.len() * 4u64 + 65536u64
+    let cur: u64 = if cap0 < 65536u64 { 65536u64 } else if cap0 > limit { limit } else { cap0 }
+    while cur <= limit {
+        let dst = std.bytes.Bytes.zeroed(cur)
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = HostOps.zlib_decompress(src, mode, mut dst.slice_mut(0, cur), mut out_len)
+        if rc == 0i32 {
+            let owned = std.bytes.Bytes.with_capacity(out_len.to_u64())
+            owned.push_bytes(dst.view_of()[0..out_len.to_u64()])
+            return owned
+        }
+        if rc == -1i32 {
+            return zlib_fallback_bytes(src, mode, false)?
+        }
+        if rc == -2i32 {
+            fail vaeljs.std.Error { message: "zlib decompress failed" }
+        }
+        if cur >= limit {
+            break
+        }
+        let doubled = cur * 2u64
+        cur = if doubled > limit { limit } else { doubled }
+    }
+    fail vaeljs.std.Error { message: "zlib decompress failed" }
+}
+
+/// Op 50 streaming SHA-256: feeds each JS chunk straight into the native
+/// OpenSSL context (no joined 16 MiB buffer allocation/copy). Falls back
+/// to joining chunks + `std.crypto.sha256` only when libcrypto is
+/// unavailable (`crypto_sha256_new` returns `.None`). The context is
+/// freed on every error path; `crypto_sha256_final` frees it on success.
+priv fn host_op_sha256_streaming(info: vaeljs.quickjs.CallInfo) -> i32 needs { vaeljs.quickjs.Native, HostOps } {
+    let a1 = info.arg(1u32) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer a1.close()
+    let ctx_opt = HostOps.crypto_sha256_new()
+    let .Some(ctx) = ctx_opt else {
+        let buf = host_join_chunks(a1) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let digest = std.crypto.sha256(buf.view_of())
+        let dbytes = std.bytes.Bytes.with_capacity(32u64)
+        for di in 0..32u64 {
+            dbytes.push_byte(digest[di])
+        }
+        let r = info.new_uint8_array(dbytes.view_of()) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        defer r.close()
+        info.set_return(r)
+        return 0i32
+    }
+    let nchunks = a1.array_len() catch {
+        e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
+    }
+    if nchunks > 131072u64 {
+        HostOps.crypto_sha256_free(ctx)
+        info.set_error("too many chunks")
+        return -1i32
+    }
+    let total: u64 = 0u64
+    for ci in 0..nchunks {
+        let chunk = a1.get_index(ci.to_u32()) catch {
+            e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
+        }
+        defer chunk.close()
+        let raw = chunk.as_bytes() catch {
+            e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let clen = raw.view_of().len()
+        if total + clen > 134217728u64 {
+            HostOps.crypto_sha256_free(ctx)
+            info.set_error("joined chunks exceed 128 MiB")
+            return -1i32
+        }
+        total = total + clen
+        if HostOps.crypto_sha256_update(ctx, raw.view_of()) != 0i32 {
+            HostOps.crypto_sha256_free(ctx)
+            info.set_error("sha256 update failed")
+            return -1i32
+        }
+    }
+    let out = std.bytes.Bytes.zeroed(32u64)
+    if HostOps.crypto_sha256_final(ctx, mut out.slice_mut(0, 32u64)) != 0i32 {
+        info.set_error("sha256 final failed")
+        return -1i32
+    }
+    let r = info.new_uint8_array(out.view_of()) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer r.close()
+    info.set_return(r)
+    0i32
 }
 
 priv fn host_op_zstd_decompress(info: vaeljs.quickjs.CallInfo) -> i32 needs { vaeljs.quickjs.Native, HostOps } {

@@ -13,6 +13,9 @@ Package {
             "vael_ffi_cb_free_for_owner",
             "vael_ffi_lib_close_for_owner",
             "vael_lite_zstd_*",
+            "vael_lite_crypto_sha256_*",
+            "vael_lite_zlib_*",
+            "vael_lite_spawn_*",
         ]
         common: Link {
             c_sources: ["perm_store.c"]
